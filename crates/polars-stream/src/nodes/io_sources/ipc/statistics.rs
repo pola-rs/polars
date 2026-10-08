@@ -54,7 +54,7 @@ pub(super) fn record_batch_skip_mask(
         .collect::<Vec<_>>();
 
     let lengths: Vec<IdxSize> = row_ranges.iter().map(|(start, end)| end - start).collect();
-    let mut columns = Vec::with_capacity(1 + 3 * live_columns.len());
+    let mut columns = Vec::with_capacity(1 + 4 * live_columns.len());
     columns.push(Column::new("len".into(), lengths));
     let mut any_known = false;
 
@@ -77,12 +77,19 @@ pub(super) fn record_batch_skip_mask(
         any_known |= statistics.is_some();
         let statistics =
             statistics.unwrap_or_else(|| StatisticsColumns::unknown(&dtype, num_batches));
+        // The footer has no NaN counts, which never skips.
+        let nan_count = Column::full_null(
+            format_pl_smallstr!("{name}_nan"),
+            num_batches,
+            statistics.null_count.dtype(),
+        );
         columns.extend([
             statistics.min.with_name(format_pl_smallstr!("{name}_min")),
             statistics.max.with_name(format_pl_smallstr!("{name}_max")),
             statistics
                 .null_count
                 .with_name(format_pl_smallstr!("{name}_nc")),
+            nan_count,
         ]);
     }
 
