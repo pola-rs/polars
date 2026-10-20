@@ -9400,9 +9400,12 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
         PyLazyFrame.new_from_dataset_object(
             new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
         )
-    )
+    ).select("new")
 
-    assert lf.select("new").collect().to_series().to_list() == [1, 2, 3]
+    assert lf.collect().to_series().to_list() == [1, 2, 3]
+    # Pruning must actually engage here, not just preserve correctness: 1 of 2
+    # columns' metadata kept.
+    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, 1)]]
 
 
 def _count_opens(
@@ -11689,6 +11692,46 @@ def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         _scan_iceberg_files(tbl, tasks, None, positions=("v", "p")).collect_schema()
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_files_without_field_ids_are_unaffected_by_metadata_pruning(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Files without Parquet field IDs (e.g. added via `add_files`) are matched by
+    # name mapping, not field ID - metadata pruning can't resolve them by ID and must
+    # leave their footer metadata untouched rather than prune it away to nothing.
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "b", LongType()),
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(
+        pa.table({"a": pa.array([1, 2], pa.int64()), "b": pa.array([3, 4], pa.int64())}),
+        path,
+    )
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "renamed")
+    tbl = catalog.load_table(tbl.name())
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    from polars._plr import PyLazyFrame
+    from polars._utils.wrap import wrap_ldf
+
+    lf = wrap_ldf(
+        PyLazyFrame.new_from_dataset_object(
+            new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
+        )
+    ).select("renamed")
+
+    assert_frame_equal(lf.collect(), pl.DataFrame({"renamed": [1, 2]}))
+    # Unprunable (no field IDs): metadata keeps both original columns, not just 1.
+    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, 2)]]
 
 
 @pytest.mark.write_disk
