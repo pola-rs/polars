@@ -1479,6 +1479,28 @@ def test_group_by_having_27364() -> None:
     assert len(list(df.rolling("i", period="1i").having(pl.len() == 2))) == 2
 
 
+def test_group_by_dynamic_and_rolling_having_chained_reusable_30691() -> None:
+    df = pl.DataFrame({"i": [1, 1, 2, 3, 3], "v": [1, 2, 10, 4, 5]})
+
+    dyn = (
+        df.group_by_dynamic("i", every="1i")
+        .having(pl.len() > 1)
+        .having(pl.col("v").sum() < 8)
+    )
+    expected_dyn = pl.DataFrame({"i": [1], "v": [3]})
+    assert_frame_equal(dyn.agg(pl.col("v").sum()), expected_dyn)
+    assert_frame_equal(dyn.agg(pl.col("v").sum()), expected_dyn)
+    assert len(list(dyn)) == 1
+
+    roll = (
+        df.rolling("i", period="1i").having(pl.len() > 1).having(pl.col("v").sum() < 8)
+    )
+    expected_roll = pl.DataFrame({"i": [1, 1], "v": [3, 3]})
+    assert_frame_equal(roll.agg(pl.col("v").sum()), expected_roll)
+    assert_frame_equal(roll.agg(pl.col("v").sum()), expected_roll)
+    assert len(list(roll)) == 2
+
+
 def _assert_rows_within_own_window(
     ts: pl.Series, every: str, period: str, engine: EngineType
 ) -> None:
