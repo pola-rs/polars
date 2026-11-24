@@ -823,7 +823,9 @@ impl Config {
 
     /// Whether a parquet scan, besides its per-column totals, keeps the min, max, null count and
     /// sizes that each sampled row group records. Planners use these to estimate how a column's
-    /// values are distributed across the files, e.g. how many rows a filter keeps.
+    /// values are distributed across the files, e.g. how many rows a filter keeps. With this set,
+    /// a scan that reads the footers of its heavy sources, to split them by row group, also reads
+    /// a sample of the other footers.
     #[inline(always)]
     pub fn scan_chunk_statistics(&self) -> bool {
         self.scan_chunk_statistics.load(Ordering::Relaxed)
