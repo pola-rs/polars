@@ -275,25 +275,24 @@ impl AnyValue<'static> {
                 Ok(AnyValue::List(s.cast_time_units_like(inner, strict)?))
             },
             #[cfg(feature = "dtype-array")]
-            (AnyValue::Array(s, width), DataType::Array(inner, _)) => Ok(AnyValue::Array(
-                s.cast_time_units_like(inner, strict)?,
-                width,
-            )),
+            (AnyValue::Array(s, width), DataType::Array(inner, _) | DataType::List(inner)) => Ok(
+                AnyValue::Array(s.cast_time_units_like(inner, strict)?, width),
+            ),
             #[cfg(feature = "dtype-struct")]
-            (AnyValue::StructOwned(payload), DataType::Struct(targets)) => {
-                let (values, mut fields) = *payload;
-                let values = values
-                    .into_iter()
-                    .zip(Arc::make_mut(&mut fields).iter_mut())
-                    .map(|(value, (name, dtype))| match targets.get(name) {
-                        Some(target) => {
-                            dtype.adopt_time_units_from(target);
-                            value.cast_time_units_like(target, strict)
-                        },
-                        None => Ok(value),
-                    })
-                    .collect::<PolarsResult<Vec<_>>>()?;
-                Ok(AnyValue::StructOwned(Box::new((values, fields))))
+            (AnyValue::StructOwned(mut payload), DataType::Struct(targets)) => {
+                let (values, fields) = &mut *payload;
+                for (value, (name, dtype)) in
+                    values.iter_mut().zip(Arc::make_mut(fields).iter_mut())
+                {
+                    if let Some(target) = targets.get(name)
+                        && target.contains_time_unit(|_| true)
+                    {
+                        dtype.adopt_time_units_from(target);
+                        let v = std::mem::replace(value, AnyValue::Null);
+                        *value = v.cast_time_units_like(target, strict)?;
+                    }
+                }
+                Ok(AnyValue::StructOwned(payload))
             },
             (av, _) => Ok(av),
         }
