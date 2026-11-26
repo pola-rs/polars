@@ -138,8 +138,13 @@ impl ReaderStarter {
             // Note: We `.await` here for the row deletions to be fully loaded.
             //       For this reason it's important that we already spawn background tasks to fully
             //       load them at the reader pre-initialization stage.
+            // An Iceberg mask that deletes nothing would only block pushdown into the reader.
+            // Delta masks may hold nulls, which `num_deleted_rows` does not count.
             let external_filter_mask = if let Some(row_deletions) = row_deletions {
-                Some(row_deletions.into_external_filter_mask().await?)
+                Some(row_deletions.into_external_filter_mask().await?).filter(|mask| {
+                    !matches!(mask, ExternalFilterMask::Iceberg { .. })
+                        || mask.num_deleted_rows(mask.len()) > 0
+                })
             } else {
                 None
             };

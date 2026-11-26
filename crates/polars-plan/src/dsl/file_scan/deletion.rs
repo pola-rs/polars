@@ -114,6 +114,8 @@ impl IcebergDeletionFiles {
                 );
             }
         }
+        // Field ID -> key type, the same in every group.
+        let mut key_types = PlIndexMap::new();
         for (i, group) in self.equality_groups.iter().enumerate() {
             polars_ensure!(
                 !group.files.is_empty(),
@@ -139,6 +141,12 @@ impl IcebergDeletionFiles {
                     !dtype.is_nested() && !dtype.is_float(),
                     ComputeError: "iceberg equality delete group {i}: key {id} has type {dtype}"
                 );
+                if let Some(other) = key_types.insert(*id, dtype) {
+                    polars_ensure!(
+                        other == dtype,
+                        ComputeError: "iceberg equality delete key {id} has types {other} and {dtype}"
+                    );
+                }
             }
         }
         Ok(())

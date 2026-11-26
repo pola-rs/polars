@@ -413,12 +413,8 @@ async fn finish_initialize_multi_scan_pipeline(
         // Note: The list of sources is fixed, so indexing via `scan_source_idx` is sound.
         // The list of sources is captured so that in the case of Delta deletion vector,
         // the first callback has everything needed to request all deletion vectors.
-        let deletion_files_provider = DeletionFilesProvider::try_new(
-            config.deletion_files.clone(),
-            config.sources.clone(),
-            &execution_state,
-            io_metrics,
-        )?;
+        let deletion_files_provider =
+            DeletionFilesProvider::try_new(&config, &execution_state, io_metrics)?;
 
         let init_futures = futures::stream::iter(range).map(move |scan_source_idx| {
             let sources = sources.clone();
