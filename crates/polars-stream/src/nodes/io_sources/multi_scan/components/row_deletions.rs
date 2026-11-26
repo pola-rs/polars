@@ -8,7 +8,7 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom, PlIndexMap};
+use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
@@ -40,7 +40,7 @@ pub enum DeletionFilesProvider {
     #[cfg(feature = "parquet")]
     Iceberg {
         data_paths: Buffer<PlRefPath>,
-        paths: Arc<PlIndexMap<usize, polars_plan::dsl::deletion::IcebergDeletes>>,
+        deletes: Arc<polars_plan::dsl::deletion::IcebergDeletionFiles>,
         // Amortized allocations
         reader_builder: Box<ParquetReaderBuilder>,
         projected_schema: SchemaRef,
@@ -67,7 +67,15 @@ impl DeletionFilesProvider {
         io_metrics: Option<Arc<IOMetrics>>,
     ) -> PolarsResult<Self> {
         match deletion_files {
-            Some(DeletionFilesList::Iceberg(paths)) => feature_gated!("parquet", {
+            Some(DeletionFilesList::Iceberg(deletes)) => feature_gated!("parquet", {
+                use polars_error::polars_ensure;
+
+                deletes.validate(Some(selected_sources.len()))?;
+                polars_ensure!(
+                    !deletes.has_equality_deletes(),
+                    ComputeError: "iceberg equality deletes are not supported"
+                );
+
                 let mut reader_builder = ParquetReaderBuilder {
                     bytes_per_source: None,
                     first_metadata: None,
@@ -109,7 +117,7 @@ impl DeletionFilesProvider {
 
                 Ok(Self::Iceberg {
                     data_paths,
-                    paths,
+                    deletes,
                     reader_builder: Box::new(reader_builder),
                     projected_schema: Arc::new(Schema::from_iter([
                         (PlSmallStr::from_static("file_path"), DataType::String),
@@ -148,17 +156,17 @@ impl DeletionFilesProvider {
             #[cfg(feature = "parquet")]
             Self::Iceberg {
                 data_paths,
-                paths,
+                deletes,
                 reader_builder,
                 projected_schema,
                 deletion_load_tasks,
             } => {
                 use std::pin::Pin;
 
-                use polars_plan::dsl::deletion::IcebergDeletes;
+                use polars_plan::dsl::deletion::IcebergPositionDeletes;
                 use polars_plan::dsl::{ExtraColumnsPolicy, MissingColumnsPolicy};
 
-                let paths = paths.get(&scan_source_idx)?;
+                let paths = deletes.by_source.get(&scan_source_idx)?.position.as_ref()?;
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
 
                 if verbose {
@@ -173,7 +181,7 @@ impl DeletionFilesProvider {
                 let deletion_files_init_fut: Pin<
                     Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>,
                 > = match paths {
-                    IcebergDeletes::PositionDeletes(paths) => {
+                    IcebergPositionDeletes::PositionDeletes(paths) => {
                         let file_readers = paths
                             .iter()
                             .enumerate()
@@ -333,7 +341,7 @@ impl DeletionFilesProvider {
                         })
                     },
 
-                    IcebergDeletes::DeletionVector {
+                    IcebergPositionDeletes::DeletionVector {
                         path,
                         content_offset,
                     } => {

@@ -33,7 +33,9 @@ use polars_lazy::prelude::*;
 use polars_parquet::write::StatisticsOptions;
 use polars_plan::dsl::ScanSources;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
-use polars_plan::dsl::deletion::IcebergDeletes;
+use polars_plan::dsl::deletion::{
+    IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeletes,
+};
 use polars_plan::dsl::dsl_resolver::ResolvedDsl;
 use polars_plan::plans::RowEncodingOutputType;
 use polars_utils::compression::{BrotliLevel, GzipLevel, ZstdLevel};
@@ -2101,7 +2103,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                         .collect::<PyResult<Buffer<PlRefPath>>>()?;
 
                     if !files.is_empty() {
-                        out.insert(k, IcebergDeletes::PositionDeletes(files));
+                        out.insert(
+                            k,
+                            IcebergFileDeletes {
+                                position: Some(IcebergPositionDeletes::PositionDeletes(files)),
+                                equality: None,
+                            },
+                        );
                     }
                 }
 
@@ -2119,14 +2127,20 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
 
                     out.insert(
                         k,
-                        IcebergDeletes::DeletionVector {
-                            path: path.0,
-                            content_offset,
+                        IcebergFileDeletes {
+                            position: Some(IcebergPositionDeletes::DeletionVector {
+                                path: path.0,
+                                content_offset,
+                            }),
+                            equality: None,
                         },
                     );
                 }
 
-                DeletionFilesList::Iceberg(Arc::new(out))
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source: out,
+                    equality_groups: Buffer::new(),
+                }))
             },
 
             "delta-deletion-vector" => {
