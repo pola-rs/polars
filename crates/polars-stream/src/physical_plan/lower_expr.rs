@@ -276,24 +276,6 @@ fn lower_exprs_with_ctx(
     exprs: &[Node],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<(PhysStream, Vec<Node>)> {
-    // We have to catch this case separately, in case all the input independent expressions are elementwise.
-    // TODO: we shouldn't always do this when recursing, e.g. pl.col.a.sum() + 1 will still hit this in the recursion.
-    if exprs
-        .iter()
-        .all(|e| ctx.expr_props.is_input_independent(*e, ctx.expr_arena))
-    {
-        let expr_irs = exprs
-            .iter()
-            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
-            .collect_vec();
-        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
-        let out_exprs = expr_irs
-            .iter()
-            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
-            .collect();
-        return Ok((PhysStream::first(node), out_exprs));
-    }
-
     // Fallback expressions that can directly be applied to the original input.
     let mut fallback_subset = Vec::new();
 
@@ -2514,6 +2496,20 @@ fn lower_exprs_with_ctx(
         input_streams.insert(PhysStream::first(fallback_node));
     }
 
+    // All expressions are elementwise and input-independent, as only those add no stream.
+    if input_streams.is_empty() {
+        let expr_irs = transformed_exprs
+            .iter()
+            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
+            .collect_vec();
+        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
+        let out_exprs = expr_irs
+            .iter()
+            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
+            .collect();
+        return Ok((PhysStream::first(node), out_exprs));
+    }
+
     // Simplify the input nodes (also ensures the original input only occurs
     // once in the zip).
     input_streams = simplify_input_streams(input, input_streams, ctx)?;
@@ -2606,9 +2602,11 @@ fn build_select_stream_with_ctx(
     exprs: &[ExprIR],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
+    // Skip the `Select` that would wrap the `InputIndependentSelect` of `lower_exprs_with_ctx`.
     if exprs.iter().all(|e| {
         ctx.expr_props
             .is_input_independent(e.node(), ctx.expr_arena)
+            && ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena)
     }) {
         return Ok(PhysStream::first(build_input_independent_node_with_ctx(
             exprs, ctx,
