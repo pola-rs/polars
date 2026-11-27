@@ -9845,22 +9845,13 @@ def test_call_rewrite_data_files_refused(
     from tests.unit.io.test_iceberg import _add_position_deletes
 
     ctx = lake_ctx(lake)
-    ctx.execute("CREATE TABLE e (k INT)")
-    ctx.execute("INSERT INTO e VALUES (1), (2)")
     ctx.execute("CREATE TABLE s (k INT)")
     ctx.execute("INSERT INTO s VALUES (1), (2)")
-    deletes: list[tuple[str, dict[str, Any]]] = [
-        ("e", {"equality_ids": [1]}),
-        ("s", {"path_bounds": False}),
-    ]
-    for name, kwargs in deletes:
-        (data_file,) = live_files(lake, "tpch", name)
-        _add_position_deletes(
-            lake.load_table(("tpch", name)), {data_file.file_path: [0]}, **kwargs
-        )
-    # Polars reads neither
-    with pytest.raises(NotImplementedError, match="equality delete files"):
-        ctx.execute(rewrite_all("e"))
+    (data_file,) = live_files(lake, "tpch", "s")
+    _add_position_deletes(
+        lake.load_table(("tpch", "s")), {data_file.file_path: [0]}, path_bounds=False
+    )
+    # Polars does not read it
     with pytest.raises(NotImplementedError, match="position delete file of one"):
         ctx.execute(rewrite_all("s"))
     # as Iceberg Java, the delete ratio counts the delete files of one data file only
@@ -10466,3 +10457,97 @@ def test_call_add_files_fsspec(lake: CountingCatalog, tmp_path: Path) -> None:
     finally:
         hidden.chmod(0o755)
     assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (7, "g")]
+
+
+def _equality_delete_table(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
+    """Table `e` (k INT, v VARCHAR) of rows 1 to 4, with an equality delete of k = 2."""
+    import pyarrow as pa
+
+    from tests.unit.io.test_iceberg import _add_equality_deletes
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (k INT, v VARCHAR)")
+    ctx.execute("INSERT INTO e VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "e")), pa.table({"k": pa.array([2], pa.int32())}), [1]
+    )
+    return ctx
+
+
+def _polars_rows(lake: CountingCatalog, name: str) -> list[tuple[Any, ...]]:
+    # PyIceberg's reader cannot apply equality deletes.
+    return sorted(pl.scan_iceberg(lake.load_table(("tpch", name))).collect().rows())
+
+
+@pytest.mark.write_disk
+def test_update_catalog_table_with_equality_deletes(lake: CountingCatalog) -> None:
+    ctx = _equality_delete_table(lake)
+    ctx.execute("UPDATE e SET v = 'x' WHERE k >= 3")
+    # The rewritten file keeps the deleted row deleted.
+    assert _polars_rows(lake, "e") == [(1, "a"), (3, "x"), (4, "x")]
+
+
+@pytest.mark.write_disk
+def test_merge_catalog_table_with_equality_deletes(lake: CountingCatalog) -> None:
+    ctx = _equality_delete_table(lake)
+    ctx.execute(
+        "MERGE INTO e USING (SELECT 2 AS k UNION ALL SELECT 3) AS s ON e.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = 'matched' "
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'inserted')"
+    )
+    # Key 2 is deleted, so it does not match.
+    assert _polars_rows(lake, "e") == [
+        (1, "a"),
+        (2, "inserted"),
+        (3, "matched"),
+        (4, "d"),
+    ]
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_equality_delete_threshold(
+    lake: CountingCatalog,
+) -> None:
+    ctx = _equality_delete_table(lake)
+    # The file has one delete file, an equality delete.
+    call = (
+        "CALL system.rewrite_data_files(table => 'e', "
+        "options => map('delete-file-threshold', '{}'))"
+    )
+    assert ctx.execute(call.format(2), eager=True).rows()[0][:2] == (0, 0)
+    assert ctx.execute(call.format(1), eager=True).rows()[0][:2] == (1, 1)
+    assert _polars_rows(lake, "e") == [(1, "a"), (3, "c"), (4, "d")]
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_equality_delete_float_key(
+    lake: CountingCatalog,
+) -> None:
+    import pyarrow as pa
+
+    from tests.unit.io.test_iceberg import _add_equality_deletes
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE f (x DOUBLE)")
+    ctx.execute("INSERT INTO f VALUES (1.0), (2.0)")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "f")), pa.table({"x": pa.array([1.0])}), [1]
+    )
+
+    with pytest.raises(
+        NotImplementedError,
+        match=r"table 'tpch\.f' is not supported: equality delete key 'x' of type double",
+    ):
+        ctx.execute(rewrite_all("f"))
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_equality_deletes(lake: CountingCatalog) -> None:
+    ctx = _equality_delete_table(lake)
+    before = lake.load_table(("tpch", "e")).metadata.current_snapshot_id
+
+    assert ctx.execute(rewrite_all("e"), eager=True).rows()[0][:2] == (1, 1)
+    assert _polars_rows(lake, "e") == [(1, "a"), (3, "c"), (4, "d")]
+    # The snapshot before the rewrite still applies the delete.
+    old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
+    assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]

@@ -12710,3 +12710,59 @@ def test_scan_iceberg_equality_deletes_planner_override_not_called(
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
     with pytest.raises(NotImplementedError, match="this PyIceberg version"):
         pl.scan_iceberg(tbl).collect()
+
+
+@pytest.mark.write_disk
+def test_dml_iceberg_equality_deletes_delete(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Rewrites part of the file; the deleted row stays deleted.
+    pl.delete_iceberg(tbl, pl.col("v") == "c")
+    tbl.refresh()
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, "a"), (4, "d")]
+
+
+@pytest.mark.write_disk
+def test_dml_iceberg_equality_deletes_delete_whole_file(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Every live row matches.
+    pl.delete_iceberg(tbl, pl.col("v") != "b")
+    tbl.refresh()
+    assert pl.scan_iceberg(tbl).collect().is_empty()
+
+
+@pytest.mark.write_disk
+def test_dml_iceberg_equality_deletes_concurrent_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    commit_table = tbl.catalog.commit_table
+
+    def delete_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(tbl.catalog, "commit_table", commit_table)
+        # Another writer deletes key 1 before Polars commits its rewrite.
+        _add_equality_deletes(
+            tbl.catalog.load_table(tbl.name()), _keys(1), [1], stats=True
+        )
+        return commit_table(*args, **kwargs)
+
+    monkeypatch.setattr(tbl.catalog, "commit_table", delete_meanwhile)
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="another writer deleted rows"
+    ):
+        pl.delete_iceberg(tbl, pl.col("k") == 3)
+
+    tbl = tbl.catalog.load_table(tbl.name())
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (3, "c")]

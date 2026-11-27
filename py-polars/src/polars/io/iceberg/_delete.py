@@ -398,6 +398,8 @@ def _candidate_tasks(
     """
     from pyiceberg.manifest import ManifestContent
 
+    from polars.io.iceberg._planning import plan_files
+
     tasks = _filtered_tasks(base, row_filter)
     if not tasks or base.snapshot_id is None:
         return tasks
@@ -409,7 +411,7 @@ def _candidate_tasks(
     if all(m.content != ManifestContent.DELETES for m in manifests):
         return tasks
     scan = table.scan(snapshot_id=base.snapshot_id)
-    complete = {t.file.file_path: t for t in scan.plan_files()}
+    complete = {t.file.file_path: t for t in plan_files(scan)}
     return [complete[t.file.file_path] for t in tasks]
 
 
@@ -417,19 +419,19 @@ def _filtered_tasks(
     base: _WriteBase, row_filter: pyiceberg.expressions.BooleanExpression
 ) -> list[FileScanTask]:
     """`base`'s scan tasks pruned by `row_filter`, where PyIceberg can do that."""
+    from polars.io.iceberg._planning import plan_files
+
     table, snapshot_id = base.table, base.snapshot_id
     if snapshot_id is None:
         return []
     if _float_identity_partitions(table):
-        return list(table.scan(snapshot_id=snapshot_id).plan_files())
+        return plan_files(table.scan(snapshot_id=snapshot_id))
     try:
         pruning = _pruning_filter(table, row_filter)
-        return list(
-            table.scan(row_filter=pruning, snapshot_id=snapshot_id).plan_files()
-        )
+        return plan_files(table.scan(row_filter=pruning, snapshot_id=snapshot_id))
     except TypeError:
         # PyIceberg's residual evaluator compares null partition values (eg: under OR)
-        return list(table.scan(snapshot_id=snapshot_id).plan_files())
+        return plan_files(table.scan(snapshot_id=snapshot_id))
 
 
 def _write_rows(

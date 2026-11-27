@@ -65,7 +65,10 @@ _EQUALITY_REFUSAL_TESTS = {
     "test_scan_iceberg_equality_deletes_without_sequence_number",
 }
 for _name in [
-    n for n in list(globals()) if n.startswith("test_scan_iceberg_equality_")
+    n
+    for n in list(globals())
+    if n.startswith("test_scan_iceberg_equality_")
+    or n == "test_dml_iceberg_equality_deletes_concurrent_delete"
 ]:
     globals()[_name] = _xfail_copy(
         globals()[_name],

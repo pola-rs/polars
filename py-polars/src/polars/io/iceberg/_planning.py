@@ -63,14 +63,12 @@ class _TaskEqualityDeletes:
 _EQUALITY_DELETES_ATTR = "_polars_equality_deletes"
 
 
-def equality_deletes(task: FileScanTask) -> tuple[int, list[EqualityDelete]] | None:
-    """The data sequence number of the task's data file and its equality deletes."""
+def equality_delete_count(task: FileScanTask) -> int:
+    """The number of equality delete files that apply to the task's data file."""
     refs: _TaskEqualityDeletes | None = getattr(task, _EQUALITY_DELETES_ATTR, None)
     if refs is None:
-        return None
-    return refs.data_sequence_number, [
-        d for scope, start in refs.starts for d in refs.index.deletes[scope][start:]
-    ]
+        return 0
+    return sum(len(refs.index.deletes[scope]) - start for scope, start in refs.starts)
 
 
 @dataclass
@@ -344,7 +342,7 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
         return False
     if not has_equality_deletes(scan.table_metadata, scan.io, scan.snapshot_id):
         return False
-    return any(equality_deletes(task) is not None for task in plan_files(scan))
+    return any(equality_delete_count(task) > 0 for task in plan_files(scan))
 
 
 def key_fields(
