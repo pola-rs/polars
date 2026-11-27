@@ -340,9 +340,8 @@ It returns ``rewritten_data_files_count``, ``added_data_files_count``,
 ``rewritten_bytes_count``, ``failed_data_files_count`` and ``removed_delete_files_count``.
 The last two are always 0. If no group needs a rewrite, nothing is committed and the counts
 are 0. Concurrent appends do not conflict with a compaction. A concurrent change to a
-rewritten file, such as a delete, makes it fail. Iceberg v3 tables, tables with equality
-delete files, and position delete files that are not of one data file are not supported
-yet.
+rewritten file, such as a delete, makes it fail. Iceberg v3 tables, and position delete
+files that are not of one data file, are not supported yet.
 
 **Example:**
 
@@ -654,8 +653,8 @@ rows (copy-on-write), also on a merge-on-read table. Not supported yet:
 
 - Iceberg v3 tables.
 - Reading a data file that is not Parquet.
-- Reading a data file whose delete files cannot be applied, such as equality deletes or
-  position deletes that cover several data files.
+- Reading a data file whose delete files cannot be applied, such as position deletes that
+  cover several data files.
 
 If another writer commits first:
 
@@ -851,8 +850,8 @@ merged into.
 The data files holding a target row to update or delete are read in full and replaced,
 and the inserted rows are added, in one snapshot (copy-on-write). The source's keys select
 the files that are read. A merge that changes nothing commits nothing. Iceberg v3 tables,
-and files whose delete files cannot be read with them (such as equality deletes), are not
-supported yet.
+and files whose delete files cannot be read with them (such as position deletes that cover
+several data files), are not supported yet.
 
 If another writer commits first, ``MERGE`` retries when that writer's rows cannot match
 the source's keys. Otherwise it fails, unless the table's ``write.update.isolation-level``
@@ -1002,7 +1001,7 @@ branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
-equality deletes), are not supported yet.
+position deletes that cover several data files), are not supported yet.
 
 If another writer commits first, ``UPDATE`` retries when that writer's rows cannot match the
 condition. Otherwise it fails, unless the table's ``write.update.isolation-level`` is

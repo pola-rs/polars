@@ -2146,9 +2146,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                     );
                 }
 
-                // `(groups, files)`: per group the key columns (with field IDs), the name mapping
-                // of the key fields and the delete files with their data sequence numbers; per
-                // source index the data sequence number and the group indices.
+                // `(groups, files)`. Per group: the key columns (with field IDs), the name
+                // mapping of the key fields, and the delete files with their data sequence
+                // numbers. Per source index: the data sequence number and the group indices.
                 let mut equality_groups = vec![];
                 if parts.len() > 2 && !parts.get_item(2)?.is_none() {
                     type Group = (

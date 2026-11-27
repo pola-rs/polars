@@ -805,7 +805,7 @@ class IcebergScanResolver:
                     for f in keys
                     if f.field_id not in projected_ids
                 }
-                # Defaults are by field ID; the names only need to be distinct.
+                # Defaults are by field ID. The names only need to be distinct.
                 names = {f.name for f in projected_iceberg_schema.fields}
 
                 def unused_name(field_id: int) -> str:

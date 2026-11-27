@@ -193,7 +193,7 @@ def _scan_pyarrow_dataset_impl(
     if applies_equality_deletes(filtered):
         msg = (
             "iceberg: the table has equality deletes, which the PyIceberg reader "
-            "cannot apply; Polars' native reader applies them"
+            "cannot apply. Polars' native reader applies them."
         )
         raise NotImplementedError(msg)
 

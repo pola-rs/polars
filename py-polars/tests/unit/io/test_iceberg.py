@@ -12720,7 +12720,7 @@ def test_dml_iceberg_equality_deletes_delete(tmp_path: Path) -> None:
     tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
 
-    # Rewrites part of the file; the deleted row stays deleted.
+    # Rewrites part of the file. The deleted row stays deleted.
     pl.delete_iceberg(tbl, pl.col("v") == "c")
     tbl.refresh()
     assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, "a"), (4, "d")]
