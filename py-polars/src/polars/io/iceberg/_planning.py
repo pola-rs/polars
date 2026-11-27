@@ -1,0 +1,447 @@
+"""Scan planning that assigns equality delete files, on PyIceberg's manifest reading.
+
+PyIceberg's `plan_files()` refuses equality delete files. `plan_files` here plans the
+same tasks and attaches the equality deletes that apply to each data file.
+"""
+
+from __future__ import annotations
+
+import bisect
+import math
+from dataclasses import dataclass
+from itertools import chain
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Hashable, Sequence
+
+    import pyiceberg.table
+    from pyiceberg.manifest import DataFile
+    from pyiceberg.partitioning import PartitionSpec
+    from pyiceberg.table import FileScanTask
+
+
+@dataclass(frozen=True)
+class EqualityDelete:
+    """An equality delete file with its data sequence number and scope."""
+
+    file: DataFile
+    data_sequence_number: int
+    # `None` for a delete of every partition, else `(spec ID, partition key)`.
+    scope: Any
+
+
+class _EqualityIndex:
+    """The equality delete files of a scan, per scope by data sequence number."""
+
+    def __init__(self, by_scope: dict[Any, dict[str, EqualityDelete]]) -> None:
+        self.deletes = {
+            scope: sorted(deletes.values(), key=lambda d: d.data_sequence_number)
+            for scope, deletes in by_scope.items()
+        }
+        self.sequence_numbers = {
+            scope: [d.data_sequence_number for d in deletes]
+            for scope, deletes in self.deletes.items()
+        }
+
+    def start(self, scope: Any, sequence_number: int) -> int | None:
+        """The first delete of `scope` newer than `sequence_number`, if any."""
+        if scope not in self.deletes:
+            return None
+        start = bisect.bisect_right(self.sequence_numbers[scope], sequence_number)
+        return start if start < len(self.deletes[scope]) else None
+
+
+@dataclass(frozen=True)
+class _TaskEqualityDeletes:
+    data_sequence_number: int
+    index: _EqualityIndex
+    # `(scope, start)`: the deletes of `scope` from `start` apply.
+    starts: tuple[tuple[Any, int], ...]
+
+
+_EQUALITY_DELETES_ATTR = "_polars_equality_deletes"
+
+
+def equality_deletes(task: FileScanTask) -> tuple[int, list[EqualityDelete]] | None:
+    """The data sequence number of the task's data file and its equality deletes."""
+    refs: _TaskEqualityDeletes | None = getattr(task, _EQUALITY_DELETES_ATTR, None)
+    if refs is None:
+        return None
+    return refs.data_sequence_number, [
+        d for scope, start in refs.starts for d in refs.index.deletes[scope][start:]
+    ]
+
+
+@dataclass
+class EqualityGroup:
+    """Equality delete files with the same equality field IDs and scope."""
+
+    equality_ids: tuple[int, ...]
+    # Delete file path (normalized) -> data sequence number.
+    files: dict[str, int]
+
+
+def group_equality_deletes(
+    tasks: Sequence[FileScanTask],
+) -> tuple[list[EqualityGroup], dict[int, tuple[int, list[int]]]]:
+    """
+    The equality delete groups of `tasks`, and the groups of each task.
+
+    Per task index: its data sequence number and group indices. Only deletes that apply
+    to a task are checked and grouped, each once.
+    """
+    from pyiceberg.manifest import FileFormat
+
+    from polars.io.iceberg._utils import _normalize_windows_iceberg_file_uri
+
+    planned = [
+        (i, refs)
+        for i, task in enumerate(tasks)
+        if (refs := getattr(task, _EQUALITY_DELETES_ATTR, None)) is not None
+    ]
+    indexes = {id(refs.index): refs.index for _, refs in planned}
+    # (index, scope) -> the start offsets that tasks use.
+    starts: dict[tuple[int, Any], set[int]] = {}
+    for _, refs in planned:
+        for scope, start in refs.starts:
+            starts.setdefault((id(refs.index), scope), set()).add(start)
+
+    groups: list[EqualityGroup] = []
+    # Groups of different plans are not merged: their deletes may differ.
+    group_index: dict[tuple[int, tuple[int, ...], Any], int] = {}
+
+    def group_of(index_id: int, delete: EqualityDelete) -> int:
+        file = delete.file
+        if file.file_format != FileFormat.PARQUET:
+            msg = (
+                "iceberg: equality delete file format "
+                f"{getattr(file.file_format, 'value', file.file_format)} is not "
+                f"supported ({file.file_path})"
+            )
+            raise NotImplementedError(msg)
+        if not file.equality_ids:
+            msg = (
+                "iceberg: equality delete file without equality field IDs "
+                f"({file.file_path})"
+            )
+            raise ValueError(msg)
+        ids = tuple(sorted(set(file.equality_ids)))
+        group = group_index.setdefault((index_id, ids, delete.scope), len(groups))
+        if group == len(groups):
+            groups.append(EqualityGroup(ids, {}))
+        groups[group].files[_normalize_windows_iceberg_file_uri(file.file_path)] = (
+            delete.data_sequence_number
+        )
+        return group
+
+    # (index, scope, start) -> the groups of the deletes from `start` on.
+    groups_from: dict[tuple[int, Any, int], frozenset[int]] = {}
+    for (index_id, scope), scope_starts in starts.items():
+        deletes = indexes[index_id].deletes[scope]
+        wanted = sorted(scope_starts, reverse=True)
+        seen: set[int] = set()
+        for position in range(len(deletes) - 1, wanted[-1] - 1, -1):
+            seen.add(group_of(index_id, deletes[position]))
+            if position == wanted[0]:
+                groups_from[(index_id, scope, position)] = frozenset(seen)
+                wanted.pop(0)
+
+    per_task: dict[int, tuple[int, list[int]]] = {}
+    for i, refs in planned:
+        task_groups: set[int] = set()
+        for scope, start in refs.starts:
+            task_groups |= groups_from[(id(refs.index), scope, start)]
+        per_task[i] = (refs.data_sequence_number, sorted(task_groups))
+    return groups, per_task
+
+
+def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
+    """`scan.plan_files()`, with the equality delete files of each data file attached.
+
+    An equality delete applies to the data files with a smaller data sequence number in
+    its partition, or in every partition if its partition spec has no non-void field.
+    Scans without delete files, incremental append scans and server-side planned scans
+    are planned by PyIceberg.
+    """
+    from pyiceberg.manifest import DataFileContent, ManifestContent
+    from pyiceberg.table import DataScan
+
+    if not isinstance(scan, DataScan):
+        return list(scan.plan_files())  # type: ignore[arg-type]
+
+    catalog = getattr(scan, "catalog", None)
+    if catalog is not None and catalog.supports_server_side_planning():
+        # The server assigns the deletes. PyIceberg refuses equality deletes there.
+        try:
+            return list(scan.plan_files())  # type: ignore[arg-type]
+        except NotImplementedError as e:
+            try:
+                equality = has_equality_deletes(
+                    scan.table_metadata, scan.io, scan.snapshot_id
+                )
+            except Exception:
+                raise e from None
+            if equality:
+                msg = (
+                    "iceberg: equality deletes are not supported with server-side scan "
+                    "planning"
+                )
+                raise NotImplementedError(msg) from e
+            raise
+
+    snapshot = scan.snapshot()
+    if snapshot is None:
+        return []
+    manifests = snapshot.manifests(scan.io)
+    if all(m.content != ManifestContent.DELETES for m in manifests):
+        return list(scan.plan_files())  # type: ignore[arg-type]
+
+    from pyiceberg.table import FileScanTask, ManifestGroupPlanner
+    from pyiceberg.table.delete_file_index import DeleteFileIndex
+
+    class Planner(ManifestGroupPlanner):  # type: ignore[misc]
+        metrics_evaluator_built = False
+
+        # The statistics of an equality delete file's columns do not bound the rows it
+        # deletes: such entries are not pruned by the filter's metrics.
+        def _build_metrics_evaluator(self) -> Callable[[DataFile], bool]:
+            self.metrics_evaluator_built = True
+            evaluator = super()._build_metrics_evaluator()
+            return lambda file: (
+                file.content == DataFileContent.EQUALITY_DELETES or evaluator(file)
+            )
+
+    planner = Planner(
+        table_metadata=scan.table_metadata,
+        io=scan.io,
+        row_filter=scan.row_filter,
+        case_sensitive=scan.case_sensitive,
+        options=scan.options,
+    )
+    entries = list(chain.from_iterable(planner.plan_manifest_entries(manifests)))
+    if not planner.metrics_evaluator_built:
+        # A PyIceberg version that does not call the override.
+        if has_equality_deletes(scan.table_metadata, scan.io, scan.snapshot_id):
+            msg = (
+                "iceberg: equality deletes are not supported with this PyIceberg "
+                "version"
+            )
+            raise NotImplementedError(msg)
+        return list(scan.plan_files())  # type: ignore[arg-type]
+
+    specs = scan.table_metadata.specs()
+    data_entries = []
+    position_index = DeleteFileIndex()
+    by_scope: dict[Any, dict[str, EqualityDelete]] = {}
+
+    for entry in entries:
+        file = entry.data_file
+        if file.content == DataFileContent.DATA:
+            data_entries.append(entry)
+        elif file.content == DataFileContent.POSITION_DELETES:
+            position_index.add_delete_file(entry, partition_key=file.partition)
+        elif file.content == DataFileContent.EQUALITY_DELETES:
+            if file.record_count == 0:
+                continue
+            if entry.sequence_number is None:
+                msg = (
+                    f"iceberg: equality delete file '{file.file_path}' has no data "
+                    "sequence number"
+                )
+                raise NotImplementedError(msg)
+            scope = _scope(specs[file.spec_id], file)
+            # A delete file listed in several manifests applies once.
+            by_scope.setdefault(scope, {})[file.file_path] = EqualityDelete(
+                file, entry.sequence_number, scope
+            )
+        else:
+            msg = (
+                f"iceberg: unknown data file content {file.content} ({file.file_path})"
+            )
+            raise ValueError(msg)
+
+    index = _EqualityIndex(by_scope)
+    tasks = []
+    for entry in data_entries:
+        file = entry.data_file
+        sequence_number = entry.sequence_number
+        task = FileScanTask(
+            file,
+            delete_files=position_index.for_data_file(
+                sequence_number if sequence_number is not None else 0,
+                file,
+                partition_key=file.partition,
+            ),
+        )
+
+        if by_scope:
+            if sequence_number is None:
+                msg = (
+                    f"iceberg: data file '{file.file_path}' has no data sequence number"
+                )
+                raise NotImplementedError(msg)
+            starts = tuple(
+                (scope, start)
+                for scope in (None, (file.spec_id, _partition_key(file.partition)))
+                if (start := index.start(scope, sequence_number)) is not None
+            )
+            # PyIceberg 0.12 decodes double partition values as float32, so a
+            # partition with a floating-point value is not matched exactly.
+            partition: Any = file.partition
+            if any(scope is not None for scope, _ in starts) and any(
+                isinstance(v, float) for v in partition
+            ):
+                msg = (
+                    "iceberg: equality deletes of a partition with a floating-point "
+                    f"value are not supported ({file.file_path})"
+                )
+                raise NotImplementedError(msg)
+            if starts:
+                setattr(
+                    task,
+                    _EQUALITY_DELETES_ATTR,
+                    _TaskEqualityDeletes(sequence_number, index, starts),
+                )
+
+        tasks.append(task)
+
+    return tasks
+
+
+def _scope(spec: PartitionSpec, file: DataFile) -> Any:
+    from pyiceberg.transforms import VoidTransform
+
+    if all(isinstance(f.transform, VoidTransform) for f in spec.fields):
+        return None
+    return (spec.spec_id, _partition_key(file.partition))
+
+
+def _partition_key(partition: Any) -> Hashable:
+    # NaNs equal each other, so that deletes of a NaN partition find its files.
+    return tuple(
+        ("NaN",) if isinstance(v, float) and math.isnan(v) else v for v in partition
+    )
+
+
+def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
+    """Whether an equality delete applies to a file of `scan`.
+
+    Server-side planned scans are not checked: PyIceberg refuses equality deletes there.
+    """
+    from pyiceberg.manifest import ManifestContent
+    from pyiceberg.table import DataScan
+
+    if not isinstance(scan, DataScan):
+        return False
+    catalog = getattr(scan, "catalog", None)
+    if catalog is not None and catalog.supports_server_side_planning():
+        return False
+    snapshot = scan.snapshot()
+    if snapshot is None or all(
+        m.content != ManifestContent.DELETES for m in snapshot.manifests(scan.io)
+    ):
+        return False
+    if not has_equality_deletes(scan.table_metadata, scan.io, scan.snapshot_id):
+        return False
+    return any(equality_deletes(task) is not None for task in plan_files(scan))
+
+
+def key_fields(
+    table: pyiceberg.table.Table,
+    scan_schema: pyiceberg.schema.Schema,
+    equality_ids: Sequence[int],
+) -> list[Any]:
+    """The key fields of equality deletes on `equality_ids`, in field ID order.
+
+    A key in the scanned schema has its type there. A key dropped since takes the widest
+    type it had. Keys must be top-level primitive fields, not floating point.
+    """
+    from pyiceberg.types import DoubleType, FloatType, NestedField
+
+    schemas = list(table.schemas().values())
+    out = []
+    for field_id in sorted(set(equality_ids)):
+        field = next((f for f in scan_schema.fields if f.field_id == field_id), None)
+        if field is None:
+            fields = [f for s in schemas for f in s.fields if f.field_id == field_id]
+            if not fields:
+                msg = (
+                    f"iceberg: equality delete key field {field_id} is not a top-level "
+                    "column of the table"
+                )
+                raise NotImplementedError(msg)
+            field = fields[-1]
+            field_type = _widest_type(field_id, [f.field_type for f in fields])
+        else:
+            field_type = field.field_type
+
+        if not field_type.is_primitive or isinstance(
+            field_type, (FloatType, DoubleType)
+        ):
+            msg = (
+                f"iceberg: equality delete key '{field.name}' of type {field_type} is "
+                "not supported"
+            )
+            raise NotImplementedError(msg)
+
+        out.append(
+            NestedField(
+                field_id=field_id,
+                name=field.name,
+                field_type=field_type,
+                required=False,
+                initial_default=field.initial_default,
+            )
+        )
+    return out
+
+
+def _widest_type(field_id: int, types: list[Any]) -> Any:
+    from pyiceberg.types import DecimalType, IntegerType, LongType, UnknownType
+
+    # `unknown` is promoted to any primitive type.
+    known = [t for t in types if not isinstance(t, UnknownType)] or types
+    if all(t == known[0] for t in known):
+        return known[0]
+    if all(isinstance(t, (IntegerType, LongType)) for t in known):
+        return LongType()
+    if (
+        all(isinstance(t, DecimalType) for t in known)
+        and len({t.scale for t in known}) == 1
+    ):
+        return max(known, key=lambda t: t.precision)
+    msg = (
+        f"iceberg: equality delete key field {field_id} has types "
+        f"{', '.join(map(str, types))}"
+    )
+    raise NotImplementedError(msg)
+
+
+def has_equality_deletes(
+    table: pyiceberg.table.Table | pyiceberg.table.metadata.TableMetadata,
+    io: Any = None,
+    snapshot_id: int | None = None,
+) -> bool:
+    """Whether the snapshot (default: current) has a live equality delete file."""
+    from pyiceberg.manifest import DataFileContent, ManifestContent
+    from pyiceberg.table import Table
+
+    if isinstance(table, Table):
+        metadata, io = table.metadata, table.io
+    else:
+        metadata = table
+
+    snapshot = (
+        metadata.current_snapshot()
+        if snapshot_id is None
+        else metadata.snapshot_by_id(snapshot_id)
+    )
+    if snapshot is None:
+        return False
+    return any(
+        entry.data_file.content == DataFileContent.EQUALITY_DELETES
+        for manifest in snapshot.manifests(io)
+        if manifest.content == ManifestContent.DELETES
+        for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
+    )

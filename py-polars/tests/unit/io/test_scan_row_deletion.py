@@ -581,7 +581,7 @@ def _scan_with_equality_deletes(
 
     return pl.scan_parquet(
         sources,
-        schema=pl.from_arrow(table_schema.empty_table()).schema,
+        schema=pl.DataFrame(table_schema.empty_table()).schema,
         cast_options=ScanCastOptions._default_iceberg(),
         missing_columns="insert",
         extra_columns="ignore",

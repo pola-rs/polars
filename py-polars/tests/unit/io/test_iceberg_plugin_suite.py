@@ -52,6 +52,29 @@ test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
     raises=FileNotFoundError,
 )
 
+# The plugin's `iceberg.v1` contract refuses equality deletes. Refusal tests match their
+# own message, so they fail on the plugin's message instead.
+_EQUALITY_REFUSAL_TESTS = {
+    "test_scan_iceberg_equality_deletes_float_key",
+    "test_scan_iceberg_equality_deletes_nan_partition",
+    "test_scan_iceberg_equality_deletes_nested_float_partition",
+    "test_scan_iceberg_equality_deletes_nested_key",
+    "test_scan_iceberg_equality_deletes_other_file_format",
+    "test_scan_iceberg_equality_deletes_planner_override_not_called",
+    "test_scan_iceberg_equality_deletes_reader_fallback",
+    "test_scan_iceberg_equality_deletes_without_sequence_number",
+}
+for _name in [
+    n for n in list(globals()) if n.startswith("test_scan_iceberg_equality_")
+]:
+    globals()[_name] = _xfail_copy(
+        globals()[_name],
+        "the plugin refuses equality deletes",
+        raises=AssertionError
+        if _name in _EQUALITY_REFUSAL_TESTS
+        else NotImplementedError,
+    )
+
 _in_engine_call = threading.local()
 _to_dataset_scan = iceberg_dataset.IcebergScanResolver.to_dataset_scan
 
