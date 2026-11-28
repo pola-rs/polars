@@ -1,11 +1,11 @@
+use std::cmp::Ordering;
+
 use chrono::Duration as ChronoDuration;
 use num_traits::ToPrimitive;
-use polars_arrow::array::{Array, ArrayRef, PrimitiveArray};
+use polars_arrow::array::{PrimitiveArray, Splitable};
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
-use polars_arrow::temporal_conversions::{
-    MICROSECONDS, MILLISECONDS, NANOSECONDS, NANOSECONDS_IN_DAY,
-};
+use polars_arrow::temporal_conversions::{NANOSECONDS, NANOSECONDS_IN_DAY};
 use polars_compute::min_max::MinMaxKernel;
 use polars_utils::broadcast::broadcast_len;
 
@@ -94,15 +94,15 @@ impl DurationChunked {
 }
 
 /// Nanoseconds in each (weeks, days, hours, minutes, seconds, milliseconds,
-/// microseconds, nanoseconds) input of [`impl_duration`].
-const COMPONENT_NANOSECONDS: [i64; 8] = [
+/// microseconds, nanoseconds) component of [`impl_duration`].
+const COMPONENT_NS: [i64; 8] = [
     7 * NANOSECONDS_IN_DAY,
     NANOSECONDS_IN_DAY,
     3_600 * NANOSECONDS,
     60 * NANOSECONDS,
     NANOSECONDS,
-    NANOSECONDS / MILLISECONDS,
-    NANOSECONDS / MICROSECONDS,
+    TimeUnit::Milliseconds.nanoseconds(),
+    TimeUnit::Microseconds.nanoseconds(),
     1,
 ];
 
@@ -116,6 +116,7 @@ pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> 
     );
     let name = s[0].name().clone();
     let dtype = Duration(time_unit);
+    let unit_ns = time_unit.nanoseconds();
     // (an empty input only broadcasts against scalars)
     let len = broadcast_len(s.iter())?;
     if len == 0 {
@@ -128,24 +129,26 @@ pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> 
         return Ok(Column::full_null(name, len, &dtype));
     }
 
-    // The inputs other than zero scalars, with the nanoseconds in each of their units
+    // The inputs other than zero scalars, with their units
     let is_zero = |c: &Column| is_scalar(c) && c.get(0).is_ok_and(|v| v.extract() == Some(0.0));
     let (ints, floats): (Vec<_>, Vec<_>) = s
         .iter()
-        .zip(COMPONENT_NANOSECONDS)
+        .zip(COMPONENT_NS)
         .filter(|(c, _)| !is_zero(c))
         .partition(|(c, _)| c.dtype().is_integer());
 
     // Floats are rescaled to `time_unit` (dividing exactly, unlike `Column / f64`) and summed
-    let unit = time_unit.nanoseconds();
     let mut float_sum = None;
-    for (c, ns) in floats {
+    for (c, component_ns) in floats {
         let c = c.cast(&DataType::Float64)?;
         let c = c.as_materialized_series_maintain_scalar().f64()?.clone();
-        let term = match ns.cmp(&unit) {
-            std::cmp::Ordering::Equal => c,
-            std::cmp::Ordering::Greater => &c * (ns / unit) as f64,
-            std::cmp::Ordering::Less => c.apply_values(|v| v / (unit / ns) as f64),
+        let term = match component_ns.cmp(&unit_ns) {
+            Ordering::Equal => c,
+            Ordering::Greater => &c * (component_ns / unit_ns) as f64,
+            Ordering::Less => {
+                let divisor = (unit_ns / component_ns) as f64;
+                c.apply_values(|v| v / divisor)
+            },
         };
         float_sum = Some(match float_sum {
             Some(sum) => &sum + &term,
@@ -154,154 +157,139 @@ pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> 
     }
 
     // Integers are summed exactly and truncated to `time_unit` before floats are added.
-    let int_len = if ints.iter().all(|(c, _)| is_scalar(c)) {
-        1
-    } else {
-        len
-    };
-    let total = match (ints.is_empty(), float_sum) {
-        (false, float_sum) => integer_sum(&ints, unit, int_len, float_sum.as_ref())?,
-        (true, Some(sum)) => sum.into_column(),
-        (true, None) => Column::new_scalar(name.clone(), 0i64.into(), len),
+    let total = match (ints.as_slice(), float_sum) {
+        ([], Some(sum)) => sum.into_column(),
+        ([], None) => Column::new_scalar(name.clone(), 0i64.into(), len),
+        (ints, float_sum) => {
+            let int_len = if ints.iter().all(|(c, _)| is_scalar(c)) {
+                1
+            } else {
+                len
+            };
+            integer_sum(ints, unit_ns, int_len, float_sum.as_ref())?
+        },
     };
     let mut duration = total.cast(&dtype)?;
     duration.broadcast_in_place_to(len)?;
     Ok(duration.with_name(name))
 }
 
-/// The exact sum of integer `terms` in their finest unit, truncated to `unit` nanoseconds
-/// before adding `floats`; null where the final duration does not fit.
+/// The exact sum of the integer `terms` in the finest unit that they need (so that rescaling
+/// them only multiplies), truncated to `time_unit` before adding `floats`; null where the final
+/// duration does not fit.
 fn integer_sum(
     terms: &[(&Column, i64)],
-    unit: i64,
+    unit_ns: i64,
     len: usize,
     floats: Option<&Float64Chunked>,
 ) -> PolarsResult<Column> {
-    // Compute scalar integer inputs once, then broadcast over the float column.
-    if len == 1
-        && let Some(floats) = floats
-    {
-        let mut ns = 0i128;
-        for &(c, scale) in terms {
+    // Sum scalar integers once, then broadcast over the float column if present.
+    if len == 1 {
+        let mut total_ns = 0i128;
+        for &(c, component_ns) in terms {
             let c = c.strict_cast(&DataType::Int64)?;
-            ns += c.get(0)?.extract::<i64>().unwrap() as i128 * scale as i128;
+            total_ns += c.get(0)?.extract::<i64>().unwrap() as i128 * component_ns as i128;
         }
-        let q = ns / unit as i128;
+        let q = total_ns / unit_ns as i128;
+        let Some(f) = floats else {
+            let scalar = Scalar::new(DataType::Int64, i64::try_from(q).ok().into());
+            return Ok(scalar.into_column(PlSmallStr::EMPTY));
+        };
         if q as f64 as i128 == q {
             // (the non-strict cast nulls totals that do not fit, as `add_float` does)
-            return (floats + q as f64).into_column().cast(&DataType::Int64);
+            return (f + q as f64).into_column().cast(&DataType::Int64);
         }
-        let out: Int64Chunked = unary_elementwise(floats, |f| add_float(q, f?));
+        let out: Int64Chunked = unary_elementwise(f, |value| add_float(q, value?));
         return Ok(out.into_column());
     }
-    let sum_unit = terms.iter().map(|(_, ns)| *ns).fold(unit, i64::min);
-    let k = unit / sum_unit;
 
-    // (a lone unscaled input needs no arithmetic; a scalar stays a single value)
-    if let &[(c, ns)] = terms
-        && ns == sum_unit
+    let finest_ns = terms
+        .iter()
+        .map(|(_, component_ns)| *component_ns)
+        .fold(unit_ns, Ord::min);
+    let k = unit_ns / finest_ns;
+    // (a lone unscaled input needs no arithmetic)
+    if let &[(c, component_ns)] = terms
+        && component_ns == finest_ns
     {
-        let c = c.strict_cast(&DataType::Int64)?;
-        let c = c.as_materialized_series_maintain_scalar().into_column();
-        return finish_integer_sum(c, k, floats);
+        return finish_integer_sum(c.strict_cast(&DataType::Int64)?, k, floats);
     }
 
     let cast_terms: Vec<_> = terms
         .iter()
-        .map(|&(c, ns)| {
+        .map(|&(c, component_ns)| {
             let c = c.strict_cast(&DataType::Int64)?;
             Ok((
                 c.as_materialized_series_maintain_scalar().i64()?.clone(),
-                ns,
+                component_ns / finest_ns,
             ))
         })
         .collect::<PolarsResult<_>>()?;
-    // Walk every input's chunk boundary. Arrow slices share their buffers, so the
-    // overflow fallback only materializes the span where it is needed.
-    let mut cursors: Vec<_> = cast_terms
+    // Sum chunk by chunk (so the overflow fallback only covers the chunks that need it), split at
+    // every input's chunk boundaries, so that slicing the inputs to them never copies
+    let mut bounds: Vec<usize> = cast_terms
         .iter()
-        .map(|(c, _)| ChunkCursor::new(c.chunks(), c.len() == 1))
+        .map(|(c, _)| (c.len(), c.chunk_lengths()))
+        .chain(floats.map(|f| (f.len(), f.chunk_lengths())))
+        .filter(|(n, _)| *n == len)
+        .flat_map(|(_, lengths)| {
+            lengths.scan(0, |end, n| {
+                *end += n;
+                Some(*end)
+            })
+        })
+        .chain([0])
         .collect();
-    let mut float_cursor = floats.map(|f| ChunkCursor::new(f.chunks(), f.len() == 1));
-    let mut remaining = len;
+    bounds.sort_unstable();
+    bounds.dedup();
+    let lengths: Vec<_> = bounds.windows(2).map(|w| w[1] - w[0]).collect();
+    let mut term_chunks: Vec<_> = cast_terms
+        .iter()
+        .map(|(c, m)| (split_chunks(c, &lengths).into_iter(), *m))
+        .collect();
+    let mut float_chunks = floats.map(|f| split_chunks(f, &lengths).into_iter());
     let mut out: Option<Column> = None;
-    while remaining > 0 {
-        let mut span_len = cursors
+    for &chunk_len in &lengths {
+        let arrays: Vec<_> = term_chunks
             .iter_mut()
-            .map(ChunkCursor::remaining)
-            .min()
-            .unwrap()
-            .min(remaining);
-        if let Some(cursor) = &mut float_cursor {
-            span_len = span_len.min(cursor.remaining());
-        }
-
-        let arrays: Vec<(PrimitiveArray<i64>, i64)> = cursors
-            .iter_mut()
-            .zip(&cast_terms)
-            .map(|(cursor, (_, ns))| (cursor.take(span_len), ns / sum_unit))
+            .map(|(chunks, m)| (chunks.next().unwrap(), *m))
             .collect();
-        let sliced_floats = float_cursor.as_mut().map(|cursor| {
-            Float64Chunked::from_chunk_iter(PlSmallStr::EMPTY, [cursor.take(span_len)])
-        });
-        let part = integer_sum_chunk(&arrays, span_len, k, sliced_floats.as_ref())?;
-        if span_len == len {
-            return Ok(part);
-        }
+        let floats = float_chunks
+            .as_mut()
+            .map(|chunks| Float64Chunked::with_chunk(PlSmallStr::EMPTY, chunks.next().unwrap()));
+        let part = integer_sum_chunk(&arrays, chunk_len, k, floats.as_ref())?;
         match &mut out {
             Some(out) => {
                 out.append_owned(part)?;
             },
             None => out = Some(part),
         }
-        remaining -= span_len;
     }
     Ok(out.unwrap())
 }
 
-/// A cursor over the zero-copy slices of one input's Arrow chunks.
-struct ChunkCursor<'a> {
-    chunks: &'a [ArrayRef],
-    index: usize,
-    offset: usize,
-    scalar: bool,
-}
-
-impl<'a> ChunkCursor<'a> {
-    fn new(chunks: &'a [ArrayRef], scalar: bool) -> Self {
-        Self {
-            chunks,
-            index: 0,
-            offset: 0,
-            scalar,
-        }
+/// The arrays of `ca` split into the chunk `lengths` (which split at each of its own chunk
+/// boundaries, so nothing is copied); a single value is repeated, to be broadcast.
+fn split_chunks<T: PolarsNumericType>(
+    ca: &ChunkedArray<T>,
+    lengths: &[usize],
+) -> Vec<PrimitiveArray<T::Native>> {
+    if ca.len() == 1 {
+        return vec![ca.rechunk().downcast_as_array().clone(); lengths.len()];
     }
-
-    fn remaining(&mut self) -> usize {
-        while self.chunks[self.index].len() == self.offset {
-            self.index += 1;
-            self.offset = 0;
-        }
-        if self.scalar {
-            usize::MAX
-        } else {
-            self.chunks[self.index].len() - self.offset
-        }
-    }
-
-    fn take<A: Array + Clone>(&mut self, len: usize) -> A {
-        self.remaining();
-        let mut arr = self.chunks[self.index]
-            .as_any()
-            .downcast_ref::<A>()
-            .unwrap()
-            .clone();
-        if !self.scalar {
-            arr.slice(self.offset, len);
-            self.offset += len;
-        }
-        arr
-    }
+    let mut chunks = ca.downcast_iter().cloned();
+    let mut rest = chunks.next().unwrap();
+    lengths
+        .iter()
+        .map(|&n| {
+            while rest.is_empty() {
+                rest = chunks.next().unwrap();
+            }
+            let (chunk, tail) = rest.split_at(n);
+            rest = tail;
+            chunk
+        })
+        .collect()
 }
 
 /// Sum a contiguous span of integer input arrays, with a row-local i128 fallback.
@@ -311,18 +299,16 @@ fn integer_sum_chunk(
     k: i64,
     floats: Option<&Float64Chunked>,
 ) -> PolarsResult<Column> {
-    let mut validity = None;
-    for (arr, _) in arrays {
-        if arr.len() == len {
-            validity = combine_validities_and(validity.as_ref(), arr.validity());
-        }
-    }
-
     // Sum in i64, flagging overflow (in any slot, including null ones); bounds-check the
     // multiplications, as `overflowing_mul` does not vectorise
+    let mut validity = None;
     let mut sum = None;
     let mut overflow = false;
     for (arr, m) in arrays {
+        if arr.len() == len {
+            validity = combine_validities_and(validity.as_ref(), arr.validity());
+        }
+
         // (NEON and AVX2 have no 64-bit vector multiply, so unscaled terms skip it)
         let (m, max, min) = (*m, i64::MAX / m, i64::MIN / m);
         overflow |= if m == 1 {
@@ -341,7 +327,16 @@ fn integer_sum_chunk(
             (lo + min as i128 * *m as i128, hi + max as i128 * *m as i128)
         });
         if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
-            return Ok(exact_integer_sum(arrays, validity, len, k, floats));
+            // Most rows fit i64 even when a few wide rows require i128.
+            let divide = |v: i128| match i64::try_from(v) {
+                Ok(v) => (v / k) as i128,
+                Err(_) => v / k as i128,
+            };
+            return Ok(if k == 1 {
+                exact_integer_sum(arrays, validity, len, floats, |v| v)
+            } else {
+                exact_integer_sum(arrays, validity, len, floats, divide)
+            });
         }
     }
     let sum = Int64Chunked::from_vec_validity(PlSmallStr::EMPTY, sum.unwrap(), validity);
@@ -376,8 +371,8 @@ fn exact_integer_sum(
     arrays: &[(PrimitiveArray<i64>, i64)],
     validity: Option<Bitmap>,
     len: usize,
-    k: i64,
     floats: Option<&Float64Chunked>,
+    truncate: impl Fn(i128) -> i128,
 ) -> Column {
     let sum = |i: usize| -> i128 {
         let value = |arr: &PrimitiveArray<i64>| arr.value(i.min(arr.len() - 1)) as i128;
@@ -390,7 +385,7 @@ fn exact_integer_sum(
             if !is_valid(i) {
                 return None;
             }
-            let v = sum(i) / k as i128;
+            let v = truncate(sum(i));
             match &floats {
                 Some(f) => add_float(v, f.get(i.min(f.len() - 1))?),
                 None => i64::try_from(v).ok(),

@@ -342,18 +342,14 @@ impl DurationArgs {
         let to_column = |e: &Expr| {
             let Expr::Literal(lv) = e else { return None };
             let av = lv.to_any_value()?;
-            let av = if av.is_integer() {
-                AnyValue::Int64(av.extract()?)
+            let scalar = if av.is_integer() {
+                Scalar::from(av.extract::<i64>()?)
             } else if av.is_float() {
-                AnyValue::Float64(av.extract()?)
+                Scalar::from(av.extract::<f64>()?)
             } else {
                 return None;
             };
-            Some(Column::new_scalar(
-                PlSmallStr::EMPTY,
-                Scalar::new(av.dtype(), av),
-                1,
-            ))
+            Some(scalar.into_column(PlSmallStr::EMPTY))
         };
 
         let inputs = input.iter().map(to_column).collect::<Option<Vec<_>>>()?;
