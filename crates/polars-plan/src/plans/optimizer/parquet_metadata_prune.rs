@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[cfg(feature = "parquet")]
 use polars_io::parquet::metadata::FileMetadataRef;
 #[cfg(feature = "parquet")]
-use polars_utils::aliases::PlHashMap;
+use polars_utils::aliases::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 #[cfg(feature = "parquet")]
 use polars_utils::pl_str::PlSmallStr;
@@ -65,7 +65,7 @@ pub(super) fn prune_parquet_metadata(
             continue;
         };
 
-        // Extra columns must stay visible to be raised on.
+        // Mapped scans with extra_columns='raise' need the full schema.
         if unified_scan_args.column_mapping.is_some()
             && unified_scan_args.extra_columns_policy != ExtraColumnsPolicy::Ignore
         {
@@ -92,11 +92,11 @@ pub(super) fn prune_parquet_metadata(
         let field_ids = match &unified_scan_args.column_mapping {
             None => None,
             Some(ColumnMapping::Iceberg { schema, .. }) => {
-                let name_to_id: PlHashMap<&str, i32> = schema
-                    .values()
-                    .filter_map(|c| Some((c.name.as_str(), i32::try_from(c.physical_id).ok()?)))
+                let name_to_id: PlIndexMap<&str, u32> = schema
+                    .iter()
+                    .map(|(id, c)| (c.name.as_str(), *id))
                     .collect();
-                let resolve = |names: &[PlSmallStr]| -> Vec<i32> {
+                let resolve = |names: &[PlSmallStr]| -> PlIndexSet<u32> {
                     names
                         .iter()
                         .filter_map(|n| name_to_id.get(n.as_str()).copied())
@@ -111,8 +111,8 @@ pub(super) fn prune_parquet_metadata(
         // The wire form just stays larger for this entry. Swap-only-if-smaller
         // (leaf count) avoids allocating a new inner Arc when nothing changed.
         let prune_one = |m: &FileMetadataRef| -> FileMetadataRef {
-            let (keep, predicate_names) = match &field_ids {
-                None => (projection.to_vec(), predicate_cols.clone()),
+            let pruned = match &field_ids {
+                None => m.pruned(&projection, &predicate_cols),
                 Some((keep_ids, predicate_ids)) => {
                     // No field IDs (e.g. `add_files`): leave unpruned.
                     let Some(keep) = names_for_field_ids(&m.schema_descr, keep_ids) else {
@@ -120,11 +120,11 @@ pub(super) fn prune_parquet_metadata(
                     };
                     let predicate_names =
                         names_for_field_ids(&m.schema_descr, predicate_ids).unwrap_or_default();
-                    (keep, predicate_names)
+                    m.pruned(&keep, &predicate_names)
                 },
             };
 
-            m.pruned(&keep, &predicate_names)
+            pruned
                 .ok()
                 .filter(|p| p.schema_descr.columns().len() < m.schema_descr.columns().len())
                 .map(Arc::new)
@@ -135,26 +135,20 @@ pub(super) fn prune_parquet_metadata(
     }
 }
 
-/// Resolves field IDs to this file's top-level column names. `None` unless every top-level
-/// field has a field ID.
+/// Top-level column names of `ids`. `None` if a top-level field has no field ID.
 #[cfg(feature = "parquet")]
 fn names_for_field_ids(
     schema_descr: &polars_parquet::parquet::metadata::SchemaDescriptor,
-    ids: &[i32],
+    ids: &PlIndexSet<u32>,
 ) -> Option<Vec<PlSmallStr>> {
-    let id_to_name: PlHashMap<i32, &PlSmallStr> = schema_descr
-        .fields()
-        .iter()
-        .map(|f| {
-            let info = f.get_field_info();
-            Some((info.id?, &info.name))
-        })
-        .collect::<Option<_>>()?;
-    Some(
-        ids.iter()
-            .filter_map(|id| id_to_name.get(id).map(|n| (*n).clone()))
-            .collect(),
-    )
+    let mut out = vec![];
+    for f in schema_descr.fields() {
+        let info = f.get_field_info();
+        if u32::try_from(info.id?).is_ok_and(|id| ids.contains(&id)) {
+            out.push(info.name.clone());
+        }
+    }
+    Some(out)
 }
 
 #[cfg(all(test, feature = "parquet"))]
@@ -162,6 +156,7 @@ mod tests {
     use polars_parquet::parquet::metadata::SchemaDescriptor;
     use polars_parquet::parquet::schema::Repetition;
     use polars_parquet::parquet::schema::types::{ParquetType, PhysicalType};
+    use polars_utils::aliases::PlIndexSet;
 
     use super::names_for_field_ids;
 
@@ -177,30 +172,32 @@ mod tests {
         .unwrap()
     }
 
-    fn schema(ids: [Option<i32>; 3]) -> SchemaDescriptor {
+    fn schema(ids: &[Option<i32>]) -> SchemaDescriptor {
         let fields = ["a", "b", "c"]
             .into_iter()
             .zip(ids)
-            .map(|(n, id)| leaf(n, id))
+            .map(|(n, id)| leaf(n, *id))
             .collect();
         SchemaDescriptor::new("root".into(), fields)
     }
 
+    fn ids(ids: &[u32]) -> PlIndexSet<u32> {
+        ids.iter().copied().collect()
+    }
+
     #[test]
     fn test_names_for_field_ids() {
-        let s = schema([Some(1), Some(2), Some(3)]);
-        assert_eq!(names_for_field_ids(&s, &[3, 1]).unwrap(), ["c", "a"]);
+        let s = schema(&[Some(1), Some(2), Some(3)]);
+        assert_eq!(names_for_field_ids(&s, &ids(&[3, 1])).unwrap(), ["a", "c"]);
         // IDs not in the file are dropped.
-        assert_eq!(names_for_field_ids(&s, &[1, 4]).unwrap(), ["a"]);
+        assert_eq!(names_for_field_ids(&s, &ids(&[1, 4])).unwrap(), ["a"]);
     }
 
     #[test]
     fn test_names_for_field_ids_missing_ids() {
-        assert_eq!(names_for_field_ids(&schema([None; 3]), &[1]), None);
-        assert_eq!(
-            names_for_field_ids(&schema([Some(1), None, Some(3)]), &[1]),
-            None
-        );
+        assert_eq!(names_for_field_ids(&schema(&[None; 3]), &ids(&[1])), None);
+        let s = schema(&[Some(1), None, Some(3)]);
+        assert_eq!(names_for_field_ids(&s, &ids(&[1])), None);
     }
 }
 
