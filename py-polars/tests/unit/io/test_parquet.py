@@ -2563,6 +2563,38 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     )
 
 
+@pytest.mark.parametrize("keep_per_mille", [1, 300, 500, 900, 999])
+def test_prefilter_dictionary_columns(keep_per_mille: int, tmp_path: Path) -> None:
+    # Dictionary pages under sparse and dense masks, with and without nulls.
+    n = 5000
+    df = pl.DataFrame(
+        {
+            "idx": range(n),
+            "i8": [i % 7 for i in range(n)],
+            "i64": [None if i % 11 == 3 else i % 13 for i in range(n)],
+            "f64": [i % 5 / 2 for i in range(n)],
+            "s": [None if i % 9 == 4 else f"v{i % 17}" for i in range(n)],
+        },
+        schema_overrides={"i8": pl.Int8},
+    )
+    path = tmp_path / "dict.parquet"
+    pq.write_table(
+        df.to_arrow(),
+        path,
+        data_page_size=512,
+        write_batch_size=64,
+        row_group_size=2000,
+        use_dictionary=True,
+    )
+    predicate = (pl.col("idx") * 7919) % 1000 < keep_per_mille
+    assert_frame_equal(
+        pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
+        .filter(predicate)
+        .collect(),
+        df.filter(predicate),
+    )
+
+
 @pytest.mark.slow
 @given(
     df=dataframes(

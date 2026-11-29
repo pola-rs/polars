@@ -114,7 +114,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                 (current_validity, validity) =
                     unsafe { validity.split_at_unchecked(num_chunk_values) };
 
-                let mut iter = |mut f: u64, mut v: u64| {
+                let mut iter = |mut f: u64, mut v: u64, len: usize| {
                     // Skip chunk if we don't any values from here.
                     if f == 0 {
                         skip_values += v.count_ones() as usize;
@@ -156,6 +156,24 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                     let mut num_written = 0;
                     let target_ptr = unsafe { target.as_mut_ptr().add(target.len()) };
 
+                    if f.count_ones() as usize * 2 > len {
+                        // SAFETY: the indices are verified as below. A word whose last row is not
+                        // kept has a kept row after it (trailing filtered rows are trimmed above),
+                        // for which `target` has room.
+                        num_written = unsafe {
+                            write_kept_dense(
+                                values_buffer,
+                                values_offset,
+                                len,
+                                f,
+                                v,
+                                &dict,
+                                target_ptr,
+                            )
+                        };
+                        f = 0;
+                    }
+
                     while f != 0 {
                         let offset = f.trailing_zeros();
 
@@ -195,7 +213,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                 let mut v_iter = current_validity.fast_iter_u56();
 
                 for (f, v) in f_iter.by_ref().zip(v_iter.by_ref()) {
-                    iter(f, v)?;
+                    iter(f, v, 56)?;
                 }
 
                 let (f, fl) = f_iter.remainder();
@@ -203,7 +221,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
 
                 assert_eq!(fl, vl);
 
-                iter(f, v)?;
+                iter(f, v, fl)?;
             },
         }
     }
@@ -215,6 +233,37 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
     target.resize(end_length, B::zeroed());
 
     Ok(())
+}
+
+/// Writes a value for each of the `len` rows from `offset` that `mask` keeps to `out`, and returns
+/// how many: every row is written, and only kept ones are advanced past. A row reads the next
+/// buffered value, which `validity` marks it as having, so a null row writes a placeholder.
+///
+/// # Safety
+/// The buffered indices must be in `dict`, and `out` must have room for one more value than `mask`
+/// keeps, unless the last of the `len` rows is kept.
+#[inline(never)]
+unsafe fn write_kept_dense<B: AlignedBytes, D: IndexMapping<Output = B>>(
+    values_buffer: &[u32; 128],
+    offset: usize,
+    len: usize,
+    mask: u64,
+    validity: u64,
+    dict: &D,
+    out: *mut B,
+) -> usize {
+    let mut num_written = 0;
+    let mut num_read = 0;
+    for i in 0..len {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let value = dict.get_unchecked(values_buffer[(offset + num_read) % 128]);
+            out.add(num_written).write(value);
+        }
+        num_written += ((mask >> i) & 1) as usize;
+        num_read += ((validity >> i) & 1) as usize;
+    }
+    num_written
 }
 
 #[cfg(test)]
