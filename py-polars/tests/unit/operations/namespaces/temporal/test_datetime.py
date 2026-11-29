@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -1490,8 +1490,10 @@ def test_literal_from_date(
     out = pl.select(pl.lit(value, dtype=dtype))
     assert out.schema == OrderedDict({"literal": dtype})
     if dtype == pl.Datetime:
-        tz = ZoneInfo(dtype.time_zone) if dtype.time_zone is not None else None  # type: ignore[union-attr]
-        value = datetime(value.year, value.month, value.day, tzinfo=tz)
+        value = datetime(value.year, value.month, value.day)
+        if dtype.time_zone is not None:  # type: ignore[union-attr]
+            # the date is read as midnight UTC, like the Series constructor
+            value = value.replace(tzinfo=UTC).astimezone(ZoneInfo(dtype.time_zone))  # type: ignore[union-attr]
     assert out.item() == value
 
 
@@ -1529,8 +1531,8 @@ def test_literal_from_datetime(
         # update the dtype with the supplied time zone in the value
         dtype = pl.Datetime(dtype.time_unit, str(value.tzinfo))  # type: ignore[union-attr]
     elif dtype.time_zone is not None and value.tzinfo is None:  # type: ignore[union-attr]
-        # cast from dt without tz to dtype with tz
-        value = value.replace(tzinfo=ZoneInfo(dtype.time_zone))  # type: ignore[union-attr]
+        # a naive datetime is read as UTC and converted to the dtype's time zone
+        value = value.replace(tzinfo=UTC).astimezone(ZoneInfo(dtype.time_zone))  # type: ignore[union-attr]
 
     assert out.schema == OrderedDict({"literal": dtype})
     assert out.item() == value

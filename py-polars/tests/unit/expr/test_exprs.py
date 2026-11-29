@@ -774,6 +774,8 @@ def test_lit_dtypes() -> None:
     d = datetime(2049, 10, 5, 1, 2, 3, 987654)
     d_ms = datetime(2049, 10, 5, 1, 2, 3, 987000)
     d_tz = datetime(2049, 10, 5, 1, 2, 3, 987654, tzinfo=ZoneInfo("Asia/Kathmandu"))
+    # a naive datetime with a time-zone-aware dtype is read as UTC
+    d_utc_tz = d.replace(tzinfo=UTC).astimezone(ZoneInfo("Asia/Kathmandu"))
 
     td = timedelta(days=942, hours=6, microseconds=123456)
     td_ms = timedelta(days=942, seconds=21600, microseconds=123000)
@@ -822,10 +824,10 @@ def test_lit_dtypes() -> None:
         d_ms,
         d,
         d,
+        d_utc_tz,
         d_tz,
         d_tz,
-        d_tz,
-        d_tz,
+        d_utc_tz,
         td_ms,
         td,
         td,

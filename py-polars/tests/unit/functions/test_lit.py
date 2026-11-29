@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import enum
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -16,7 +17,7 @@ from polars.testing.parametric.strategies import series
 from polars.testing.parametric.strategies.data import datetimes
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from polars._typing import PolarsDataType, TimeUnit
 
 
 from enum import StrEnum
@@ -283,3 +284,40 @@ def test_allow_dtype_expr_lit_26644() -> None:
     )
     expected = pl.DataFrame({"literal": pl.Series([None], dtype=pl.String)})
     assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("time_zone", ["Europe/Amsterdam", "America/New_York", "UTC"])
+@pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
+def test_lit_naive_datetime_tz_aware_dtype_31109(
+    time_zone: str, time_unit: TimeUnit
+) -> None:
+    # a naive datetime is read as UTC, the same as the Series constructor
+    dtype = pl.Datetime(time_unit, time_zone)
+    value = datetime(2020, 1, 1, 12)
+    expected = value.replace(tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+
+    result = pl.select(pl.lit(value, dtype=dtype)).item()
+    assert result == expected
+    assert result == pl.Series([value], dtype=dtype).item()
+    assert result == pl.select(pl.lit([value], dtype=pl.List(dtype))).item()[0]
+    assert result == pl.select(pl.repeat(value, 1, dtype=dtype)).item()
+
+
+@pytest.mark.parametrize("time_zone", ["Europe/Amsterdam", "America/New_York"])
+def test_lit_date_tz_aware_dtype_31109(time_zone: str) -> None:
+    # a date is read as midnight UTC, the same as the Series constructor
+    dtype = pl.Datetime("us", time_zone)
+    value = date(2020, 1, 1)
+    expected = datetime(2020, 1, 1, tzinfo=UTC).astimezone(ZoneInfo(time_zone))
+
+    result = pl.select(pl.lit(value, dtype=dtype)).item()
+    assert result == expected
+    assert result == pl.Series([value], dtype=dtype).item()
+
+
+def test_lit_aware_datetime_tz_aware_dtype_unchanged_31109() -> None:
+    # a datetime that already has the dtype's time zone keeps its wall time
+    tz = ZoneInfo("Europe/Amsterdam")
+    value = datetime(2020, 1, 1, 12, tzinfo=tz)
+    result = pl.select(pl.lit(value, dtype=pl.Datetime("us", "Europe/Amsterdam")))
+    assert result.item() == value

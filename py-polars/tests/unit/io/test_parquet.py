@@ -4538,13 +4538,13 @@ def test_read_parquet_duplicate_range_start_fetch_23139(tmp_path: Path) -> None:
         (pl.lit(1.0, dtype=pl.Float32), pl.Float64, pl.col("x") < 0.0),
         (
             pl.lit(
-                datetime(2025, 1, 1),
+                datetime(2025, 1, 1, tzinfo=ZoneInfo("Europe/Amsterdam")),
                 dtype=pl.Datetime(time_unit="ns", time_zone="Europe/Amsterdam"),
             ),
             pl.Datetime(time_unit="ms", time_zone="Australia/Sydney"),
             pl.col("x")
             != pl.lit(
-                datetime(2025, 1, 1, 10),
+                datetime(2025, 1, 1, 10, tzinfo=ZoneInfo("Australia/Sydney")),
                 dtype=pl.Datetime(time_unit="ms", time_zone="Australia/Sydney"),
             ),
         ),
@@ -4597,13 +4597,13 @@ def test_scan_parquet_skip_row_groups_with_cast(
         (pl.lit(1.0, dtype=pl.Float32), pl.Float64, pl.col("x") == 1.0),
         (
             pl.lit(
-                datetime(2025, 1, 1),
+                datetime(2025, 1, 1, tzinfo=ZoneInfo("Europe/Amsterdam")),
                 dtype=pl.Datetime(time_unit="ns", time_zone="Europe/Amsterdam"),
             ),
             pl.Datetime(time_unit="ms", time_zone="Australia/Sydney"),
             pl.col("x")
             == pl.lit(
-                datetime(2025, 1, 1, 10),
+                datetime(2025, 1, 1, 10, tzinfo=ZoneInfo("Australia/Sydney")),
                 dtype=pl.Datetime(time_unit="ms", time_zone="Australia/Sydney"),
             ),
         ),

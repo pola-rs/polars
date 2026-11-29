@@ -66,6 +66,11 @@ def lit(
     - `pl.lit(pl.Series([1, 2, 3]))` -> Series Int64
     - `pl.lit(None)` -> Null
 
+    A `datetime` or `date` without a time zone, combined with a time-zone-aware
+    `Datetime` dtype, is read as UTC and converted to that time zone, the same as
+    in the `Series` and `DataFrame` constructors. To keep the wall time instead, use
+    `pl.lit(value, dtype=pl.Datetime(time_unit)).dt.replace_time_zone(time_zone)`.
+
     Examples
     --------
     Literal scalar values:
@@ -158,9 +163,14 @@ def lit(
         dt_utc = value.replace(tzinfo=UTC)
         dt_utc_s = pl.Series("literal", [dt_utc]).cast(Datetime(time_unit))
         if tz is not None:
-            dt_utc_s = dt_utc_s.dt.replace_time_zone(
-                tz, ambiguous="earliest" if value.fold == 0 else "latest"
-            )
+            if value_tz is None:
+                # naive value with a time-zone-aware dtype: read the value as
+                # UTC and convert it, like the Series/DataFrame constructors
+                dt_utc_s = dt_utc_s.dt.convert_time_zone(tz)
+            else:
+                dt_utc_s = dt_utc_s.dt.replace_time_zone(
+                    tz, ambiguous="earliest" if value.fold == 0 else "latest"
+                )
         expr = wrap_expr(plr.lit(dt_utc_s._s, allow_object=False, is_scalar=True))
         return expr
 
@@ -181,7 +191,8 @@ def lit(
             dt_utc = datetime(value.year, value.month, value.day)
             dt_utc_s = pl.Series("literal", [dt_utc]).cast(Datetime(time_unit))
             if (time_zone := getattr(dtype, "time_zone", None)) is not None:
-                dt_utc_s = dt_utc_s.dt.replace_time_zone(str(time_zone))
+                # read the date as midnight UTC, like the Series constructor
+                dt_utc_s = dt_utc_s.dt.convert_time_zone(str(time_zone))
             expr = wrap_expr(plr.lit(dt_utc_s._s, allow_object=False, is_scalar=True))
             return expr
         else:
