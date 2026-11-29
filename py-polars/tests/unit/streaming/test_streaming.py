@@ -556,3 +556,38 @@ def test_streaming_with_row_index_then_projection(
     assert_frame_equal(
         build(lf).collect(engine="streaming"), build(lf).collect(engine="in-memory")
     )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        # select: scalar embedded in an elementwise expression, then reduced.
+        lambda lf, v: lf.select((pl.col("x") + v).sum()),
+        # with_columns: standalone scalar broadcast into a column, then reduced.
+        lambda lf, v: lf.with_columns(v.alias("v")).select(pl.col("v").sum() * 2),
+        # filter: scalar boolean predicate keeps all rows or none.
+        lambda lf, v: lf.filter(v > 0).select(pl.len()),
+        # group_by: scalar embedded in an aggregation input.
+        lambda lf, v: lf.group_by(pl.col("x") % 2)
+        .agg((pl.col("x") * 0 + v).sum().alias("s"))
+        .select(pl.col("s").sum()),
+    ],
+)
+def test_non_deterministic_scalar_broadcast_streaming_30822(
+    build: Callable[[pl.LazyFrame, pl.Expr], pl.LazyFrame],
+) -> None:
+    # A non-deterministic input-independent scalar must be drawn once and broadcast, not
+    # re-evaluated per morsel. Every result is one of the two outcomes produced by a single
+    # draw of `v` (0 or 1), the same as the in-memory engine; a per-morsel re-draw yields
+    # intermediate values outside that set. See #30822.
+    n = 10_000
+    v = pl.lit([0, 1]).list.sample(1).list.first()
+    lf = pl.LazyFrame({"x": [0] * n})
+
+    allowed = {
+        build(lf, pl.lit(choice)).collect(engine="in-memory").item()
+        for choice in (0, 1)
+    }
+    for _ in range(25):
+        result = build(lf, v).collect(engine="streaming").item()
+        assert result in allowed

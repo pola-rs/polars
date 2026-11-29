@@ -28,6 +28,7 @@ use slotmap::DenseSlotMap;
 use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
 use crate::physical_plan::lower_expr::{
     build_hstack_stream, build_select_stream, build_sort_stream, compute_output_schema,
+    contains_nondeterministic_input_independent_scalar,
 };
 use crate::physical_plan::lower_ir::{
     build_filter_stream, build_row_idx_stream, build_slice_stream,
@@ -1193,6 +1194,17 @@ fn try_build_streaming_group_by_with_key_ranges(
         // Over can't fuse agg inputs.
         GroupByLowerKind::Over => must_preselect_ids.extend(uniq_elementwise_exprs.keys()),
         GroupByLowerKind::Groups => must_preselect_ids.extend(&substream_input_ids),
+    }
+
+    // An elementwise agg input containing a non-deterministic input-independent scalar (e.g.
+    // `pl.col("x") + v` where `v` is randomly sampled) must be materialized in the pre-select,
+    // where the scalar is hoisted and drawn once. Otherwise the group-by node would recompute it
+    // per group, re-drawing the sample. See #30822.
+    for id in uniq_elementwise_exprs.keys() {
+        let node = canonical_exprs.representative(*id);
+        if contains_nondeterministic_input_independent_scalar(node, expr_props, expr_arena) {
+            must_preselect_ids.insert(*id);
+        }
     }
 
     let expr_ir = |id: &CanonicalExprId| {

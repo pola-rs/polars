@@ -42,7 +42,9 @@ use polars_utils::unique_id::UniqueId;
 use polars_utils::{IdxSize, format_pl_smallstr};
 use slotmap::{DenseSlotMap, SecondaryMap};
 
-use super::lower_expr::{build_hstack_stream, build_sort_stream};
+use super::lower_expr::{
+    build_hstack_stream, build_sort_stream, contains_nondeterministic_input_independent_scalar,
+};
 use super::scalar_window::is_reducible_windows;
 use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream};
 #[cfg(feature = "python")]
@@ -108,9 +110,18 @@ pub(crate) fn build_filter_stream_with_ctx(
 ) -> PolarsResult<PhysStream> {
     let input_schema = input.output_schema(ctx.phys_sm).clone();
 
+    // An elementwise predicate is evaluated inline per morsel. That is unsafe if it contains a
+    // non-deterministic input-independent scalar (e.g. `v > 0` where `v` is randomly sampled), as
+    // that would re-draw it per morsel; such predicates fall through to the hstack path, which
+    // hoists and broadcasts the scalar. See #30822.
     if ctx
         .expr_props
         .is_elementwise(predicate.node(), ctx.expr_arena)
+        && !contains_nondeterministic_input_independent_scalar(
+            predicate.node(),
+            ctx.expr_props,
+            ctx.expr_arena,
+        )
     {
         let kind = PhysNodeKind::Filter {
             input,

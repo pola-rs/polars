@@ -4,7 +4,7 @@ use polars_core::chunked_array::cast::CastOptions;
 use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    DataType, Field, IDX_DTYPE, InitHashMaps, PlHashSet, PlIndexMap, PlIndexSet,
+    DataType, Field, IDX_DTYPE, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, PlIndexSet,
     SortMultipleOptions,
 };
 #[cfg(feature = "rolling_window")]
@@ -78,6 +78,100 @@ fn build_input_independent_node_with_ctx(
             selectors: exprs.to_vec(),
         },
     )))
+}
+
+/// Hoists inherently non-deterministic, input-independent scalar subexpressions out of `node` into
+/// separate input-independent nodes that are evaluated exactly once, replacing each occurrence with
+/// a column reference that is later broadcast when zipped with the main input.
+///
+/// Without this, an expression such as `pl.col("x") + v` where
+/// `v = pl.lit([0, 1]).list.sample(1).list.first()` is elementwise, so the whole expression (and
+/// thus `v`) is evaluated once per morsel. That re-draws the random sample for every morsel instead
+/// of drawing it once and broadcasting, which makes the streaming result differ from the in-memory
+/// engine. See #30822.
+///
+/// Any hoisted stream is inserted into `input_streams` so the caller zips it (broadcasting the
+/// scalar) alongside the other inputs. `cache` deduplicates shared arena nodes so a subexpression
+/// referenced more than once is still only drawn once.
+#[recursive::recursive]
+fn hoist_nondeterministic_input_independent_scalars(
+    node: Node,
+    input_streams: &mut PlIndexSet<PhysStream>,
+    cache: &mut PlHashMap<Node, Node>,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<Node> {
+    if let Some(&rewritten) = cache.get(&node) {
+        return Ok(rewritten);
+    }
+
+    // A fully deterministic subtree has nothing to hoist; leave it untouched.
+    if !is_inherently_nondeterministic(node, ctx.expr_arena) {
+        cache.insert(node, node);
+        return Ok(node);
+    }
+
+    // Hoist maximal subexpressions that evaluate to a single input-independent value (the guard
+    // above already established the subtree is non-deterministic). Restricting to scalars keeps the
+    // broadcast correct; a non-deterministic value nested deeper is reached by the recursion below.
+    let rewritten = if ctx
+        .expr_props
+        .is_input_independent_scalar(node, ctx.expr_arena)
+    {
+        let out_name = unique_column_name();
+        let expr_ir = ExprIR::new(node, OutputName::Alias(out_name.clone()));
+        let node_key = build_input_independent_node_with_ctx(&[expr_ir], ctx)?;
+        input_streams.insert(PhysStream::first(node_key));
+        ctx.expr_arena.add(AExpr::Column(out_name))
+    } else {
+        // Otherwise recurse into the inputs, rewriting any that contain hoistable subexpressions.
+        // `inputs_rev` yields the inputs in reverse order; `replace_inputs` expects forward order.
+        let mut inputs = Vec::new();
+        ctx.expr_arena.get(node).inputs_rev(&mut inputs);
+        inputs.reverse();
+
+        let mut changed = false;
+        let mut new_inputs = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let new_input =
+                hoist_nondeterministic_input_independent_scalars(input, input_streams, cache, ctx)?;
+            changed |= new_input != input;
+            new_inputs.push(new_input);
+        }
+
+        if changed {
+            let new_ae = ctx.expr_arena.get(node).clone().replace_inputs(&new_inputs);
+            ctx.expr_arena.add(new_ae)
+        } else {
+            node
+        }
+    };
+
+    cache.insert(node, rewritten);
+    Ok(rewritten)
+}
+
+/// Whether `node` contains an inherently non-deterministic, input-independent scalar subexpression
+/// that [`hoist_nondeterministic_input_independent_scalars`] would hoist out. Used to steer around
+/// the inline elementwise fast paths that would otherwise re-evaluate such a subexpression once per
+/// morsel instead of drawing it once and broadcasting. See #30822.
+#[recursive::recursive]
+pub(crate) fn contains_nondeterministic_input_independent_scalar(
+    node: Node,
+    expr_props: &mut ExprProperties,
+    expr_arena: &Arena<AExpr>,
+) -> bool {
+    // If nothing in the subtree is non-deterministic there is nothing to hoist.
+    if !is_inherently_nondeterministic(node, expr_arena) {
+        return false;
+    }
+    if expr_props.is_input_independent_scalar(node, expr_arena) {
+        return true;
+    }
+    let mut inputs = Vec::new();
+    expr_arena.get(node).inputs_rev(&mut inputs);
+    inputs.into_iter().any(|input| {
+        contains_nondeterministic_input_independent_scalar(input, expr_props, expr_arena)
+    })
 }
 
 fn build_fallback_node_with_ctx(
@@ -304,8 +398,19 @@ fn lower_exprs_with_ctx(
     // together transformed nodes.
     let mut transformed_exprs = Vec::with_capacity(exprs.len());
 
+    // Deduplicates subexpressions hoisted out of the elementwise expressions below (see #30822).
+    let mut hoist_cache = PlHashMap::new();
+
     for expr in exprs.iter().copied() {
         if ctx.expr_props.is_elementwise(expr, ctx.expr_arena) {
+            // Hoist non-deterministic input-independent scalar subexpressions so they are evaluated
+            // once and broadcast, rather than re-evaluated for every morsel. See #30822.
+            let expr = hoist_nondeterministic_input_independent_scalars(
+                expr,
+                &mut input_streams,
+                &mut hoist_cache,
+                ctx,
+            )?;
             if !ctx.expr_props.is_input_independent(expr, ctx.expr_arena) {
                 input_streams.insert(input);
             }
@@ -2736,11 +2841,17 @@ pub(crate) fn build_hstack_stream_with_ctx(
     exprs: &[ExprIR],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
-    let input_schema = input.output_schema(ctx.phys_sm);
-    if exprs
+    let all_elementwise = exprs
         .iter()
-        .all(|e| ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena))
-    {
+        .all(|e| ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena));
+    // The inline elementwise path below evaluates the selectors per morsel. If a selector contains
+    // a non-deterministic input-independent scalar it must instead be hoisted and broadcast, so we
+    // fall through to the generic select path (which does that). See #30822.
+    let has_hoistable_scalar = exprs.iter().any(|e| {
+        contains_nondeterministic_input_independent_scalar(e.node(), ctx.expr_props, ctx.expr_arena)
+    });
+    let input_schema = input.output_schema(ctx.phys_sm);
+    if all_elementwise && !has_hoistable_scalar {
         let mut output_schema = input_schema.as_ref().clone();
         for expr in exprs {
             output_schema.insert(
