@@ -343,6 +343,10 @@ pub enum FileScanIR {
         options: IpcScanOptions,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
+        /// Bytes to read from the end of a file in the first request for its footer. A larger
+        /// footer takes a second request. `None` uses `POLARS_CLOUD_FOOTER_READ_SIZE`.
+        #[cfg_attr(feature = "serde", serde(default))]
+        footer_read_size: Option<std::num::NonZeroUsize>,
     },
 
     #[cfg(feature = "python")]
@@ -510,6 +514,7 @@ impl FileScanIR {
             Self::Ipc {
                 options: _,
                 metadata,
+                footer_read_size: _,
             } => {
                 if first_file_dropped {
                     *metadata = None;
@@ -1111,6 +1116,7 @@ mod _file_scan_eq_hash {
         Ipc {
             options: &'a polars_io::prelude::IpcScanOptions,
             metadata: Option<usize>,
+            footer_read_size: Option<std::num::NonZeroUsize>,
         },
 
         #[cfg(feature = "python")]
@@ -1165,9 +1171,14 @@ mod _file_scan_eq_hash {
                 },
 
                 #[cfg(feature = "ipc")]
-                FileScanIR::Ipc { options, metadata } => FileScanEqHashWrap::Ipc {
+                FileScanIR::Ipc {
+                    options,
+                    metadata,
+                    footer_read_size,
+                } => FileScanEqHashWrap::Ipc {
                     options,
                     metadata: metadata.as_ref().map(arc_as_ptr),
+                    footer_read_size: *footer_read_size,
                 },
 
                 #[cfg(feature = "python")]

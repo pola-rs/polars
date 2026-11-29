@@ -806,6 +806,7 @@ fn rebuild_scan_from_expanded(
         FileScanDsl::Ipc { options } => FileScanIR::Ipc {
             options,
             metadata: None,
+            footer_read_size: None,
         },
 
         #[cfg(feature = "parquet")]

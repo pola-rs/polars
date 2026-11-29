@@ -2231,6 +2231,7 @@ impl SourcesToFileInfo {
                     FileScanIR::Ipc {
                         options,
                         metadata: Some(Arc::new(md)),
+                        footer_read_size: None,
                     },
                 ))
             }

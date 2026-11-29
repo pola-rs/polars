@@ -1,13 +1,16 @@
 use polars_arrow::io::ipc::read::OutOfSpecKind;
 use polars_buffer::Buffer;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
-use polars_io::configs::cloud_footer_read_size;
 use polars_io::utils::byte_source::{ByteSource, DynByteSource};
 
 /// Read the metadata bytes of an IPC file, does not decode the bytes. If during metadata fetch
 /// the bytes of the entire file are loaded, it is returned in the second return value.
+///
+/// `footer_read_size` is how many bytes the first request reads from the end of the file. A
+/// footer larger than that takes a second request.
 pub async fn read_ipc_metadata_bytes(
     byte_source: &DynByteSource,
+    footer_read_size: usize,
     verbose: bool,
 ) -> PolarsResult<(Buffer<u8>, Option<Buffer<u8>>)> {
     const FOOTER_HEADER_SIZE: usize = 10;
@@ -18,7 +21,8 @@ pub async fn read_ipc_metadata_bytes(
         // Mmapped or in-memory, reads are free.
         usize::MAX
     } else {
-        cloud_footer_read_size()
+        // The first request must at least reach the footer length and the magic bytes.
+        footer_read_size.max(FOOTER_HEADER_SIZE)
     };
 
     // A suffix request returns the file size along with the tail, saving a round trip to

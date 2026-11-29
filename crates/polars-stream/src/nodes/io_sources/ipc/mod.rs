@@ -65,6 +65,8 @@ struct IpcFileReader {
     scan_source: ScanSource,
     cloud_options: Option<Arc<CloudOptions>>,
     config: Arc<IpcScanOptions>,
+    /// Bytes to read from the end of the file in the first request for its footer.
+    footer_read_size: usize,
     /// Struct fields to read of the columns not read whole.
     field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection`.
@@ -132,9 +134,12 @@ impl FileReader for IpcFileReader {
         } else {
             let (metadata_bytes, opt_full_bytes) = {
                 let byte_source = byte_source.clone();
+                let footer_read_size = self.footer_read_size;
 
                 ASYNC
-                    .spawn(async move { read_ipc_metadata_bytes(&byte_source, verbose).await })
+                    .spawn(async move {
+                        read_ipc_metadata_bytes(&byte_source, footer_read_size, verbose).await
+                    })
                     .await
                     .unwrap()?
             };
