@@ -283,7 +283,7 @@ def test_round_big(mode: RoundMode) -> None:
     assert big_s.round_sig_figs(100).item() == big
 
 
-def test_round_by_expr_invalid_duration() -> None:
+def test_round_by_expr_invalid_duration_31197() -> None:
     df = pl.DataFrame({"t": [datetime(2020, 1, 1)] * 2, "every": ["1d", "invalid"]})
     with pytest.raises(pl.exceptions.InvalidOperationError):
         df.select(pl.col("t").dt.round(pl.col("every")))
