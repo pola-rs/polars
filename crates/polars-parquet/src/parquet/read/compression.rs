@@ -174,6 +174,11 @@ impl BasicDecompressor {
         self.reader.descriptor()
     }
 
+    /// The column's path in the schema, such as `s.a` for field `a` of struct `s`.
+    pub fn column_path(&self) -> String {
+        self.reader.column_path()
+    }
+
     /// Returns its internal buffer, consuming itself.
     pub fn into_inner(self) -> Vec<u8> {
         self.buffer

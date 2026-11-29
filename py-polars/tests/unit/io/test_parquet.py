@@ -2331,7 +2331,10 @@ def test_read_parquet_struct_with_missing_levels_raises(tmp_path: Path) -> None:
 
     data[data.index(runs) + 3] = 0xC8
     path.write_bytes(data)
-    _assert_reads_raise(path, "fewer definition or repetition levels than values")
+    _assert_reads_raise(
+        path,
+        r"page of column 's\.a' has fewer definition or repetition levels than values",
+    )
 
 
 def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
@@ -2355,7 +2358,8 @@ def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
     metadata = pq.ParquetFile(path).metadata
     assert metadata.num_rows == 1000
     assert [metadata.row_group(0).column(i).num_values for i in (0, 1)] == [1000, 999]
-    _assert_reads_raise(path, "has 999 rows where 1000 were expected")
+    # A full read names the column, a prefiltered one the Parquet column of its field.
+    _assert_reads_raise(path, r"column 's(\.a)?' has 999 rows where 1000 were expected")
 
 
 def test_read_parquet_negative_page_num_values_raises(tmp_path: Path) -> None:
@@ -2388,7 +2392,88 @@ def test_read_parquet_negative_page_num_values_raises(tmp_path: Path) -> None:
 
     data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag varint -> -1000
     path.write_bytes(data)
-    _assert_reads_raise(path, r"negative number of values \(-1000\)")
+    _assert_reads_raise(
+        path, r"column 's\.a' has a negative number of values \(-1000\)"
+    )
+
+
+def test_read_parquet_dictionary_page_negative_num_values_raises(
+    tmp_path: Path,
+) -> None:
+    # As above, for a dictionary-encoded string column, whose page headers are read
+    # ahead to decide whether to decode it as dictionary codes.
+    path = tmp_path / "negative_num_values_dictionary.parquet"
+    pq.write_table(
+        pa.table(
+            {"idx": range(2000), "s": [str(i % 4) for i in range(2000)]},
+            schema=pa.schema(
+                [
+                    pa.field("idx", pa.int32(), nullable=False),
+                    pa.field("s", pa.string()),
+                ]
+            ),
+        ),
+        path,
+        compression="none",
+        data_page_version="1.0",
+        use_dictionary=["s"],
+        write_statistics=False,
+        write_batch_size=1000,
+        data_page_size=1,
+    )
+    column = pq.ParquetFile(path).metadata.row_group(0).column(1)
+    assert column.has_dictionary_page
+    start = column.dictionary_page_offset
+    end = start + column.total_compressed_size
+    data = bytearray(path.read_bytes())
+    page_num_values = b"\x15\xd0\x0f"
+    assert data.count(page_num_values, start, end) == 2
+
+    data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag varint -> -1000
+    path.write_bytes(data)
+    _assert_reads_raise(path, r"column 's' has a negative number of values \(-1000\)")
+
+
+def test_read_parquet_required_struct_page_with_too_few_values_raises(
+    tmp_path: Path,
+) -> None:
+    # Shrink the page of the required `s.a` to 990 of its 1000 values: its header keeps
+    # 1000 values, but its uncompressed and compressed sizes drop from 8000 to 7920
+    # bytes. A prefiltered read decodes a struct field without nulls without a validity.
+    path = tmp_path / "too_few_values.parquet"
+    struct_type = pa.struct([pa.field("a", pa.int64(), nullable=False)])
+    pq.write_table(
+        pa.table(
+            {"idx": range(1000), "s": [{"a": i} for i in range(1000)]},
+            schema=pa.schema(
+                [
+                    pa.field("idx", pa.int32(), nullable=False),
+                    pa.field("s", struct_type, nullable=False),
+                ]
+            ),
+        ),
+        path,
+        compression="none",
+        data_page_version="1.0",
+        use_dictionary=False,
+        write_statistics=False,
+    )
+    column = pq.ParquetFile(path).metadata.row_group(0).column(1)
+    start = column.data_page_offset
+    end = start + column.total_compressed_size
+    data = bytearray(path.read_bytes())
+    page_sizes = b"\x15\x80\x7d" * 2  # zigzag varints of 8000
+    assert data.count(page_sizes, start, end) == 1
+
+    i = data.index(page_sizes, start, end)
+    data[i : i + len(page_sizes)] = b"\x15\xe0\x7b" * 2  # zigzag varints of 7920
+    path.write_bytes(data)
+    scan = pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
+    for parity in (0, 1):
+        with pytest.raises(
+            pl.exceptions.ComputeError, match="page holds 990 values but has 1000 rows"
+        ):
+            scan.filter(pl.col("idx") % 2 == parity).collect()
 
 
 @pytest.mark.slow

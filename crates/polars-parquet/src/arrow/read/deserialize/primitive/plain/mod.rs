@@ -307,6 +307,14 @@ pub(super) fn decode_masked_required<B: AlignedBytes>(
     mut mask: Bitmap,
     target: &mut Vec<B>,
 ) -> ParquetResult<()> {
+    if mask.len() > values.len() {
+        return Err(ParquetError::oos(format!(
+            "a page holds {} values but has {} rows",
+            values.len(),
+            mask.len(),
+        )));
+    }
+
     // Remove leading or trailing filtered values. This may allow dispatch to a faster kernel or
     // may remove iterations from the slower kernel below.
     let num_leading_filtered = mask.take_leading_zeros();

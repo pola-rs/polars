@@ -9,6 +9,7 @@ use polars::prelude::{PlSmallStr, get_encodings};
 use polars_arrow::array::*;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::*;
+use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::record_batch::RecordBatchT;
 use polars_arrow::types::{NativeType, i256};
 use polars_error::PolarsResult;
@@ -1040,6 +1041,57 @@ fn masked_list_read_allocates_kept_share_of_values() -> PolarsResult<()> {
         assert_exactly_allocated(values, &expected);
         let offsets = offsets.into_mut().right().unwrap();
         assert!(offsets.capacity() <= 2 * (expected.len() / 3 + 1));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn masked_nested_list_read_shrinks_inner_offsets() -> PolarsResult<()> {
+    // Each row has 2 lists of 3 values. A run of inner lists reserves offsets for the rest of
+    // the page, which must be shrunk to about what the kept rows need.
+    for sparse in [false, true] {
+        let keep = |i: &i64| if sparse { *i == 0 } else { i % 3 != 1 };
+        let inner = ListArray::<i64>::new(
+            ListArray::<i64>::default_datatype(ArrowDataType::Int64),
+            OffsetsBuffer::try_from((0..=2000).map(|i| 3 * i).collect::<Vec<i64>>())?,
+            Int64Array::from_vec((0..6000).collect()).boxed(),
+            None,
+        );
+        let lists = ListArray::<i64>::new(
+            ListArray::<i64>::default_datatype(inner.dtype().clone()),
+            OffsetsBuffer::try_from((0..=1000).map(|i| 2 * i).collect::<Vec<i64>>())?,
+            inner.boxed(),
+            None,
+        );
+        let mask = Bitmap::from_iter((0..1000).map(|i| keep(&i)));
+        let expected = (0..1000i64)
+            .filter(keep)
+            .flat_map(|i| 6 * i..6 * i + 6)
+            .collect::<Vec<_>>();
+
+        let mut column = filtered_roundtrip(lists.boxed(), false, p_read::Filter::Mask(mask))?;
+        let lists = column
+            .as_any_mut()
+            .downcast_mut::<ListArray<i64>>()
+            .unwrap();
+        let empty = ListArray::new_empty(lists.dtype().clone());
+        let (_, mut inner, _, _) = std::mem::replace(lists, empty).into_inner();
+        let inner = inner.as_any_mut().downcast_mut::<ListArray<i64>>().unwrap();
+        let empty = ListArray::new_empty(inner.dtype().clone());
+        let (_, values, offsets, _) = std::mem::replace(inner, empty).into_inner();
+        assert_eq!(
+            values.as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from_vec(expected.clone()),
+        );
+        let offsets = offsets.into_mut().right().unwrap();
+        assert_eq!(offsets.len_proxy(), expected.len() / 3);
+        assert!(
+            offsets.capacity() <= 2 * (offsets.len_proxy() + 1),
+            "capacity {} for {} lists",
+            offsets.capacity(),
+            offsets.len_proxy(),
+        );
     }
 
     Ok(())

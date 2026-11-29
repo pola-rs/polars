@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 use polars_buffer::Buffer;
 use polars_parquet_format::thrift::protocol::TCompactInputProtocol;
+use polars_utils::pl_str::PlSmallStr;
 
 use super::PageIterator;
 use crate::parquet::CowBuffer;
@@ -79,6 +80,10 @@ pub struct PageReader {
 
     descriptor: Descriptor,
 
+    // The column's path in the schema, for errors: only the leaf's name if the reader was made
+    // without the column chunk's metadata.
+    path_in_schema: Vec<PlSmallStr>,
+
     // The currently allocated buffer.
     pub(crate) scratch: Vec<u8>,
 
@@ -113,6 +118,7 @@ impl PageReader {
     ) -> ParquetResult<Self> {
         let mut page_reader =
             Self::new_with_page_meta(reader, column.try_into()?, scratch, max_page_size);
+        page_reader.path_in_schema = column.descriptor().path_in_schema.clone();
         page_reader.crypto_context = column.crypto_context()?;
         page_reader.dictionary_page_expected = column.dictionary_page_offset()?.is_some();
         Ok(page_reader)
@@ -132,6 +138,14 @@ impl PageReader {
             total_num_values: reader_meta.num_values,
             compression: reader_meta.compression,
             seen_num_values: 0,
+            path_in_schema: vec![
+                reader_meta
+                    .descriptor
+                    .primitive_type
+                    .field_info
+                    .name
+                    .clone(),
+            ],
             descriptor: reader_meta.descriptor,
             scratch,
             max_page_size,
@@ -153,6 +167,11 @@ impl PageReader {
 
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+
+    /// The column's path in the schema, such as `s.a` for field `a` of struct `s`.
+    pub fn column_path(&self) -> String {
+        self.path_in_schema.join(".")
     }
 
     /// The number of values and the uncompressed size in bytes of the dictionary page, if the
@@ -187,14 +206,15 @@ impl PageReader {
                     ));
                 },
                 PageType::DataPage => match header.data_page_header.as_ref() {
-                    Some(h) if is_dict(h.encoding) => self.seen_num_values += h.num_values as i64,
+                    Some(h) if is_dict(h.encoding) => {},
                     _ => return Ok(None),
                 },
                 PageType::DataPageV2 => match header.data_page_header_v2.as_ref() {
-                    Some(h) if is_dict(h.encoding) => self.seen_num_values += h.num_values as i64,
+                    Some(h) if is_dict(h.encoding) => {},
                     _ => return Ok(None),
                 },
             }
+            self.seen_num_values += get_page_num_values(&header, &self.path_in_schema)? as i64;
             if dict_len.is_none() {
                 // The dictionary page comes first.
                 return Ok(None);
@@ -348,7 +368,7 @@ fn next_page(reader: &mut PageReader) -> ParquetResult<Option<CompressedPage>> {
 pub(super) fn build_page(reader: &mut PageReader) -> ParquetResult<Option<CompressedPage>> {
     let page_header = reader.read_page_header()?;
 
-    reader.seen_num_values += get_page_num_values(&page_header)? as i64;
+    reader.seen_num_values += get_page_num_values(&page_header, &reader.path_in_schema)? as i64;
 
     let read_size: usize = page_header.compressed_page_size.try_into()?;
 
@@ -471,7 +491,10 @@ pub(super) fn finish_page(
 
 /// The number of values of a data page, or 0 for other pages. Errors if it is negative, as the
 /// decoders read it as a `usize`.
-pub(super) fn get_page_num_values(header: &ParquetPageHeader) -> ParquetResult<i32> {
+pub(super) fn get_page_num_values(
+    header: &ParquetPageHeader,
+    path_in_schema: &[PlSmallStr],
+) -> ParquetResult<i32> {
     let type_ = header.type_.try_into()?;
     let num_values = match type_ {
         PageType::DataPage => {
@@ -500,7 +523,8 @@ pub(super) fn get_page_num_values(header: &ParquetPageHeader) -> ParquetResult<i
     };
     if num_values < 0 {
         return Err(ParquetError::oos(format!(
-            "The data page has a negative number of values ({num_values})"
+            "A data page of column '{}' has a negative number of values ({num_values})",
+            path_in_schema.join("."),
         )));
     }
     Ok(num_values)

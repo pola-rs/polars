@@ -1020,7 +1020,7 @@ impl<D: utils::Decoder> PageDecoder<D> {
                 descriptor.max_def_level, descriptor.max_rep_level,
             )));
         }
-        let column = descriptor.primitive_type.field_info.name.clone();
+        let column = self.iter.column_path();
 
         let mut current_def_levels = Vec::<u16>::new();
         let mut current_rep_levels = Vec::<u16>::new();

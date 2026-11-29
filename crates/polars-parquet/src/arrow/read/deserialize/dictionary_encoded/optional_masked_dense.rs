@@ -161,7 +161,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                         // kept has a kept row after it (trailing filtered rows are trimmed above),
                         // for which `target` has room.
                         num_written = unsafe {
-                            write_kept_dense(
+                            super::write_kept_dense::<true, _, _>(
                                 values_buffer,
                                 values_offset,
                                 len,
@@ -233,37 +233,6 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
     target.resize(end_length, B::zeroed());
 
     Ok(())
-}
-
-/// Writes a value for each of the `len` rows from `offset` that `mask` keeps to `out`, and returns
-/// how many: every row is written, and only kept ones are advanced past. A row reads the next
-/// buffered value, which `validity` marks it as having, so a null row writes a placeholder.
-///
-/// # Safety
-/// The buffered indices must be in `dict`, and `out` must have room for one more value than `mask`
-/// keeps, unless the last of the `len` rows is kept.
-#[inline(never)]
-unsafe fn write_kept_dense<B: AlignedBytes, D: IndexMapping<Output = B>>(
-    values_buffer: &[u32; 128],
-    offset: usize,
-    len: usize,
-    mask: u64,
-    validity: u64,
-    dict: &D,
-    out: *mut B,
-) -> usize {
-    let mut num_written = 0;
-    let mut num_read = 0;
-    for i in 0..len {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            let value = dict.get_unchecked(values_buffer[(offset + num_read) % 128]);
-            out.add(num_written).write(value);
-        }
-        num_written += ((mask >> i) & 1) as usize;
-        num_read += ((validity >> i) & 1) as usize;
-    }
-    num_written
 }
 
 #[cfg(test)]
