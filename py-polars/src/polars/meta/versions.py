@@ -138,6 +138,7 @@ def _get_dependency_list() -> list[str]:
         "gevent",
         "google.auth",
         "great_tables",
+        "joblib",
         "matplotlib",
         "numpy",
         "openpyxl",
