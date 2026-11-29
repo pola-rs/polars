@@ -71,7 +71,9 @@ from pyiceberg.types import (
 )
 
 import polars as pl
+from polars._plr import PyLazyFrame
 from polars._utils.various import parse_version
+from polars._utils.wrap import wrap_ldf
 from polars.io._expand_paths import _expand_paths
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
@@ -218,9 +220,6 @@ def new_iceberg_scan_resolver(
 
 
 def scan_resolved_heavy(tbl: pyiceberg.table.Table) -> pl.LazyFrame:
-    from polars._plr import PyLazyFrame
-    from polars._utils.wrap import wrap_ldf
-
     return wrap_ldf(
         PyLazyFrame.new_from_dataset_object(
             new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
