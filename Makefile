@@ -155,6 +155,10 @@ build-dist-release: update-cargo-env  ## Compile and install Python Polars binar
 	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile dist-release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
+.PHONY: build-polars-delta
+build-polars-delta: .venv  ## Compile and install the `polars_delta` I/O plugin (crates/polars-delta)
+	@$(MAKE) -s -C crates $@ VENV=$(abspath $(VENV))
+
 .PHONY: build-polars-iceberg
 build-polars-iceberg: .venv  ## Compile and install the `polars_iceberg` I/O plugin (py-polars/polars-iceberg)
 	@$(MAKE) -s -C crates $@ VENV=$(abspath $(VENV))

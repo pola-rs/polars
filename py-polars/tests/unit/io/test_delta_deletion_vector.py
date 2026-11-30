@@ -5,6 +5,7 @@ import json
 import struct
 import sys
 import uuid
+import warnings
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
@@ -1063,7 +1064,28 @@ def test_scan_delta_dv_requires_deltalake_version(
 
     import deltalake
 
+    # Exercise the callback even when the installed delta-rs supplies descriptors.
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     monkeypatch.setattr(deltalake, "__version__", "1.4.1")
 
     with pytest.raises(ImportError, match=r"deltalake >= 1.4.2"):
         pl.scan_delta(path).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_falls_back_without_decoder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "delta_table"
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[0])
+
+    # Without the polars-delta plugin, descriptors cannot be decoded natively:
+    # use the eager DeltaTable.deletion_vectors() callback, without a warning.
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert pl.scan_delta(path).collect()["a"].to_list() == [2, 3]
