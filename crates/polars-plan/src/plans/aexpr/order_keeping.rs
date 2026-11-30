@@ -276,6 +276,8 @@ struct Chain {
     increasing: bool,
     steps: Vec<Step>,
     safe: Interval,
+    /// No value of the column is safe.
+    no_safe: bool,
 }
 
 impl Chain {
@@ -290,34 +292,37 @@ impl Chain {
         self
     }
 
-    /// Apply `steps`, which must give values within `out` to not overflow. `None` if no value
-    /// of the column is safe.
-    fn apply_guarded(mut self, steps: &[Step], out: Interval) -> Option<Self> {
+    /// Apply `steps`, which must give values within `out` to not overflow. This is still
+    /// order-keeping when no value of the column is safe, see [`Chain::no_safe`].
+    fn apply_guarded(mut self, steps: &[Step], out: Interval) -> Self {
         let column_values = (self.steps.iter().chain(steps))
             .rev()
-            .try_fold(out, |values, step| step.preimage(values))?;
-        self.safe = self.safe.intersect(column_values)?;
+            .try_fold(out, |values, step| step.preimage(values));
+        match column_values.and_then(|values| self.safe.intersect(values)) {
+            Some(safe) => self.safe = safe,
+            None => self.no_safe = true,
+        }
         self.steps.extend(steps);
-        Some(self)
+        self
     }
 
     /// Apply `steps` that end in the dtype `dtype`, and overflow outside of it.
     fn apply_in_dtype(self, steps: &[Step], dtype: &DataType) -> Option<Self> {
         let (min, max) = int_range(dtype)?;
-        self.apply_guarded(
+        Some(self.apply_guarded(
             steps,
             Interval {
                 lo: Some(min),
                 hi: Some(max),
             },
-        )
+        ))
     }
 
     fn finish(self) -> Option<OrderKeeping> {
         let column_physical = self.column_dtype.to_physical();
         // Bounds beyond i128 are discarded when pulling them back to the column.
         // Those bounds can still exclude values of a UInt128 column.
-        if column_physical == DataType::UInt128 {
+        if self.no_safe || column_physical == DataType::UInt128 {
             return None;
         }
         let (min, max) = int_range(&column_physical)?;
@@ -338,7 +343,8 @@ impl Chain {
 
 /// Whether `node` is an order-keeping expression of a single column. Null maps to null and other
 /// values to non-null values, and the expression cannot raise. Integer overflow wraps, so the order
-/// is only kept for the values of the column within [`OrderKeeping::safe`].
+/// is only kept for the values of the column within [`OrderKeeping::safe`]. `None` also when no
+/// value is known to be safe (use [`is_order_keeping_column`] for the expression itself).
 ///
 /// `schema` is the schema the expression is evaluated on.
 pub fn order_keeping_column(
@@ -347,6 +353,13 @@ pub fn order_keeping_column(
     schema: &Schema,
 ) -> Option<OrderKeeping> {
     order_keeping_column_rec(node, arena, schema, 0)?.finish()
+}
+
+/// Whether `node` is an order-keeping expression of a single column, whatever the values for which
+/// it overflows. Enough to move a filter through a projection of it, which copies the expression;
+/// anything that reasons about the order of values needs [`order_keeping_column`].
+pub fn is_order_keeping_column(node: Node, arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    order_keeping_column_rec(node, arena, schema, 0).is_some()
 }
 
 /// Deeper expressions are not order-keeping, so that the dtype checks stay cheap.
@@ -372,6 +385,7 @@ fn order_keeping_column_rec(
             increasing: true,
             steps: Vec::new(),
             safe: Interval::ALL,
+            no_safe: false,
         });
     }
     let ctx = ToFieldContext::new(arena, schema);
@@ -698,6 +712,18 @@ mod tests {
         assert_eq!(s, (None, None));
     }
 
+    #[cfg(feature = "dtype-u128")]
+    #[test]
+    fn test_u128_has_no_statistics_but_is_order_keeping() {
+        let schema = Schema::from_iter([Field::new("x".into(), DataType::UInt128)]);
+        let mut arena = Arena::new();
+        let x = AExprBuilder::col("x", &mut arena);
+        let two = int(2, &mut arena);
+        let node = x.floor_divide(two, &mut arena).node();
+        assert_eq!(order_keeping_column(node, &arena, &schema), None);
+        assert!(is_order_keeping_column(node, &arena, &schema));
+    }
+
     #[cfg(feature = "dtype-i8")]
     #[test]
     fn test_always_overflowing_is_not_order_keeping() {
@@ -707,6 +733,21 @@ mod tests {
             x.plus(c.0, a).plus(c.1, a).plus(c.2, a)
         });
         assert_eq!(q, None);
+        // Still order-keeping for a projection, just not usable for statistics.
+        let schema = Schema::from_iter([Field::new("x".into(), DataType::Int8)]);
+        let mut arena = Arena::new();
+        let x = AExprBuilder::col("x", &mut arena);
+        let c = (
+            int(100, &mut arena),
+            int(100, &mut arena),
+            int(100, &mut arena),
+        );
+        let node = x
+            .plus(c.0, &mut arena)
+            .plus(c.1, &mut arena)
+            .plus(c.2, &mut arena)
+            .node();
+        assert!(is_order_keeping_column(node, &arena, &schema));
         let q = analyse(DataType::Int8, |x, a| {
             let c = (int(100, a), int(100, a));
             x.plus(c.0, a).plus(c.1, a)
