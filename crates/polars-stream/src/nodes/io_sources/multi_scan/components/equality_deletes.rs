@@ -1,4 +1,5 @@
-//! Iceberg equality deletes, applied as a keep-mask per data file.
+//! Iceberg equality deletes, applied by key in the read of a data file (single pass), or as a
+//! keep-mask from a separate read of its keys (two passes).
 //!
 //! Each group's delete files are read into one map: key -> greatest data sequence number. A
 //! data row is deleted if that number is greater than its data file's.
@@ -7,9 +8,9 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use polars_arrow::bitmap::MutableBitmap;
-use polars_async::executor::AbortOnDropHandle;
+use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_core::frame::DataFrame;
-use polars_core::prelude::Column;
+use polars_core::prelude::{Column, PlHashSet};
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
@@ -27,7 +28,7 @@ use polars_utils::row_counter::RowCounter;
 
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::components::equality_keys::{
-    EncodedKeys, KeyLayout, KeyMap, encode_keys, probe_maps,
+    EncodedKeys, EqualityProbeInit, KeyLayout, KeyMap, encode_keys, probe_maps,
 };
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::functions::calc_max_concurrent_scans;
@@ -51,7 +52,15 @@ pub struct EqualityDeletes {
     maps: Vec<tokio::sync::OnceCell<Arc<KeyMap>>>,
     /// Per group, the greatest data sequence number of its delete files.
     max_sequence_numbers: Vec<i64>,
+    /// The scan's projection for data files read in one pass, or the reason all use a mask.
+    single_pass: Result<SinglePassScan, &'static str>,
     verbose: bool,
+}
+
+pub struct SinglePassScan {
+    pub projection_builder: ProjectionBuilder,
+    /// Names that key columns read for the probe only must not take.
+    pub used_names: PlHashSet<PlSmallStr>,
 }
 
 impl EqualityDeletes {
@@ -63,6 +72,7 @@ impl EqualityDeletes {
         cast_columns_policy: CastColumnsPolicy,
         default_values: Option<Arc<IcebergDefaultFieldValues>>,
         table_has_name_mapping: bool,
+        single_pass: Result<SinglePassScan, &'static str>,
         verbose: bool,
     ) -> PolarsResult<Self> {
         let groups = &deletes.equality_groups;
@@ -122,6 +132,7 @@ impl EqualityDeletes {
             layouts,
             maps,
             max_sequence_numbers,
+            single_pass,
             verbose,
         })
     }
@@ -131,6 +142,68 @@ impl EqualityDeletes {
         refs.groups
             .iter()
             .any(|g| self.max_sequence_numbers[*g as usize] > refs.data_sequence_number)
+    }
+
+    /// The groups of `refs` with a delete file newer than the data file.
+    fn applicable_groups(&self, refs: &IcebergEqualityRefs) -> Vec<usize> {
+        refs.groups
+            .iter()
+            .map(|g| *g as usize)
+            .filter(|g| self.max_sequence_numbers[*g] > refs.data_sequence_number)
+            .collect()
+    }
+
+    /// The probe of a data file read in one pass, or the reason it is read with a mask. A group
+    /// of `refs` must apply. The key maps start building.
+    pub fn probe_init(
+        self: &Arc<Self>,
+        scan_source_idx: usize,
+        refs: &IcebergEqualityRefs,
+        cloud_options: Option<Arc<CloudOptions>>,
+        num_pipelines: usize,
+        task_metrics: Option<&TaskMetricAggregator>,
+    ) -> Result<EqualityProbeInit, &'static str> {
+        let scan = self.single_pass.as_ref().map_err(|reason| *reason)?;
+        let groups = self.applicable_groups(refs);
+        let key_schemas = &self.deletes.equality_groups;
+        // Raised by the key read of the mask.
+        let keys = key_union(groups.iter().map(|g| &key_schemas[*g].key_schema))
+            .map_err(|_| "key types")?;
+        let (projection_builder, key_names, hidden_columns) = scan
+            .projection_builder
+            .with_key_columns(&keys, &scan.used_names)?;
+
+        let probe_groups = groups
+            .iter()
+            .map(|g| {
+                let columns = key_schemas[*g]
+                    .key_schema
+                    .keys()
+                    .map(|id| keys.get_index_of(id).unwrap())
+                    .collect();
+                (columns, self.layouts[*g].clone())
+            })
+            .collect();
+
+        let this = self.clone();
+        let maps = AbortOnDropHandle::new(executor::spawn(
+            TaskPriority::Low,
+            task_metrics,
+            async move {
+                this.group_maps(&groups, &cloud_options, num_pipelines)
+                    .await
+            },
+        ));
+
+        Ok(EqualityProbeInit {
+            projection_builder,
+            hidden_columns,
+            scan_source_idx,
+            data_sequence_number: refs.data_sequence_number,
+            key_names,
+            groups: probe_groups,
+            maps,
+        })
     }
 
     /// The keep-mask over the data file's physical rows, `None` if no delete applies.
@@ -143,12 +216,7 @@ impl EqualityDeletes {
         num_pipelines: usize,
     ) -> PolarsResult<Option<MutableBitmap>> {
         let data_sequence_number = refs.data_sequence_number;
-        let groups: Vec<usize> = refs
-            .groups
-            .iter()
-            .map(|g| *g as usize)
-            .filter(|g| self.max_sequence_numbers[*g] > data_sequence_number)
-            .collect();
+        let groups = self.applicable_groups(refs);
         if groups.is_empty() {
             return Ok(None);
         }

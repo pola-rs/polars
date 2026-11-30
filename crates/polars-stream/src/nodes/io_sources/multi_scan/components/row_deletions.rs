@@ -20,6 +20,8 @@ use polars_plan::dsl::deletion::DeletionFilesList;
 #[cfg(feature = "python")]
 use polars_plan::dsl::deletion::DeltaDeletionVectorProvider;
 use polars_plan::dsl::{CastColumnsPolicy, ScanSource, ScanSources};
+#[cfg(feature = "parquet")]
+use polars_utils::aliases::PlHashSet;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_path::PlRefPath;
@@ -28,7 +30,9 @@ use polars_utils::slice_enum::Slice;
 
 use crate::metrics::IOMetrics;
 #[cfg(feature = "parquet")]
-use crate::nodes::io_sources::multi_scan::components::equality_deletes::EqualityDeletes;
+use crate::nodes::io_sources::multi_scan::components::equality_deletes::{
+    EqualityDeletes, SinglePassScan,
+};
 use crate::nodes::io_sources::multi_scan::components::equality_keys::EqualityProbeInit;
 #[cfg(feature = "parquet")]
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
@@ -106,6 +110,7 @@ impl DeletionFilesProvider {
                         config.cast_columns_policy.clone(),
                         default_values.clone(),
                         *table_has_name_mapping,
+                        single_pass_scan(config)?,
                         config.verbose,
                     )?))
                 } else {
@@ -184,6 +189,47 @@ impl DeletionFilesProvider {
                     return FileDeletesInit::default();
                 }
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
+
+                if let Some(refs) = file_equality {
+                    let probe = if file_deletes.position.is_some() {
+                        Err("position deletes")
+                    } else {
+                        equality
+                            .as_ref()
+                            .expect("built when a source has equality deletes")
+                            .probe_init(
+                                scan_source_idx,
+                                refs,
+                                cloud_options.clone(),
+                                num_pipelines,
+                                task_metrics,
+                            )
+                    };
+                    match probe {
+                        Ok(probe) => {
+                            if verbose {
+                                eprintln!(
+                                    "[EqualityDeletes]: scan_source_idx: {scan_source_idx}, \
+                                    single pass, keys: {:?}, hidden: {:?}",
+                                    probe.key_names,
+                                    probe.hidden_columns.iter_names().collect::<Vec<_>>(),
+                                );
+                            }
+                            return FileDeletesInit {
+                                mask: None,
+                                equality_probe: Some(probe),
+                            };
+                        },
+                        Err(reason) => {
+                            if verbose {
+                                eprintln!(
+                                    "[EqualityDeletes]: scan_source_idx: {scan_source_idx}, \
+                                    two passes ({reason})"
+                                );
+                            }
+                        },
+                    }
+                }
 
                 let position_fut = file_deletes.position.as_ref().map(|paths| {
                 if verbose {
@@ -539,6 +585,42 @@ impl DeletionFilesProvider {
 
 #[cfg(feature = "parquet")]
 type MaskFuture = std::pin::Pin<Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>>;
+
+/// The scan's projection for data files read in one pass with their equality deletes, or the
+/// reason all are read with a mask.
+#[cfg(feature = "parquet")]
+fn single_pass_scan(
+    config: &MultiScanConfig,
+) -> PolarsResult<Result<SinglePassScan, &'static str>> {
+    use polars_plan::dsl::MissingColumnsPolicy;
+
+    // A slice or row index counts the deleted rows of a file by position. Missing keys are
+    // inserted.
+    let reason = if config.pre_slice.is_some() {
+        Some("slice")
+    } else if config.row_index.is_some() {
+        Some("row index")
+    } else if !matches!(config.missing_columns_policy, MissingColumnsPolicy::Insert) {
+        Some("missing columns policy")
+    } else if config.file_reader_builder.reader_name()? != "parquet" {
+        Some("reader")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Ok(Err(reason));
+    }
+
+    let mut used_names: PlHashSet<PlSmallStr> =
+        config.final_output_schema.iter_names().cloned().collect();
+    if let Some(hive_parts) = &config.hive_parts {
+        used_names.extend(hive_parts.df().columns().iter().map(|c| c.name().clone()));
+    }
+    Ok(Ok(SinglePassScan {
+        projection_builder: config.file_projection_builder.clone(),
+        used_names,
+    }))
+}
 
 /// A builder for reading delete files and key columns, with a fixed byte window.
 #[cfg(feature = "parquet")]

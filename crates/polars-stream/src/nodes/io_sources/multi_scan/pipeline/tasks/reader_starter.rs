@@ -11,6 +11,7 @@ use polars_core::config::verbose_print_sensitive;
 use polars_core::prelude::{AnyValue, DataType};
 use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::IcebergSchema;
+use polars_core::schema::{Schema, SchemaRef};
 use polars_error::PolarsResult;
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
 use polars_plan::dsl::{MissingColumnsPolicy, ScanSource};
@@ -21,7 +22,9 @@ use tokio::sync::Semaphore;
 
 use crate::nodes::io_sources::multi_scan::components;
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
-use crate::nodes::io_sources::multi_scan::components::equality_keys::EqualityProbeInit;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::{
+    EqualityProbeInit, EqualityProbeRead,
+};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
@@ -464,7 +467,7 @@ async fn start_reader_impl(
         final_output_schema,
         output_schema_after_predicate,
         reader_capabilities,
-        file_projection_builder,
+        file_projection_builder: scan_projection_builder,
         cast_columns_policy,
         extra_columns_policy,
         missing_columns_policy,
@@ -489,26 +492,27 @@ async fn start_reader_impl(
         max_concurrent_scans,
     } = args_this_file;
 
-    let file_iceberg_schema: Option<IcebergSchema> = if let ProjectionBuilder::Iceberg {
-        projected_iceberg_schema,
-        table_has_name_mapping,
-        ..
-    } = &file_projection_builder
-    {
-        reader
-            .file_arrow_schema()
-            .await?
-            .map(|x| {
-                IcebergSchema::from_arrow_schema_with_name_mapping(
-                    x.as_ref(),
-                    projected_iceberg_schema,
-                    *table_has_name_mapping,
-                )
-            })
-            .transpose()?
-    } else {
-        None
+    // Extra columns are those of the scan's projection: under a name mapping, a key column read
+    // for the probe gives a file column a table field ID.
+    let forbid_file_iceberg_schema = match (&equality_probe, &forbid_extra_columns) {
+        (Some(_), Some(_)) => {
+            resolve_file_iceberg_schema(reader.as_mut(), &scan_projection_builder).await?
+        },
+        _ => None,
     };
+
+    // A file with an equality probe also reads the key columns the scan does not project.
+    let (file_projection_builder, hidden_columns, equality_probe) = match equality_probe {
+        Some(EqualityProbeRead {
+            projection_builder,
+            hidden_columns,
+            probe,
+        }) => (projection_builder, Some(hidden_columns), Some(probe)),
+        None => (scan_projection_builder, None, None),
+    };
+
+    let file_iceberg_schema =
+        resolve_file_iceberg_schema(reader.as_mut(), &file_projection_builder).await?;
 
     let file_projection = file_projection_builder.build_projection(
         None,
@@ -530,6 +534,7 @@ async fn start_reader_impl(
         file_projection: file_projection.clone(),
         reader_capabilities,
         external_filter_mask: external_filter_mask.clone(),
+        keep_predicate_in_post: equality_probe.is_some(),
         extra_ops_post: &mut extra_ops_post,
     }
     .push_operations();
@@ -564,16 +569,39 @@ async fn start_reader_impl(
             .collect();
 
         // A synthetic column may be absent from either schema.
-        let remap_idx = |idx: usize| {
-            final_output_schema
-                .get_at_index(idx)
-                .and_then(|(name, _)| narrow.index_of(name))
-                .unwrap_or(usize::MAX)
-        };
-        extra_ops_post.row_index_col_idx = remap_idx(extra_ops_post.row_index_col_idx);
-        extra_ops_post.file_path_col_idx = remap_idx(extra_ops_post.file_path_col_idx);
+        extra_ops_post.row_index_col_idx = remap_col_idx(
+            &final_output_schema,
+            narrow,
+            extra_ops_post.row_index_col_idx,
+        );
+        extra_ops_post.file_path_col_idx = remap_col_idx(
+            &final_output_schema,
+            narrow,
+            extra_ops_post.file_path_col_idx,
+        );
 
         final_output_schema = output_schema_after_predicate.take().unwrap();
+    }
+
+    // Key columns read for the probe only are dropped after the predicate.
+    if let Some(hidden) = hidden_columns.filter(|x| !x.is_empty()) {
+        let (wide, narrow) = with_hidden_columns(
+            &final_output_schema,
+            output_schema_after_predicate.as_ref(),
+            &hidden,
+        );
+        extra_ops_post.row_index_col_idx = remap_col_idx(
+            &final_output_schema,
+            &wide,
+            extra_ops_post.row_index_col_idx,
+        );
+        extra_ops_post.file_path_col_idx = remap_col_idx(
+            &final_output_schema,
+            &wide,
+            extra_ops_post.file_path_col_idx,
+        );
+        final_output_schema = wide;
+        output_schema_after_predicate = Some(narrow);
     }
 
     // Position of the first morsel sent by the reader.
@@ -747,7 +775,9 @@ async fn start_reader_impl(
         if let Ok(this_file_schema) = file_schema_rx.unwrap().recv().await {
             forbid_extra_columns.check_file_schema(
                 &this_file_schema,
-                file_iceberg_schema.as_ref(),
+                forbid_file_iceberg_schema
+                    .as_ref()
+                    .or(file_iceberg_schema.as_ref()),
                 scan_source.as_scan_source_ref().to_include_path_name(),
             )?;
         } else {
@@ -781,7 +811,7 @@ async fn start_reader_impl(
             scan_source_idx,
             hive_parts,
             external_filter_mask,
-            equality_probe: equality_probe.map(|x| x.probe),
+            equality_probe,
         }
         .initialize(first_morsel.df().await.schema())?
     } else {
@@ -837,4 +867,81 @@ async fn start_reader_impl(
     };
 
     Ok(state)
+}
+
+/// The schema of a data file by field ID, with the IDs of the name mapping of `builder` for a file
+/// without them. `None` if `builder` has no Iceberg column mapping.
+async fn resolve_file_iceberg_schema(
+    reader: &mut dyn FileReader,
+    builder: &ProjectionBuilder,
+) -> PolarsResult<Option<IcebergSchema>> {
+    let ProjectionBuilder::Iceberg {
+        projected_iceberg_schema,
+        table_has_name_mapping,
+        ..
+    } = builder
+    else {
+        return Ok(None);
+    };
+    reader
+        .file_arrow_schema()
+        .await?
+        .map(|x| {
+            IcebergSchema::from_arrow_schema_with_name_mapping(
+                x.as_ref(),
+                projected_iceberg_schema,
+                *table_has_name_mapping,
+            )
+        })
+        .transpose()
+}
+
+/// The index in `to` of the column at `idx` in `from`, or `usize::MAX`.
+fn remap_col_idx(from: &Schema, to: &Schema, idx: usize) -> usize {
+    from.get_at_index(idx)
+        .and_then(|(name, _)| to.index_of(name))
+        .unwrap_or(usize::MAX)
+}
+
+/// The post-applied schemas of a file read with `hidden` key columns: `wide` with them appended,
+/// and the schema after the predicate, which leaves them out.
+fn with_hidden_columns(
+    wide: &SchemaRef,
+    narrow: Option<&SchemaRef>,
+    hidden: &Schema,
+) -> (SchemaRef, SchemaRef) {
+    let mut post_wide = wide.as_ref().clone();
+    post_wide.extend(
+        hidden
+            .iter()
+            .map(|(name, dtype)| (name.clone(), dtype.clone())),
+    );
+    debug_assert_eq!(post_wide.len(), wide.len() + hidden.len());
+    (Arc::new(post_wide), narrow.unwrap_or(wide).clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_with_hidden_columns() {
+        let schema = |names: &[&str]| {
+            Arc::new(Schema::from_iter(
+                names.iter().map(|n| ((*n).into(), DataType::Int64)),
+            ))
+        };
+        let wide = schema(&["a", "path", "b"]);
+        let narrow = schema(&["b", "path"]);
+        let hidden = schema(&["__k"]);
+
+        let (post_wide, post_narrow) = with_hidden_columns(&wide, Some(&narrow), &hidden);
+        assert_eq!(post_wide, schema(&["a", "path", "b", "__k"]));
+        assert_eq!(post_narrow, narrow);
+        assert_eq!(remap_col_idx(&wide, &post_wide, 1), 1);
+        assert_eq!(remap_col_idx(&wide, &post_wide, usize::MAX), usize::MAX);
+
+        let (_, post_narrow) = with_hidden_columns(&wide, None, &hidden);
+        assert_eq!(post_narrow, wide);
+    }
 }

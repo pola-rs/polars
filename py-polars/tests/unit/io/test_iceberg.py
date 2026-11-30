@@ -12654,3 +12654,41 @@ def test_dml_iceberg_equality_deletes_concurrent_delete(
 
     tbl = tbl.catalog.load_table(tbl.name())
     assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
+    tbl.append(pa.table({"k": [4, 5], "v": ["d", "e"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, None, 5), [1])
+    # The key is renamed, and a new column takes its old name.
+    with tbl.update_schema() as update:
+        update.rename_column("k", "key")
+    with tbl.update_schema() as update:
+        update.add_column("k", StringType())
+    tbl.append(pa.table({"key": [2, 6], "v": ["b2", "f"], "k": ["x", "y"]}))
+
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.select("key", "v").collect().rows()) == [
+        (1, "a"),
+        (2, "b2"),
+        (3, "c"),
+        (4, "d"),
+        (6, "f"),
+    ]
+    # A slice in the scan reads the keys of a data file for a mask before its data.
+    for query in [
+        lambda q: q,
+        lambda q: q.select("v", "k"),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("key") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_null()).select("v"),
+    ]:
+        assert_frame_equal(
+            query(q).collect(),
+            query(q.head(10**9)).collect(),
+            check_row_order=False,
+        )

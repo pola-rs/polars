@@ -5,7 +5,7 @@ import subprocess
 import sys
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
@@ -579,15 +579,18 @@ def _scan_with_equality_deletes(
     position_deletes: dict[int, list[str]] | None = None,
     name_mapping: dict[int, list[str]] | None = None,
     default_values: Any = None,
+    include_file_paths: str | None = None,
+    extra_columns: Literal["ignore", "raise"] = "ignore",
 ) -> pl.LazyFrame:
     from polars.io.scan_options.cast_options import ScanCastOptions
 
     return pl.scan_parquet(
         sources,
+        include_file_paths=include_file_paths,
         schema=pl.DataFrame(table_schema.empty_table()).schema,
         cast_options=ScanCastOptions._default_iceberg(),
         missing_columns="insert",
-        extra_columns="ignore",
+        extra_columns=extra_columns,
         _column_mapping=("iceberg-column-mapping", table_schema, name_mapping),  # type: ignore[arg-type]
         _default_values=None if default_values is None else ("iceberg", default_values),
         _deletion_files=(  # type: ignore[arg-type]
@@ -771,6 +774,12 @@ def test_scan_equality_deletes_key_missing_from_data_file(
     )
 
     assert q.select("id").collect().to_series().to_list() == expect_ids
+    # Only the key is read, as a constant in `d0`.
+    assert q.select(pl.len()).collect().item() == len(expect_ids)
+    assert_frame_equal(
+        q.filter(pl.col("k").is_null()).select("id").collect(),
+        _two_passes(q).filter(pl.col("k").is_null()).select("id").collect(),
+    )
 
 
 @pytest.mark.write_disk
@@ -945,26 +954,336 @@ def test_scan_equality_deletes_string_key(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_equality_deletes_dropped_key_name_in_use(tmp_path: Path) -> None:
+@pytest.mark.parametrize("field_ids", [True, False])
+def test_scan_equality_deletes_dropped_key_name_in_use(
+    tmp_path: Path, field_ids: bool
+) -> None:
     import pyarrow as pa
 
-    # Key `id` (field 1) was dropped, then a new `id` (field 3) was added.
-    source = _iceberg_parquet(
-        tmp_path / "d.parquet",
-        id=(1, pa.array([1, 2, 3], pa.int64())),
-        v=(2, ["a", "b", "c"]),
-    )
+    # Key `id` (field 1) was dropped, then a new `id` (field 3) added.
+    if field_ids:
+        source = _iceberg_parquet(
+            tmp_path / "d.parquet",
+            id=(1, pa.array([1, 2, 3], pa.int64())),
+            v=(2, ["a", "b", "c"]),
+        )
+        name_mapping = key_names = None
+    else:
+        # Name mapping gives `id` to both fields: such a file uses the mask.
+        source = str(tmp_path / "d.parquet")
+        pl.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]}).write_parquet(source)
+        name_mapping = {2: ["v"], 3: ["id"]}
+        key_names = {1: ["id"]}
     delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))
     q = _scan_with_equality_deletes(
         [source],
         _iceberg_schema(v=(2, pa.string()), id=(3, pa.int64())),
+        [(_iceberg_schema(id=(1, pa.int64())), key_names, [(delete, 2)])],
+        {0: (1, [0])},
+        name_mapping=name_mapping,
+    )
+
+    assert_frame_equal(q.collect(), _two_passes(q).collect())
+    assert_frame_equal(q.select("v").collect(), pl.DataFrame({"v": ["a", "c"]}))
+    assert q.select(pl.len()).collect().item() == 2
+
+
+def _two_passes(q: pl.LazyFrame) -> pl.LazyFrame:
+    # With a slice in the scan, a data file's keys are read for a mask before its data.
+    return q.head(10**9)
+
+
+def _collect_verbose(
+    q: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> tuple[pl.DataFrame, str]:
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        capfd.readouterr()
+        out = q.collect(engine="streaming")
+        return out, capfd.readouterr().err
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_read_path(
+    tmp_path: Path,
+    write_position_deletes: WritePositionDeletes,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import pyarrow as pa
+
+    sources = [
+        _iceberg_parquet(
+            tmp_path / f"d{i}.parquet",
+            row_group_size=2,
+            id=(1, pa.array(ids, pa.int64())),
+            v=(2, [str(x) for x in ids]),
+        )
+        for i, ids in enumerate([[1, 2, 3, 4], [5, 6, 7, 8]])
+    ]
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", id=(1, pa.array([2, 7], pa.int64()))
+    )
+    key_schema = _iceberg_schema(id=(1, pa.int64()))
+
+    def scan(position_deletes: dict[int, list[str]] | None = None) -> pl.LazyFrame:
+        return _scan_with_equality_deletes(
+            sources,
+            _iceberg_schema(id=(1, pa.int64()), v=(2, pa.string())),
+            [(key_schema, None, [(delete, 2)])],
+            {0: (1, [0]), 1: (1, [0])},
+            position_deletes=position_deletes,
+        )
+
+    # One read per data file, not in order, and the filter is not pushed to it.
+    out, log = _collect_verbose(
+        scan().filter(pl.col("v") != "x").select(pl.col("id").sum(), pl.len()),
+        plmonkeypatch,
+        capfd,
+    )
+    assert out.row(0) == (27, 6)
+    assert log.count("single pass") == 2
+    data_reads = [x for x in log.splitlines() if "project: 2 / 2" in x]
+    assert len(data_reads) == 2
+    assert all("maintain_order: false" in x for x in data_reads)
+    assert all("predicate: None" in x for x in data_reads)
+    assert "project: 1 / 2" not in log
+
+    # A slice or a row index in the scan counts deleted rows by position.
+    out, log = _collect_verbose(scan().head(3), plmonkeypatch, capfd)
+    assert out["id"].to_list() == [1, 3, 4]
+    assert "two passes (slice)" in log
+    out, log = _collect_verbose(
+        scan().with_row_index().filter(pl.col("v") != "1"), plmonkeypatch, capfd
+    )
+    assert out["index"].to_list() == [1, 2, 3, 4, 5]
+    assert "two passes (row index)" in log
+
+    # Files with position deletes keep the mask, the others are read in one pass.
+    out, log = _collect_verbose(
+        scan({0: [write_position_deletes(pl.Series([0]))]}), plmonkeypatch, capfd
+    )
+    assert out["id"].to_list() == [3, 4, 5, 6, 8]
+    assert "scan_source_idx: 0, two passes (position deletes)" in log
+    assert "scan_source_idx: 1, single pass" in log
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda q: q,
+        # The key is read for the probe only.
+        lambda q: q.select("v"),
+        lambda q: q.filter(pl.col("id") > 2).select("v"),
+        lambda q: q.filter(pl.col("id") > 2),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("v") > "b").select(pl.len()),
+        # Deleted rows would be the top 2.
+        lambda q: q.sort("v").head(2),
+        # Ends the scan early.
+        lambda q: q.filter(pl.col("id") > 1).head(2),
+        lambda q: q.with_row_index(),
+        lambda q: q.with_row_index().filter(pl.col("v") > "b"),
+    ],
+)
+def test_scan_equality_deletes_queries(tmp_path: Path, query: Any) -> None:
+    import pyarrow as pa
+
+    sources = [
+        _iceberg_parquet(
+            tmp_path / f"d{i}.parquet",
+            row_group_size=2,
+            id=(1, pa.array(ids, pa.int64())),
+            v=(2, v),
+        )
+        for i, (ids, v) in enumerate(
+            [
+                ([1, 2, 3, 4, 5], ["a", "b", "c", "d", "e"]),
+                ([6, 7, None, 9], ["a", "f", "g", "h"]),
+            ]
+        )
+    ]
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", id=(1, pa.array([1, 6, None, 4], pa.int64()))
+    )
+    key_schema = _iceberg_schema(id=(1, pa.int64()))
+    q = _scan_with_equality_deletes(
+        sources,
+        _iceberg_schema(id=(1, pa.int64()), v=(2, pa.string())),
+        [(key_schema, None, [(delete, 2)])],
+        {0: (1, [0]), 1: (1, [0])},
+    )
+
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"id": [2, 3, 5, 7, 9], "v": ["b", "c", "e", "f", "h"]}),
+    )
+    assert_frame_equal(query(q).collect(), query(_two_passes(q)).collect())
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_all_rows_deleted_or_empty_file(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    sources = [
+        _iceberg_parquet(tmp_path / "d0.parquet", id=(1, pa.array([1, 2], pa.int64()))),
+        _iceberg_parquet(tmp_path / "d1.parquet", id=(1, pa.array([], pa.int64()))),
+    ]
+    schema = _iceberg_schema(id=(1, pa.int64()))
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", id=(1, pa.array([1, 2], pa.int64()))
+    )
+    q = _scan_with_equality_deletes(
+        sources, schema, [(schema, None, [(delete, 2)])], {0: (1, [0]), 1: (1, [0])}
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"id": []}, schema={"id": pl.Int64}))
+    assert q.select(pl.len()).collect().item() == 0
+
+    # A delete file that cannot be read raises, also for an empty data file.
+    missing = str(tmp_path / "missing.parquet")
+    for files in [{1: (1, [0])}, {0: (1, [0]), 1: (1, [0])}]:
+        q = _scan_with_equality_deletes(
+            sources, schema, [(schema, None, [(missing, 2)])], files
+        )
+        with pytest.raises((OSError, pl.exceptions.ComputeError)):
+            q.collect()
+        with pytest.raises((OSError, pl.exceptions.ComputeError)):
+            q.select(pl.len()).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_name_mapping_shared_by_reused_key(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    # `b` precedes the key `a` and maps the same name: the key reads as missing in
+    # the data read and as `x` in the key read.
+    source = str(tmp_path / "d.parquet")
+    pl.DataFrame({"x": [1, 2, 3]}).write_parquet(source)
+    delete = _iceberg_parquet(tmp_path / "e.parquet", a=(2, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(b=(1, pa.int64()), a=(2, pa.int64())),
+        [(_iceberg_schema(a=(2, pa.int64())), None, [(delete, 2)])],
+        {0: (1, [0])},
+        name_mapping={1: ["x"], 2: ["x"]},
+    )
+
+    assert_frame_equal(q.collect(), _two_passes(q).collect())
+    assert q.select(pl.len()).collect().item() == 2
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_extra_columns_of_scan_projection(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    # A file without field IDs: under the name mapping, the key read for the probe
+    # only maps `k` to a table field.
+    source = str(tmp_path / "d.parquet")
+    pl.DataFrame({"k": [1, 2], "v": ["a", "b"]}).write_parquet(source)
+    delete = _iceberg_parquet(tmp_path / "e.parquet", k=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(k=(1, pa.int64()), v=(2, pa.string())),
+        [(_iceberg_schema(k=(1, pa.int64())), None, [(delete, 2)])],
+        {0: (1, [0])},
+        name_mapping={1: ["k"], 2: ["v"]},
+        extra_columns="raise",
+    )
+
+    def outcome(q: pl.LazyFrame) -> Any:
+        try:
+            return q.collect().rows()
+        except pl.exceptions.SchemaError as e:
+            return str(e)
+
+    assert outcome(q) == [(1, "a")]
+    assert outcome(q.select("v")) == outcome(_two_passes(q).select("v"))
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_renamed_key_and_key_of_other_type(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet", old=(1, pa.array([1, 2, 3], pa.int32()))
+    )
+    delete = _iceberg_parquet(tmp_path / "e.parquet", k=(1, pa.array([2], pa.int32())))
+    for key_type in [pa.int64(), pa.int32()]:
+        q = _scan_with_equality_deletes(
+            [source],
+            _iceberg_schema(id=(1, pa.int64())),
+            [(_iceberg_schema(id=(1, key_type)), None, [(delete, 2)])],
+            {0: (1, [0])},
+        )
+        expect = pl.DataFrame({"id": [1, 3]})
+        assert_frame_equal(q.collect(), expect)
+        assert_frame_equal(_two_passes(q).collect(), expect)
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_hidden_key_name_in_use(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet",
+        id=(1, pa.array([1, 2], pa.int64())),
+        __polars_equality_key_1=(2, ["a", "b"]),
+    )
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(id=(1, pa.int64()), __polars_equality_key_1=(2, pa.string())),
+        [(_iceberg_schema(id=(1, pa.int64())), None, [(delete, 2)])],
+        {0: (1, [0])},
+        include_file_paths="path",
+    ).select("__polars_equality_key_1", "path")
+
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"__polars_equality_key_1": ["a"], "path": [source]}),
+    )
+
+
+@pytest.mark.write_disk
+def test_scan_equality_deletes_fallible_ops_see_live_rows_only(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    # The deleted row holds a `v` that does not cast to an integer, and a timestamp
+    # that overflows microseconds.
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet",
+        id=(1, pa.array([1, 2, 3], pa.int64())),
+        v=(2, ["1", "x", "3"]),
+        t=(3, pa.array([1, 9_300_000_000_000_000, 3], pa.timestamp("ms"))),
+    )
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(
+            id=(1, pa.int64()), v=(2, pa.string()), t=(3, pa.timestamp("us"))
+        ),
         [(_iceberg_schema(id=(1, pa.int64())), None, [(delete, 2)])],
         {0: (1, [0])},
     )
 
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.filter(pl.col("v").cast(pl.Int64, strict=True) > 1).select("id")
+
+    expect = pl.DataFrame({"id": [3]})
+    assert_frame_equal(query(q).collect(), expect)
+    assert_frame_equal(query(_two_passes(q)).collect(), expect)
+
+    # Casts applied after the reader.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
     expect = pl.DataFrame(
-        {"v": ["a", "c"], "id": [None, None]}, schema={"v": pl.String, "id": pl.Int64}
+        {"id": [1, 3], "t": [1000, 3000]}, schema={"id": pl.Int64, "t": pl.Datetime()}
     )
-    assert_frame_equal(q.collect(), expect)
-    assert_frame_equal(q.select("v").collect(), expect.select("v"))
-    assert q.select(pl.len()).collect().item() == 2
+    assert_frame_equal(q.select("id", "t").collect(), expect)
+    assert_frame_equal(_two_passes(q).select("id", "t").collect(), expect)
