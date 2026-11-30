@@ -12,7 +12,10 @@ import polars as pl
 from polars._plr import ComputeError
 from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
-from polars.lazyframe.resolver._resolver import ResolvedLazyFrameProps
+from polars.lazyframe.resolver._resolver import (
+    ResolvedLazyFrameProps,
+    _SharedSchemaResolver,
+)
 from polars.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -173,6 +176,90 @@ def test_lazyframe_resolver_file_skipped_predicate_on_pruned_column(
         pl.DataFrame({"v": [10, 11]}),
         check_row_order=False,
     )
+
+
+def test_lazyframe_resolver_uses_ordinary_schema() -> None:
+    class Resolver(InMemoryLazyFrameResolver):
+        def _schema_for_query(self) -> None:
+            pytest.fail("called an unrelated helper on the custom resolver")
+
+        _should_share_schema = _schema_for_query
+        _try_shared_schema = _schema_for_query
+
+    lf = pl.LazyFrame({"a": [1]})
+    assert Resolver(lf).lazy().collect_schema() == lf.collect_schema()
+
+
+def _reused_scan_branches(lf: pl.LazyFrame) -> pl.LazyFrame:
+    return pl.concat([lf.filter(pl.col("a") == i) for i in range(4)])
+
+
+def test_lazyframe_resolver_shared_schema() -> None:
+    class Resolver(_SharedSchemaResolver, InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls: list[str] = []
+
+        def schema(self) -> SchemaDict:
+            self.calls.append("schema")
+            return super().schema()
+
+        def _try_shared_schema(self) -> SchemaDict | None:
+            self.calls.append("shared")
+            return self.lf.collect_schema()
+
+        def _unshared_schema(self) -> SchemaDict:
+            self.calls.append("unshared")
+            return self.lf.collect_schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    assert resolver.calls == ["shared"]
+    assert q.collect().height == 4
+
+
+def test_lazyframe_resolver_shared_schema_declined() -> None:
+    class Resolver(_SharedSchemaResolver, InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls: list[str] = []
+
+        def _try_shared_schema(self) -> SchemaDict | None:
+            self.calls.append("shared")
+            return None
+
+        def _unshared_schema(self) -> SchemaDict:
+            self.calls.append("unshared")
+            return self.lf.collect_schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    # One attempt is shared; each declined visit then fetches its own schema.
+    assert resolver.calls.count("shared") == 1
+    assert resolver.calls.count("unshared") >= 1
+    assert "schema" not in resolver.calls
+
+
+def test_lazyframe_resolver_not_opted_in_schema() -> None:
+    class Resolver(InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls = 0
+
+        def schema(self) -> SchemaDict:
+            self.calls += 1
+            return super().schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    # Unchanged: every branch asks for its own schema.
+    assert resolver.calls == 4
 
 
 @pytest.mark.parametrize("n_columns", [1, 2])

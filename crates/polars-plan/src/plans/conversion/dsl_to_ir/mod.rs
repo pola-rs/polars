@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 
 use either::Either;
 use expr_expansion::rewrite_projections;
+#[cfg(feature = "python")]
+use futures::FutureExt;
 use futures::stream::FuturesUnordered;
 use hive::{HivePartitionsDf, hive_partitions_from_paths};
 use polars_arrow::datatypes::ArrowSchemaRef;
@@ -13,6 +15,8 @@ use polars_core::runtime::ASYNC;
 use polars_defs::time::group_by::dynamic_boundary_dtype;
 use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
+#[cfg(feature = "python")]
+use polars_utils::aliases::PlIndexMap;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_path::PlRefPath;
@@ -143,6 +147,8 @@ async fn fetch_metadata(
     let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
     let mut resolver_futures =
         FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+    #[cfg(feature = "python")]
+    let mut shared_schema_attempts = PlIndexMap::<_, futures::future::Shared<_>>::default();
 
     for dsl in lp.into_iter() {
         match dsl {
@@ -171,24 +177,68 @@ async fn fetch_metadata(
                 resolver_schema,
                 resolved_cache: _,
             } => {
-                let resolver = Arc::clone(resolver);
-                let resolver_schema = Arc::clone(resolver_schema);
-
-                if resolver_schema.lock().unwrap().is_none() {
-                    resolver_futures.push(
-                        match resolver.schema(
-                            #[cfg(feature = "python")]
-                            Arc::clone(&*py_scan_resolve_threadpool),
-                        ) {
-                            Ok(fut) => Box::pin(async move {
-                                let schema = fut.await?;
-                                *resolver_schema.lock().unwrap() = Some(schema);
-                                Ok(())
-                            }),
-                            Err(e) => Box::pin(std::future::ready(Err(e))),
-                        },
-                    )
+                if resolver_schema.lock().unwrap().is_some() {
+                    continue;
                 }
+
+                let resolver_schema = Arc::clone(resolver_schema);
+                #[cfg(feature = "python")]
+                if let Some(python) = resolver.python() {
+                    use indexmap::map::Entry;
+
+                    // Cloned scan nodes share this schema slot. Keep waiters on the
+                    // async side so they don't occupy blocking workers.
+                    let attempt = match shared_schema_attempts.entry(Arc::as_ptr(&resolver_schema))
+                    {
+                        Entry::Occupied(entry) => Some(entry.get().clone()),
+                        Entry::Vacant(entry) => match python.shares_schema() {
+                            Ok(false) => None,
+                            Ok(true) => {
+                                let pool = Arc::clone(&*py_scan_resolve_threadpool);
+                                let cache = Arc::clone(&resolver_schema);
+                                let attempt = async move {
+                                    let Some(schema) = python.try_shared_schema(pool).await? else {
+                                        return PolarsResult::Ok(false);
+                                    };
+                                    *cache.lock().unwrap() = Some(schema);
+                                    Ok(true)
+                                }
+                                .shared();
+                                Some(entry.insert(attempt).clone())
+                            },
+                            Err(e) => {
+                                resolver_futures.push(Box::pin(std::future::ready(Err(e))));
+                                continue;
+                            },
+                        },
+                    };
+
+                    if let Some(attempt) = attempt {
+                        let pool = Arc::clone(&*py_scan_resolve_threadpool);
+                        resolver_futures.push(Box::pin(async move {
+                            if !attempt.await? {
+                                let schema = python.unshared_schema(pool).await?;
+                                *resolver_schema.lock().unwrap() = Some(schema);
+                            }
+                            Ok(())
+                        }));
+                        continue;
+                    }
+                }
+
+                resolver_futures.push(
+                    match resolver.schema(
+                        #[cfg(feature = "python")]
+                        Arc::clone(&*py_scan_resolve_threadpool),
+                    ) {
+                        Ok(fut) => Box::pin(async move {
+                            let schema = fut.await?;
+                            *resolver_schema.lock().unwrap() = Some(schema);
+                            Ok(())
+                        }),
+                        Err(e) => Box::pin(std::future::ready(Err(e))),
+                    },
+                );
             },
             _ => {},
         }
@@ -209,7 +259,7 @@ async fn fetch_metadata(
 
 /// Runs the futures until the first error.
 async fn run_all(
-    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>,
+    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>> + '_>>>,
 ) -> PolarsResult<()> {
     use futures::stream::StreamExt;
     while let Some(result) = futures.next().await {
