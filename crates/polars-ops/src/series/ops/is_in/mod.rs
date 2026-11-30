@@ -595,17 +595,10 @@ where
     let to_categories = match (ca_in.dtype(), other.dtype().inner_dtype().unwrap()) {
         (DataType::Enum(_, mapping) | DataType::Categorical(_, mapping), DataType::String) => {
             (&|s: Series| {
-                let ca = s.str()?;
                 // A string without a category must not read as a null element, so it maps to
                 // an id no category has: the physical type always leaves its maximum unused.
                 let absent = <T::Native as num_traits::Bounded>::max_value();
-                let ca: ChunkedArray<T::PolarsPhysical> = ca
-                    .iter()
-                    .map(|opt_s| {
-                        opt_s.map(|s| mapping.get_cat(s).map_or(absent, T::Native::from_cat))
-                    })
-                    .collect_ca(PlSmallStr::EMPTY);
-                Ok(ca.into_series())
+                Ok(super::lookup_categories::<T>(s.str()?, mapping, Some(absent)).into_series())
             }) as _
         },
         (DataType::Categorical(lcats, _), DataType::Categorical(rcats, _)) => {
