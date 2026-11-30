@@ -34,6 +34,7 @@ pub mod nan;
 pub mod propagate_dictionary;
 pub mod propagate_nulls;
 pub mod rebuild_list;
+pub mod reverse;
 pub mod rolling;
 pub mod selection;
 pub mod size;
