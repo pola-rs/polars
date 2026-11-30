@@ -600,6 +600,20 @@ fn test_simplify_expr() {
 }
 
 #[test]
+fn test_floor_div_untyped_float_by_bool_column() {
+    let df = df!("b" => [true]).unwrap();
+    let out = df
+        .lazy()
+        .select([
+            lit(1.0).floor_div(col("b")).alias("l"),
+            col("b").floor_div(lit(1.0)).alias("r"),
+        ])
+        .collect()
+        .unwrap();
+    assert_eq!(out, df!("l" => [1.0f64], "r" => [1.0f64]).unwrap());
+}
+
+#[test]
 fn test_lazy_wildcard() {
     let df = load_df();
     let new = df.clone().lazy().select([col("*")]).collect().unwrap();

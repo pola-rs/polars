@@ -168,6 +168,12 @@ pub(super) fn coerced_binop_dtype(
     use DataType::*;
     // don't coerce string with number comparisons. They must error
     match (&type_left, &type_right, op) {
+        // The supertype of an untyped float and a Boolean is unknown, so nothing would be
+        // cast and the floor-division kernel would read the Boolean as Float64.
+        (Boolean, Unknown(UnknownKind::Float), Operator::FloorDivide)
+        | (Unknown(UnknownKind::Float), Boolean, Operator::FloorDivide) => {
+            return Ok(Some(Float64));
+        },
         #[cfg(not(feature = "dtype-categorical"))]
         (DataType::String, dt, op) | (dt, DataType::String, op)
             if op.is_comparison_or_bitwise() && dt.is_primitive_numeric() =>
