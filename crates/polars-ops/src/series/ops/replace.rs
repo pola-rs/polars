@@ -49,10 +49,11 @@ pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult
         keep_nulls: true,
     })?;
 
+    validate_old(&old)?;
+    let (old, new) = drop_unknown_keys(s, old, new)?;
     if old.is_empty() {
         return Ok(s.clone());
     }
-    validate_old(&old)?;
 
     let dtype = s.dtype();
     let old = old.strict_cast(dtype)?;
@@ -111,6 +112,7 @@ pub fn replace_or_default(
     };
     let default = default.cast(&return_dtype)?;
 
+    let (old, new) = drop_unknown_keys(s, old, new)?;
     if old.is_empty() {
         return default.broadcast_owned_to(s.len());
     }
@@ -171,6 +173,17 @@ pub fn replace_strict(
         )
     }
 
+    let (old, new) = drop_unknown_keys(s, old, new)?;
+    if old.is_empty() {
+        // No key can match, so only an all-null input is fully replaced (by nulls).
+        let unmatched = BooleanChunked::full_null(PlSmallStr::EMPTY, s.len());
+        ensure_all_replaced(&unmatched, s, false, false)?;
+        let dtype = match &return_dtype {
+            Some(dtype) => new.clear().strict_cast(dtype)?.dtype().clone(),
+            None => new.dtype().clone(),
+        };
+        return Ok(Series::full_null(s.name().clone(), s.len(), &dtype));
+    }
     let old = old.strict_cast(s.dtype())?;
 
     let new = match return_dtype {
@@ -192,6 +205,34 @@ fn validate_old(old: &Series) -> PolarsResult<()> {
         InvalidOperation: "`old` input for `replace` must not contain duplicates"
     );
     Ok(())
+}
+
+/// Drops the `old` values a Categorical `s` has no category for, and the `new` values paired with
+/// them: they can't match, and a cast to the dtype of `s` would add them to its categories.
+#[cfg_attr(not(feature = "dtype-categorical"), allow(unused))]
+fn drop_unknown_keys(s: &Series, old: Series, new: Series) -> PolarsResult<(Series, Series)> {
+    #[cfg(feature = "dtype-categorical")]
+    if s.dtype().is_categorical()
+        && old.dtype() != s.dtype()
+        && matches!(
+            old.dtype(),
+            DataType::String | DataType::Categorical(..) | DataType::Enum(..)
+        )
+    {
+        let known = to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?;
+        let kept = &known.is_not_null() | &old.is_null();
+        if kept.all() {
+            return Ok((known, new));
+        }
+        let new = if new.len() == 1 {
+            new
+        } else {
+            validate_new(&new, &old)?;
+            new.filter(&kept)?
+        };
+        return Ok((known.filter(&kept)?, new));
+    }
+    Ok((old, new))
 }
 
 // Fast path for replacing by a single value

@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 import polars as pl
+from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 def test_fill_null_minimal_upcast_4056() -> None:
@@ -27,6 +33,76 @@ def test_fill_enum_upcast() -> None:
     expected = pl.Series(["a", "b", "b"], dtype=dtype)
     assert s_filled.dtype == dtype
     assert_series_equal(s_filled, expected)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_fill_null_enum_values(engine: EngineType) -> None:
+    dtype = pl.Enum(["a", "b", "c"])
+    lf = pl.LazyFrame(
+        {"s": ["a", None], "f": ["absent", "c"]},
+        schema={"s": dtype, "f": pl.String},
+    )
+
+    # only the values that fill a null should be in the Enum.
+    for fill in ["c", pl.col("f")]:
+        result = lf.select(pl.col("s").fill_null(fill)).collect(engine=engine)
+        assert_frame_equal(result, pl.DataFrame({"s": ["a", "c"]}, schema={"s": dtype}))
+
+    with pytest.raises(
+        InvalidOperationError,
+        match="conversion from `str` to `enum` failed",
+    ):
+        lf.select(pl.col("s").fill_null("absent")).collect(engine=engine)
+
+    s = pl.Series(["a", "b"], dtype=dtype)
+    assert_series_equal(s.fill_null("absent"), s)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_fill_null_categorical_adds_only_used_values(
+    category_mapping: pl.Categories, engine: EngineType
+) -> None:
+    cats = category_mapping
+    dtype = pl.Categorical(cats)
+    unused_column, used_column, unused_literal, used_literal, scalar = (
+        str(uuid4()) for _ in range(5)
+    )
+    lf = pl.LazyFrame(
+        {"s": ["a", None], "f": [unused_column, used_column]},
+        schema={"s": dtype, "f": pl.String},
+    ).with_columns(scalar=pl.lit(scalar))
+    s = pl.col("s")
+    result = lf.select(
+        column=s.fill_null(pl.col("f")).fill_null(unused_literal),
+        scalar=s.fill_null(pl.col("scalar")),
+        literal=s.fill_null(used_literal),
+    ).collect(engine=engine)
+    assert result.to_dict(as_series=False) == {
+        "column": ["a", used_column],
+        "scalar": ["a", scalar],
+        "literal": ["a", used_literal],
+    }
+    assert result.schema == {"column": dtype, "scalar": dtype, "literal": dtype}
+    assert all(value in cats for value in (used_column, used_literal, scalar))
+    assert all(value not in cats for value in (unused_column, unused_literal))
+
+
+def test_fill_null_categorical_scalar_with_string_series() -> None:
+    dtype = pl.Categorical(pl.Categories.random())
+    result = pl.select(
+        pl.lit(None, dtype=dtype).fill_null(pl.lit(pl.Series(["x", "y"])))
+    )
+    assert_series_equal(
+        result.to_series(), pl.Series("literal", ["x", "y"], dtype=dtype)
+    )
+
+
+def test_fill_null_categorical_full_categories_raises() -> None:
+    cats = pl.Categories.random(physical=pl.UInt8)
+    s = pl.Series([f"c{i}" for i in range(255)] + [None], dtype=pl.Categorical(cats))
+    with pytest.raises(ComputeError, match="more categories than the maximum"):
+        s.fill_null("new")
+    assert s.fill_null("c0")[-1] == "c0"
 
 
 def test_fill_null_static_schema_4843() -> None:
