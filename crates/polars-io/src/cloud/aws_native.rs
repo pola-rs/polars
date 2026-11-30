@@ -31,12 +31,21 @@ pub(crate) async fn profile_provider(
     source: CredentialSource,
     region: Option<String>,
 ) -> PolarsResult<PlCredentialProvider> {
-    // The files Polars read.
+    // The files Polars read; a missing one is empty, as for the AWS CLI.
     let [config, credentials] = &profile.files;
-    let files = EnvConfigFiles::builder()
-        .with_file(EnvConfigFileKind::Config, resolve_homedir(config))
-        .with_file(EnvConfigFileKind::Credentials, resolve_homedir(credentials))
-        .build();
+    let mut files = EnvConfigFiles::builder();
+    for (kind, path) in [
+        (EnvConfigFileKind::Config, config),
+        (EnvConfigFileKind::Credentials, credentials),
+    ] {
+        let path = resolve_homedir(path.as_str());
+        files = if path.exists() {
+            files.with_file(kind, path)
+        } else {
+            files.with_contents(kind, "")
+        };
+    }
+    let files = files.build();
     // For STS; the AWS CLI's default, the global endpoint, is in us-east-1.
     let region = Region::new(region.unwrap_or_else(|| "us-east-1".to_string()));
     let provider = SharedCredentialsProvider::new(
@@ -105,4 +114,28 @@ fn to_polars_error(err: &CredentialsError, profile: &str, sso: bool) -> PolarsEr
         false => String::new(),
     };
     polars_err!(ComputeError: "cannot load AWS profile '{profile}': {message}{hint}")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::cloud::aws_profile::aws_profile_values;
+
+    #[test]
+    fn profile_without_credentials_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = r#"[default]
+credential_process = echo '{"Version": 1, "AccessKeyId": "AKID", "SecretAccessKey": "secret"}'
+"#;
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("config"), config).unwrap();
+        let profile = AwsProfile {
+            name: "default".to_string(),
+            named: false,
+            files: [path("config"), path("credentials")],
+            values: aws_profile_values("default", Some(config), None),
+        };
+        let provider = profile_provider(&profile, CredentialSource::Process, None);
+        assert!(ASYNC.block_on(provider).is_ok());
+    }
 }
