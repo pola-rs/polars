@@ -187,7 +187,7 @@ jobs:
         run: |
           maturin develop --manifest-path polars-delta/Cargo.toml
           # The plugin tests skip when the module is missing; fail here instead.
-          python -c 'import polars_delta'
+          python -c 'import polars_delta; import polars._plr as plr; from polars.io.delta._plugin import _plugin_capsule; assert hasattr(plr, "_delta_plugin_scan"); assert _plugin_capsule(plr._IO_PLUGIN_IDS) is not None'
 
       - name: Run doctests
         if: github.event_name != 'push' && matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest' && !matrix.variant

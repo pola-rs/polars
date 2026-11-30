@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import pickle
 import re
@@ -7,6 +8,7 @@ import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
@@ -77,11 +79,133 @@ def new_pl_delta_dataset(source: str | DeltaTable) -> DeltaScanResolver:
     )
 
 
+@pytest.mark.parametrize(
+    ("uri", "table_schema"),
+    [
+        ("s3://bucket/literal%20space", None),
+        ("s3://bucket/literal%2520space", "{}"),
+        ("s3://bucket/name?query", None),
+    ],
+)
+def test_delta_legacy_native_state_prevents_ambiguous_fallback(
+    uri: str, table_schema: str | None
+) -> None:
+    dataset = new_pl_delta_dataset(uri)
+    state = dataset.__getstate__()
+    state.pop("_root_planner")
+    state.pop("_table_uri_escaped")
+    state.update(
+        _plugin_enabled=True, _resolved_version=0, _plugin_table_schema=table_schema
+    )
+    dataset.__setstate__(state)
+
+    restored = pickle.loads(pickle.dumps(dataset))
+    with pytest.raises(pl.exceptions.ComputeError, match="cannot reliably reopen"):
+        restored.table()
+
+
+@pytest.mark.parametrize(
+    ("planner", "uri_escaped", "message"),
+    [
+        (True, None, "cannot recover the original Delta cloud path"),
+        (None, False, "cannot recover the original planner"),
+    ],
+)
+def test_delta_rejects_unrecoverable_legacy_pinned_cloud_path(
+    planner: bool | None, uri_escaped: bool | None, message: str
+) -> None:
+    dataset = new_pl_delta_dataset("s3://bucket/literal%20space")
+    state = dataset.__getstate__()
+    state.pop("_root_planner")
+    state.update(
+        version=0,
+        _resolved_version=0,
+        _plugin_enabled=planner,
+        _table_uri_escaped=uri_escaped,
+    )
+
+    with pytest.raises(pl.exceptions.ComputeError, match=message):
+        dataset.__setstate__(state)
+
+
+@pytest.mark.parametrize("planner_saved", [False, True])
+def test_delta_legacy_deltalake_state_preserves_cloud_path(
+    monkeypatch: pytest.MonkeyPatch, planner_saved: bool
+) -> None:
+    uri = "s3://bucket/literal%20space"
+    dataset = new_pl_delta_dataset(uri)
+    state = dataset.__getstate__()
+    state.pop("_root_planner")
+    if planner_saved:
+        state.pop("_table_uri_escaped")
+        state["_plugin_enabled"] = False
+    else:
+        state["_plugin_root_requires_native"] = False
+    state["_resolved_version"] = 0
+    dataset.__setstate__(state)
+    restored = pickle.loads(pickle.dumps(dataset))
+
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    monkeypatch.setattr(
+        "polars.io.delta._plugin.use_plugin_planner",
+        lambda: pytest.fail("must reopen legacy deltalake URI through deltalake"),
+    )
+    assert restored._plugin_scan() is None
+    assert restored.table_uri() == uri
+
+
+@pytest.mark.parametrize(
+    ("uri", "escaped", "root_planner"),
+    [
+        ("s3://bucket/ordinary", False, None),
+        ("s3://bucket/literal%text", False, None),
+        ("s3://bucket/literal%20space", True, None),
+        ("s3://bucket/literal%20space", False, "deltalake"),
+        ("s3://bucket/literal%2520space", True, "deltalake"),
+    ],
+)
+def test_delta_deltalake_root_planner_tracks_native_spelling(
+    monkeypatch: pytest.MonkeyPatch, uri: str, escaped: bool, root_planner: str | None
+) -> None:
+    dataset = new_pl_delta_dataset(uri)
+    dataset._table_uri_escaped = escaped
+
+    class Table:
+        def metadata(self) -> Any:
+            return SimpleNamespace(id="table-id")
+
+    monkeypatch.setattr(
+        "polars.io.delta._utils._get_delta_lake_table", lambda **_: Table()
+    )
+    monkeypatch.setattr(
+        "polars.io.delta._scan_resolver._check_reader_protocol", lambda _: None
+    )
+
+    dataset.table()
+    restored = pickle.loads(pickle.dumps(dataset))
+    assert restored._root_planner == root_planner
+
+
 def test_scan_delta(delta_table_path: Path) -> None:
     ldf = pl.scan_delta(delta_table_path, version=0)
 
     expected = pl.DataFrame({"name": ["Joey", "Ivan"], "age": [14, 32]})
     assert_frame_equal(expected, ldf.collect(), check_dtypes=False)
+
+
+def test_scan_delta_pathlike_source(delta_table_path: Path) -> None:
+    from pathlib import PurePath
+
+    expected = pl.scan_delta(str(delta_table_path)).collect()
+    assert_frame_equal(pl.scan_delta(PurePath(delta_table_path)).collect(), expected)
+
+    class Like:
+        def __fspath__(self) -> str:
+            return str(delta_table_path)
+
+    assert_frame_equal(pl.read_delta(Like()), expected)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="source must be"):
+        pl.scan_delta(1)  # type: ignore[arg-type]
 
 
 def test_scan_delta_version(delta_table_path: Path) -> None:
@@ -120,9 +244,14 @@ def test_scan_delta_timestamp_version(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("planner", [None, "plugin", "deltalake"])
 def test_scan_delta_timestamp_version_before_first_commit_clamps(
-    tmp_path: Path,
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str | None
 ) -> None:
+    if planner is None:
+        plmonkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        _planner_or_skip(plmonkeypatch, planner)
     for i in range(3):
         pl.DataFrame({"a": [i]}).write_delta(tmp_path, mode="append")
 
@@ -868,6 +997,8 @@ def test_scan_delta_storage_options_from_delta_table(
 ) -> None:
     import polars.io.delta._scan_resolver
 
+    # This test inspects the deltalake planner's scan_parquet call.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     storage_options_checked = False
 
     def assert_scan_parquet_storage_options(*a: Any, **kw: Any) -> Any:
@@ -1370,17 +1501,129 @@ def test_scan_delta_column_mapping_raises_30179(
     _write_column_mapped_delta_table(tmp_path, protocol)
     source = DeltaTable(tmp_path) if as_delta_table else str(tmp_path)
 
-    with pytest.raises(DeltaProtocolError, match=match):
-        pl.read_delta(source, use_pyarrow=use_pyarrow)
-    with pytest.raises(DeltaProtocolError, match=match):
-        pl.scan_delta(source, use_pyarrow=use_pyarrow).filter(
-            pl.col("id") == 2
-        ).collect()
+    from polars.io.delta._plugin import use_plugin_planner
 
-    # Pickling must not run the check.
+    plugin = use_plugin_planner()
+    expected = pl.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]})
+    if plugin and not use_pyarrow:
+        assert_frame_equal(pl.read_delta(source), expected)
+        assert_frame_equal(
+            pl.scan_delta(source).filter(pl.col("id") == 2).collect(),
+            expected.filter(pl.col("id") == 2),
+        )
+    else:
+        with pytest.raises(DeltaProtocolError, match=match):
+            pl.read_delta(source, use_pyarrow=use_pyarrow)
+        with pytest.raises(DeltaProtocolError, match=match):
+            pl.scan_delta(source, use_pyarrow=use_pyarrow).filter(
+                pl.col("id") == 2
+            ).collect()
+
+    # Pickling must not run the check; the reloaded table uses the selected planner.
     dataset = pickle.loads(pickle.dumps(new_pl_delta_dataset(source)))
-    with pytest.raises(DeltaProtocolError, match=match):
-        dataset.schema()
+    if plugin:
+        assert dataset.schema() == expected.schema
+    else:
+        with pytest.raises(DeltaProtocolError, match=match):
+            dataset.schema()
+
+
+_V2 = {"minReaderVersion": 2, "minWriterVersion": 5}
+
+
+def _v3(*features: str) -> dict[str, Any]:
+    return {
+        "minReaderVersion": 3,
+        "minWriterVersion": 7,
+        "readerFeatures": list(features),
+        "writerFeatures": list(features),
+    }
+
+
+_CAN = "polars-delta can read tables with these features"
+_FORCED_HINT = f"; POLARS_DELTA_PLANNER=deltalake selects the deltalake planner, which cannot read this table; {_CAN}: unset it to use polars-delta"
+_ROOT_HINT = f"; this path is read with deltalake by default; {_CAN}: set POLARS_DELTA_PLANNER=plugin to read it natively"
+
+
+@pytest.mark.parametrize(
+    ("protocol", "scenario", "hint"),
+    [
+        (_V2, "missing", None),
+        (_v3("columnMapping"), "missing", None),
+        (_v3("typeWidening"), "missing", None),
+        (_v3("typeWidening-preview"), "missing", None),
+        (_v3("columnMapping"), "forced", _FORCED_HINT),
+        (_V2, "forced", _FORCED_HINT),
+        (_v3("columnMapping"), "forced_missing", None),
+        (_v3("columnMapping"), "forced_incompatible", None),
+        (_v3("columnMapping"), "ambiguous_root", _ROOT_HINT),
+        (_v3("columnMapping"), "ambiguous_root_missing", None),
+        (_v3("columnMapping"), "incompatible", None),
+        (_v3("columnMapping"), "failed", None),
+        (_v3("columnMapping"), "native_refused", None),
+        # A feature that neither planner supports gets no hint.
+        (_v3("variantShredding"), "missing", None),
+        (_v3("timestampNtz", "timestampNanos"), "forced", None),
+    ],
+)
+@pytest.mark.filterwarnings("ignore::polars.exceptions.PerformanceWarning")
+@pytest.mark.write_disk
+def test_delta_reader_protocol_error_hints_native_planner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: dict[str, Any],
+    scenario: str,
+    hint: str | None,
+) -> None:
+    from polars.io.delta import _plugin
+
+    _write_column_mapped_delta_table(tmp_path, protocol)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+
+    def unavailable(exc: Exception) -> None:
+        def capsule(_: list[str]) -> None:
+            raise exc
+
+        monkeypatch.setattr(_plugin, "_plugin_capsule", capsule)
+
+    missing = ModuleNotFoundError("no polars_delta", name="polars_delta")
+    incompatible = _plugin.IncompatiblePluginError("no shared contract")
+    if scenario.startswith("forced_"):
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+        unavailable(missing if scenario == "forced_missing" else incompatible)
+    elif scenario == "forced":
+        pytest.importorskip("polars_delta")
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    elif scenario.startswith("ambiguous_root"):
+        monkeypatch.setattr(
+            DeltaScanResolver, "_caller_cloud_root_is_ambiguous", lambda _: True
+        )
+        if scenario.endswith("_missing"):
+            unavailable(missing)
+        else:
+            pytest.importorskip("polars_delta")
+    elif scenario == "missing":
+        unavailable(missing)
+    elif scenario == "incompatible":
+        unavailable(incompatible)
+    elif scenario == "failed":
+        unavailable(RuntimeError("cannot load"))
+    else:
+        pytest.importorskip("polars_delta")
+
+        def refuse(*_: Any, **__: Any) -> None:
+            raise NotImplementedError
+
+        monkeypatch.setattr(_plugin, "plugin_scan", refuse)
+
+    with pytest.raises(DeltaProtocolError) as e:
+        pl.scan_delta(str(tmp_path)).collect_schema()
+    message = str(e.value)
+    if hint is None:
+        assert "polars-delta" not in message
+        assert "POLARS_DELTA_PLANNER" not in message
+    else:
+        assert message.endswith(hint)
 
 
 @pytest.mark.parametrize("use_pyarrow", [True, False])
@@ -1686,6 +1929,8 @@ def test_scan_delta_resolves_heavy_footers(
 
     import polars.io.delta._scan_resolver as delta_resolver
 
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+
     plmonkeypatch.setattr(
         delta_resolver,
         "scan_parquet",
@@ -1785,6 +2030,8 @@ def test_scan_delta_resolves_heavy_footers_with_encoded_partition_values(
 
     import polars.io.delta._scan_resolver as delta_resolver
 
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+
     plmonkeypatch.setattr(
         delta_resolver,
         "scan_parquet",
@@ -1835,6 +2082,8 @@ def test_scan_delta_resolves_heavy_footers_on_object_store(
     from functools import partial
 
     import polars.io.delta._scan_resolver as delta_resolver
+
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
 
     plmonkeypatch.setattr(
         delta_resolver,
@@ -2145,6 +2394,12 @@ def test_scan_delta_aggregates_do_not_load_column_statistics(
     assert calls == []
 
 
+def _planner_or_skip(plmonkeypatch: PlMonkeyPatch, planner: str) -> None:
+    if planner == "plugin":
+        pytest.importorskip("polars_delta")
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
+
+
 def _set_reader_features(root: Path, features: list[str]) -> None:
     import json
 
@@ -2163,6 +2418,7 @@ def _set_reader_features(root: Path, features: list[str]) -> None:
     entry.write_text("\n".join(lines) + "\n")
 
 
+@pytest.mark.parametrize("planner", ["deltalake", "plugin"])
 @pytest.mark.parametrize(
     "features",
     [
@@ -2173,9 +2429,10 @@ def _set_reader_features(root: Path, features: list[str]) -> None:
 )
 @pytest.mark.write_disk
 def test_scan_delta_log_only_reader_features(
-    tmp_path: Path, features: list[str]
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str, features: list[str]
 ) -> None:
     # These features change how the log is read and what vacuum checks, not the data.
+    _planner_or_skip(plmonkeypatch, planner)
     df = pl.DataFrame({"a": [1, 2, 3]})
     df.write_delta(tmp_path)
     _set_reader_features(tmp_path, features)
@@ -2185,8 +2442,12 @@ def test_scan_delta_log_only_reader_features(
     )
 
 
+@pytest.mark.parametrize("planner", ["deltalake", "plugin"])
 @pytest.mark.write_disk
-def test_scan_delta_unsupported_reader_feature_is_named(tmp_path: Path) -> None:
+def test_scan_delta_unsupported_reader_feature_is_named(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str
+) -> None:
+    _planner_or_skip(plmonkeypatch, planner)
     pl.DataFrame({"a": [1]}).write_delta(tmp_path)
     _set_reader_features(tmp_path, ["v2Checkpoint", "somethingNew"])
     with pytest.raises(
@@ -2202,10 +2463,14 @@ def test_scan_delta_unsupported_reader_feature_is_named(tmp_path: Path) -> None:
     assert "v2Checkpoint" not in str(e.value)
 
 
+@pytest.mark.parametrize("planner", ["deltalake", "plugin"])
 @pytest.mark.write_disk
-def test_scan_delta_casts_files_written_by_other_writers(tmp_path: Path) -> None:
+def test_scan_delta_casts_files_written_by_other_writers(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str
+) -> None:
     # A data file whose Parquet types differ from the table's (another timezone, a
     # categorical or a wider float) reads as the table's schema, as with deltalake.
+    _planner_or_skip(plmonkeypatch, planner)
     ts = datetime(2024, 1, 1, 12, tzinfo=UTC)
     expected = pl.DataFrame(
         {
@@ -2250,7 +2515,11 @@ def test_scan_delta_pyarrow_schema_override_matches_data(
 
 
 @pytest.mark.write_disk
-def test_scan_delta_supplied_table_after_log_expiry(tmp_path: Path) -> None:
+def test_scan_delta_supplied_table_after_log_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta import _plugin
+
     write_deltalake(tmp_path, pa.table({"x": [0]}))
     held = DeltaTable(tmp_path)
     write_deltalake(tmp_path, pa.table({"x": [1]}), mode="append")
@@ -2258,8 +2527,32 @@ def test_scan_delta_supplied_table_after_log_expiry(tmp_path: Path) -> None:
     (tmp_path / "_delta_log" / f"{0:020}.json").unlink()
     assert held.version() == 0
 
+    if os.environ.get("POLARS_DELTA_PLANNER") == "plugin":
+        # The native planner is required: it cannot reopen the removed version.
+        with pytest.raises(ValueError, match="No table version found"):
+            pl.scan_delta(held).collect()
+        return
+
     assert pl.scan_delta(held).collect().rows() == [(0,)]
     assert pl.read_delta(held).rows() == [(0,)]
+
+    # The fallback is remembered: later collects do not retry native planning.
+    # Without the plugin installed, native planning is never attempted.
+    if not os.environ.get("POLARS_DELTA_PLANNER") and importlib.util.find_spec(
+        "polars_delta"
+    ):
+        calls = []
+        original = _plugin.plugin_scan
+
+        def counting_plugin_scan(*a: Any, **k: Any) -> Any:
+            calls.append(1)
+            return original(*a, **k)
+
+        monkeypatch.setattr(_plugin, "plugin_scan", counting_plugin_scan)
+        dataset = new_pl_delta_dataset(held)
+        assert dataset._plugin_scan(schema_only=True) is None
+        assert dataset._plugin_scan(schema_only=True) is None
+        assert len(calls) == 1
 
 
 @pytest.mark.write_disk
@@ -2279,6 +2572,79 @@ def test_scan_delta_supplied_table_serialization_keeps_loaded_version(
     for scan in (fresh, collected):
         restored = pickle.loads(pickle.dumps(scan))
         assert sorted(restored.collect().get_column("x")) == [0, 1]
+
+
+def test_delta_ambiguous_root_never_falls_back_to_other_interpretation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import polars._plr as plr
+    from polars.io.delta import _plugin
+
+    def unsupported(*_: Any, **__: Any) -> None:
+        msg = "unsupported table feature"
+        raise NotImplementedError(msg)
+
+    monkeypatch.setattr(plr, "_delta_plugin_scan", unsupported, raising=False)
+    monkeypatch.setattr(_plugin, "_plugin_capsule", lambda _: object())
+    monkeypatch.setattr(_plugin, "use_plugin_planner", lambda: True)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    monkeypatch.setattr(
+        "polars.io.delta._scan_resolver._get_delta_lake_table",
+        lambda **_: pytest.fail("must not reopen the path through deltalake"),
+        raising=False,
+    )
+
+    dataset = new_pl_delta_dataset("s3://bucket/literal%20space")
+    # Native planning opened the raw key (as a restored scan would): no fallback.
+    dataset._root_planner = "plugin"
+    with pytest.raises(pl.exceptions.ComputeError, match="ambiguous"):
+        dataset._plugin_scan(schema_only=True)
+
+    # The guard is recorded before planning, so a failure keeps the identity.
+    dataset = new_pl_delta_dataset("s3://bucket/literal%20space")
+    with pytest.raises(NotImplementedError):
+        _plugin.plugin_scan(dataset, schema_only=True)
+    assert dataset._root_planner == "plugin"
+
+
+def test_delta_auto_planner_uses_deltalake_for_ambiguous_caller_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from polars.io.delta import _plugin
+
+    calls = []
+    monkeypatch.setattr(_plugin, "use_plugin_planner", lambda: True)
+
+    def fake_plugin_scan(*_: Any, **__: Any) -> Any:
+        calls.append(1)
+        return None, 0
+
+    monkeypatch.setattr(_plugin, "plugin_scan", fake_plugin_scan)
+    uri = "s3://bucket/literal%20space"
+
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    assert new_pl_delta_dataset(uri)._plugin_scan(schema_only=True) is None
+    assert calls == []
+
+    # Explicit `plugin` keeps the raw native root.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "plugin")
+    assert new_pl_delta_dataset(uri)._plugin_scan(schema_only=True) == (None, 0)
+    assert calls == [1]
+
+
+def test_delta_ambiguous_root_without_deltalake_explains_the_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from polars.io.delta import _plugin
+
+    monkeypatch.setattr(_plugin, "use_plugin_planner", lambda: True)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    monkeypatch.setitem(sys.modules, "deltalake", None)
+    dataset = new_pl_delta_dataset("s3://bucket/literal%20space")
+    with pytest.raises(ImportError, match=r"ambiguous.*deltalake.*PLANNER=plugin"):
+        dataset._plugin_scan(schema_only=True)
 
 
 @pytest.mark.parametrize("table_id", [None, ""])

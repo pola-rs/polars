@@ -12,11 +12,18 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from polars._typing import DeletionFiles
     from tests.conftest import PlMonkeyPatch
 
 
-@pytest.fixture(params=["deltalake", "pyarrow"])
-def planner(request: pytest.FixtureRequest) -> str:
+@pytest.fixture(params=["plugin", "deltalake", "pyarrow"])
+def planner(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    if request.param == "plugin":
+        pytest.importorskip("polars_delta")
+    monkeypatch.setenv(
+        "POLARS_DELTA_PLANNER",
+        "deltalake" if request.param == "pyarrow" else request.param,
+    )
     return str(request.param)
 
 
@@ -77,6 +84,50 @@ def test_resolver_live_schema_change_rejected(tmp_path: Path, planner: str) -> N
     )
     with pytest.raises(pl.exceptions.SchemaError, match="schema changed"):
         scan.collect()
+
+
+def test_resolver_fallback_dtype_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("polars_delta")
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    frame = pl.DataFrame({"a": [1, 2], "b": ["x", "y"]}).cast({"a": pl.Int32})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    assert scan.collect_schema() == frame.schema
+
+    def unsupported(*args: Any, **kwargs: Any) -> Any:
+        msg = "supported fallback test"
+        raise NotImplementedError(msg)
+
+    monkeypatch.setattr("polars.io.delta._plugin.plugin_scan", unsupported)
+    result = scan.collect()
+    assert result.schema == frame.schema
+    assert_frame_equal(result, frame)
+
+
+def test_independent_plugin_capsule_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delta = pytest.importorskip("polars_delta")
+    iceberg = pytest.importorskip("polars_iceberg")
+    assert tuple(delta._polars_io_plugin_ids) == ("polars.io_plugin.delta.v1",)
+    assert tuple(iceberg._polars_io_plugin_ids) == ("polars.io_plugin.iceberg.v1",)
+    for plugin, wrong_id in [
+        (delta, "polars.io_plugin.iceberg.v1"),
+        (iceberg, "polars.io_plugin.delta.v1"),
+    ]:
+        with pytest.raises(ValueError):
+            plugin._capsule(wrong_id)
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "plugin")
+    monkeypatch.setattr(
+        delta, "_capsule", lambda _: iceberg._capsule("polars.io_plugin.iceberg.v1")
+    )
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="unsupported polars_delta plugin ID"
+    ):
+        pl.scan_delta(tmp_path).collect()
 
 
 def test_resolver_runtime_filter_mixed_scan_and_repeated_collect(
@@ -174,3 +225,12 @@ def test_resolver_metadata_count_completeness_and_deletions() -> None:
         )
         is None
     )
+    descriptors: dict[int, tuple[str | bytes, int, int, int]] = {0: (b"", 0, 0, 8)}
+    vectors: DeletionFiles = ("delta-deletion-vector-native", descriptors)
+    assert _metadata_row_count(
+        pl.DataFrame({"len": [8]}), 1, vectors, has_deletion_vectors=True
+    ) == (8, 8)
+    with pytest.raises(pl.exceptions.ComputeError, match="cardinality exceeds"):
+        _metadata_row_count(
+            pl.DataFrame({"len": [7]}), 1, vectors, has_deletion_vectors=True
+        )

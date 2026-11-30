@@ -300,6 +300,11 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
 
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_scan
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
         crate::io::delta_plugin::_delta_plugin_register_decoder
     ))
     .unwrap();
