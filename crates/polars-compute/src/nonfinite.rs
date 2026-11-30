@@ -1,9 +1,11 @@
+#![allow(clippy::eq_op)] // We use x != x to detect NaN generically.
+
 use polars_arrow::bitmap::Bitmap;
 use polars_buffer::SharedStorage;
 use polars_utils::float::IsFloat;
 
 fn chunk_has_special<T, F: Fn(&T) -> bool>(arr: &[T; 64], is_special: F) -> bool {
-    // Same autovectorization trick as chunk_has_nan in nan.rs.
+    // This has some hackery to improve autovectorization.
     let mut has_special = false;
     for i in 0..32 {
         has_special |= is_special(&arr[i]) | is_special(&arr[i + 32]);
@@ -20,7 +22,11 @@ fn chunk_special_mask<T, F: Fn(&T) -> bool>(arr: &[T; 64], is_special: F) -> u64
 }
 
 /// Returns the first i for which is_special(&slice[i]) is true, if any.
-fn first_special_idx<T, F: Fn(&T) -> bool + Copy>(slice: &[T], is_special: F) -> Option<usize> {
+fn first_special_idx<T: IsFloat, F: Fn(&T) -> bool + Copy>(
+    slice: &[T],
+    is_special: F,
+) -> Option<usize> {
+    assert!(T::is_float());
     let mut offset = 0;
     let (chunks, last_chunk) = slice.as_chunks::<64>();
     for chunk in chunks {
@@ -35,11 +41,12 @@ fn first_special_idx<T, F: Fn(&T) -> bool + Copy>(slice: &[T], is_special: F) ->
 
 /// Returns a bitmap where bitmap[i] = !is_special(&slice[i]), or the opposite if
 /// `invert` is set. If None is returned, none of the elements are special.
-fn not_special_impl<T, F: Fn(&T) -> bool + Copy>(
+fn not_special_impl<T: IsFloat, F: Fn(&T) -> bool + Copy>(
     slice: &[T],
     is_special: F,
     invert: bool,
 ) -> Option<Bitmap> {
+    assert!(T::is_float());
     let invert_mask = if invert { u64::MAX } else { 0 };
     let first_idx = first_special_idx(slice, is_special)?;
     let no_special_chunks = first_idx / 64;
@@ -84,16 +91,31 @@ fn not_special_impl<T, F: Fn(&T) -> bool + Copy>(
     Some(bitmap)
 }
 
+/// Returns the first i for which slice[i].is_nan() is true, if any.
+pub fn first_nan_idx<T: PartialEq + IsFloat>(slice: &[T]) -> Option<usize> {
+    first_special_idx(slice, |v: &T| v != v)
+}
+
+/// Returns a bitmap, where bitmap[i] = slice[i].is_nan(). If None is returned
+/// none of the elements are NaN.
+pub fn is_nan<T: PartialEq + IsFloat>(slice: &[T]) -> Option<Bitmap> {
+    not_special_impl(slice, |v: &T| v != v, true)
+}
+
+/// Returns a bitmap, where bitmap[i] = !slice[i].is_nan(). If None is returned
+/// none of the elements are NaN.
+pub fn is_not_nan<T: PartialEq + IsFloat>(slice: &[T]) -> Option<Bitmap> {
+    not_special_impl(slice, |v: &T| v != v, false)
+}
+
 /// Returns a bitmap, where bitmap[i] = slice[i].is_finite(). If None is returned
 /// all of the elements are finite.
 pub fn is_finite<T: IsFloat>(slice: &[T]) -> Option<Bitmap> {
-    assert!(T::is_float());
     not_special_impl(slice, |v: &T| !v.is_finite(), false)
 }
 
 /// Returns a bitmap, where bitmap[i] = slice[i] is +inf or -inf. If None is
 /// returned none of the elements are infinite.
 pub fn is_infinite<T: IsFloat>(slice: &[T]) -> Option<Bitmap> {
-    assert!(T::is_float());
     not_special_impl(slice, |v: &T| !v.is_finite() & !v.is_nan(), true)
 }

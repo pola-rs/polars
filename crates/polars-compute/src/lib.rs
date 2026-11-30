@@ -20,7 +20,6 @@ pub mod ewm;
 pub mod filter;
 #[cfg(feature = "cast")]
 pub mod find_validity_mismatch;
-pub mod finite;
 pub mod float_sum;
 #[cfg(feature = "gather")]
 pub mod gather;
@@ -31,7 +30,7 @@ pub mod hyperloglogplus;
 pub mod if_then_else;
 pub mod min_max;
 pub mod moment;
-pub mod nan;
+pub mod nonfinite;
 pub mod propagate_dictionary;
 pub mod propagate_nulls;
 pub mod rebuild_list;

@@ -1,8 +1,7 @@
 use num_traits::Float;
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::legacy::kernels::set::set_at_nulls;
-use polars_compute::finite::{is_finite, is_infinite};
-use polars_compute::nan::{is_nan, is_not_nan};
+use polars_compute::nonfinite::{is_finite, is_infinite, is_nan, is_not_nan};
 use polars_utils::float16::pf16;
 use polars_utils::total_ord::{canonical_f16, canonical_f32, canonical_f64};
 
