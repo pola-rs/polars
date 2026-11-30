@@ -5,6 +5,8 @@
 //! it. A data row is deleted if that number is greater than its data file's.
 use std::sync::Arc;
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_async::executor::AbortOnDropHandle;
 use polars_core::chunked_array::ops::row_encode::encode_rows_unordered;
@@ -15,7 +17,9 @@ use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
-use polars_plan::dsl::deletion::{IcebergDeletionFiles, IcebergEqualityRefs};
+use polars_plan::dsl::deletion::{
+    IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityRefs,
+};
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnMapping, ExtraColumnsPolicy, MissingColumnsPolicy, ScanSource,
 };
@@ -25,6 +29,7 @@ use polars_utils::row_counter::RowCounter;
 
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::functions::calc_max_concurrent_scans;
 use crate::nodes::io_sources::multi_scan::pipeline::models::ExtraOperations;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
@@ -175,6 +180,7 @@ impl EqualityDeletes {
             scan_source_idx,
             cloud_options,
             num_pipelines,
+            true,
             |df| {
                 let offset = keep.len();
                 keep.extend_constant(df.height(), true);
@@ -216,38 +222,48 @@ impl EqualityDeletes {
         let keys = key_union(std::iter::once(&group.key_schema))?;
         let columns: Vec<PlSmallStr> = keys.keys().map(|id| key_column_name(*id)).collect();
 
+        // The delete files are read concurrently and merged as they complete: the greatest sequence
+        // number per key does not depend on the order.
+        let n_concurrent = calc_max_concurrent_scans(num_pipelines, group.files.len(), None);
+        if self.verbose {
+            eprintln!(
+                "[EqualityDeletes]: group {group_idx}: reading {} delete files, {n_concurrent} at a time",
+                group.files.len()
+            );
+        }
+        let mut files = group.files.iter();
+        let mut reads = FuturesUnordered::new();
+        for file in files.by_ref().take(n_concurrent) {
+            reads.push(self.read_delete_keys(&keys, &columns, file, &cloud_options, num_pipelines));
+        }
+
         let mut map = KeyMap::default();
         let mut rows: usize = 0;
         let mut key_bytes: usize = 0;
-        for file in group.files.iter() {
-            let seq = file.data_sequence_number;
-            self.read_key_columns(
-                &keys,
-                None,
-                MissingColumnsPolicy::Raise,
-                ScanSource::Path(file.path.clone()),
-                0,
-                cloud_options.clone(),
-                num_pipelines,
-                |df| {
-                    rows += df.height();
-                    let encoded = encode_keys(&df, &columns)?;
-                    for key in key_iter(&encoded) {
-                        match map.get_mut(key) {
-                            Some(max) => *max = (*max).max(seq),
-                            None => {
-                                key_bytes += key.len();
-                                map.insert(key.into(), seq);
-                            },
-                        }
+        while let Some(read) = reads.next().await {
+            if let Some(file) = files.next() {
+                reads.push(self.read_delete_keys(
+                    &keys,
+                    &columns,
+                    file,
+                    &cloud_options,
+                    num_pipelines,
+                ));
+            }
+            let (seq, encoded) = read?;
+            for encoded in &encoded {
+                rows += encoded.len();
+                map.reserve(encoded.len());
+                for key in key_iter(encoded) {
+                    match map.get_mut(key) {
+                        Some(max) => *max = (*max).max(seq),
+                        None => {
+                            key_bytes += key.len();
+                            map.insert(key.into(), seq);
+                        },
                     }
-                    Ok(())
-                },
-            )
-            .await
-            .map_err(|e| {
-                e.wrap_msg(|msg| format!("iceberg equality delete file {}: {msg}", file.path))
-            })?;
+                }
+            }
         }
 
         if self.verbose {
@@ -263,8 +279,39 @@ impl EqualityDeletes {
         Ok(Arc::new(map))
     }
 
+    /// The row-encoded keys of a delete file, and its data sequence number.
+    async fn read_delete_keys(
+        &self,
+        keys: &IcebergSchemaRef,
+        columns: &[PlSmallStr],
+        file: &IcebergEqualityDeleteFile,
+        cloud_options: &Option<Arc<CloudOptions>>,
+        num_pipelines: usize,
+    ) -> PolarsResult<(i64, Vec<BinaryOffsetChunked>)> {
+        let mut encoded = Vec::new();
+        self.read_key_columns(
+            keys,
+            None,
+            MissingColumnsPolicy::Raise,
+            ScanSource::Path(file.path.clone()),
+            0,
+            cloud_options.clone(),
+            num_pipelines,
+            false,
+            |df| {
+                encoded.push(encode_keys(&df, columns)?);
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| {
+            e.wrap_msg(|msg| format!("iceberg equality delete file {}: {msg}", file.path))
+        })?;
+        Ok((file.data_sequence_number, encoded))
+    }
+
     /// Reads the `keys` columns of a file, mapped by field ID with the scan's casts and the given
-    /// defaults, and passes the morsels to `on_morsel` in file order.
+    /// defaults, and passes the morsels to `on_morsel`, in file order with `maintain_order`.
     #[allow(clippy::too_many_arguments)]
     async fn read_key_columns(
         &self,
@@ -275,6 +322,7 @@ impl EqualityDeletes {
         scan_source_idx: usize,
         cloud_options: Option<Arc<CloudOptions>>,
         num_pipelines: usize,
+        maintain_order: bool,
         mut on_morsel: impl FnMut(DataFrame) -> PolarsResult<()>,
     ) -> PolarsResult<()> {
         let output_schema: SchemaRef = Arc::new(Schema::from_iter(
@@ -339,7 +387,7 @@ impl EqualityDeletes {
             extra_columns_policy: ExtraColumnsPolicy::Ignore,
             num_pipelines,
             disable_morsel_split: false,
-            maintain_order: true,
+            maintain_order,
             last_morsel_pipelines: 1,
             callbacks: FileReaderCallbacks {
                 file_schema_tx: None,

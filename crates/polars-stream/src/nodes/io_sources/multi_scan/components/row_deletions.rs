@@ -416,11 +416,16 @@ impl DeletionFilesProvider {
                         let data_path = data_paths[scan_source_idx].clone();
                         let cloud_options = cloud_options.clone();
 
+                        // Position deletes load as their own task while the equality key read runs.
+                        let position = position_fut.map(|fut| {
+                            AbortOnDropHandle::new(executor::spawn(
+                                TaskPriority::Low,
+                                task_metrics,
+                                fut,
+                            ))
+                        });
+
                         Box::pin(async move {
-                            let position = match position_fut {
-                                Some(fut) => Some(fut.await?),
-                                None => None,
-                            };
                             let keep = equality
                                 .keep_mask(
                                     data_path,
@@ -430,6 +435,10 @@ impl DeletionFilesProvider {
                                     num_pipelines,
                                 )
                                 .await?;
+                            let position = match position {
+                                Some(handle) => Some(handle.await?),
+                                None => None,
+                            };
                             Ok(match keep {
                                 Some(keep) => combine_masks(position.as_ref(), keep),
                                 None => position.unwrap_or_default(),

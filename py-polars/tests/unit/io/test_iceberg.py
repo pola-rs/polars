@@ -12352,6 +12352,26 @@ def test_scan_iceberg_equality_deletes_then_append(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_key_in_several_files(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    # Key 1 is in three delete files, with a new version written after each of the first
+    # two. Only the last delete is newer than the last version, whatever the order the
+    # delete files are read in.
+    for version in ("a2", "a3"):
+        tbl = _add_equality_deletes(tbl, _keys(1), [1])
+        pl.LazyFrame({"k": [1], "v": [version]}).sink_iceberg(tbl, mode="append")
+        tbl.refresh()
+    for k in range(10, 40):
+        tbl = _add_equality_deletes(tbl, _keys(k), [1])
+    tbl = _add_equality_deletes(tbl, _keys(1, 2), [1])
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(3, "c")]
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_incremental_scan_with_equality_deletes(tmp_path: Path) -> None:
     import pyarrow as pa
 
