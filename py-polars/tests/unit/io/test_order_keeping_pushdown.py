@@ -14,6 +14,7 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 N_ROW_GROUPS = 200
@@ -351,9 +352,10 @@ def test_long_chain_overflowing_in_row_group_keeps_its_other_rows(
     for v in [*k.sort().head(3), 0]:
         for predicate in [expr == v, expr < v, expr > v]:
             expected = df.filter(predicate)
-            for engine in ["in-memory", "streaming"]:
+            engines: list[EngineType] = ["in-memory", "streaming"]
+            for engine in engines:
                 assert_frame_equal(
-                    scan.filter(predicate).collect(engine=engine),  # type: ignore[arg-type]
+                    scan.filter(predicate).collect(engine=engine),
                     expected,
                     check_row_order=False,
                 )
