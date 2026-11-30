@@ -31,7 +31,7 @@ pub(crate) async fn profile_provider(
     source: CredentialSource,
     region: Option<String>,
 ) -> PolarsResult<PlCredentialProvider> {
-    // The files Polars read; a missing one is empty, as for the AWS CLI.
+    // The files Polars read; a missing or unreadable one is empty, as for the AWS CLI.
     let [config, credentials] = &profile.files;
     let mut files = EnvConfigFiles::builder();
     for (kind, path) in [
@@ -39,7 +39,7 @@ pub(crate) async fn profile_provider(
         (EnvConfigFileKind::Credentials, credentials),
     ] {
         let path = resolve_homedir(path.as_str());
-        files = if path.exists() {
+        files = if std::fs::read(&path).is_ok() {
             files.with_file(kind, path)
         } else {
             files.with_contents(kind, "")
