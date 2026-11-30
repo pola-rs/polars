@@ -66,7 +66,7 @@ use crate::grouping_sets::{
     expand_grouping_sets, is_grouping_placeholder, new_placeholder,
 };
 use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
-use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
+use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
@@ -112,6 +112,19 @@ type UpdateParts<'a> = (
     Vec<(String, SQLExpr)>,
     Option<&'a SQLExpr>,
 );
+
+/// The stack kept free for the walks over a query's AST that do not grow the stack, such as
+/// clones. These walks go as deep as the parser's recursion limit allows.
+const QUERY_RED_ZONE: usize = if cfg!(debug_assertions) {
+    8 << 20
+} else {
+    2 << 20
+};
+
+/// Runs `f` with at least [`QUERY_RED_ZONE`] of stack free.
+fn with_query_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(QUERY_RED_ZONE, 4 * QUERY_RED_ZONE, f)
+}
 
 /// Columns of a catalog `MERGE`'s frames; the Python side uses the same names.
 const MERGE_FILE: &str = "__polars_merge_file";
@@ -579,6 +592,10 @@ impl SQLContext {
 
     /// The catalog tables that `query` reads, once per table and version.
     pub fn catalog_tables(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
+        with_query_stack(|| self.catalog_tables_impl(query))
+    }
+
+    fn catalog_tables_impl(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
         // these ALTER TABLE operations read no table
         let Ok(mut stmt) = iceberg_alter::parse_single_statement_or_alter(query)? else {
             return Ok(Vec::new());
@@ -606,6 +623,10 @@ impl SQLContext {
     /// The catalog statement of `query`, if any, for the caller to perform:
     /// [`SQLContext::execute`] rejects it.
     pub fn catalog_statement(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
+        with_query_stack(|| self.catalog_statement_impl(query))
+    }
+
+    fn catalog_statement_impl(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
         let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => {
@@ -1466,6 +1487,14 @@ impl SQLContext {
         query: &str,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
+        with_query_stack(|| self.execute_with_params_impl(query, params))
+    }
+
+    fn execute_with_params_impl(
+        &mut self,
+        query: &str,
+        params: &QueryParams,
+    ) -> PolarsResult<LazyFrame> {
         let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => return Err(self.alter_table_error(&alter.name)),
@@ -1532,7 +1561,7 @@ impl SQLContext {
     /// its output: [`SQLContext::execute`] rejects it. It is not a file that SQL writes, so
     /// [`SQLContext::with_file_writes`] does not limit it.
     pub fn copy_to_stdout(&mut self, query: &str) -> PolarsResult<Option<CopyToStdout>> {
-        self.describe_copy_to_stdout(query)
+        with_query_stack(|| self.describe_copy_to_stdout(query))
             .map_err(|e| complete_location(e, query))
     }
 
@@ -1646,6 +1675,16 @@ impl SQLContext {
     /// resolve into the arenas of the ongoing conversion. `cached` is the desugared statement
     /// the node was built with, and `query` is only parsed when it is absent.
     pub(crate) fn execute_with_arenas(
+        &mut self,
+        query: &str,
+        cached: Option<&Statement>,
+        lp_arena: &mut Arena<IR>,
+        expr_arena: &mut Arena<AExpr>,
+    ) -> PolarsResult<DslPlan> {
+        with_query_stack(|| self.execute_with_arenas_impl(query, cached, lp_arena, expr_arena))
+    }
+
+    fn execute_with_arenas_impl(
         &mut self,
         query: &str,
         cached: Option<&Statement>,
@@ -1864,11 +1903,13 @@ impl SQLContext {
     }
 
     pub(crate) fn execute_query(&mut self, query: &Query) -> PolarsResult<LazyFrame> {
-        // A nested query does not read the SELECT aliases around it.
-        let outer_aliases = std::mem::take(&mut self.select_aliases);
-        let lf = self.execute_query_body(query);
-        self.select_aliases = outer_aliases;
-        lf
+        with_query_stack(|| {
+            // A nested query does not read the SELECT aliases around it.
+            let outer_aliases = std::mem::take(&mut self.select_aliases);
+            let lf = self.execute_query_body(query);
+            self.select_aliases = outer_aliases;
+            lf
+        })
     }
 
     fn execute_query_body(&mut self, query: &Query) -> PolarsResult<LazyFrame> {
@@ -2910,7 +2951,12 @@ impl SQLContext {
                     ),
                 };
                 let lf = self.execute_query(query)?;
-                let plan = lf.describe_optimized_plan()?;
+                // As `collect` runs it.
+                let mut flags = lf.get_current_optimizations();
+                if !flags.eager() {
+                    flags |= OptFlags::STREAMING;
+                }
+                let plan = lf.with_optimizations(flags).describe_optimized_plan()?;
                 let plan = plan
                     .split('\n')
                     .collect::<Series>()
@@ -6023,7 +6069,7 @@ impl SQLContext {
             // nulls compare equal (`IS NOT DISTINCT FROM`) become keys here; other joins leave
             // this to the optimizer. Extra keys would also get nulls equal, so there must be none.
             Some(JoinConstraint::On(expr))
-                if matches!(join_type, JoinType::Semi | JoinType::Anti)
+                if join_type.is_semi_anti()
                     && extra_keys.0.is_empty()
                     && let Some((left_on, right_on)) =
                         self.nulls_equal_join_keys(expr, tbl_left, tbl_right) =>
@@ -6073,8 +6119,10 @@ impl SQLContext {
         }
         let (mut left_frame, mut right_frame) = (tbl_left.frame.clone(), tbl_right.frame.clone());
         let mut key_columns: Vec<PlSmallStr> = Vec::new();
+        // Semi and anti joins only keep the left columns, so their key columns stay as they are.
+        let coalesced =
+            matches!(constraint, Some(JoinConstraint::Natural)) && !join_type.is_semi_anti();
         if predicates.is_empty() {
-            let natural = matches!(constraint, Some(JoinConstraint::Natural));
             let key_dtype = |key: &Expr, schema: &Schema| match key {
                 Expr::Column(name) => schema.get(name).cloned(),
                 key => key.to_field(schema).ok().map(|f| f.dtype),
@@ -6092,53 +6140,21 @@ impl SQLContext {
                     continue;
                 };
                 // A coalesced key column takes the common type.
-                if natural && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
+                if coalesced && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
                     left_frame = left_frame.with_column(l_cast.alias(l_name.clone()));
                     right_frame = right_frame.with_column(r_cast.alias(r_name.clone()));
                 } else {
                     (*l, *r) = (l_cast, r_cast);
                 }
             }
-            // A join refuses two keys with the same pair of names, as from `r.b = 2 AND r.b = 3`
-            // (`literal` and `b` twice): such a key that is not a column becomes a column of its
-            // own for the join.
-            if left_on.len() > 1 {
-                // A key without one name yet, such as a selector, is not counted.
-                let names: Vec<_> = left_on
-                    .iter()
-                    .zip(&right_on)
-                    .map(|(l, r)| {
-                        Some((
-                            l.clone().meta().output_name().ok()?,
-                            r.clone().meta().output_name().ok()?,
-                        ))
-                    })
-                    .collect();
-                let mut counts: PlHashMap<_, usize> = PlHashMap::with_capacity(names.len());
-                for pair in names.iter().flatten() {
-                    *counts.entry(pair).or_default() += 1;
-                }
-                for ((l, r), pair) in left_on.iter_mut().zip(right_on.iter_mut()).zip(&names) {
-                    if pair.as_ref().is_none_or(|pair| counts[pair] < 2) {
-                        continue;
-                    }
-                    let sides = [
-                        (l, &mut left_frame, &*tbl_left.schema),
-                        (r, &mut right_frame, &*tbl_right.schema),
-                    ];
-                    for (key, frame, schema) in sides {
-                        // A key that is not elementwise stays for the join to reject.
-                        if !matches!(key, Expr::Column(_))
-                            && is_row_wise(key, schema).unwrap_or(false)
-                        {
-                            let name = unique_column_name();
-                            *frame = frame.clone().with_column(key.clone().alias(name.clone()));
-                            *key = col(name.clone());
-                            key_columns.push(name);
-                        }
-                    }
-                }
-            }
+            key_columns = distinct_key_names(
+                &mut left_frame,
+                &mut right_frame,
+                &mut left_on,
+                &mut right_on,
+                &tbl_left.schema,
+                &tbl_right.schema,
+            );
         }
         let drop_key_columns = |lf: LazyFrame| match key_columns.is_empty() {
             true => lf,
@@ -6164,10 +6180,10 @@ impl SQLContext {
                     .finish()?,
             ));
         }
-        let coalesce_type = match constraint {
-            // "NATURAL" joins should coalesce; otherwise we disambiguate
-            Some(JoinConstraint::Natural) => JoinCoalesce::CoalesceColumns,
-            _ => JoinCoalesce::KeepColumns,
+        let coalesce_type = if coalesced {
+            JoinCoalesce::CoalesceColumns
+        } else {
+            JoinCoalesce::KeepColumns
         };
         // `join_where` and the filter on the joined rows resolve the right columns that the
         // left input also has under their suffixed names.
@@ -10939,7 +10955,7 @@ fn tuple_values(value: &SQLExpr) -> Option<Vec<SQLExpr>> {
 }
 
 /// Whether `expr` gives each row a value from that row alone, `RANDOM()` included.
-fn is_row_wise(expr: &Expr, schema: &Schema) -> PolarsResult<bool> {
+pub(crate) fn is_row_wise(expr: &Expr, schema: &Schema) -> PolarsResult<bool> {
     let probe = expr
         .clone()
         .map_expr(|e| if is_random(&e) { lit(0u64) } else { e });
