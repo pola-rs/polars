@@ -193,6 +193,7 @@ pub enum FunctionExpr {
     Sign,
     FillNull,
     FillNullWithStrategy(FillNullStrategy),
+    FillNan,
     #[cfg(feature = "rolling_window")]
     RollingExpr {
         function: RollingFunction,
@@ -631,6 +632,7 @@ impl Hash for FunctionExpr {
             Hash(seed) => seed.hash(state),
             Mm3Hash => {},
             FillNull => {},
+            FillNan => {},
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, options } => {
                 function.hash(state);
@@ -903,6 +905,7 @@ impl Display for FunctionExpr {
             #[cfg(feature = "sign")]
             Sign => "sign",
             FillNull => "fill_null",
+            FillNan => "fill_nan",
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, .. } => return write!(f, "{function}"),
             #[cfg(feature = "rolling_window_by")]

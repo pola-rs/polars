@@ -522,7 +522,7 @@ fn create_physical_expr_inner(
             let always_filter = [truthy, falsy].into_iter().any(|arm| {
                 expr_arena
                     .iter(arm)
-                    .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+                    .any(|(_, ae)| is_fallible_expr(ae, expr_arena, schema))
             });
 
             // The output dtype is the supertype of the arms, which normally is
@@ -613,9 +613,6 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            let evaluation_is_fallible = expr_arena
-                .iter(evaluation)
-                .any(|(_, ae)| ae.is_fallible_top_level(expr_arena));
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the
@@ -644,6 +641,9 @@ fn create_physical_expr_inner(
             let expr = create_physical_expr_inner(expr, expr_arena, schema, state)?;
             let element_dtype = variant.element_dtype(&input_field.dtype)?;
             let eval_schema = eval_schema(&columns, element_dtype, schema, expr_arena)?;
+            let evaluation_is_fallible = expr_arena
+                .iter(evaluation)
+                .any(|(_, ae)| is_fallible_expr(ae, expr_arena, &eval_schema));
             let columns = columns
                 .iter()
                 .map(|c| create_physical_expr(c, expr_arena, schema, state))
@@ -714,7 +714,7 @@ fn create_physical_expr_inner(
 
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
-            let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
+            let is_fallible = is_fallible_expr(expr_arena.get(expression), expr_arena, schema);
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
@@ -773,6 +773,29 @@ fn create_physical_expr_inner(
     }
 }
 
+/// Whether evaluating `ae` can fail on individual row values.
+///
+/// `IRFunctionExpr::FillNan` may perform a strict supertype cast internally when
+/// `TypeCoercionRule` skips casting its first argument away from a numeric/null type
+/// (e.g. `Int -> Decimal`), or when inputs were not coerced (`Unknown(Any)`).
+fn is_fallible_expr(ae: &AExpr, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    if ae.is_fallible_top_level(expr_arena) {
+        return true;
+    }
+    if matches!(
+        ae,
+        AExpr::Function {
+            function: IRFunctionExpr::FillNan,
+            ..
+        }
+    ) {
+        return !ae
+            .to_dtype(&ToFieldContext::new(expr_arena, schema))
+            .is_ok_and(|dt| dt.is_primitive_numeric() || dt.is_null());
+    }
+    false
+}
+
 /// Whether the per-group scalar inputs of `function` can be repeated over their groups
 /// (`ApplyExpr::apply_multiple_scalar_broadcast`). Being elementwise is not enough:
 /// - every output row must depend only on the same row of every input (not `is_in`, `replace`);
@@ -784,6 +807,7 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
     use IRFunctionExpr as F;
     match function {
         F::FillNull
+        | F::FillNan
         | F::Coalesce
         | F::MaxHorizontal
         | F::MinHorizontal

@@ -168,6 +168,7 @@ pub enum IRFunctionExpr {
     Sign,
     FillNull,
     FillNullWithStrategy(FillNullStrategy),
+    FillNan,
     #[cfg(feature = "rolling_window")]
     RollingExpr {
         function: IRRollingFunction,
@@ -620,6 +621,7 @@ impl Hash for IRFunctionExpr {
             Hash(seed) => seed.hash(state),
             Mm3Hash => {},
             FillNull => {},
+            FillNan => {},
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, options } => {
                 function.hash(state);
@@ -924,6 +926,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "sign")]
             Sign => "sign",
             FillNull => "fill_null",
+            FillNan => "fill_nan",
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, .. } => return write!(f, "{function}"),
             #[cfg(feature = "rolling_window_by")]
@@ -1300,6 +1303,7 @@ impl IRFunctionExpr {
                 FunctionOptions::elementwise()
             },
             F::FillNullWithStrategy(_) => FunctionOptions::length_preserving(),
+            F::FillNan => FunctionOptions::elementwise().with_supertyping(Default::default()),
             #[cfg(feature = "rolling_window")]
             F::RollingExpr { .. } => FunctionOptions::length_preserving(),
             #[cfg(feature = "rolling_window_by")]

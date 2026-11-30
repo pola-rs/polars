@@ -1627,6 +1627,326 @@ fn test_fill_nan() -> PolarsResult<()> {
 }
 
 #[test]
+fn test_fill_nan_semantics_and_nested() -> PolarsResult<()> {
+    let df = df![
+        "f64" => [Some(1.0f64), Some(f64::NAN), None, Some(f64::INFINITY), Some(f64::NEG_INFINITY)],
+        "f32" => [Some(1.0f32), Some(f32::NAN), None, Some(f32::INFINITY), Some(f32::NEG_INFINITY)],
+        "fill" => [Some(10.0f64), Some(20.0), Some(30.0), Some(40.0), Some(50.0)],
+        "i64" => [Some(1i64), None, Some(3), Some(4), Some(5)],
+        "s" => ["a", "b", "c", "d", "e"],
+        "g" => ["x", "x", "y", "y", "y"],
+    ]?;
+
+    // Preserve nulls and infinities while filling NaN; keep original column name.
+    let out = df
+        .clone()
+        .lazy()
+        .select([
+            col("f64").fill_nan(lit(0.0)).alias("f64_lit"),
+            col("f64").fill_nan(Null {}.lit()).alias("f64_null"),
+            col("f64").fill_nan(col("fill")).alias("f64_col"),
+            col("f32").fill_nan(lit(2.0f32)).alias("f32_lit"),
+            col("i64").fill_nan(lit(0i64)).alias("i64_noop"),
+            lit(f64::NAN)
+                .fill_nan(col("fill"))
+                .alias("scalar_nan_bcast"),
+            lit(7.0f64).fill_nan(col("fill")).alias("scalar_val_bcast"),
+            col("f64").fill_nan(lit("hi")).alias("f64_str_supertype"),
+        ])
+        .collect()?;
+
+    assert_eq!(
+        Vec::from(out.column("f64_lit")?.f64()?),
+        &[
+            Some(1.0),
+            Some(0.0),
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]
+    );
+    assert_eq!(
+        Vec::from(out.column("f64_null")?.f64()?),
+        &[
+            Some(1.0),
+            None,
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]
+    );
+    assert_eq!(
+        Vec::from(out.column("f64_col")?.f64()?),
+        &[
+            Some(1.0),
+            Some(20.0),
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]
+    );
+    assert_eq!(
+        Vec::from(out.column("f32_lit")?.f32()?),
+        &[
+            Some(1.0f32),
+            Some(2.0f32),
+            None,
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+        ]
+    );
+    assert_eq!(
+        Vec::from(out.column("i64_noop")?.i64()?),
+        &[Some(1), None, Some(3), Some(4), Some(5)]
+    );
+    assert_eq!(
+        Vec::from(out.column("scalar_nan_bcast")?.f64()?),
+        &[Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(50.0)]
+    );
+    assert_eq!(
+        Vec::from(out.column("scalar_val_bcast")?.f64()?),
+        &[Some(7.0), Some(7.0), Some(7.0), Some(7.0), Some(7.0)]
+    );
+    assert_eq!(
+        Vec::from(out.column("f64_str_supertype")?.str()?),
+        &[Some("1.0"), Some("hi"), None, Some("inf"), Some("-inf")]
+    );
+
+    // Non-numeric non-null input dtype must fail with InvalidOperation.
+    let err = df
+        .clone()
+        .lazy()
+        .select([col("s").fill_nan(lit("x"))])
+        .collect()
+        .unwrap_err();
+    assert!(matches!(
+        err.context_trace(),
+        PolarsError::InvalidOperation(_)
+    ));
+
+    // Null-typed input column preserves nulls and adopts fill supertype.
+    let null_df = DataFrame::new_infer_height(vec![
+        Column::new_empty("n".into(), &DataType::Null).extend_constant(AnyValue::Null, 3)?,
+    ])?;
+    let null_out = null_df
+        .lazy()
+        .select([col("n").fill_nan(lit(1.5f64))])
+        .collect()?;
+    assert_eq!(null_out.column("n")?.dtype(), &DataType::Float64);
+    assert_eq!(Vec::from(null_out.column("n")?.f64()?), &[None, None, None]);
+
+    // Group-by aggregation context with scalar fill_nan.
+    let gb = df
+        .clone()
+        .lazy()
+        .group_by([col("g")])
+        .agg([col("f64").fill_nan(lit(5.0)).sum().alias("sum")])
+        .sort(["g"], Default::default())
+        .collect()?;
+    let gb_sum = Vec::from(gb.column("sum")?.f64()?);
+    assert_eq!(gb_sum.len(), 2);
+    assert_eq!(gb_sum[0], Some(6.0));
+    assert!(gb_sum[1].is_some_and(f64::is_nan));
+
+    // Also verify column name preservation without explicit alias.
+    let kept_name = df
+        .clone()
+        .lazy()
+        .select([col("f64").fill_nan(lit(0.0))])
+        .collect()?;
+    assert_eq!(kept_name.get_column_names(), &["f64"]);
+
+    // Deeply nested fill_nan must stay linear in AST size (previously 3^N exponential blowup).
+    let mut expr = col("f64");
+    for _ in 0..30 {
+        expr = (expr + lit(1.0)).fill_nan(lit(0.0));
+    }
+    let expected_nested = [
+        Some(31.0),
+        Some(29.0),
+        None,
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+    ];
+    let nested = df
+        .clone()
+        .lazy()
+        .select([expr.clone().alias("nested")])
+        .collect()?;
+    assert_eq!(Vec::from(nested.column("nested")?.f64()?), &expected_nested);
+    #[cfg(feature = "streaming")]
+    {
+        let nested_streaming = df
+            .clone()
+            .lazy()
+            .with_streaming(true)
+            .select([expr.alias("nested")])
+            .collect()?;
+        assert_eq!(
+            Vec::from(nested_streaming.column("nested")?.f64()?),
+            &expected_nested
+        );
+    }
+
+    // Dynamic integer literals of different widths must coerce to supertype (not downcast).
+    let dyn_int = df!["a" => [1i32]]?
+        .lazy()
+        .select([
+            Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(10_000_000_000)))
+                .fill_nan(Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(1))))
+                .alias("v"),
+        ])
+        .collect()?;
+    assert_eq!(dyn_int.column("v")?.dtype(), &DataType::Int64);
+    assert_eq!(
+        Vec::from(dyn_int.column("v")?.i64()?),
+        &[Some(10_000_000_000)]
+    );
+
+    // Negative NaN and -0.0 handling.
+    let neg_df = df!["x" => [Some(-f64::NAN), Some(-0.0f64), None]]?;
+    let neg_out = neg_df
+        .lazy()
+        .select([col("x").fill_nan(lit(9.0))])
+        .collect()?;
+    assert_eq!(
+        Vec::from(neg_out.column("x")?.f64()?),
+        &[Some(9.0), Some(-0.0), None]
+    );
+
+    // Empty and mismatched broadcast lengths.
+    let empty_df = DataFrame::new_infer_height(vec![
+        Column::new_empty("a".into(), &DataType::Float64),
+        Column::new_empty("b".into(), &DataType::Float64),
+    ])?;
+    let empty_out = empty_df
+        .lazy()
+        .select([
+            col("a").fill_nan(col("b")).alias("e_e"),
+            col("a").fill_nan(lit(1.0)).alias("e_1"),
+            lit(f64::NAN).fill_nan(col("b")).alias("1_e_nan"),
+            lit(2.0).fill_nan(col("b")).alias("1_e_val"),
+        ])
+        .collect()?;
+    assert_eq!(empty_out.height(), 0);
+    assert_eq!(empty_out.column("e_e")?.dtype(), &DataType::Float64);
+    assert_eq!(empty_out.column("e_1")?.dtype(), &DataType::Float64);
+    assert_eq!(empty_out.column("1_e_nan")?.dtype(), &DataType::Float64);
+    assert_eq!(empty_out.column("1_e_val")?.dtype(), &DataType::Float64);
+
+    // Window (.over) context.
+    let over_out = df
+        .clone()
+        .lazy()
+        .select([col("f64").fill_nan(lit(0.0)).over([col("g")])?.alias("w")])
+        .collect()?;
+    assert_eq!(
+        Vec::from(over_out.column("w")?.f64()?),
+        &[
+            Some(1.0),
+            Some(0.0),
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ]
+    );
+
+    // Group-by with empty groups and per-group scalar fill.
+    let empty_gb_df = df![
+        "k" => [10i32, 10, 20, 30],
+        "a" => [Some(1.0f64), Some(f64::NAN), Some(2.0), Some(3.0)],
+    ]?;
+    let empty_gb_out = empty_gb_df
+        .lazy()
+        .group_by([col("k")])
+        .agg([col("a")
+            .filter(col("a").eq(lit(1.0)))
+            .fill_nan(Null {}.lit())
+            .sum()])
+        .sort(["k"], Default::default())
+        .collect()?;
+    assert_eq!(
+        Vec::from(empty_gb_out.column("a")?.f64()?),
+        &[Some(1.0), Some(0.0), Some(0.0)]
+    );
+
+    #[cfg(feature = "dtype-struct")]
+    {
+        // Float.fill_nan(Struct) coerces to Struct supertype cleanly for both column and lit(NaN).
+        let struct_df = df!["f" => [1.0f64, f64::NAN], "a" => [10i64, 20]]?
+            .lazy()
+            .with_column(as_struct(vec![col("a")]).alias("st"))
+            .collect()?;
+        let col_st = struct_df
+            .clone()
+            .lazy()
+            .select([col("f").fill_nan(col("st"))])
+            .collect()?;
+        assert_eq!(
+            Vec::from(col_st.column("f")?.struct_()?.field_by_name("a")?.f64()?),
+            &[Some(1.0), Some(20.0)]
+        );
+        let lit_st = struct_df
+            .lazy()
+            .select([lit(f64::NAN).fill_nan(col("st")).alias("f")])
+            .collect()?;
+        assert_eq!(
+            Vec::from(lit_st.column("f")?.struct_()?.field_by_name("a")?.f64()?),
+            &[Some(10.0), Some(20.0)]
+        );
+
+        // Outer join with Null.fill_nan(Struct({})) must preserve unmatched rows.
+        let left = df!["k" => [1i32, 2]]?.lazy();
+        let right = DataFrame::new_infer_height(vec![
+            Column::new("k".into(), &[1i32]),
+            Column::new_empty("n".into(), &DataType::Null).extend_constant(AnyValue::Null, 1)?,
+        ])?
+        .lazy();
+        let empty_struct = lit(Scalar::new(
+            DataType::Struct(vec![]),
+            AnyValue::StructOwned(Box::new((vec![], vec![]))),
+        ));
+        let joined = left
+            .join(right, [col("k")], [col("k")], JoinArgs::new(JoinType::Left))?
+            .with_column(col("n").fill_nan(empty_struct).alias("filled"))
+            .collect()?;
+        assert_eq!(joined.height(), 2);
+        assert_eq!(joined.column("filled")?.dtype(), &DataType::Struct(vec![]));
+        assert_eq!(joined.column("filled")?.null_count(), 2);
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    {
+        // Int.fill_nan(Decimal) must strictly error on overflow, and NOT spuriously error
+        // on filtered-out rows in group_by.
+        let dec_col = Column::new("d".into(), &[100i128, 200]).cast(&DataType::Decimal(38, 25))?;
+        let dec_df = DataFrame::new_infer_height(vec![
+            Column::new("g".into(), &["a", "a"]),
+            Column::new("i".into(), &[1i64, i64::MAX]),
+            dec_col,
+        ])?;
+        assert!(
+            dec_df
+                .clone()
+                .lazy()
+                .select([col("i").fill_nan(col("d"))])
+                .collect()
+                .is_err()
+        );
+        let filtered_gb = dec_df
+            .lazy()
+            .group_by([col("g")])
+            .agg([col("i")
+                .filter(col("i").lt(lit(100i64)))
+                .fill_nan(col("d").first())])
+            .collect()?;
+        assert_eq!(filtered_gb.height(), 1);
+    }
+
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "regex")]
 fn test_exclude_regex() -> PolarsResult<()> {
     let df = fruits_cars();

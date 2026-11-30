@@ -774,6 +774,53 @@ def test_fill_nan() -> None:
     assert_series_equal(
         df.select(pl.col("a").fill_nan(2))["a"], pl.Series("a", [1.0, 2.0, 3.0])
     )
+    # Deeply nested fill_nan stays linear in expression size (no 3^N AST cloning)
+    expr = pl.col("a")
+    for _ in range(30):
+        expr = (expr + 1.0).fill_nan(0.0)
+    assert_series_equal(
+        df.select(expr)["a"],
+        pl.Series("a", [31.0, 29.0, 33.0]),
+    )
+    # Preserve nulls while replacing NaNs, keep +/-inf, support column fill_value
+    df_mixed = pl.DataFrame(
+        {
+            "a": [1.0, float("nan"), None, float("inf"), float("-inf")],
+            "b": [10.0, 20.0, 30.0, 40.0, 50.0],
+        }
+    )
+    assert_series_equal(
+        df_mixed.select(pl.col("a").fill_nan(pl.col("b")))["a"],
+        pl.Series("a", [1.0, 20.0, None, float("inf"), float("-inf")]),
+    )
+    assert_series_equal(
+        df_mixed.select(pl.lit(float("nan")).fill_nan(pl.col("b")).alias("x"))["x"],
+        pl.Series("x", [10.0, 20.0, 30.0, 40.0, 50.0]),
+    )
+    # Dynamic int literals of different widths must coerce to supertype
+    dyn_int = pl.select(pl.lit(10_000_000_000).fill_nan(pl.lit(1)).alias("v"))
+    assert_series_equal(dyn_int["v"], pl.Series("v", [10_000_000_000], dtype=pl.Int64))
+    # Uncoerced mismatched dtypes must still coerce to supertype at runtime
+    no_coercion = pl.QueryOptFlags()
+    no_coercion._pyoptflags.type_coercion = False
+    uncoerced = (
+        df_mixed.lazy()
+        .select(pl.col("a").fill_nan(pl.col("b").cast(pl.Int64)))
+        .collect(optimizations=no_coercion)["a"]
+    )
+    assert_series_equal(
+        uncoerced, pl.Series("a", [1.0, 20.0, None, float("inf"), float("-inf")])
+    )
+    # Outer join with Null.fill_nan(Struct({})) preserves unmatched rows and nulls
+    left = pl.LazyFrame({"k": [1, 2]})
+    right = pl.LazyFrame({"k": [1], "n": pl.Series([None], dtype=pl.Null)})
+    joined = (
+        left.join(right, on="k", how="left")
+        .with_columns(pl.col("n").fill_nan(pl.lit({})).alias("filled"))
+        .collect()
+    )
+    assert joined.height == 2
+    assert joined["filled"].null_count() == 2
     # nearest
     assert pl.Series([None, 1, None, None, None, -8, None, None, 10]).interpolate(
         method="nearest"

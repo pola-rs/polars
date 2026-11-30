@@ -798,7 +798,16 @@ impl OptimizationRule for TypeCoercionRule {
                     } else {
                         CastOptions::NonStrict
                     };
-                    for (e, dtype) in input.iter_mut().zip(dtypes) {
+                    // Keep `fill_nan`'s first input uncast when the supertype is non-numeric
+                    // (e.g. String), so the runtime kernel can still detect float NaNs before
+                    // casting to the supertype.
+                    let skip_first_cast = matches!(function, IRFunctionExpr::FillNan)
+                        && !(super_type.is_primitive_numeric() || super_type.is_null());
+                    for (idx, (e, dtype)) in input.iter_mut().zip(dtypes).enumerate() {
+                        if skip_first_cast && idx == 0 {
+                            check_cast(&dtype, &super_type)?;
+                            continue;
+                        }
                         cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
                     }
                 }

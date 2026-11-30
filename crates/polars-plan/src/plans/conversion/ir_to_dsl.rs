@@ -947,6 +947,7 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         IF::Sign => F::Sign,
         IF::FillNull => F::FillNull,
         IF::FillNullWithStrategy(strategy) => F::FillNullWithStrategy(strategy),
+        IF::FillNan => F::FillNan,
         #[cfg(feature = "rolling_window")]
         IF::RollingExpr { function, options } => {
             use IRRollingFunction as IR;

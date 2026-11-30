@@ -4658,6 +4658,7 @@ fn is_cheap(expr: &Expr) -> bool {
                 FunctionExpr::Sql(_)
                 | FunctionExpr::Coalesce
                 | FunctionExpr::FillNull
+                | FunctionExpr::FillNan
                 | FunctionExpr::Boolean(BooleanFunction::IsNull | BooleanFunction::IsNotNull),
         } => input.iter().all(is_cheap),
         _ => false,

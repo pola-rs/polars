@@ -393,11 +393,17 @@ def test_cse_mixed_window_functions() -> None:
 def test_cse_10401() -> None:
     df = pl.LazyFrame({"clicks": [1.0, float("nan"), None]})
 
-    q = df.with_columns(pl.all().fill_null(0).fill_nan(0))
-
-    assert r"""col("clicks").fill_null([0.0]).alias("__POLARS_CSER""" in q.explain()
+    e = pl.all().fill_null(0)
+    q_cse = df.with_columns(pl.when(e.is_not_nan() | e.is_null()).then(e).otherwise(0))
+    assert r"""col("clicks").fill_null([0.0]).alias("__POLARS_CSER""" in q_cse.explain()
 
     expected = pl.DataFrame({"clicks": [1.0, 0.0, 0.0]})
+    assert_frame_equal(
+        q_cse.collect(optimizations=pl.QueryOptFlags(comm_subexpr_elim=True)), expected
+    )
+
+    q = df.with_columns(pl.all().fill_null(0).fill_nan(0))
+    assert "__POLARS_CSER" not in q.explain()
     assert_frame_equal(
         q.collect(optimizations=pl.QueryOptFlags(comm_subexpr_elim=True)), expected
     )

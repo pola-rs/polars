@@ -1,11 +1,13 @@
 #[cfg(feature = "approx_quantile")]
 use polars_compute::approx_quantile::ApproxQuantileMethod;
+use polars_core::chunked_array::cast::CastOptions;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_core::prelude::row_encode::encode_rows_with_layout_par;
 use polars_core::prelude::*;
 use polars_core::scalar::Scalar;
 use polars_core::series::Series;
 use polars_core::series::ops::NullBehavior;
+use polars_core::utils::try_get_supertype;
 #[cfg(feature = "interpolate")]
 use polars_defs::expr::InterpolationMethod;
 #[cfg(feature = "rank")]
@@ -636,6 +638,60 @@ pub(super) fn fill_null(s: &[Column]) -> PolarsResult<Column> {
             }
         },
         (self_len, other_len) => polars_bail!(length_mismatch = "fill_null", self_len, other_len),
+    }
+}
+
+pub(super) fn fill_nan(s: &[Column]) -> PolarsResult<Column> {
+    let dtype = s[0].dtype();
+    polars_ensure!(
+        dtype.is_primitive_numeric() || dtype.is_null(),
+        opq = fill_nan,
+        dtype
+    );
+
+    let target_dtype = if dtype == s[1].dtype() {
+        None
+    } else {
+        Some(try_get_supertype(dtype, s[1].dtype())?)
+    };
+
+    let cast_to_target = |c: &Column| -> PolarsResult<Column> {
+        match &target_dtype {
+            Some(target) if c.dtype() != target => c.cast_with_options(target, CastOptions::Strict),
+            _ => Ok(c.clone()),
+        }
+    };
+
+    match (s[0].len(), s[1].len()) {
+        (a, b) if a == b || b == 1 => {
+            if !dtype.is_float() {
+                return cast_to_target(&s[0]);
+            }
+
+            let mask = if s[0].has_nulls() {
+                s[0].is_not_nan()? | s[0].is_null()
+            } else {
+                s[0].is_not_nan()?
+            };
+
+            // Nothing to fill, so return early.
+            if mask.all() {
+                return cast_to_target(&s[0]);
+            }
+
+            let series = cast_to_target(&s[0])?;
+            let fill_value = cast_to_target(&s[1])?;
+            series.zip_with_same_type(&mask, &fill_value)
+        },
+        (1, other_len) => {
+            if dtype.is_float() && s[0].is_nan()?.get(0) == Some(true) {
+                Ok(cast_to_target(&s[1])?.with_name(s[0].name().clone()))
+            } else {
+                let series = cast_to_target(&s[0])?;
+                Ok(series.new_from_index(0, other_len))
+            }
+        },
+        (self_len, other_len) => polars_bail!(length_mismatch = "fill_nan", self_len, other_len),
     }
 }
 

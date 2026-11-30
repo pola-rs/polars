@@ -137,6 +137,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::Sign => false,
         F::FillNull => false,
         F::FillNullWithStrategy(_) => false,
+        F::FillNan => false,
         #[cfg(feature = "rolling_window")]
         F::RollingExpr { function, .. } => is_inherently_nondeterministic_rolling_fn(function),
         #[cfg(feature = "rolling_window_by")]

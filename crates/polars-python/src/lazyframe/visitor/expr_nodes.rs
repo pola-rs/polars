@@ -1800,6 +1800,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 #[cfg(feature = "sign")]
                 IRFunctionExpr::Sign => ("sign",).into_py_any(py),
                 IRFunctionExpr::FillNull => ("fill_null",).into_py_any(py),
+                IRFunctionExpr::FillNan => ("fill_nan",).into_py_any(py),
                 IRFunctionExpr::RollingExpr { function, options } => match function {
                     IRRollingFunction::CorrCov {
                         corr_cov_options,

@@ -768,6 +768,7 @@ pub(super) fn convert_functions(
         F::Sign => I::Sign,
         F::FillNull => I::FillNull,
         F::FillNullWithStrategy(fill_null_strategy) => I::FillNullWithStrategy(fill_null_strategy),
+        F::FillNan => I::FillNan,
         #[cfg(feature = "rolling_window")]
         F::RollingExpr { function, options } => {
             use RollingFunction as R;

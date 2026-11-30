@@ -83,6 +83,17 @@ impl IRFunctionExpr {
                     dt => dt.clone(),
                 }),
             FillNull => mapper.map_to_fill_supertype(1),
+            FillNan => {
+                let dtype = mapper.fields[0].dtype();
+                polars_ensure!(
+                    dtype.is_primitive_numeric()
+                        || dtype.is_null()
+                        || matches!(dtype, DataType::Unknown(UnknownKind::Any)),
+                    opq = fill_nan,
+                    dtype
+                );
+                mapper.map_to_supertype()
+            },
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, options } => {
                 use IRRollingFunction::*;

@@ -226,6 +226,9 @@ pub fn function_expr_to_udf(
         F::FillNull => {
             map_as_slice!(misc::fill_null)
         },
+        F::FillNan => {
+            map_as_slice!(misc::fill_nan)
+        },
         #[cfg(feature = "rolling_window")]
         F::RollingExpr { function, options } => {
             use IRRollingFunction::*;
