@@ -149,14 +149,6 @@ impl EqualityDeletes {
             return Ok(None);
         }
 
-        let mut maps = Vec::with_capacity(groups.len());
-        for g in &groups {
-            let map = self.maps[*g]
-                .get_or_try_init(|| self.build_map(*g, cloud_options.clone(), num_pipelines))
-                .await?;
-            maps.push(map.clone());
-        }
-
         // The keys of all groups, read once.
         let key_schemas = &self.deletes.equality_groups;
         let keys = key_union(groups.iter().map(|g| &key_schemas[*g].key_schema))?;
@@ -171,34 +163,59 @@ impl EqualityDeletes {
             })
             .collect();
 
+
+        // The data file's keys are read while the maps build. Morsels that arrive before every map
+        // exists are encoded and held, then probed in file order once the maps are ready.
         let mut keep = MutableBitmap::new();
-        self.read_key_columns(
-            &keys,
-            self.default_values.clone(),
-            MissingColumnsPolicy::Insert,
-            ScanSource::Path(data_path.clone()),
-            scan_source_idx,
-            cloud_options,
-            num_pipelines,
-            true,
-            |df| {
-                let offset = keep.len();
-                keep.extend_constant(df.height(), true);
-                for (map, columns) in maps.iter().zip(&group_columns) {
-                    let encoded = encode_keys(&df, columns)?;
-                    for (i, key) in key_iter(&encoded).enumerate() {
-                        if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
-                            keep.set(offset + i, false);
-                        }
+        let mut held: Vec<(usize, Vec<BinaryOffsetChunked>)> = Vec::new();
+        let mut ready: Option<Vec<Arc<KeyMap>>> = None;
+        let read = async {
+            self.read_key_columns(
+                &keys,
+                self.default_values.clone(),
+                MissingColumnsPolicy::Insert,
+                ScanSource::Path(data_path.clone()),
+                scan_source_idx,
+                cloud_options.clone(),
+                num_pipelines,
+                true,
+                |df| {
+                    let offset = keep.len();
+                    keep.extend_constant(df.height(), true);
+                    let encoded = group_columns
+                        .iter()
+                        .map(|columns| encode_keys(&df, columns))
+                        .collect::<PolarsResult<Vec<_>>>()?;
+                    if ready.is_none() {
+                        ready = groups
+                            .iter()
+                            .map(|g| self.maps[*g].get().cloned())
+                            .collect::<Option<Vec<_>>>();
                     }
-                }
-                Ok(())
-            },
-        )
-        .await
-        .map_err(|e| {
-            e.wrap_msg(|msg| format!("iceberg equality delete keys of {data_path}: {msg}"))
-        })?;
+                    match &ready {
+                        Some(maps) => {
+                            for (offset, encoded) in held.drain(..) {
+                                probe(&mut keep, offset, maps, &encoded, data_sequence_number);
+                            }
+                            probe(&mut keep, offset, maps, &encoded, data_sequence_number);
+                        },
+                        None => held.push((offset, encoded)),
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|e| {
+                e.wrap_msg(|msg| format!("iceberg equality delete keys of {data_path}: {msg}"))
+            })
+        };
+        let (maps, ()) = futures::try_join!(
+            self.group_maps(&groups, &cloud_options, num_pipelines),
+            read
+        )?;
+        for (offset, encoded) in held.drain(..) {
+            probe(&mut keep, offset, &maps, &encoded, data_sequence_number);
+        }
 
         if self.verbose {
             eprintln!(
@@ -210,6 +227,23 @@ impl EqualityDeletes {
         }
 
         Ok(Some(keep))
+    }
+
+    /// The key maps of `groups`, built on first use.
+    async fn group_maps(
+        &self,
+        groups: &[usize],
+        cloud_options: &Option<Arc<CloudOptions>>,
+        num_pipelines: usize,
+    ) -> PolarsResult<Vec<Arc<KeyMap>>> {
+        let mut maps = Vec::with_capacity(groups.len());
+        for g in groups {
+            let map = self.maps[*g]
+                .get_or_try_init(|| self.build_map(*g, cloud_options.clone(), num_pipelines))
+                .await?;
+            maps.push(map.clone());
+        }
+        Ok(maps)
     }
 
     async fn build_map(
@@ -428,6 +462,23 @@ impl EqualityDeletes {
         }
         reader_handle.await?;
         Ok(())
+    }
+}
+
+/// Clears the keep bits of the rows from `offset` on whose key one of `maps` deletes.
+fn probe(
+    keep: &mut MutableBitmap,
+    offset: usize,
+    maps: &[Arc<KeyMap>],
+    encoded: &[BinaryOffsetChunked],
+    data_sequence_number: i64,
+) {
+    for (map, encoded) in maps.iter().zip(encoded) {
+        for (i, key) in key_iter(encoded).enumerate() {
+            if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
+                keep.set(offset + i, false);
+            }
+        }
     }
 }
 
