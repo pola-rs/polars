@@ -36,6 +36,12 @@ def test_int_range_decreasing() -> None:
     assert pl.int_range(10, -1, -1, eager=True).to_list() == list(range(10, -1, -1))
 
 
+@pytest.mark.parametrize("step", [-1, -2])
+def test_int_range_decreasing_over_half_dtype(step: int) -> None:
+    result = pl.int_range(127, -128, step, dtype=pl.Int8, eager=True)
+    assert result.to_list() == list(range(127, -128, step))
+
+
 def test_int_range_expr() -> None:
     df = pl.DataFrame({"a": ["foobar", "barfoo"]})
     out = df.select(pl.int_range(0, pl.col("a").count() * 10))
@@ -374,6 +380,7 @@ def test_int_range_streaming_node(q: pl.LazyFrame) -> None:
         (7, 3, 1, pl.Int64),
         (3, 7, -1, pl.Int64),
         (-128, 127, 2, pl.Int8),
+        (127, -128, -1, pl.Int8),
         (255, 0, -1, pl.UInt8),
         (0, 255, 7, pl.UInt8),
         (2**63 - 100, 2**63 - 1, 3, pl.Int64),
