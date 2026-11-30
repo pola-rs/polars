@@ -120,6 +120,18 @@ def test_lazyframe_resolver() -> None:
     assert q.collect().item() == 1
 
 
+def test_lazyframe_resolver_uses_ordinary_schema() -> None:
+    class Resolver(InMemoryLazyFrameResolver):
+        def _schema_for_query(self) -> None:
+            pytest.fail("called an unrelated helper on the custom resolver")
+
+        _should_share_schema = _schema_for_query
+        _try_shared_schema = _schema_for_query
+
+    lf = pl.LazyFrame({"a": [1]})
+    assert Resolver(lf).lazy().collect_schema() == lf.collect_schema()
+
+
 @pytest.mark.parametrize("n_columns", [1, 2])
 def test_lazyframe_resolver_count_pushdown(tmp_path: Path, n_columns: int) -> None:
     source = pl.scan_parquet(

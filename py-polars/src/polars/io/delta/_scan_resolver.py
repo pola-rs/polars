@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from polars.io.delta._utils import (
 from polars.io.parquet.functions import scan_parquet
 from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
+from polars.lazyframe.resolver._resolver import _SharedSchemaResolver
 from polars.schema import Schema
 
 if TYPE_CHECKING:
@@ -187,7 +189,7 @@ def _metadata_row_count(
 
 
 @dataclass(kw_only=True)
-class DeltaScanResolver(LazyFrameResolver):
+class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
     """Resolve Delta snapshots into native or PyArrow scans."""
 
     table_: NoPickleOption[DeltaTable]
@@ -362,21 +364,43 @@ class DeltaScanResolver(LazyFrameResolver):
 
     def schema(self) -> Schema:
         """Fetch the schema of the table."""
+        schema = self._try_shared_schema()
+        return self._unshared_schema() if schema is None else schema
+
+    def _should_share_schema(self) -> bool:
+        if self.use_pyarrow:
+            return False
+        from polars.io.delta._plugin import PLANNER_ENV_VAR
+
+        # _plugin_scan validates the setting and selects the planner at resolution.
+        planner = os.getenv(PLANNER_ENV_VAR)
+        return planner != "deltalake" and (
+            bool(planner) or self._plugin_enabled is not False
+        )
+
+    def _try_shared_schema(self) -> Schema | None:
+        if self._schema is not None:
+            return self._schema
+        if self.use_pyarrow:
+            return None
+        # Reads the protocol and metadata without expanding file actions.
+        scan = self._plugin_scan(schema_only=True)
+        if scan is None:
+            return None
+        frame, _ = scan
+        assert frame is not None
+        self._schema = frame.collect_schema()
+        return self._schema
+
+    def _unshared_schema(self) -> Schema:
         if self._schema is None:
+            table = self.table()
             if self.use_pyarrow:
-                table = self.table()
                 self._table_schema = Schema(table.schema())
                 self._schema = self._pyarrow_scan(table).collect_schema()
-                self._resolved_version = table.version()
-            # Reads the log's protocol and metadata only, not its file actions.
-            elif (scan := self._plugin_scan(schema_only=True)) is not None:
-                frame, _ = scan
-                assert frame is not None
-                self._schema = frame.collect_schema()
             else:
-                table = self.table()
                 self._schema = Schema(table.schema())
-                self._resolved_version = table.version()
+            self._resolved_version = table.version()
         return self._schema
 
     def _pyarrow_scan(self, table: DeltaTable) -> LazyFrame:

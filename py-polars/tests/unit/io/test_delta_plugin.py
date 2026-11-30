@@ -101,6 +101,130 @@ def test_delta_plugin_without_deltalake_initialization(
     assert_frame_equal(scan.collect(), pl.DataFrame({"a": [1, 2]}))
 
 
+@pytest.mark.parametrize("supplied", [False, True], ids=["path", "table"])
+def test_delta_plugin_shares_schema_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    supplied: bool,
+) -> None:
+    from threading import Event
+
+    import polars._plr as plr
+
+    data = pl.DataFrame({"a": [1]})
+    path = _table(tmp_path / "t", [_field("a", "long")], [data])
+    independent = _table(tmp_path / "independent", [_field("a", "long")], [data])
+    scan_started = Event()
+    other_scan_started = Event()
+    calls: list[bool] = []
+    native_scan = plr._delta_plugin_scan
+
+    def scan_with_overlap(*args: Any, **kwargs: Any) -> Any:
+        if kwargs["table_uri"] != str(independent):
+            calls.append(kwargs["schema_only"])
+            if len(calls) == 1:
+                # Keep the first attempt in flight until a second scan gets a worker.
+                scan_started.set()
+                assert other_scan_started.wait(5), "other scan did not start"
+            else:
+                other_scan_started.set()
+        else:
+            assert scan_started.wait(5), "shared scan did not start"
+            other_scan_started.set()
+        return native_scan(*args, **kwargs)
+
+    monkeypatch.setenv("POLARS_PYTHON_SCAN_RESOLVE_THREADS", "2")
+    monkeypatch.setattr(plr, "_delta_plugin_scan", scan_with_overlap)
+    source = pytest.importorskip("deltalake").DeltaTable(path) if supplied else path
+    scan = pl.scan_delta(source)
+    copies = [scan.filter(pl.col("a") == value) for value in range(3)]
+
+    assert pl.concat([pl.scan_delta(independent), *copies]).collect_schema() == (
+        data.schema
+    )
+    assert calls == [True]
+
+
+def test_delta_plugin_failed_schema_attempt_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars._plr as plr
+
+    data = pl.DataFrame({"a": [1]})
+    path = _table(tmp_path / "t", [_field("a", "long")], [data])
+    calls: list[bool] = []
+    native_scan = plr._delta_plugin_scan
+
+    def fail_once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs["schema_only"])
+        if len(calls) == 1:
+            msg = "first native schema attempt failed"
+            raise pl.exceptions.ComputeError(msg)
+        return native_scan(*args, **kwargs)
+
+    monkeypatch.setenv("POLARS_PYTHON_SCAN_RESOLVE_THREADS", "1")
+    monkeypatch.setattr(plr, "_delta_plugin_scan", fail_once)
+    scan = pl.scan_delta(path)
+    plan = pl.concat([scan.filter(pl.col("a") == value) for value in range(3)])
+
+    with pytest.raises(pl.exceptions.ComputeError, match="first native schema"):
+        plan.collect_schema()
+    assert calls == [True]
+    assert plan.collect_schema() == data.schema
+    assert calls == [True, True]
+
+
+def test_delta_plugin_schema_warning_can_reenter_restored_scan(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    data = pl.DataFrame({"a": [1]})
+    data.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import polars as pl
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+scan = pickle.loads(sys.stdin.buffer.read())
+inside = False
+
+def reenter(message, category, filename, lineno, file=None, line=None):
+    global inside
+    if not inside and "Install polars-delta" in str(message):
+        inside = True
+        assert scan.collect_schema() == {"a": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = reenter
+assert pl.concat([scan.filter(pl.col("a") == i) for i in range(2)]).collect_schema() == {
+    "a": pl.Int64,
+}
+assert inside
+""",
+        ],
+        input=pickle.dumps(scan),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "2",
+        },
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_delta_plugin_schema_pins_snapshot(tmp_path: Path) -> None:
     path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
     scan = pl.scan_delta(path)
