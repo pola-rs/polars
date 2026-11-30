@@ -29,6 +29,7 @@ use polars_utils::slice_enum::Slice;
 use crate::metrics::IOMetrics;
 #[cfg(feature = "parquet")]
 use crate::nodes::io_sources::multi_scan::components::equality_deletes::EqualityDeletes;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::EqualityProbeInit;
 #[cfg(feature = "parquet")]
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
@@ -153,9 +154,9 @@ impl DeletionFilesProvider {
         cloud_options: Option<Arc<CloudOptions>>,
         num_pipelines: usize,
         verbose: bool,
-    ) -> Option<RowDeletionsInit> {
+    ) -> FileDeletesInit {
         match self {
-            Self::None => None,
+            Self::None => FileDeletesInit::default(),
 
             #[cfg(feature = "parquet")]
             Self::Iceberg {
@@ -169,7 +170,9 @@ impl DeletionFilesProvider {
                 use polars_plan::dsl::deletion::IcebergPositionDeletes;
                 use polars_plan::dsl::{ExtraColumnsPolicy, MissingColumnsPolicy};
 
-                let file_deletes = deletes.by_source.get(&scan_source_idx)?;
+                let Some(file_deletes) = deletes.by_source.get(&scan_source_idx) else {
+                    return FileDeletesInit::default();
+                };
                 // `None` if all equality deletes are older than the data file.
                 let file_equality = file_deletes.equality.as_ref().filter(|refs| {
                     equality
@@ -178,7 +181,7 @@ impl DeletionFilesProvider {
                         .applies(refs)
                 });
                 if file_deletes.position.is_none() && file_equality.is_none() {
-                    return None;
+                    return FileDeletesInit::default();
                 }
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
 
@@ -407,7 +410,10 @@ impl DeletionFilesProvider {
                 });
 
                 let deletion_files_init_fut: MaskFuture = match file_equality {
-                    None => position_fut?,
+                    None => match position_fut {
+                        Some(fut) => fut,
+                        None => return FileDeletesInit::default(),
+                    },
                     Some(refs) => {
                         let equality = equality
                             .clone()
@@ -469,7 +475,7 @@ impl DeletionFilesProvider {
                     },
                 ));
 
-                Some(RowDeletionsInit::Initializing(handle))
+                FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
             },
 
             #[cfg(feature = "python")]
@@ -525,7 +531,7 @@ impl DeletionFilesProvider {
                     },
                 ));
 
-                Some(RowDeletionsInit::Initializing(handle))
+                FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
             },
         }
     }
@@ -591,6 +597,24 @@ fn combine_masks(
     bitmap.unset_bits();
     ExternalFilterMask::Iceberg {
         mask: BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap),
+    }
+}
+
+/// The deletes of a data file, as they load.
+#[derive(Default)]
+pub struct FileDeletesInit {
+    /// Applied by row position.
+    pub mask: Option<RowDeletionsInit>,
+    /// Iceberg equality deletes applied by key in the read of the file.
+    pub equality_probe: Option<EqualityProbeInit>,
+}
+
+impl FileDeletesInit {
+    pub fn mask(mask: RowDeletionsInit) -> Self {
+        Self {
+            mask: Some(mask),
+            equality_probe: None,
+        }
     }
 }
 

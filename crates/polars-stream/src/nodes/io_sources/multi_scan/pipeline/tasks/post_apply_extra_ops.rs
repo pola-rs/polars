@@ -153,6 +153,13 @@ impl PostApplyExtraOps {
                     rows_before.load(),
                     rows_after.load(),
                 );
+                if let ApplyExtraOps::Initialized {
+                    equality_probe: Some(step),
+                    ..
+                } = ops_applier.as_ref()
+                {
+                    step.probe.log_counts();
+                }
             }
 
             Ok(())

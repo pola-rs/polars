@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::nodes::io_sources::multi_scan::components;
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::EqualityProbeInit;
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
@@ -59,6 +60,7 @@ pub struct InitializedReaderState {
     pub reader: Box<dyn FileReader>,
     pub n_rows_in_file: Option<RowCounter>,
     pub row_deletions: Option<RowDeletionsInit>,
+    pub equality_probe: Option<EqualityProbeInit>,
 }
 
 impl ReaderStarter {
@@ -123,6 +125,7 @@ impl ReaderStarter {
                 mut reader,
                 mut n_rows_in_file,
                 row_deletions,
+                equality_probe,
             }) = readers_init_iter.next().await.transpose()?
             else {
                 if verbose {
@@ -147,6 +150,12 @@ impl ReaderStarter {
                 })
             } else {
                 None
+            };
+
+            // Awaited before any skip, so that the errors of the key maps are raised.
+            let equality_probe = match equality_probe {
+                Some(init) => Some(init.into_read().await?),
+                None => None,
             };
 
             // * This translates the `pre_slice` to physical offsets (i.e. apply before deleting rows).
@@ -369,6 +378,7 @@ impl ReaderStarter {
                 extra_ops_this_file,
                 callbacks,
                 external_filter_mask: external_filter_mask.clone(),
+                equality_probe,
                 max_concurrent_scans: max_concurrent_scans_this_file,
             };
 
@@ -475,6 +485,7 @@ async fn start_reader_impl(
         extra_ops_this_file,
         mut callbacks,
         external_filter_mask,
+        equality_probe,
         max_concurrent_scans,
     } = args_this_file;
 
@@ -770,6 +781,7 @@ async fn start_reader_impl(
             scan_source_idx,
             hive_parts,
             external_filter_mask,
+            equality_probe: equality_probe.map(|x| x.probe),
         }
         .initialize(first_morsel.df().await.schema())?
     } else {
