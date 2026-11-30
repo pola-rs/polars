@@ -9,11 +9,14 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_async::executor::AbortOnDropHandle;
-use polars_core::chunked_array::ops::row_encode::encode_rows_unordered;
+use polars_core::chunked_array::ops::row_encode::{
+    encode_rows_unordered, encode_rows_with_layout, get_row_encoding_layout, rows_dtype,
+};
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BinaryOffsetChunked, Column, PlHashMap};
+use polars_core::prelude::{BinaryOffsetChunked, Column, DataType, PlHashMap};
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
 use polars_core::schema::{Schema, SchemaRef};
+use polars_core::series::Series;
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
@@ -23,6 +26,7 @@ use polars_plan::dsl::deletion::{
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnMapping, ExtraColumnsPolicy, MissingColumnsPolicy, ScanSource,
 };
+use polars_row::{RowEncodingLayout, RowEncodingOptions, RowEncodingOutput};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
@@ -36,8 +40,127 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 use crate::nodes::io_sources::multi_scan::reader_interface::{BeginReadArgs, FileReaderCallbacks};
 use crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder;
 
-/// Row-encoded key -> greatest data sequence number of a delete file holding it.
-type KeyMap = PlHashMap<Box<[u8]>, i64>;
+/// How a group's keys are stored. Keys of flat fixed-width columns that fit in 128 bits are packed
+/// into an integer by the row encoder, other keys are row-encoded bytes. Both encode nulls, so null
+/// equals null.
+#[derive(Clone)]
+enum KeyLayout {
+    Packed(RowEncodingLayout),
+    Bytes,
+}
+
+impl KeyLayout {
+    fn new(key_schema: &IcebergSchema) -> Self {
+        let dtypes: Vec<DataType> = key_schema
+            .values()
+            .map(|c| c.type_.to_polars_dtype())
+            .collect();
+        let opts = vec![RowEncodingOptions::new_unsorted(); dtypes.len()];
+        let layout = get_row_encoding_layout(&dtypes, &opts, RowEncodingOutput::Optimal);
+        match rows_dtype(&layout) {
+            DataType::UInt32 | DataType::UInt64 => Self::Packed(layout),
+            #[cfg(feature = "dtype-u128")]
+            DataType::UInt128 => Self::Packed(layout),
+            _ => Self::Bytes,
+        }
+    }
+}
+
+enum EncodedKeys {
+    Packed(Vec<u128>),
+    Bytes(BinaryOffsetChunked),
+}
+
+impl EncodedKeys {
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(keys) => keys.len(),
+            Self::Bytes(keys) => keys.len(),
+        }
+    }
+}
+
+/// Key -> greatest data sequence number of a delete file holding it.
+enum KeyMap {
+    Packed(PlHashMap<u128, i64>),
+    Bytes(PlHashMap<Box<[u8]>, i64>),
+}
+
+impl KeyMap {
+    fn new(layout: &KeyLayout) -> Self {
+        match layout {
+            KeyLayout::Packed(_) => Self::Packed(PlHashMap::default()),
+            KeyLayout::Bytes => Self::Bytes(PlHashMap::default()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(map) => map.len(),
+            Self::Bytes(map) => map.len(),
+        }
+    }
+
+    /// Records `seq` for the keys of `encoded`, keeping the greatest per key. Returns the key bytes
+    /// of the new keys.
+    fn insert_max(&mut self, encoded: &EncodedKeys, seq: i64) -> usize {
+        match (self, encoded) {
+            (Self::Packed(map), EncodedKeys::Packed(keys)) => {
+                map.reserve(keys.len());
+                let before = map.len();
+                for key in keys {
+                    map.entry(*key)
+                        .and_modify(|max| *max = (*max).max(seq))
+                        .or_insert(seq);
+                }
+                (map.len() - before) * size_of::<u128>()
+            },
+            (Self::Bytes(map), EncodedKeys::Bytes(keys)) => {
+                map.reserve(keys.len());
+                let mut new_bytes = 0;
+                for key in key_iter(keys) {
+                    match map.get_mut(key) {
+                        Some(max) => *max = (*max).max(seq),
+                        None => {
+                            new_bytes += key.len();
+                            map.insert(key.into(), seq);
+                        },
+                    }
+                }
+                new_bytes
+            },
+            _ => unreachable!("keys are encoded with the layout of their map"),
+        }
+    }
+
+    /// Clears the keep bits of the rows from `offset` on whose key has a delete newer than the data
+    /// file.
+    fn probe(
+        &self,
+        keep: &mut MutableBitmap,
+        offset: usize,
+        encoded: &EncodedKeys,
+        data_sequence_number: i64,
+    ) {
+        match (self, encoded) {
+            (Self::Packed(map), EncodedKeys::Packed(keys)) => {
+                for (i, key) in keys.iter().enumerate() {
+                    if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
+                        keep.set(offset + i, false);
+                    }
+                }
+            },
+            (Self::Bytes(map), EncodedKeys::Bytes(keys)) => {
+                for (i, key) in key_iter(keys).enumerate() {
+                    if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
+                        keep.set(offset + i, false);
+                    }
+                }
+            },
+            _ => unreachable!("keys are encoded with the layout of their map"),
+        }
+    }
+}
 
 pub struct EqualityDeletes {
     deletes: Arc<IcebergDeletionFiles>,
@@ -47,6 +170,8 @@ pub struct EqualityDeletes {
     cast_columns_policy: CastColumnsPolicy,
     default_values: Option<Arc<IcebergDefaultFieldValues>>,
     table_has_name_mapping: bool,
+    /// Per group, how its keys are stored.
+    layouts: Vec<KeyLayout>,
     /// Per group, built on first use.
     maps: Vec<tokio::sync::OnceCell<Arc<KeyMap>>>,
     /// Per group, the greatest data sequence number of its delete files.
@@ -68,6 +193,10 @@ impl EqualityDeletes {
         let groups = &deletes.equality_groups;
         let maps = (0..groups.len())
             .map(|_| tokio::sync::OnceCell::new())
+            .collect();
+        let layouts = groups
+            .iter()
+            .map(|g| KeyLayout::new(&g.key_schema))
             .collect();
         let max_sequence_numbers = groups
             .iter()
@@ -115,6 +244,7 @@ impl EqualityDeletes {
             cast_columns_policy,
             default_values,
             table_has_name_mapping,
+            layouts,
             maps,
             max_sequence_numbers,
             verbose,
@@ -167,7 +297,7 @@ impl EqualityDeletes {
         // The data file's keys are read while the maps build. Morsels that arrive before every map
         // exists are encoded and held, then probed in file order once the maps are ready.
         let mut keep = MutableBitmap::new();
-        let mut held: Vec<(usize, Vec<BinaryOffsetChunked>)> = Vec::new();
+        let mut held: Vec<(usize, Vec<EncodedKeys>)> = Vec::new();
         let mut ready: Option<Vec<Arc<KeyMap>>> = None;
         let read = async {
             self.read_key_columns(
@@ -184,7 +314,8 @@ impl EqualityDeletes {
                     keep.extend_constant(df.height(), true);
                     let encoded = group_columns
                         .iter()
-                        .map(|columns| encode_keys(&df, columns))
+                        .zip(&groups)
+                        .map(|(columns, g)| encode_keys(&df, columns, &self.layouts[*g]))
                         .collect::<PolarsResult<Vec<_>>>()?;
                     if ready.is_none() {
                         ready = groups
@@ -268,10 +399,17 @@ impl EqualityDeletes {
         let mut files = group.files.iter();
         let mut reads = FuturesUnordered::new();
         for file in files.by_ref().take(n_concurrent) {
-            reads.push(self.read_delete_keys(&keys, &columns, file, &cloud_options, num_pipelines));
+            reads.push(self.read_delete_keys(
+                &keys,
+                &columns,
+                &self.layouts[group_idx],
+                file,
+                &cloud_options,
+                num_pipelines,
+            ));
         }
 
-        let mut map = KeyMap::default();
+        let mut map = KeyMap::new(&self.layouts[group_idx]);
         let mut rows: usize = 0;
         let mut key_bytes: usize = 0;
         while let Some(read) = reads.next().await {
@@ -279,6 +417,7 @@ impl EqualityDeletes {
                 reads.push(self.read_delete_keys(
                     &keys,
                     &columns,
+                    &self.layouts[group_idx],
                     file,
                     &cloud_options,
                     num_pipelines,
@@ -287,26 +426,21 @@ impl EqualityDeletes {
             let (seq, encoded) = read?;
             for encoded in &encoded {
                 rows += encoded.len();
-                map.reserve(encoded.len());
-                for key in key_iter(encoded) {
-                    match map.get_mut(key) {
-                        Some(max) => *max = (*max).max(seq),
-                        None => {
-                            key_bytes += key.len();
-                            map.insert(key.into(), seq);
-                        },
-                    }
-                }
+                key_bytes += map.insert_max(encoded, seq);
             }
         }
 
         if self.verbose {
             eprintln!(
                 "[EqualityDeletes]: group {group_idx}: {} delete files, {} key columns, \
-                {rows} rows, {} distinct keys, {key_bytes} key bytes",
+                {rows} rows, {} distinct keys, {key_bytes} key bytes ({})",
                 group.files.len(),
                 columns.len(),
                 map.len(),
+                match map {
+                    KeyMap::Packed(_) => "packed",
+                    KeyMap::Bytes(_) => "row-encoded",
+                },
             );
         }
 
@@ -318,10 +452,11 @@ impl EqualityDeletes {
         &self,
         keys: &IcebergSchemaRef,
         columns: &[PlSmallStr],
+        layout: &KeyLayout,
         file: &IcebergEqualityDeleteFile,
         cloud_options: &Option<Arc<CloudOptions>>,
         num_pipelines: usize,
-    ) -> PolarsResult<(i64, Vec<BinaryOffsetChunked>)> {
+    ) -> PolarsResult<(i64, Vec<EncodedKeys>)> {
         let mut encoded = Vec::new();
         self.read_key_columns(
             keys,
@@ -333,7 +468,7 @@ impl EqualityDeletes {
             num_pipelines,
             false,
             |df| {
-                encoded.push(encode_keys(&df, columns)?);
+                encoded.push(encode_keys(&df, columns, layout)?);
                 Ok(())
             },
         )
@@ -470,15 +605,11 @@ fn probe(
     keep: &mut MutableBitmap,
     offset: usize,
     maps: &[Arc<KeyMap>],
-    encoded: &[BinaryOffsetChunked],
+    encoded: &[EncodedKeys],
     data_sequence_number: i64,
 ) {
     for (map, encoded) in maps.iter().zip(encoded) {
-        for (i, key) in key_iter(encoded).enumerate() {
-            if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
-                keep.set(offset + i, false);
-            }
-        }
+        map.probe(keep, offset, encoded, data_sequence_number);
     }
 }
 
@@ -520,13 +651,34 @@ fn key_union<'a>(
     Ok(Arc::new(out))
 }
 
-/// Row-encoded `columns` of `df`. Nulls are equal to nulls.
-fn encode_keys(df: &DataFrame, columns: &[PlSmallStr]) -> PolarsResult<BinaryOffsetChunked> {
+/// The keys of `df` in `layout`. Nulls are equal to nulls.
+fn encode_keys(
+    df: &DataFrame,
+    columns: &[PlSmallStr],
+    layout: &KeyLayout,
+) -> PolarsResult<EncodedKeys> {
     let columns: Vec<Column> = columns
         .iter()
         .map(|c| df.column(c).cloned())
         .collect::<PolarsResult<_>>()?;
-    encode_rows_unordered(&columns)
+    Ok(match layout {
+        KeyLayout::Packed(layout) => EncodedKeys::Packed(packed_keys(&encode_rows_with_layout(
+            &columns, layout, false,
+        )?)?),
+        KeyLayout::Bytes => EncodedKeys::Bytes(encode_rows_unordered(&columns)?),
+    })
+}
+
+fn packed_keys(rows: &Series) -> PolarsResult<Vec<u128>> {
+    Ok(match rows.dtype() {
+        DataType::UInt32 => rows.u32()?.into_no_null_iter().map(u128::from).collect(),
+        DataType::UInt64 => rows.u64()?.into_no_null_iter().map(u128::from).collect(),
+        #[cfg(feature = "dtype-u128")]
+        DataType::UInt128 => rows.u128()?.into_no_null_iter().collect(),
+        dtype => polars_bail!(
+            ComputeError: "iceberg equality deletes: packed keys of type {dtype}"
+        ),
+    })
 }
 
 fn key_iter(encoded: &BinaryOffsetChunked) -> impl Iterator<Item = &[u8]> {
