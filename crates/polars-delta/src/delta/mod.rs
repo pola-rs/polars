@@ -1,5 +1,20 @@
+// Scaffolding: the log model is only reached through the planner that arrives next.
+#![allow(dead_code)]
+
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind, FfiResult};
 use polars_io_ext_ffi::delta_v1;
+
+mod actions;
+mod checkpoint;
+mod error;
+mod files;
+mod host;
+mod log;
+mod runtime;
+mod schema;
+mod snapshot;
+mod stats;
+mod values;
 
 pub static PLUGIN_V1: delta_v1::Plugin = delta_v1::Plugin {
     plan,

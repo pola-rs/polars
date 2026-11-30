@@ -3296,9 +3296,20 @@ dependencies = [
 name = "polars-delta"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "crc32fast",
+ "futures",
+ "percent-encoding",
+ "polars-arrow",
+ "polars-buffer",
  "polars-io-ext-ffi",
+ "polars-parquet",
+ "polars-utils",
  "pyo3",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
