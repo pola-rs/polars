@@ -536,8 +536,7 @@ fn lower_exprs_with_ctx(
                 group_by_output_schema.insert(tmp_count_name.clone(), IDX_DTYPE);
                 let group_by_output_schema = Arc::new(group_by_output_schema);
 
-                let keys =
-                    [AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name)];
+                let keys = [AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name)];
                 let aggs = [ExprIR::new(
                     ctx.expr_arena.add(AExpr::Len),
                     OutputName::Alias(tmp_count_name.clone()),
@@ -2500,9 +2499,11 @@ fn lower_exprs_with_ctx(
         }
     }
 
-    let (independent_fallback, dependent_fallback): (Vec<_>, Vec<_>) = fallback_subset
-        .into_iter()
-        .partition(|e| ctx.expr_props.is_input_independent(e.node(), ctx.expr_arena));
+    let (independent_fallback, dependent_fallback): (Vec<_>, Vec<_>) =
+        fallback_subset.into_iter().partition(|e| {
+            ctx.expr_props
+                .is_input_independent(e.node(), ctx.expr_arena)
+        });
     if !independent_fallback.is_empty() {
         let node = build_input_independent_node_with_ctx(&independent_fallback, ctx)?;
         input_streams.insert(PhysStream::first(node));
