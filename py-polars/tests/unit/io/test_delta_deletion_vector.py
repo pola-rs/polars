@@ -25,6 +25,11 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
 
+# Without the polars-delta plugin, deletion vectors are read eagerly through deltalake.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:Install or upgrade polars-delta to read Delta deletion vectors:polars.exceptions.PerformanceWarning"
+)
+
 # NOTE
 # This file contains temporary homegrown logic with the sole purpose of generating
 # deletion vectors to automate delta reader capability testing on CI. It is
@@ -1085,15 +1090,23 @@ def test_scan_delta_dv_falls_back_without_decoder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from polars.exceptions import PerformanceWarning
+
     path = tmp_path / "delta_table"
     df = pl.DataFrame({"a": [1, 2, 3]})
     create_dv_table(path, df.to_arrow(), deleted_rows=[0])
 
     # Without the polars-delta plugin, descriptors cannot be decoded natively:
-    # use the eager DeltaTable.deletion_vectors() callback, without a warning.
+    # use the eager DeltaTable.deletion_vectors() callback.
     monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
     monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
     monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    with pytest.warns(PerformanceWarning, match="polars-delta.*lazily"):
+        out = pl.scan_delta(path).collect()
+    assert out["a"].to_list() == [2, 3]
+
+    # Choosing deltalake explicitly silences the warning.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert pl.scan_delta(path).collect()["a"].to_list() == [2, 3]

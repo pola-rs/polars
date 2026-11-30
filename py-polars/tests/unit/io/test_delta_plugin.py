@@ -174,6 +174,57 @@ def test_delta_plugin_failed_schema_attempt_is_retried(
     assert calls == [True, True]
 
 
+def test_delta_plugin_schema_warning_can_reenter_restored_scan(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    data = pl.DataFrame({"a": [1]})
+    data.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import polars as pl
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+scan = pickle.loads(sys.stdin.buffer.read())
+inside = False
+
+def reenter(message, category, filename, lineno, file=None, line=None):
+    global inside
+    if not inside and "Install polars-delta" in str(message):
+        inside = True
+        assert scan.collect_schema() == {"a": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = reenter
+assert pl.concat([scan.filter(pl.col("a") == i) for i in range(2)]).collect_schema() == {
+    "a": pl.Int64,
+}
+assert inside
+""",
+        ],
+        input=pickle.dumps(scan),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "2",
+        },
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_delta_plugin_schema_pins_snapshot(tmp_path: Path) -> None:
     path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
     scan = pl.scan_delta(path)
@@ -582,8 +633,7 @@ def test_delta_plugin_deserialization_selects_receiver_planner(
 
     monkeypatch.setitem(sys.modules, "polars_delta", None)
     restored = pickle.loads(serialized)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with pytest.warns(pl.exceptions.PerformanceWarning, match="Install polars-delta"):
         assert_frame_equal(restored.collect(), expected)
 
 
@@ -633,9 +683,36 @@ def test_delta_plugin_missing_package(
         with pytest.raises(ModuleNotFoundError, match="polars_delta"):
             pl.scan_delta(path).collect()
     else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with pytest.warns(
+            pl.exceptions.PerformanceWarning, match="Install polars-delta"
+        ):
             assert_frame_equal(pl.scan_delta(path).collect(), pl.DataFrame({"a": [1]}))
+
+
+def test_delta_plugin_missing_package_warning_points_at_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    original_import = importlib.import_module
+
+    def missing(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "polars_delta":
+            msg = "No module named 'polars_delta'"
+            raise ModuleNotFoundError(msg, name="polars_delta")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", missing)
+    with pytest.warns(
+        pl.exceptions.PerformanceWarning, match="Install polars-delta"
+    ) as record:
+        lf = pl.scan_delta(path)
+    assert [w.filename for w in record] == [__file__]
+    # The planner is chosen once for the scan: resolving it does not warn again.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert_frame_equal(lf.collect(), pl.DataFrame({"a": [1]}))
+        assert_frame_equal(lf.collect(), pl.DataFrame({"a": [1]}))
 
 
 def test_delta_plugin_planner_variable_read_at_collect(
@@ -671,8 +748,9 @@ def test_delta_plugin_unsupported_contract(
             pl.scan_delta(path).collect()
     else:
         monkeypatch.delenv("POLARS_DELTA_PLANNER")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with pytest.warns(
+            pl.exceptions.PerformanceWarning, match="upgrade polars-delta"
+        ):
             assert_frame_equal(pl.scan_delta(path).collect(), pl.DataFrame({"a": [1]}))
 
 

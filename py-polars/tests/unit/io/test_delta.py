@@ -1541,6 +1541,12 @@ def _v3(*features: str) -> dict[str, Any]:
 
 
 _CAN = "polars-delta can read tables with these features"
+_INSTALL = (
+    "install it (`pip install polars-delta`, or `pip install 'polars[deltalake]'`)"
+)
+_UNSET = " and unset POLARS_DELTA_PLANNER, which selects the deltalake planner"
+_INSTALL_HINT = f"; {_CAN}: {_INSTALL}"
+_UPGRADE_HINT = f"; {_CAN}: upgrade it to a version compatible with this Polars"
 _FORCED_HINT = f"; POLARS_DELTA_PLANNER=deltalake selects the deltalake planner, which cannot read this table; {_CAN}: unset it to use polars-delta"
 _ROOT_HINT = f"; this path is read with deltalake by default; {_CAN}: set POLARS_DELTA_PLANNER=plugin to read it natively"
 
@@ -1548,18 +1554,18 @@ _ROOT_HINT = f"; this path is read with deltalake by default; {_CAN}: set POLARS
 @pytest.mark.parametrize(
     ("protocol", "scenario", "hint"),
     [
-        (_V2, "missing", None),
-        (_v3("columnMapping"), "missing", None),
-        (_v3("typeWidening"), "missing", None),
-        (_v3("typeWidening-preview"), "missing", None),
+        (_V2, "missing", _INSTALL_HINT),
+        (_v3("columnMapping"), "missing", _INSTALL_HINT),
+        (_v3("typeWidening"), "missing", _INSTALL_HINT),
+        (_v3("typeWidening-preview"), "missing", _INSTALL_HINT),
         (_v3("columnMapping"), "forced", _FORCED_HINT),
         (_V2, "forced", _FORCED_HINT),
-        (_v3("columnMapping"), "forced_missing", None),
-        (_v3("columnMapping"), "forced_incompatible", None),
+        (_v3("columnMapping"), "forced_missing", _INSTALL_HINT + _UNSET),
+        (_v3("columnMapping"), "forced_incompatible", _UPGRADE_HINT + _UNSET),
         (_v3("columnMapping"), "ambiguous_root", _ROOT_HINT),
         (_v3("columnMapping"), "ambiguous_root_missing", None),
-        (_v3("columnMapping"), "incompatible", None),
-        (_v3("columnMapping"), "failed", None),
+        (_v3("columnMapping"), "incompatible", _UPGRADE_HINT),
+        (_v3("columnMapping"), "failed", _UPGRADE_HINT),
         (_v3("columnMapping"), "native_refused", None),
         # A feature that neither planner supports gets no hint.
         (_v3("variantShredding"), "missing", None),

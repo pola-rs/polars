@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
-from polars.exceptions import ComputeError, SchemaError
+from polars._warnings import issue_warning
+from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.cloud.credential_provider._providers import (
     _get_credentials_from_provider_expiry_aware,
 )
@@ -231,6 +232,7 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
         from polars.io.delta._plugin import (
             IncompatiblePluginError,
             _planner,
+            _warn_plugin_unusable,
             plugin_planner_required,
             plugin_scan,
             use_plugin_planner,
@@ -291,7 +293,7 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
         except IncompatiblePluginError:
             if plugin_planner_required():
                 raise
-            # An installed `polars-delta` of another contract: use deltalake.
+            _warn_plugin_unusable("it is incompatible with this version of Polars")
             self._plugin_enabled = False
             return None
 
@@ -618,9 +620,36 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
                 msg = (
                     f"reading delta deletion vectors requires "
                     f"deltalake >= {'.'.join(str(v) for v in dv_min_version)}, "
-                    f"found {installed}."
+                    f"found {installed}"
                 )
-                raise ImportError(msg)
+                if not decoder_available:
+                    msg += (
+                        "; alternatively install polars-delta, which plans the "
+                        "table itself"
+                    )
+                raise ImportError(msg + ".")
+            if not decoder_available:
+                from polars.io.delta._plugin import (
+                    PLANNER_ENV_VAR,
+                    _planner,
+                    dv_decoder_supported_build,
+                )
+
+                if not dv_decoder_supported_build():
+                    reason = (
+                        "This Polars build cannot decode Delta deletion vectors "
+                        "natively (it lacks cloud and parquet support)"
+                    )
+                else:
+                    reason = "Install or upgrade polars-delta to read Delta deletion vectors lazily"
+                if _planner() != "deltalake":
+                    issue_warning(
+                        f"{reason}. Loading them eagerly through "
+                        "DeltaTable.deletion_vectors(); set "
+                        f"{PLANNER_ENV_VAR}=deltalake to use deltalake without "
+                        "this warning.",
+                        PerformanceWarning,
+                    )
 
             def _deletion_vector_callback(
                 requested_paths: pl.DataFrame,

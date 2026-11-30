@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 from polars._utils.logging import verbose
 from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ComputeError, SchemaError
+from polars._warnings import issue_warning
+from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.delta._utils import _delta_cloud_root_is_ambiguous
 
 if TYPE_CHECKING:
@@ -78,8 +79,21 @@ def use_plugin_planner() -> bool:
         return False
     try:
         _plugin_capsule(plr._IO_PLUGIN_IDS)
-    except Exception:
-        # Not installed, incompatible or failing to load: use deltalake.
+    except ModuleNotFoundError as e:
+        if e.name != "polars_delta":
+            _warn_plugin_unusable(f"failed to load: {e}")
+        else:
+            issue_warning(
+                "Install polars-delta to plan Delta scans natively. Using deltalake; "
+                f"set {PLANNER_ENV_VAR}=deltalake to use deltalake without this warning.",
+                PerformanceWarning,
+            )
+        return False
+    except IncompatiblePluginError:
+        _warn_plugin_unusable("it is incompatible with this version of Polars")
+        return False
+    except Exception as e:
+        _warn_plugin_unusable(f"failed to load: {e}")
         return False
     return True
 
@@ -97,6 +111,11 @@ def deltalake_route_hint(*, use_pyarrow: bool, root_uses_deltalake: bool) -> str
         return None
     can = "polars-delta can read tables with these features"
     forced = _planner() == "deltalake"
+    unset = (
+        f" and unset {PLANNER_ENV_VAR}, which selects the deltalake planner"
+        if forced
+        else ""
+    )
     if root_uses_deltalake:
         # An ambiguous cloud path goes to deltalake by default, whatever is installed.
         if _plugin_importable():
@@ -110,7 +129,23 @@ def deltalake_route_hint(*, use_pyarrow: bool, root_uses_deltalake: bool) -> str
             f"{PLANNER_ENV_VAR}=deltalake selects the deltalake planner, which "
             f"cannot read this table; {can}: unset it to use polars-delta"
         )
-    return None
+    import polars._plr as plr
+
+    if not hasattr(plr, "_delta_plugin_scan"):
+        return None
+    try:
+        _plugin_capsule(plr._IO_PLUGIN_IDS)
+    except ModuleNotFoundError as e:
+        if e.name == "polars_delta":
+            return (
+                f"{can}: install it (`pip install polars-delta`, or `pip install "
+                f"'polars[deltalake]'`){unset}"
+            )
+    except Exception:
+        pass
+    else:
+        return None
+    return f"{can}: upgrade it to a version compatible with this Polars{unset}"
 
 
 def _plugin_importable() -> bool:
@@ -123,6 +158,15 @@ def _plugin_importable() -> bool:
     except Exception:
         return False
     return True
+
+
+def _warn_plugin_unusable(why: str) -> None:
+    issue_warning(
+        f"polars-delta cannot be used ({why}); upgrade polars-delta to a version "
+        f"compatible with this Polars. Using deltalake; set {PLANNER_ENV_VAR}=deltalake "
+        "to use deltalake without this warning.",
+        PerformanceWarning,
+    )
 
 
 def dv_decoder_supported_build() -> bool:
