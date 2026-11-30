@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import SchemaDict
+    from polars._typing import EngineType, SchemaDict
     from polars.lazyframe.resolver._resolver import FilterExpr
     from tests.conftest import PlMonkeyPatch
 
@@ -120,6 +120,61 @@ def test_lazyframe_resolver() -> None:
     assert q.collect().item() == 1
 
 
+def test_lazyframe_resolver_optimizes_after_resolving(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    path = tmp_path / "fact.parquet"
+    pl.DataFrame({"k": range(1000), "v": range(1000)}).write_parquet(
+        path, row_group_size=100, statistics="full"
+    )
+    resolver = InMemoryLazyFrameResolver(pl.scan_parquet(path))
+    lf = resolver.lazy()
+    build = pl.LazyFrame({"k": [5, 6], "e": [0, 1]}).filter(pl.col("e") >= 0)
+
+    # The scan only exists after the resolver is called: it still gets the runtime
+    # filter of the join and its pushed down projection.
+    q = lf.join(build, on="k").select("e")
+    plan = q.explain(engine="streaming")
+    assert 'SELECTION: col("k").dynamic_predicate()' in plan
+    assert "PROJECT 1/2 COLUMNS" in plan
+    assert q.collect(engine="streaming").sort("e").to_dict(as_series=False) == {
+        "e": [0, 1]
+    }
+
+    # Common subexpressions are eliminated in the resolved plan.
+    q = lf.with_columns(a=pl.col("k") * 3 + 1, b=pl.col("k") * 3 + 2).select("a", "b")
+    assert "__POLARS_CSER_" in q.explain(engine="streaming")
+    assert q.collect(engine="streaming").head(2).to_dict(as_series=False) == {
+        "a": [1, 4],
+        "b": [2, 5],
+    }
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_file_skipped_predicate_on_pruned_column(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    for part in (1, 2):
+        (tmp_path / f"part={part}").mkdir()
+        pl.DataFrame({"v": [part * 10, part * 10 + 1]}).write_parquet(
+            tmp_path / f"part={part}" / "0.parquet"
+        )
+
+    resolver = InMemoryLazyFrameResolver(
+        pl.scan_parquet(tmp_path, hive_partitioning=True)
+    )
+
+    # The hive filter is fully consumed by skipping files, and the late projection
+    # pushdown then removes the column it references from the scan.
+    q = resolver.lazy().filter(pl.col("part") == 1).select("v")
+    assert_frame_equal(
+        q.collect(engine=engine),
+        pl.DataFrame({"v": [10, 11]}),
+        check_row_order=False,
+    )
+
+
 @pytest.mark.parametrize("n_columns", [1, 2])
 def test_lazyframe_resolver_count_pushdown(tmp_path: Path, n_columns: int) -> None:
     source = pl.scan_parquet(
@@ -149,7 +204,9 @@ def test_lazyframe_resolver_filter() -> None:
     q = resolver.lazy().filter("mask").drop("*")
     plan = q.explain()
 
-    assert "simple π 0/0 []" in plan[plan.index("RESOLVER") :]
+    assert plan.startswith("simple π 0/0 []")
+    assert 'FILTER col("mask")' in plan
+    assert resolver.resolve_lazyframe.call_args.kwargs["filter_drop_columns_idx"] == 0
     assert_frame_equal(
         q.collect(),
         pl.DataFrame(height=1),
