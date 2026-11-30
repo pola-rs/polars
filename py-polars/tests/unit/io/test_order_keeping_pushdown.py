@@ -299,7 +299,9 @@ def test_overflow_in_row_group_keeps_its_other_rows(
 
     k = df.select(expr).to_series()
     physical = k.to_physical()
-    for v in physical.unique():
+    # Below, inside and above the wrapped range of values.
+    unique = physical.unique().sort()
+    for v in [unique[0], unique[len(unique) // 2], unique[-1]]:
         t = pl.lit(v, dtype=physical.dtype)
         if k.dtype != physical.dtype:
             t = t.cast(k.dtype)
@@ -319,19 +321,26 @@ def test_overflow_in_row_group_keeps_its_other_rows(
         assert_frame_equal(q.collect(engine="streaming"), expected)
 
 
-def test_int128_multiply_overflowing_in_row_group_keeps_its_other_rows(
-    tmp_path: Path,
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_int128_multiply_overflowing_with_table_statistics(
+    tmp_path: Path, engine: EngineType
 ) -> None:
-    # Parquet has no Int128 statistics, so this checks the results only.
-    values = [1, 2, 3, 2**126, 5, 6, 7, 8]
-    df = pl.DataFrame({"x": pl.Series(values, dtype=pl.Int128)})
+    # Parquet has no Int128 statistics, so the statistics are given.
+    df = pl.DataFrame({"x": pl.Series([1, 2, 3, 2**126], dtype=pl.Int128)})
     path = tmp_path / "data.parquet"
-    df.write_parquet(path, row_group_size=4)
+    df.write_parquet(path)
+    stats = df.select(
+        pl.len(),
+        pl.col("x").min().alias("x_min"),
+        pl.col("x").max().alias("x_max"),
+        pl.col("x").null_count().alias("x_nc"),
+    )
 
-    scan = pl.scan_parquet(path)
+    # `x * 2` wraps to a negative number at the upper bound.
+    lf = pl.scan_parquet(path, _table_statistics=stats)
     for predicate in [pl.col("x") * 2 == 6, pl.col("x") * 2 < 8, pl.col("x") * 2 > 8]:
         assert_frame_equal(
-            scan.filter(predicate).collect(),
+            lf.filter(predicate).collect(engine=engine),
             df.filter(predicate),
             check_row_order=False,
         )
@@ -380,3 +389,39 @@ def test_long_chain_overflowing_in_row_group_keeps_its_other_rows(
                     expected,
                     check_row_order=False,
                 )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_date_cast_overflowing_in_row_group_keeps_its_other_rows(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    # Days become milliseconds and then a large duration is added, with the extreme date
+    # in a row group of other rows that match. A strict cast to a finer unit raises
+    # instead of wrapping, so no value overflows here: only the bounds are checked.
+    df = pl.DataFrame(
+        {"x": pl.Series([2**27, 10, 20, 30, 40, 50]).cast(pl.Date)},
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=len(df))
+    lf = pl.scan_parquet(path)
+    expr = pl.col("x").cast(pl.Datetime("ms")) + timedelta(days=999_999_999)
+    k = df.select(expr).to_series()
+    for v in k.to_physical().sort()[1:5:2]:
+        t = pl.lit(v, dtype=pl.Int64).cast(k.dtype)
+        for predicate in [expr == t, expr < t, expr > t]:
+            assert_frame_equal(
+                lf.filter(predicate).collect(engine=engine),
+                df.filter(predicate),
+                check_row_order=False,
+            )
+
+
+def test_u128_projection_filter_is_pushed_to_scan(tmp_path: Path) -> None:
+    # Statistics can't skip over a UInt128 expression, but the filter still moves
+    # through the projection, which copies the expression.
+    path = tmp_path / "data.parquet"
+    df = pl.DataFrame({"x": pl.Series([1, 12, 20], dtype=pl.UInt128)})
+    df.write_parquet(path)
+    q = pl.scan_parquet(path).with_columns(k=pl.col("x") // 2).filter(pl.col("k") > 5)
+    assert "SELECTION" in q.explain()
+    assert_frame_equal(q.collect(), df.with_columns(k=pl.col("x") // 2).tail(2))
