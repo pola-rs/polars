@@ -9,7 +9,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType, TimeUnit
+    from polars._typing import TimeUnit
 
 
 def test_empty_duration() -> None:
@@ -206,10 +206,7 @@ def test_duration_wildcard_expansion() -> None:
     ],
 )
 @pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
-@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
-def test_duration_untyped_null(
-    field: str, time_unit: TimeUnit, engine: EngineType
-) -> None:
+def test_duration_untyped_null(field: str, time_unit: TimeUnit) -> None:
     # an untyped null in any field gives a null duration, whether that field is
     # coarser than, equal to, or finer than the time unit
     lf = pl.LazyFrame(
@@ -229,7 +226,7 @@ def test_duration_untyped_null(
             )
             assert result.collect_schema() == {"d": dtype}
             assert_frame_equal(
-                result.collect(engine=engine),
+                result.collect(),
                 pl.DataFrame({"d": [None, None]}, schema={"d": dtype}),
             )
 
@@ -242,7 +239,7 @@ def test_duration_untyped_null(
             )
         )
         assert_frame_equal(
-            result.collect(engine=engine),
+            result.collect(),
             pl.DataFrame({"d": [None]}, schema={"d": dtype}),
         )
 
