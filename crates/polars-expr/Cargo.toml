@@ -71,7 +71,7 @@ dtype-full = [
 ]
 object = ["polars-plan/object", "polars-ops/object"]
 dtype-array = ["polars-plan/dtype-array", "polars-ops/dtype-array"]
-dtype-categorical = ["polars-plan/dtype-categorical"]
+dtype-categorical = ["polars-plan/dtype-categorical", "polars-ops/dtype-categorical"]
 dtype-date = ["polars-plan/dtype-date", "polars-time/dtype-date", "temporal"]
 dtype-datetime = ["polars-plan/dtype-datetime", "polars-time/dtype-datetime", "temporal"]
 dtype-decimal = ["polars-plan/dtype-decimal", "polars-ops/dtype-decimal", "dtype-i128"]
