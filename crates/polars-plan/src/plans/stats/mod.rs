@@ -275,8 +275,10 @@ impl ScanStats {
     /// `n_sources` are dropped, e.g. by a predicate. `surviving` lists the indices of the
     /// remaining sources, which become sources 0, 1, and so on. The row count is scaled by
     /// the share of sources kept, and the sampled row groups of the dropped sources are
-    /// dropped. The other statistics of a column, such as its null count, still cover
-    /// every source.
+    /// dropped. A column whose sampled row groups all belonged to dropped sources keeps
+    /// `Some` of an empty list (no sampled row groups in the kept sources), distinct from
+    /// `None` (none were kept). The other statistics of a column, such as its null count,
+    /// still cover every source.
     pub fn gather_sources(&mut self, n_sources: usize, surviving: impl Iterator<Item = usize>) {
         let mut new_index = vec![None; n_sources];
         let mut kept = 0;
@@ -294,6 +296,9 @@ impl ScanStats {
         let Some(columns) = self.columns.as_mut() else {
             return;
         };
+        if columns.values().all(|c| c.sampled_row_groups.is_none()) {
+            return;
+        }
         for column in Arc::make_mut(columns).values_mut() {
             let Some(row_groups) = &column.sampled_row_groups else {
                 continue;
