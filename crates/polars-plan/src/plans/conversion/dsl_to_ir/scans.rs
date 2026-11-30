@@ -645,13 +645,36 @@ pub(crate) async fn planning_footers(
     if !statistics {
         return (metadata_per_source, ScanColumnStatsMap::default());
     }
+    let file_columns = file_column_schema(schema, unified_scan_args);
     let matching = match &unified_scan_args.column_mapping {
         Some(mapping) => ColumnMatching::Mapped(mapping),
-        None => ColumnMatching::ByName(schema),
+        None => ColumnMatching::ByName(&file_columns),
     };
     let metadata: Vec<_> = metadata_per_source.iter_resolved().collect();
     let columns = parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
     (metadata_per_source, columns)
+}
+
+/// The columns of `schema`, the scan's output schema, that come from the files: without
+/// the row index and file path columns, which a file's column of the same name must not
+/// give its statistics to.
+#[cfg(feature = "parquet")]
+fn file_column_schema<'a>(
+    schema: &'a Schema,
+    unified_scan_args: &UnifiedScanArgs,
+) -> std::borrow::Cow<'a, Schema> {
+    use std::borrow::Cow;
+
+    let row_index = unified_scan_args.row_index.as_ref().map(|r| &r.name);
+    let file_path = unified_scan_args.include_file_paths.as_ref();
+    if row_index.is_none() && file_path.is_none() {
+        return Cow::Borrowed(schema);
+    }
+    let mut schema = schema.clone();
+    for name in row_index.into_iter().chain(file_path) {
+        schema.remove(name);
+    }
+    Cow::Owned(schema)
 }
 
 /// How [`parquet_column_stats`] matches the root columns of each file to the scan's
@@ -2470,7 +2493,7 @@ mod tests {
     use polars_io::prelude::ParquetWriter;
 
     use super::ColumnMatching::{ByName, Mapped};
-    use super::parquet_column_stats;
+    use super::{RowIndex, UnifiedScanArgs, parquet_column_stats};
     use crate::dsl::ColumnMapping;
     use crate::plans::{Card, ScanColumnStatsMap, ValueWidth};
 
@@ -2617,6 +2640,24 @@ mod tests {
 
         let without = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), false);
         assert!(without["a"].sampled_row_groups.is_none());
+    }
+
+    /// A file column named like the row index gives its statistics to no column.
+    #[test]
+    fn row_index_column_takes_no_file_statistics() {
+        let df = df!["a" => (0..10i64).collect::<Vec<_>>(), "b" => (0..10i64).collect::<Vec<_>>()]
+            .unwrap();
+        let (metadata, schema) = footer(df, 10);
+        let args = UnifiedScanArgs {
+            row_index: Some(RowIndex {
+                name: "a".into(),
+                offset: 0,
+            }),
+            ..Default::default()
+        };
+        let file_columns = super::file_column_schema(&schema, &args);
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&file_columns), true);
+        assert_eq!(sorted_names(&stats), ["b"]);
     }
 
     /// Each sampled row group records the index of its source, here 3 and 5.
