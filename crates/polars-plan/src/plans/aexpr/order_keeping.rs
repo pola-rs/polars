@@ -315,6 +315,11 @@ impl Chain {
 
     fn finish(self) -> Option<OrderKeeping> {
         let column_physical = self.column_dtype.to_physical();
+        // Bounds beyond i128 are discarded when pulling them back to the column.
+        // Those bounds can still exclude values of a UInt128 column.
+        if column_physical == DataType::UInt128 {
+            return None;
+        }
         let (min, max) = int_range(&column_physical)?;
         let lo = self.safe.lo.filter(|&lo| lo > min);
         let hi = self.safe.hi.filter(|&hi| hi < max);
@@ -667,6 +672,7 @@ mod tests {
         assert_eq!(ok.safe, (Some(5 - I64_MAX), None));
     }
 
+    #[cfg(feature = "dtype-i128")]
     #[test]
     fn test_int128_multiply_is_recognized() {
         let s = safe(DataType::Int128, |x, a| {
@@ -692,6 +698,7 @@ mod tests {
         assert_eq!(s, (None, None));
     }
 
+    #[cfg(feature = "dtype-i8")]
     #[test]
     fn test_always_overflowing_is_not_order_keeping() {
         // `x + 300` can't be written in an `Int8`; three steps of 100 leave no safe value.

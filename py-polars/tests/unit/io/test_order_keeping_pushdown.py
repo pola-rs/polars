@@ -337,6 +337,27 @@ def test_int128_multiply_overflowing_in_row_group_keeps_its_other_rows(
         )
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_uint128_overflow_with_table_statistics(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    x = pl.Series("x", [1, 2**128 - 1], dtype=pl.UInt128)
+    df = pl.DataFrame({"x": x})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    stats = df.select(
+        pl.len(),
+        pl.col("x").min().alias("x_min"),
+        pl.col("x").max().alias("x_max"),
+        pl.col("x").null_count().alias("x_nc"),
+    )
+
+    # The expression gives 1 at the lower bound and wraps to 0 at the upper bound.
+    expr = (pl.col("x") // 3) * 3 + 1
+    q = pl.scan_parquet(path, _table_statistics=stats).filter(expr == 1)
+    assert_frame_equal(q.collect(engine=engine), df.head(1))
+
+
 def test_long_chain_overflowing_in_row_group_keeps_its_other_rows(
     tmp_path: Path,
 ) -> None:
