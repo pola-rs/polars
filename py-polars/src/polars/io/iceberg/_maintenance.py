@@ -1201,13 +1201,13 @@ def _commit_expiry(
     table: pyiceberg.table.Table, metadata: TableMetadata, expiry: _Expiry
 ) -> None:
     """Commit `expiry`, planned on `metadata`, failing if a ref moved since."""
-    from pyiceberg.table.refs import MAIN_BRANCH
     from pyiceberg.table.update import (
-        AssertRefSnapshotId,
         RemovePartitionStatisticsUpdate,
         RemoveSnapshotRefUpdate,
         RemoveSnapshotsUpdate,
     )
+
+    from polars.io.iceberg._sink import _ref_requirements
 
     updates: list[Any] = [RemoveSnapshotRefUpdate(ref_name=r) for r in expiry.refs]  # type: ignore[call-arg]
     updates += [
@@ -1217,14 +1217,8 @@ def _commit_expiry(
     if expiry.snapshot_ids:
         updates.append(RemoveSnapshotsUpdate(snapshot_ids=expiry.snapshot_ids))  # type: ignore[call-arg]
     # Every ref, in one `_stage`: PyIceberg keeps one requirement per kind across calls.
-    requirements = [
-        AssertRefSnapshotId(ref=n, snapshot_id=r.snapshot_id)  # type: ignore[call-arg]
-        for n, r in metadata.refs.items()
-    ]
-    if MAIN_BRANCH not in metadata.refs:
-        requirements.append(AssertRefSnapshotId(ref=MAIN_BRANCH, snapshot_id=None))  # type: ignore[call-arg]
     tx = table.transaction()
-    tx._stage(tuple(updates), tuple(requirements))
+    tx._stage(tuple(updates), _ref_requirements(metadata))
     tx.commit_transaction()
 
 

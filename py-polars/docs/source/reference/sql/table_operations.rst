@@ -104,21 +104,26 @@ their data by the new order. A field without ``NULLS FIRST`` or ``NULLS LAST`` t
 state the null order in statements that other engines also run. An older sort order with the
 same fields is used again.
 
-A tag or branch is read with ``FOR VERSION AS OF '<name>'`` (see :ref:`time travel
-<time_travel>`), and the ``$refs`` table lists them with their snapshots. Writes go to the
-``main`` branch: writing to another branch is not supported yet. Names are identifiers and
-keep their case. A name that starts with a digit or has characters other than letters,
-digits and ``_`` needs double quotes. ``CREATE`` fails if the name is taken by a tag or
-branch, unless with ``IF NOT EXISTS``. ``REPLACE`` and ``DROP`` fail if the name is a ref of
-the other kind. ``REPLACE`` keeps the retention the statement does not set. To change only
-the retention, give the ref's own snapshot with ``AS OF VERSION``. The ``main`` branch
-cannot be replaced or dropped, and no tag can take its name.
-``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``, counted
-from the time of its snapshot: a ref on an older snapshot can go at the next expiry.
-``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``), how
-long it keeps them (``<n> <unit>``), or both, in that order. Both only store the setting:
-snapshots are expired by ``CALL expire_snapshots`` or the engine that does it. A table without snapshots has none to
-tag or branch.
+Tag and branch names are identifiers and keep their case. Quote a name that starts with a
+digit or has characters other than letters, digits and ``_``.
+
+* ``CREATE`` fails if a tag or branch has the name, unless with ``IF NOT EXISTS``.
+* ``REPLACE`` and ``DROP`` fail if the name is a ref of the other kind.
+* ``REPLACE`` keeps the retention the statement does not set. To change only the retention,
+  give the ref's own snapshot with ``AS OF VERSION``.
+* The ``main`` branch cannot be replaced or dropped, and no tag can take its name.
+* ``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``, counted
+  from its snapshot's time. A ref on an older snapshot can go at the next expiry.
+* ``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``),
+  for how long (``<n> <unit>``), or both, in that order.
+
+Retention is only stored: ``CALL expire_snapshots``, or another engine, expires the
+snapshots. A table without snapshots has nothing to tag or branch.
+
+Read a tag or branch with ``FOR VERSION AS OF '<name>'`` or as ``<table>.tag_<name>`` /
+``<table>.branch_<name>`` (see :ref:`time travel <time_travel>`). The ``$refs`` table lists
+them with their snapshots. ``INSERT INTO <table>.branch_<name>`` adds rows to a branch (see
+:ref:`INSERT <insert>`). Other writes go to the ``main`` branch.
 
 Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY`` and
 ``SET SORTED BY`` also take fields of struct columns (``s.f``), as
@@ -774,6 +779,10 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
 ``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
 ``write.delete.isolation-level`` is ``snapshot``.
 
+``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, with the
+table's current schema. The ``main`` branch does not change. A table named
+``branch_<name>`` comes first. Other statements cannot change a branch this way.
+
 **Example:**
 
 .. code-block:: sql
@@ -781,6 +790,7 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
 
 .. _merge:
 

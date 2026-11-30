@@ -3425,6 +3425,16 @@ def test_sink_iceberg_schema_overwrite(
         )
 
 
+@pytest.mark.parametrize(
+    "options", [{"mode": "overwrite"}, {"schema_mode": "merge"}], ids=str
+)
+def test_sink_iceberg_branch_appends_only(options: dict[str, Any]) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    with pytest.raises(NotImplementedError, match="only appends"):
+        IcebergSinkState.new("ns.t", branch="dev", **options)
+
+
 @pytest.mark.write_disk
 def test_sink_iceberg_partitioned_schema_overwrite_unsupported(
     tmp_path: Path,

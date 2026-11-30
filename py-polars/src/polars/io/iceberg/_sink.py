@@ -486,6 +486,7 @@ def _sink_transaction(
             if check is not None:
                 check(self._table.metadata)
             super()._rebuild_snapshot_updates()
+            _restage_ref_requirements(self)
 
     metadata = table.metadata
     if spec_id is not None and metadata.default_spec_id != spec_id:
@@ -499,8 +500,32 @@ def _sink_transaction(
         requirements.append(AssertDefaultSpecId(default_spec_id=spec_id))  # type: ignore[call-arg]
     if schema_id is not None:
         requirements.append(AssertCurrentSchemaId(current_schema_id=schema_id))  # type: ignore[call-arg]
+    requirements.extend(_ref_requirements(metadata))
     tx._stage((), tuple(requirements))
     return tx
+
+
+def _ref_requirements(metadata: TableMetadata) -> tuple[TableRequirement, ...]:
+    """Every ref at its snapshot, so a commit to any ref meanwhile is a retry."""
+    from pyiceberg.table.refs import MAIN_BRANCH
+    from pyiceberg.table.update import AssertRefSnapshotId
+
+    requirements = [
+        AssertRefSnapshotId(ref=name, snapshot_id=ref.snapshot_id)  # type: ignore[call-arg]
+        for name, ref in metadata.refs.items()
+    ]
+    if MAIN_BRANCH not in metadata.refs:
+        requirements.append(AssertRefSnapshotId(ref=MAIN_BRANCH, snapshot_id=None))  # type: ignore[call-arg]
+    return tuple(requirements)
+
+
+def _restage_ref_requirements(tx: Transaction) -> None:
+    """Require every ref of the refreshed table, after PyIceberg's retry rebuild."""
+    from pyiceberg.table.update import AssertRefSnapshotId
+
+    # PyIceberg keeps one requirement per kind and stages its own on a retry.
+    kept = tuple(r for r in tx._requirements if not isinstance(r, AssertRefSnapshotId))
+    tx._requirements = kept + _ref_requirements(tx._table.metadata)
 
 
 @contextlib.contextmanager
@@ -567,8 +592,11 @@ def _replace_transaction(
             if check is not None:
                 check(metadata)
             super()._rebuild_snapshot_updates()
+            _restage_ref_requirements(self)
 
-    return _ReplaceTransaction(table)
+    tx = _ReplaceTransaction(table)
+    tx._stage((), _ref_requirements(table.metadata))
+    return tx
 
 
 def _added_conflicting_deletes(
@@ -979,9 +1007,10 @@ def _add_files(
     transaction: Transaction,
     data_files: list[DataFile],
     snapshot_properties: dict[str, str],
+    branch: str = "main",
 ) -> None:
     with transaction.update_snapshot(
-        snapshot_properties=snapshot_properties
+        snapshot_properties=snapshot_properties, branch=branch
     ).fast_append() as append_files:
         for data_file in data_files:
             append_files.append_data_file(data_file)
@@ -1486,6 +1515,8 @@ class IcebergSinkState:
     last_column_id: int | None
     # Commit only while the table has no snapshot (filling a table just created).
     require_empty_table: bool
+    # The branch the commit extends.
+    branch: str
     commit_result_df: NoPickleOption[pl.DataFrame]
     # The directories of the executions of the state's one attach, one per resolve,
     # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
@@ -1511,7 +1542,17 @@ class IcebergSinkState:
         row_group_size: int | None = None,
         maintain_order: bool = True,
         replace_files: _ReplaceFiles | _HandBack | None = None,
+        branch: str = "main",
     ) -> IcebergSinkState:
+        if branch != "main" and (
+            mode != "append"
+            or schema_mode is not None
+            or create_if_not_exists
+            or replace_files is not None
+        ):
+            msg = "only appends with the table's schema can be written to a branch"
+            raise NotImplementedError(msg)
+
         if schema_mode == "overwrite" and mode != "overwrite":
             msg = "schema_mode='overwrite' requires mode='overwrite'"
             raise ValueError(msg)
@@ -1612,6 +1653,7 @@ class IcebergSinkState:
             schema_id=None,
             last_column_id=None,
             require_empty_table=False,
+            branch=branch,
             commit_result_df=NoPickleOption(),
             write_dirs=None,
             replace_files=replace_files,
@@ -1814,6 +1856,7 @@ class IcebergSinkState:
         self.last_column_id = (
             table_metadata.last_column_id if self.schema_mode is not None else None
         )
+        self._check_branch(table_metadata)
 
         if location_provider_impl := table_properties.get(
             TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL
@@ -2141,7 +2184,7 @@ class IcebergSinkState:
 
         start_instant = perf_counter()
 
-        _add_files(tx, data_files, snapshot_properties)
+        _add_files(tx, data_files, snapshot_properties, self.branch)
 
         return start_instant
 
@@ -2354,6 +2397,19 @@ class IcebergSinkState:
             raise ValidationException(_SCHEMA_CHANGED)
         if self.require_empty_table and metadata.current_snapshot_id is not None:
             msg = "another writer committed to the table while it was being filled"
+            raise ValidationException(msg)
+        self._check_branch(metadata)
+
+    def _check_branch(self, metadata: TableMetadata) -> None:
+        """Raise if the branch written to is gone or is no longer a branch."""
+        from pyiceberg.exceptions import ValidationException
+        from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
+
+        if self.branch == MAIN_BRANCH:
+            return
+        ref = metadata.refs.get(self.branch)
+        if ref is None or ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            msg = f"branch '{self.branch}' was dropped or is no longer a branch"
             raise ValidationException(msg)
 
     def _assert_last_column_id(self, tx: Transaction) -> None:

@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import pyiceberg.table
     from pyiceberg.table.metadata import TableMetadata
 
-# ("snapshot", id), ("ref", name) or ("timestamp", microseconds since the epoch)
+# A snapshot id, a ref name, microseconds since the epoch, or a ref of a kind.
 TableVersion = tuple[str, int | str]
 
 # A catalog may send only the snapshots of branches and tags (REST `snapshots=refs`).
@@ -27,10 +27,14 @@ def resolve_version(table: pyiceberg.table.Table, version: TableVersion) -> int:
     if kind == "snapshot":
         assert isinstance(value, int)
         snapshot_id = value
-    elif kind == "ref":
+    elif kind in ("ref", "branch", "tag"):
         ref = table.metadata.refs.get(str(value))
         if ref is None:
-            msg = f"iceberg branch or tag not found: {value!r}"
+            what = "branch or tag" if kind == "ref" else kind
+            msg = f"iceberg {what} not found: {value!r}"
+            raise ValueError(msg)
+        if kind != "ref" and ref.snapshot_ref_type.value != kind:
+            msg = f"iceberg {ref.snapshot_ref_type.value} {value!r} is not a {kind}"
             raise ValueError(msg)
         return ref.snapshot_id
     else:
@@ -58,7 +62,7 @@ def version_schema(
     from pyiceberg.table.refs import SnapshotRefType
 
     kind, value = version
-    if kind == "ref":
+    if kind in ("ref", "branch"):
         ref = table.metadata.refs.get(str(value))
         if ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH:
             return table.schema()

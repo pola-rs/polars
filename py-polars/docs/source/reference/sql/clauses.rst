@@ -250,6 +250,11 @@ branches are made with :ref:`ALTER TABLE <alter_table>`.
 
 * ``[FOR] VERSION AS OF <version>`` or ``AT (VERSION => <version>)``: an integer is a
   snapshot id, a string a branch or tag.
+* ``<table>.branch_<name>`` or ``<table>.tag_<name>`` as the table name: that branch or
+  tag. A table of that name comes first. The table part resolves as any table name, so
+  ``orders.branch_audit`` is a branch of ``orders`` in the default namespace. Columns are
+  qualified by the last part (``branch_audit.id``), or by an alias. A catalog that rejects
+  nested namespaces needs the relative form, with the table's namespace as the default.
 * ``[FOR] TIMESTAMP AS OF <ts>``, ``FOR SYSTEM_TIME AS OF <ts>`` or
   ``AT (TIMESTAMP => <ts>)``: the snapshot current on the main branch at that time, by
   the commit times in the table's metadata log. A time without a time zone is UTC. For
@@ -266,6 +271,7 @@ can bring back deleted rows or overwrite newer values.
 
     SELECT * FROM lake.sales.orders FOR VERSION AS OF 4348393417211393838
     SELECT * FROM lake.sales.orders FOR VERSION AS OF 'end-of-quarter'
+    SELECT * FROM lake.sales.orders.branch_audit
     SELECT * FROM lake.sales.orders o AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:00')
 
 .. _join:

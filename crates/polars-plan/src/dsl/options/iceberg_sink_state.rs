@@ -40,6 +40,7 @@ pub struct IcebergSinkState {
     pub schema_id: Option<i32>,
     pub last_column_id: Option<i32>,
     pub require_empty_table: bool,
+    pub branch: PlSmallStr,
 
     pub sink_uuid_str: String,
 

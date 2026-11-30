@@ -397,6 +397,7 @@ def _write_rows(
     *,
     replace: _ReplaceFiles | None = None,
     require_empty_table: bool = False,
+    branch: str = "main",
 ) -> None:
     """Write the rows of `lf` to `table` in one commit, leaving no files on failure.
 
@@ -411,7 +412,11 @@ def _write_rows(
     state = None
     try:
         state = IcebergSinkState.new(
-            table, mode=mode, storage_options=storage_options, replace_files=replace
+            table,
+            mode=mode,
+            storage_options=storage_options,
+            replace_files=replace,
+            branch=branch,
         )
         state.require_empty_table = require_empty_table
         if lf is None:
