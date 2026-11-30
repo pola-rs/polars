@@ -281,8 +281,9 @@
 //! `BinaryView`. `Optimal` returns bit-packed rows when every column is a null, boolean, integer,
 //! float, decimal, enum or unordered categorical column and the packed rows fit in 128 bits. A
 //! single binary or string column that is unordered or ascending with nulls first is returned
-//! unchanged, nulls included, with strings as `BinaryView`. Otherwise it returns the format above
-//! as `LargeBinary`. The choice only depends on the layout, never on the data.
+//! unchanged, nulls included, with strings as `BinaryView`. Neither applies to
+//! [`RowEncodingOptions::HASH_ONLY`] strings, binary values and categoricals. Otherwise it returns
+//! the format above as `LargeBinary`. The choice only depends on the layout, never on the data.
 //!
 //! ## Bit-Packed Rows
 //!
