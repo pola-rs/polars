@@ -230,6 +230,17 @@ impl PyFileOptions {
         Ok(match &self.inner.column_mapping {
             None => py.None().into_any(),
 
+            Some(ColumnMapping::Delta { schema, by_name }) => (
+                if *by_name {
+                    "delta-name-mapping"
+                } else {
+                    "delta-id-mapping"
+                },
+                iceberg_schema_to_pyobject(py, schema)?,
+            )
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
             Some(ColumnMapping::Iceberg { schema, .. }) => (
                 "iceberg-column-mapping",
                 iceberg_schema_to_pyobject(py, schema)?,
@@ -336,6 +347,7 @@ fn iceberg_column_to_pyobject(py: Python<'_>, column: &IcebergColumn) -> PyResul
         physical_id,
         type_,
         mapped_names: _,
+        is_delta_variant: _,
     } = column;
 
     let type_ = match type_ {
