@@ -423,16 +423,7 @@ pub(super) trait Decoder: Sized {
                 .predicate
                 .evaluate_null()
                 .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?;
-            let mut valid_mask = valid_mask.iter();
-            let mut mask = BitmapBuilder::with_capacity(validity.len());
-            for is_valid in validity.iter() {
-                mask.push(if is_valid {
-                    valid_mask.next().unwrap()
-                } else {
-                    null_is_true
-                });
-            }
-            mask.freeze()
+            polars_compute::boolean::deposit_boolean_kernel(&valid_mask, validity, null_is_true)
         } else {
             predicate
                 .predicate

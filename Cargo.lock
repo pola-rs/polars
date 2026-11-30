@@ -3150,9 +3150,10 @@ dependencies = [
 
 [[package]]
 name = "polars-cli"
-version = "0.55.1"
+version = "0.10.0"
 dependencies = [
  "clap",
+ "libc",
  "polars",
  "polars-arrow",
  "polars-ooc",
@@ -3426,6 +3427,9 @@ version = "0.55.1"
 dependencies = [
  "async-trait",
  "atoi_simd",
+ "aws-config",
+ "aws-credential-types",
+ "aws-runtime",
  "blake3",
  "bytes",
  "chrono",
