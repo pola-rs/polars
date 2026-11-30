@@ -71,6 +71,17 @@ impl Inventory {
         }
         Ok(out)
     }
+    /// The earliest version the log can rebuild. Without commit 0 (a cleaned-up log) that is the
+    /// earliest checkpoint: the commits listed below it replay onto nothing, so they would give
+    /// a table of only their own changes.
+    fn earliest_rebuildable(&self) -> Result<i64> {
+        if self.commits.contains_key(&0) {
+            return Ok(0);
+        }
+        self.checkpoints.keys().next().copied().ok_or_else(|| {
+            input("cannot reconstruct any version: the log was cleaned up and has no checkpoint")
+        })
+    }
     fn latest(&self) -> Option<i64> {
         self.commits
             .last_key_value()
@@ -428,17 +439,22 @@ pub(super) async fn time_travel_version(
     let root = &request.table_uri;
     let log_root = absolute(root, "_delta_log/")?;
     let mut inventory = Inventory::new(storage.list(&log_root).await?)?;
+    let floor = inventory.earliest_rebuildable()?;
     if let Some((version, metadata)) = latest {
         // Ignore commits published after the latest snapshot supplied its time-travel properties.
         inventory.commits.retain(|v, _| *v <= version);
-        return version_at_with_metadata(storage, &inventory.commits, timestamp, metadata).await;
+        let target =
+            version_at_with_metadata(storage, &inventory.commits, timestamp, metadata).await?;
+        return Ok(target.max(floor));
     }
     let latest = inventory
         .latest()
         .ok_or_else(|| input("not a Delta table: no commits or complete checkpoints"))?;
     let threads = request.max_threads.unwrap_or(8).clamp(1, 16) as usize;
     let metadata = latest_raw_metadata(storage, &inventory, latest, threads).await?;
-    version_at_with_metadata(storage, &inventory.commits, timestamp, &metadata).await
+    let target =
+        version_at_with_metadata(storage, &inventory.commits, timestamp, &metadata).await?;
+    Ok(target.max(floor))
 }
 
 /// Recover writer provenance for a checkpoint partition from the complete commit history.
@@ -497,6 +513,24 @@ mod tests {
         )])
         .unwrap();
         assert!(inv.checkpoints.is_empty());
+    }
+    #[test]
+    fn earliest_rebuildable_version() {
+        let earliest = |names: &[&str]| {
+            Inventory::new(names.iter().map(|n| object(n)).collect())
+                .unwrap()
+                .earliest_rebuildable()
+        };
+        let commit = |v: i64| format!("{v:020}.json");
+        let checkpoint = |v: i64| format!("{v:020}.checkpoint.parquet");
+        // Commit 0 present: everything can be rebuilt, whatever checkpoints exist.
+        let (c0, c1, k1) = (commit(0), commit(1), checkpoint(1));
+        assert_eq!(earliest(&[&c0, &c1, &k1]).unwrap(), 0);
+        // Cleaned up below a kept checkpoint, and a partial cleanup that left commits 5 and 6.
+        let (c5, c6, k7) = (commit(5), commit(6), checkpoint(7));
+        assert_eq!(earliest(&[&c5, &c6, &k7]).unwrap(), 7);
+        // Nothing to start from.
+        assert!(earliest(&[&c5, &c6]).is_err());
     }
     #[test]
     fn checkpoint_names() {

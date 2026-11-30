@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
+import pickle
 import struct
 import warnings
 import zlib
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1990,6 +1993,126 @@ def test_delta_plugin_refuses_replaced_table_at_same_version(
     assert pl.scan_delta(path).collect().rows() == [(9, 8)]
     with pytest.raises(pl.exceptions.ComputeError, match="replaced"):
         (scan.select("x") if held == "projection" else scan).collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("flip", ["pickle", "env"])
+def test_delta_deltalake_route_refuses_replaced_pinned_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flip: str
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    path, old = tmp_path / "table", tmp_path / "old"
+    deltalake.write_deltalake(path, pa.table({"x": [1]}))
+    deltalake.write_deltalake(path, pa.table({"x": [2]}), mode="append")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "plugin")
+    scan = pl.scan_delta(path)
+    scan.collect_schema()  # pins version 1
+    if flip == "pickle":
+        # Same table: a round trip still reads the pinned version, not the latest.
+        same = pickle.loads(pickle.dumps(scan))
+        deltalake.write_deltalake(path, pa.table({"x": [3]}), mode="append")
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+        assert same.collect().sort("x")["x"].to_list() == [1, 2]
+        scan = pickle.loads(pickle.dumps(scan))
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    path.rename(old)
+    for i in range(3):
+        deltalake.write_deltalake(
+            path, pa.table({"x": [10 + i]}), mode="append" if i else "error"
+        )
+    with pytest.raises(pl.exceptions.ComputeError, match="replaced"):
+        scan.collect()
+
+
+def _cleaned_log(path: Path, *, trimmed: bool, bare: bool = False) -> None:
+    """Versions 0..7 (each adds the row `i`) with a checkpoint at 7.
+
+    `trimmed`: a partial cleanup deleted commits 0..4 only. Commit 5 carries protocol
+    and metaData, so nothing marks 0..4 as gone, and 5 and 6 have no checkpoint
+    below them; `bare` leaves commit 5 without them. Otherwise a normal cleanup
+    deleted every commit below the checkpoint.
+    """
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    log = path / "_delta_log"
+    for i in range(5):
+        deltalake.write_deltalake(path, pa.table({"x": [i]}), mode="append")
+    first = [
+        json.loads(line) for line in (log / f"{0:020}.json").read_text().splitlines()
+    ]
+    deltalake.write_deltalake(path, pa.table({"x": [5]}), mode="append")
+    if trimmed and not bare:
+        v5 = log / f"{5:020}.json"
+        rest = [
+            a
+            for a in map(json.loads, v5.read_text().splitlines())
+            if "protocol" not in a and "metaData" not in a
+        ]
+        keep = [a for a in first if "protocol" in a or "metaData" in a]
+        v5.write_text("".join(json.dumps(a) + "\n" for a in keep + rest))
+    for i in (6, 7):
+        deltalake.write_deltalake(path, pa.table({"x": [i]}), mode="append")
+    deltalake.DeltaTable(path).create_checkpoint()
+    for v in range(5 if trimmed else 7):
+        (log / f"{v:020}.json").unlink()
+    for crc in log.glob("*.crc"):
+        crc.unlink()
+    for v, day in ((5, 1), (6, 3), (7, 5)):
+        for file in log.glob(f"{v:020}.*"):
+            os.utime(file, (day * 86400 + 978307200, day * 86400 + 978307200))
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_refuses_versions_below_a_cleaned_up_log(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "t"
+    _cleaned_log(path, trimmed=True)
+
+    def read(**kwargs: Any) -> list[int]:
+        return sorted(pl.scan_delta(path, **kwargs).collect()["x"].to_list())
+
+    assert read() == list(range(8))
+    assert read(version=7) == list(range(8))
+    # Replaying the commits that are left would give only their own rows.
+    for version in (5, 6):
+        with pytest.raises(ValueError, match="cannot be reconstructed"):
+            read(version=version)
+    # A time before the log, or inside its lost history, clamps to the earliest
+    # version that can be rebuilt.
+    assert read(version=datetime(2000, 1, 1, tzinfo=UTC)) == list(range(8))
+    assert read(version=datetime(2001, 1, 2, tzinfo=UTC)) == list(range(8))
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_refuses_cleaned_up_log_without_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "t"
+    _cleaned_log(path, trimmed=True, bare=True)
+    assert sorted(pl.scan_delta(path).collect()["x"].to_list()) == list(range(8))
+    for version in (5, 6):
+        with pytest.raises(ValueError, match="cannot be reconstructed"):
+            pl.scan_delta(path, version=version).collect()
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_time_travels_above_a_kept_checkpoint(tmp_path: Path) -> None:
+    path = tmp_path / "t"
+    _cleaned_log(path, trimmed=False)
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+    deltalake.write_deltalake(path, pa.table({"x": [8]}), mode="append")
+
+    def read(**kwargs: Any) -> list[int]:
+        return sorted(pl.scan_delta(path, **kwargs).collect()["x"].to_list())
+
+    assert read(version=7) == list(range(8))
+    assert read(version=8) == list(range(9))
+    assert read(version=datetime(2000, 1, 1, tzinfo=UTC)) == list(range(8))
+    with pytest.raises(ValueError, match="No table version found"):
+        read(version=6)
 
 
 @pytest.mark.parametrize(

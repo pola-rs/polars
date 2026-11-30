@@ -65,14 +65,29 @@ pub(super) fn load(
         initial.map_err(|e| snapshot_error(&e, requested))?
     };
     let version = i64::try_from(snapshot.version()).map_err(invalid)?;
+    // Kernel does not require commit 0 when there is no checkpoint, so on a log whose early
+    // commits were cleaned up it replays only the commits left: a table of just their
+    // changes. A plain input error, so the caller does not hand the request to deltalake
+    // (which has the same gap).
+    let segment = snapshot.log_segment();
+    if segment.checkpoint_version.is_none()
+        && segment
+            .listed
+            .ascending_commit_files
+            .first()
+            .is_some_and(|file| file.version != 0)
+    {
+        return Err(input(format!(
+            "Delta version {version} cannot be reconstructed: the log before it was cleaned up \
+             (no checkpoint at or below it, and commit 0 is missing)"
+        )));
+    }
     let (metadata, protocol) = metadata_and_protocol(&snapshot)?;
-
     let mut sources = Vec::new();
     let mut files = Vec::new();
     if !request.schema_only {
         // JSON commits carry the original text stats. Their Boolean bounds and decimal
         // precision must reach the Polars parser before Kernel's typed coercions.
-        let segment = snapshot.log_segment();
         let only_json_commits = segment.checkpoint_version.is_none()
             && segment.listed.ascending_compaction_files.is_empty()
             && segment
@@ -164,6 +179,20 @@ fn schema_decoding_error(error: &KernelError) -> bool {
 fn snapshot_error(error: &KernelError, requested: Option<Version>) -> FfiError {
     if matches!(error, KernelError::MissingVersion(missing) if Some(*missing) == requested) {
         return input(error);
+    }
+    if matches!(
+        error,
+        KernelError::MissingMetadataAndProtocol
+            | KernelError::MissingMetadata
+            | KernelError::MissingProtocol
+    ) {
+        // The log has nothing to start from: on a cleaned-up log the first remaining commit
+        // may carry neither. An input error, so the request does not fall back to deltalake.
+        return input(format!(
+            "Delta version {} cannot be reconstructed: {error} (the log before it may have \
+             been cleaned up)",
+            requested.map_or_else(|| "latest".to_string(), |v| v.to_string())
+        ));
     }
     kernel_error(error)
 }

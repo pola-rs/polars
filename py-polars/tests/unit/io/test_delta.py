@@ -7,6 +7,7 @@ import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
@@ -167,8 +168,13 @@ def test_delta_deltalake_root_planner_tracks_native_spelling(
 ) -> None:
     dataset = new_pl_delta_dataset(uri)
     dataset._table_uri_escaped = escaped
+
+    class Table:
+        def metadata(self) -> Any:
+            return SimpleNamespace(id="table-id")
+
     monkeypatch.setattr(
-        "polars.io.delta._utils._get_delta_lake_table", lambda **_: object()
+        "polars.io.delta._utils._get_delta_lake_table", lambda **_: Table()
     )
     monkeypatch.setattr(
         "polars.io.delta._scan_resolver._check_reader_protocol", lambda _: None

@@ -307,6 +307,27 @@ class DeltaScanResolver(LazyFrameResolver):
             return _table_id_of(table)
         return self._resolved_table_id
 
+    def _check_table_id(self, scanned_id: str | None) -> None:
+        """Raise if the table read is not the one this scan was created from.
+
+        Records the id when it is the first one learned. An unknown (empty) id is
+        nothing to compare, and never erases one learned earlier.
+        """
+        expected_id = self._expected_table_id()
+        if (
+            expected_id is not None
+            and scanned_id is not None
+            and scanned_id != expected_id
+        ):
+            msg = (
+                f"the Delta table at {self._user_table_uri()!r} is not the one this scan was created from "
+                f"(table id {scanned_id!r}, expected {expected_id!r}); it was replaced. "
+                "Create a new scan"
+            )
+            raise ComputeError(msg)
+        if scanned_id is not None:
+            self._resolved_table_id = scanned_id
+
     def _require_deltalake_for_ambiguous_root(self) -> None:
         """Raise a clear error if deltalake, which this path routes to, is missing."""
         try:
@@ -731,6 +752,9 @@ class DeltaScanResolver(LazyFrameResolver):
                 delta_table_options=self.delta_table_options,
             )
 
+            # The reopen may have found another table at the URI (replaced since the
+            # version was pinned, possibly before a pickle round trip).
+            self._check_table_id(_table_id_of(table))
             self.table_.set(table)
             self._table_version_pinned = True
 
