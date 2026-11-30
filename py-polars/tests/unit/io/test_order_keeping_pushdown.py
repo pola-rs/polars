@@ -392,12 +392,12 @@ def test_long_chain_overflowing_in_row_group_keeps_its_other_rows(
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
-def test_date_cast_overflowing_in_row_group_keeps_its_other_rows(
+def test_date_cast_plus_duration_statistics_match_eager(
     tmp_path: Path, engine: EngineType
 ) -> None:
-    # Days become milliseconds and then a large duration is added, with the extreme date
-    # in a row group of other rows that match. A strict cast to a finer unit raises
-    # instead of wrapping, so no value overflows here: only the bounds are checked.
+    # Days become milliseconds and then a large duration is added, with an extreme date
+    # in the row group. This cannot overflow (a strict cast to a finer unit raises
+    # instead of wrapping), so this checks the Date bounds against real statistics.
     df = pl.DataFrame(
         {"x": pl.Series([2**27, 10, 20, 30, 40, 50]).cast(pl.Date)},
     )
