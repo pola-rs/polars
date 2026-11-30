@@ -567,3 +567,10 @@ def test_streaming_input_independent_fallback_skips_input() -> None:
     assert_frame_equal(
         lf.select(pl.lit(s).median()).collect(), pl.DataFrame({"s": [2.0]})
     )
+
+
+def test_streaming_literal_repeat_lowers_to_repeat_node() -> None:
+    q = pl.LazyFrame().select(pl.repeat(1, 10))
+    plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
+    assert '[label="repeat"' in plan
+    assert_frame_equal(q.collect(), pl.select(pl.repeat(1, 10, eager=True)))
