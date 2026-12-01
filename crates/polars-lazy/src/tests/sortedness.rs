@@ -259,3 +259,64 @@ fn test_categorical_and_decimal_equality_make_constants() {
     assert!(sorted.is_constant("k"));
     assert!(sorted.is_constant("d"));
 }
+
+/// The sortedness of the keys, as expressions over the frame `lf`.
+fn expr_keys_sorted(
+    lf: LazyFrame,
+    keys: Vec<Expr>,
+) -> Option<Vec<polars_plan::plans::AExprSorted>> {
+    let plan = lf.select(keys).to_alp().unwrap();
+    let IR::Select { input, expr, .. } = plan.lp_arena.get(plan.lp_top) else {
+        panic!("expected a select");
+    };
+    let sorted = is_sorted(*input, &plan.lp_arena, &plan.expr_arena);
+    let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+    polars_plan::plans::are_keys_sorted_any(
+        sorted.as_ref(),
+        expr,
+        &plan.expr_arena,
+        schema.as_ref(),
+    )
+}
+
+#[test]
+fn test_row_moving_expressions_are_not_sorted_keys_among_several() {
+    let lf = sort_ab(df_abcf().lazy());
+    // Alone, the reversal is a descending key.
+    let alone = expr_keys_sorted(lf.clone(), vec![col("a").reverse()]).unwrap();
+    assert_eq!(alone[0].descending, Some(true));
+    // Among several keys the reversal pairs a with the b of other rows.
+    for keys in [
+        vec![col("a").reverse(), col("b")],
+        vec![col("a"), col("b").reverse()],
+        vec![
+            col("a"),
+            col("b").fill_null_with_strategy(FillNullStrategy::Forward(None)),
+        ],
+        vec![
+            col("a"),
+            col("b").fill_null_with_strategy(FillNullStrategy::Backward(None)),
+        ],
+        vec![
+            col("a"),
+            col("b").set_sorted_flag(polars_plan::plans::AExprSorted {
+                descending: Some(false),
+                nulls_last: Some(false),
+            }),
+        ],
+    ] {
+        assert!(
+            expr_keys_sorted(lf.clone(), keys.clone()).is_none(),
+            "{keys:?}"
+        );
+    }
+    // Row aligned expressions keep working.
+    let ok = expr_keys_sorted(
+        lf,
+        vec![
+            col("a").cast(DataType::Int64),
+            col("b").cast(DataType::Int64),
+        ],
+    );
+    assert!(ok.is_some());
+}

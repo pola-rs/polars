@@ -366,6 +366,52 @@ fn same_set(a: &[PlSmallStr], b: &[PlSmallStr]) -> bool {
     a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
 }
 
+/// Does the expression keep every row where it is?
+///
+/// The sortedness of a key after the first holds only among the rows of equal earlier keys, and
+/// the rows of the first key are only ordered by the row. An expression that moves values across
+/// rows (a reverse, a fill, a sort, a gather) pairs them with the other keys' values of other
+/// rows, so it can't be derived from the sortedness of the column. The expressions allowed here
+/// map each row to a value of that row, or are sorted on their own over all rows.
+fn expr_is_row_aligned(node: Node, arena: &Arena<AExpr>) -> bool {
+    match arena.get(node) {
+        AExpr::Column(_) | AExpr::Literal(_) | AExpr::Len => true,
+        AExpr::Cast { expr, .. } => expr_is_row_aligned(*expr, arena),
+        AExpr::BinaryExpr {
+            left,
+            op: Operator::Multiply,
+            right,
+        } => expr_is_row_aligned(*left, arena) && expr_is_row_aligned(*right, arena),
+        AExpr::Function {
+            input, function, ..
+        } => match function {
+            #[cfg(feature = "rle")]
+            IRFunctionExpr::RLEID => true,
+            #[cfg(feature = "range")]
+            IRFunctionExpr::Range(_) => true,
+            IRFunctionExpr::ToPhysical => {
+                input.iter().all(|e| expr_is_row_aligned(e.node(), arena))
+            },
+            #[cfg(feature = "round_series")]
+            IRFunctionExpr::Clip { .. } => {
+                input.iter().all(|e| expr_is_row_aligned(e.node(), arena))
+            },
+            #[cfg(all(feature = "strings", feature = "concat_str"))]
+            IRFunctionExpr::StringExpr(IRStringFunction::ConcatHorizontal { .. }) => {
+                input.iter().all(|e| expr_is_row_aligned(e.node(), arena))
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Several keys need all of them to be row aligned, see `expr_is_row_aligned`. A single key may
+/// be anything `aexpr_sortedness` accepts.
+fn keys_are_row_aligned(keys: &[ExprIR], arena: &Arena<AExpr>) -> bool {
+    keys.len() <= 1 || keys.iter().all(|k| expr_is_row_aligned(k.node(), arena))
+}
+
 /// Are the keys together sorted in any way?
 ///
 /// Returns the way in which the keys are sorted, if they are sorted.
@@ -375,6 +421,9 @@ pub fn are_keys_sorted_any(
     expr_arena: &Arena<AExpr>,
     input_schema: &Schema,
 ) -> Option<Vec<AExprSorted>> {
+    if !keys_are_row_aligned(keys, expr_arena) {
+        return None;
+    }
     let mut sortedness = Vec::with_capacity(keys.len());
     for (idx, key) in keys.iter().enumerate() {
         let s = aexpr_sortedness(
@@ -417,6 +466,13 @@ pub fn are_keys_sorted_any_modulo_constants(
         .collect();
     let rest: Vec<&ExprIR> = keys.iter().filter(|k| !is_const_key(k)).collect();
     if rest.is_empty() {
+        return None;
+    }
+    if rest.len() > 1
+        && !rest
+            .iter()
+            .all(|k| expr_is_row_aligned(k.node(), expr_arena))
+    {
         return None;
     }
     let mut rest_sorted = Vec::with_capacity(rest.len());
