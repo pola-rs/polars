@@ -44,8 +44,8 @@ mod window_frames;
 
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
-    CatalogRefMode, CatalogSortField, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan,
-    MergeSourcePlan,
+    CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
+    MergeClausePlan, MergePlan, MergeSourcePlan,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;
