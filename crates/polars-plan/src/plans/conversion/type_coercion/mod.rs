@@ -791,13 +791,7 @@ impl OptimizationRule for TypeCoercionRule {
                         _ => {},
                     }
 
-                    // A decimal supertype may not hold every value, raise instead of
-                    // producing nulls.
-                    let literal_options = if super_type.leaf_dtype().is_decimal() {
-                        CastOptions::Strict
-                    } else {
-                        CastOptions::NonStrict
-                    };
+                    let literal_options = supertype_literal_cast_options(&super_type);
                     for (e, dtype) in input.iter_mut().zip(dtypes) {
                         cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
                     }
@@ -811,6 +805,15 @@ impl OptimizationRule for TypeCoercionRule {
                     options,
                 })
             },
+            AExpr::Function {
+                function: IRFunctionExpr::ListExpr(IRListFunction::Concat),
+                ..
+            } => coerce_concat_dyn_inputs(expr_node, expr_arena, schema, false)?,
+            #[cfg(feature = "dtype-array")]
+            AExpr::Function {
+                function: IRFunctionExpr::ArrayExpr(IRArrayFunction::Concat),
+                ..
+            } => coerce_concat_dyn_inputs(expr_node, expr_arena, schema, true)?,
             #[cfg(all(feature = "temporal", feature = "dtype-duration"))]
             AExpr::Function {
                 function: IRFunctionExpr::TemporalExpr(IRTemporalFunction::Duration(_)),
@@ -1551,6 +1554,67 @@ fn coerce_function_inputs(
         input,
         options,
     }))
+}
+
+/// Options for folding a literal cast to a supertype.
+fn supertype_literal_cast_options(super_type: &DataType) -> CastOptions {
+    // A decimal supertype may not hold every value, raise instead of producing nulls.
+    if super_type.leaf_dtype().is_decimal() {
+        CastOptions::Strict
+    } else {
+        CastOptions::NonStrict
+    }
+}
+
+/// Cast the dynamic inputs of `concat_list`/`concat_arr` to the planned inner dtype, which the
+/// kernels would otherwise derive from the materialized literal's dtype.
+fn coerce_concat_dyn_inputs(
+    node: Node,
+    expr_arena: &mut Arena<AExpr>,
+    schema: &Schema,
+    is_concat_arr: bool,
+) -> PolarsResult<Option<AExpr>> {
+    let AExpr::Function { input, .. } = expr_arena.get(node) else {
+        unreachable!()
+    };
+    let mut has_dyn_input = false;
+    for e in input {
+        has_dyn_input |= try_get_dtype(expr_arena, e.node(), schema)?.contains_unknown();
+    }
+    if !has_dyn_input {
+        return Ok(None);
+    }
+
+    let inner = match try_get_dtype(expr_arena, node, schema)? {
+        DataType::List(inner) => *inner,
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(inner, _) => *inner,
+        dt => unreachable!("concat output dtype {dt}"),
+    };
+    let inner = inner.materialize_unknown(true)?;
+    if !inner.is_known() {
+        return Ok(None);
+    }
+
+    coerce_function_inputs(
+        node,
+        expr_arena,
+        schema,
+        supertype_literal_cast_options(&inner),
+        |_, dtype| {
+            Ok(match dtype {
+                // `concat_arr` requires equal inner dtypes, so it casts every input.
+                #[cfg(feature = "dtype-array")]
+                DataType::Array(_, width) if is_concat_arr => {
+                    Some(DataType::Array(Box::new(inner.clone()), *width))
+                },
+                _ if is_concat_arr => Some(inner.clone()),
+                _ if !dtype.contains_unknown() => None,
+                DataType::List(_) => Some(DataType::List(Box::new(inner.clone()))),
+                _ => Some(inner.clone()),
+            })
+        },
+    )
 }
 
 fn check_cast(from: &DataType, to: &DataType) -> PolarsResult<()> {

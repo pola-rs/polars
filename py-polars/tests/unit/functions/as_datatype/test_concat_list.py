@@ -417,3 +417,54 @@ def test_list_function_w_scalars() -> None:
 def test_list_function_single_input_keeps_chunks() -> None:
     df = pl.concat([pl.DataFrame({"a": [1, 2]})] * 3, rechunk=False)
     assert df.select(pl.list("a")).n_chunks() == 3
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "inner_dtype"),
+    [
+        (pl.UInt8, 700, pl.UInt16),
+        (pl.Int8, 700, pl.Int16),
+        (pl.UInt16, 700, pl.UInt16),
+        (pl.UInt8, 5, pl.UInt8),
+        (pl.UInt8, -1, pl.Int16),
+        (pl.Int64, 2**70, pl.Int128),
+        (pl.UInt8, 1.5, pl.Float64),
+    ],
+)
+def test_concat_list_dyn_literal_supertype(
+    dtype: pl.DataType, value: Any, inner_dtype: pl.DataType
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "x": pl.Series([1, 2], dtype=dtype),
+            "l": pl.Series([[1], [2, 3]], dtype=pl.List(dtype)),
+        }
+    )
+    q = lf.select(
+        a=pl.concat_list("x", pl.lit(value)),
+        b=pl.concat_list(pl.lit(value), "x"),
+        c=pl.concat_list("l", pl.lit(value)),
+    )
+    expected = pl.DataFrame(
+        {
+            "a": [[1, value], [2, value]],
+            "b": [[value, 1], [value, 2]],
+            "c": [[1, value], [2, 3, value]],
+        },
+        schema=dict.fromkeys("abc", pl.List(inner_dtype)),
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_concat_list_dyn_literal_multiple_columns() -> None:
+    lf = pl.LazyFrame(
+        {
+            "x": pl.Series([1], dtype=pl.UInt8),
+            "y": pl.Series([2], dtype=pl.Int16),
+        }
+    )
+    q = lf.select(a=pl.concat_list("x", "y", pl.lit(700)))
+    expected = pl.DataFrame({"a": [[1, 2, 700]]}, schema={"a": pl.List(pl.Int16)})
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
