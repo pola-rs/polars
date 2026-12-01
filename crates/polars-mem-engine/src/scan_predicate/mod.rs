@@ -5,10 +5,10 @@ use core::fmt;
 use std::sync::Arc;
 
 pub use functions::{create_scan_predicate, initialize_scan_predicate};
-use polars_arrow::bitmap::Bitmap;
+use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{PlIndexMap, PlIndexSet};
+use polars_core::prelude::{Column, PlIndexMap, PlIndexSet};
 use polars_core::schema::SchemaRef;
 use polars_error::PolarsResult;
 use polars_expr::prelude::{PhysicalExpr, phys_expr_to_io_expr};
@@ -17,6 +17,7 @@ use polars_io::predicates::{
     ScanIOPredicate, SkipBatchPredicate, SpecializedColumnPredicate, StagedScanIOPredicate,
 };
 use polars_plan::plans::expr_ir::ExprIR;
+use polars_utils::calc_morsel_split::PartSizesIter;
 use polars_utils::pl_str::PlSmallStr;
 
 /// [`ScanPredicate::predicate`] split per column, see [`StagedScanIOPredicate`].
@@ -155,36 +156,52 @@ impl SkipBatchPredicate for SkipBatchPredicateHelper {
     }
 
     fn evaluate_with_stat_df(&self, df: &DataFrame) -> PolarsResult<Bitmap> {
-        if df.height() == 0 {
+        let height = df.height();
+        if height == 0 {
             return Ok(Bitmap::new());
         }
-        let array = match self.skip_batch_predicate.evaluate(df, &Default::default()) {
-            Ok(array) => array,
-            // Statistics are bounds rather than values of the batch (e.g. truncated strings),
-            // which the predicate may fail on. Only skip the batches it can be evaluated for.
-            Err(_) if df.height() > 1 => {
-                return (0..df.height())
-                    .map(|i| Ok(self.evaluate_with_stat_df(&df.slice((i, 1)))?.get_bit(0)))
-                    .collect();
-            },
-            Err(_) => return Ok(Bitmap::new_zeroed(1)),
-        };
-        let array = array.bool()?.rechunk();
-        let array = array.downcast_as_array();
 
-        let array = if let Some(validity) = array.validity() {
-            array.values() & validity
-        } else {
-            array.values().clone()
-        };
-
-        // @NOTE: Certain predicates like `1 == 1` will only output 1 value. We need to broadcast
-        // the result back to the dataframe length.
-        if array.len() == 1 && df.height() != 0 {
-            return Ok(Bitmap::new_with_value(array.get_bit(0), df.height()));
+        let evaluate = |df: &DataFrame| self.skip_batch_predicate.evaluate(df, &Default::default());
+        match evaluate(df) {
+            Ok(column) => return skip_batch_mask(column, height),
+            Err(_) if height == 1 => return Ok(Bitmap::new_zeroed(1)),
+            Err(_) => {},
         }
 
-        assert_eq!(array.len(), df.height());
-        Ok(array)
+        // A predicate may fail on statistics bounds, e.g. truncated strings. Read batches
+        // from failed slices and bound retry work even for long file lists.
+        const MAX_RETRY_SLICES: usize = 1_280;
+        let slice_heights =
+            PartSizesIter::new_from_total_size(height as u64, height.min(MAX_RETRY_SLICES));
+        let mut mask = BitmapBuilder::with_capacity(height);
+        let mut offset = 0;
+        for len in slice_heights {
+            let len = len as usize;
+            match evaluate(&df.slice((offset, len))) {
+                Ok(column) => mask.extend_from_bitmap(&skip_batch_mask(column, len)?),
+                Err(_) => mask.extend_constant(len, false),
+            }
+            offset += len;
+        }
+        Ok(mask.freeze())
     }
+}
+
+fn skip_batch_mask(column: Column, height: usize) -> PolarsResult<Bitmap> {
+    let array = column.bool()?.rechunk();
+    let array = array.downcast_as_array();
+
+    let mask = if let Some(validity) = array.validity() {
+        array.values() & validity
+    } else {
+        array.values().clone()
+    };
+
+    // Predicates like `1 == 1` return one value. Broadcast it to the statistics frame height.
+    if mask.len() == 1 {
+        return Ok(Bitmap::new_with_value(mask.get_bit(0), height));
+    }
+
+    assert_eq!(mask.len(), height);
+    Ok(mask)
 }

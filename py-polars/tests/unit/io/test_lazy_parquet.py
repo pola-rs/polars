@@ -2189,6 +2189,53 @@ def test_scan_parquet_predicate_on_truncated_statistics_29447(
     )
 
 
+def test_scan_parquet_reports_predicate_error_on_data() -> None:
+    source = io.BytesIO()
+    pl.DataFrame({"s": ["x" * 70 + "1", "x" * 70 + "z"]}).write_parquet(source)
+    expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
+
+    # The truncated statistics end in "x", whereas the invalid value ends in "z".
+    with pytest.raises(ComputeError, match=r'\["z"\]'):
+        pl.scan_parquet(source.getvalue()).filter(expr).collect(engine="streaming")
+
+
+def test_scan_parquet_retries_file_statistics_in_bounded_slices(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def parquet_bytes(value: str) -> bytes:
+        f = io.BytesIO()
+        pl.DataFrame({"s": [value]}).write_parquet(f)
+        return f.getvalue()
+
+    # One file over the retry cap gives a pair followed by singletons. The
+    # failed pair keeps both files, and a failed singleton keeps only itself.
+    n = 1_281
+    matching_value = "x" * 70 + "1"
+    sources = [b"unreadable"] * n
+    sources[0] = sources[5] = parquet_bytes(matching_value)
+    sources[1] = parquet_bytes("5")
+    sources[-1] = parquet_bytes("z1")
+    lower = ["5"] * n
+    upper = lower.copy()
+    lower[0] = lower[5] = "x" * 64
+    upper[0] = upper[5] = "y"
+    lower[-1] = upper[-1] = "z1"
+    stats = pl.DataFrame(
+        {"len": [1] * n, "s_min": lower, "s_max": upper, "s_nc": [0] * n},
+        schema_overrides={"len": pl.get_index_type(), "s_nc": pl.get_index_type()},
+    )
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
+    out = (
+        pl.scan_parquet(sources, schema={"s": pl.String}, _table_statistics=stats)
+        .filter(expr)
+        .collect(engine="streaming")
+    )
+    assert_frame_equal(out, pl.DataFrame({"s": [matching_value, matching_value, "z1"]}))
+    assert f"allows skipping {n - 4} / {n} files" in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_scan_parquet_is_in_imploded_series_skips_row_groups_30922(
     tmp_path: Path,
