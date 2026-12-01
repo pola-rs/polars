@@ -780,6 +780,9 @@ impl SQLContext {
         polars_ensure!(query.is_none() || columns.is_empty(), SQLInterface: "`CREATE TABLE ... AS SELECT` does not take column definitions");
         polars_ensure!(query.is_some() || !columns.is_empty(), SQLInterface: "CREATE TABLE expected a query, column definitions, or LIKE clause");
         let (schema, required) = create_table_columns(columns)?;
+        if let Some(query) = query {
+            ensure_query_reads_only(query, "CREATE TABLE")?;
+        }
         let query = query.as_deref().map(catalog_query_sql).transpose()?;
         let location = hive_formats.as_ref().and_then(|f| f.location.as_deref());
         let (location, properties) = create_table_options(table_options, location)?;
@@ -11199,13 +11202,7 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
         !matches!(source.body.as_ref(), SetExpr::Table(_)),
         SQLInterface: "`{} ... TABLE <name>` is not supported; write `SELECT * FROM <name>`", statement
     );
-    polars_ensure!(
-        !matches!(
-            source.body.as_ref(),
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
-        ),
-        SQLInterface: "the query of {} must not change a table", statement
-    );
+    ensure_query_reads_only(source, statement)?;
     let mut source = (**source).clone();
     if let Some(outer) = outer {
         polars_ensure!(
@@ -11436,6 +11433,18 @@ fn parse_single_statement(query: &str) -> PolarsResult<Statement> {
     let ast = parse_sql(query)?;
     polars_ensure!(ast.len() == 1, SQLInterface: "one (and only one) statement can be parsed at a time");
     Ok(ast.into_iter().next().unwrap())
+}
+
+/// An error if the query of `statement` changes a table (`INSERT INTO t1 DELETE FROM t2`).
+fn ensure_query_reads_only(query: &Query, statement: &str) -> PolarsResult<()> {
+    polars_ensure!(
+        !matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ),
+        SQLInterface: "the query of {} must not change a table", statement
+    );
+    Ok(())
 }
 
 /// `query` as the SQL that a catalog write runs. A positional join would print as a CROSS JOIN.

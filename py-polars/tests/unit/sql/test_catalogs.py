@@ -639,6 +639,10 @@ def test_create_catalog_table_options(lake: CountingCatalog, tmp_path: Path) -> 
             "CREATE TABLE t (x INT) WITH ('location' = 'relative/path')",
             "location must be an absolute path or a URI",
         ),
+        (
+            "CREATE TABLE IF NOT EXISTS t AS DELETE FROM lineitem WHERE k = 1",
+            "the query of CREATE TABLE must not change a table",
+        ),
     ],
 )
 def test_create_catalog_table_errors(
@@ -649,6 +653,7 @@ def test_create_catalog_table_errors(
         ctx.execute(statement)
     assert not lake.table_exists(("tpch", "t"))
     assert ctx.tables() == []
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b")]
 
 
 @pytest.mark.write_disk
