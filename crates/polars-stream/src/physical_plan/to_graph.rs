@@ -419,6 +419,7 @@ fn to_graph_rec<'a>(
                     file_format,
                     unified_sink_args,
                 },
+            input_sorted,
         } => {
             use crate::nodes::io_sinks::IOSinkNode;
             use crate::nodes::io_sinks::config::{IOSinkNodeConfig, IOSinkTarget};
@@ -433,6 +434,7 @@ fn to_graph_rec<'a>(
                 target,
                 unified_sink_args: unified_sink_args.clone(),
                 input_schema,
+                input_sorted: input_sorted.clone(),
             };
 
             ctx.add_node_with_metrics(
@@ -574,6 +576,7 @@ fn to_graph_rec<'a>(
                 target,
                 unified_sink_args: unified_sink_args.clone(),
                 input_schema,
+                input_sorted: None,
             };
 
             ctx.add_node_with_metrics(
@@ -923,11 +926,11 @@ fn to_graph_rec<'a>(
             )
         },
 
-        SortedUnique { input, keys } => {
+        PartedUnique { input, keys } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             let input_schema = input.output_schema(ctx.phys_sm);
             ctx.graph.add_node(
-                nodes::sorted_unique::SortedUnique::new(keys, input_schema),
+                nodes::parted_unique::PartedUnique::new(keys, input_schema),
                 [(input_key, input.port)],
             )
         },

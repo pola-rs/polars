@@ -72,6 +72,7 @@ def _sink_parquet_plan(
     metadata: ParquetMetadata | None,
     arrow_schema: ArrowSchemaExportable | None,
     encryption: ParquetEncryption | None,
+    detect_sorting: bool,
     mkdir: bool,
     sinked_paths_callback: SinkedPathsCallback | None,
 ) -> LazyFrame:
@@ -165,6 +166,7 @@ def _sink_parquet_plan(
         metadata=metadata,
         arrow_schema=arrow_schema,
         encryption=(encryption._pyencryption if encryption is not None else None),
+        detect_sorting=detect_sorting,
     )
     return wrap_ldf(ldf_py)
 

@@ -24,8 +24,8 @@ use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTyp
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, column_value_range, into_column,
-    window_exprs_match_keys, write_ir_non_recursive,
+    AExpr, DynamicPred, FactPath, FunctionIR, IR, IRAggExpr, LiteralValue, Sorted,
+    column_value_range, into_column, window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::PlIndexMap;
@@ -474,8 +474,38 @@ fn lower_ir_inner(
                 // is done against a configured TargetSinkMorselSize.
                 disable_morsel_split.get_or_insert(true);
                 let options = options.clone();
+                // The rows reach the file in the input's order only if the sink maintains it.
+                let input_sorted = options
+                    .unified_sink_args
+                    .maintain_order
+                    .then(|| {
+                        ctx.sortedness.get(*input).map(|s| {
+                            // The leading stated sorted columns: a grouped column ends the
+                            // order. An inferred fact (from a foreign file's footer, say) is
+                            // not written: Polars trusts its own entry unconditionally, and the
+                            // writer's detection still keeps the order the data shows.
+                            s.list
+                                .iter()
+                                .map_while(|c| {
+                                    if !c.stated {
+                                        return None;
+                                    }
+                                    Some(Sorted {
+                                        column: c.column.clone(),
+                                        descending: c.as_sorted()?.descending,
+                                        nulls_last: c.nulls_last,
+                                    })
+                                })
+                                .collect::<Arc<[_]>>()
+                        })
+                    })
+                    .flatten();
                 let input = lower_ir!(*input)?;
-                PhysNodeKind::FileSink { input, options }
+                PhysNodeKind::FileSink {
+                    input,
+                    options,
+                    input_sorted,
+                }
             },
 
             SinkTypeIR::Partitioned(options) => {
@@ -1321,7 +1351,8 @@ fn lower_ir_inner(
             let input_schema = phys_input.output_schema(phys_sm);
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema)
+                // The sorted path needs the real order: only stated facts.
+                .are_keys_sorted_any_modulo_constants(input, &keys, expr_arena, input_schema, true)
                 .is_some();
 
             return build_group_by_stream_with_key_ranges(
@@ -1850,20 +1881,24 @@ fn lower_ir_inner(
                 .map(|name| ExprIR::from_column_name(name.clone(), expr_arena))
                 .collect_vec();
 
-            // Sorted unique node, the fastest strategy.
+            // Parted unique node (equal keys are contiguous), the fastest strategy. The order
+            // pass pins the input order for the same choice (`FactPath::select`).
+            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, ctx.sortedness)
+                == Some(FactPath::PartedUnique);
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema.as_ref())
-                .is_some();
-            if are_keys_sorted
-                && matches!(
-                    options.keep_strategy,
-                    UniqueKeepStrategy::First | UniqueKeepStrategy::Any
+                .are_keys_sorted_any_modulo_constants(
+                    input,
+                    &keys,
+                    expr_arena,
+                    input_schema.as_ref(),
+                    true,
                 )
-            {
+                .is_some();
+            if uses_parted_unique {
                 let sorted_uniq_node = phys_sm.insert(PhysNode::new(
                     input_schema.clone(),
-                    PhysNodeKind::SortedUnique {
+                    PhysNodeKind::PartedUnique {
                         input: phys_input,
                         keys: key_name_set.into_iter().collect(),
                     },

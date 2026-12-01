@@ -17,7 +17,7 @@ pub(crate) use compact::{
     ByteRange, CompactColumnChunk, CompactColumnCrypto, CompactColumnMetaData, CompactFileMetaData,
     CompactRowGroup, CompactStatistics,
 };
-pub use file_metadata::{FileMetadata, KeyValue};
+pub use file_metadata::{FileMetadata, FooterSortedness, KeyValue, StatOrder};
 pub use row_metadata::RowGroupMetadata;
 pub use schema_descriptor::SchemaDescriptor;
 pub use sort::*;

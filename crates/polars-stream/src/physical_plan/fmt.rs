@@ -336,7 +336,7 @@ fn visualize_plan_rec(
         },
         PhysNodeKind::InMemorySink { input } => ("in-memory-sink".to_string(), from_ref(input)),
         PhysNodeKind::CallbackSink { input, .. } => ("callback-sink".to_string(), from_ref(input)),
-        PhysNodeKind::FileSink { input, options } => match options.file_format {
+        PhysNodeKind::FileSink { input, options, .. } => match options.file_format {
             #[cfg(feature = "parquet")]
             FileWriteFormat::Parquet(_) => ("parquet-sink".to_string(), from_ref(input)),
             #[cfg(feature = "ipc")]
@@ -577,8 +577,8 @@ fn visualize_plan_rec(
         },
         PhysNodeKind::Rle(input) => ("rle".to_owned(), &[*input][..]),
         PhysNodeKind::RleId(input) => ("rle_id".to_owned(), &[*input][..]),
-        PhysNodeKind::SortedUnique { input, keys } => {
-            let mut out = String::from("sorted-unique\n");
+        PhysNodeKind::PartedUnique { input, keys } => {
+            let mut out = String::from("parted-unique\n");
             for key in keys.iter() {
                 writeln!(&mut out, "{key}",).unwrap();
             }

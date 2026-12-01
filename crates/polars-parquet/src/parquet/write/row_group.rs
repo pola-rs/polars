@@ -2,7 +2,7 @@ use std::io::Write;
 
 #[cfg(feature = "async")]
 use futures::AsyncWrite;
-use polars_parquet_format::{ColumnChunk, RowGroup};
+use polars_parquet_format::{ColumnChunk, RowGroup, SortingColumn};
 
 #[cfg(feature = "async")]
 use super::column_chunk::write_column_chunk_async;
@@ -67,6 +67,7 @@ fn compute_num_rows(columns: &[(ColumnChunk, Vec<PageWriteSpec>)]) -> ParquetRes
         .unwrap_or(Ok(0))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_row_group<
     'a,
     W,
@@ -79,6 +80,7 @@ pub(crate) fn write_row_group<
     columns: DynIter<'a, std::result::Result<DynStreamingIterator<'a, CompressedPage, E>, E>>,
     ordinal: usize,
     mut file_encryptor: Option<&mut FileEncryptor>,
+    sorting_columns: Option<Vec<SortingColumn>>,
 ) -> ParquetResult<(RowGroup, Vec<Vec<PageWriteSpec>>, u64)>
 where
     W: Write,
@@ -143,7 +145,7 @@ where
             columns,
             total_byte_size,
             num_rows,
-            sorting_columns: None,
+            sorting_columns,
             file_offset,
             total_compressed_size: Some(total_compressed_size),
             ordinal: ordinal.try_into().ok(),

@@ -5,6 +5,7 @@ use polars_core::schema::SchemaRef;
 use polars_error::PolarsResult;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::FileWriteFormat;
+use polars_plan::plans::Sorted;
 use polars_utils::IdxSize;
 
 use crate::nodes::io_sinks::writers::interface::FileWriterStarter;
@@ -23,6 +24,7 @@ pub fn create_file_writer_starter(
     file_format: &FileWriteFormat,
     file_schema: &SchemaRef,
     bytes_bufferer_config: BytesBuffererConfig,
+    input_sorted: Option<&[Sorted]>,
 ) -> PolarsResult<Arc<dyn FileWriterStarter>> {
     Ok(match file_format {
         #[cfg(feature = "parquet")]
@@ -59,6 +61,10 @@ pub fn create_file_writer_starter(
                 Arc::clone(options),
                 arrow_schema,
                 row_group_schema,
+                file_schema,
+                input_sorted,
+                // The sets the plan knows to be parted, once it has them.
+                Vec::new(),
             )?) as _
         },
         #[cfg(feature = "ipc")]

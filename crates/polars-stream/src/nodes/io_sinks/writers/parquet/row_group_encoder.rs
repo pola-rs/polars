@@ -13,7 +13,8 @@ use polars_error::PolarsResult;
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::read::ParquetError;
 use polars_parquet::write::{
-    CompressedPage, Compressor, Encoding, SchemaDescriptor, WriteOptions, array_to_columns,
+    ColumnOrder, CompressedPage, Compressor, Encoding, SchemaDescriptor, SortingKey, WriteOptions,
+    array_to_columns,
 };
 use polars_utils::UnitVec;
 
@@ -226,6 +227,8 @@ pub struct RowGroupEncoder {
     pub write_options: WriteOptions,
     pub encodings: Buffer<Vec<Encoding>>,
     pub num_leaf_columns: usize,
+    pub detect_sorting: bool,
+    pub sorting_keys: Arc<[SortingKey]>,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
 }
 
@@ -239,6 +242,8 @@ impl RowGroupEncoder {
             write_options,
             encodings,
             num_leaf_columns,
+            detect_sorting,
+            sorting_keys,
             task_metrics,
         } = self;
 
@@ -247,6 +252,7 @@ impl RowGroupEncoder {
             let schema_descriptor = Arc::clone(&schema_descriptor);
             let encodings = Buffer::clone(&encodings);
             let column_task_metrics = task_metrics.clone();
+            let sorting_keys = Arc::clone(&sorting_keys);
 
             let row_group_encode_handle = executor::AbortOnDropHandle::new(executor::spawn(
                 TaskPriority::High,
@@ -256,6 +262,7 @@ impl RowGroupEncoder {
                     let num_rows = df.height();
 
                     let mut data: Vec<Vec<CompressedPage>> = Vec::with_capacity(num_leaf_columns);
+                    let mut orders = Vec::new();
 
                     for fut in parallelize_first_to_local(
                         TaskPriority::High,
@@ -265,6 +272,7 @@ impl RowGroupEncoder {
                             let schema_descriptor = Arc::clone(&schema_descriptor);
                             let encodings = Buffer::clone(&encodings);
                             let leaf_task_metrics = column_task_metrics.clone();
+                            let is_key = sorting_keys.iter().any(|k| k.column == i);
 
                             async move {
                                 let parquet_type = &schema_descriptor.fields()[i];
@@ -276,6 +284,14 @@ impl RowGroupEncoder {
                                         .as_materialized_series()
                                         .rechunk()
                                         .to_arrow_with_field(0, Cow::Borrowed(field), true)?,
+                                };
+
+                                let order = if is_key {
+                                    Some(ColumnOrder::for_key(array.as_ref()))
+                                } else if detect_sorting {
+                                    Some(ColumnOrder::detect(array.as_ref()))
+                                } else {
+                                    None
                                 };
 
                                 let encode_page_iters = array_to_columns(
@@ -312,16 +328,28 @@ impl RowGroupEncoder {
                                     data.push(fut.await?);
                                 }
 
-                                PolarsResult::Ok(data)
+                                PolarsResult::Ok((order, data))
                             }
                         }),
                     ) {
-                        data.extend(fut.await?);
+                        let (order, column_data) = fut.await?;
+                        orders.push(order);
+                        data.extend(column_data);
                     }
+                    // Without any order known, nothing is stated.
+                    let orders = if orders.iter().any(Option::is_some) {
+                        orders
+                            .into_iter()
+                            .map(|o| o.unwrap_or(ColumnOrder::unknown(0)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
 
                     Ok(EncodedRowGroup {
                         num_rows,
                         data,
+                        orders,
                         morsel_permit,
                     })
                 },
