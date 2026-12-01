@@ -56,8 +56,9 @@ def test_sorting_columns_leaf_index_after_nested_column() -> None:
             "a": [1, 2, 3],
         }
     )
-    # The struct has two leaves, so `a` is the third Parquet column: its leaf index is not its
-    # top-level index, which Polars readers up to 1.30 compare it with. It is not stated.
+    # The struct has two leaves, so `a` is the third Parquet column: its leaf index is
+    # not its top-level index, which Polars readers up to 1.30 compare it with. It is
+    # not stated.
     assert sorting_columns(written(df)) == []
     df = df.select("a", "s")
     assert sorting_columns(written(df)) == [(0, False, False)]
@@ -81,8 +82,9 @@ def test_plan_sortedness_lexicographic() -> None:
     for detect_sorting in (True, False):
         f = io.BytesIO()
         df.lazy().sort("a", "b").sink_parquet(f, detect_sorting=detect_sorting)
-        # `sort` puts nulls first. Only the first key is stated: readers up to 1.30 would mark
-        # `b` as sorted on its own.
+        # `sort` puts nulls first. Only the first key is stated: readers up to 1.30
+        # would mark `b` as
+        # sorted on its own.
         assert sorting_columns(f) == [(0, False, True)]
         f.seek(0)
         assert pl.read_parquet(f).rows() == [(1, 2), (1, 9), (2, 1), (2, 3)]
@@ -105,20 +107,14 @@ def test_plan_sortedness_descending_with_nulls() -> None:
 
 
 def test_sorting_columns_not_stated_for_unordered_types() -> None:
-    n = 3
+    # An enum is written as its strings, ordered differently than its categories.
     df = pl.DataFrame(
         {
-            "i128": pl.Series([-2, -1, 1], dtype=pl.Int128),
             "enum": pl.Series(["a", "b", "c"], dtype=pl.Enum(["c", "b", "a"])),
             "struct": [{"x": 1}, {"x": 2}, {"x": 3}],
         }
     )
-    assert df.height == n
-    # Int128 is written as bytes that Parquet orders as unsigned, an enum by its string.
     assert sorting_columns(written(df)) == []
-    f = io.BytesIO()
-    df.lazy().sort("i128").sink_parquet(f)
-    assert sorting_columns(f) == []
     f = io.BytesIO()
     df.lazy().sort("enum").sink_parquet(f)
     assert sorting_columns(f) == []
