@@ -30,7 +30,9 @@ use polars_plan::dsl::{
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
-use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR};
+use polars_plan::plans::{
+    AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR, Sorted,
+};
 
 mod fmt;
 mod io;
@@ -251,6 +253,9 @@ pub enum PhysNodeKind {
     FileSink {
         input: PhysStream,
         options: FileSinkOptions,
+        /// The lexicographic order of the input's rows, if known and kept to the file
+        /// (`maintain_order`).
+        input_sorted: Option<Arc<[Sorted]>>,
     },
 
     PartitionedSink {

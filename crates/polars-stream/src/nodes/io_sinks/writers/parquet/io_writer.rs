@@ -8,7 +8,7 @@ use polars_io::parquet::encryption::ParquetEncryption;
 use polars_io::parquet::write::BatchedWriter;
 use polars_io::prelude::KeyValueMetadata;
 use polars_parquet::write::{
-    Encoding, FileWriter, SchemaDescriptor, WriteOptions, write_metadata_sidecar,
+    Encoding, FileWriter, SchemaDescriptor, SortingKey, WriteOptions, write_metadata_sidecar,
 };
 
 use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
@@ -25,6 +25,12 @@ pub struct IOWriter {
     pub key_value_metadata: Option<KeyValueMetadata>,
     pub num_leaf_columns: usize,
     pub encryption: Option<ParquetEncryption>,
+    /// Whether the row groups come with the order of their columns (or there are `parted` sets):
+    /// the order of the file is stated.
+    pub state_sorting: bool,
+    pub sorting_keys: Arc<[SortingKey]>,
+    /// Sets of columns whose equal values are contiguous, known from the plan.
+    pub parted: Vec<Vec<String>>,
 }
 
 impl IOWriter {
@@ -39,6 +45,9 @@ impl IOWriter {
             key_value_metadata,
             num_leaf_columns,
             encryption,
+            state_sorting,
+            sorting_keys,
+            parted,
         } = self;
 
         let encryption_properties = encryption
@@ -52,7 +61,7 @@ impl IOWriter {
             std::sync::Mutex::new(FileWriter::try_new_with_parquet_schema(
                 &mut buffered_file,
                 Arc::unwrap_or_clone(arrow_schema),
-                Arc::unwrap_or_clone(schema_descriptor),
+                schema_descriptor.as_ref().clone(),
                 write_options,
                 encryption_properties,
             )?),
@@ -61,15 +70,24 @@ impl IOWriter {
             false,
             key_value_metadata,
         );
+        if state_sorting {
+            parquet_writer = parquet_writer.with_sorting(
+                schema_descriptor.fields(),
+                false,
+                sorting_keys.to_vec(),
+                parted,
+            );
+        }
 
         while let Some(handle) = encoded_row_group_rx.recv().await {
             let EncodedRowGroup {
                 num_rows,
                 data,
+                orders,
                 morsel_permit,
             } = handle.await?;
             assert_eq!(data.len(), num_leaf_columns);
-            parquet_writer.write_row_group(num_rows as u64, &data)?;
+            parquet_writer.write_row_group_with_sorting(num_rows as u64, &data, &orders)?;
             drop(data);
             drop(morsel_permit);
         }

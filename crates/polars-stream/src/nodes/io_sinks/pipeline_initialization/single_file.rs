@@ -53,6 +53,7 @@ pub fn start_single_file_sink_pipeline(
                 sinked_paths_callback,
             },
         input_schema,
+        input_sorted,
     } = config
     else {
         unreachable!()
@@ -81,8 +82,12 @@ pub fn start_single_file_sink_pipeline(
 
     // Created before the file is opened, so that invalid options don't leave an
     // empty file behind.
-    let file_writer_starter: Arc<dyn FileWriterStarter> =
-        create_file_writer_starter(&file_format, &file_schema, bytes_bufferer_config)?;
+    let file_writer_starter: Arc<dyn FileWriterStarter> = create_file_writer_starter(
+        &file_format,
+        &file_schema,
+        bytes_bufferer_config,
+        input_sorted.as_deref(),
+    )?;
 
     let file_open_task = {
         let io_metrics = io_metrics.clone();

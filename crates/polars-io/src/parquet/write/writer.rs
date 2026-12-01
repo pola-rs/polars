@@ -28,6 +28,7 @@ impl ParquetWriteOptions {
             .with_data_page_size(self.data_page_size)
             .with_key_value_metadata(self.key_value_metadata.clone())
             .with_encryption(self.encryption.clone())
+            .with_detect_sorting(self.detect_sorting)
     }
 }
 
@@ -51,6 +52,8 @@ pub struct ParquetWriter<W> {
     context_info: Option<PlHashMap<String, String>>,
     /// How to encrypt the file with Parquet modular encryption
     encryption: Option<ParquetEncryption>,
+    /// Scan each row group's columns for their order, to write `sorting_columns`.
+    detect_sorting: bool,
 }
 
 impl<W> ParquetWriter<W>
@@ -72,6 +75,7 @@ where
             key_value_metadata: None,
             context_info: None,
             encryption: None,
+            detect_sorting: true,
         }
     }
 
@@ -127,6 +131,13 @@ where
         self
     }
 
+    /// Write the order of each row group's rows (`sorting_columns`), detected from its values.
+    /// Defaults to `true`. Never done for encrypted files.
+    pub fn with_detect_sorting(mut self, detect_sorting: bool) -> Self {
+        self.detect_sorting = detect_sorting;
+        self
+    }
+
     pub fn batched(self, schema: &Schema) -> PolarsResult<BatchedWriter<W>> {
         let schema = schema_to_arrow_checked(schema, CompatLevel::newest(), "parquet")?;
         // Metadata that may set its own `geo` key skips the early checks.
@@ -153,13 +164,23 @@ where
             encryption_properties,
         )?);
 
-        Ok(BatchedWriter {
+        let batched = BatchedWriter {
             writer,
             parquet_schema,
             encodings,
             options,
             parallel: self.parallel,
             key_value_metadata: self.key_value_metadata,
+            detect_sorting: false,
+            sorting_keys: Vec::new(),
+            sorting: Mutex::new(None),
+        };
+        // Not for encrypted files: the footer would show which columns are sorted.
+        Ok(if self.encryption.is_none() {
+            let fields = batched.parquet_schema.fields().to_vec();
+            batched.with_sorting(&fields, self.detect_sorting, Vec::new(), Vec::new())
+        } else {
+            batched
         })
     }
 
