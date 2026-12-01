@@ -602,19 +602,34 @@ impl SQLContext {
         };
         copy_table_as_query(&mut stmt)?;
         self.macros.expand(&mut stmt)?;
-        let mut reads = Vec::new();
-        for (_, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
+        let mut reads: Vec<CatalogRead> = Vec::new();
+        for (written, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
             let (full_name, version) = split_version(&key);
+            // The written name decides: `ns.branch_x` can be a ref, `branch_x` (same key) not.
+            let ref_suffix = self
+                .catalogs
+                .resolve(split_version(&written).0)
+                .and_then(|table| table.ref_suffix);
             let read = CatalogRead {
                 table: CatalogTable {
                     catalog: full_name[0].clone(),
                     identifier: full_name[1..].to_vec(),
+                    ref_suffix,
                 },
                 version,
                 key: key.clone(),
+                ref_spellings_differ: false,
             };
-            if !reads.contains(&read) {
-                reads.push(read);
+            match reads.iter_mut().find(|r| r.key == read.key) {
+                // The caller refuses it only if the name means a ref.
+                Some(other) if other.table.ref_suffix != read.table.ref_suffix => {
+                    other.ref_spellings_differ = true;
+                    if other.table.ref_suffix.is_none() {
+                        other.table.ref_suffix = read.table.ref_suffix;
+                    }
+                },
+                Some(_) => {},
+                None => reads.push(read),
             }
         }
         Ok(reads)
