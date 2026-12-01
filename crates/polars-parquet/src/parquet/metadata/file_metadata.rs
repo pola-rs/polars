@@ -88,7 +88,7 @@ pub struct FileMetadata {
     pub(crate) decryptor: Option<Arc<FileDecryptor>>,
     /// The row order the footer states, computed once by [`Self::sortedness_with`]. Derived from
     /// the other fields: don't change them after it is read.
-    pub(super) sortedness: OnceLock<Option<FooterSortedness>>,
+    pub(super) sortedness: OnceLock<Option<Box<FooterSortedness>>>,
 }
 
 impl FileMetadata {
@@ -107,7 +107,9 @@ impl FileMetadata {
         &self,
         compute: impl FnOnce(&Self) -> Option<FooterSortedness>,
     ) -> Option<&FooterSortedness> {
-        self.sortedness.get_or_init(|| compute(self)).as_ref()
+        self.sortedness
+            .get_or_init(|| compute(self).map(Box::new))
+            .as_deref()
     }
 
     /// Returns column order for the `i`th leaf column in this file.
