@@ -26,6 +26,13 @@ LANGUAGES = OrderedDict(
 with open("docs/source/_build/API_REFERENCE_LINKS.yml", "r") as f:
     API_REFERENCE_LINKS = yaml.load(f, Loader=yaml.CLoader)
 
+# Downloaded with the GeoPolars guides by `fetch_geo.sh`
+GEO_API_REFERENCE_LINKS = "docs/source/_build/API_REFERENCE_LINKS.geo.yml"
+if os.path.exists(GEO_API_REFERENCE_LINKS):
+    with open(GEO_API_REFERENCE_LINKS, "r") as f:
+        for language, links in yaml.load(f, Loader=yaml.CLoader).items():
+            API_REFERENCE_LINKS.setdefault(language, {}).update(links)
+
 
 def create_feature_flag_link(feature_name: str) -> str:
     """Create a feature flag warning telling the user to activate a certain feature before running the code
@@ -123,7 +130,7 @@ def code_tab(
     snippets_file_name = f"{base_path}:{section}" if section else f"{base_path}"
 
     # See Content Tabs for details https://squidfunk.github.io/mkdocs-material/reference/content-tabs/
-    return f"""=== \":fontawesome-brands-{language_info['icon_name']}: {language_info['display_name']}\"
+    return f"""=== \":fontawesome-brands-{language_info["icon_name"]}: {language_info["display_name"]}\"
     {language_headers}
     ```{language}
     --8<-- \"{snippets_file_name}\"
@@ -150,7 +157,7 @@ def define_env(env: Any) -> None:
             if (link := create_api_function_link(language, f))
         ]
         language_headers = " ·".join(api_functions + feature_flags_links)
-        return f"""=== \":fontawesome-brands-{language_info['icon_name']}: {language_info['display_name']}\"
+        return f"""=== \":fontawesome-brands-{language_info["icon_name"]}: {language_info["display_name"]}\"
     {language_headers}"""
 
     @env.macro
