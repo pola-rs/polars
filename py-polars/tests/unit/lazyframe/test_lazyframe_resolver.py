@@ -660,7 +660,8 @@ def test_lazyframe_resolver_row_index_then_projection(engine: Any) -> None:
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_lazyframe_resolver_cse_temporary_not_frame_height(engine: Any) -> None:
     # CSE ran inside the nested optimize of the resolved plan, so the late projection
-    # pushdown took its temporary for a frame-height column and pushed `len()` to the scan
+    # pushdown took its temporary for a frame-height column and pushed `len()` to the
+    # scan
     base = pl.LazyFrame({"x": [1, 2, 3, 4, 5]})
     inner = base.select(pl.col("x").sum() * pl.col("x").sum())
     nested = InMemoryLazyFrameResolver(inner).lazy()
