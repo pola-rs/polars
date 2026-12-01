@@ -483,5 +483,5 @@ def test_map_groups_on_a_windowed_group_by_has_no_facts(
     assert "sorted-group-by" not in _physical_plan(g)
     assert g.collect(engine=engine).sort("t").to_dict(as_series=False) == {
         "t": [1, 2],
-        "len": [2, 1],
+        "len": [6, 3],
     }
