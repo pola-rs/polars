@@ -754,15 +754,18 @@ fn is_sorted_rec(
             }
         },
         #[cfg(feature = "dynamic_group_by")]
-        IR::GroupBy { options, .. } if options.is_rolling() => {
+        IR::GroupBy { keys, options, .. } if options.is_rolling() => {
             let Some(rolling_options) = &options.rolling else {
                 unreachable!()
             };
-            Some(IRSorted::from_list([ColOrder::new(
-                rolling_options.index_column.clone(),
-                OrderKind::SortedUnknown,
-                None,
-            )]))
+            // With keys, the index column is only sorted within each group.
+            keys.is_empty().then(|| {
+                IRSorted::from_list([ColOrder::new(
+                    rolling_options.index_column.clone(),
+                    OrderKind::SortedUnknown,
+                    None,
+                )])
+            })
         },
         #[cfg(feature = "dynamic_group_by")]
         IR::GroupBy { keys, options, .. } if options.is_dynamic() => {

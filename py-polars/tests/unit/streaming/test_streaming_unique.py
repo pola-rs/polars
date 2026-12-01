@@ -438,3 +438,17 @@ def test_float_equality_filter_constants(lit: float) -> None:
     )
     got = f.group_by("x", "k").agg(pl.col("v").sum()).sort("k")
     assert_frame_equal(got.collect(engine="streaming"), expected.collect())
+
+
+def test_unique_after_a_rolling_group_by_with_keys() -> None:
+    q = (
+        pl.LazyFrame({"g": [1, 1, 2, 2], "t": [1, 2, 1, 2], "v": [1, 2, 3, 4]})
+        .sort("g", "t")
+        .rolling("t", period="2i", group_by="g")
+        .agg(pl.col("v").sum())
+        .select("t")
+        .unique()
+    )
+    assert "parted-unique" not in _physical_plan(q)
+    _same_in_both_engines(q)
+    assert q.collect(engine="streaming").height == 2
