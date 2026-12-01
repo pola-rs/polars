@@ -7,7 +7,12 @@ from uuid import uuid4
 import pytest
 
 import polars as pl
-from polars.exceptions import ArgumentRemovedError, InvalidOperationError, ShapeError
+from polars.exceptions import (
+    ArgumentRemovedError,
+    ComputeError,
+    InvalidOperationError,
+    ShapeError,
+)
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
@@ -82,6 +87,7 @@ def test_replace_categorical_absent_old_adds_no_categories(
     absent, unused, new = (f"{name}-{uuid4()}" for name in ("absent", "unused", "new"))
     enum_old = pl.Series([absent, "a"], dtype=pl.Enum([absent, "a"]))
     cat_old = enum_old.cast(pl.Categorical(pl.Categories.random()))
+    known_absent = pl.Series(["known_absent"], dtype=dtype)
     for expr, expected in [
         (pl.col("s").replace("a", new), [new, "b"]),
         (pl.col("s").replace(absent, unused), ["a", "b"]),
@@ -89,6 +95,8 @@ def test_replace_categorical_absent_old_adds_no_categories(
         (pl.col("s").replace([absent, "a"], [unused, "b"]), ["b", "b"]),
         (pl.col("s").replace(enum_old, [unused, "b"]), ["b", "b"]),
         (pl.col("s").replace(cat_old, [unused, "b"]), ["b", "b"]),
+        (pl.col("s").replace(known_absent, unused), ["a", "b"]),
+        (pl.col("s").replace(None, unused), ["a", "b"]),
     ]:
         result = lf.select(expr).collect(engine=engine)
         assert_frame_equal(result, pl.DataFrame({"s": expected}, schema={"s": dtype}))
@@ -96,6 +104,15 @@ def test_replace_categorical_absent_old_adds_no_categories(
         lf.select(pl.col("s").replace([absent, "a"], ["x", "y", "z"])).collect(
             engine=engine
         )
+    # `new` values are still checked when their keys can't match.
+    with pytest.raises(ComputeError, match="to cat is not supported"):
+        lf.select(pl.col("s").replace(absent, 5)).collect(engine=engine)
+    with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
+        lf.select(
+            pl.col("s").replace_strict(
+                {"a": "x", "b": "x", absent: "bad"}, return_dtype=pl.Enum(["x"])
+            )
+        ).collect(engine=engine)
     assert absent not in cats
     assert unused not in cats
 
