@@ -7,8 +7,10 @@ use crate::prelude::*;
 use crate::runtime::RAYON;
 use crate::utils::{_split_offsets, accumulate_dataframes_vertical_unchecked, split_df_as_ref};
 
-impl From<RecordBatch> for DataFrame {
-    fn from(rb: RecordBatch) -> DataFrame {
+impl TryFrom<RecordBatch> for DataFrame {
+    type Error = PolarsError;
+
+    fn try_from(rb: RecordBatch) -> PolarsResult<DataFrame> {
         let height = rb.height();
         let (schema, arrays) = rb.into_schema_and_arrays();
 
@@ -26,13 +28,12 @@ impl From<RecordBatch> for DataFrame {
                         field.metadata.as_deref(),
                     )
                 }
-                .unwrap()
-                .into_column()
+                .map(Series::into_column)
             })
-            .collect();
+            .collect::<PolarsResult<_>>()?;
 
         // SAFETY: RecordBatch has the same invariants for names and heights as DataFrame.
-        unsafe { DataFrame::new_unchecked(height, columns) }
+        Ok(unsafe { DataFrame::new_unchecked(height, columns) })
     }
 }
 

@@ -519,11 +519,20 @@ impl Series {
                 Ok(BinaryChunked::from_chunks(name, chunks).into_series())
             },
             ArrowDataType::Map(field, _keys_sorted) => {
+                // Renamed before the conversion, as the entry names may collide.
+                #[cfg(feature = "dtype-map")]
+                let is_map = DataType::from_arrow_dtype(dtype)?.is_map();
                 let struct_arrays = chunks
                     .iter()
                     .map(|arr| {
                         let arr = arr.as_any().downcast_ref::<MapArray>().unwrap();
-                        arr.field().clone()
+                        #[allow(unused_mut)]
+                        let mut entries = arr.field().clone();
+                        #[cfg(feature = "dtype-map")]
+                        if is_map {
+                            rename_map_entries(&mut entries);
+                        }
+                        entries
                     })
                     .collect::<Vec<_>>();
 
@@ -534,19 +543,6 @@ impl Series {
                 let map_dtype = MapDtype::from_positional_entries(&entries_dtype);
                 #[cfg(not(feature = "dtype-map"))]
                 let map_dtype: Option<std::convert::Infallible> = None;
-
-                #[cfg(feature = "dtype-map")]
-                let phys_struct_arrays: Vec<ArrayRef> = if map_dtype.is_some() {
-                    phys_struct_arrays
-                        .into_iter()
-                        .map(|mut entries| {
-                            rename_map_entries(&mut entries);
-                            entries
-                        })
-                        .collect()
-                } else {
-                    phys_struct_arrays
-                };
 
                 let storage_dtype = match &map_dtype {
                     #[cfg(feature = "dtype-map")]
