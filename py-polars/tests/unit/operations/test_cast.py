@@ -1239,3 +1239,72 @@ def test_int_cast_multi_chunk_and_slice() -> None:
     )
     assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
     assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [
+        (pl.List(pl.Int64), pl.Int64),
+        (pl.List(pl.Int64), pl.String),
+        (pl.List(pl.Int64), pl.Struct({"a": pl.Int64})),
+        (pl.Array(pl.Int64, 2), pl.Int64),
+        (pl.Int64, pl.List(pl.Int64)),
+        (pl.Date, pl.Array(pl.Date, 2)),
+        (pl.Date, pl.Struct({"a": pl.Date})),
+        (pl.Int64, pl.Struct({"a": pl.Int64, "b": pl.Int64})),
+        (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
+        (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
+        (pl.Struct({"a": pl.List(pl.Int64)}), pl.Int64),
+    ],
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_impossible_dtypes_without_values(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType, strict: bool
+) -> None:
+    for s in [
+        pl.Series([], dtype=from_dtype),
+        pl.Series([None], dtype=from_dtype),
+    ]:
+        with pytest.raises(InvalidOperationError, match="not supported"):
+            s.cast(to_dtype, strict=strict)
+
+    q = pl.LazyFrame(schema={"a": from_dtype}).select(
+        pl.col("a").cast(to_dtype, strict=strict)
+    )
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        q.collect_schema()
+
+
+def test_cast_impossible_struct_field_without_values() -> None:
+    s = pl.Series([{"a": None}], dtype=pl.Struct({"a": pl.List(pl.Int64)}))
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        s.cast(pl.Struct({"a": pl.Int64}))
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [
+        (pl.Boolean, pl.Date),
+        (pl.Binary, pl.List(pl.UInt8)),
+        (pl.Int64, pl.Struct({"a": pl.Int64})),
+        (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
+        (
+            pl.Struct({"a": pl.Int64, "b": pl.List(pl.Int64)}),
+            pl.Struct({"a": pl.Int64}),
+        ),
+        (pl.List(pl.Int64), pl.Array(pl.Int64, 2)),
+    ],
+)
+def test_cast_possible_dtypes_without_values(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType
+) -> None:
+    for s in [
+        pl.Series([], dtype=from_dtype),
+        pl.Series([None], dtype=from_dtype),
+    ]:
+        assert s.cast(to_dtype, strict=False).dtype == to_dtype
+
+    q = pl.LazyFrame(schema={"a": from_dtype}).select(
+        pl.col("a").cast(to_dtype, strict=False)
+    )
+    assert q.collect_schema() == {"a": to_dtype}

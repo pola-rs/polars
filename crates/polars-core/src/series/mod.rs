@@ -488,9 +488,10 @@ impl Series {
             Some(ref dtype) => dtype,
         };
 
-        // Always allow casting all nulls to other all nulls.
+        // Always allow casting all nulls to other all nulls, if the dtypes allow it.
         let len = slf.len();
         if slf.null_count() == len {
+            slf.dtype().ensure_can_cast_to(dtype)?;
             return Ok(Series::full_null(slf.name().clone(), len, dtype));
         }
 
