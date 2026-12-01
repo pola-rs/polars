@@ -693,6 +693,9 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
             _hive_partitions=hive_partitions,
             _deletion_files=deletion_files,
             _source_sizes=source_sizes,
+            # The table lists exact files. Expanding them would stat each one
+            # (forced async: a HEAD request) before partition pruning can skip it.
+            _expand_paths=False,
         ), version_key
 
     #
