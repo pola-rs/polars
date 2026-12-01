@@ -12729,3 +12729,29 @@ def test_scan_iceberg_equality_deletes_struct_field_selection(
     assert out["x"].to_list() == [10, 30]
     assert_frame_equal(query(pl.scan_iceberg(tbl).head(10**9)).collect(), out)
     assert 'single pass, keys: ["__polars_equality_key_1"]' in log
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_filter_in_reader(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    # Deleted rows hold a `v` that does not cast to an integer, and the greatest keys.
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["1", "bad", "3"]}))
+    tbl.append(pa.table({"k": [4, 5, 6], "v": ["4", "bad", "bad"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, 5, 6), [1])
+
+    q = pl.scan_iceberg(tbl)
+    live = pl.LazyFrame({"k": [1, 3, 4], "v": ["1", "3", "4"]})
+    for query in [
+        lambda q: q.filter(pl.col("k") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_in([2, 3])).select(pl.len()),
+        lambda q: q.filter((pl.col("v").cast(pl.Int64) > 3) | (pl.col("k") == 1)),
+        lambda q: q.sort("k", descending=True).head(2),
+        lambda q: q.filter(pl.col("k") >= 4).head(1),
+    ]:
+        expect = query(live).collect()
+        assert_frame_equal(query(q).collect(), expect, check_row_order=False)
+        assert_frame_equal(
+            query(q.head(10**9)).collect(), expect, check_row_order=False
+        )

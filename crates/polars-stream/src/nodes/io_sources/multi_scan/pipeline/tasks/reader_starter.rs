@@ -523,6 +523,10 @@ async fn start_reader_impl(
 
     let mut extra_ops_post = extra_ops_this_file;
 
+    // A simple predicate also runs in the reader of a file with a probe, before the probe.
+    let keep_predicate_in_post =
+        equality_probe.is_some() && extra_ops_post.predicate.as_ref().is_some_and(|p| !p.simple);
+
     let (
         mut projection_to_reader,
         projection_to_post,
@@ -534,7 +538,7 @@ async fn start_reader_impl(
         file_projection: file_projection.clone(),
         reader_capabilities,
         external_filter_mask: external_filter_mask.clone(),
-        keep_predicate_in_post: equality_probe.is_some(),
+        keep_predicate_in_post,
         extra_ops_post: &mut extra_ops_post,
     }
     .push_operations();
@@ -556,6 +560,10 @@ async fn start_reader_impl(
         && predicate.is_some()
         && let Some(narrow) = output_schema_after_predicate.as_ref()
     {
+        let narrow = narrow.clone();
+        // The probe runs after the reader, on the key columns.
+        let probe_keys = equality_probe.as_ref().map_or(&[][..], |p| p.key_names());
+
         // The path name is still needed below for the predicate's external constants.
         drop_columns_after_predicate = final_output_schema
             .iter_names()
@@ -564,23 +572,36 @@ async fn start_reader_impl(
                 *idx != extra_ops_post.row_index_col_idx
                     && *idx != extra_ops_post.file_path_col_idx
                     && !narrow.contains(name)
+                    && !probe_keys.contains(name)
             })
             .map(|(_, name)| name.clone())
+            .collect();
+
+        // Key columns outside `narrow` are appended, and dropped after the probe.
+        let post_schema: Schema = narrow
+            .iter()
+            .chain(
+                final_output_schema
+                    .iter()
+                    .filter(|(name, _)| !narrow.contains(name) && probe_keys.contains(name)),
+            )
+            .map(|(name, dtype)| (name.clone(), dtype.clone()))
             .collect();
 
         // A synthetic column may be absent from either schema.
         extra_ops_post.row_index_col_idx = remap_col_idx(
             &final_output_schema,
-            narrow,
+            &post_schema,
             extra_ops_post.row_index_col_idx,
         );
         extra_ops_post.file_path_col_idx = remap_col_idx(
             &final_output_schema,
-            narrow,
+            &post_schema,
             extra_ops_post.file_path_col_idx,
         );
 
-        final_output_schema = output_schema_after_predicate.take().unwrap();
+        output_schema_after_predicate = (post_schema.len() > narrow.len()).then_some(narrow);
+        final_output_schema = Arc::new(post_schema);
     }
 
     // Key columns read for the probe only are dropped after the predicate.

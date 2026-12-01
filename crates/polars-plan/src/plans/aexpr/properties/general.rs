@@ -247,6 +247,58 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
+/// Whether `node` only uses column references, literals, comparisons, `&`, `|`, `~`, null checks,
+/// `is_in` and `is_between` over literals, and dynamic predicates over such inputs. These raise on
+/// no value.
+pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    property_rec(node, expr_arena, |stack, ae, expr_arena| {
+        use IRBooleanFunction as B;
+        use Operator as O;
+
+        match ae {
+            AExpr::Column(_) | AExpr::Literal(_) => true,
+            AExpr::BinaryExpr { left, op, right } => {
+                stack.extend([*right, *left]);
+                matches!(
+                    op,
+                    O::Eq
+                        | O::NotEq
+                        | O::Lt
+                        | O::LtEq
+                        | O::Gt
+                        | O::GtEq
+                        | O::EqValidity
+                        | O::And
+                        | O::Or
+                )
+            },
+            AExpr::Function {
+                input, function, ..
+            } => {
+                let literal_args = || {
+                    input[1..]
+                        .iter()
+                        .all(|e| matches!(expr_arena.get(e.node()), AExpr::Literal(_)))
+                };
+                let simple = match function {
+                    IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
+                    | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
+                    #[cfg(feature = "is_in")]
+                    IRFunctionExpr::Boolean(B::IsIn { .. }) => literal_args(),
+                    #[cfg(feature = "is_between")]
+                    IRFunctionExpr::Boolean(B::IsBetween { .. }) => literal_args(),
+                    _ => false,
+                };
+                if simple {
+                    stack.push(input[0].node());
+                }
+                simple
+            },
+            _ => false,
+        }
+    })
+}
+
 /// Whether `ae` yields an input-independent scalar when all its inputs do.
 pub(super) fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
     match ae {
