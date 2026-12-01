@@ -12692,3 +12692,40 @@ def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -
             query(q.head(10**9)).collect(),
             check_row_order=False,
         )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_struct_field_selection(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(
+                2,
+                "s",
+                StructType(
+                    NestedField(3, "x", LongType()), NestedField(4, "y", StringType())
+                ),
+            ),
+        ),
+    )
+    tbl.append(
+        pa.table({"k": [1, 2, 3], "s": [{"x": x, "y": str(x)} for x in [10, 20, 30]]})
+    )
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Reads `x` of `s`, and the key for the probe only.
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.select(pl.col("s").struct.field("x"))
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = query(pl.scan_iceberg(tbl)).collect()
+    log = capfd.readouterr().err
+    assert out["x"].to_list() == [10, 30]
+    assert_frame_equal(query(pl.scan_iceberg(tbl).head(10**9)).collect(), out)
+    assert 'single pass, keys: ["__polars_equality_key_1"]' in log
