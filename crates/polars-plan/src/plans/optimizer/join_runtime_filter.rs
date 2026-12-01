@@ -57,8 +57,8 @@ use crate::plans::options::{MAX_BUILD_PROBE_DISTINCT_RATIO, RuntimeFilter};
 use crate::plans::schema::join_right_output_names;
 use crate::plans::stats::{StatsCache, node_stats_with_cache, sliced};
 use crate::plans::{
-    AExpr, ExprIR, IR, JoinOptionsIR, JoinTypeOptionsIR, NodeStats, Operator, into_column,
-    is_inherently_nondeterministic,
+    AExpr, ExprIR, FunctionIR, IR, JoinOptionsIR, JoinTypeOptionsIR, NodeStats, Operator,
+    into_column, is_inherently_nondeterministic,
 };
 use crate::prelude::{JoinType, MaintainOrderJoin};
 use crate::utils::has_aexpr;
