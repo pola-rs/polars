@@ -10,8 +10,9 @@ pub enum RowEncodingOutput {
     AlwaysBinary,
     /// Bit-packed rows when every column is a flat fixed-width type and they fit in 128 bits:
     /// a boolean for at most 1 bit, else the smallest unsigned integer that fits.
-    /// A single binary or string column without context that is unordered or ascending with
-    /// nulls first is returned as is, so these rows may contain nulls. Otherwise `LargeBinary`.
+    /// A single binary or string column without context that is not hash-only and is unordered
+    /// or ascending with nulls first is returned as is, so these rows may contain nulls.
+    /// Otherwise `LargeBinary`.
     Optimal,
 }
 
@@ -138,7 +139,10 @@ fn pass_through_dtype(fields: &[RowEncodingField]) -> Option<ArrowDataType> {
         || !field
             .opt
             .intersects(RowEncodingOptions::DESCENDING | RowEncodingOptions::NULLS_LAST);
-    if field.ctx.is_some() || !ascending_nulls_first {
+    if field.ctx.is_some()
+        || !ascending_nulls_first
+        || field.opt.contains(RowEncodingOptions::HASH_ONLY)
+    {
         return None;
     }
     match field.dtype {
@@ -162,8 +166,11 @@ fn packed_kind(field: &RowEncodingField) -> Option<(PackedKind, u32)> {
                 Some((PackedKind::Decimal, num_bits as u32 + 1))
             };
         },
-        // Lexically ordered categoricals are encoded as strings.
-        Some(RowEncodingContext::Categorical(ctx)) if ctx.is_enum || !field.opt.is_ordered() => {},
+        // Lexically ordered categoricals are encoded as strings, hash-only ones as hashes.
+        Some(RowEncodingContext::Categorical(ctx))
+            if ctx.is_enum
+                || !(field.opt.is_ordered()
+                    || field.opt.contains(RowEncodingOptions::HASH_ONLY)) => {},
         Some(_) => return None,
     }
     match &field.dtype {

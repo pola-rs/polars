@@ -1,5 +1,5 @@
 use super::*;
-use crate::prelude::row_encode::{_get_rows_encoded_ca_unordered, encode_rows_unordered};
+use crate::prelude::row_encode::{encode_rows_for_hashing, encode_rows_unordered};
 use crate::prelude::*;
 
 impl private::PrivateSeries for SeriesWrap<ListChunked> {
@@ -24,8 +24,7 @@ impl private::PrivateSeries for SeriesWrap<ListChunked> {
         build_hasher: PlSeedableRandomStateQuality,
         buf: &mut Vec<u64>,
     ) -> PolarsResult<()> {
-        _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
-            .vec_hash(build_hasher, buf)
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?.vec_hash(build_hasher, buf)
     }
 
     fn vec_hash_combine(
@@ -33,7 +32,7 @@ impl private::PrivateSeries for SeriesWrap<ListChunked> {
         build_hasher: PlSeedableRandomStateQuality,
         hashes: &mut [u64],
     ) -> PolarsResult<()> {
-        _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?
             .vec_hash_combine(build_hasher, hashes)
     }
 

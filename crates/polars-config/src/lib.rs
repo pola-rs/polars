@@ -823,7 +823,9 @@ impl Config {
 
     /// Whether a parquet scan, besides its per-column totals, keeps the min, max, null count and
     /// sizes that each sampled row group records. Planners use these to estimate how a column's
-    /// values are distributed across the files, e.g. how many rows a filter keeps.
+    /// values are distributed across the files, e.g. how many rows a filter keeps. With this set,
+    /// a scan that reads the footers of its heavy sources, to split them by row group, also reads
+    /// a sample of the other footers.
     #[inline(always)]
     pub fn scan_chunk_statistics(&self) -> bool {
         self.scan_chunk_statistics.load(Ordering::Relaxed)
@@ -1070,7 +1072,7 @@ pub fn get_oomkill_threshold_bytes() -> u64 {
 }
 
 /// `POLARS_OOC_DIRTY_LIMIT_FRACTION` times the total memory: the allocator frees
-/// unused pages before the tracked memory plus those pages would exceed it.
+/// unused pages before the memory it holds would exceed it.
 #[inline(always)]
 pub fn get_ooc_dirty_limit_bytes() -> u64 {
     OOC_DIRTY_LIMIT_BYTES_ATOMIC.load(Ordering::Relaxed)
