@@ -16,6 +16,27 @@ use crate::prelude::any_value::arr_to_any_value;
 use crate::prelude::*;
 use crate::utils::any_values_to_supertype;
 
+/// How values that do not match the target dtype are converted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    /// They raise.
+    Strict,
+    /// They convert as with `NonStrict`, but raise where they would become null.
+    Checked,
+    /// They convert, or become null.
+    NonStrict,
+}
+
+impl From<bool> for Strictness {
+    fn from(strict: bool) -> Self {
+        if strict {
+            Self::Strict
+        } else {
+            Self::NonStrict
+        }
+    }
+}
+
 impl<'a, T: AsRef<[AnyValue<'a>]>> NamedFrom<T, [AnyValue<'a>]> for Series {
     /// Construct a new [`Series`] from a collection of [`AnyValue`].
     ///
@@ -86,7 +107,7 @@ impl Series {
                 },
                 #[cfg(feature = "dtype-struct")]
                 DataType::Struct(_) => {
-                    return any_values_to_struct(values, None, strict)
+                    return any_values_to_struct(values, None, strict.into())
                         .with_context(|| format!("while constructing Series '{name}'"))
                         .map(|s| s.with_name(name));
                 },
@@ -107,7 +128,7 @@ impl Series {
 
         // (the strict dtype is that of the first non-null value, so finer top-level time units
         // are found while building; the non-strict supertype already has the finest units)
-        Self::from_any_values_and_dtype_unnamed(values, &dtype, strict, strict)
+        Self::from_any_values_and_dtype_unnamed(values, &dtype, strict.into(), strict)
             .with_context(|| format!("while constructing Series '{name}'"))
             .map(|s| s.with_name(name))
     }
@@ -123,7 +144,25 @@ impl Series {
         dtype: &DataType,
         strict: bool,
     ) -> PolarsResult<Self> {
-        Self::from_any_values_and_dtype_unnamed(values, dtype, strict, false)
+        Self::from_any_values_and_dtype_with(name, values, dtype, strict.into())
+    }
+
+    /// Construct a new [`Series`] with the given `dtype` from a slice of AnyValues, converting
+    /// them as with `strict = false`, but raising where a non-null value would become null.
+    pub(crate) fn from_any_values_and_dtype_checked(
+        values: &[AnyValue],
+        dtype: &DataType,
+    ) -> PolarsResult<Self> {
+        Self::from_any_values_and_dtype_unnamed(values, dtype, Strictness::Checked, false)
+    }
+
+    fn from_any_values_and_dtype_with(
+        name: PlSmallStr,
+        values: &[AnyValue],
+        dtype: &DataType,
+        mode: Strictness,
+    ) -> PolarsResult<Self> {
+        Self::from_any_values_and_dtype_unnamed(values, dtype, mode, false)
             .with_context(|| format!("while constructing Series '{name}'"))
             .map(|s| s.with_name(name))
     }
@@ -132,12 +171,17 @@ impl Series {
     fn from_any_values_and_dtype_unnamed(
         values: &[AnyValue],
         dtype: &DataType,
-        strict: bool,
+        mode: Strictness,
         infer_time_units: bool,
     ) -> PolarsResult<Self> {
         if values.is_empty() {
             return Ok(Self::new_empty(PlSmallStr::EMPTY, dtype));
         }
+        if mode == Strictness::Checked && !dtype.is_nested() {
+            let n_null = values.iter().filter(|av| av.is_null()).count();
+            return any_values_to_leaf_checked(values, dtype, n_null);
+        }
+        let strict = mode != Strictness::NonStrict;
 
         Ok(match dtype {
             #[cfg(feature = "dtype-i8")]
@@ -210,7 +254,7 @@ impl Series {
             },
             #[cfg(feature = "dtype-extension")]
             DataType::Extension(typ, storage) => {
-                Series::from_any_values_and_dtype_unnamed(values, storage, strict, false)?
+                Series::from_any_values_and_dtype_unnamed(values, storage, mode, false)?
                     .into_extension(typ.clone())
             },
             DataType::List(inner) => any_values_to_list(values, inner, strict)?.into_series(),
@@ -219,7 +263,7 @@ impl Series {
                 .into_series()
                 .cast(&DataType::Array(inner.clone(), *size))?,
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => any_values_to_struct(values, Some(fields), strict)?,
+            DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
@@ -231,6 +275,27 @@ impl Series {
             },
         })
     }
+}
+
+/// Converts non-nested `values` (`n_null` of them null) non-strictly, raising for a non-null
+/// value that became null.
+fn any_values_to_leaf_checked(
+    values: &[AnyValue],
+    dtype: &DataType,
+    n_null: usize,
+) -> PolarsResult<Series> {
+    let out =
+        Series::from_any_values_and_dtype_unnamed(values, dtype, Strictness::NonStrict, false)?;
+    if out.null_count() != n_null {
+        let nulled = values
+            .iter()
+            .zip(out.is_null().iter())
+            .find(|(av, is_null)| *is_null == Some(true) && !av.is_null());
+        if let Some((av, _)) = nulled {
+            return Err(invalid_value_error(dtype, av));
+        }
+    }
+    Ok(out)
 }
 
 fn any_values_to_primitive_nonstrict<T: PolarsNumericType>(values: &[AnyValue]) -> ChunkedArray<T> {
@@ -1046,8 +1111,9 @@ impl<'a> StructFieldResolver<'a> {
 fn any_values_to_struct(
     values: &[AnyValue],
     fields: Option<&[Field]>,
-    strict: bool,
+    mode: Strictness,
 ) -> PolarsResult<Series> {
+    let strict = mode != Strictness::NonStrict;
     let mut field_resolver = StructFieldResolver::new(fields);
     let av_field_order_ids: Vec<usize> = values
         .iter()
@@ -1085,41 +1151,40 @@ fn any_values_to_struct(
     let mut field_avs = Vec::with_capacity(values.len());
     for (i, field) in fields.iter().enumerate() {
         field_avs.clear();
+        let mut n_null = 0;
 
         for (av, &field_order_id) in values.iter().zip(&av_field_order_ids) {
             let position = field_positions[field_order_id * n_fields + i];
-            match av {
+            let field_av = match av {
                 AnyValue::StructOwned(payload) => {
                     let av_values = &payload.0;
-                    field_avs.push(position.map_or(AnyValue::Null, |j| av_values[j].as_borrowed()));
+                    position.map_or(AnyValue::Null, |j| av_values[j].as_borrowed())
                 },
-                AnyValue::Struct(idx, arr, av_fields) => {
-                    field_avs.push(position.map_or(AnyValue::Null, |j| {
-                        // SAFETY: `idx` and `j` are in bounds; `av_fields[j]` describes this child.
-                        unsafe { arr_to_any_value(&*arr.values()[j], *idx, av_fields[j].dtype()) }
-                    }));
-                },
-                AnyValue::List(s) if s.len() == n_fields => {
-                    let av = unsafe { s.get_unchecked(i) };
-                    field_avs.push(av);
-                },
+                AnyValue::Struct(idx, arr, av_fields) => position.map_or(AnyValue::Null, |j| {
+                    // SAFETY: `idx` and `j` are in bounds; `av_fields[j]` describes this child.
+                    unsafe { arr_to_any_value(&*arr.values()[j], *idx, av_fields[j].dtype()) }
+                }),
+                AnyValue::List(s) if s.len() == n_fields => unsafe { s.get_unchecked(i) },
                 #[cfg(feature = "dtype-array")]
-                AnyValue::Array(s, _) if s.len() == n_fields => {
-                    let av = unsafe { s.get_unchecked(i) };
-                    field_avs.push(av);
-                },
-                _ => field_avs.push(AnyValue::Null),
-            }
+                AnyValue::Array(s, _) if s.len() == n_fields => unsafe { s.get_unchecked(i) },
+                _ => AnyValue::Null,
+            };
+            n_null += field_av.is_null() as usize;
+            field_avs.push(field_av);
         }
         // If the inferred dtype is null, we let auto inference work.
         let s = if matches!(field.dtype, DataType::Null) {
-            Series::from_any_values(field.name().clone(), &field_avs, strict)?
+            Series::from_any_values(field.name().clone(), &field_avs, mode == Strictness::Strict)?
+        } else if mode == Strictness::Checked && !field.dtype.is_nested() {
+            any_values_to_leaf_checked(&field_avs, &field.dtype, n_null)
+                .with_context(|| format!("while constructing Series '{}'", field.name()))?
+                .with_name(field.name().clone())
         } else {
-            Series::from_any_values_and_dtype(
+            Series::from_any_values_and_dtype_with(
                 field.name().clone(),
                 &field_avs,
                 &field.dtype,
-                strict,
+                mode,
             )?
         };
         series_fields.push(s)

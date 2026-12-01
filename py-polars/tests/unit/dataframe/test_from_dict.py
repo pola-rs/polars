@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, SchemaError
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -331,11 +331,63 @@ def test_from_dicts_nested_cast_across_batches() -> None:
     }
     rows: list[dict[str, Any]] = [{"items": None, "details": None}] * 1024
     rows += [{"items": ["1", "bad"], "details": {"value": 1}}] * 1025
-    result = pl.from_dicts(rows, schema=schema)
+    result = pl.from_dicts(rows, schema=schema, strict=False)
     assert result.schema == schema
     assert result.row(1023) == (None, None)
     for i in (1024, -1):
         assert result.row(i) == ([1, None], {"value": 1, "label": None})
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "nonstrict"),
+    [
+        (pl.List(pl.Int64), ["x"], [None]),
+        (pl.List(pl.Int8), [1, 1000], [1, None]),
+        (pl.List(pl.Int64), 1, None),
+        (pl.Array(pl.Int64, 2), ["x", "y"], [None, None]),
+        (pl.Array(pl.Int8, 2), [1, 1000], [1, None]),
+        (pl.Struct({"x": pl.Int64}), {"x": "a"}, {"x": None}),
+        (pl.Struct({"x": pl.Int8}), {"x": 1000}, {"x": None}),
+        (pl.Struct({"x": pl.List(pl.Int8)}), {"x": [1000]}, {"x": [None]}),
+        (
+            pl.Struct({"x": pl.Struct({"y": pl.Int8})}),
+            {"x": {"y": 1000}},
+            {"x": {"y": None}},
+        ),
+    ],
+)
+@pytest.mark.parametrize("n_valid", [0, 1024])
+def test_from_rows_strict_nested(
+    dtype: PolarsDataType, value: Any, nonstrict: Any, n_valid: int
+) -> None:
+    schema = {"a": dtype}
+    dicts: list[dict[str, Any]] = [{"a": None}] * n_valid + [{"a": value}]
+    rows = [(None,)] * n_valid + [(value,)]
+    with pytest.raises(SchemaError, match="unexpected value"):
+        pl.from_dicts(dicts, schema=schema)
+    with pytest.raises(SchemaError, match="unexpected value"):
+        pl.DataFrame(rows, schema=schema, orient="row")
+    with pytest.raises(SchemaError, match="unexpected value"):
+        pl.from_records(rows, schema=schema, orient="row")
+
+    expected = pl.DataFrame(
+        {"a": [None] * n_valid + [nonstrict]}, schema=schema, strict=False
+    )
+    assert_frame_equal(pl.from_dicts(dicts, schema=schema, strict=False), expected)
+    assert_frame_equal(
+        pl.DataFrame(rows, schema=schema, orient="row", strict=False), expected
+    )
+
+
+def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
+    rows: list[dict[str, Any]] = [{"a": {"x": 1}}, {"a": {"x": 1.5}}]
+    expected = pl.DataFrame({"a": [{"x": 1.0}, {"x": 1.5}]})
+    assert_frame_equal(pl.from_dicts(rows), expected)
+
+    schema = {"a": pl.Struct({"x": pl.Float16, "y": pl.Int64})}
+    result = pl.from_dicts([{"a": {"x": 1.5}}], schema=schema)
+    expected = pl.DataFrame({"a": [{"x": 1.5, "y": None}]}, schema=schema)
+    assert_frame_equal(result, expected)
 
 
 @pytest.mark.parametrize(
