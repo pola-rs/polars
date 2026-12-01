@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -11,6 +11,9 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from polars._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 KEY_DTYPES = ["int", "float", "str", "bool"]
@@ -21,7 +24,7 @@ def make_keys(
 ) -> pl.Series:
     """Random values of the given kind, to be used as key values."""
     if kind == "bool":
-        values: list[object] = [None, False, True][:num_groups]
+        values: list[Any] = [None, False, True][:num_groups]
     elif kind == "int":
         values = [None, *range(num_groups)]
     elif kind == "float":
@@ -216,7 +219,7 @@ def test_sorted_group_by_nulls_last_groups_not_split(
 ) -> None:
     for morsel_size in (2, 3, 5, 7):
         plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", str(morsel_size))
-        keys = [i // 3 for i in range(30)]
+        keys: list[int | None] = [i // 3 for i in range(30)]
         keys = keys[::-1] if descending else keys
         keys = [*keys, *[None] * 7] if nulls_last else [*[None] * 7, *keys]
         df = pl.DataFrame({"k": keys, "v": range(len(keys))})
@@ -475,7 +478,7 @@ def test_sorted_group_by_item(plmonkeypatch: PlMonkeyPatch) -> None:
 LAST_RUN_LENGTHS = [1, 1023, 1024, 1025, 5000, 5120, 5121]
 
 
-def _runs_vs_memory(keys: list[object], dtype: pl.DataType | None = None) -> None:
+def _runs_vs_memory(keys: Sequence[Any], dtype: pl.DataType | None = None) -> None:
     n = len(keys)
     df = pl.DataFrame({"k": pl.Series(keys, dtype=dtype), "v": range(n)})
     q = (
@@ -518,8 +521,8 @@ def test_sorted_group_by_float_key_nan_and_signed_zero(
     nan = float("nan")
     zeros = [0.0 if i % 3 else -0.0 for i in range(last)]
     # Ascending, nulls first, NaN last; the last run is NaN, then mixed zeros.
-    _runs_vs_memory([None] * 4 + [-1.5] * 7 + zeros + [nan] * last)
-    _runs_vs_memory([None] * 4 + [-1.5] * 7 + [nan] * 5 + zeros)
+    _runs_vs_memory([*[None] * 4, *[-1.5] * 7, *zeros, *[nan] * last])
+    _runs_vs_memory([*[None] * 4, *[-1.5] * 7, *[nan] * 5, *zeros])
     _runs_vs_memory([None, None, -1.5, -0.0, 0.0, 0.0, -0.0, nan, nan])
 
 
@@ -586,7 +589,7 @@ GALLOP_RUNS = [300, 129, 500, 1, 700, 200]
 
 
 def _gallop_frame(
-    a_values: list[object], a_dtype: pl.DataType, **extra: list[object]
+    a_values: Sequence[Any], a_dtype: PolarsDataType, **extra: list[Any]
 ) -> pl.DataFrame:
     """One run of `GALLOP_RUNS` rows per value of `a_values`; key `b` per two runs."""
     a_runs = [a_values[i % len(a_values)] for i in range(len(GALLOP_RUNS))]
@@ -604,7 +607,7 @@ def _gallop_frame(
 
 def _check_against_hash(
     df: pl.DataFrame,
-    keys: list[str | pl.Expr],
+    keys: Sequence[str | pl.Expr],
     hint: list[str],
     *,
     exact_label: bool = True,
@@ -701,11 +704,12 @@ def test_sorted_group_by_literal_in_multi_key(plmonkeypatch: PlMonkeyPatch) -> N
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     df = _gallop_frame([1, 2, 3, 4, 5, 6], pl.Int64)
     # A literal as the last key.
-    for keys in (
+    all_keys: tuple[list[str | pl.Expr], ...] = (
         ["a", "b", pl.lit("x").alias("c")],
         ["b", "a", pl.lit(1, dtype=pl.Int64).alias("c")],
         ["a", "b", pl.lit(None, dtype=pl.Int64).alias("c")],
-    ):
+    )
+    for keys in all_keys:
         hint = [k for k in keys if isinstance(k, str)]
         _check_against_hash(df, keys, hint)
 

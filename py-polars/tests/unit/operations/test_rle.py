@@ -50,16 +50,15 @@ def _struct_cases() -> dict[str, tuple[pl.Series, list[int]]]:
         names=["a", "b"],
         mask=mask,
     )
+    outer = pl.from_arrow(arr, schema=None)  # type: ignore[arg-type]
+    assert isinstance(outer, pl.Series)
     return {
         "null_field_vs_outer_null": (pl.Series([{"a": None}, None]), [1, 1]),
         "outer_nulls": (
             pl.Series([None, None, {"a": 1}, {"a": 1}, None]),
             [2, 2, 1],
         ),
-        "outer_null_over_fields": (
-            pl.from_arrow(arr, schema=None),  # type: ignore[arg-type]
-            [1, 2, 1, 1, 1],
-        ),
+        "outer_null_over_fields": (outer, [1, 2, 1, 1, 1]),
         "no_fields": (pl.Series([None, None, None]).cast(pl.Struct([])), [3]),
         "plain": (pl.Series([{"a": 1}, {"a": 1}, {"a": 2}]), [2, 1]),
     }
