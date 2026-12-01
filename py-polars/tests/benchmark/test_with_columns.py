@@ -3,40 +3,28 @@ from time import perf_counter
 import pytest
 
 import polars as pl
-import polars.selectors as cs
+
+
+def _with_columns_time(num_columns: int, repeats: int = 3) -> float:
+    df1 = pl.DataFrame({f"col_{i}": [0] for i in range(num_columns)})
+    df2 = pl.DataFrame({f"feature_{i}": [0] for i in range(num_columns)})
+
+    best = float("inf")
+    for _ in range(repeats):
+        t = perf_counter()
+        df1.with_columns(df2)
+        best = min(best, perf_counter() - t)
+    return best
 
 
 @pytest.mark.slow
 def test_with_columns_quadratic_19503() -> None:
-    num_columns = 10_000
-    data1 = {f"col_{i}": [0] for i in range(num_columns)}
-    df1 = pl.DataFrame(data1)
+    # Scaling the number of columns by `k` multiplies the runtime by about `k`
+    # if `with_columns` is linear and by about `k**2` if it is quadratic. The
+    # threshold `k**1.5` leaves a margin of `k**0.5` on both sides.
+    small, k = 1_000, 32
+    _with_columns_time(small)  # Warm-up.
+    ratio = _with_columns_time(small * k) / _with_columns_time(small)
 
-    data2 = {f"feature_{i}": [0] for i in range(num_columns)}
-    df2 = pl.DataFrame(data2)
-
-    times = []  # [slow, fast]
-
-    class _:
-        rhs = df2
-        t = perf_counter()
-        df1.with_columns(rhs)
-        times.append(perf_counter() - t)
-
-    class _:  # type: ignore[no-redef]
-        rhs = df2.select(cs.by_index(range(num_columns // 1_000)))
-        t = perf_counter()
-        df1.with_columns(rhs)
-        times.append(perf_counter() - t)
-
-    ratio = times[0] / times[1]
-
-    # Assert the relative rather than exact runtime to avoid flakiness in CI
-    # We pick a threshold just low enough to pass CI without any false
-    # negatives.
-    #                    1.12.0 | 1.14.0
-    #   M3 Pro 11-core |   200x |    20x
-    #  EC2 c7i.4xlarge |   150x |    13x
-    # GitHub CI runner |        |    50x
-    if ratio > 200:
+    if ratio > k**1.5:
         raise AssertionError(ratio)

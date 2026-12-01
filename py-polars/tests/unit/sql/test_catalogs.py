@@ -32,6 +32,8 @@ from tests.unit.io.conftest import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tests.conftest import PlMonkeyPatch
 
 # No test leaves a catalog resolver installed for the next one.
@@ -3345,10 +3347,12 @@ def test_delete_after_partition_change(
     old_spec_id = lake.load_table(("tpch", "ev")).spec().spec_id
     sink_transaction = sink._sink_transaction
 
-    def changed_meanwhile(table: Any, sink_uuid: str, spec_id: int | None) -> Any:
+    def changed_meanwhile(
+        table: Any, sink_uuid: str, spec_id: int | None, **kwargs: Any
+    ) -> Any:
         # another writer changes the spec after the DELETE planned its commit
         lake_ctx(lake).execute("ALTER TABLE ev SET PARTITIONED BY (id)")
-        return sink_transaction(table, sink_uuid, spec_id)
+        return sink_transaction(table, sink_uuid, spec_id, **kwargs)
 
     monkeypatch.setattr(sink, "_sink_transaction", changed_meanwhile)
     with pytest.raises(ValidationException, match="partition spec changed"):
@@ -4175,6 +4179,64 @@ def test_insert_catalog_table_concurrent(tmp_path: Path) -> None:
     assert len(table_rows(lake, "tpch", "lineitem")) == 5
     written = set(Path(tmp_path).rglob("*.parquet")) - files
     assert len(written) == 1  # the other writer's file only
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    # A sink commit, and a commit that replaces a file.
+    "statement",
+    ["INSERT INTO lineitem VALUES (9, 'x')", "DELETE FROM lineitem WHERE k = {}"],
+)
+def test_catalog_commit_keeps_ref_retention_31165(
+    tmp_path: Path, statement: str
+) -> None:
+    import pyarrow as pa
+
+    class Catalog(CountingCatalog):  # type: ignore[misc]
+        race: Callable[[], None] | None = None
+
+        def commit_table(self, table: Any, requirements: Any, updates: Any) -> Any:
+            if (race := self.race) is not None:
+                self.race = None
+                race()
+            return super().commit_table(table, requirements, updates)
+
+    lake = Catalog(
+        "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
+    )
+    lake.create_namespace(("tpch",))
+    table = lake.create_table(("tpch", "lineitem"), schema=LINEITEM.to_arrow().schema)
+    pl.DataFrame({"k": [1, 2, 3], "v": ["a", "b", "c"]}).write_iceberg(table, "append")
+
+    def retain(days: int, snapshots: int) -> None:
+        table = lake.load_table(("tpch", "lineitem"))
+        table.manage_snapshots().create_branch(
+            table.metadata.current_snapshot_id,
+            "main",
+            max_ref_age_ms=2 * days * DAY_MS,
+            max_snapshot_age_ms=days * DAY_MS,
+            min_snapshots_to_keep=snapshots,
+        ).commit()
+
+    retain(1, 5)
+    ctx = lake_ctx(lake)
+    ctx.execute(statement.format(1))
+    assert ref_state(lake, "tpch", "lineitem")["main"][2:] == (2 * DAY_MS, DAY_MS, 5)
+
+    # A retry keeps the retention of the refreshed ref.
+    def race() -> None:
+        other = lake.load_table(("tpch", "lineitem"))
+        other.append(pa.table({"k": [8], "v": ["y"]}, schema=other.schema().as_arrow()))
+        retain(2, 7)
+
+    lake.race = race
+    ctx.execute(statement.format(2))
+    assert lake.race is None
+    assert ref_state(lake, "tpch", "lineitem")["main"][2:] == (
+        4 * DAY_MS,
+        2 * DAY_MS,
+        7,
+    )
 
 
 @pytest.mark.write_disk
@@ -6876,13 +6938,14 @@ def test_register_catalog_by_name_statement_query_resolves_by_name(
     set_iceberg_catalog_resolver(resolver)
     ctx = pl.SQLContext().register_catalog("lake", default_namespace="tpch")
 
-    ctx.execute("INSERT INTO lake.lineitem SELECT k + 10, v FROM lake.lineitem")
+    ctx.execute("INSERT INTO lake.lineitem SELECT k + 10, 'o' FROM lake.orders")
 
     assert table_rows(lake, "tpch", "lineitem") == [
         (1, "a"),
         (2, "b"),
-        (11, "a"),
-        (12, "b"),
+        (11, "o"),
+        (12, "o"),
+        (13, "o"),
     ]
     # once for the statement's table, once for the table its query reads
     assert names == ["lake", "lake"]
@@ -7118,6 +7181,531 @@ def test_catalog_time_travel_in_statements(
     )
     assert merged.item() == "MERGE INTO lake.tpch.hist"
     assert sorted(ctx.execute("SELECT k FROM hist", eager=True)["k"]) == [0, 1, 2, 10]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("mode", ["pyiceberg", "default", "pyiceberg-reader", "plugin"])
+def test_catalog_time_travel_branch_schema(
+    lake: CountingCatalog, plmonkeypatch: PlMonkeyPatch, mode: str
+) -> None:
+    if mode in ("default", "plugin"):
+        pytest.importorskip("polars_iceberg")
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER", raising=False)
+    if mode in ("pyiceberg", "plugin"):
+        plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", mode)
+    elif mode == "pyiceberg-reader":
+        plmonkeypatch.setenv("POLARS_ICEBERG_READER_OVERRIDE", "pyiceberg")
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE t (k INT, gone INT, s VARCHAR)")
+    # Dictionary strings, which PyArrow reads back as such.
+    rows = pl.DataFrame(
+        {"k": [1, 2], "gone": [10, 20], "s": ["a", "b"]},
+        schema={"k": pl.Int32, "gone": pl.Int32, "s": pl.Categorical},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        lake.load_table(("tpch", "t")).append(rows.to_arrow())
+    for statement in [
+        "ALTER TABLE t CREATE TAG v1",
+        "ALTER TABLE t CREATE BRANCH b1",
+        "INSERT INTO t VALUES (3, 30, 'c')",
+        # Schema changes add no snapshot: the heads of `b1` and `main` keep `k`.
+        "ALTER TABLE t RENAME COLUMN k TO key",
+        "ALTER TABLE t DROP COLUMN gone",
+        "ALTER TABLE t ADD COLUMN note VARCHAR",
+    ]:
+        ctx.execute(statement)
+    head = lake.load_table(("tpch", "t")).snapshot_by_name("b1")
+    assert head is not None
+
+    # A tag or a snapshot id reads with its snapshot's schema.
+    old = pl.DataFrame(
+        {"k": [1, 2], "gone": [10, 20], "s": ["a", "b"]},
+        schema_overrides={"k": pl.Int32, "gone": pl.Int32},
+    )
+    for version in ["'v1'", head.snapshot_id]:
+        query = f"SELECT * FROM t FOR VERSION AS OF {version} ORDER BY k"
+        assert_frame_equal(ctx.execute(query, eager=True), old)
+
+    # A branch reads with the table's schema, as `main` does.
+    query = "SELECT * FROM t FOR VERSION AS OF '{}' WHERE key > 1 ORDER BY key"
+    branches = {"b1": ([2], ["b"]), "main": ([2, 3], ["b", "c"])}
+    if mode == "plugin":
+        # The plugin reads a snapshot with its own schema: only `main`'s is current.
+        with pytest.raises(NotImplementedError, match="another schema than its head"):
+            ctx.execute(query.format("b1"), eager=True)
+        del branches["b1"]
+    for branch, (keys, values) in branches.items():
+        new = pl.DataFrame(
+            {"key": keys, "s": values, "note": None},
+            schema={"key": pl.Int32, "s": pl.String, "note": pl.String},
+        )
+        lf = ctx.execute(query.format(branch))
+        assert_frame_equal(lf.collect(), new)
+        assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), new)
+        aggregates = f"SELECT max(key), count(note) FROM t FOR VERSION AS OF '{branch}'"
+        assert ctx.execute(aggregates, eager=True).row(0) == (keys[-1], 0)
+    if mode == "plugin":
+        return
+
+    # A MERGE reading its own table on a branch reads it the same way.
+    ctx.execute(
+        "MERGE INTO t USING (SELECT key FROM t FOR VERSION AS OF 'b1') AS s "
+        "ON t.key = s.key + 10 WHEN NOT MATCHED THEN INSERT (key) VALUES (s.key + 10)"
+    )
+    merged = ctx.execute("SELECT key FROM t", eager=True)["key"]
+    assert sorted(merged) == [1, 2, 3, 11, 12]
+
+
+@pytest.mark.write_disk
+def test_catalog_ref_suffix_read(
+    lake: CountingCatalog,
+    history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
+) -> None:
+    from polars.io.iceberg._time_travel import resolve_version
+
+    ctx, _ = history
+    for name, keys in [
+        ("hist.branch_b1", [0, 1]),
+        ("lake.tpch.hist.tag_v1", [0]),
+        ("hist.branch_main", [0, 1, 2]),
+    ]:
+        lf = ctx.execute(f"SELECT * FROM {name}")
+        assert sorted(lf.collect()["k"]) == keys
+        assert sorted(pickle.loads(pickle.dumps(lf)).collect()["k"]) == keys
+    # The implicit qualifier is the last part.
+    query = "SELECT branch_b1.k FROM hist.branch_b1 ORDER BY 1"
+    assert ctx.execute(query, eager=True)["k"].to_list() == [0, 1]
+    # A re-resolved ref keeps its kind.
+    table = lake.load_table(("tpch", "hist"))
+    with pytest.raises(ValueError, match="'v1' is not a branch"):
+        resolve_version(table, ("branch", "v1"))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "error", "match"),
+    [
+        ("SELECT * FROM hist.branch_v1", InvalidOperationError, "is not a branch"),
+        ("SELECT * FROM hist.branch_nope", NoSuchTableError, "nor branch 'nope'"),
+        (
+            "SELECT * FROM hist.branch_b1 FOR VERSION AS OF 'v1'",
+            SQLInterfaceError,
+            "cannot be read as of a version",
+        ),
+        ("SELECT * FROM hist.branch_b1$snapshots", SQLInterfaceError, "metadata"),
+        ("INSERT INTO hist.tag_v1 VALUES (9)", InvalidOperationError, "a tag names"),
+        ("DELETE FROM hist.tag_v1 WHERE k = 0", InvalidOperationError, "a tag names"),
+        (
+            "TRUNCATE TABLE IF EXISTS hist.branch_nope",
+            NoSuchTableError,
+            "nor branch 'nope'",
+        ),
+        ("DROP TABLE hist.branch_b1", InvalidOperationError, "DROP TABLE is not"),
+        (
+            "CALL lake.system.rewrite_manifests('tpch.hist.branch_b1')",
+            InvalidOperationError,
+            "CALL is not supported",
+        ),
+        ("CREATE TABLE hist.branch_b1 (k INT)", InvalidOperationError, "refers to"),
+    ],
+)
+def test_catalog_ref_suffix_refused(
+    history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
+    query: str,
+    error: type[Exception],
+    match: str,
+) -> None:
+    ctx, _ = history
+    with pytest.raises(error, match=re.escape(match)):
+        ctx.execute(query, eager=True)
+
+
+@pytest.mark.write_disk
+def test_catalog_ref_suffix_table_wins(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import NoSuchNamespaceError
+
+    ctx = lake_ctx(lake)
+    lake.create_namespace(("tpch", "t"))
+    for statement in [
+        "CREATE TABLE t (k INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE tpch.t.branch_dev (k INT)",
+        "ALTER TABLE t CREATE BRANCH dev",
+        # No ref of the name: a table is created.
+        "CREATE TABLE tpch.t.branch_new (k INT)",
+    ]:
+        ctx.execute(statement)
+
+    # A table of the name comes first, in every statement.
+    ctx.execute("INSERT INTO tpch.t.branch_dev VALUES (2), (3)")
+    ctx.execute("DELETE FROM tpch.t.branch_dev WHERE k = 3")
+    assert ctx.execute("SELECT * FROM tpch.t.branch_dev", eager=True).rows() == [(2,)]
+    assert ctx.execute("SELECT * FROM tpch.t.branch_new", eager=True).height == 0
+    query = "SELECT count(*) FROM tpch.t.branch_dev$snapshots"
+    assert ctx.execute(query, eager=True).item() == 2
+
+    # One name spelled two ways, one a ref of `tpch.tpch`.
+    for statement in [
+        "CREATE TABLE tpch (k INT)",
+        "INSERT INTO tpch VALUES (1)",
+        "ALTER TABLE tpch CREATE BRANCH x",
+        "CREATE TABLE branch_y (k INT)",
+        "INSERT INTO branch_y VALUES (1)",
+    ]:
+        ctx.execute(statement)
+    query = "SELECT a.k FROM branch_{0} AS a JOIN tpch.branch_{0} AS b USING (k)"
+    assert ctx.execute(query.format("y"), eager=True).rows() == [(1,)]
+    with pytest.raises(SQLInterfaceError, match="as a table and as branch 'x'"):
+        ctx.execute(query.format("x"), eager=True)
+    # No such ref, and no such namespace.
+    with pytest.raises(NoSuchNamespaceError) as exc:
+        ctx.execute("CREATE TABLE tpch.tpch.branch_z (k INT)")
+    assert "CREATE BRANCH z" in exc.value.__notes__[-1]
+
+    # Only a missing table falls back to the ref: other errors are raised.
+    def unavailable(identifier: Any) -> bool:
+        raise ServerError(str(identifier))
+
+    monkeypatch.setattr(lake, "table_exists", unavailable)
+    with pytest.raises(ServerError) as raised:
+        ctx.execute("SELECT * FROM lake.tpch.t.branch_dev", eager=True)
+    assert "default_namespace 'tpch'" in raised.value.__notes__[-1]
+
+
+@pytest.mark.write_disk
+def test_insert_catalog_table_branch(lake: CountingCatalog, tmp_path: Path) -> None:
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k INT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a')",
+        "ALTER TABLE t CREATE BRANCH dev RETAIN 7 DAYS WITH SNAPSHOT RETENTION 3 SNAPSHOTS",
+        "INSERT INTO t VALUES (2, 'main')",
+        # The branch is written with the table's schema.
+        "ALTER TABLE t RENAME COLUMN v TO name",
+    ]:
+        ctx.execute(statement)
+    head = lake.load_table(("tpch", "t")).snapshot_by_name("dev")
+    assert head is not None
+
+    res = ctx.execute("INSERT INTO t.branch_dev (k, name) VALUES (3, 'dev')")
+    assert res.collect().item() == "INSERT INTO lake.tpch.t (branch 'dev')"
+    ctx.execute("INSERT INTO t.branch_dev SELECT k + 10, name FROM t.branch_dev")
+
+    query = "SELECT * FROM t{} ORDER BY k"
+    dev = ctx.execute(query.format(".branch_dev"), eager=True)
+    assert dev.columns == ["k", "name"]
+    assert dev.rows() == [(1, "a"), (3, "dev"), (11, "a"), (13, "dev")]
+    assert ctx.execute(query.format(""), eager=True).rows() == [(1, "a"), (2, "main")]
+    table = lake.load_table(("tpch", "t"))
+    tip = table.snapshot_by_name("dev")
+    assert tip is not None
+    assert tip.parent_snapshot_id is not None
+    parent = table.snapshot_by_id(tip.parent_snapshot_id)
+    assert parent is not None
+    assert parent.parent_snapshot_id == head.snapshot_id
+    assert ref_state(lake, "tpch", "t")["dev"][2:] == (7 * DAY_MS, None, 3)
+
+    # A missing branch is refused before a file is written.
+    files = set(tmp_path.rglob("*.parquet"))
+    with pytest.raises(NoSuchTableError, match="nor branch 'nope'"):
+        ctx.execute("INSERT INTO t.branch_nope VALUES (9, 'x')")
+    assert set(tmp_path.rglob("*.parquet")) == files
+    assert "nope" not in lake.load_table(("tpch", "t")).metadata.refs
+
+    # `branch_main` is main, also of a table without a snapshot.
+    ctx.execute("CREATE TABLE e (k INT)")
+    main = ctx.execute("INSERT INTO e.branch_main VALUES (1)", eager=True)
+    assert main.item() == "INSERT INTO lake.tpch.e"
+    assert table_rows(lake, "tpch", "e") == [(1,)]
+
+
+class RacesCatalog(CountingCatalog):  # type: ignore[misc]
+    """A SQL catalog in which `races` run, one before each next commit."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Another writer's commits, one before each of ours.
+        self.races: list[Callable[[], None]] = []
+        self.racing = False
+
+    def commit_table(self, table: Any, requirements: Any, updates: Any) -> Any:
+        if self.races and not self.racing:
+            self.racing = True
+            try:
+                self.races.pop(0)()
+            finally:
+                self.racing = False
+        return super().commit_table(table, requirements, updates)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "race", ["dropped", "tag", "no-retry", "moved", "main", "main-twice", "branch"]
+)
+def test_insert_catalog_table_branch_concurrent(tmp_path: Path, race: str) -> None:
+    import pyarrow as pa
+    from pyiceberg.exceptions import ValidationException
+
+    lake = RacesCatalog(
+        "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
+    )
+    lake.create_namespace(("tpch",))
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT)",
+        "INSERT INTO t VALUES (1)",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "INSERT INTO t VALUES (2), (3)",
+    ]:
+        ctx.execute(statement)
+    if race == "no-retry":
+        ctx.execute(
+            "ALTER TABLE t SET TBLPROPERTIES ('commit.retry.num-retries' = '0')"
+        )
+
+    def commit_meanwhile() -> None:
+        table = lake.load_table(("tpch", "t"))
+        main = table.metadata.current_snapshot_id
+        assert main is not None
+        if race in ("main", "main-twice", "branch"):
+            rows = pa.table({"k": [4]}, schema=table.schema().as_arrow())
+            table.append(rows, branch="dev" if race == "branch" else "main")
+            return
+        table.manage_snapshots().remove_branch("dev").commit()
+        if race == "tag":
+            table.manage_snapshots().create_tag(main, "dev").commit()
+        elif race == "moved":
+            table.manage_snapshots().create_branch(main, "dev").commit()
+
+    files = set(tmp_path.rglob("*.parquet"))
+    # Twice: the retry requires the refs again.
+    lake.races = [commit_meanwhile] * (2 if race == "main-twice" else 1)
+    if race == "branch":
+        # A main commit that rewrites a file retries over a branch commit.
+        ctx.execute("DELETE FROM t WHERE k = 2")
+        assert lake.races == []
+        assert table_rows(lake, "tpch", "t") == [(1,), (3,)]
+        dev = ctx.execute("SELECT k FROM t.branch_dev ORDER BY k", eager=True)
+        assert dev["k"].to_list() == [1, 4]
+        return
+    if race in ("dropped", "tag", "no-retry"):
+        with pytest.raises(ValidationException, match="no longer a branch"):
+            ctx.execute("INSERT INTO t.branch_dev VALUES (9)")
+        assert set(tmp_path.rglob("*.parquet")) == files
+        refs = lake.load_table(("tpch", "t")).metadata.refs
+        assert race == "tag" or "dev" not in refs
+        return
+    ctx.execute("INSERT INTO t.branch_dev VALUES (9)")
+    assert lake.races == []
+    # A retry appends on the branch's head, without main's rows.
+    dev = ctx.execute("SELECT k FROM t.branch_dev ORDER BY k", eager=True)
+    assert dev["k"].to_list() == ([1, 2, 3, 9] if race == "moved" else [1, 9])
+
+
+@pytest.mark.write_disk
+def test_catalog_branch_dml(lake: CountingCatalog) -> None:
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "INSERT INTO t VALUES (4, 'main')",
+        "INSERT INTO t.branch_dev VALUES (10, 'dev'), (11, 'dev')",
+        # The branch is changed with the table's schema.
+        "ALTER TABLE t ADD COLUMN note VARCHAR",
+    ]:
+        ctx.execute(statement)
+    # Row 3 is deleted on the branch only, by a delete file a filter on `k` prunes.
+    table = lake.load_table(("tpch", "t"))
+    head = table.snapshot_by_name("dev")
+    assert head is not None
+    tasks = table.scan(snapshot_id=head.snapshot_id).plan_files()
+    shared = next(t.file.file_path for t in tasks if t.file.record_count == 3)
+    k = struct.pack("<q", 3)
+    _add_position_deletes(table, {shared: [2]}, row_bounds={1: (k, k)}, branch="dev")
+    main = table_rows(lake, "tpch", "t")
+
+    def dev() -> list[tuple[Any, ...]]:
+        return ctx.execute("SELECT * FROM t.branch_dev ORDER BY k", eager=True).rows()
+
+    res = ctx.execute("UPDATE t.branch_dev SET v = 'u' WHERE k = 1", eager=True)
+    assert res.item() == "UPDATE lake.tpch.t (branch 'dev')"
+    assert dev() == [
+        (1, "u", None),
+        (2, "b", None),
+        (10, "dev", None),
+        (11, "dev", None),
+    ]
+    # A rewrite, then a whole file.
+    ctx.execute("DELETE FROM t.branch_dev WHERE k = 10")
+    ctx.execute("DELETE FROM t.branch_dev WHERE k = 11")
+    assert dev() == [(1, "u", None), (2, "b", None)]
+    lake.loads.clear()
+    ctx.execute("INSERT OVERWRITE t.branch_dev VALUES (1, 'u', NULL), (2, 'b', NULL)")
+    loads = lake.loads.copy()
+    # A read of the target is of its load: no other load.
+    for statement in [
+        "MERGE INTO t.branch_dev AS d USING (SELECT k + 20 AS k FROM t.branch_dev) AS s "
+        "ON d.k = s.k WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, 'm')",
+        "INSERT OVERWRITE t.branch_dev SELECT k, v, 'n' FROM t.branch_dev WHERE k > 20",
+    ]:
+        lake.loads.clear()
+        ctx.execute(statement)
+        assert lake.loads == loads
+    assert dev() == [(21, "m", "n"), (22, "m", "n")]
+    res = ctx.execute("TRUNCATE TABLE t.branch_dev", eager=True)
+    assert res.item() == "TRUNCATE TABLE lake.tpch.t (branch 'dev')"
+    assert dev() == []
+    assert table_rows(lake, "tpch", "t") == main
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("change", ["deleted", "appended", "rolled back"])
+def test_catalog_branch_replace_from_newer_table(
+    lake: CountingCatalog, change: str
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.expressions import EqualTo, Reference
+
+    from polars.io.iceberg._delete import _candidate_tasks, _write_rows, _WriteBase
+    from polars.io.iceberg._sink import _ReplaceFiles
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "INSERT INTO t.branch_dev VALUES (3)",
+    ]:
+        ctx.execute(statement)
+    # An update of row 1, planned on the branch's head.
+    base = _WriteBase.of(lake.load_table(("tpch", "t")), "dev")
+    row_filter = EqualTo(Reference("k"), 1)  # type: ignore[call-arg, arg-type]
+    tasks = _candidate_tasks(base, row_filter)
+    replace = _ReplaceFiles(
+        data_files=[t.file for t in tasks],
+        conflict_filter=row_filter,
+        snapshot_id=base.snapshot_id,
+        schema_id=base.table.metadata.current_schema_id,
+        spec_id=base.table.metadata.default_spec_id,
+    )
+    table = lake.load_table(("tpch", "t"))
+    if change == "deleted":
+        # Of row 2, with bounds that the update's filter on row 1 prunes.
+        k = struct.pack("<q", 2)
+        path = tasks[0].file.file_path
+        _add_position_deletes(table, {path: [1]}, row_bounds={1: (k, k)}, branch="dev")
+    elif change == "appended":
+        table.append(
+            pa.table({"k": [1]}, schema=table.schema().as_arrow()), branch="dev"
+        )
+    else:
+        # Back to the snapshot before the one read.
+        head = table.snapshot_by_name("dev")
+        assert head is not None
+        assert head.parent_snapshot_id is not None
+        parent = head.parent_snapshot_id
+        table.manage_snapshots().remove_branch("dev").commit()
+        table.manage_snapshots().create_branch(parent, "dev").commit()
+    before = lake.load_table(("tpch", "t")).snapshot_by_name("dev")
+    # Committed on the table as it is now, as a sink loaded elsewhere would.
+    newer = _WriteBase(lake.load_table(("tpch", "t")), "dev", base.snapshot_id)
+    match = {"deleted": "deleted rows", "rolled back": "no longer extends"}
+    with pytest.raises(ValidationException, match=match.get(change)):
+        _write_rows(
+            newer, pl.LazyFrame({"k": [10, 2]}), "append", None, replace=replace
+        )
+    assert lake.load_table(("tpch", "t")).snapshot_by_name("dev") == before
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "race", ["main", "deleted", "dropped", "dropped, no rows", "dropped, landed"]
+)
+def test_catalog_branch_dml_concurrent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table import Table
+
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    lake = RacesCatalog(
+        "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
+    )
+    lake.create_namespace(("tpch",))
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t CREATE BRANCH dev",
+    ]:
+        ctx.execute(statement)
+
+    def commit_meanwhile() -> None:
+        table = lake.load_table(("tpch", "t"))
+        if race == "main":
+            table.append(pa.table({"k": [3]}, schema=table.schema().as_arrow()))
+        elif race == "deleted":
+            path = next(iter(table.scan().plan_files())).file.file_path
+            _add_position_deletes(table, {path: [1]}, branch="dev")
+        else:
+            table.manage_snapshots().remove_branch("dev").commit()
+
+    lake.races = [commit_meanwhile]
+    # One row of the file is a rewrite, both rows the whole file.
+    query = "DELETE FROM t.branch_dev WHERE k " + (
+        "<= 2" if race in ("dropped", "dropped, landed") else "= 1"
+    )
+    if race == "dropped, no rows":
+        # Nothing to commit: PyIceberg only refreshes the table, after the drop.
+        lake.races = []
+        query = "DELETE FROM t.branch_dev WHERE k = 9"
+        refresh = Table.refresh
+
+        def dropped_first(table: Table) -> Table:
+            monkeypatch.setattr(Table, "refresh", refresh)
+            commit_meanwhile()
+            return refresh(table)
+
+        monkeypatch.setattr(Table, "refresh", dropped_first)
+    if race == "dropped, landed":
+        # The commit lands, its response is lost, and `dev` goes before the reload.
+        lake.races = []
+        commit_table = lake.commit_table
+
+        def landed_then_dropped(*args: Any) -> Any:
+            commit_table(*args)
+            monkeypatch.setattr(lake, "commit_table", commit_table)
+            commit_meanwhile()
+            msg = "response lost"
+            raise ServerError(msg)
+
+        monkeypatch.setattr(lake, "commit_table", landed_then_dropped)
+        ctx.execute(query)
+        assert "dev" not in lake.load_table(("tpch", "t")).metadata.refs
+        assert table_rows(lake, "tpch", "t") == [(1,), (2,)]
+        return
+    if race == "main":
+        # Retried onto the branch's head, keeping main's commit.
+        ctx.execute(query)
+        assert table_rows(lake, "tpch", "t") == [(1,), (2,), (3,)]
+        assert ctx.execute("SELECT k FROM t.branch_dev", eager=True).rows() == [(2,)]
+        return
+    match = "deleted rows" if race == "deleted" else "no longer a branch"
+    with pytest.raises(ValidationException, match=match):
+        ctx.execute(query)
+    assert lake.races == []
+    refs = lake.load_table(("tpch", "t")).metadata.refs
+    assert ("dev" in refs) == (race == "deleted")
 
 
 @pytest.mark.slow
