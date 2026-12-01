@@ -1300,11 +1300,21 @@ fn first_expr_ir_sorted(
     input_sorted: Option<&[ColOrder]>,
 ) -> Option<ColOrder> {
     // The expression may be derived from the first column of the input order.
-    let stated = input_sorted
+    let derived_stated = input_sorted
         .and_then(|l| l.first())
         .is_none_or(|c| c.stated);
     exprs.iter().find_map(|e| {
-        aexpr_sortedness(arena.get(e.node()), arena, schema, input_sorted, false)
+        let ae = arena.get(e.node());
+        // A `set_sorted` hint states the order itself, whatever the input order is.
+        let stated = derived_stated
+            || matches!(
+                ae,
+                AExpr::Function {
+                    function: IRFunctionExpr::SetSortedFlag(_),
+                    ..
+                }
+            );
+        aexpr_sortedness(ae, arena, schema, input_sorted, false)
             .map(|s| ColOrder::from_aexpr(e.output_name().clone(), s).with_stated(stated))
     })
 }
@@ -1681,6 +1691,7 @@ fn int_clip_bounds(inputs: &[ExprIR], arena: &Arena<AExpr>) -> Option<(i128, i12
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::OutputName;
 
     #[test]
     fn test_with_constants_is_stated_if_any_source_states_it() {
@@ -1715,5 +1726,28 @@ mod tests {
             .with_parted_set(set(), false)
             .with_parted_set(set(), false);
         assert!(!merged.parted_sets[0].stated);
+    }
+
+    #[test]
+    fn test_set_sorted_expr_is_stated_over_an_inferred_input() {
+        let mut arena = Arena::new();
+        let a = arena.add(AExpr::Column("a".into()));
+        let hint = arena.add(AExpr::Function {
+            input: vec![ExprIR::from_node(a, &arena)],
+            function: IRFunctionExpr::SetSortedFlag(AExprSorted {
+                descending: Some(false),
+                nulls_last: Some(false),
+            }),
+            options: Default::default(),
+        });
+        let exprs = [ExprIR::new(hint, OutputName::Alias("a".into()))];
+        let schema = Schema::from_iter([Field::new("a".into(), DataType::Int64)]);
+        let inferred_input = [ColOrder::new("a".into(), OrderKind::Asc, Some(false)).inferred()];
+        let first = first_expr_ir_sorted(&exprs, &arena, &schema, Some(&inferred_input)).unwrap();
+        assert!(first.stated);
+        // A plain column derived from the inferred order stays inferred.
+        let plain = [ExprIR::new(a, OutputName::ColumnLhs("a".into()))];
+        let first = first_expr_ir_sorted(&plain, &arena, &schema, Some(&inferred_input)).unwrap();
+        assert!(!first.stated);
     }
 }
