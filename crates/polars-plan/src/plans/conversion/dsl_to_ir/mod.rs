@@ -151,6 +151,13 @@ async fn fetch_metadata(
         FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
     #[cfg(feature = "python")]
     let mut shared_schema_attempts = PlIndexMap::<_, futures::future::Shared<_>>::default();
+    // Schemas fetched per branch after a shared attempt declined. They are written to the shared
+    // slot only once every branch has succeeded, so that a partial failure isn't cached.
+    #[cfg(feature = "python")]
+    let deferred_schemas = Arc::new(std::sync::Mutex::new(Vec::<(
+        Arc<std::sync::Mutex<Option<SchemaRef>>>,
+        SchemaRef,
+    )>::new()));
 
     for dsl in lp.into_iter() {
         match dsl {
@@ -217,10 +224,14 @@ async fn fetch_metadata(
 
                     if let Some(attempt) = attempt {
                         let pool = Arc::clone(&*py_scan_resolve_threadpool);
+                        let deferred_schemas = Arc::clone(&deferred_schemas);
                         resolver_futures.push(Box::pin(async move {
                             if !attempt.await? {
                                 let schema = python.unshared_schema(pool).await?;
-                                *resolver_schema.lock().unwrap() = Some(schema);
+                                deferred_schemas
+                                    .lock()
+                                    .unwrap()
+                                    .push((resolver_schema, schema));
                             }
                             Ok(())
                         }));
@@ -249,6 +260,12 @@ async fn fetch_metadata(
     let out = futures::future::try_join(run_all(&mut futures), run_all(&mut resolver_futures))
         .await
         .map(|_| ());
+    #[cfg(feature = "python")]
+    if out.is_ok() {
+        for (slot, schema) in deferred_schemas.lock().unwrap().drain(..) {
+            *slot.lock().unwrap() = Some(schema);
+        }
+    }
     if out.is_err() {
         drop(futures);
         // bounded: a plugin call that never returns must not hang the error
