@@ -458,3 +458,43 @@ def test_sort_of_a_sorted_scan_is_removed(tmp_path: Path, sorted_df: pl.DataFram
     lf = pl.scan_parquet(path).sort("k")
     assert "SORT BY" not in lf.explain()
     assert_frame_equal(lf.collect(engine="streaming"), pl.read_parquet(path).sort("k"))
+
+
+def test_sorted_group_by_does_not_keep_the_order_of_a_join(
+    tmp_path: Path, sorted_df: pl.DataFrame
+) -> None:
+    # The scan's order reaches the group_by only through a join that keeps its left order for
+    # nothing else: keeping it costs more than the sorted group_by saves, so it isn't kept.
+    path = tmp_path / "f.parquet"
+    sorted_df.sort("k").write_parquet(path, row_group_size=3)
+    right = pl.LazyFrame({"v": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "w": range(10)})
+
+    def query(maintain_order: Any) -> pl.LazyFrame:
+        return (
+            pl.scan_parquet(path)
+            .join(right, on="v", how="left", maintain_order=maintain_order)
+            .group_by("k")
+            .agg(pl.col("w").sum())
+        )
+
+    q = query("left")
+    dot = physical_plan(q)
+    assert "sorted-group-by" not in dot
+    assert "group-by" in dot
+    expected = pl.read_parquet(path).join(right.collect(), on="v", how="left")
+    expected = expected.group_by("k").agg(pl.col("w").sum())
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(
+            q.collect(engine=engine),  # type: ignore[arg-type]
+            expected,
+            check_row_order=False,
+        )
+    # The order is kept for another consumer: the group_by uses it.
+    observed = (
+        pl.scan_parquet(path)
+        .join(right, on="v", how="left", maintain_order="left")
+        .set_sorted("k")
+        .group_by("k")
+        .agg(pl.col("w").sum())
+    )
+    assert "sorted-group-by" in physical_plan(observed)
