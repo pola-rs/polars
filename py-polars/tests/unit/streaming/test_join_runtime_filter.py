@@ -250,6 +250,34 @@ def test_filter_reaches_the_scan_through_a_fallible_projection(
     assert_matches_in_memory(q, out)
 
 
+def test_sorted_hint_on_the_probe_side_is_transparent(
+    fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    q = fact.set_sorted("k").join(dim(220, 240), on="k")
+    plan = q.explain(engine="streaming")
+    assert "hint.sorted" in plan
+    assert "BUILD SIDE: ForceRight" in plan
+    assert plan.count("dynamic_predicate") == 1
+    out, groups = row_groups_read(q, plmonkeypatch, capfd)
+    assert groups == "1 / 10 row groups"
+    assert out.height == 2
+    assert_matches_in_memory(q, out)
+
+
+def test_sorted_hint_on_the_build_side_is_transparent(
+    fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # The hint hides neither the build side's size nor its key range.
+    q = fact.join(dim(220, 240).set_sorted("k"), on="k")
+    plan = q.explain(engine="streaming")
+    assert "hint.sorted" in plan
+    assert "BUILD SIDE: ForceRight" in plan
+    assert plan.count("dynamic_predicate") == 1
+    out, groups = row_groups_read(q, plmonkeypatch, capfd)
+    assert groups == "1 / 10 row groups"
+    assert_matches_in_memory(q, out)
+
+
 def test_row_indexed_build_side_publishes(
     fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

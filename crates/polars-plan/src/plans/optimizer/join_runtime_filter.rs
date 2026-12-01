@@ -418,6 +418,11 @@ fn scan_origins(
                 {
                     continue 'paths;
                 },
+                // A hint keeps every row and column, so the predicate passes unchanged.
+                IR::MapFunction {
+                    input,
+                    function: FunctionIR::Hint(_),
+                } => node = *input,
                 IR::SimpleProjection { .. }
                 | IR::Filter { .. }
                 | IR::Select { .. }
