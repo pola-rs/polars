@@ -80,6 +80,8 @@ pub fn infer_schema_with_options(
     options: &SchemaInferenceOptions,
 ) -> PolarsResult<ArrowSchema> {
     let fields = file_metadata.schema().fields();
+    // Before decoding the Arrow schema hint, so repeated names are reported over a bad hint.
+    ensure_unique_names(fields)?;
     let mut metadata = parse_key_value_metadata(file_metadata.key_value_metadata());
 
     let arrow_hints = read_schema_from_metadata(&mut metadata)?;

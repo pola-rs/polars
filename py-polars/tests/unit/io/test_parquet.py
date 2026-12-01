@@ -5767,6 +5767,21 @@ def test_parquet_duplicate_column_names_27393(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_parquet_duplicate_column_names_truncated_arrow_schema(tmp_path: Path) -> None:
+    schema = pa.schema([("ra", pa.int64()), ("ra", pa.int64())])
+    table = pa.Table.from_arrays([pa.array([1]), pa.array([2])], schema=schema)
+    path = tmp_path / "duplicated.parquet"
+    with pq.ParquetWriter(path, schema, store_schema=False) as writer:
+        writer.write_table(table)
+        writer.add_key_value_metadata(
+            {"ARROW:schema": base64.b64encode(b"\xff").decode()}
+        )
+
+    with pytest.raises(pl.exceptions.DuplicateError):
+        pl.scan_parquet(path).collect_schema()
+
+
+@pytest.mark.write_disk
 def test_parquet_duplicate_struct_field_names(tmp_path: Path) -> None:
     dtype = pa.list_(pa.struct([("a", pa.int64()), ("a", pa.int64())]))
     path = tmp_path / "duplicated.parquet"
