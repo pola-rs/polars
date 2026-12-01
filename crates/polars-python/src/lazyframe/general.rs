@@ -305,11 +305,13 @@ impl PyLazyFrame {
                         ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
                         new_names.len(), schema.len(),
                     );
-                    Ok(schema
-                        .iter_values()
-                        .zip(new_names)
-                        .map(|(dtype, name)| Field::new(name.into(), dtype.clone()))
-                        .collect())
+                    Schema::try_from_iter_check_duplicates(
+                        schema
+                            .iter_values()
+                            .zip(new_names)
+                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                        |name| polars_err!(duplicate = name),
+                    )
                 })
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?

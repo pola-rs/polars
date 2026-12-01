@@ -947,6 +947,26 @@ def test_scan_csv_new_columns_28343() -> None:
 
 
 @pytest.mark.parametrize("lazy", [True, False])
+def test_csv_new_columns_duplicate_names(lazy: bool) -> None:
+    data = b"a,b\n1,2\n"
+
+    def read() -> object:
+        if lazy:
+            return pl.scan_csv(data, new_columns=["x", "x"]).collect_schema()
+        return pl.read_csv(data, new_columns=["x", "x"])
+
+    with pytest.raises(pl.exceptions.DuplicateError, match="'x'"):
+        read()
+
+
+def test_scan_csv_with_column_names_duplicate_names() -> None:
+    with pytest.raises(pl.exceptions.DuplicateError, match="'a'"):
+        pl.scan_csv(
+            b"A,a\n1,2\n", with_column_names=lambda cols: [c.lower() for c in cols]
+        )
+
+
+@pytest.mark.parametrize("lazy", [True, False])
 def test_scan_csv_infer_schema_files(lazy: bool) -> None:
     def read(*a: Any, **kw: Any) -> pl.DataFrame:
         return pl.scan_csv(*a, **kw).collect() if lazy else pl.read_csv(*a, **kw)

@@ -26,7 +26,11 @@ pub fn field_to_rust(obj: Bound<'_, PyAny>) -> PyResult<Field> {
 
 // PyList<Field> which you get by calling `list(schema)`
 pub fn pyarrow_schema_to_rust(obj: &Bound<'_, PyList>) -> PyResult<Schema> {
-    obj.into_iter().map(field_to_rust).collect()
+    let fields = obj
+        .into_iter()
+        .map(field_to_rust)
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?)
 }
 
 pub fn array_to_rust(obj: &Bound<PyAny>) -> PyResult<ArrayRef> {

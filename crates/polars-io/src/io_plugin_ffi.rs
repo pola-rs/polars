@@ -79,5 +79,7 @@ pub fn import_struct_schema(schema: ArrowSchema, package: &str) -> PolarsResult<
     for f in fields.iter() {
         DataType::check_arrow_time_zones(&f.dtype)?;
     }
-    fields.iter().map(Field::try_from).collect()
+    Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from), |name| {
+        polars_err!(duplicate = name)
+    })
 }

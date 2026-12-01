@@ -54,7 +54,7 @@ fn import_arrow_schema(schema: ArrowSchema) -> PolarsResult<PolarsArrowSchema> {
         )
     };
 
-    Ok(fields.into_iter().map(|f| (f.name.clone(), f)).collect())
+    PolarsArrowSchema::from_iter_check_duplicates(fields)
 }
 
 pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {

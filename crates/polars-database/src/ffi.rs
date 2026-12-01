@@ -136,15 +136,15 @@ pub fn struct_field_to_schema(field: &ArrowField) -> PolarsResult<Schema> {
         polars_bail!(ComputeError: "expected an Arrow struct schema, got {:?}", field.dtype());
     };
     // Polars panics on an Arrow type it has no dtype for
-    fields
-        .iter()
-        .map(|f| {
+    Schema::try_from_iter_check_duplicates(
+        fields.iter().map(|f| {
             std::panic::catch_unwind(|| Field::try_from(f)).map_err(|payload| {
                 polars_err!(
                     ComputeError: "column '{}' has a type Polars can't read: {}",
                     f.name, panic_message(&*payload)
                 )
             })?
-        })
-        .collect()
+        }),
+        |name| polars_err!(duplicate = name),
+    )
 }
