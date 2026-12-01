@@ -282,7 +282,9 @@ pub struct IRSorted {
     /// Column sets whose equal tuples are contiguous in any order of the rows (the output of a
     /// group_by or distinct on exactly these columns). Only matched as an exact set.
     pub parted_sets: Arc<[Arc<[PlSmallStr]>]>,
-    /// Columns that hold a single value in every row.
+    /// Columns that hold a single value in every row: all their values are equal under Polars'
+    /// total equality (every NaN is equal, and `-0.0 == 0.0`), not necessarily bit-identical.
+    /// Consumers must never substitute a literal for the data of such a column.
     pub constants: Arc<[PlSmallStr]>,
 }
 
@@ -1051,8 +1053,8 @@ fn expr_constants(
 }
 
 /// Collect the columns that a predicate pins to a single value: the conjuncts `col == literal`
-/// where the column is not a float (`-0.0 == 0.0` and NaNs equal different values) and the literal
-/// is not null.
+/// where the literal is not null. Floats qualify: the rows that pass are equal under Polars' total
+/// equality, which group_by, unique and the sorted checks all use.
 fn filter_constants(
     predicate: Node,
     arena: &Arena<AExpr>,
@@ -1077,10 +1079,10 @@ fn filter_constants(
             if !lit.is_scalar() || lit.is_null() {
                 return;
             }
-            let Some(dtype) = schema.get(col) else {
+            if schema.get(col).is_none() {
                 return;
-            };
-            if !dtype.is_float() && !out.contains(col) {
+            }
+            if !out.contains(col) {
                 out.push(col.clone());
             }
         },

@@ -241,9 +241,7 @@ def test_map_groups_rewriting_a_constant_key_keeps_the_sort(
         pl.LazyFrame({"c": [1, 1, 2], "v": [0, 1, 2]})
         .filter(pl.col("c") == 1)
         .group_by("c")
-        .map_groups(
-            lambda df: pl.DataFrame({"c": [3, 2, 1]}), schema={"c": pl.Int64}
-        )
+        .map_groups(lambda df: pl.DataFrame({"c": [3, 2, 1]}), schema={"c": pl.Int64})
         .sort("c")
     )
     assert lf.collect(engine=engine)["c"].to_list() == [1, 2, 3]
@@ -258,12 +256,12 @@ def test_unique_on_an_empty_subset_after_a_group_by() -> None:
         .agg(pl.col("c").sum())
     )
     q = lf.unique(subset=cs.by_name(), keep="any")
-    assert "parted-unique" not in _physical_plan(q)
-    assert_frame_equal(
-        q.collect(engine="streaming"),
-        q.collect(engine="in-memory"),
-        check_row_order=False,
-    )
+    # An error as in memory, not a panic in the parted unique node.
+    for engine in ["streaming", "in-memory"]:
+        with pytest.raises(
+            pl.exceptions.ComputeError, match="at least one key is required"
+        ):
+            q.collect(engine=engine)
 
 
 def test_parted_unique_after_group_by_with_a_constant_key() -> None:
@@ -280,3 +278,157 @@ def test_parted_unique_after_group_by_with_a_constant_key() -> None:
         lf.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+def _same_in_both_engines(lf: pl.LazyFrame, *, check_row_order: bool = False) -> None:
+    assert_frame_equal(
+        lf.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=check_row_order,
+    )
+
+
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_parted_unique_across_many_morsels(
+    plmonkeypatch: PlMonkeyPatch, maintain_order: bool
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "64")
+    n = 3000
+    df = pl.DataFrame(
+        {
+            "a": pl.int_range(n, eager=True) // 700,
+            "b": pl.int_range(n, eager=True) % 700 // 250,
+            "c": pl.int_range(n, eager=True),
+        }
+    )
+    # Hinted multi-key input: runs of equal keys cross the morsel borders.
+    lf = (
+        df.lazy()
+        .set_sorted(["a", "b"])
+        .unique(["a", "b"], maintain_order=maintain_order, keep="first")
+    )
+    assert "parted-unique" in _physical_plan(lf)
+    _same_in_both_engines(lf, check_row_order=maintain_order)
+
+    # Group-by output, parted on its keys.
+    g = (
+        df.lazy()
+        .group_by("a", "b", maintain_order=True)
+        .agg(pl.col("c").sum())
+        .unique(["b", "a"], maintain_order=maintain_order, keep="any")
+    )
+    assert "parted-unique" in _physical_plan(g)
+    _same_in_both_engines(g)
+
+
+def test_constants_on_the_null_extended_side_of_a_join() -> None:
+    left = pl.LazyFrame({"id": [1, 2, 3, 4], "x": [4, 3, 2, 1]})
+    right = pl.LazyFrame({"id": [1, 2], "k": [7, 7], "y": [1, 2]}).filter(
+        pl.col("k") == 7
+    )
+    for how, order in [("left", "left"), ("right", "right"), ("full", "none")]:
+        j = left.join(right, on="id", how=how, maintain_order=order)  # type: ignore[arg-type]
+        _same_in_both_engines(j.select("k").unique())
+        _same_in_both_engines(j.sort("k", "id", nulls_last=True), check_row_order=True)
+        _same_in_both_engines(j.sort("id", "k", nulls_last=True), check_row_order=True)
+    j = right.join(left, on="id", how="left", maintain_order="left")
+    _same_in_both_engines(j.select("x").unique())
+
+
+def test_facts_through_union_explode_rename_and_unordered_distinct() -> None:
+    lf = pl.LazyFrame({"a": [1, 1, 2, 2], "b": [1, 2, 1, 2], "c": [1, 1, 1, 2]})
+
+    u = pl.concat([lf.filter(pl.col("c") == 1), lf.filter(pl.col("c") == 2)])
+    _same_in_both_engines(u.unique("c"))
+    _same_in_both_engines(u.sort("c", "a", "b"), check_row_order=True)
+
+    e = (
+        lf.group_by("a", maintain_order=True)
+        .agg(pl.col("b"))
+        .explode("b")
+        .unique("a", keep="any")
+    )
+    _same_in_both_engines(e)
+
+    r = (
+        lf.group_by(pl.col("a").alias("z"), "b", maintain_order=True)
+        .agg(pl.col("c").sum())
+        .unique(["z", "b"], keep="any")
+    )
+    _same_in_both_engines(r)
+    r2 = (
+        lf.group_by(pl.col("a").alias("z"), maintain_order=True)
+        .agg(pl.col("b").sum())
+        .unique("z", keep="any")
+    )
+    _same_in_both_engines(r2)
+
+    # An unordered distinct keeps no order: sorting afterwards is still needed.
+    d = lf.sort("a", "b").unique(["a"], maintain_order=False).sort("a")
+    assert d.collect(engine="streaming")["a"].to_list() == [1, 2]
+    d = lf.sort("c", "a").unique(["a", "c"], maintain_order=False).sort("c", "a")
+    _same_in_both_engines(d, check_row_order=True)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        (pl.col("a") == 1) | (pl.col("c") == 1),
+        ~(pl.col("a") == 1),
+        (pl.col("a") == 1) | (pl.col("a") == 2),
+    ],
+)
+def test_filters_without_a_constant(predicate: pl.Expr) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3, 1], "b": [4, 3, 2, 1], "c": [1, 1, 2, 2]})
+    q = lf.filter(predicate).sort("a", "b")
+    assert q.collect(engine="streaming")["a"].is_sorted()
+    _same_in_both_engines(q, check_row_order=True)
+    _same_in_both_engines(lf.filter(predicate).unique("a"))
+    _same_in_both_engines(lf.filter(predicate).sort("a", "b").unique("a", keep="first"))
+
+
+def test_categorical_and_decimal_equality_constants() -> None:
+    from decimal import Decimal
+
+    lf = pl.LazyFrame(
+        {
+            "k": pl.Series(["x", "y", "x", "z"], dtype=pl.Categorical),
+            "d": pl.Series([Decimal("1.50"), Decimal("2.00"), Decimal("1.50"), None]),
+            "v": [3, 2, 1, 0],
+        }
+    )
+    for q in (
+        lf.filter(pl.col("k") == "x"),
+        lf.filter(pl.col("d") == Decimal("1.5")),
+    ):
+        _same_in_both_engines(q.unique(["k", "d"]))
+        _same_in_both_engines(q.sort("k", "d", "v"), check_row_order=True)
+        _same_in_both_engines(q.group_by("k", "d").agg(pl.col("v").sum()))
+
+
+@pytest.mark.parametrize("lit", [0.0, float("nan")])
+def test_float_equality_filter_constants(lit: float) -> None:
+    lf = pl.LazyFrame(
+        {
+            "x": [0.0, -0.0, 1.0, float("nan"), -float("nan"), 0.0],
+            "k": [1, 1, 1, 2, 2, 2],
+            "v": range(6),
+        }
+    )
+    f = lf.filter(pl.col("x") == lit)
+    for q in (
+        f.group_by("x", "k").agg(pl.col("v").sum()),
+        f.unique(["x", "k"], keep="first", maintain_order=True),
+        f.sort("x", "k", "v"),
+        f.set_sorted("k").unique(["x", "k"], keep="first"),
+    ):
+        _same_in_both_engines(q, check_row_order=False)
+    # The same groups as the unfiltered query restricted to the passing rows.
+    expected = (
+        lf.group_by("x", "k")
+        .agg(pl.col("v").sum())
+        .filter(pl.col("x") == lit)
+        .sort("k")
+    )
+    got = f.group_by("x", "k").agg(pl.col("v").sum()).sort("k")
+    assert_frame_equal(got.collect(engine="streaming"), expected.collect())
