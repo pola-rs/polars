@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::runtime::RAYON;
+use crate::series::arrow_dtypes_compatible;
 use crate::utils::{_split_offsets, accumulate_dataframes_vertical_unchecked, split_df_as_ref};
 
 impl TryFrom<RecordBatch> for DataFrame {
@@ -18,8 +19,12 @@ impl TryFrom<RecordBatch> for DataFrame {
             .into_iter()
             .zip(schema.iter())
             .map(|(arr, (name, field))| {
-                // SAFETY: Record Batch has the invariant that the schema datatype matches the
-                // columns.
+                // `RecordBatch` doesn't check that the arrays match the schema.
+                polars_ensure!(
+                    arrow_dtypes_compatible(arr.dtype(), field.dtype()),
+                    SchemaMismatch: "the array of column '{name}' does not match its Arrow field dtype"
+                );
+                // SAFETY: checked above.
                 unsafe {
                     Series::_try_from_arrow_unchecked_with_md(
                         name.clone(),
