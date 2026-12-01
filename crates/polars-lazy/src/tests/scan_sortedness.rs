@@ -225,12 +225,13 @@ fn test_group_by_on_other_keys_or_without_facts_leaves_the_scan_unordered() {
 
 #[test]
 fn test_group_by_does_not_pin_what_gives_its_facts_without_the_scan_order() {
-    // The sort gives the order whatever the scan does: the scan stays unordered.
+    // The sort gives the order whatever the scan does: the scan stays unordered. (A stable
+    // group_by keeps the sort: an unordered one drops it, and the fact with it.)
     let file = sorted_file("groupby-sort");
     let q = file
         .scan()
         .sort(["b"], Default::default())
-        .group_by([col("b")])
+        .group_by_stable([col("b")])
         .agg([col("a").sum()]);
     let plan = q.to_alp_optimized().unwrap();
     assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
