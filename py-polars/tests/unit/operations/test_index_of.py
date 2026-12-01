@@ -371,6 +371,7 @@ def test_index_of_absent_string(
 ) -> None:
     cats = category_mapping
     absent = f"absent-{uuid4()}"
+    seed = pl.Series(["c"], dtype=pl.Categorical(cats))  # Keep the mapping alive.
     for dtype in [pl.Categorical(cats), pl.Enum(["a", "b", "c"])]:
         s = pl.Series("s", ["b", None, "a"], dtype=dtype)
         lf = s.to_frame().lazy().with_columns(needle=pl.lit(absent))
@@ -384,6 +385,7 @@ def test_index_of_absent_string(
         ).collect(engine=engine)
         assert result.row(0) == (None, None, None, 2, 1)
         assert s.index_of(absent) is None
+    assert seed[0] == "c"
     assert absent not in cats
 
 

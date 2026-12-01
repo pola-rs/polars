@@ -620,7 +620,10 @@ pub(super) fn fill_null(s: &[Column]) -> PolarsResult<Column> {
     {
         // Only the strings that fill a null are cast: the cast adds them to a Categorical's
         // categories, and raises for those an Enum lacks. A scalar fills them all.
-        if fill.len() == series.len() && fill.as_scalar_column().is_none() {
+        if fill.len() == series.len()
+            && fill.as_scalar_column().is_none()
+            && series.null_count() != series.len()
+        {
             fill = fill.mask(series.is_null().rechunk().downcast_as_array().values());
         }
         fill = fill.strict_cast(dtype)?;
