@@ -3347,10 +3347,12 @@ def test_delete_after_partition_change(
     old_spec_id = lake.load_table(("tpch", "ev")).spec().spec_id
     sink_transaction = sink._sink_transaction
 
-    def changed_meanwhile(table: Any, sink_uuid: str, spec_id: int | None) -> Any:
+    def changed_meanwhile(
+        table: Any, sink_uuid: str, spec_id: int | None, **kwargs: Any
+    ) -> Any:
         # another writer changes the spec after the DELETE planned its commit
         lake_ctx(lake).execute("ALTER TABLE ev SET PARTITIONED BY (id)")
-        return sink_transaction(table, sink_uuid, spec_id)
+        return sink_transaction(table, sink_uuid, spec_id, **kwargs)
 
     monkeypatch.setattr(sink, "_sink_transaction", changed_meanwhile)
     with pytest.raises(ValidationException, match="partition spec changed"):
@@ -6936,13 +6938,14 @@ def test_register_catalog_by_name_statement_query_resolves_by_name(
     set_iceberg_catalog_resolver(resolver)
     ctx = pl.SQLContext().register_catalog("lake", default_namespace="tpch")
 
-    ctx.execute("INSERT INTO lake.lineitem SELECT k + 10, v FROM lake.lineitem")
+    ctx.execute("INSERT INTO lake.lineitem SELECT k + 10, 'o' FROM lake.orders")
 
     assert table_rows(lake, "tpch", "lineitem") == [
         (1, "a"),
         (2, "b"),
-        (11, "a"),
-        (12, "b"),
+        (11, "o"),
+        (12, "o"),
+        (13, "o"),
     ]
     # once for the statement's table, once for the table its query reads
     assert names == ["lake", "lake"]
@@ -7292,15 +7295,11 @@ def test_catalog_ref_suffix_read(
         ),
         ("SELECT * FROM hist.branch_b1$snapshots", SQLInterfaceError, "metadata"),
         ("INSERT INTO hist.tag_v1 VALUES (9)", InvalidOperationError, "a tag names"),
+        ("DELETE FROM hist.tag_v1 WHERE k = 0", InvalidOperationError, "a tag names"),
         (
-            "INSERT OVERWRITE hist.branch_b1 VALUES (9)",
-            InvalidOperationError,
-            "INSERT OVERWRITE is not supported",
-        ),
-        (
-            "DELETE FROM hist.branch_b1 WHERE k = 0",
-            InvalidOperationError,
-            "DELETE is not supported",
+            "TRUNCATE TABLE IF EXISTS hist.branch_nope",
+            NoSuchTableError,
+            "nor branch 'nope'",
         ),
         ("DROP TABLE hist.branch_b1", InvalidOperationError, "DROP TABLE is not"),
         (
@@ -7423,6 +7422,25 @@ def test_insert_catalog_table_branch(lake: CountingCatalog, tmp_path: Path) -> N
     assert table_rows(lake, "tpch", "e") == [(1,)]
 
 
+class RacesCatalog(CountingCatalog):  # type: ignore[misc]
+    """A SQL catalog in which `races` run, one before each next commit."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Another writer's commits, one before each of ours.
+        self.races: list[Callable[[], None]] = []
+        self.racing = False
+
+    def commit_table(self, table: Any, requirements: Any, updates: Any) -> Any:
+        if self.races and not self.racing:
+            self.racing = True
+            try:
+                self.races.pop(0)()
+            finally:
+                self.racing = False
+        return super().commit_table(table, requirements, updates)
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "race", ["dropped", "tag", "no-retry", "moved", "main", "main-twice", "branch"]
@@ -7431,23 +7449,7 @@ def test_insert_catalog_table_branch_concurrent(tmp_path: Path, race: str) -> No
     import pyarrow as pa
     from pyiceberg.exceptions import ValidationException
 
-    class Catalog(CountingCatalog):  # type: ignore[misc]
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            # Another writer's commits, one before each of ours.
-            self.races: list[Callable[[], None]] = []
-            self.racing = False
-
-        def commit_table(self, table: Any, requirements: Any, updates: Any) -> Any:
-            if self.races and not self.racing:
-                self.racing = True
-                try:
-                    self.races.pop(0)()
-                finally:
-                    self.racing = False
-            return super().commit_table(table, requirements, updates)
-
-    lake = Catalog(
+    lake = RacesCatalog(
         "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
     )
     lake.create_namespace(("tpch",))
@@ -7501,6 +7503,209 @@ def test_insert_catalog_table_branch_concurrent(tmp_path: Path, race: str) -> No
     # A retry appends on the branch's head, without main's rows.
     dev = ctx.execute("SELECT k FROM t.branch_dev ORDER BY k", eager=True)
     assert dev["k"].to_list() == ([1, 2, 3, 9] if race == "moved" else [1, 9])
+
+
+@pytest.mark.write_disk
+def test_catalog_branch_dml(lake: CountingCatalog) -> None:
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "INSERT INTO t VALUES (4, 'main')",
+        "INSERT INTO t.branch_dev VALUES (10, 'dev'), (11, 'dev')",
+        # The branch is changed with the table's schema.
+        "ALTER TABLE t ADD COLUMN note VARCHAR",
+    ]:
+        ctx.execute(statement)
+    # Row 3 is deleted on the branch only, by a delete file a filter on `k` prunes.
+    table = lake.load_table(("tpch", "t"))
+    head = table.snapshot_by_name("dev")
+    assert head is not None
+    tasks = table.scan(snapshot_id=head.snapshot_id).plan_files()
+    shared = next(t.file.file_path for t in tasks if t.file.record_count == 3)
+    k = struct.pack("<q", 3)
+    _add_position_deletes(table, {shared: [2]}, row_bounds={1: (k, k)}, branch="dev")
+    main = table_rows(lake, "tpch", "t")
+
+    def dev() -> list[tuple[Any, ...]]:
+        return ctx.execute("SELECT * FROM t.branch_dev ORDER BY k", eager=True).rows()
+
+    res = ctx.execute("UPDATE t.branch_dev SET v = 'u' WHERE k = 1", eager=True)
+    assert res.item() == "UPDATE lake.tpch.t (branch 'dev')"
+    assert dev() == [
+        (1, "u", None),
+        (2, "b", None),
+        (10, "dev", None),
+        (11, "dev", None),
+    ]
+    # A rewrite, then a whole file.
+    ctx.execute("DELETE FROM t.branch_dev WHERE k = 10")
+    ctx.execute("DELETE FROM t.branch_dev WHERE k = 11")
+    assert dev() == [(1, "u", None), (2, "b", None)]
+    lake.loads.clear()
+    ctx.execute("INSERT OVERWRITE t.branch_dev VALUES (1, 'u', NULL), (2, 'b', NULL)")
+    loads = lake.loads.copy()
+    # A read of the target is of its load: no other load.
+    for statement in [
+        "MERGE INTO t.branch_dev AS d USING (SELECT k + 20 AS k FROM t.branch_dev) AS s "
+        "ON d.k = s.k WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, 'm')",
+        "INSERT OVERWRITE t.branch_dev SELECT k, v, 'n' FROM t.branch_dev WHERE k > 20",
+    ]:
+        lake.loads.clear()
+        ctx.execute(statement)
+        assert lake.loads == loads
+    assert dev() == [(21, "m", "n"), (22, "m", "n")]
+    res = ctx.execute("TRUNCATE TABLE t.branch_dev", eager=True)
+    assert res.item() == "TRUNCATE TABLE lake.tpch.t (branch 'dev')"
+    assert dev() == []
+    assert table_rows(lake, "tpch", "t") == main
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("change", ["deleted", "appended", "rolled back"])
+def test_catalog_branch_replace_from_newer_table(
+    lake: CountingCatalog, change: str
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.expressions import EqualTo, Reference
+
+    from polars.io.iceberg._delete import _candidate_tasks, _write_rows, _WriteBase
+    from polars.io.iceberg._sink import _ReplaceFiles
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "INSERT INTO t.branch_dev VALUES (3)",
+    ]:
+        ctx.execute(statement)
+    # An update of row 1, planned on the branch's head.
+    base = _WriteBase.of(lake.load_table(("tpch", "t")), "dev")
+    row_filter = EqualTo(Reference("k"), 1)  # type: ignore[call-arg, arg-type]
+    tasks = _candidate_tasks(base, row_filter)
+    replace = _ReplaceFiles(
+        data_files=[t.file for t in tasks],
+        conflict_filter=row_filter,
+        snapshot_id=base.snapshot_id,
+        schema_id=base.table.metadata.current_schema_id,
+        spec_id=base.table.metadata.default_spec_id,
+    )
+    table = lake.load_table(("tpch", "t"))
+    if change == "deleted":
+        # Of row 2, with bounds that the update's filter on row 1 prunes.
+        k = struct.pack("<q", 2)
+        path = tasks[0].file.file_path
+        _add_position_deletes(table, {path: [1]}, row_bounds={1: (k, k)}, branch="dev")
+    elif change == "appended":
+        table.append(
+            pa.table({"k": [1]}, schema=table.schema().as_arrow()), branch="dev"
+        )
+    else:
+        # Back to the snapshot before the one read.
+        head = table.snapshot_by_name("dev")
+        assert head is not None
+        assert head.parent_snapshot_id is not None
+        parent = head.parent_snapshot_id
+        table.manage_snapshots().remove_branch("dev").commit()
+        table.manage_snapshots().create_branch(parent, "dev").commit()
+    before = lake.load_table(("tpch", "t")).snapshot_by_name("dev")
+    # Committed on the table as it is now, as a sink loaded elsewhere would.
+    newer = _WriteBase(lake.load_table(("tpch", "t")), "dev", base.snapshot_id)
+    match = {"deleted": "deleted rows", "rolled back": "no longer extends"}
+    with pytest.raises(ValidationException, match=match.get(change)):
+        _write_rows(
+            newer, pl.LazyFrame({"k": [10, 2]}), "append", None, replace=replace
+        )
+    assert lake.load_table(("tpch", "t")).snapshot_by_name("dev") == before
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "race", ["main", "deleted", "dropped", "dropped, no rows", "dropped, landed"]
+)
+def test_catalog_branch_dml_concurrent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table import Table
+
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    lake = RacesCatalog(
+        "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
+    )
+    lake.create_namespace(("tpch",))
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t CREATE BRANCH dev",
+    ]:
+        ctx.execute(statement)
+
+    def commit_meanwhile() -> None:
+        table = lake.load_table(("tpch", "t"))
+        if race == "main":
+            table.append(pa.table({"k": [3]}, schema=table.schema().as_arrow()))
+        elif race == "deleted":
+            path = next(iter(table.scan().plan_files())).file.file_path
+            _add_position_deletes(table, {path: [1]}, branch="dev")
+        else:
+            table.manage_snapshots().remove_branch("dev").commit()
+
+    lake.races = [commit_meanwhile]
+    # One row of the file is a rewrite, both rows the whole file.
+    query = "DELETE FROM t.branch_dev WHERE k " + (
+        "<= 2" if race in ("dropped", "dropped, landed") else "= 1"
+    )
+    if race == "dropped, no rows":
+        # Nothing to commit: PyIceberg only refreshes the table, after the drop.
+        lake.races = []
+        query = "DELETE FROM t.branch_dev WHERE k = 9"
+        refresh = Table.refresh
+
+        def dropped_first(table: Table) -> Table:
+            monkeypatch.setattr(Table, "refresh", refresh)
+            commit_meanwhile()
+            return refresh(table)
+
+        monkeypatch.setattr(Table, "refresh", dropped_first)
+    if race == "dropped, landed":
+        # The commit lands, its response is lost, and `dev` goes before the reload.
+        lake.races = []
+        commit_table = lake.commit_table
+
+        def landed_then_dropped(*args: Any) -> Any:
+            commit_table(*args)
+            monkeypatch.setattr(lake, "commit_table", commit_table)
+            commit_meanwhile()
+            msg = "response lost"
+            raise ServerError(msg)
+
+        monkeypatch.setattr(lake, "commit_table", landed_then_dropped)
+        ctx.execute(query)
+        assert "dev" not in lake.load_table(("tpch", "t")).metadata.refs
+        assert table_rows(lake, "tpch", "t") == [(1,), (2,)]
+        return
+    if race == "main":
+        # Retried onto the branch's head, keeping main's commit.
+        ctx.execute(query)
+        assert table_rows(lake, "tpch", "t") == [(1,), (2,), (3,)]
+        assert ctx.execute("SELECT k FROM t.branch_dev", eager=True).rows() == [(2,)]
+        return
+    match = "deleted rows" if race == "deleted" else "no longer a branch"
+    with pytest.raises(ValidationException, match=match):
+        ctx.execute(query)
+    assert lake.races == []
+    refs = lake.load_table(("tpch", "t")).metadata.refs
+    assert ("dev" in refs) == (race == "deleted")
 
 
 @pytest.mark.slow

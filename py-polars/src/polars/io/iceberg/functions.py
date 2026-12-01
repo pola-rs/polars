@@ -376,7 +376,7 @@ def delete_iceberg(
     from pyiceberg.catalog import load_catalog
     from pyiceberg.expressions import AlwaysFalse
 
-    from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._delete import _delete_rows, _WriteBase
     from polars.io.iceberg._utils import predicate_to_pyiceberg_delete_filter
 
     issue_unstable_warning("`delete_iceberg` is considered unstable.")
@@ -397,7 +397,7 @@ def delete_iceberg(
     if delete_filter == AlwaysFalse():
         return
     _delete_rows(
-        table,
+        _WriteBase.of(table, "main"),
         delete_filter,
         predicate,
         storage_options,
