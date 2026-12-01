@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+import re
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -741,3 +742,31 @@ def test_lazyframe_resolver_row_index_then_projection(engine: Any) -> None:
     ]
     for q in queries:
         assert_frame_equal(q(lf).collect(engine=engine), q(df.lazy()).collect())
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_cse_temporary_not_frame_height(engine: Any) -> None:
+    # CSE ran inside the nested optimize of the resolved plan, so the late projection
+    # pushdown took its temporary for a frame-height column and pushed `len()` to the scan
+    base = pl.LazyFrame({"x": [1, 2, 3, 4, 5]})
+    inner = base.select(pl.col("x").sum() * pl.col("x").sum())
+    nested = InMemoryLazyFrameResolver(inner).lazy()
+
+    for lf in [
+        InMemoryLazyFrameResolver(inner).lazy(),
+        InMemoryLazyFrameResolver(nested).lazy(),  # nested resolver
+    ]:
+        q = lf.select(pl.len())
+        assert q.collect(engine=engine).item() == 1
+        assert lf.collect(engine=engine).item() == 225
+
+
+def test_lazyframe_resolver_cse_applies_once_to_resolved_plan() -> None:
+    base = pl.LazyFrame({"x": [1, 2, 3, 4, 5]})
+    inner = base.select(pl.col("x").sum() * pl.col("x").sum())
+    lf = InMemoryLazyFrameResolver(InMemoryLazyFrameResolver(inner).lazy()).lazy()
+
+    # CSE still applies to the resolved plan, once: one temporary
+    plan = lf.explain()
+    assert len(set(re.findall(r"__POLARS_CSER_\w+", plan))) == 1
+    assert lf.collect().item() == 225
