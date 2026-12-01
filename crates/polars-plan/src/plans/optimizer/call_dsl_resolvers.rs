@@ -345,9 +345,16 @@ pub(super) fn call_dsl_resolvers(
                     }
                 }
 
+                // Common subexpression elimination must run once, in the outermost `optimize`,
+                // after the late projection pushdown. Run here, it would leave CSE temporaries in
+                // the resolved plan, which that pass treats as frame-height columns (`len()`
+                // pushed to the scan). The outer pass descends into `resolved_ir`. Clearing it
+                // here also covers nested resolvers and keeps the temporary names unique.
+                let nested_opt_flags = opt_flags & !OptFlags::COMM_SUBEXPR_ELIM;
+
                 ir_node = optimize(
                     ir_node,
-                    opt_flags,
+                    nested_opt_flags,
                     ir_arena,
                     expr_arena,
                     optimize_scratch.get(),
