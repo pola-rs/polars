@@ -250,7 +250,7 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
 /// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
 /// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
 /// results with boolean operators.
-pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+pub fn is_infallible_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
     let ctx = ToFieldContext::new(expr_arena, schema);
     let dtype = |node: Node| {
         expr_arena
@@ -290,7 +290,7 @@ pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &S
                         .iter()
                         .all(|e| is_single_literal_ae(e.node(), expr_arena))
                 };
-                let simple = match function {
+                let infallible = match function {
                     IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
                     | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
                     // The values are compared with the elements of the list.
@@ -314,10 +314,10 @@ pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &S
                     },
                     _ => false,
                 };
-                if simple {
+                if infallible {
                     stack.push(input[0].node());
                 }
-                simple
+                infallible
             },
             _ => false,
         }

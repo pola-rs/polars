@@ -220,6 +220,7 @@ impl EqualityProbeInit {
                 data_sequence_number: self.data_sequence_number,
                 key_names: self.key_names,
                 groups,
+                filter: None,
                 rows_probed: RelaxedCell::new_u64(0),
                 rows_deleted: RelaxedCell::new_u64(0),
             },
@@ -240,6 +241,8 @@ pub struct EqualityProbe {
     data_sequence_number: i64,
     key_names: Vec<PlSmallStr>,
     groups: Vec<ProbeGroup>,
+    /// Where the scan's filter runs, if it has one.
+    pub filter: Option<&'static str>,
     rows_probed: RelaxedCell<u64>,
     rows_deleted: RelaxedCell<u64>,
 }
@@ -324,8 +327,13 @@ impl EqualityProbe {
     }
 
     pub fn log_counts(&self) {
+        let filter = self
+            .filter
+            .map(|f| format!("filter: {f}, "))
+            .unwrap_or_default();
         eprintln!(
-            "[EqualityDeletes]: scan_source_idx: {}, single pass, rows probed: {}, deleted: {}",
+            "[EqualityDeletes]: scan_source_idx: {}, single pass, {filter}rows probed: {}, \
+            deleted: {}",
             self.scan_source_idx,
             self.rows_probed.load(),
             self.rows_deleted.load(),

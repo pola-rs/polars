@@ -508,7 +508,7 @@ async fn start_reader_impl(
     };
 
     // A file with an equality probe also reads the key columns the scan does not project.
-    let (file_projection_builder, hidden_columns, equality_probe) = match equality_probe {
+    let (file_projection_builder, hidden_columns, mut equality_probe) = match equality_probe {
         Some(EqualityProbeRead {
             projection_builder,
             hidden_columns,
@@ -535,9 +535,12 @@ async fn start_reader_impl(
 
     let mut extra_ops_post = extra_ops_this_file;
 
-    // With a probe, the reader may only run a predicate that cannot raise, as it sees deleted rows.
-    let keep_predicate_in_post =
-        equality_probe.is_some() && extra_ops_post.predicate.as_ref().is_some_and(|p| !p.simple);
+    // With a probe, the reader may only run an infallible predicate, as it sees deleted rows.
+    let keep_predicate_in_post = equality_probe.is_some()
+        && extra_ops_post
+            .predicate
+            .as_ref()
+            .is_some_and(|p| p.fallible);
 
     let (
         mut projection_to_reader,
@@ -554,6 +557,16 @@ async fn start_reader_impl(
         extra_ops_post: &mut extra_ops_post,
     }
     .push_operations();
+
+    if let Some(probe) = &mut equality_probe {
+        probe.filter = match (predicate.is_some(), extra_ops_post.predicate.is_some()) {
+            (false, false) => None,
+            (true, false) => Some("reader"),
+            (true, true) => Some("reader and after probe"),
+            (false, true) if keep_predicate_in_post => Some("after probe (fallible)"),
+            (false, true) => Some("after probe"),
+        };
+    }
 
     // Columns that are only read to evaluate the predicate.
     //

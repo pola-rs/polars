@@ -1039,12 +1039,12 @@ def _collect_verbose(
 
 
 def _probe_lines(log: str) -> dict[int, str]:
-    """`single pass` or `two passes (<reason>)` per data file, by its index."""
+    """The read path per data file, by its index, and where a single pass filters."""
     return {
         int(m[1]): m[2]
         for m in re.finditer(
             r"^\[EqualityDeletes\]: scan_source_idx: (\d+), "
-            r"(single pass|two passes \([^)]*\))",
+            r"(single pass(?:, filter: [^,]+)?|two passes \([^)]*\))",
             log,
             re.MULTILINE,
         )
@@ -1106,15 +1106,6 @@ def test_scan_equality_deletes_read_path(
     assert _probe_lines(log) == {0: "two passes (position deletes)", 1: "single pass"}
 
 
-def _assert_filter_in_data_reads(log: str, n_data_files: int) -> None:
-    """Assert that the filter reaches the reader of each data file."""
-    reads = [
-        x for x in log.splitlines() if x.startswith("[ParquetFileReader]: project:")
-    ]
-    # Delete files are read without a filter.
-    assert sum("predicate: Some(" in x for x in reads) == n_data_files
-
-
 _DELETED_IDS = {3, 17, 42, 150, 151, 197, 198, 199}
 _STRICT_S = pl.col("s").cast(pl.Int64, strict=True)
 # Holds the `s` of every live row, but not "bad".
@@ -1168,47 +1159,51 @@ def _filter_in_reader_scan(
 
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
-    ("query", "parallel", "in_reader"),
+    ("query", "parallel", "filter_at"),
     [
         # The key is only in the filter.
-        (lambda q: q.filter(pl.col("id") < 45).select("v"), "auto", True),
-        (lambda q: q.filter(pl.col("id") == 42).select("v"), "auto", False),
+        (lambda q: q.filter(pl.col("id") < 45).select("v"), "auto", "reader"),
+        (lambda q: q.filter(pl.col("id") == 42).select("v"), "auto", None),
         (
             lambda q: q.filter(pl.col("id").is_in([3, 4, 150])).select(pl.len()),
             "auto",
-            False,
+            None,
         ),
-        (lambda q: q.filter(pl.col("id").is_null()).select("v"), "auto", False),
+        (lambda q: q.filter(pl.col("id").is_null()).select("v"), "auto", None),
         # The key is not in the scan's projection.
-        (lambda q: q.filter(pl.col("x") > 1400).select("v"), "auto", True),
+        (lambda q: q.filter(pl.col("x") > 1400).select("v"), "auto", "reader"),
         # The key is in the output, and another column is only in the filter.
-        (lambda q: q.filter(pl.col("x") > 300).select("id"), "auto", False),
+        (lambda q: q.filter(pl.col("x") > 300).select("id"), "auto", None),
         (
             lambda q: q.filter(~(pl.col("id") >= 20) | (pl.col("id") == 160)),
             "auto",
-            False,
+            None,
         ),
         # Deleted rows hold an `s` that does not cast to an integer, or compare with
         # the Enum: these filters raise if the reader applies them.
         (
             lambda q: q.filter((_STRICT_S > 150) | (pl.col("id") < 10)).select("v"),
             "auto",
-            False,
+            "after probe (fallible)",
         ),
         (
             lambda q: q.filter(pl.col("s") < pl.lit("40", dtype=_S_ENUM)),
             "auto",
-            False,
+            None,
         ),
         # Deleted rows would be the top k.
-        (lambda q: q.sort("x", descending=True).head(3), "auto", True),
-        (lambda q: q.filter(pl.col("id") > 140).head(5), "auto", False),
+        (lambda q: q.sort("x", descending=True).head(3), "auto", "reader"),
+        (lambda q: q.filter(pl.col("id") > 140).head(5), "auto", None),
         # The reader filters only partly, so the filter also runs after the probe.
-        (lambda q: q.filter(pl.col("id") < 45).select("v"), "row_groups", True),
+        (
+            lambda q: q.filter(pl.col("id") < 45).select("v"),
+            "row_groups",
+            "reader and after probe",
+        ),
         (
             lambda q: q.filter((_STRICT_S > 150) | (pl.col("id") < 10)).select("v"),
             "row_groups",
-            False,
+            None,
         ),
     ],
 )
@@ -1218,17 +1213,18 @@ def test_scan_equality_deletes_filter_in_reader(
     capfd: pytest.CaptureFixture[str],
     query: Callable[[pl.LazyFrame], pl.LazyFrame],
     parallel: Literal["auto", "row_groups"],
-    in_reader: bool,
+    filter_at: str | None,
 ) -> None:
     q, live = _filter_in_reader_scan(tmp_path, parallel)
 
     expect = query(live).collect()
     assert_frame_equal(query(q).collect(), expect)
     assert_frame_equal(query(_two_passes(q)).collect(), expect)
-    if in_reader:
+    if filter_at is not None:
         out, log = _collect_verbose(query(q), plmonkeypatch, capfd)
         assert_frame_equal(out, expect)
-        _assert_filter_in_data_reads(log, 2)
+        path = f"single pass, filter: {filter_at}"
+        assert _probe_lines(log) == {0: path, 1: path}
 
 
 @pytest.mark.write_disk
