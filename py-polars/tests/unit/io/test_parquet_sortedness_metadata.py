@@ -14,7 +14,8 @@ KEY = b"polars:sortedness"
 
 def file_metadata(f: io.BytesIO) -> dict[bytes, bytes]:
     f.seek(0)
-    return pq.ParquetFile(f).metadata.metadata
+    metadata: dict[bytes, bytes] = pq.ParquetFile(f).metadata.metadata
+    return metadata
 
 
 def sortedness(f: io.BytesIO) -> dict[str, Any] | None:

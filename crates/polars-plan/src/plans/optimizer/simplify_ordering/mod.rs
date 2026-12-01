@@ -204,7 +204,11 @@ fn collect_fact_scans(
             let from_right = matches!(args.maintain_order, MO::Right | MO::RightLeft)
                 && matches!(args.how, JoinType::Inner | JoinType::Right);
             collect_fact_scans(
-                if from_right { *input_right } else { *input_left },
+                if from_right {
+                    *input_right
+                } else {
+                    *input_left
+                },
                 ir_arena,
                 seen,
                 scans,
