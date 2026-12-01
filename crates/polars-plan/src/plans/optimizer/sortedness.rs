@@ -339,8 +339,8 @@ pub struct IRSorted {
     pub constants: Arc<[Constant]>,
 }
 
-// Provenance: a fact derived from an inferred one is inferred. A constant that several sources
-// give is stated if any one of them states it (each alone proves it).
+// Provenance: a fact derived from an inferred one is inferred. A constant or parted set that
+// several sources give is stated if any one of them states it (each alone proves it).
 
 impl IRSorted {
     pub fn from_list(list: impl Into<Arc<[ColOrder]>>) -> Self {
@@ -423,7 +423,8 @@ impl IRSorted {
         let mut sets = self.parted_sets.to_vec();
         if !set.is_empty() {
             match sets.iter_mut().find(|s| same_set(&s.columns, &set)) {
-                Some(s) => s.stated &= stated,
+                // A distinct or group_by on the set proves it by itself.
+                Some(s) => s.stated |= stated,
                 None => sets.push(PartedSet {
                     columns: set.into(),
                     stated,
@@ -1529,5 +1530,22 @@ mod tests {
         assert!(merged.is_stated_constant("c"));
         let merged = inferred().with_constants([Constant::new("c".into(), false)]);
         assert!(merged.is_constant("c") && !merged.is_stated_constant("c"));
+    }
+
+    #[test]
+    fn test_with_parted_set_is_stated_if_any_source_states_it() {
+        let set = || vec![PlSmallStr::from("a"), PlSmallStr::from("b")];
+        let merged = IRSorted::default()
+            .with_parted_set(set(), false)
+            .with_parted_set(set(), true);
+        assert!(merged.parted_sets[0].stated);
+        let merged = IRSorted::default()
+            .with_parted_set(set(), true)
+            .with_parted_set(set(), false);
+        assert!(merged.parted_sets[0].stated);
+        let merged = IRSorted::default()
+            .with_parted_set(set(), false)
+            .with_parted_set(set(), false);
+        assert!(!merged.parted_sets[0].stated);
     }
 }
