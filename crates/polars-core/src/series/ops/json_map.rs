@@ -163,6 +163,10 @@ fn from_json_decoded_rec(
         },
         #[cfg(feature = "dtype-extension")]
         DataType::Extension(typ, storage) => {
+            polars_ensure!(
+                !storage.is_extension(),
+                InvalidOperation: "cannot decode JSON into `{target}`: extension types cannot be nested directly"
+            );
             Ok(from_json_decoded_rec(series, storage, ignore_errors)?.into_extension(typ.clone()))
         },
         _ => cast_leaf(series.clone(), target, ignore_errors),

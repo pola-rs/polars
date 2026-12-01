@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dataframes
 
@@ -1410,6 +1410,16 @@ def test_json_read_struct_extension(path: str) -> None:
         "a", [{"x": 1, "y": [2, 3]}, {"x": None, "y": None}, None], dtype=storage
     ).ext.to(dtype)
     assert_series_equal(s, expected)
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+def test_json_read_nested_extension_raises(path: str) -> None:
+    dtype = pl.Extension(
+        name=JSON_STRUCT_EXTENSION,
+        storage=pl.Extension(name=JSON_STRUCT_EXTENSION, storage=pl.Int64),
+    )
+    with pytest.raises(InvalidOperationError, match="cannot be nested directly"):
+        _read_json_column(path, ["1"], dtype)
 
 
 def test_json_roundtrip_array_and_extension() -> None:
