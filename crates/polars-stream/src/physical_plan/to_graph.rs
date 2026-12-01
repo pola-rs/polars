@@ -771,19 +771,44 @@ fn to_graph_rec<'a>(
             input,
             key,
             aggs,
+            reduce,
             slice,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let input_key = to_graph_rec(input.node, ctx)?;
-            let aggs = aggs
-                .iter()
-                .map(|e| {
-                    Ok((
-                        e.output_name().clone(),
-                        create_stream_expr(e, ctx, &input_schema)?,
-                    ))
-                })
-                .collect::<PolarsResult<Arc<[_]>>>()?;
+            let aggs = if *reduce {
+                let mut reductions = Vec::with_capacity(aggs.len());
+                for agg in aggs {
+                    let (reduction, input_nodes) =
+                        into_reduction(agg.node(), ctx.expr_arena, &input_schema, true)?;
+                    let cols: Vec<PlSmallStr> = input_nodes
+                        .iter()
+                        .map(|node| {
+                            let AExpr::Column(col) = ctx.expr_arena.get(*node) else {
+                                unreachable!()
+                            };
+                            col.clone()
+                        })
+                        .collect();
+                    reductions.push(nodes::sorted_group_by::SortedReduction {
+                        reduction,
+                        cols,
+                        name: agg.output_name().clone(),
+                    });
+                }
+                nodes::sorted_group_by::SortedAggs::Reduce(Arc::new(reductions))
+            } else {
+                nodes::sorted_group_by::SortedAggs::Eval(
+                    aggs.iter()
+                        .map(|e| {
+                            Ok((
+                                e.output_name().clone(),
+                                create_stream_expr(e, ctx, &input_schema)?,
+                            ))
+                        })
+                        .collect::<PolarsResult<Arc<[_]>>>()?,
+                )
+            };
 
             ctx.graph.add_node(
                 nodes::sorted_group_by::SortedGroupBy::new(key.clone(), aggs, *slice, input_schema),

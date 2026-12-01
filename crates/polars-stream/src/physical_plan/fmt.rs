@@ -463,12 +463,16 @@ fn visualize_plan_rec(
             input,
             key,
             aggs,
+            reduce,
             slice,
         } => {
             let mut s = String::new();
             s.push_str("sorted-group-by\\n");
             let f = &mut s;
             write!(f, "key: {key}\\n").unwrap();
+            if *reduce {
+                write!(f, "reductions\\n").unwrap();
+            }
             if let Some(slice) = slice {
                 write!(f, "slice: {slice}\\n").unwrap();
             }

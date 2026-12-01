@@ -342,7 +342,10 @@ pub enum PhysNodeKind {
     SortedGroupBy {
         input: PhysStream,
         key: PlSmallStr,
+        /// If `reduce`, aggregations over columns of the input that are evaluated with grouped
+        /// reductions, else expressions evaluated on the groups.
         aggs: Vec<ExprIR>,
+        reduce: bool,
         /// Positive slice.
         slice: Option<Slice>,
     },

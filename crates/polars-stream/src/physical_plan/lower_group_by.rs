@@ -3,7 +3,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    Field, IDX_DTYPE, InitHashMaps, PlIndexMap, PlIndexSet, SortMultipleOptions,
+    Field, IDX_DTYPE, InitHashMaps, PlHashSet, PlIndexMap, PlIndexSet, SortMultipleOptions,
 };
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
@@ -1435,6 +1435,125 @@ fn try_build_streaming_group_by_with_key_ranges(
     Ok(Some(out))
 }
 
+/// An aggregation set that the sorted group-by can evaluate with grouped reductions.
+struct SortedReductions {
+    /// The key column followed by the inputs of the reductions.
+    pre_select: Vec<ExprIR>,
+    /// The reductions, each an aggregation over columns of the pre-select.
+    aggs: Vec<ExprIR>,
+    /// Computes the output aggregations from the reductions' outputs.
+    post_select: Vec<ExprIR>,
+}
+
+/// Decomposes the aggregations as the hash group-by does: aggregations over elementwise inputs
+/// combined elementwise. Returns `None` (falling back to evaluating the expressions on the groups)
+/// unless all of them decompose, and every aggregation input is elementwise.
+fn try_lower_sorted_reductions(
+    input_schema: &Schema,
+    key: &PlSmallStr,
+    aggs: &[ExprIR],
+    expr_arena: &mut Arena<AExpr>,
+    expr_props: &mut ExprProperties,
+) -> Option<SortedReductions> {
+    // Counts only read the lengths of the groups: evaluating them on the groups costs less per
+    // group than a reduction does.
+    if aggs.iter().all(|a| {
+        matches!(
+            expr_arena.get(a.node()),
+            AExpr::Len | AExpr::Agg(IRAggExpr::Count { .. })
+        )
+    }) {
+        return None;
+    }
+
+    let mut canonical_exprs = CanonicalExprMap::new();
+    let merged_aggs = merge_min_max_by(
+        aggs,
+        input_schema,
+        &mut canonical_exprs,
+        expr_props,
+        expr_arena,
+    );
+    let aggs = merged_aggs.as_deref().unwrap_or(aggs);
+
+    let mut uniq_input_names = PlIndexMap::new();
+    let mut trans_agg_exprs = Vec::new();
+    let mut uniq_agg_exprs = PlIndexMap::new();
+    let mut uniq_elementwise_exprs = PlIndexMap::new();
+    let mut substream_input_ids = PlIndexSet::new();
+    let unique_input_ids = PlIndexSet::new();
+    let mut post_select = Vec::with_capacity(aggs.len());
+    for agg in aggs {
+        let trans_node = try_lower_elementwise_scalar_agg_expr(
+            agg.node(),
+            GroupByLowerKind::Groups,
+            input_schema,
+            &mut canonical_exprs,
+            expr_props,
+            expr_arena,
+            &mut trans_agg_exprs,
+            &mut uniq_input_names,
+            &mut uniq_agg_exprs,
+            &mut uniq_elementwise_exprs,
+            &mut substream_input_ids,
+            &unique_input_ids,
+        )?;
+        // The post-select sees one row per group.
+        if !expr_props.is_elementwise(trans_node, expr_arena) {
+            return None;
+        }
+        post_select.push(ExprIR::new(
+            trans_node,
+            OutputName::Alias(agg.output_name().clone()),
+        ));
+    }
+
+    // Every input of a reduction must be computable before the node.
+    if uniq_agg_exprs
+        .values()
+        .any(|(_, ids)| ids.iter().any(|i| !uniq_elementwise_exprs.contains_key(i)))
+    {
+        return None;
+    }
+
+    let mut pre_select = vec![AExprBuilder::col(key.clone(), expr_arena).expr_ir(key.clone())];
+    let mut kept_columns = PlHashSet::new();
+    kept_columns.insert(key.clone());
+    let mut renames = PlIndexMap::new();
+    for id in uniq_elementwise_exprs.keys() {
+        let node = canonical_exprs.representative(*id);
+        let name = uniq_input_names[id].clone();
+        if let AExpr::Column(c) = expr_arena.get(node) {
+            // A column is read as it is, not copied under a new name.
+            let c = c.clone();
+            if kept_columns.insert(c.clone()) {
+                pre_select.push(AExprBuilder::col(c.clone(), expr_arena).expr_ir(c.clone()));
+            }
+            renames.insert(name, c);
+        } else {
+            pre_select.push(ExprIR::new(node, OutputName::Alias(name)));
+        }
+    }
+
+    let aggs = uniq_agg_exprs
+        .values()
+        .map(|(agg, _)| {
+            if renames.is_empty() {
+                agg.clone()
+            } else {
+                let node = rename_columns(agg.node(), expr_arena, &renames);
+                ExprIR::new(node, agg.output_name_inner().clone())
+            }
+        })
+        .collect();
+
+    Some(SortedReductions {
+        pre_select,
+        aggs,
+        post_select,
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 pub fn try_build_sorted_group_by(
     input: PhysStream,
@@ -1469,26 +1588,33 @@ pub fn try_build_sorted_group_by(
     let mut input_column = unique_column_name();
     let mut projected = false;
     let mut row_encoded: Option<Vec<Field>> = None;
+    let mut struct_key = false;
 
     if keys.len() > 1 || keys[0].dtype(input_schema, expr_arena)?.is_nested() {
         let key_fields = keys
             .iter()
             .map(|k| k.field(input_schema, expr_arena))
             .collect::<PolarsResult<Vec<_>>>()?;
-        let expr = AExprBuilder::row_encode(
-            keys.to_vec(),
-            key_fields.iter().map(|k| k.dtype().clone()).collect(),
-            RowEncodingVariant::Ordered {
-                descending: None,
-                nulls_last: None,
-            },
-            false,
-            expr_arena,
-        )
+        // Several keys are kept together as the fields of a struct, which costs nothing to make.
+        // A nested key is row-encoded: only equal rows have to be found, not their order.
+        struct_key = keys.len() > 1 && !key_fields.iter().any(|f| f.dtype().is_nested());
+        let expr = if struct_key {
+            AExprBuilder::function(keys.to_vec(), IRFunctionExpr::AsStruct, expr_arena)
+        } else {
+            AExprBuilder::row_encode(
+                keys.to_vec(),
+                key_fields.iter().map(|k| k.dtype().clone()).collect(),
+                RowEncodingVariant::Unordered,
+                false,
+                expr_arena,
+            )
+        }
         .expr_ir(input_column.clone());
         input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_props, ctx)?;
         projected = true;
-        row_encoded = Some(key_fields);
+        if !struct_key {
+            row_encoded = Some(key_fields);
+        }
     } else if !matches!(expr_arena.get(keys[0].node()), AExpr::Column(c) if c == keys[0].output_name())
     {
         input = build_hstack_stream(
@@ -1505,6 +1631,32 @@ pub fn try_build_sorted_group_by(
     }
 
     let key = AExprBuilder::col(input_column.clone(), expr_arena).expr_ir(input_column.clone());
+
+    // Evaluate the aggregations with grouped reductions if they all decompose, else on the groups.
+    let reductions = try_lower_sorted_reductions(
+        input.output_schema(phys_sm),
+        &input_column,
+        aggs,
+        expr_arena,
+        expr_props,
+    );
+    let node_aggs;
+    let mut post_select = None;
+    if let Some(reductions) = reductions {
+        input = build_select_stream(
+            input,
+            &reductions.pre_select,
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+        )?;
+        node_aggs = reductions.aggs;
+        post_select = Some(reductions.post_select);
+    } else {
+        node_aggs = aggs.to_vec();
+    }
+    let reduce = post_select.is_some();
 
     let schema = input.output_schema(phys_sm).clone();
     if !are_keys_sorted {
@@ -1525,7 +1677,7 @@ pub fn try_build_sorted_group_by(
         input_column.clone(),
         schema.get(input_column.as_str()).unwrap().clone(),
     );
-    for agg in aggs {
+    for agg in &node_aggs {
         let field = agg.field(schema.as_ref(), expr_arena)?;
         let dtype = field.dtype.materialize_unknown(true)?;
         let dtype = if agg.is_scalar(expr_arena) {
@@ -1540,35 +1692,43 @@ pub fn try_build_sorted_group_by(
         PhysNodeKind::SortedGroupBy {
             input,
             key: input_column.clone(),
-            aggs: aggs.to_vec(),
+            aggs: node_aggs,
+            reduce,
             slice: options.slice.filter(|slice| slice.is_positive()),
         },
     )));
+    if let Some(post_select) = post_select {
+        let key_col =
+            AExprBuilder::col(input_column.clone(), expr_arena).expr_ir(input_column.clone());
+        let exprs = std::iter::once(key_col)
+            .chain(post_select)
+            .collect::<Vec<_>>();
+        input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
+    }
     if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
         input = build_slice_stream(input, slice, phys_sm);
     }
 
     if projected {
-        if let Some(key_fields) = row_encoded {
-            let expr =
-                AExprBuilder::col(input_column.clone(), expr_arena).expr_ir(input_column.clone());
-            let expr = AExprBuilder::function(
-                vec![expr],
-                IRFunctionExpr::RowDecode {
-                    fields: key_fields,
-                    variant: RowEncodingVariant::Ordered {
-                        descending: None,
-                        nulls_last: None,
+        if row_encoded.is_some() || struct_key {
+            if let Some(key_fields) = row_encoded {
+                let expr = AExprBuilder::col(input_column.clone(), expr_arena)
+                    .expr_ir(input_column.clone());
+                let expr = AExprBuilder::function(
+                    vec![expr],
+                    IRFunctionExpr::RowDecode {
+                        fields: key_fields,
+                        variant: RowEncodingVariant::Unordered,
+                        output: RowEncodingOutputType::AlwaysBinaryOffset,
+                        encode_nulls: None,
                     },
-                    output: RowEncodingOutputType::AlwaysBinaryOffset,
-                    encode_nulls: None,
-                },
-                expr_arena,
-            )
-            .expr_ir(input_column.clone());
-            input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_props, ctx)?;
+                    expr_arena,
+                )
+                .expr_ir(input_column.clone());
+                input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_props, ctx)?;
+            }
 
-            // Unnest the row encoded columns.
+            // Unnest the key columns.
             input = PhysStream::first(phys_sm.insert(PhysNode::new(
                 output_schema.clone(),
                 PhysNodeKind::Map {
