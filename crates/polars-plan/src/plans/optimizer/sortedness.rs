@@ -12,7 +12,6 @@ use polars_utils::unique_id::UniqueId;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "round_series")]
 use crate::dsl::Operator;
 #[cfg(all(feature = "strings", feature = "concat_str"))]
 use crate::plans::IRStringFunction;
@@ -27,6 +26,15 @@ use crate::plans::{
 use crate::prelude::{JoinType, MaintainOrderJoin};
 
 /// Container for sortedness state at each stage in an IR plan.
+///
+/// # Invariant
+///
+/// A fact about the row order (`IRSorted::list`) is only recorded where the order of the rows is
+/// preserved: the order pass (`simplify_ordering`) runs first and clears the `maintain_order` flag
+/// of every node whose output order is not observed, and the arms below drop their facts when the
+/// flag is cleared. The exceptions are the facts that don't depend on the row order:
+/// `IRSorted::constants` and the exact-set `IRSorted::parted_sets` of a group_by or distinct
+/// output, which stay true under any permutation of the rows.
 #[derive(Debug)]
 pub struct IRPlanSorted(PlIndexMap<Node, IRSorted>);
 
@@ -71,6 +79,33 @@ impl IRPlanSorted {
         input_schema: &Schema,
     ) -> Option<Vec<AExprSorted>> {
         are_keys_sorted_any(self.get(at), keys, expr_arena, input_schema)
+    }
+
+    pub fn are_keys_sorted_any_modulo_constants(
+        &self,
+        at: Node,
+        keys: &[ExprIR],
+        expr_arena: &Arena<AExpr>,
+        input_schema: &Schema,
+        stated_only: bool,
+    ) -> Option<Vec<AExprSorted>> {
+        are_keys_sorted_any_modulo_constants(
+            self.get(at),
+            keys,
+            expr_arena,
+            input_schema,
+            stated_only,
+        )
+    }
+
+    pub fn are_keys_parted(
+        &self,
+        at: Node,
+        keys: &[ExprIR],
+        expr_arena: &Arena<AExpr>,
+        input_schema: &Schema,
+    ) -> bool {
+        are_keys_parted(self.get(at), keys, expr_arena, input_schema)
     }
 }
 
@@ -133,8 +168,277 @@ impl From<AExprSorted> for IsSorted {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct IRSorted(pub Arc<[Sorted]>);
+/// How the rows are ordered by a column, given equal values of the columns before it in the list.
+///
+/// `AExprSorted` and the `Sorted` hint keep their `descending: Option<bool>` wire format (they are
+/// part of the serialized DSL); `OrderKind` is what the resolver reasons with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrderKind {
+    Asc,
+    Desc,
+    /// Sorted, in an unknown direction (rolling and dynamic index columns, `merge_sorted`).
+    SortedUnknown,
+    /// Equal values are contiguous, but the runs are in any order.
+    Grouped,
+}
+
+impl OrderKind {
+    pub fn from_descending(descending: Option<bool>) -> Self {
+        match descending {
+            Some(false) => Self::Asc,
+            Some(true) => Self::Desc,
+            None => Self::SortedUnknown,
+        }
+    }
+
+    /// The direction of a sorted kind. `None` for `SortedUnknown` and `Grouped`.
+    pub fn descending(self) -> Option<bool> {
+        match self {
+            Self::Asc => Some(false),
+            Self::Desc => Some(true),
+            Self::SortedUnknown | Self::Grouped => None,
+        }
+    }
+
+    /// Are the values sorted, as opposed to only grouped?
+    pub fn is_sorted(self) -> bool {
+        !matches!(self, Self::Grouped)
+    }
+
+    pub fn reverse(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+            v => v,
+        }
+    }
+}
+
+impl From<OrderKind> for IsSorted {
+    fn from(kind: OrderKind) -> Self {
+        match kind {
+            OrderKind::Asc => IsSorted::Ascending,
+            OrderKind::Desc => IsSorted::Descending,
+            OrderKind::SortedUnknown | OrderKind::Grouped => IsSorted::Not,
+        }
+    }
+}
+
+/// One entry of the lexicographic order list of an `IRSorted`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColOrder {
+    pub column: PlSmallStr,
+    pub kind: OrderKind,
+    /// If `Some(true)`, nulls (if any) are at the end, if `Some(false)` at the start. `None`
+    /// if unknown, or for `Grouped`.
+    pub nulls_last: Option<bool>,
+    /// Was this stated (a hint, `set_sorted`, a sorted DataFrame, an operation of the plan) as
+    /// opposed to inferred (file metadata, statistics)?
+    pub stated: bool,
+}
+
+impl ColOrder {
+    /// A stated order.
+    pub fn new(column: PlSmallStr, kind: OrderKind, nulls_last: Option<bool>) -> Self {
+        Self {
+            column,
+            kind,
+            nulls_last,
+            stated: true,
+        }
+    }
+
+    /// Mark this order as inferred.
+    pub fn inferred(mut self) -> Self {
+        self.stated = false;
+        self
+    }
+
+    fn with_stated(mut self, stated: bool) -> Self {
+        self.stated = stated;
+        self
+    }
+
+    /// The same order, ignoring where it comes from.
+    pub fn same_order(&self, other: &Self) -> bool {
+        self.column == other.column
+            && self.kind == other.kind
+            && self.nulls_last == other.nulls_last
+    }
+
+    pub fn grouped(column: PlSmallStr) -> Self {
+        Self::new(column, OrderKind::Grouped, None)
+    }
+
+    pub fn from_sorted(s: &Sorted) -> Self {
+        Self::new(
+            s.column.clone(),
+            OrderKind::from_descending(s.descending),
+            s.nulls_last,
+        )
+    }
+
+    fn from_aexpr(column: PlSmallStr, s: AExprSorted) -> Self {
+        Self::new(
+            column,
+            OrderKind::from_descending(s.descending),
+            s.nulls_last,
+        )
+    }
+
+    /// The order as an expression sortedness, if the column is sorted and not only grouped.
+    pub fn as_sorted(&self) -> Option<AExprSorted> {
+        self.kind.is_sorted().then_some(AExprSorted {
+            descending: self.kind.descending(),
+            nulls_last: self.nulls_last,
+        })
+    }
+
+    fn reverse(&self) -> Self {
+        Self::new(
+            self.column.clone(),
+            self.kind.reverse(),
+            self.nulls_last.map(|x| !x),
+        )
+        .with_stated(self.stated)
+    }
+}
+
+/// A column that holds a single value in every row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Constant {
+    pub column: PlSmallStr,
+    pub stated: bool,
+}
+
+impl Constant {
+    pub fn new(column: PlSmallStr, stated: bool) -> Self {
+        Self { column, stated }
+    }
+}
+
+/// Columns whose equal tuples are contiguous in any order of the rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartedSet {
+    pub columns: Arc<[PlSmallStr]>,
+    pub stated: bool,
+}
+
+/// What is known about the order and the values of the rows of a node's output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IRSorted {
+    /// Lexicographic: each column is ordered (sorted or grouped) among equal values of the columns
+    /// before it.
+    pub list: Arc<[ColOrder]>,
+    /// Column sets whose equal tuples are contiguous in any order of the rows (the output of a
+    /// group_by or distinct on exactly these columns). Only matched as an exact set.
+    pub parted_sets: Arc<[PartedSet]>,
+    /// Columns that hold a single value in every row: all their values are equal under Polars'
+    /// total equality (every NaN is equal, and `-0.0 == 0.0`), not necessarily bit-identical.
+    /// Consumers must never substitute a literal for the data of such a column.
+    pub constants: Arc<[Constant]>,
+}
+
+// Provenance: a fact derived from an inferred one is inferred. A constant or parted set that
+// several sources give is stated if any one of them states it (each alone proves it).
+
+impl IRSorted {
+    pub fn from_list(list: impl Into<Arc<[ColOrder]>>) -> Self {
+        Self {
+            list: list.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.parted_sets.is_empty() && self.constants.is_empty()
+    }
+
+    fn non_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
+    }
+
+    pub fn is_constant(&self, column: &str) -> bool {
+        self.constants.iter().any(|c| c.column == column)
+    }
+
+    pub fn is_stated_constant(&self, column: &str) -> bool {
+        self.constants
+            .iter()
+            .any(|c| c.stated && c.column == column)
+    }
+
+    /// Keep what only involves columns accepted by `keep`: the list is cut before the first
+    /// rejected column.
+    fn retain(&self, keep: impl Fn(&PlSmallStr) -> bool) -> Self {
+        let n = self
+            .list
+            .iter()
+            .position(|c| !keep(&c.column))
+            .unwrap_or(self.list.len());
+        Self {
+            list: self.list[..n].into(),
+            parted_sets: self
+                .parted_sets
+                .iter()
+                .filter(|set| set.columns.iter().all(&keep))
+                .cloned()
+                .collect(),
+            constants: self
+                .constants
+                .iter()
+                .filter(|c| keep(&c.column))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Keep only the constants, for a node that permutes the rows.
+    fn only_constants(&self) -> Self {
+        Self {
+            constants: self.constants.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn with_list(mut self, list: Vec<ColOrder>) -> Self {
+        self.list = list.into();
+        self
+    }
+
+    fn with_constants(mut self, new: impl IntoIterator<Item = Constant>) -> Self {
+        let mut constants = self.constants.to_vec();
+        for c in new {
+            match constants.iter_mut().find(|o| o.column == c.column) {
+                // Either source proves it: it is stated if one of them states it.
+                Some(o) => o.stated |= c.stated,
+                None => constants.push(c),
+            }
+        }
+        self.constants = constants.into();
+        self
+    }
+
+    fn with_parted_set(mut self, set: Vec<PlSmallStr>, stated: bool) -> Self {
+        let mut sets = self.parted_sets.to_vec();
+        if !set.is_empty() {
+            match sets.iter_mut().find(|s| same_set(&s.columns, &set)) {
+                // A distinct or group_by on the set proves it by itself.
+                Some(s) => s.stated |= stated,
+                None => sets.push(PartedSet {
+                    columns: set.into(),
+                    stated,
+                }),
+            }
+        }
+        self.parted_sets = sets.into();
+        self
+    }
+}
+
+fn same_set(a: &[PlSmallStr], b: &[PlSmallStr]) -> bool {
+    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
 
 /// Are the keys together sorted in any way?
 ///
@@ -151,12 +455,146 @@ pub fn are_keys_sorted_any(
             expr_arena.get(key.node()),
             expr_arena,
             input_schema,
-            Some(ir_sorted?.0.get(idx..)?),
+            Some(ir_sorted?.list.get(idx..)?),
             idx + 1 < keys.len(),
         )?;
         sortedness.push(s);
     }
     Some(sortedness)
+}
+
+/// Like `are_keys_sorted_any`, but key columns that are constant may be anywhere in the keys, and
+/// constant columns of the order list are skipped. The keys left over must still be sorted, in
+/// order, as a prefix of the list, and there must be at least one. A constant key gets an
+/// arbitrary ascending sortedness: all its values are equal.
+///
+/// With `stated_only`, only stated facts count: the sorted path of a group_by needs the real
+/// order, which an inferred fact doesn't promise.
+pub fn are_keys_sorted_any_modulo_constants(
+    ir_sorted: Option<&IRSorted>,
+    keys: &[ExprIR],
+    expr_arena: &Arena<AExpr>,
+    input_schema: &Schema,
+    stated_only: bool,
+) -> Option<Vec<AExprSorted>> {
+    let ir_sorted = ir_sorted?;
+    if keys.is_empty() {
+        return None;
+    }
+    let is_constant = |c: &str| {
+        if stated_only {
+            ir_sorted.is_stated_constant(c)
+        } else {
+            ir_sorted.is_constant(c)
+        }
+    };
+    if !ir_sorted.constants.iter().any(|c| is_constant(&c.column)) {
+        let sorted = are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema)?;
+        let all_stated = ir_sorted.list.iter().take(keys.len()).all(|c| c.stated);
+        return (!stated_only || all_stated).then_some(sorted);
+    }
+    let is_const_key =
+        |key: &ExprIR| into_column(key.node(), expr_arena).is_some_and(|c| is_constant(c));
+    let list: Vec<ColOrder> = ir_sorted
+        .list
+        .iter()
+        .filter(|c| !is_constant(&c.column))
+        .cloned()
+        .collect();
+    let rest: Vec<&ExprIR> = keys.iter().filter(|k| !is_const_key(k)).collect();
+    if rest.is_empty() || (stated_only && list.iter().take(rest.len()).any(|c| !c.stated)) {
+        return None;
+    }
+    let mut rest_sorted = Vec::with_capacity(rest.len());
+    for (idx, key) in rest.iter().enumerate() {
+        rest_sorted.push(aexpr_sortedness(
+            expr_arena.get(key.node()),
+            expr_arena,
+            input_schema,
+            Some(list.get(idx..)?),
+            idx + 1 < rest.len(),
+        )?);
+    }
+    let mut rest_sorted = rest_sorted.into_iter();
+    Some(
+        keys.iter()
+            .map(|k| {
+                if is_const_key(k) {
+                    AExprSorted {
+                        descending: Some(false),
+                        nulls_last: Some(false),
+                    }
+                } else {
+                    rest_sorted.next().unwrap()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Are the equal values of the keys together contiguous, in any order of the runs?
+///
+/// The keys are matched as a set: against the set of columns of each prefix of the order list
+/// (sorted or grouped), or against one of the exact `parted_sets`. Constant columns are ignored
+/// in the keys and the list. Keys that are not plain columns need the keys to be sorted.
+pub fn are_keys_parted(
+    ir_sorted: Option<&IRSorted>,
+    keys: &[ExprIR],
+    expr_arena: &Arena<AExpr>,
+    input_schema: &Schema,
+) -> bool {
+    let Some(ir_sorted) = ir_sorted else {
+        return false;
+    };
+    if keys.is_empty() {
+        return false;
+    }
+    if are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema).is_some() {
+        return true;
+    }
+
+    let mut set: Vec<PlSmallStr> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let Some(c) = into_column(key.node(), expr_arena) else {
+            return false;
+        };
+        if !ir_sorted.is_constant(c) && !set.contains(c) {
+            set.push(c.clone());
+        }
+    }
+    if set.is_empty() {
+        // Every row has the same key.
+        return !keys.is_empty();
+    }
+
+    // Constants are dropped from the sets as well: they don't split any run.
+    if ir_sorted.parted_sets.iter().any(|s| {
+        let reduced: Vec<PlSmallStr> = s
+            .columns
+            .iter()
+            .filter(|c| !ir_sorted.is_constant(c))
+            .cloned()
+            .collect();
+        same_set(&reduced, &set)
+    }) {
+        return true;
+    }
+    let mut prefix: Vec<&PlSmallStr> = Vec::new();
+    for c in ir_sorted.list.iter() {
+        if ir_sorted.is_constant(&c.column) {
+            continue;
+        }
+        if !prefix.contains(&&c.column) {
+            prefix.push(&c.column);
+        }
+        if prefix.len() > set.len() {
+            return false;
+        }
+        if prefix.len() == set.len() && prefix.iter().all(|p| set.contains(p)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Is this expression sorted given the sortedness of the input dataframe?
@@ -172,7 +610,7 @@ pub fn expr_is_sorted(
         expr_arena.get(expr.node()),
         expr_arena,
         input_schema,
-        ir_sorted.map(|s| s.0.as_ref()),
+        ir_sorted.map(|s| s.list.as_ref()),
         false,
     )
 }
@@ -236,14 +674,27 @@ fn is_sorted_rec(
     }
 
     // @NOTE: Most of the below implementations are very very conservative.
-    let sorted = match ir_arena.get(root) {
+    let sorted: Option<IRSorted> = match ir_arena.get(root) {
         #[cfg(feature = "python")]
         IR::PythonScan { .. } => None,
         IR::Slice { input, slice: _ } => rec!(*input),
-        IR::Filter {
-            input,
-            predicate: _,
-        } => rec!(*input),
+        IR::Filter { input, predicate } => {
+            let input = *input;
+            let input_sorted = rec!(input);
+            let mut constants = Vec::new();
+            let input_schema = ir_arena.get(input).schema(ir_arena);
+            filter_constants(
+                predicate.node(),
+                expr_arena,
+                input_schema.as_ref(),
+                &mut constants,
+            );
+            let constants = constants.into_iter().map(|c| Constant::new(c, true));
+            match input_sorted {
+                Some(s) => Some(s.with_constants(constants)),
+                None => IRSorted::default().with_constants(constants).non_empty(),
+            }
+        },
         IR::Scan { .. } => None,
         IR::DataFrameScan {
             df, output_schema, ..
@@ -263,111 +714,85 @@ fn is_sorted_rec(
 
                     match c.is_sorted_flag() {
                         IsSorted::Not => None,
-                        IsSorted::Ascending => Some(Sorted {
-                            column: c.name().clone(),
-                            descending: Some(false),
-                            nulls_last: Some(last_is_null(c).unwrap_or(false)),
-                        }),
-                        IsSorted::Descending => Some(Sorted {
-                            column: c.name().clone(),
-                            descending: Some(true),
-                            nulls_last: Some(last_is_null(c).unwrap_or(false)),
-                        }),
+                        IsSorted::Ascending => Some(ColOrder::new(
+                            c.name().clone(),
+                            OrderKind::Asc,
+                            Some(last_is_null(c).unwrap_or(false)),
+                        )),
+                        IsSorted::Descending => Some(ColOrder::new(
+                            c.name().clone(),
+                            OrderKind::Desc,
+                            Some(last_is_null(c).unwrap_or(false)),
+                        )),
                     }
                 })
                 .collect_vec();
-            (!sorted_cols.is_empty()).then(|| IRSorted(sorted_cols.into()))
+            IRSorted::from_list(sorted_cols).non_empty()
         },
         IR::SimpleProjection { input, columns } => {
             let (input, columns) = (*input, columns.clone());
-            match rec!(input) {
-                None => None,
-                Some(v) => {
-                    let first_unsorted_key = v.0.iter().position(|v| !columns.contains(&v.column));
-                    match first_unsorted_key {
-                        None => Some(v),
-                        Some(0) => None,
-                        Some(i) => Some(IRSorted(v.0.iter().take(i).cloned().collect())),
-                    }
-                },
-            }
+            rec!(input).and_then(|v| v.retain(|c| columns.contains(c)).non_empty())
         },
         IR::Select { input, expr, .. } => {
             let input = *input;
             let input_sorted = rec!(input);
+            let input_schema = ir_arena.get(input).schema(ir_arena);
 
-            if let Some(input_sorted) = &input_sorted {
-                // We can keep a sorted column if it was kept and not changed.
-
-                let amort_passed_columns = names_set_scratch.get();
-                amort_passed_columns.extend(expr.iter().filter_map(|e| {
-                    let column = into_column(e.node(), expr_arena)?;
-                    (column == e.output_name()).then(|| column.clone())
-                }));
-
-                let first_unkept_key = input_sorted
-                    .0
-                    .iter()
-                    .position(|v| !amort_passed_columns.contains(&v.column));
-                match first_unkept_key {
-                    None => Some(input_sorted.clone()),
-                    Some(0) => {
-                        let input_schema = ir_arena.get(input).schema(ir_arena);
-                        first_expr_ir_sorted(
-                            expr,
-                            expr_arena,
-                            input_schema.as_ref(),
-                            Some(&input_sorted.0),
-                        )
-                        .map(|s| IRSorted([s].into()))
-                    },
-                    Some(i) => Some(IRSorted(input_sorted.0.iter().take(i).cloned().collect())),
-                }
+            // We can keep a sorted column if it was kept and not changed.
+            let amort_passed_columns = names_set_scratch.get();
+            amort_passed_columns.extend(expr.iter().filter_map(|e| {
+                let column = into_column(e.node(), expr_arena)?;
+                (column == e.output_name()).then(|| column.clone())
+            }));
+            let kept = input_sorted
+                .as_ref()
+                .map(|s| s.retain(|c| amort_passed_columns.contains(c)))
+                .unwrap_or_default();
+            let new_constants = expr_constants(expr, expr_arena, input_sorted.as_ref());
+            let kept = if kept.list.is_empty() {
+                let first = first_expr_ir_sorted(
+                    expr,
+                    expr_arena,
+                    input_schema.as_ref(),
+                    input_sorted.as_ref().map(|s| s.list.as_ref()),
+                );
+                kept.with_list(first.into_iter().collect())
             } else {
-                let input_schema = ir_arena.get(input).schema(ir_arena);
-                first_expr_ir_sorted(expr, expr_arena, input_schema.as_ref(), None)
-                    .map(|s| IRSorted([s].into()))
-            }
+                kept
+            };
+            kept.with_constants(new_constants).non_empty()
         },
         IR::HStack { input, exprs, .. } => {
             let input = *input;
             let input_sorted = rec!(input);
+            let input_schema = ir_arena.get(input).schema(ir_arena);
 
-            if let Some(input_sorted) = &input_sorted {
-                // We can keep a sorted column if it was not overwritten.
-
-                let amort_passed_columns = names_set_scratch.get();
-                amort_passed_columns.extend(exprs.iter().filter_map(|e| {
-                    match into_column(e.node(), expr_arena) {
-                        None => Some(e.output_name().clone()),
-                        Some(c) if c == e.output_name() => None,
-                        Some(_) => Some(e.output_name().clone()),
-                    }
-                }));
-
-                let first_overwritten_key = input_sorted
-                    .0
-                    .iter()
-                    .position(|v| amort_passed_columns.contains(&v.column));
-                match first_overwritten_key {
-                    None => Some(input_sorted.clone()),
-                    Some(0) => {
-                        let input_schema = ir_arena.get(input).schema(ir_arena);
-                        first_expr_ir_sorted(
-                            exprs,
-                            expr_arena,
-                            input_schema.as_ref(),
-                            Some(&input_sorted.0),
-                        )
-                        .map(|s| IRSorted([s].into()))
-                    },
-                    Some(i) => Some(IRSorted(input_sorted.0.iter().take(i).cloned().collect())),
+            // We can keep a sorted column if it was not overwritten.
+            let amort_passed_columns = names_set_scratch.get();
+            amort_passed_columns.extend(exprs.iter().filter_map(|e| {
+                match into_column(e.node(), expr_arena) {
+                    None => Some(e.output_name().clone()),
+                    Some(c) if c == e.output_name() => None,
+                    Some(_) => Some(e.output_name().clone()),
                 }
+            }));
+            let kept = input_sorted
+                .as_ref()
+                .map(|s| s.retain(|c| !amort_passed_columns.contains(c)))
+                .unwrap_or_default();
+            let new_constants = expr_constants(exprs, expr_arena, input_sorted.as_ref());
+            let kept = if kept.list.is_empty() {
+                let first = first_expr_ir_sorted(
+                    exprs,
+                    expr_arena,
+                    input_schema.as_ref(),
+                    input_sorted.as_ref().map(|s| s.list.as_ref()),
+                );
+                kept.with_list(first.into_iter().collect())
             } else {
-                let input_schema = ir_arena.get(input).schema(ir_arena);
-                first_expr_ir_sorted(exprs, expr_arena, input_schema.as_ref(), None)
-                    .map(|s| IRSorted([s].into()))
-            }
+                kept
+            };
+            kept.with_constants(new_constants).non_empty()
         },
         IR::Window {
             input,
@@ -379,36 +804,32 @@ fn is_sorted_rec(
                 return None;
             }
             let input_sorted = rec!(*input)?;
-            let first_overwritten_key = input_sorted
-                .0
-                .iter()
-                .position(|v| exprs.iter().any(|e| e.output_name() == &v.column));
-            match first_overwritten_key {
-                None => Some(input_sorted),
-                Some(0) => None,
-                Some(i) => Some(IRSorted(input_sorted.0.iter().take(i).cloned().collect())),
-            }
+            input_sorted
+                .retain(|c| !exprs.iter().any(|e| e.output_name() == c))
+                .non_empty()
         },
         IR::Sort {
-            input: _,
+            input,
             by_column,
             slice: _,
             sort_options,
         } => {
+            let input = *input;
+            let input_sorted = rec!(input);
             let s = by_column
                 .iter()
                 .zip(&sort_options.descending)
                 .zip(&sort_options.nulls_last)
                 .map_while(|((e, &d), &nl)| {
-                    into_column(e.node(), expr_arena).map(|c| Sorted {
-                        column: c.clone(),
-                        descending: Some(d),
-                        nulls_last: Some(nl),
-                    })
+                    into_column(e.node(), expr_arena)
+                        .map(|c| ColOrder::from_aexpr(c.clone(), sorted_from_flags(d, nl)))
                 })
                 .collect::<Vec<_>>();
 
-            Some(IRSorted(s.into()))
+            // The rows are permuted: only the constants stay.
+            let base = input_sorted.map(|s| s.only_constants()).unwrap_or_default();
+            // @NOTE: this has always returned a fact, even an empty one.
+            Some(base.with_list(s))
         },
         IR::Cache { input, id } => {
             let (input, id) = (*input, *id);
@@ -420,51 +841,22 @@ fn is_sorted_rec(
                 s
             }
         },
-        IR::GroupBy {
-            input,
-            keys,
-            options,
-            maintain_order: true,
-            ..
-        } if !options.is_rolling() && !options.is_dynamic() => {
-            let input = *input;
-            let input_sorted = rec!(input)?;
-
-            let amort_passed_columns = names_set_scratch.get();
-            amort_passed_columns.extend(keys.iter().filter_map(|e| {
-                let column = into_column(e.node(), expr_arena)?;
-                (column == e.output_name()).then(|| column.clone())
-            }));
-
-            // We can keep a sorted key column if it was kept and not changed.
-
-            let first_unkept_key = input_sorted
-                .0
-                .iter()
-                .position(|v| !amort_passed_columns.contains(&v.column));
-            match first_unkept_key {
-                None => Some(input_sorted.clone()),
-                Some(0) => {
-                    let input_schema = ir_arena.get(input).schema(ir_arena);
-                    first_expr_ir_sorted(keys, expr_arena, input_schema.as_ref(), None)
-                        .map(|s| IRSorted([s].into()))
-                },
-                Some(i) => Some(IRSorted(input_sorted.0.iter().take(i).cloned().collect())),
-            }
-        },
+        // A user function (`map_groups`) may return any rows: nothing is known about its output,
+        // also for rolling and dynamic group_bys.
+        IR::GroupBy { apply: Some(_), .. } => None,
         #[cfg(feature = "dynamic_group_by")]
-        IR::GroupBy { options, .. } if options.is_rolling() => {
+        IR::GroupBy { keys, options, .. } if options.is_rolling() => {
             let Some(rolling_options) = &options.rolling else {
                 unreachable!()
             };
-            Some(IRSorted(
-                [Sorted {
-                    column: rolling_options.index_column.clone(),
-                    descending: None,
-                    nulls_last: None,
-                }]
-                .into(),
-            ))
+            // With keys, the index column is only sorted within each group.
+            keys.is_empty().then(|| {
+                IRSorted::from_list([ColOrder::new(
+                    rolling_options.index_column.clone(),
+                    OrderKind::SortedUnknown,
+                    None,
+                )])
+            })
         },
         #[cfg(feature = "dynamic_group_by")]
         IR::GroupBy { keys, options, .. } if options.is_dynamic() => {
@@ -472,18 +864,58 @@ fn is_sorted_rec(
                 unreachable!()
             };
             keys.is_empty().then(|| {
-                IRSorted(
-                    [Sorted {
-                        column: dynamic_options.index_column.clone(),
-                        descending: None,
-                        nulls_last: None,
-                    }]
-                    .into(),
-                )
+                IRSorted::from_list([ColOrder::new(
+                    dynamic_options.index_column.clone(),
+                    OrderKind::SortedUnknown,
+                    None,
+                )])
             })
         },
+        IR::GroupBy {
+            input,
+            keys,
+            maintain_order,
+            apply,
+            ..
+        } => {
+            let input = *input;
+            let input_sorted = rec!(input);
 
-        IR::GroupBy { .. } => None,
+            // A user function (`map_groups`) may return several rows per key or rewrite the
+            // key columns: nothing is known about its output.
+            if apply.is_some() {
+                return None;
+            }
+
+            // The output has one row per distinct key, in any order of the rows.
+            let key_names = keys.iter().map(|e| e.output_name().clone()).collect_vec();
+            let constants = expr_constants(keys, expr_arena, input_sorted.as_ref());
+            let base = IRSorted::default()
+                .with_parted_set(key_names, true)
+                .with_constants(constants);
+
+            // The sorted keys that were kept and not changed stay sorted if the order is kept.
+            match input_sorted {
+                Some(input_sorted) if *maintain_order => {
+                    let amort_passed_columns = names_set_scratch.get();
+                    amort_passed_columns.extend(keys.iter().filter_map(|e| {
+                        let column = into_column(e.node(), expr_arena)?;
+                        (column == e.output_name()).then(|| column.clone())
+                    }));
+                    let kept = input_sorted.retain(|c| amort_passed_columns.contains(c));
+                    let list = if kept.list.is_empty() {
+                        let input_schema = ir_arena.get(input).schema(ir_arena);
+                        first_expr_ir_sorted(keys, expr_arena, input_schema.as_ref(), None)
+                            .into_iter()
+                            .collect()
+                    } else {
+                        kept.list.to_vec()
+                    };
+                    Some(base.with_list(list))
+                },
+                _ => Some(base),
+            }
+        },
         IR::Join {
             input_left,
             input_right,
@@ -507,19 +939,38 @@ fn is_sorted_rec(
                     let right_schema = ir_arena.get(input_right).schema(ir_arena);
                     let output_names =
                         join_right_output_names(&left_schema, &right_schema, options).ok()?;
-                    let sorted = right_sorted
-                        .0
+                    let rename = |c: &PlSmallStr| output_names[right_schema.index_of(c)?].clone();
+                    let list = right_sorted
+                        .list
                         .iter()
                         .map_while(|s| {
-                            let column = output_names[right_schema.index_of(&s.column)?].clone()?;
-                            Some(Sorted {
-                                column,
-                                descending: s.descending,
-                                nulls_last: s.nulls_last,
-                            })
+                            Some(
+                                ColOrder::new(rename(&s.column)?, s.kind, s.nulls_last)
+                                    .with_stated(s.stated),
+                            )
                         })
                         .collect_vec();
-                    (!sorted.is_empty()).then(|| IRSorted(sorted.into()))
+                    let parted_sets = right_sorted
+                        .parted_sets
+                        .iter()
+                        .filter_map(|set| {
+                            Some(PartedSet {
+                                columns: set.columns.iter().map(&rename).collect::<Option<_>>()?,
+                                stated: set.stated,
+                            })
+                        })
+                        .collect();
+                    let constants = right_sorted
+                        .constants
+                        .iter()
+                        .filter_map(|c| Some(Constant::new(rename(&c.column)?, c.stated)))
+                        .collect();
+                    IRSorted {
+                        list: list.into(),
+                        parted_sets,
+                        constants,
+                    }
+                    .non_empty()
                 },
                 _ => None,
             }
@@ -534,15 +985,21 @@ fn is_sorted_rec(
             let null_on_oob = *null_on_oob;
             let input_sorted = rec!(input)?;
             let idxs_sorted = rec!(idxs)?;
-            if idxs_sorted.0.len() != 1 {
+            if idxs_sorted.list.len() != 1 {
                 return None;
             }
-            let idxs_sorted = &idxs_sorted.0[0];
+            let idxs_sorted = &idxs_sorted.list[0];
+            // Grouped indices don't make a monotone gather.
+            if !idxs_sorted.kind.is_sorted() {
+                return None;
+            }
 
             // The null locations must be known and match exactly, or we might
             // get a mixture of nulls at start and end.
-            for s in input_sorted.0.iter() {
-                if s.nulls_last.is_none() || s.nulls_last != idxs_sorted.nulls_last {
+            for s in input_sorted.list.iter() {
+                if s.kind.is_sorted()
+                    && (s.nulls_last.is_none() || s.nulls_last != idxs_sorted.nulls_last)
+                {
                     return None;
                 }
             }
@@ -551,56 +1008,56 @@ fn is_sorted_rec(
             // that is, the larger indices must be on the side where the nulls are.
             if null_on_oob {
                 if idxs_sorted.nulls_last.is_none()
-                    || idxs_sorted.nulls_last != idxs_sorted.descending.map(|b| !b)
+                    || idxs_sorted.nulls_last != idxs_sorted.kind.descending().map(|b| !b)
                 {
                     return None;
                 }
             }
 
-            let mut out_sorted = input_sorted.0.iter().cloned().collect_vec();
-            match idxs_sorted.descending {
-                Some(false) => {},
-                Some(true) => {
-                    for s in &mut out_sorted {
-                        s.descending = s.descending.map(|b| !b);
-                        s.nulls_last = s.nulls_last.map(|b| !b);
+            let out_sorted = input_sorted
+                .list
+                .iter()
+                .map(|s| {
+                    match idxs_sorted.kind {
+                        OrderKind::Asc => s.clone(),
+                        OrderKind::Desc => s.reverse(),
+                        OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
+                            s.column.clone(),
+                            if s.kind.is_sorted() {
+                                OrderKind::SortedUnknown
+                            } else {
+                                OrderKind::Grouped
+                            },
+                            None,
+                        ),
                     }
-                },
-                None => {
-                    for s in &mut out_sorted {
-                        s.descending = None;
-                        s.nulls_last = None;
-                    }
-                },
-            }
-            Some(IRSorted(out_sorted.into()))
+                    .with_stated(s.stated && idxs_sorted.stated)
+                })
+                .collect_vec();
+            Some(IRSorted::from_list(out_sorted))
         },
         IR::MapFunction { input, function } => match function {
             FunctionIR::Hint(hint) => match hint {
-                HintIR::Sorted(v) => Some(IRSorted(v.clone())),
+                HintIR::Sorted(v) => {
+                    // The hint states the order of the unchanged rows.
+                    let base = rec!(*input).unwrap_or_default();
+                    Some(base.with_list(v.iter().map(ColOrder::from_sorted).collect()))
+                },
                 #[expect(unreachable_patterns)]
                 _ => rec!(*input),
             },
             FunctionIR::Explode { columns, .. } => {
-                let mut sorted = rec!(*input);
+                let input_sorted = rec!(*input)?;
+                let explode_names = names_set_scratch.get();
+                explode_names.extend(columns.iter().cloned());
 
-                // Truncate the sortedness to the first exploded column if one exists.
-                if let Some(sorted) = sorted.as_mut() {
-                    let explode_names = names_set_scratch.get();
-                    explode_names.extend(columns.iter().cloned());
-
-                    if let Some(i) = sorted
-                        .0
-                        .iter()
-                        .position(|x| explode_names.contains(&x.column))
-                    {
-                        sorted.0 = sorted.0.iter().take(i).cloned().collect();
-                    }
-                }
-
-                sorted
+                // Truncate the sortedness to the first exploded column if one exists. The
+                // other rows are repeated, so there is no set left that is parted.
+                let mut sorted = input_sorted.retain(|c| !explode_names.contains(c));
+                sorted.parted_sets = Arc::default();
+                sorted.non_empty()
             },
-            FunctionIR::RowIndex { name, .. } => Some(IRSorted(
+            FunctionIR::RowIndex { name, .. } => {
                 // e.g. sort([A, B]).with_row_index(), is valid to be sorted to either of:
                 // 1) [index, A, B]
                 // 2) [A, B, index]
@@ -608,16 +1065,14 @@ fn is_sorted_rec(
                 // `.sort([A, B]).with_row_index().join_asof(on=[A, B])`
                 // as the join_asof can successfully validate the input has a sorted (prefix) of
                 // [A, B],
-                rec!(*input)
-                    .as_ref()
-                    .map_or(Default::default(), |x| x.0.iter().cloned())
-                    .chain(Some(Sorted {
-                        column: name.clone(),
-                        descending: Some(false),
-                        nulls_last: Some(false),
-                    }))
-                    .collect(),
-            )),
+                let input_sorted = rec!(*input).unwrap_or_default();
+                let mut list = input_sorted.list.to_vec();
+                list.push(ColOrder::new(name.clone(), OrderKind::Asc, Some(false)));
+                // The new column is never a constant or in a set.
+                let mut sorted = input_sorted.retain(|c| c != name);
+                sorted.list = list.into();
+                Some(sorted)
+            },
             _ => None,
         },
         IR::Union { .. } => None,
@@ -625,22 +1080,32 @@ fn is_sorted_rec(
         IR::Sink { .. } => None,
         IR::SinkMultiple { .. } => None,
         #[cfg(feature = "merge_sorted")]
-        IR::MergeSorted { key, .. } => Some(IRSorted(
+        IR::MergeSorted { key, .. } => Some(IRSorted::from_list(
             key.iter()
-                .map(|column| Sorted {
-                    column: column.clone(),
-                    descending: None,
-                    nulls_last: None,
-                })
-                .collect(),
+                .map(|column| ColOrder::new(column.clone(), OrderKind::SortedUnknown, None))
+                .collect_vec(),
         )),
         IR::Distinct { input, options } => {
-            if !options.maintain_order {
-                return None;
-            }
-
             let input = *input;
-            rec!(input)
+            let input_sorted = rec!(input);
+
+            // The output has one row per distinct subset, in any order of the rows.
+            let subset = match &options.subset {
+                Some(subset) => subset.to_vec(),
+                None => ir_arena
+                    .get(input)
+                    .schema(ir_arena)
+                    .iter_names()
+                    .cloned()
+                    .collect(),
+            };
+            // The rows are a subset of the input rows. In their order, the input facts stay.
+            let base = match input_sorted {
+                Some(s) if options.maintain_order => s,
+                Some(s) => s.only_constants(),
+                None => IRSorted::default(),
+            };
+            Some(base.with_parted_set(subset, true))
         },
         IR::UnoptimizedDispatch { .. } => None,
         IR::Recursive { .. } | IR::WorkingTableScan { .. } => None,
@@ -664,15 +1129,86 @@ fn first_expr_ir_sorted(
     exprs: &[ExprIR],
     arena: &Arena<AExpr>,
     schema: &Schema,
-    input_sorted: Option<&[Sorted]>,
-) -> Option<Sorted> {
+    input_sorted: Option<&[ColOrder]>,
+) -> Option<ColOrder> {
+    // The expression may be derived from the first column of the input order.
+    let stated = input_sorted
+        .and_then(|l| l.first())
+        .is_none_or(|c| c.stated);
     exprs.iter().find_map(|e| {
-        aexpr_sortedness(arena.get(e.node()), arena, schema, input_sorted, false).map(|s| Sorted {
-            column: e.output_name().clone(),
-            descending: s.descending,
-            nulls_last: s.nulls_last,
-        })
+        aexpr_sortedness(arena.get(e.node()), arena, schema, input_sorted, false)
+            .map(|s| ColOrder::from_aexpr(e.output_name().clone(), s).with_stated(stated))
     })
+}
+
+fn sorted_from_flags(descending: bool, nulls_last: bool) -> AExprSorted {
+    AExprSorted {
+        descending: Some(descending),
+        nulls_last: Some(nulls_last),
+    }
+}
+
+/// The expressions that are constant: a scalar literal, or a constant column.
+fn expr_constants(
+    exprs: &[ExprIR],
+    arena: &Arena<AExpr>,
+    input_sorted: Option<&IRSorted>,
+) -> Vec<Constant> {
+    exprs
+        .iter()
+        .filter_map(|e| {
+            let stated = match arena.get(e.node()) {
+                AExpr::Literal(lv) if lv.is_scalar() => true,
+                AExpr::Column(c) => {
+                    input_sorted?
+                        .constants
+                        .iter()
+                        .find(|k| k.column == *c)?
+                        .stated
+                },
+                _ => return None,
+            };
+            Some(Constant::new(e.output_name().clone(), stated))
+        })
+        .collect()
+}
+
+/// Collect the columns that a predicate pins to a single value: the conjuncts `col == literal`
+/// where the literal is not null. Floats qualify: the rows that pass are equal under Polars' total
+/// equality, which group_by, unique and the sorted checks all use.
+fn filter_constants(
+    predicate: Node,
+    arena: &Arena<AExpr>,
+    schema: &Schema,
+    out: &mut Vec<PlSmallStr>,
+) {
+    let AExpr::BinaryExpr { left, op, right } = arena.get(predicate) else {
+        return;
+    };
+    match op {
+        Operator::And | Operator::LogicalAnd => {
+            filter_constants(*left, arena, schema, out);
+            filter_constants(*right, arena, schema, out);
+        },
+        Operator::Eq => {
+            let (col, lit) = match (arena.get(*left), arena.get(*right)) {
+                (AExpr::Column(c), AExpr::Literal(lv)) | (AExpr::Literal(lv), AExpr::Column(c)) => {
+                    (c, lv)
+                },
+                _ => return,
+            };
+            if !lit.is_scalar() || lit.is_null() {
+                return;
+            }
+            if schema.get(col).is_none() {
+                return;
+            }
+            if !out.contains(col) {
+                out.push(col.clone());
+            }
+        },
+        _ => {},
+    }
 }
 
 /// With `keep_distinct`, the expression must also keep different values different. This is needed
@@ -684,7 +1220,7 @@ pub fn aexpr_sortedness(
     aexpr: &AExpr,
     arena: &Arena<AExpr>,
     schema: &Schema,
-    input_sorted: Option<&[Sorted]>,
+    input_sorted: Option<&[ColOrder]>,
     keep_distinct: bool,
 ) -> Option<AExprSorted> {
     match aexpr {
@@ -692,10 +1228,11 @@ pub fn aexpr_sortedness(
         AExpr::Explode { .. } => None,
         AExpr::Column(col) => {
             let fst = input_sorted?.first()?;
-            (fst.column == col).then_some(AExprSorted {
-                descending: fst.descending,
-                nulls_last: fst.nulls_last,
-            })
+            if fst.column == col {
+                fst.as_sorted()
+            } else {
+                None
+            }
         },
         #[cfg(feature = "dtype-struct")]
         AExpr::StructField(_) => None,
@@ -832,7 +1369,7 @@ pub fn function_expr_sortedness(
     inputs: &[ExprIR],
     arena: &Arena<AExpr>,
     schema: &Schema,
-    input_sorted: Option<&[Sorted]>,
+    input_sorted: Option<&[ColOrder]>,
     keep_distinct: bool,
 ) -> Option<AExprSorted> {
     macro_rules! rec_ae {
@@ -971,4 +1508,44 @@ fn int_clip_bounds(inputs: &[ExprIR], arena: &Arena<AExpr>) -> Option<(i128, i12
         int_literal(max.node(), arena)?,
     );
     (min <= max).then_some((min, max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_with_constants_is_stated_if_any_source_states_it() {
+        let inferred = || IRSorted {
+            constants: [Constant::new("c".into(), false)].into(),
+            ..Default::default()
+        };
+        // A filter states `c == lit` itself.
+        let merged = inferred().with_constants([Constant::new("c".into(), true)]);
+        assert!(merged.is_stated_constant("c"));
+        // An inferred source doesn't weaken a stated one.
+        let merged = IRSorted::default()
+            .with_constants([Constant::new("c".into(), true)])
+            .with_constants([Constant::new("c".into(), false)]);
+        assert!(merged.is_stated_constant("c"));
+        let merged = inferred().with_constants([Constant::new("c".into(), false)]);
+        assert!(merged.is_constant("c") && !merged.is_stated_constant("c"));
+    }
+
+    #[test]
+    fn test_with_parted_set_is_stated_if_any_source_states_it() {
+        let set = || vec![PlSmallStr::from("a"), PlSmallStr::from("b")];
+        let merged = IRSorted::default()
+            .with_parted_set(set(), false)
+            .with_parted_set(set(), true);
+        assert!(merged.parted_sets[0].stated);
+        let merged = IRSorted::default()
+            .with_parted_set(set(), true)
+            .with_parted_set(set(), false);
+        assert!(merged.parted_sets[0].stated);
+        let merged = IRSorted::default()
+            .with_parted_set(set(), false)
+            .with_parted_set(set(), false);
+        assert!(!merged.parted_sets[0].stated);
+    }
 }
