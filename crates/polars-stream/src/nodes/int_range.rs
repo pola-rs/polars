@@ -172,10 +172,6 @@ impl ComputeNode for IntRangeNode {
                         let end_sc = bound_to_scalar_column(morsel_end);
                         let range = int_range(&[start_sc, end_sc], step, dtype.clone())?;
                         assert_eq!(range.len(), height);
-                        debug_assert_eq!(
-                            int_range_len(*start, morsel_end, step).expect("invalid range bounds"),
-                            range.len(),
-                        );
                         let mut morsel = Morsel::new_unregistered(
                             range.into_frame(),
                             *seq,
