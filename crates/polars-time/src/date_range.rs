@@ -131,6 +131,9 @@ pub(crate) fn datetime_range_i64(
         };
     }
 
+    // `duration` is only an estimate of the step for calendar intervals (e.g. a calendar day
+    // is 23h or 25h across a DST transition, and months vary in length), so `size` is merely a
+    // capacity hint and may be lower than the final length. The loop below is bounded by `end`.
     let size = ((end - start) / duration + 1) as usize;
     let mut ts = Vec::with_capacity(size);
     let mut i = match closed {
@@ -155,6 +158,104 @@ pub(crate) fn datetime_range_i64(
             }
         },
     }
-    debug_assert!(size >= ts.len());
     Ok(ts)
+}
+
+#[cfg(test)]
+mod test {
+    use chrono::NaiveDate;
+    #[cfg(feature = "timezones")]
+    use chrono::TimeZone as _;
+
+    use super::*;
+
+    #[cfg(feature = "timezones")]
+    /// Midnight of the given day in `tz`, as microseconds since the UTC epoch.
+    fn local_midnight_us(tz: &Tz, y: i32, m: u32, d: u32) -> i64 {
+        let naive = NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        tz.from_local_datetime(&naive).unwrap().timestamp_micros()
+    }
+
+    /// Calendar-day ranges across a DST transition are not a constant number of
+    /// microseconds long, so the `(end - start) / duration + 1` capacity estimate may
+    /// be too small. It must never be treated as an upper bound.
+    #[test]
+    #[cfg(feature = "timezones")]
+    fn test_datetime_range_calendar_day_across_spring_forward() {
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        // Berlin switches to summer time on 2024-03-31, so that calendar day has 23 hours
+        // and the span below is 95h; the estimate is 95h / 24h + 1 = 4 (actual: 5).
+        let start = local_midnight_us(&tz, 2024, 3, 29);
+        let end = local_midnight_us(&tz, 2024, 4, 2);
+
+        let out = datetime_range_i64(
+            start,
+            end,
+            Duration::parse("1d"),
+            ClosedWindow::Both,
+            TimeUnit::Microseconds,
+            Some(&tz),
+        )
+        .unwrap();
+
+        let expected: Vec<i64> = [(3, 29), (3, 30), (3, 31), (4, 1), (4, 2)]
+            .into_iter()
+            .map(|(m, d)| local_midnight_us(&tz, 2024, m, d))
+            .collect();
+        assert_eq!(out, expected);
+    }
+
+    /// Same as above for the fall-back transition, where a calendar day has 25 hours
+    /// and the capacity estimate is too large instead.
+    #[test]
+    #[cfg(feature = "timezones")]
+    fn test_datetime_range_calendar_day_across_fall_back() {
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        let start = local_midnight_us(&tz, 2024, 10, 26);
+        let end = local_midnight_us(&tz, 2024, 10, 29);
+
+        let out = datetime_range_i64(
+            start,
+            end,
+            Duration::parse("1d"),
+            ClosedWindow::Both,
+            TimeUnit::Microseconds,
+            Some(&tz),
+        )
+        .unwrap();
+
+        let expected: Vec<i64> = [26, 27, 28, 29]
+            .into_iter()
+            .map(|d| local_midnight_us(&tz, 2024, 10, d))
+            .collect();
+        assert_eq!(out, expected);
+    }
+
+    /// Calendar months have no fixed length either, even without a time zone.
+    #[test]
+    fn test_datetime_range_calendar_month_short_month() {
+        // 2023-02-01 .. 2023-03-01 spans 28 days; the estimate (28d / 30d + 1) is 1,
+        // but the range holds both endpoints.
+        let day = |m: u32| {
+            NaiveDate::from_ymd_opt(2023, m, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_micros()
+        };
+        let out = datetime_range_i64(
+            day(2),
+            day(3),
+            Duration::parse("1mo"),
+            ClosedWindow::Both,
+            TimeUnit::Microseconds,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, vec![day(2), day(3)]);
+    }
 }
