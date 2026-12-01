@@ -43,6 +43,11 @@ pub(super) fn scan_sortedness(
             return None;
         }
         let md = metadata_per_source.first_metadata()?;
+        // The footer is pruned (and then states nothing) once the plan is final: don't use facts
+        // that lowering won't find.
+        if polars_config::config().prune_parquet_metadata() {
+            return None;
+        }
         let footer_facts = polars_io::parquet::sortedness::footer_sortedness(md)?;
         let facts = &footer_facts.sortedness;
 

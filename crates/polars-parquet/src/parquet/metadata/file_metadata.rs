@@ -130,7 +130,8 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves.
+    /// path), and so are the row groups' `sorting_columns`, whose column indices are those of
+    /// the full schema (a pruned footer states no row order); `column_orders` is kept for the remaining leaves.
     ///
     /// Metadata for encrypted files is returned unpruned, as decrypting column
     /// chunks relies on each column's position in the full file schema.
@@ -212,7 +213,8 @@ impl FileMetadata {
                     columns: kept_chunks,
                     total_byte_size: rg.total_byte_size() as i64,
                     num_rows: rg.num_rows() as i64,
-                    sorting_columns: rg.sorting_columns().map(|sc| sc.to_vec()),
+                    // Their column indices are leaves of the full schema.
+                    sorting_columns: None,
                 };
 
                 let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg, None)?;

@@ -25,6 +25,9 @@ use polars_parquet::write::{FileSortedness, SortedColumn, SortingColumn};
 /// The facts the footer of a file states about the order of its rows, by column name. `None` if
 /// it states nothing. Every fact is inferred from the file, not stated by the user. Computed
 /// once per footer.
+///
+/// A footer pruned to some columns (`FileMetadata::pruned`) has no `created_by` and no
+/// `sorting_columns`, so it states nothing: its leaf indices are not those of the file.
 pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
     md.sortedness_with(|md| {
         let (sortedness, orders) = match from_polars_entry(md) {
@@ -158,11 +161,6 @@ fn stat_order(md: &FileMetadata, leaf: usize) -> Option<StatOrder> {
 }
 
 fn from_sorting_columns(md: &FileMetadata) -> Option<(FileSortedness, Vec<StatOrder>)> {
-    // Names of the footer are of the file as written: a footer pruned to some columns has leaf
-    // indices that don't match.
-    if polars_config::config().prune_parquet_metadata() {
-        return None;
-    }
     let row_groups = &md.row_groups;
     let mut columns: Vec<SortingColumn> = row_groups.first()?.sorting_columns()?.to_vec();
     // The prefix every row group states.
