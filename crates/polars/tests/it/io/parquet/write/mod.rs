@@ -675,4 +675,20 @@ mod footer_sortedness {
         assert_eq!(sorted_names(&md), ["a"]);
         Ok(())
     }
+
+    #[test]
+    fn test_pruned_footer_states_no_order() -> PolarsResult<()> {
+        let md = polars_file()?;
+        assert!(footer_sortedness(&md).is_some());
+
+        let pruned = md.pruned(&["a".into(), "b".into()], &[])?;
+        assert!(
+            pruned
+                .row_groups
+                .iter()
+                .all(|rg| rg.sorting_columns().is_none())
+        );
+        assert!(footer_sortedness(&pruned).is_none());
+        Ok(())
+    }
 }
