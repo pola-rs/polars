@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from decimal import Decimal
 from itertools import pairwise
+from typing import Any
 
 import numpy as np
 import pytest
@@ -73,6 +74,7 @@ def test_group_by_sorted_flag_matches_hash(dtype: pl.DataType) -> None:
     for pattern in ("ones", "twos", "many", "mixed"):
         keys = _keys(rng, pattern, 1200)
         n = len(keys)
+        vals: np.ndarray[Any, Any]
         if dtype.is_float():
             vals = rng.normal(0, 100, n)
             vals[rng.random(n) < 0.05] = np.nan
@@ -375,7 +377,7 @@ def test_group_by_sorted_flag_crossing_group_ties_and_specials(
             df, ["sum", "min", "max", "mean", "var", "std"]
         )
     # A group of only null and NaN parts.
-    only = [[None, None], [nan, nan], [nan], [None]]
+    only: list[list[float | None]] = [[None, None], [nan, nan], [nan], [None]]
     if not dtype.is_float():
         only = [[None] * len(p) for p in only]
     flat = [v for p in only for v in p]

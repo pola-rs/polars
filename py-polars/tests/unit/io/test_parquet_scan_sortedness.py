@@ -32,9 +32,9 @@ def uses_parted_unique(lf: pl.LazyFrame) -> bool:
 def check_unique_matches_hash(path: Path, keys: list[str], *, parted: bool) -> None:
     lf = pl.scan_parquet(path).unique(keys, keep="any", maintain_order=False)
     assert uses_parted_unique(lf) == parted
-    # Whichever path: the rows kept per key may differ, so compare the keys. Compared as rows:
-    # the reader flags a column from `sorting_columns` whether or not they are true, and a
-    # wrong flag would make `sort` skip its work.
+    # Whichever path: the rows kept per key may differ, so compare the keys. Compared as
+    # rows: the reader flags a column from `sorting_columns` whether or not they are
+    # true, and a wrong flag would make `sort` skip its work.
     expected = sorted(pl.read_parquet(path).select(keys).unique().rows(), key=repr)
     for engine in ("streaming", "in-memory"):
         got = lf.select(keys).collect(engine=engine)  # type: ignore[arg-type]
@@ -75,9 +75,17 @@ def test_group_by_on_sorted_file_takes_the_sorted_path(
     # The sorted group_by is fast, so it takes inferred facts too: no hint needed.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
-    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    q = (
+        pl.scan_parquet(path)
+        .group_by("k")
+        .agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    )
     assert "sorted-group-by" in physical_plan(q)
-    expected = pl.read_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    expected = (
+        pl.read_parquet(path)
+        .group_by("k")
+        .agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    )
     for engine in ("streaming", "in-memory"):
         assert_frame_equal(
             q.collect(engine=engine),  # type: ignore[arg-type]
@@ -105,7 +113,9 @@ def write_pyarrow(
 ) -> None:
     table = df.to_arrow()
     if metadata:
-        table = table.replace_schema_metadata({**(table.schema.metadata or {}), **metadata})
+        table = table.replace_schema_metadata(
+            {**(table.schema.metadata or {}), **metadata}
+        )
     pq.write_table(
         table,
         path,
@@ -135,7 +145,8 @@ def test_pyarrow_descending_and_string_keys(tmp_path: Path) -> None:
 def test_pyarrow_several_sorting_columns_up_to_the_first_overlap(
     tmp_path: Path,
 ) -> None:
-    # (a, b) is sorted; `a` has a tie across the row group boundary (a=2), `b` rises over it.
+    # (a, b) is sorted; `a` has a tie across the row group boundary (a=2), `b` rises
+    # over it.
     df = pl.DataFrame(
         {"a": [1, 1, 2, 2, 2, 3], "b": [1, 2, 3, 4, 5, 6], "c": [0, 1, 2, 3, 4, 5]}
     )
@@ -177,8 +188,8 @@ def test_statistics_without_sorting_columns_give_no_fact(
 
 
 def test_nulls_in_the_sort_column(tmp_path: Path) -> None:
-    # Nulls last over the file: fine. Nulls in a later row group than values, with nulls first:
-    # not sorted.
+    # Nulls last over the file: fine. Nulls in a later row group than values, with nulls
+    # first: not sorted.
     df = pl.DataFrame({"k": [1, 2, 3, 3, None, None], "v": range(6)})
     path = tmp_path / "f.parquet"
     write_pyarrow(path, df, [("k", False)], row_group_size=3)
@@ -200,8 +211,8 @@ def test_nulls_in_the_sort_column(tmp_path: Path) -> None:
 def test_null_run_over_several_row_groups_claims_the_first_column_only(
     tmp_path: Path, nulls_first: bool, a: list[int | None], b: list[int]
 ) -> None:
-    # Each row group is sorted by (a, b), but the nulls of `a` run over a row group boundary,
-    # where `b` falls: the file is not sorted by (a, b).
+    # Each row group is sorted by (a, b), but the nulls of `a` run over a row group
+    # boundary, where `b` falls: the file is not sorted by (a, b).
     df = pl.DataFrame({"a": a, "b": b}, schema={"a": pl.Int64, "b": pl.Int64})
     path = tmp_path / "f.parquet"
     sorting = [
@@ -296,8 +307,10 @@ def test_scan_with_a_schema_has_no_facts(tmp_path: Path) -> None:
         assert got.height == expected.unique().height
 
 
-def foreign_copy(src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int) -> None:
-    """A file of another tool: the Polars metadata is copied over, the data is not sorted."""
+def foreign_copy(
+    src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int
+) -> None:
+    """A file of another tool: Polars metadata copied over, the data not sorted."""
     entry = pq.ParquetFile(src).metadata.metadata[KEY]
     table = df.to_arrow()
     table = table.replace_schema_metadata({**(table.schema.metadata or {}), KEY: entry})
@@ -309,8 +322,8 @@ def test_polars_entry_copied_into_a_foreign_file_is_ignored(
 ) -> None:
     src = tmp_path / "src.parquet"
     sink_lexicographic(src)
-    # Another tool wrote the file (`created_by` is not Polars) with as many rows, and kept the
-    # metadata of the file it read; its data is in another order.
+    # Another tool wrote the file (`created_by` is not Polars) with as many rows, and
+    # kept the metadata of the file it read; its data is in another order.
     dst = tmp_path / "dst.parquet"
     df = pl.read_parquet(src).sort("v")
     foreign_copy(src, dst, df, row_group_size=3)
@@ -343,7 +356,8 @@ def test_polars_entry_with_the_wrong_row_count_is_ignored(tmp_path: Path) -> Non
     value = pq.ParquetFile(path).metadata.metadata[KEY]
     # Same length, so the footer stays valid: the entry now claims another row count.
     stale = value.replace(b'"rows":10', b'"rows":11')
-    assert stale != value and len(stale) == len(value)
+    assert stale != value
+    assert len(stale) == len(value)
     raw = path.read_bytes()
     assert value in raw
     patched = tmp_path / "patched.parquet"
@@ -394,7 +408,6 @@ def test_stable_unique_keeps_the_order(tmp_path: Path, sorted_df: pl.DataFrame) 
         lf.collect(engine="streaming"),
         pl.read_parquet(path).unique(["k"], keep="first", maintain_order=True),
     )
-
 
 
 def reader_maintain_order(
@@ -452,7 +465,9 @@ def test_scan_order_is_pinned_only_for_a_consumer_of_its_facts(
     assert order(sorted_path, lambda lf: lf) == {"true"}
 
 
-def test_sort_of_a_sorted_scan_is_removed(tmp_path: Path, sorted_df: pl.DataFrame) -> None:
+def test_sort_of_a_sorted_scan_is_removed(
+    tmp_path: Path, sorted_df: pl.DataFrame
+) -> None:
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
     lf = pl.scan_parquet(path).sort("k")
@@ -463,8 +478,9 @@ def test_sort_of_a_sorted_scan_is_removed(tmp_path: Path, sorted_df: pl.DataFram
 def test_sorted_group_by_does_not_keep_the_order_of_a_join(
     tmp_path: Path, sorted_df: pl.DataFrame
 ) -> None:
-    # The scan's order reaches the group_by only through a join that keeps its left order for
-    # nothing else: keeping it costs more than the sorted group_by saves, so it isn't kept.
+    # The scan's order reaches the group_by only through a join that keeps its left
+    # order for nothing else: keeping it costs more than the sorted group_by saves, so
+    # it isn't kept.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
     right = pl.LazyFrame({"v": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "w": range(10)})
