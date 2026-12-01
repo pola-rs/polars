@@ -1214,10 +1214,13 @@ mod tests {
     #[test]
     fn bigquery_reader_round_trips_json_with_unobserved_leaves() {
         let json_dtype = |leaf: DataType| {
-            DataType::List(Box::new(DataType::Struct(vec![
-                Field::new("n".into(), DataType::Int64),
-                Field::new("a".into(), leaf),
-            ])))
+            DataType::List(Box::new(DataType::Struct(
+                StructFields::try_new(vec![
+                    Field::new("n".into(), DataType::Int64),
+                    Field::new("a".into(), leaf),
+                ])
+                .unwrap(),
+            )))
         };
         let mut config = crate::filter::tests::config(
             DialectName::Bigquery,

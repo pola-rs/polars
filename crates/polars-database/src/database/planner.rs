@@ -1857,12 +1857,7 @@ fn in_utc(dtype: &DataType) -> DataType {
         DataType::List(inner) => DataType::List(Box::new(in_utc(inner))),
         DataType::Array(inner, width) => DataType::Array(Box::new(in_utc(inner)), *width),
         DataType::Map(key, value) => DataType::Map(Box::new(in_utc(key)), Box::new(in_utc(value))),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), in_utc(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => DataType::Struct(fields.map_fields(|f| in_utc(f.dtype()))),
         dt => dt.clone(),
     }
 }
@@ -3333,15 +3328,14 @@ fn fill_bigquery_unknown(dtype: &mut DataType, sampled: Option<&DataType>) -> Op
                 },
                 _ => PlHashMap::new(),
             };
-            let observed = fields
-                .iter_mut()
-                .filter_map(|field| {
-                    let inferred = sampled.get(&field.name).copied();
-                    fill_bigquery_unknown(&mut field.dtype, inferred)
-                        .map(|dtype| Field::new(field.name.clone(), dtype))
-                })
-                .collect::<Vec<_>>();
-            (!observed.is_empty()).then_some(DataType::Struct(observed))
+            let mut observed = PlHashMap::new();
+            for (name, dtype) in fields.iter_names_and_dtypes_mut() {
+                if let Some(o) = fill_bigquery_unknown(dtype, sampled.get(name).copied()) {
+                    observed.insert(name.clone(), o);
+                }
+            }
+            (!observed.is_empty())
+                .then(|| DataType::Struct(fields.filter_map_fields(|f| observed.remove(&f.name))))
         },
         _ => None,
     }

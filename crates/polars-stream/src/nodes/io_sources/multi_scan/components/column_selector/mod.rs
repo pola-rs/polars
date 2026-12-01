@@ -177,7 +177,7 @@ mod tests {
     }
 
     fn struct_dtype() -> DataType {
-        DataType::Struct(vec![Field::new("y".into(), DataType::Int64)])
+        DataType::Struct(Field::new("y".into(), DataType::Int64).into())
     }
 
     #[test]
