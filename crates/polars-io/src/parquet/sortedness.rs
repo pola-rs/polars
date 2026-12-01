@@ -147,7 +147,11 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
         let Some(descr) = md.schema_descr.columns().get(leaf) else {
             break;
         };
-        if descr.path_in_schema.len() != 1 || names.contains(&descr.path_in_schema[0]) {
+        // A flat column: no repetition (a legacy two-level list is a top-level primitive too).
+        let flat = descr.path_in_schema.len() == 1
+            && descr.descriptor.max_rep_level == 0
+            && descr.descriptor.max_def_level <= 1;
+        if !flat || names.contains(&descr.path_in_schema[0]) {
             break;
         }
         let Some(col_chunks) = (0..row_groups.len())
