@@ -560,11 +560,17 @@ fn attach_to_scan(
     // Late resolver attachment preserves static source pruning, but the new
     // runtime predicate must still reach the reader even if the static predicate
     // was completely satisfied by file pruning.
+    let mut predicate_fully_applied = false;
     if let Some(skip) = predicate_file_skip_applied.as_mut() {
+        predicate_fully_applied = skip.no_residual_predicate;
         skip.no_residual_predicate = false;
     }
     *existing = Some(match existing.take() {
         None => predicate,
+        // File pruning already applied the existing predicate to every surviving file, and its
+        // columns (e.g. hive parts) may be projected out of the scan: reviving it would bind it
+        // to a schema without them. Replace it with the runtime predicate.
+        Some(_) if predicate_fully_applied => predicate,
         Some(existing) => {
             let node = expr_arena.add(AExpr::BinaryExpr {
                 left: existing.node(),
@@ -579,6 +585,83 @@ fn attach_to_scan(
 #[cfg(test)]
 mod tests {
     use super::BloomProbes;
+
+    #[cfg(feature = "csv")]
+    fn scan_with_skip(
+        no_residual_predicate: bool,
+        ir_arena: &mut polars_utils::arena::Arena<crate::plans::IR>,
+        expr_arena: &mut polars_utils::arena::Arena<crate::plans::AExpr>,
+    ) -> (polars_utils::arena::Node, polars_utils::arena::Node) {
+        use std::sync::Arc;
+
+        use polars_core::prelude::Schema;
+
+        use crate::dsl::{FileScanIR, PredicateFileSkip, ScanSources, UnifiedScanArgs};
+        use crate::plans::{AExprBuilder, ExprIR, FileInfo, IR, ScanStats};
+
+        let existing = AExprBuilder::col("part", expr_arena).node();
+        let scan = ir_arena.add(IR::Scan {
+            sources: ScanSources::default(),
+            file_info: FileInfo::new(Arc::new(Schema::default()), None, ScanStats::default()),
+            hive_parts: None,
+            predicate: Some(ExprIR::from_node(existing, expr_arena)),
+            predicate_file_skip_applied: Some(PredicateFileSkip {
+                no_residual_predicate,
+                original_len: 1,
+            }),
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Csv {
+                options: Arc::new(Default::default()),
+            }),
+            unified_scan_args: Box::new(UnifiedScanArgs::default()),
+            maintain_order: true,
+        });
+        (scan, existing)
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn attach_replaces_fully_applied_scan_predicate() {
+        use polars_utils::arena::Arena;
+
+        use super::attach_to_scan;
+        use crate::plans::{AExpr, AExprBuilder, ExprIR, IR, Operator};
+
+        for no_residual_predicate in [true, false] {
+            let mut ir_arena = Arena::new();
+            let mut expr_arena = Arena::new();
+            let (scan, existing) =
+                scan_with_skip(no_residual_predicate, &mut ir_arena, &mut expr_arena);
+            let runtime = AExprBuilder::col("k", &mut expr_arena).node();
+            attach_to_scan(
+                scan,
+                ExprIR::from_node(runtime, &expr_arena),
+                &mut ir_arena,
+                &mut expr_arena,
+            );
+            let IR::Scan {
+                predicate,
+                predicate_file_skip_applied,
+                ..
+            } = ir_arena.get(scan)
+            else {
+                unreachable!()
+            };
+            let skip = predicate_file_skip_applied.as_ref().unwrap();
+            assert!(!skip.no_residual_predicate);
+            assert_eq!(skip.original_len, 1);
+            let node = predicate.as_ref().unwrap().node();
+            if no_residual_predicate {
+                // The pruned predicate's columns may be gone from the scan: not revived.
+                assert_eq!(node, runtime);
+            } else {
+                let AExpr::BinaryExpr { left, op, right } = expr_arena.get(node) else {
+                    panic!("expected the existing predicate ANDed with the runtime one")
+                };
+                assert_eq!((*left, *op, *right), (existing, Operator::And, runtime));
+            }
+        }
+    }
 
     fn probes(scans: &[Option<f64>]) -> BloomProbes {
         let mut probes = BloomProbes::None;
