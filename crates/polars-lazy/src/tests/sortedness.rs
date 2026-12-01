@@ -1,5 +1,6 @@
 //! The plan-level sortedness facts (`IRSorted`) and what consumes them.
 
+use polars_plan::callback::PlanCallback;
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::{IRPlanSorted, IRSorted, OrderKind, is_sorted};
 
@@ -78,7 +79,7 @@ fn test_group_by_and_unique_output_is_parted_on_its_keys_only() {
 }
 
 #[test]
-fn test_equality_filter_makes_a_non_float_column_constant() {
+fn test_equality_filter_makes_a_column_constant() {
     let (sorted, mut plan) = facts(
         df_abcf().lazy().filter(
             col("a")
@@ -187,7 +188,7 @@ fn test_map_groups_has_no_facts() {
         .filter(col("a").eq(lit(1)))
         .group_by([col("a")])
         .apply(
-            |df| Ok(df),
+            PlanCallback::new(|df: DataFrame| Ok(df)),
             Arc::new(Schema::from_iter([Field::new("a".into(), DataType::Int32)])),
         );
     let (sorted, _) = facts(q);
@@ -242,10 +243,7 @@ fn test_categorical_and_decimal_equality_make_constants() {
     let q = df
         .lazy()
         .with_columns([
-            col("k").cast(DataType::Categorical(
-                Categories::global(),
-                Categories::global().mapping(),
-            )),
+            col("k").cast(DataType::from_categories(Categories::global())),
             col("d").cast(DataType::Decimal(10, 2)),
         ])
         .filter(col("k").eq(lit("x")))

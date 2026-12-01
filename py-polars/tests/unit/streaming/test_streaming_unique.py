@@ -339,14 +339,15 @@ def test_facts_through_union_explode_rename_and_unordered_distinct() -> None:
     lf = pl.LazyFrame({"a": [1, 1, 2, 2], "b": [1, 2, 1, 2], "c": [1, 1, 1, 2]})
 
     u = pl.concat([lf.filter(pl.col("c") == 1), lf.filter(pl.col("c") == 2)])
-    _same_in_both_engines(u.unique("c"))
+    _same_in_both_engines(u.select("c").unique())
     _same_in_both_engines(u.sort("c", "a", "b"), check_row_order=True)
 
     e = (
         lf.group_by("a", maintain_order=True)
         .agg(pl.col("b"))
         .explode("b")
-        .unique("a", keep="any")
+        .select("a")
+        .unique()
     )
     _same_in_both_engines(e)
 
@@ -366,7 +367,12 @@ def test_facts_through_union_explode_rename_and_unordered_distinct() -> None:
     # An unordered distinct keeps no order: sorting afterwards is still needed.
     d = lf.sort("a", "b").unique(["a"], maintain_order=False).sort("a")
     assert d.collect(engine="streaming")["a"].to_list() == [1, 2]
-    d = lf.sort("c", "a").unique(["a", "c"], maintain_order=False).sort("c", "a")
+    d = (
+        lf.select("a", "c")
+        .sort("c", "a")
+        .unique(["a", "c"], maintain_order=False)
+        .sort("c", "a")
+    )
     _same_in_both_engines(d, check_row_order=True)
 
 
@@ -383,7 +389,7 @@ def test_filters_without_a_constant(predicate: pl.Expr) -> None:
     q = lf.filter(predicate).sort("a", "b")
     assert q.collect(engine="streaming")["a"].is_sorted()
     _same_in_both_engines(q, check_row_order=True)
-    _same_in_both_engines(lf.filter(predicate).unique("a"))
+    _same_in_both_engines(lf.filter(predicate).select("a").unique())
     _same_in_both_engines(lf.filter(predicate).sort("a", "b").unique("a", keep="first"))
 
 
@@ -401,7 +407,7 @@ def test_categorical_and_decimal_equality_constants() -> None:
         lf.filter(pl.col("k") == "x"),
         lf.filter(pl.col("d") == Decimal("1.5")),
     ):
-        _same_in_both_engines(q.unique(["k", "d"]))
+        _same_in_both_engines(q.select("k", "d").unique())
         _same_in_both_engines(q.sort("k", "d", "v"), check_row_order=True)
         _same_in_both_engines(q.group_by("k", "d").agg(pl.col("v").sum()))
 
