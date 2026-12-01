@@ -541,8 +541,7 @@ impl ComputeNode for SortedGroupBy {
                 let num_flushable = last_run_start(&buf_key_column);
 
                 // Wait for more rows if the groups are few: the rest is cut once the input ends.
-                if (num_flushable as usize) < min_unit_rows
-                    && mostly_long_runs(&buf_key_column, num_flushable as usize)
+                if num_flushable < min_unit_rows && mostly_long_runs(&buf_key_column, num_flushable)
                 {
                     continue;
                 }
@@ -553,7 +552,7 @@ impl ComputeNode for SortedGroupBy {
                 let windows_slice = self.slice;
 
                 if let Some(slice) = windows_slice {
-                    let buf_key_column = buf_key_column.head(Some(num_flushable as usize));
+                    let buf_key_column = buf_key_column.head(Some(num_flushable));
 
                     // The keys are only parted: count the runs, not the distinct values.
                     let mut run_lengths = Vec::new();

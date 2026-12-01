@@ -1348,7 +1348,6 @@ fn lower_ir_inner(
 
             let phys_input = lower_ir!(input)?;
 
-            let input_schema = phys_input.output_schema(phys_sm);
             // Stated or inferred facts. The order pass pins the input order for the same choice
             // (`FactPath::select`).
             let are_keys_sorted =
