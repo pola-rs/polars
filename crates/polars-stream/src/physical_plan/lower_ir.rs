@@ -1321,7 +1321,7 @@ fn lower_ir_inner(
             let input_schema = phys_input.output_schema(phys_sm);
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema)
+                .are_keys_sorted_any_modulo_constants(input, &keys, expr_arena, input_schema)
                 .is_some();
 
             return build_group_by_stream_with_key_ranges(
@@ -1851,11 +1851,19 @@ fn lower_ir_inner(
                 .collect_vec();
 
             // Sorted unique node, the fastest strategy.
+            let are_keys_parted =
+                ctx.sortedness
+                    .are_keys_parted(input, &keys, expr_arena, input_schema.as_ref());
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema.as_ref())
+                .are_keys_sorted_any_modulo_constants(
+                    input,
+                    &keys,
+                    expr_arena,
+                    input_schema.as_ref(),
+                )
                 .is_some();
-            if are_keys_sorted
+            if are_keys_parted
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any

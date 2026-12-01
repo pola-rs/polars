@@ -1,0 +1,181 @@
+//! The plan-level sortedness facts (`IRSorted`) and what consumes them.
+
+use polars_plan::plans::expr_ir::ExprIR;
+use polars_plan::plans::{IRPlanSorted, IRSorted, OrderKind, is_sorted};
+
+use super::*;
+
+fn df_abcf() -> DataFrame {
+    df!(
+        "a" => &[1, 1, 2, 2],
+        "b" => &[1, 2, 1, 2],
+        "c" => &[1, 2, 3, 4],
+        "f" => &[1.0, 1.0, 2.0, 2.0],
+    )
+    .unwrap()
+}
+
+fn facts(q: LazyFrame) -> (Option<IRSorted>, IRPlan) {
+    let plan = q.to_alp().unwrap();
+    let sorted = is_sorted(plan.lp_top, &plan.lp_arena, &plan.expr_arena);
+    (sorted, plan)
+}
+
+fn parted(plan: &mut IRPlan, sorted: Option<&IRSorted>, keys: &[&str]) -> bool {
+    let keys: Vec<ExprIR> = keys
+        .iter()
+        .map(|k| ExprIR::from_column_name((*k).into(), &mut plan.expr_arena))
+        .collect();
+    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+    polars_plan::plans::are_keys_parted(sorted, &keys, &plan.expr_arena, schema.as_ref())
+}
+
+fn sort_ab(lf: LazyFrame) -> LazyFrame {
+    lf.sort(["a", "b"], SortMultipleOptions::default())
+}
+
+#[test]
+fn test_parted_keys_match_as_a_set_against_each_prefix() {
+    let (sorted, mut plan) = facts(sort_ab(df_abcf().lazy()));
+    let sorted = sorted.unwrap();
+    assert_eq!(sorted.list[0].kind, OrderKind::Asc);
+    assert!(parted(&mut plan, Some(&sorted), &["a"]));
+    assert!(parted(&mut plan, Some(&sorted), &["a", "b"]));
+    assert!(parted(&mut plan, Some(&sorted), &["b", "a"]));
+    assert!(!parted(&mut plan, Some(&sorted), &["b"]));
+    assert!(!parted(&mut plan, Some(&sorted), &["a", "c"]));
+    assert!(!parted(&mut plan, None, &["a"]));
+}
+
+#[test]
+fn test_group_by_and_unique_output_is_parted_on_its_keys_only() {
+    let q = df_abcf()
+        .lazy()
+        .group_by([col("a"), col("b")])
+        .agg([col("c").sum()]);
+    let (sorted, mut plan) = facts(q);
+    let sorted = sorted.unwrap();
+    assert!(sorted.list.is_empty());
+    assert!(parted(&mut plan, Some(&sorted), &["b", "a"]));
+    assert!(parted(&mut plan, Some(&sorted), &["a", "b"]));
+    assert!(!parted(&mut plan, Some(&sorted), &["a"]));
+    assert!(!parted(&mut plan, Some(&sorted), &["a", "b", "c"]));
+
+    // It survives a filter and is kept by a distinct (any order) on the same keys.
+    let q = df_abcf()
+        .lazy()
+        .unique_stable(
+            Some(Selector::ByName {
+                names: ["a".into(), "b".into()].into(),
+                strict: true,
+            }),
+            UniqueKeepStrategy::First,
+        )
+        .filter(col("c").gt(lit(1)));
+    let (sorted, mut plan) = facts(q);
+    assert!(parted(&mut plan, sorted.as_ref(), &["b", "a"]));
+    assert!(!parted(&mut plan, sorted.as_ref(), &["a"]));
+}
+
+#[test]
+fn test_equality_filter_makes_a_non_float_column_constant() {
+    let (sorted, mut plan) = facts(
+        df_abcf().lazy().filter(
+            col("a")
+                .eq(lit(1))
+                .and(col("c").gt(lit(0)))
+                .and(col("f").eq(lit(1.0))),
+        ),
+    );
+    let sorted = sorted.unwrap();
+    assert!(sorted.is_constant("a"));
+    assert!(!sorted.is_constant("c"));
+    // Floats compare -0.0 to 0.0 and NaN to NaN.
+    assert!(!sorted.is_constant("f"));
+    assert!(parted(&mut plan, Some(&sorted), &["a"]));
+    assert!(!parted(&mut plan, Some(&sorted), &["a", "b"]));
+}
+
+#[test]
+fn test_literal_columns_are_constant_and_overwriting_drops_it() {
+    let q = df_abcf().lazy().with_columns([lit(5).alias("k")]);
+    let (sorted, _) = facts(q.clone());
+    assert!(sorted.unwrap().is_constant("k"));
+
+    let (sorted, _) = facts(q.clone().with_columns([col("c").alias("k")]));
+    assert!(sorted.is_none_or(|s| !s.is_constant("k")));
+
+    // Renaming a constant column keeps it constant.
+    let (sorted, _) = facts(q.select([col("k").alias("m"), col("a")]));
+    assert!(sorted.unwrap().is_constant("m"));
+}
+
+#[test]
+fn test_constant_keys_are_skipped_when_matching_sorted_keys() {
+    let q = sort_ab(df_abcf().lazy().filter(col("c").eq(lit(3))));
+    let (sorted, mut plan) = facts(q);
+    let sorted = sorted.unwrap();
+    assert!(sorted.is_constant("c"));
+    let keys: Vec<ExprIR> = ["c", "a", "b"]
+        .iter()
+        .map(|k| ExprIR::from_column_name((*k).into(), &mut plan.expr_arena))
+        .collect();
+    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+    assert!(
+        polars_plan::plans::are_keys_sorted_any_modulo_constants(
+            Some(&sorted),
+            &keys,
+            &plan.expr_arena,
+            schema.as_ref()
+        )
+        .is_some()
+    );
+    // Without the constants the keys are not a prefix of the order.
+    assert!(
+        polars_plan::plans::are_keys_sorted_any(
+            Some(&sorted),
+            &keys,
+            &plan.expr_arena,
+            schema.as_ref()
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn test_sort_led_by_a_constant_column_is_pruned() {
+    let count_sorts = |q: LazyFrame| {
+        let (mut expr_arena, mut lp_arena) = get_arenas();
+        let lp = q.optimize(&mut lp_arena, &mut expr_arena).unwrap();
+        lp_arena
+            .iter(lp)
+            .filter(|(_, ir)| matches!(ir, IR::Sort { .. }))
+            .count()
+    };
+    let q = df_abcf()
+        .lazy()
+        .sort(["b"], SortMultipleOptions::default())
+        // A slice stops the filter from moving below the sort, where the sorts would merge.
+        .limit(3)
+        .filter(col("a").eq(lit(1)));
+    assert_eq!(
+        count_sorts(q.clone().sort(["a", "b"], SortMultipleOptions::default())),
+        1
+    );
+    assert_eq!(
+        count_sorts(q.sort(["c", "b"], SortMultipleOptions::default())),
+        2
+    );
+}
+
+#[test]
+fn test_resolver_runs_over_the_whole_plan() {
+    let q = df_abcf().lazy().filter(col("a").eq(lit(1)));
+    let plan = q.to_alp().unwrap();
+    let resolved = IRPlanSorted::resolve(plan.lp_top, &plan.lp_arena, &plan.expr_arena);
+    assert!(
+        resolved
+            .get(plan.lp_top)
+            .is_some_and(|s| s.is_constant("a"))
+    );
+}
