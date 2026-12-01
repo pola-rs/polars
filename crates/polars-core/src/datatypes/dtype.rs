@@ -1370,8 +1370,10 @@ impl DataType {
 
     /// Errors if a cast from `self` to `to` involves a `Union` and is not allowed.
     ///
-    /// A union only widens to another union (see [`DataType::widens_to`]), `Null` casts to any
-    /// dtype, and a union casts to `String` if all its variants do. Nested dtypes are checked the
+    /// A union casts to a union that has all its variants, by name: each variant's values are cast
+    /// to its namesake's dtype, as struct fields are, unless that dtype holds a `Null`, which only
+    /// takes nulls (see [`DataType::widens_to`]). `Null` casts to any dtype, and a union casts to
+    /// `String` if all its variants do. Nested dtypes are checked the
     /// way `Series::cast` recurses into them, and any other cast that reaches a union is rejected,
     /// so the answer never depends on the data.
     pub fn ensure_union_cast(&self, to: &DataType) -> PolarsResult<()> {
@@ -1388,7 +1390,7 @@ impl DataType {
         let union_err = || {
             polars_err!(
                 InvalidOperation: "cannot cast `{self}` to `{to}`: a union only casts to a union \
-                with the same variants (or more) or to `String`; use `union.field`, \
+                with all its variants or to `String`; use `union.field`, \
                 `union.match` or `pl.union_value` to convert values"
             )
         };
@@ -1404,14 +1406,20 @@ impl DataType {
                             l.name()
                         )));
                     };
-                    if !l.dtype().widens_to(r.dtype()) {
+                    if l.dtype().widens_to(r.dtype()) {
+                        continue;
+                    }
+                    // `Series::cast` keeps the source's dtype where the target has a `Null`.
+                    if r.dtype().contains_dtype_recursive(&D::Null) {
                         return Err(err(&format!(
-                            ": variant `{}` has dtype `{}`, which only casts to an equal dtype \
-                             (where nulls may become any dtype); use `union.match` to convert it",
+                            ": variant `{}` has dtype `{}`, which only casts to a dtype without \
+                             `null` or to one that equals it but for its nulls; use `union.match` \
+                             to convert it",
                             l.name(),
                             l.dtype()
                         )));
                     }
+                    l.dtype().ensure_union_cast_rec(r.dtype())?;
                 }
                 Ok(())
             },

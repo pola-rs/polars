@@ -1046,6 +1046,35 @@ def test_union_cast_widens() -> None:
         assert to_pylist(lazy.collect()["u"]) == values
 
 
+@pytest.mark.parametrize("s", messy_layouts())
+def test_union_cast_variants(s: pl.Series) -> None:
+    values = to_pylist(s)
+    # No slot holds the child's "zz", so the strict cast to the Enum never sees it.
+    to = pl.Union({"s": pl.Enum(["a", "b"]), "i": pl.Float64})
+    lazy = s.to_frame().lazy().select(pl.col("u").cast(to))
+    assert lazy.collect_schema()["u"] == to
+    for out in [s.cast(to), lazy.collect()["u"]]:
+        assert out.dtype == to
+        assert to_pylist(out) == [float(v) if isinstance(v, int) else v for v in values]
+        assert out.union.tag().to_list() == s.union.tag().to_list()
+
+
+def test_union_cast_variants_non_strict() -> None:
+    s = messy()
+    to = pl.Union({"i": pl.Int64, "s": pl.Enum(["a"])})
+    with pytest.raises(InvalidOperationError, match="conversion from `str`"):
+        s.cast(to)
+    out = s.cast(to, strict=False)
+    assert to_pylist(out) == [3, None, 1, "a", None, None, 1]
+    assert out.union.tag().to_list() == ["i", None, "i", "s", None, None, "i"]
+
+    # A single-variant value casts to a union with more variants and a wider dtype.
+    one = pl.select(pl.union_value(pl.Union({"i": pl.Int32}), i=1)).to_series()
+    out = one.cast(INT_STR)
+    assert out.dtype == INT_STR
+    assert out.to_list() == [1]
+
+
 def test_union_cast_widens_nulls() -> None:
     s = pl.Series(
         dense(
@@ -1111,7 +1140,6 @@ def test_union_cast_to_string() -> None:
     "to",
     [
         pl.Union({"i": pl.Int64}),
-        pl.Union({"i": pl.Float64, "s": pl.String}),
         pl.Union({"i": pl.Int64, "t": pl.String}),
         pl.Int64,
         pl.Binary,
