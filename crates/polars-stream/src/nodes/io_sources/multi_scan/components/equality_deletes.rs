@@ -342,15 +342,6 @@ impl EqualityDeletes {
             probe(&mut keep, offset, &maps, &encoded, data_sequence_number);
         }
 
-        if self.verbose {
-            eprintln!(
-                "[EqualityDeletes]: scan_source_idx: {scan_source_idx}, rows: {}, \
-                deleted: {}",
-                keep.len(),
-                keep.unset_bits()
-            );
-        }
-
         Ok(Some(keep))
     }
 
@@ -383,12 +374,6 @@ impl EqualityDeletes {
 
         // Merged in completion order: the greatest sequence number per key does not depend on it.
         let n_concurrent = calc_max_concurrent_scans(num_pipelines, group.files.len(), None);
-        if self.verbose {
-            eprintln!(
-                "[EqualityDeletes]: group {group_idx}: reading {} delete files, {n_concurrent} at a time",
-                group.files.len()
-            );
-        }
         let mut files = group.files.iter();
         let mut reads = FuturesUnordered::new();
         for file in files.by_ref().take(n_concurrent) {
@@ -425,8 +410,8 @@ impl EqualityDeletes {
 
         if self.verbose {
             eprintln!(
-                "[EqualityDeletes]: group {group_idx}: {} delete files, {} key columns, \
-                {rows} rows, {} distinct keys, {key_bytes} key bytes ({})",
+                "[EqualityDeletes]: group {group_idx}: {} delete files ({n_concurrent} at a time), \
+                {} key columns, {rows} rows, {} distinct keys, {key_bytes} key bytes ({})",
                 group.files.len(),
                 columns.len(),
                 map.len(),
