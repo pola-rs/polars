@@ -1,9 +1,11 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use polars_core::schema::SchemaRef;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::file_provider::FileProviderType;
 use polars_plan::dsl::{FileWriteFormat, SinkTarget, UnifiedSinkArgs};
+use polars_plan::plans::Sorted;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::sys::total_memory;
 
@@ -20,6 +22,8 @@ pub struct IOSinkNodeConfig {
     pub target: IOSinkTarget,
     pub unified_sink_args: UnifiedSinkArgs,
     pub input_schema: SchemaRef,
+    /// The lexicographic order the input's rows reach the sink in, if known.
+    pub input_sorted: Option<Arc<[Sorted]>>,
 }
 
 impl IOSinkNodeConfig {

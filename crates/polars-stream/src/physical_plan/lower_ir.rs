@@ -474,8 +474,18 @@ fn lower_ir_inner(
                 // is done against a configured TargetSinkMorselSize.
                 disable_morsel_split.get_or_insert(true);
                 let options = options.clone();
+                // The rows reach the file in the input's order only if the sink maintains it.
+                let input_sorted = options
+                    .unified_sink_args
+                    .maintain_order
+                    .then(|| ctx.sortedness.get(*input).map(|s| Arc::clone(&s.0)))
+                    .flatten();
                 let input = lower_ir!(*input)?;
-                PhysNodeKind::FileSink { input, options }
+                PhysNodeKind::FileSink {
+                    input,
+                    options,
+                    input_sorted,
+                }
             },
 
             SinkTypeIR::Partitioned(options) => {

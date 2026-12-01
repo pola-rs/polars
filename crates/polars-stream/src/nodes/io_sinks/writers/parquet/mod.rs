@@ -1,17 +1,20 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use polars_arrow::datatypes::ArrowSchemaRef;
+use polars_arrow::datatypes::{ArrowSchema, ArrowSchemaRef};
 use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::prelude::{ParquetWriteOptions, get_encodings};
 use polars_parquet::arrow::geo::{GEO_KEY, validate_geo_schema};
 use polars_parquet::write::{
-    CompressedPage, Encoding, SchemaDescriptor, Version, WriteOptions, to_parquet_schema,
+    ColumnOrder, CompressedPage, Encoding, SchemaDescriptor, SortingKey, Version, WriteOptions,
+    leaf_offsets, to_parquet_schema,
 };
+use polars_plan::plans::Sorted;
 use polars_utils::IdxSize;
 use polars_utils::index::NonZeroIdxSize;
 
@@ -31,6 +34,40 @@ pub struct ParquetWriterStarter {
     row_group_schema: ArrowSchemaRef,
     pub initialized_state: std::sync::Mutex<Option<InitializedState>>,
     pub row_group_size: Option<IdxSize>,
+    /// A lexicographic order the rows are known to be in.
+    sorting_keys: Arc<[SortingKey]>,
+}
+
+/// The leading columns of `input_sorted` that can be stated as the order of the file's rows.
+fn sorting_keys(
+    input_sorted: Option<&[Sorted]>,
+    file_schema: &Schema,
+    arrow_schema: &ArrowSchema,
+) -> Arc<[SortingKey]> {
+    let mut keys = Vec::new();
+    for sorted in input_sorted.unwrap_or_default() {
+        // Stop at the first key that cannot be stated: the keys before it are still the order.
+        let Some(descending) = sorted.descending else {
+            break;
+        };
+        let (Some(dtype), Some(column)) = (
+            file_schema.get(&sorted.column),
+            arrow_schema.index_of(&sorted.column),
+        ) else {
+            break;
+        };
+        // Written values must order as the plan's: categoricals order by their categories or
+        // lexically but are written as their strings.
+        if dtype.is_nested() || dtype.is_categorical() || dtype.is_enum() || dtype.is_object() {
+            break;
+        }
+        keys.push(SortingKey {
+            column,
+            descending,
+            nulls_last: sorted.nulls_last,
+        });
+    }
+    keys.into()
 }
 
 impl ParquetWriterStarter {
@@ -38,6 +75,8 @@ impl ParquetWriterStarter {
         options: Arc<ParquetWriteOptions>,
         arrow_schema: ArrowSchemaRef,
         row_group_schema: ArrowSchemaRef,
+        file_schema: &Schema,
+        input_sorted: Option<&[Sorted]>,
     ) -> PolarsResult<Self> {
         // Metadata that may set its own `geo` key skips the early checks,
         // as that key replaces the derived one.
@@ -61,7 +100,15 @@ impl ParquetWriterStarter {
             None => None,
         };
 
+        // Not for encrypted files: the footer would show which columns are sorted.
+        let sorting_keys = if options.encryption.is_some() {
+            Arc::from([])
+        } else {
+            sorting_keys(input_sorted, file_schema, &arrow_schema)
+        };
+
         Ok(Self {
+            sorting_keys,
             row_group_size: options
                 .row_group_size
                 .map(|x| IdxSize::try_from(x).unwrap()),
@@ -91,6 +138,8 @@ impl InitializedState {
 struct EncodedRowGroup {
     num_rows: usize,
     data: Vec<Vec<CompressedPage>>,
+    /// The order of each top-level column's rows. Empty if sorting is not written.
+    orders: Vec<ColumnOrder>,
     morsel_permit: SinkMorselPermit,
 }
 
@@ -158,6 +207,9 @@ impl FileWriterStarter for ParquetWriterStarter {
 
         let arrow_schema = Arc::clone(&self.arrow_schema);
         let num_leaf_columns = schema_descriptor.columns().len();
+        let detect_sorting = self.options.detect_sorting && self.options.encryption.is_none();
+        let sorting_keys = Arc::clone(&self.sorting_keys);
+        let leaf_offsets = leaf_offsets(schema_descriptor.fields());
 
         let io_handle = tokio_handle_ext::AbortOnDropHandle(
             ASYNC.spawn(
@@ -171,6 +223,8 @@ impl FileWriterStarter for ParquetWriterStarter {
                     key_value_metadata,
                     num_leaf_columns,
                     encryption: self.options.encryption.clone(),
+                    sorting_keys: Arc::clone(&sorting_keys),
+                    leaf_offsets,
                 }
                 .run(),
             ),
@@ -188,6 +242,8 @@ impl FileWriterStarter for ParquetWriterStarter {
                 write_options,
                 encodings,
                 num_leaf_columns,
+                detect_sorting,
+                sorting_keys,
                 task_metrics: task_metrics.clone(),
             }
             .run(),

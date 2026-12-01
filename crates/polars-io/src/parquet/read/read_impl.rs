@@ -60,11 +60,21 @@ fn should_copy_sortedness(dtype: &DataType) -> bool {
     )
 }
 
-pub fn try_set_sorted_flag(series: &mut Series, col_idx: usize, sorting_map: &[(usize, IsSorted)]) {
-    let Some((sorted_col, is_sorted)) = sorting_map.first() else {
+/// `sorting_map` is the row group's `sorting_columns` as `(column index, sortedness, nulls first)`.
+pub fn try_set_sorted_flag(
+    series: &mut Series,
+    col_idx: usize,
+    sorting_map: &[(usize, IsSorted, bool)],
+) {
+    let Some((sorted_col, is_sorted, nulls_first)) = sorting_map.first() else {
         return;
     };
     if *sorted_col != col_idx || !should_copy_sortedness(series.dtype()) {
+        return;
+    }
+    // The flag does not say where nulls are: it means nulls first when ascending, last when
+    // descending.
+    if series.null_count() > 0 && *nulls_first != matches!(is_sorted, IsSorted::Ascending) {
         return;
     }
     if config::verbose() {
@@ -77,7 +87,7 @@ pub fn try_set_sorted_flag(series: &mut Series, col_idx: usize, sorting_map: &[(
     series.set_sorted_flag(*is_sorted);
 }
 
-pub fn create_sorting_map(md: &RowGroupMetadata) -> Vec<(usize, IsSorted)> {
+pub fn create_sorting_map(md: &RowGroupMetadata) -> Vec<(usize, IsSorted, bool)> {
     let capacity = md.sorting_columns().map_or(0, |s| s.len());
     let mut sorting_map = Vec::with_capacity(capacity);
 
@@ -90,6 +100,7 @@ pub fn create_sorting_map(md: &RowGroupMetadata) -> Vec<(usize, IsSorted)> {
                 } else {
                     IsSorted::Ascending
                 },
+                sorting.nulls_first,
             ))
         }
     }
