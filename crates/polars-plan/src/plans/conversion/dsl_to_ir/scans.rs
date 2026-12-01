@@ -1005,6 +1005,10 @@ fn file_columns(
                 })
                 .collect()
         },
+        // Delta files are matched by physical name or field ID with their own widening
+        // rules, so report no match: the file is left out and the scan gets no footer
+        // column statistics, which is always correct.
+        ColumnMatching::Mapped(ColumnMapping::Delta { .. }) => return None,
     };
     Some(columns)
 }
