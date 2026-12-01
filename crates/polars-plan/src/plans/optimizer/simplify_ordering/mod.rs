@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use ir_graph::{IRNodeEdgeKeys, build_ir_traversal_graph, unpack_edges_mut};
 use polars_core::frame::UniqueKeepStrategy;
-use polars_core::prelude::PlIndexMap;
+use polars_core::prelude::{PlHashSet, PlIndexMap};
+use polars_utils::aliases::InitHashMaps;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::scratch_vec::ScratchVec;
 use slotmap::{SlotMap, new_key_type};
@@ -16,7 +17,7 @@ use crate::plans::simplify_ordering::expr::{
     ExprOrderSimplifier, ObservableOrders, flags_at, is_order_insensitive_window, non_scalar_keys,
 };
 use crate::plans::simplify_ordering::ir_node_key::IRNodeKey;
-use crate::plans::{IRAggExpr, is_scalar_ae};
+use crate::plans::{FactPath, IRAggExpr, IRPlanSorted, is_scalar_ae};
 use crate::prelude::{AExpr, IR};
 
 #[derive(Default, Debug, Clone)]
@@ -63,6 +64,11 @@ pub fn simplify_and_fetch_orderings(
     let (mut ir_nodes_stack, mut ir_node_to_edges_map, mut all_edges_map, cache_updater) =
         build_ir_traversal_graph(roots, ir_arena);
 
+    // Nodes that will take a path that needs the order of their input (rule (b) of the order
+    // rule, see `IRPlanSorted`). Decided on the facts before this pass, as it only clears orders;
+    // lowering checks again on the facts after it.
+    let fact_path_nodes = nodes_with_fact_path(roots, &ir_nodes_stack, ir_arena, expr_arena);
+
     let eos_revisit_cache = &mut PlIndexMap::default();
     let ae_nodes_scratch = &mut ScratchVec::default();
     let mut deleted_idxs = vec![];
@@ -74,6 +80,7 @@ pub fn simplify_and_fetch_orderings(
         expr_arena,
         eos_revisit_cache,
         ae_nodes_scratch,
+        fact_path_nodes: &fact_path_nodes,
     };
 
     for (i, node) in ir_nodes_stack.iter().copied().enumerate() {
@@ -117,6 +124,31 @@ struct SimplifyIRNodeOrder<'a> {
     expr_arena: &'a mut Arena<AExpr>,
     eos_revisit_cache: &'a mut PlIndexMap<Node, ObservableOrders>,
     ae_nodes_scratch: &'a mut ScratchVec<Node>,
+    /// Nodes whose input order a fact path needs: their input edge is pinned ordered.
+    fact_path_nodes: &'a PlHashSet<Node>,
+}
+
+/// The nodes that will use a fact about the order of their input, given the facts as they are
+/// before the order pass (every scan still keeps its order).
+fn nodes_with_fact_path(
+    roots: &[Node],
+    nodes: &[Node],
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> PlHashSet<Node> {
+    // Only resolve the facts of the plan if a node could use them.
+    if !nodes
+        .iter()
+        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. }))
+    {
+        return PlHashSet::default();
+    }
+    let sortedness = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena);
+    nodes
+        .iter()
+        .copied()
+        .filter(|n| FactPath::select(ir_arena.get(*n), ir_arena, &sortedness).is_some())
+        .collect()
 }
 
 impl SimplifyIRNodeOrder<'_> {
@@ -408,6 +440,12 @@ impl SimplifyIRNodeOrder<'_> {
                     };
 
                     *in_edge = Edge::Unordered;
+                }
+
+                // A fact path needs the order of its input. Deliberately overrides the unordered
+                // edge set above, like the key hints of a join.
+                if self.fact_path_nodes.contains(&current_ir_node) {
+                    *in_edge = Edge::Ordered;
                 }
             },
 

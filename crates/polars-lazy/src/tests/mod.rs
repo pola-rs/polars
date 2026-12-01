@@ -20,6 +20,8 @@ mod pdsh;
 mod predicate_queries;
 mod projection_queries;
 mod queries;
+#[cfg(feature = "parquet")]
+mod scan_sortedness;
 mod schema;
 mod sortedness;
 

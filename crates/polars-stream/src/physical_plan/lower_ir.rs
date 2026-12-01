@@ -24,8 +24,8 @@ use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTyp
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, Sorted, column_value_range,
-    into_column, window_exprs_match_keys, write_ir_non_recursive,
+    AExpr, DynamicPred, FactPath, FunctionIR, IR, IRAggExpr, LiteralValue, Sorted,
+    column_value_range, into_column, window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::PlIndexMap;
@@ -1875,10 +1875,10 @@ fn lower_ir_inner(
                 .map(|name| ExprIR::from_column_name(name.clone(), expr_arena))
                 .collect_vec();
 
-            // Parted unique node (equal keys are contiguous), the fastest strategy.
-            let are_keys_parted =
-                ctx.sortedness
-                    .are_keys_parted(input, &keys, expr_arena, input_schema.as_ref());
+            // Parted unique node (equal keys are contiguous), the fastest strategy. The order
+            // pass pins the input order for the same choice (`FactPath::select`).
+            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, ctx.sortedness)
+                == Some(FactPath::PartedUnique);
             let are_keys_sorted = ctx
                 .sortedness
                 .are_keys_sorted_any_modulo_constants(
@@ -1889,12 +1889,7 @@ fn lower_ir_inner(
                     true,
                 )
                 .is_some();
-            if are_keys_parted
-                && matches!(
-                    options.keep_strategy,
-                    UniqueKeepStrategy::First | UniqueKeepStrategy::Any
-                )
-            {
+            if uses_parted_unique {
                 let sorted_uniq_node = phys_sm.insert(PhysNode::new(
                     input_schema.clone(),
                     PhysNodeKind::PartedUnique {

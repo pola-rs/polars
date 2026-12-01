@@ -12,6 +12,8 @@ use polars_utils::unique_id::UniqueId;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+mod scan;
+
 use crate::dsl::Operator;
 #[cfg(all(feature = "strings", feature = "concat_str"))]
 use crate::plans::IRStringFunction;
@@ -54,6 +56,27 @@ impl IRPlanSorted {
             &mut names_set_scratch,
             true,
         );
+        Self(sortedness)
+    }
+
+    /// Resolve the facts of every node below any of the `roots`.
+    pub fn resolve_all(roots: &[Node], ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) -> Self {
+        let mut seen = PlIndexSet::default();
+        let mut sortedness = PlIndexMap::default();
+        let mut cache_proxy = PlIndexMap::default();
+        let mut names_set_scratch = ScratchIndexSet::default();
+        for &root in roots {
+            is_sorted_rec(
+                root,
+                ir_arena,
+                expr_arena,
+                &mut seen,
+                &mut sortedness,
+                &mut cache_proxy,
+                &mut names_set_scratch,
+                true,
+            );
+        }
         Self(sortedness)
     }
 
@@ -553,48 +576,107 @@ pub fn are_keys_parted(
         return true;
     }
 
-    let mut set: Vec<PlSmallStr> = Vec::with_capacity(keys.len());
+    let mut columns: Vec<&PlSmallStr> = Vec::with_capacity(keys.len());
     for key in keys {
         let Some(c) = into_column(key.node(), expr_arena) else {
             return false;
         };
-        if !ir_sorted.is_constant(c) && !set.contains(c) {
-            set.push(c.clone());
-        }
+        columns.push(c);
     }
-    if set.is_empty() {
-        // Every row has the same key.
-        return !keys.is_empty();
-    }
+    ir_sorted.are_columns_parted(&columns)
+}
 
-    // Constants are dropped from the sets as well: they don't split any run.
-    if ir_sorted.parted_sets.iter().any(|s| {
-        let reduced: Vec<PlSmallStr> = s
-            .columns
-            .iter()
-            .filter(|c| !ir_sorted.is_constant(c))
-            .cloned()
-            .collect();
-        same_set(&reduced, &set)
-    }) {
-        return true;
-    }
-    let mut prefix: Vec<&PlSmallStr> = Vec::new();
-    for c in ir_sorted.list.iter() {
-        if ir_sorted.is_constant(&c.column) {
-            continue;
+impl IRSorted {
+    /// Are the equal values of the columns together contiguous, in any order of the runs? Plain
+    /// columns only: see `are_keys_parted`.
+    pub fn are_columns_parted(&self, columns: &[&PlSmallStr]) -> bool {
+        let ir_sorted = self;
+        let mut set: Vec<PlSmallStr> = Vec::with_capacity(columns.len());
+        for &c in columns {
+            if !ir_sorted.is_constant(c) && !set.contains(c) {
+                set.push(c.clone());
+            }
         }
-        if !prefix.contains(&&c.column) {
-            prefix.push(&c.column);
+        if set.is_empty() {
+            // Every row has the same key.
+            return !columns.is_empty();
         }
-        if prefix.len() > set.len() {
-            return false;
-        }
-        if prefix.len() == set.len() && prefix.iter().all(|p| set.contains(p)) {
+        // Constants are dropped from the sets as well: they don't split any run.
+        if ir_sorted.parted_sets.iter().any(|s| {
+            let reduced: Vec<PlSmallStr> = s
+                .columns
+                .iter()
+                .filter(|c| !ir_sorted.is_constant(c))
+                .cloned()
+                .collect();
+            same_set(&reduced, &set)
+        }) {
             return true;
         }
+        let mut prefix: Vec<&PlSmallStr> = Vec::new();
+        for c in ir_sorted.list.iter() {
+            if ir_sorted.is_constant(&c.column) {
+                continue;
+            }
+            if !prefix.contains(&&c.column) {
+                prefix.push(&c.column);
+            }
+            if prefix.len() > set.len() {
+                return false;
+            }
+            if prefix.len() == set.len() && prefix.iter().all(|p| set.contains(p)) {
+                return true;
+            }
+        }
+        false
     }
-    false
+}
+
+/// A path a node takes only when its input has a fact about the order of the rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactPath {
+    /// `Distinct` on keys that are parted: one pass over the runs of equal keys.
+    PartedUnique,
+}
+
+impl FactPath {
+    /// The path `ir` will take, given the facts of its input.
+    ///
+    /// The one place that decides it: streaming lowering calls it with the facts after the order
+    /// pass (so a fact on an unordered edge has already been dropped), and the order pass calls it
+    /// with the facts before the pass to pin the input's order for a node that will use them
+    /// (the way a key hint pins it for a join). The choice must not depend on anything else, or
+    /// the two would disagree. The group_by of the sorted path (stated facts only until P8) adds
+    /// its arm here.
+    pub fn select(ir: &IR, ir_arena: &Arena<IR>, sortedness: &IRPlanSorted) -> Option<Self> {
+        match ir {
+            IR::Distinct { input, options } => {
+                let input_schema = ir_arena.get(*input).schema(ir_arena);
+                Self::select_distinct(options, input_schema.as_ref(), sortedness.get(*input))
+            },
+            _ => None,
+        }
+    }
+
+    /// `Distinct`: a parted unique when the keys are contiguous and which row of a run is kept
+    /// doesn't matter beyond the first.
+    pub fn select_distinct(
+        options: &crate::plans::DistinctOptionsIR,
+        input_schema: &Schema,
+        input_sorted: Option<&IRSorted>,
+    ) -> Option<Self> {
+        use polars_core::frame::UniqueKeepStrategy as K;
+        if !matches!(options.keep_strategy, K::First | K::Any) {
+            return None;
+        }
+        let columns: Vec<&PlSmallStr> = match &options.subset {
+            Some(subset) => subset.iter().collect(),
+            None => input_schema.iter_names().collect(),
+        };
+        input_sorted?
+            .are_columns_parted(&columns)
+            .then_some(Self::PartedUnique)
+    }
 }
 
 /// Is this expression sorted given the sortedness of the input dataframe?
@@ -695,7 +777,24 @@ fn is_sorted_rec(
                 None => IRSorted::default().with_constants(constants).non_empty(),
             }
         },
-        IR::Scan { .. } => None,
+        IR::Scan {
+            sources,
+            file_info,
+            hive_parts,
+            output_schema,
+            scan_type,
+            unified_scan_args,
+            maintain_order,
+            ..
+        } => scan::scan_sortedness(
+            sources,
+            file_info,
+            hive_parts.is_some(),
+            output_schema.as_ref(),
+            scan_type,
+            unified_scan_args,
+            *maintain_order,
+        ),
         IR::DataFrameScan {
             df, output_schema, ..
         } => {
