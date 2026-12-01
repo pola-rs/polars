@@ -256,19 +256,42 @@ fn concat_arr_output_dtype(
         panic!();
     }
 
-    let mut inputs = inputs.map(|(name, dtype)| {
-        let (inner_dtype, width) = match dtype {
-            DataType::Array(inner, width) => (inner.as_ref(), *width),
-            dt => (dt, 1),
-        };
-        (name, dtype, inner_dtype, width)
-    });
-    let (first_name, first_dtype, first_inner_dtype, mut out_width) = inputs.next().unwrap();
+    let inputs: Vec<_> = inputs
+        .map(|(name, dtype)| {
+            let (inner_dtype, width) = match dtype {
+                DataType::Array(inner, width) => (inner.as_ref(), *width),
+                dt => (dt, 1),
+            };
+            (name, dtype, inner_dtype, width)
+        })
+        .collect();
 
-    for (col_name, dtype, inner_dtype, width) in inputs {
+    let is_dyn = |dt: &DataType| matches!(dt, DataType::Unknown(kind) if *kind != UnknownKind::Any);
+    // Dynamic literals take the supertype with the other inputs, which must share one inner dtype.
+    let &(first_name, first_dtype, first_inner_dtype, _) = inputs
+        .iter()
+        .find(|(_, _, inner_dtype, _)| !is_dyn(inner_dtype))
+        .unwrap_or(&inputs[0]);
+
+    let mut out_inner_dtype = first_inner_dtype.clone();
+    let mut out_width = 0;
+
+    for &(col_name, dtype, inner_dtype, width) in &inputs {
         out_width += width;
 
-        if inner_dtype != first_inner_dtype {
+        let compatible = if is_dyn(inner_dtype) {
+            match try_get_supertype(&out_inner_dtype, inner_dtype) {
+                Ok(DataType::Unknown(UnknownKind::Any)) | Err(_) => false,
+                Ok(st) => {
+                    out_inner_dtype = st;
+                    true
+                },
+            }
+        } else {
+            inner_dtype == first_inner_dtype
+        };
+
+        if !compatible {
             polars_bail!(
                 SchemaMismatch:
                 "concat_arr dtype mismatch: expected {} or array[{}] dtype to match dtype of first \
@@ -278,8 +301,5 @@ fn concat_arr_output_dtype(
         }
     }
 
-    Ok(DataType::Array(
-        Box::new(first_inner_dtype.clone()),
-        out_width,
-    ))
+    Ok(DataType::Array(Box::new(out_inner_dtype), out_width))
 }

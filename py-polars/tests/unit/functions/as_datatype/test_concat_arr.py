@@ -1,8 +1,10 @@
+from typing import Any
+
 import pytest
 
 import polars as pl
-from polars.exceptions import ShapeError
-from polars.testing import assert_series_equal
+from polars.exceptions import SchemaError, ShapeError
+from polars.testing import assert_frame_equal, assert_series_equal
 
 
 def test_concat_arr() -> None:
@@ -227,3 +229,63 @@ def test_concat_arr_logical_types_20917() -> None:
             dtype=pl.Array(pl.List(pl.Categorical("test")), 2),
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "inner_dtype"),
+    [
+        (pl.UInt8, 700, pl.UInt16),
+        (pl.Int8, 700, pl.Int16),
+        (pl.UInt16, 700, pl.UInt16),
+        (pl.UInt8, 5, pl.UInt8),
+        (pl.UInt8, -1, pl.Int16),
+        (pl.Int64, 2**70, pl.Int128),
+        (pl.UInt8, 1.5, pl.Float64),
+    ],
+)
+def test_concat_arr_dyn_literal_supertype(
+    dtype: pl.DataType, value: Any, inner_dtype: pl.DataType
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "x": pl.Series([1, 2], dtype=dtype),
+            "arr": pl.Series([[3], [4]], dtype=pl.Array(dtype, 1)),
+        }
+    )
+    q = lf.select(
+        a=pl.concat_arr("x", pl.lit(value)),
+        b=pl.concat_arr(pl.lit(value), "x"),
+        c=pl.concat_arr("arr", "x", pl.lit(value)),
+    )
+    expected = pl.DataFrame(
+        {
+            "a": [[1, value], [2, value]],
+            "b": [[value, 1], [value, 2]],
+            "c": [[3, 1, value], [4, 2, value]],
+        },
+        schema={
+            "a": pl.Array(inner_dtype, 2),
+            "b": pl.Array(inner_dtype, 2),
+            "c": pl.Array(inner_dtype, 3),
+        },
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_concat_arr_dyn_literals() -> None:
+    q = pl.LazyFrame().select(a=pl.concat_arr(pl.lit(1.0), pl.lit(-2)))
+    expected = pl.DataFrame({"a": [[1.0, -2.0]]}, schema={"a": pl.Array(pl.Float64, 2)})
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_concat_arr_dyn_literal_mismatched_columns() -> None:
+    lf = pl.LazyFrame(
+        {
+            "x": pl.Series([1], dtype=pl.UInt8),
+            "y": pl.Series([2], dtype=pl.Int16),
+        }
+    )
+    with pytest.raises(SchemaError, match="concat_arr dtype mismatch"):
+        lf.select(pl.concat_arr("x", "y", pl.lit(700))).collect()
