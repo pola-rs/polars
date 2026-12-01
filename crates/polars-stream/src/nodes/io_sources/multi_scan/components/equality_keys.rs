@@ -182,7 +182,7 @@ fn key_iter(encoded: &BinaryOffsetChunked) -> impl Iterator<Item = &[u8]> {
     encoded.downcast_iter().flat_map(|arr| arr.values_iter())
 }
 
-/// A single-pass data file while its key maps build.
+/// The probe of a single-pass data file while its key maps are built.
 pub struct EqualityProbeInit {
     /// The scan's projection plus the hidden key columns.
     pub projection_builder: ProjectionBuilder,
@@ -190,11 +190,11 @@ pub struct EqualityProbeInit {
     pub hidden_columns: SchemaRef,
     pub scan_source_idx: usize,
     pub data_sequence_number: i64,
-    /// Output names of the key columns.
+    /// The names of the key columns in the morsels.
     pub key_names: Vec<PlSmallStr>,
-    /// Per group: its key columns (indices into `key_names`) and layout.
+    /// For each group, the indices of its key columns in `key_names`, and its key layout.
     pub groups: Vec<(Vec<usize>, KeyLayout)>,
-    /// Per group.
+    /// One key map per group.
     pub maps: AbortOnDropHandle<PolarsResult<Vec<Arc<KeyMap>>>>,
 }
 
@@ -259,12 +259,11 @@ pub enum ProbeKeep {
 }
 
 impl EqualityProbe {
-    /// Output names of the key columns.
     pub fn key_names(&self) -> &[PlSmallStr] {
         &self.key_names
     }
 
-    /// `key_columns`: the key columns of a morsel of `height` rows, ordered like `key_names`.
+    /// `key_columns` holds the key columns of a morsel of `height` rows, in `key_names` order.
     pub fn keep(&self, key_columns: &[Column], height: usize) -> PolarsResult<ProbeKeep> {
         self.rows_probed.fetch_add(height as u64);
         if height == 0 {
@@ -279,7 +278,7 @@ impl EqualityProbe {
                 .map(|i| key_columns[*i].clone())
                 .collect();
 
-            // Constant keys (e.g. defaults of keys missing from the file) are probed once.
+            // Constant keys, such as the defaults of missing keys, are probed once.
             if columns.iter().all(|c| matches!(c, Column::Scalar(_))) {
                 let first: Vec<Column> = columns.iter().map(|c| c.new_from_index(0, 1)).collect();
                 let mut first_keep = MutableBitmap::from_len_set(1);

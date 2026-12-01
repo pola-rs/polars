@@ -42,7 +42,7 @@ pub enum ApplyExtraOps {
         hive_parts: Option<Arc<HivePartitionsDf>>,
         /// E.g. Iceberg deletion files.
         external_filter_mask: Option<ExternalFilterMask>,
-        /// Iceberg equality deletes applied by key. Its key columns are in `final_output_schema`.
+        /// Iceberg equality deletes. Its key columns must be in `final_output_schema`.
         equality_probe: Option<EqualityProbe>,
     },
 
@@ -392,12 +392,12 @@ impl ApplyExtraOps {
     }
 }
 
-/// Removes the deleted rows of a morsel. Runs before the column selectors, on its own key
-/// selectors.
+/// Removes the deleted rows of a morsel. It runs before the column selectors, so that their casts
+/// only see live rows.
 #[derive(Debug)]
 pub struct EqualityProbeStep {
     pub probe: EqualityProbe,
-    /// Ordered like `probe.key_names()`.
+    /// In the order of `probe.key_names()`.
     key_selectors: Vec<ColumnSelector>,
 }
 

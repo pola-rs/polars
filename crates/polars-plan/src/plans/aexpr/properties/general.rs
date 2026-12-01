@@ -247,10 +247,9 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
-/// Whether `node` only uses column references, scalar literals, comparisons, `&`, `|`, `~`, null
-/// checks, `is_in` and `is_between` over literals, and dynamic predicates over such inputs, with
-/// operands that compare without a fallible conversion (`compares_without_raise`). These raise on
-/// no value. `schema` holds the columns of `node`.
+/// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
+/// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
+/// results with boolean operators.
 pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
     let ctx = ToFieldContext::new(expr_arena, schema);
     let dtype = |node: Node| {
@@ -294,7 +293,7 @@ pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &S
                 let simple = match function {
                     IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
                     | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
-                    // Compares to the elements of the list.
+                    // The values are compared with the elements of the list.
                     #[cfg(feature = "is_in")]
                     IRFunctionExpr::Boolean(B::IsIn { .. }) => {
                         input.len() == 2
@@ -325,10 +324,8 @@ pub fn is_simple_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &S
     })
 }
 
-/// Whether comparing a value of `left` with one of `right` raises on no value: both are boolean,
-/// string, binary, numeric, temporal or null, and they are equal, one is null, or both are numeric
-/// without a 128-bit integer next to a decimal (cast to a decimal strictly). A categorical compares
-/// to a string by its categories, which raises for a string it does not hold.
+/// Whether comparing a value of `left` with a value of `right` never raises. Comparing a 128-bit
+/// integer with a decimal, or a string with a categorical that lacks it, can raise.
 fn compares_without_raise(left: &DataType, right: &DataType) -> bool {
     let plain =
         |dt: &DataType| dt.is_primitive() || dt.is_decimal() || dt.is_temporal() || dt.is_null();

@@ -585,8 +585,8 @@ fn single_pass_scan(
 ) -> PolarsResult<Result<SinglePassScan, &'static str>> {
     use polars_plan::dsl::MissingColumnsPolicy;
 
-    // A slice or row index counts the deleted rows of a file by position. Missing keys are
-    // inserted.
+    // A slice or row index needs the positions of deleted rows before the read. Keys missing from
+    // a file must be inserted.
     let reason = if config.pre_slice.is_some() {
         Some("slice")
     } else if config.row_index.is_some() {
@@ -673,12 +673,12 @@ fn combine_masks(
     }
 }
 
-/// The deletes of a data file, as they load.
+/// The deletes of a data file while they load.
 #[derive(Default)]
 pub struct FileDeletesInit {
-    /// Applied by row position.
+    /// Deletes applied by row position.
     pub mask: Option<RowDeletionsInit>,
-    /// Iceberg equality deletes applied by key in the read of the file.
+    /// Iceberg equality deletes, applied by key while the file is read.
     pub equality_probe: Option<EqualityProbeInit>,
 }
 

@@ -12,7 +12,7 @@ pub struct ReaderOperationPushdown<'a> {
     pub file_projection: Projection,
     pub reader_capabilities: ReaderCapabilities,
     pub external_filter_mask: Option<ExternalFilterMask>,
-    /// The predicate is evaluated after the equality delete probe.
+    /// The predicate must run after the equality delete probe.
     pub keep_predicate_in_post: bool,
     /// Operations will be `take()`en out when pushed.
     pub extra_ops_post: &'a mut ExtraOperations,

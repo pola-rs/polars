@@ -12679,7 +12679,7 @@ def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -
         (4, "d"),
         (6, "f"),
     ]
-    # A slice in the scan reads the keys of a data file for a mask before its data.
+    # A slice in the scan makes every file use two passes.
     for query in [
         lambda q: q,
         lambda q: q.select("v", "k"),
@@ -12718,7 +12718,7 @@ def test_scan_iceberg_equality_deletes_struct_field_selection(
     )
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
 
-    # Reads `x` of `s`, and the key for the probe only.
+    # Only `x` of `s` is read, plus the key for the probe.
     def query(q: pl.LazyFrame) -> pl.LazyFrame:
         return q.select(pl.col("s").struct.field("x"))
 

@@ -52,14 +52,14 @@ pub struct EqualityDeletes {
     maps: Vec<tokio::sync::OnceCell<Arc<KeyMap>>>,
     /// Per group, the greatest data sequence number of its delete files.
     max_sequence_numbers: Vec<i64>,
-    /// For single-pass files, or the reason all files use two passes.
+    /// `Err` holds the reason all files use two passes.
     single_pass: Result<SinglePassScan, &'static str>,
     verbose: bool,
 }
 
 pub struct SinglePassScan {
     pub projection_builder: ProjectionBuilder,
-    /// Names that hidden key columns must not take.
+    /// Hidden key columns must not take these names.
     pub used_names: PlHashSet<PlSmallStr>,
 }
 
@@ -153,8 +153,8 @@ impl EqualityDeletes {
             .collect()
     }
 
-    /// The probe of a single-pass file, or the reason for two passes. A group of `refs` must
-    /// apply. Starts building the key maps.
+    /// The probe of a single-pass file, or the reason it needs two passes. Starts building the key
+    /// maps. At least one group of `refs` must apply.
     pub fn probe_init(
         self: &Arc<Self>,
         scan_source_idx: usize,
@@ -166,7 +166,7 @@ impl EqualityDeletes {
         let scan = self.single_pass.as_ref().map_err(|reason| *reason)?;
         let groups = self.applicable_groups(refs);
         let key_schemas = &self.deletes.equality_groups;
-        // `IcebergDeletionFiles::validate` checks the key types.
+        // `IcebergDeletionFiles::validate` has already checked the key types.
         let keys = key_union(groups.iter().map(|g| &key_schemas[*g].key_schema)).unwrap();
         let (projection_builder, key_names, hidden_columns) = scan
             .projection_builder

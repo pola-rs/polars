@@ -156,7 +156,7 @@ impl ReaderStarter {
                 None
             };
 
-            // Awaited before any skip: key map errors raise.
+            // Awaited before any skip, so that errors from building the key maps still raise.
             let equality_probe = match equality_probe {
                 Some(init) => Some(init.into_read().await?),
                 None => None,
@@ -241,8 +241,8 @@ impl ReaderStarter {
                     }
                 }
 
-                // Only deletes known before the read count: a single-pass file whose rows are
-                // all deleted is still read.
+                // Only deletes known before the read can skip it, so a single-pass file is read
+                // even if all its rows are deleted.
                 if n_rows_in_file.num_rows()? == 0 {
                     skip_read_reason = Some("0 rows")
                 } else if pre_slice_this_file.as_ref().is_some_and(|phys_slice| {
@@ -498,8 +498,8 @@ async fn start_reader_impl(
         max_concurrent_scans,
     } = args_this_file;
 
-    // Extra columns are checked against the scan's projection: under a name mapping, a hidden
-    // key gives a file column a table field ID.
+    // Extra columns are checked against the scan's projection without the hidden keys. Under a
+    // name mapping, a hidden key would map a file column to a table field.
     let forbid_file_iceberg_schema = match (&equality_probe, &forbid_extra_columns) {
         (Some(_), Some(_)) => {
             resolve_file_iceberg_schema(reader.as_mut(), &scan_projection_builder).await?
@@ -527,7 +527,7 @@ async fn start_reader_impl(
         scan_source_idx,
     )?;
 
-    // Deleted rows are not counted by position.
+    // The probe does not track the positions of deleted rows, which a slice or row index needs.
     polars_ensure!(
         equality_probe.is_none() || !extra_ops_this_file.has_row_index_or_slice(),
         ComputeError: "iceberg equality deletes: key probe with a slice or row index"
@@ -535,7 +535,7 @@ async fn start_reader_impl(
 
     let mut extra_ops_post = extra_ops_this_file;
 
-    // A simple predicate also runs in the reader of a file with a probe, before the probe.
+    // With a probe, the reader may only run a predicate that cannot raise, as it sees deleted rows.
     let keep_predicate_in_post =
         equality_probe.is_some() && extra_ops_post.predicate.as_ref().is_some_and(|p| !p.simple);
 
@@ -559,9 +559,8 @@ async fn start_reader_impl(
     //
     // * If the reader got the predicate and it is not evaluated in post, the reader (which
     //   evaluates it, and has checked the predicate columns exist) need not emit them. The
-    //   post-applied operations produce the narrowed schema, plus the probe's key columns outside
-    //   it, which they drop after the probe. The reader can still use the row index and file path
-    //   to evaluate its predicate.
+    //   post-applied operations produce the narrowed schema plus the key columns of the probe.
+    //   The reader can still use the row index and file path to evaluate its predicate.
     // * Otherwise the post-applied operations keep the wide schema (so that a post-applied
     //   predicate has its columns, and missing columns are still reported), and narrow it after.
     let mut final_output_schema = final_output_schema;
@@ -574,7 +573,7 @@ async fn start_reader_impl(
         && let Some(narrow) = output_schema_after_predicate.as_ref()
     {
         let narrow = narrow.clone();
-        // The probe runs after the reader, on the key columns.
+        // The probe runs after the reader and needs the key columns.
         let probe_keys = equality_probe.as_ref().map_or(&[][..], |p| p.key_names());
 
         // The path name is still needed below for the predicate's external constants.
@@ -913,8 +912,7 @@ async fn start_reader_impl(
     Ok(state)
 }
 
-/// The schema of a data file by field ID, with the IDs of the name mapping of `builder` for a file
-/// without them. `None` if `builder` has no Iceberg column mapping.
+/// The Iceberg schema of a data file. A file without field IDs takes them from the name mapping.
 async fn resolve_file_iceberg_schema(
     reader: &mut dyn FileReader,
     builder: &ProjectionBuilder,
@@ -947,8 +945,7 @@ fn remap_col_idx(from: &Schema, to: &Schema, idx: usize) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// The post-applied schemas of a file read with `hidden` key columns: `wide` with them appended,
-/// and the schema after the predicate, which leaves them out.
+/// Appends the `hidden` key columns to `wide`. The schema after the predicate leaves them out.
 fn with_hidden_columns(
     wide: &SchemaRef,
     narrow: Option<&SchemaRef>,

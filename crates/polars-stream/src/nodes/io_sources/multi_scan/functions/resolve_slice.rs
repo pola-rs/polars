@@ -126,7 +126,7 @@ async fn resolve_negative_slice(
                     num_pipelines,
                     verbose,
                 );
-                // A slice keeps every file on the mask path.
+                // With a slice, every file is read in two passes.
                 assert!(deletes.equality_probe.is_none());
                 let row_deletions = deletes.mask;
 

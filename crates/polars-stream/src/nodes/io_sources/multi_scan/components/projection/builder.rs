@@ -358,11 +358,8 @@ impl ProjectionBuilder {
         })
     }
 
-    /// `self` with the `keys` (by field ID) it does not project appended, under names not in
-    /// `used_names`. Returns the builder, the output name of each key, and the appended columns.
-    ///
-    /// Errs with the reason if a key is projected with another type or other mapped names, or,
-    /// under a name mapping, shares a mapped name with another column.
+    /// Also projects the `keys` that `self` does not, under names not in `used_names`. Returns the
+    /// builder, the name of each key column, and the added columns, or why they cannot be added.
     pub fn with_key_columns(
         &self,
         keys: &IcebergSchema,

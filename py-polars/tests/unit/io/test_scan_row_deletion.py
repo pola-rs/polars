@@ -797,7 +797,7 @@ def test_scan_equality_deletes_key_missing_from_data_file(
     )
 
     assert q.select("id").collect().to_series().to_list() == expect_ids
-    # Only the key is read, as a constant in `d0`.
+    # Only the key is read, and it is a constant in `d0`.
     assert q.select(pl.len()).collect().item() == len(expect_ids)
     assert_frame_equal(
         q.filter(pl.col("k").is_null()).select("id").collect(),
@@ -1037,7 +1037,7 @@ def test_scan_equality_deletes_dropped_key_name_in_use(
 ) -> None:
     import pyarrow as pa
 
-    # Key `id` (field 1) was dropped, then a new `id` (field 3) added.
+    # Key `id` (field 1) was dropped, then a new `id` (field 3) was added.
     if field_ids:
         source = _iceberg_parquet(
             tmp_path / "d.parquet",
@@ -1046,7 +1046,7 @@ def test_scan_equality_deletes_dropped_key_name_in_use(
         )
         name_mapping = key_names = None
     else:
-        # Name mapping gives `id` to both fields: such a file uses the mask.
+        # The name mapping gives `id` to both fields, so this file uses two passes.
         source = str(tmp_path / "d.parquet")
         pl.DataFrame({"id": [1, 2, 3], "v": ["a", "b", "c"]}).write_parquet(source)
         name_mapping = {2: ["v"], 3: ["id"]}
@@ -1073,7 +1073,7 @@ def test_scan_equality_deletes_dropped_key_name_in_use(
 
 
 def _two_passes(q: pl.LazyFrame) -> pl.LazyFrame:
-    # With a slice in the scan, a data file's keys are read for a mask before its data.
+    # A slice in the scan makes every file use two passes.
     return q.head(10**9)
 
 
@@ -1095,11 +1095,11 @@ def _assert_mask_path_agrees(
     capfd: pytest.CaptureFixture[str],
     query: Callable[[pl.LazyFrame], pl.LazyFrame] = lambda q: q,
 ) -> str:
-    """Compare the single-pass read of `query(scan())` with reads that use a mask."""
+    """Compare the single-pass read of `query(scan())` with two-pass reads."""
     expect, log = _collect_verbose(query(scan()), plmonkeypatch, capfd)
-    # Past the end of every file: deletes no row.
+    # This position is past the end of every file, so it deletes no row.
     positions = write_position_deletes(pl.Series([1_000_000]))
-    # From a new scan each: once its schema is resolved, a scan takes no row index.
+    # Each variant needs a new scan: a scan whose schema is resolved takes no row index.
     for reason, variant in [
         ("slice", _two_passes(scan())),
         (
@@ -1162,7 +1162,6 @@ def test_scan_equality_deletes_read_path(
             position_deletes=position_deletes,
         )
 
-    # One read per data file, not in order, and the filter is pushed to it.
     out, log = _collect_verbose(
         scan().filter(pl.col("v") != "x").select(pl.col("id").sum(), pl.len()),
         plmonkeypatch,
@@ -1178,7 +1177,7 @@ def test_scan_equality_deletes_read_path(
     assert all(_reader_predicate() in x for x in data_reads)
     assert "project: 1 / 2" not in log
 
-    # A function in the filter keeps it after the probe.
+    # A filter with a function runs after the probe, not in the reader.
     out, log = _collect_verbose(
         scan().filter(pl.col("v").str.len_bytes() > 0).select(pl.len()),
         plmonkeypatch,
@@ -1189,7 +1188,6 @@ def test_scan_equality_deletes_read_path(
     assert len(data_reads) == 2
     assert all("predicate: None" in x for x in data_reads)
 
-    # A slice or a row index in the scan counts deleted rows by position.
     out, log = _collect_verbose(scan().head(3), plmonkeypatch, capfd)
     assert out["id"].to_list() == [1, 3, 4]
     assert "two passes (slice)" in log
@@ -1199,7 +1197,6 @@ def test_scan_equality_deletes_read_path(
     assert out["index"].to_list() == [1, 2, 3, 4, 5]
     assert "two passes (row index)" in log
 
-    # Files with position deletes keep the mask, the others are read in one pass.
     out, log = _collect_verbose(
         scan({0: [write_position_deletes(pl.Series([0]))]}), plmonkeypatch, capfd
     )
@@ -1221,7 +1218,6 @@ def test_scan_equality_deletes_read_path(
         lambda q: q.filter(pl.col("v") > "b").select(pl.len()),
         # Deleted rows would be the top 2.
         lambda q: q.sort("v").head(2),
-        # Ends the scan early.
         lambda q: q.filter(pl.col("id") > 1).head(2),
         lambda q: q.with_row_index(),
         lambda q: q.with_row_index().filter(pl.col("v") > "b"),
@@ -1263,14 +1259,14 @@ def test_scan_equality_deletes_queries(tmp_path: Path, query: Any) -> None:
 
 
 def _reader_predicate(pushed: bool = True) -> str:
-    # CI also runs with reader capabilities cleared: no filter goes to the reader.
+    # No filter goes to the reader when its capabilities are cleared.
     if pushed and os.environ.get("POLARS_FORCE_EMPTY_READER_CAPABILITIES") != "1":
         return 'predicate: Some("<predicate>")'
     return "predicate: None"
 
 
 def _assert_filter_in_data_reads(log: str, n_data_files: int) -> None:
-    """Each data file is read with the filter, and no other file."""
+    """Assert that each data file, and no other file, is read with the filter."""
     empty = os.environ.get("POLARS_FORCE_EMPTY_READER_CAPABILITIES") == "1"
     reads = [
         x for x in log.splitlines() if x.startswith("[ParquetFileReader]: project:")
@@ -1289,7 +1285,7 @@ def _data_reads(log: str, n_columns: int) -> list[str]:
 
 _DELETED_IDS = {3, 17, 42, 150, 151, 197, 198, 199}
 _STRICT_S = pl.col("s").cast(pl.Int64, strict=True)
-# Holds every live `s`, not "bad".
+# Holds the `s` of every live row, but not "bad".
 _S_ENUM = pl.Enum([str(x) for x in range(200)])
 
 
@@ -1347,7 +1343,7 @@ def _assert_filter_in_reader(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    """Compare `query(q)` with the live rows and two passes, and the reader's filter."""
+    """Check `query(q)` against the live rows and two passes, and the reader filter."""
     expect = query(live).collect()
     out, log = _collect_verbose(query(q), plmonkeypatch, capfd)
     assert_frame_equal(out, expect)
@@ -1372,7 +1368,7 @@ def _assert_filter_in_reader(
         # The key is not in the scan's projection.
         (lambda q: q.filter(pl.col("x") > 1400).select("v"), True),
         (lambda q: q.filter((pl.col("x") < 500) & (pl.col("v") != "v1")), True),
-        # The key is in the output, another column only in the filter.
+        # The key is in the output, and another column is only in the filter.
         (lambda q: q.filter(pl.col("x") > 300).select("id"), True),
         (lambda q: q.filter((pl.col("id") > 10) & (pl.col("x") < 1600)), True),
         (lambda q: q.filter(pl.col("id") == 150).select("id", "v"), True),
@@ -1393,7 +1389,7 @@ def _assert_filter_in_reader(
             ).select("v"),
             False,
         ),
-        # Enum operands stay after the probe: comparing "bad" to an Enum raises.
+        # Comparing "bad" with an Enum raises, so the filter runs after the probe.
         (lambda q: q.filter(pl.col("s") < pl.lit("40", dtype=_S_ENUM)), False),
         (
             lambda q: q.filter(
@@ -1413,7 +1409,6 @@ def _assert_filter_in_reader(
             ),
             True,
         ),
-        # Ends the scan early.
         (lambda q: q.filter(pl.col("id") > 140).head(5), None),
     ],
 )
@@ -1452,7 +1447,7 @@ def test_scan_equality_deletes_filter_in_reader_and_after_probe(
     query: Callable[[pl.LazyFrame], pl.LazyFrame],
     pushed: bool | None,
 ) -> None:
-    # The reader filters only partly: the filter runs again after the probe.
+    # Here the reader filters only partly, so the filter also runs after the probe.
     q, live = _filter_in_reader_scan(tmp_path, parallel)
     _assert_filter_in_reader(q, live, query, pushed, 4, plmonkeypatch, capfd)
 
@@ -1471,14 +1466,14 @@ _DTYPE_DELETED_IDS = [0, 7, 13, 14, 35, 42, 50, 58]
         (lambda q: q.filter(pl.col("f").is_nan()).select("id"), False),
         (lambda q: q.filter(pl.col("d") > Decimal("1.50")).select("id"), True),
         (lambda q: q.filter(pl.col("d") <= 2).select("id"), True),
-        # Casts the column to the bounds' type.
+        # The column is cast to the type of the bounds, which can raise.
         (
             lambda q: q.filter(
                 pl.col("d").is_between(Decimal("0.5"), Decimal("1.25"))
             ).select("id"),
             False,
         ),
-        # The needle is cast to the literal's type, or matches nothing.
+        # Column values that do not fit the list's type match nothing, without raising.
         (
             lambda q: q.filter(
                 pl.col("id").is_in(pl.Series([13, 14, 40], dtype=pl.Int32).implode())
@@ -1546,7 +1541,7 @@ def test_scan_equality_deletes_is_in_of_other_type(tmp_path: Path) -> None:
         [source], schema, [(schema, None, [(delete, 2)])], {0: (1, [0])}
     )
 
-    # Float values in integer data raise, in both reads.
+    # `is_in` with floats on an integer column raises in both reads.
     for scan in [q, _two_passes(q)]:
         with pytest.raises(
             pl.exceptions.InvalidOperationError, match="cannot check for Int64 values"
@@ -1632,7 +1627,7 @@ def test_scan_equality_deletes_all_rows_deleted_or_empty_file(
     )
     assert_frame_equal(q.collect(), pl.DataFrame({"id": []}, schema={"id": pl.Int64}))
     assert q.select(pl.len()).collect().item() == 0
-    # One line per data file, also for the empty file that is not read.
+    # One log line per data file, also for the empty file that is not read.
     out, log = _collect_verbose(q, plmonkeypatch, capfd)
     assert out.height == 0
     assert "scan_source_idx: 1: skip read (0 rows)" in log
@@ -1659,8 +1654,8 @@ def test_scan_equality_deletes_name_mapping_shared_by_reused_key(
 ) -> None:
     import pyarrow as pa
 
-    # `b` precedes the key `a` and maps the same name: the key reads as missing in
-    # the data read and as `x` in the key read.
+    # `b` and the key `a` both map to `x`: the data read gives `x` to `b`, and the
+    # key read gives it to `a`.
     source = str(tmp_path / "d.parquet")
     pl.DataFrame({"x": [1, 2, 3]}).write_parquet(source)
     delete = _iceberg_parquet(tmp_path / "e.parquet", a=(2, pa.array([2], pa.int64())))
@@ -1682,8 +1677,8 @@ def test_scan_equality_deletes_name_mapping_shared_by_reused_key(
 def test_scan_equality_deletes_extra_columns_of_scan_projection(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    # A file without field IDs: under the name mapping, the key read for the probe
-    # only maps `k` to a table field.
+    # The file has no field IDs. When `k` is read for the probe only, the name mapping
+    # maps it to a table field.
     source = str(tmp_path / "d.parquet")
     pl.DataFrame({"k": [1, 2], "v": ["a", "b"]}).write_parquet(source)
     delete = _iceberg_parquet(tmp_path / "e.parquet", k=(1, pa.array([2], pa.int64())))
@@ -1783,7 +1778,7 @@ def test_scan_equality_deletes_fallible_ops_see_live_rows_only(
     assert_frame_equal(query(q).collect(), expect)
     assert_frame_equal(query(_two_passes(q)).collect(), expect)
 
-    # Casts applied after the reader.
+    # The casts run after the reader.
     plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
     expect = pl.DataFrame(
         {"id": [1, 3], "t": [1000, 3000]}, schema={"id": pl.Int64, "t": pl.Datetime()}
@@ -1814,7 +1809,7 @@ def test_scan_equality_deletes_composite_key_missing_from_data_file(
     def k(*values: int | None) -> Any:
         return pa.array(values, pa.int32()).cast(pa.type_for_alias(k_type))
 
-    # Key `(id, k)`: `k` is missing from `d0`, a constant next to `id` there.
+    # The key is `(id, k)`, and `k` is missing from `d0`, where it is a constant.
     sources = [
         _iceberg_parquet(
             tmp_path / "d0.parquet", id=(1, pa.array([1, 2, 3], pa.int64()))
@@ -1850,7 +1845,6 @@ def test_scan_equality_deletes_composite_key_missing_from_data_file(
     assert f"({layout})" in log
     assert log.count("single pass") == 2
 
-    # Filters on the key, with `k` a constant in `d0`.
     for predicate in [pl.col("id") >= 2, pl.col("k").is_null() | (pl.col("id") == 1)]:
         log = _assert_mask_path_agrees(
             scan,
@@ -1872,7 +1866,7 @@ def test_scan_equality_deletes_two_groups_one_constant(
 ) -> None:
     import pyarrow as pa
 
-    # `k` is missing from `d0` and `d1`: their identity-partition values 5 and null.
+    # `k` is missing from `d0` and `d1`, whose identity-partition values are 5 and null.
     sources = [
         _iceberg_parquet(
             tmp_path / f"d{i}.parquet", id=(1, pa.array(ids, pa.int64())), **k
@@ -1895,7 +1889,7 @@ def test_scan_equality_deletes_two_groups_one_constant(
         _scan_with_equality_deletes,
         sources,
         _iceberg_schema(id=(1, pa.int64()), k=(2, pa.int64())),
-        # The group of `k` first: it deletes all of `d0` and nothing of `d1`.
+        # The group of `k` comes first. It deletes all of `d0` and nothing of `d1`.
         [
             (_iceberg_schema(k=(2, pa.int64())), None, [(delete_k, 2)]),
             (_iceberg_schema(id=(1, pa.int64())), None, [(delete_id, 2)]),
@@ -2011,8 +2005,8 @@ def test_scan_equality_deletes_file_paths_filter_and_hidden_key(
 def test_scan_equality_deletes_early_stop_while_key_maps_build(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    # `d0` has a group of one key, the other files a group of many keys. The query
-    # can end once `d0` is read, while the large map builds.
+    # `d0` uses a small group and the other files a large one, so the query can end
+    # while the large map builds.
     sources = [
         _iceberg_parquet(
             tmp_path / f"d{i}.parquet",
@@ -2021,7 +2015,6 @@ def test_scan_equality_deletes_early_stop_while_key_maps_build(tmp_path: Path) -
         for i in range(8)
     ]
     small = _iceberg_parquet(tmp_path / "e0.parquet", id=(1, pa.array([0], pa.int64())))
-    # The odd keys from 11 on.
     large = _iceberg_parquet(
         tmp_path / "e1.parquet",
         id=(1, pl.int_range(11, 1_000_011, 2, eager=True).to_arrow()),

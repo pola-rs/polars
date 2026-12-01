@@ -141,7 +141,7 @@ impl PostApplyExtraOps {
             })
             .collect::<Vec<_>>();
 
-        // Dropped when the post step ends or stops.
+        // Logs the counts when the task below ends, also when it is aborted.
         let probe_counts = verbose.then(|| ProbeCountsLog(ops_applier.clone()));
         let handle = executor::spawn(TaskPriority::Low, metrics, async move {
             for handle in worker_handles {
