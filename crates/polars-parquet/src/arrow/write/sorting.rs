@@ -961,6 +961,14 @@ mod tests {
     }
 
     #[test]
+    fn int128_is_not_stated() {
+        // Parquet orders the bytes it is written as (no logical type) as unsigned.
+        let a = PrimitiveArray::<i128>::from_slice([-2, -1, 1]);
+        assert_eq!(ColumnOrder::detect(&a).order, Order::Unknown);
+        assert!(!ColumnOrder::for_key(&a).key_ok);
+    }
+
+    #[test]
     fn strings_and_booleans() {
         let a = Utf8ViewArray::from_slice_values(["a", "b", "b", "a very long string"]);
         assert_eq!(ColumnOrder::detect(&a).order, Order::Unsorted);
