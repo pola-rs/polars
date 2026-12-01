@@ -18,6 +18,22 @@ use crate::write::FileSortedness;
 #[derive(Debug, Clone)]
 pub struct FooterSortedness {
     pub sortedness: FileSortedness,
+    /// Set if inferred from `sorting_columns` and row-group statistics rather than from the
+    /// `polars:sortedness` entry of a file Polars wrote: one entry per sorted column, the order
+    /// the statistics (and so the claim) have for its values.
+    pub orders: Option<Vec<StatOrder>>,
+}
+
+/// The order of the physical values of a column, as its statistics compare them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatOrder {
+    /// Integers as signed (including those of a date, a time, a decimal).
+    Signed,
+    /// Integers as unsigned.
+    Unsigned,
+    Boolean,
+    /// Bytes, lexicographic as unsigned.
+    Bytes,
 }
 
 /// Metadata for a Parquet file.

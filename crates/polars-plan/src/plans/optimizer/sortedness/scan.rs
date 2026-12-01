@@ -5,6 +5,10 @@
 //! known from one footer. That is the place to extend (file order following a key, partition
 //! columns constant per file).
 
+#[cfg(feature = "parquet")]
+use polars_core::prelude::DataType;
+#[cfg(feature = "parquet")]
+use polars_parquet::parquet::metadata::StatOrder;
 use polars_utils::pl_str::PlSmallStr;
 
 use super::{ColOrder, Constant, IRSorted, OrderKind};
@@ -39,16 +43,27 @@ pub(super) fn scan_sortedness(
             return None;
         }
         let md = metadata_per_source.first_metadata()?;
-        let facts = &polars_io::parquet::sortedness::footer_sortedness(md)?.sortedness;
+        let footer_facts = polars_io::parquet::sortedness::footer_sortedness(md)?;
+        let facts = &footer_facts.sortedness;
 
         let schema = output_schema.unwrap_or(&file_info.schema);
         let present = |c: &str| schema.contains(c);
 
         let mut list = Vec::new();
         if maintain_order {
-            for s in &facts.sorted {
+            for (i, s) in facts.sorted.iter().enumerate() {
                 if !present(&s.column) {
                     break;
+                }
+                // Statistics order the physical values: the column read must order as they do.
+                if let Some(orders) = &footer_facts.orders {
+                    let ordered = schema
+                        .get(&s.column)
+                        .zip(orders.get(i))
+                        .is_some_and(|(dtype, order)| read_dtype_follows(dtype, *order));
+                    if !ordered {
+                        break;
+                    }
                 }
                 let kind = if s.descending {
                     OrderKind::Desc
@@ -98,5 +113,18 @@ pub(super) fn scan_sortedness(
             maintain_order,
         );
         None
+    }
+}
+
+/// Does a column of this dtype order as the values whose statistics ordered them? Not so for an
+/// `Enum` (it orders by category index), for an unsigned dtype read from signed values, or for
+/// any dtype not listed.
+#[cfg(feature = "parquet")]
+fn read_dtype_follows(dtype: &DataType, order: StatOrder) -> bool {
+    match order {
+        StatOrder::Signed => dtype.is_signed_integer() || dtype.is_temporal() || dtype.is_decimal(),
+        StatOrder::Unsigned => dtype.is_unsigned_integer(),
+        StatOrder::Boolean => dtype.is_bool(),
+        StatOrder::Bytes => dtype.is_string() || dtype.is_binary() || dtype.is_categorical(),
     }
 }

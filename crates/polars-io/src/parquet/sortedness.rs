@@ -16,7 +16,7 @@
 use std::cmp::Ordering;
 
 use polars_parquet::parquet::metadata::{
-    ColumnOrder, FileMetadata, FooterSortedness, SortOrder, get_sort_order,
+    ColumnOrder, FileMetadata, FooterSortedness, SortOrder, StatOrder, get_sort_order,
 };
 use polars_parquet::parquet::schema::types::PhysicalType;
 use polars_parquet::parquet::statistics::Statistics;
@@ -27,8 +27,14 @@ use polars_parquet::write::{FileSortedness, SortedColumn, SortingColumn};
 /// once per footer.
 pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
     md.sortedness_with(|md| {
-        let sortedness = from_polars_entry(md).or_else(|| from_sorting_columns(md))?;
-        (!sortedness.is_empty()).then_some(FooterSortedness { sortedness })
+        let (sortedness, orders) = match from_polars_entry(md) {
+            Some(s) => (s, None),
+            None => {
+                let (s, orders) = from_sorting_columns(md)?;
+                (s, Some(orders))
+            },
+        };
+        (!sortedness.is_empty()).then_some(FooterSortedness { sortedness, orders })
     })
 }
 
@@ -125,7 +131,33 @@ fn same_sorting_column(a: &SortingColumn, b: &SortingColumn) -> bool {
     a.column_idx == b.column_idx && a.descending == b.descending && a.nulls_first == b.nulls_first
 }
 
-fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
+/// How the statistics of a column order its values, if we compare them exactly.
+fn stat_order(md: &FileMetadata, leaf: usize) -> Option<StatOrder> {
+    let primitive = &md
+        .schema_descr
+        .columns()
+        .get(leaf)?
+        .descriptor
+        .primitive_type;
+    let sort_order = get_sort_order(
+        &primitive.logical_type,
+        &primitive.converted_type,
+        &primitive.physical_type,
+    );
+    // Without a stated column order the legacy statistics may use the signed order.
+    let defined = matches!(md.column_order(leaf), ColumnOrder::TypeDefinedOrder(_));
+    match (primitive.physical_type, sort_order) {
+        (PhysicalType::Int32 | PhysicalType::Int64, SortOrder::Signed) => Some(StatOrder::Signed),
+        (PhysicalType::Int32 | PhysicalType::Int64, SortOrder::Unsigned) if defined => {
+            Some(StatOrder::Unsigned)
+        },
+        (PhysicalType::Boolean, _) => Some(StatOrder::Boolean),
+        (PhysicalType::ByteArray, SortOrder::Unsigned) if defined => Some(StatOrder::Bytes),
+        _ => None,
+    }
+}
+
+fn from_sorting_columns(md: &FileMetadata) -> Option<(FileSortedness, Vec<StatOrder>)> {
     // Names of the footer are of the file as written: a footer pruned to some columns has leaf
     // indices that don't match.
     if polars_config::config().prune_parquet_metadata() {
@@ -146,6 +178,7 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
     // Only flat columns with comparable statistics. Each column once.
     let mut chunks: Vec<Vec<Chunk>> = Vec::new();
     let mut names = Vec::new();
+    let mut orders = Vec::new();
     for sc in &columns {
         let leaf = usize::try_from(sc.column_idx).ok()?;
         let Some(descr) = md.schema_descr.columns().get(leaf) else {
@@ -158,6 +191,9 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
         if !flat || names.contains(&descr.path_in_schema[0]) {
             break;
         }
+        let Some(order) = stat_order(md, leaf) else {
+            break;
+        };
         let Some(col_chunks) = (0..row_groups.len())
             .map(|rg| chunk(md, rg, leaf))
             .collect::<Option<Vec<_>>>()
@@ -171,6 +207,7 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
             break;
         }
         names.push(descr.path_in_schema[0].clone());
+        orders.push(order);
         chunks.push(col_chunks);
     }
     columns.truncate(chunks.len());
@@ -204,6 +241,7 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
             columns.truncate(1);
             chunks.truncate(1);
             names.truncate(1);
+            orders.truncate(1);
         }
     }
 
@@ -220,12 +258,14 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
             nulls_first: columns[i].nulls_first,
         })
         .collect();
-    Some(FileSortedness {
+    orders.truncate(n);
+    let facts = FileSortedness {
         rows: md.num_rows as u64,
         sorted,
         constant: Vec::new(),
         parted: Vec::new(),
-    })
+    };
+    Some((facts, orders))
 }
 
 /// Do the rows of every row group sort before those of the next ones, by the first columns

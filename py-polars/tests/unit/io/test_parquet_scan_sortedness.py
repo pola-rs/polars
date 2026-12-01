@@ -227,6 +227,37 @@ def test_inferred_facts_are_not_written_to_a_polars_file(tmp_path: Path) -> None
     assert written()[:1] == ["k"]
 
 
+def test_enum_column_is_not_ordered_by_its_statistics(tmp_path: Path) -> None:
+    # The values ascend as bytes (what the statistics compare) but descend as the Enum.
+    enum = pl.Enum(["z", "y", "x"])
+    df = pl.DataFrame({"s": pl.Series(["x", "x", "y", "y", "z", "z"], dtype=enum)})
+    path = tmp_path / "f.parquet"
+    pq.write_table(
+        df.to_arrow(),
+        path,
+        row_group_size=2,
+        sorting_columns=[pq.SortingColumn(0)],
+    )
+    lf = pl.scan_parquet(path)
+    assert lf.collect_schema()["s"] == enum
+    # `sorting_columns` say nulls last.
+    assert "SORT BY" in lf.sort("s", nulls_last=True).explain()
+    assert_frame_equal(
+        lf.sort("s", nulls_last=True).collect(engine="streaming"),
+        pl.read_parquet(path).sort("s", nulls_last=True),
+    )
+    # A String column of the same file keeps its fact.
+    path = tmp_path / "g.parquet"
+    pq.write_table(
+        df.cast(pl.String).to_arrow(),
+        path,
+        row_group_size=2,
+        sorting_columns=[pq.SortingColumn(0)],
+    )
+    lf = pl.scan_parquet(path).sort("s", nulls_last=True)
+    assert "SORT BY" not in lf.explain()
+
+
 def foreign_copy(src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int) -> None:
     """A file of another tool: the Polars metadata is copied over, the data is not sorted."""
     entry = pq.ParquetFile(src).metadata.metadata[KEY]
