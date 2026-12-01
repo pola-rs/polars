@@ -10,9 +10,9 @@ use polars_core::series::IsSorted;
 use polars_parquet::read::{ParquetError, fallible_streaming_iterator};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Compressor, DynIter, DynStreamingIterator, Encoding,
-    FallibleStreamingIterator, FileWriter, Page, ParquetType, RowGroupIterColumns,
-    SchemaDescriptor, SortingColumn, SortingKey, WriteOptions, array_to_columns, leaf_offsets,
-    schema_to_metadata_key, sorting_columns,
+    FallibleStreamingIterator, FileWriter, Page, ParquetType, RowGroupIterColumns, SORTEDNESS_KEY,
+    SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
+    schema_to_metadata_key,
 };
 use rayon::prelude::*;
 
@@ -34,6 +34,9 @@ pub struct BatchedWriter<W: Write> {
     pub(super) detect_sorting: bool,
     /// A lexicographic order the rows are known to be in.
     pub(super) sorting_keys: Vec<SortingKey>,
+    /// The order of the rows of the file so far, if it is stated. Behind a lock as
+    /// [`Self::write_row_groups`] only has `&self`.
+    pub(super) sorting: Mutex<Option<SortingState>>,
 }
 
 impl<W: Write> BatchedWriter<W> {
@@ -53,6 +56,7 @@ impl<W: Write> BatchedWriter<W> {
             key_value_metadata,
             detect_sorting: false,
             sorting_keys: Vec::new(),
+            sorting: Mutex::new(None),
         }
     }
 
@@ -73,10 +77,33 @@ impl<W: Write> BatchedWriter<W> {
         })
     }
 
-    /// Writes the order of each row group's rows, as detected from its values and as known from
-    /// the plan (`sorting_keys`, see [`sorting_columns`]).
-    pub fn with_sorting(mut self, detect_sorting: bool, sorting_keys: Vec<SortingKey>) -> Self {
+    /// The top-level Parquet columns of the file (for [`Self::with_sorting`]).
+    pub fn parquet_schema_fields(&self) -> Vec<ParquetType> {
+        self.parquet_schema.fields().to_vec()
+    }
+
+    /// States the order of the rows: of each row group (`sorting_columns`) and of the file
+    /// (the `polars:sortedness` entry).
+    ///
+    /// - `detect_sorting`: scan the columns for their order when writing a batch (see
+    ///   [`Self::write_batch`]). Row groups written with [`Self::write_row_group_with_sorting`]
+    ///   come with their orders.
+    /// - `sorting_keys`: a lexicographic order of the rows known from the plan.
+    /// - `parted`: sets of columns known from the plan to have contiguous equal values.
+    /// - `fields`: the top-level Parquet columns, as the row groups have them.
+    pub fn with_sorting(
+        mut self,
+        fields: &[ParquetType],
+        detect_sorting: bool,
+        sorting_keys: Vec<SortingKey>,
+        parted: Vec<Vec<String>>,
+    ) -> Self {
         self.detect_sorting = detect_sorting;
+        self.sorting = Mutex::new(Some(SortingState::new(
+            fields,
+            sorting_keys.clone(),
+            parted,
+        )));
         self.sorting_keys = sorting_keys;
         self
     }
@@ -86,11 +113,9 @@ impl<W: Write> BatchedWriter<W> {
     /// # Panics
     /// The caller must ensure the chunks in the given [`DataFrame`] are aligned.
     pub fn write_batch(&mut self, df: &DataFrame) -> PolarsResult<()> {
-        let leaf_offsets = leaf_offsets(self.parquet_schema.fields());
         let sorting = SortingContext {
             detect: self.detect_sorting,
             keys: &self.sorting_keys,
-            leaf_offsets: &leaf_offsets,
             parallel: self.parallel,
             flags: frame_sorted_flags(df),
         };
@@ -104,7 +129,9 @@ impl<W: Write> BatchedWriter<W> {
         );
         // Lock before looping so that order is maintained under contention.
         let mut writer = self.writer.lock().unwrap();
-        for (num_rows, sorting_columns, group) in row_group_iter {
+        let mut state = self.sorting.lock().unwrap();
+        for (num_rows, orders, group) in row_group_iter {
+            let sorting_columns = state.as_mut().map(|s| s.row_group(&orders));
             writer.write_with_sorting_columns(num_rows as u64, group?, sorting_columns)?;
         }
         Ok(())
@@ -121,16 +148,25 @@ impl<W: Write> BatchedWriter<W> {
         num_rows: u64,
         rg: &[Vec<CompressedPage>],
     ) -> PolarsResult<()> {
-        self.write_row_group_with_sorting(num_rows, rg, None)
+        self.write_row_group_with_sorting(num_rows, rg, &[])
     }
 
-    /// As [`Self::write_row_group`], stating the order of the row group's rows.
+    /// As [`Self::write_row_group`], with the order of each top-level column in the row group
+    /// (none if not known: then the file's order is not stated).
     pub fn write_row_group_with_sorting(
         &mut self,
         num_rows: u64,
         rg: &[Vec<CompressedPage>],
-        sorting_columns: Option<Vec<SortingColumn>>,
+        orders: &[ColumnOrder],
     ) -> PolarsResult<()> {
+        let sorting_columns = self.sorting.get_mut().unwrap().as_mut().map(|state| {
+            if orders.is_empty() {
+                state.unknown_row_group();
+                Vec::new()
+            } else {
+                state.row_group(orders)
+            }
+        });
         let writer = self.writer.get_mut().unwrap();
         let rg = DynIter::new(rg.iter().map(|col_pages| {
             Ok(DynStreamingIterator::new(
@@ -151,6 +187,9 @@ impl<W: Write> BatchedWriter<W> {
     ) -> PolarsResult<()> {
         // Lock before looping so that order is maintained.
         let mut writer = self.writer.lock().unwrap();
+        if let Some(state) = self.sorting.lock().unwrap().as_mut() {
+            state.unknown_row_group();
+        }
         for group in rgs {
             writer.write(u64::MAX, group)?;
         }
@@ -177,6 +216,25 @@ impl<W: Write> BatchedWriter<W> {
             })
             .transpose()?;
 
+        // The order of the rows, unless the metadata already has an entry of that name.
+        let sortedness = self
+            .sorting
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| state.file_sortedness().to_key_value());
+        let key_value_metadata = match sortedness {
+            Some(kv) => {
+                let mut out = key_value_metadata
+                    .unwrap_or_else(|| vec![schema_to_metadata_key(writer.schema())]);
+                if !out.iter().any(|existing| existing.key == SORTEDNESS_KEY) {
+                    out.push(kv);
+                }
+                Some(out)
+            },
+            None => key_value_metadata,
+        };
+
         let size = writer.end(key_value_metadata)?;
         Ok(size)
     }
@@ -193,7 +251,7 @@ fn prepare_rg_iter<'a>(
 ) -> impl Iterator<
     Item = (
         usize,
-        Option<Vec<SortingColumn>>,
+        Vec<ColumnOrder>,
         PolarsResult<RowGroupIterColumns<'static, PolarsError>>,
     ),
 > + 'a {
@@ -202,13 +260,13 @@ fn prepare_rg_iter<'a>(
         Ok(batch) if batch.is_empty() => None,
         Ok(batch) => {
             let num_rows = batch.len();
-            let sorting_columns = sorting.sorting_columns(&batch);
+            let orders = sorting.orders(&batch);
             let row_group =
                 create_serializer(batch, parquet_schema.fields(), encodings, options, parallel);
 
-            Some((num_rows, sorting_columns, row_group))
+            Some((num_rows, orders, row_group))
         },
-        Err(err) => Some((0, None, Err(err))),
+        Err(err) => Some((0, Vec::new(), Err(err))),
     })
 }
 
@@ -331,25 +389,23 @@ fn frame_sorted_flags(df: &DataFrame) -> Vec<Option<bool>> {
 struct SortingContext<'a> {
     detect: bool,
     keys: &'a [SortingKey],
-    leaf_offsets: &'a [usize],
     parallel: bool,
     flags: Vec<Option<bool>>,
 }
 
 impl SortingContext<'_> {
-    /// The `sorting_columns` of one row group.
-    fn sorting_columns(&self, batch: &RecordBatch) -> Option<Vec<SortingColumn>> {
-        if !self.detect && self.keys.is_empty() && self.flags.iter().all(Option::is_none) {
-            return None;
-        }
+    /// The order of each column of one row group.
+    fn orders(&self, batch: &RecordBatch) -> Vec<ColumnOrder> {
         let order_of = |(i, array): (usize, &ArrayRef)| {
             let is_key = self.keys.iter().any(|k| k.column == i);
             match self.flags.get(i) {
-                Some(Some(descending)) if !is_key => ColumnOrder::sorted(0, *descending, false),
+                Some(Some(descending)) if !is_key => {
+                    ColumnOrder::sorted_without_nulls(array.as_ref(), *descending)
+                },
                 _ => column_order(array.as_ref(), is_key, self.detect),
             }
         };
-        let orders: Vec<ColumnOrder> = if self.parallel {
+        if self.parallel {
             RAYON.install(|| {
                 batch
                     .columns()
@@ -360,8 +416,7 @@ impl SortingContext<'_> {
             })
         } else {
             batch.columns().iter().enumerate().map(order_of).collect()
-        };
-        Some(sorting_columns(&orders, self.leaf_offsets, self.keys))
+        }
     }
 }
 

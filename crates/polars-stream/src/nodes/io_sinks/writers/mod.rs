@@ -63,6 +63,8 @@ pub fn create_file_writer_starter(
                 row_group_schema,
                 file_schema,
                 input_sorted,
+                // The sets the plan knows to be parted, once it has them.
+                Vec::new(),
             )?) as _
         },
         #[cfg(feature = "ipc")]

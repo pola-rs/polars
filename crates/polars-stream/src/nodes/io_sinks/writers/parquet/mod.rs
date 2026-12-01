@@ -12,7 +12,7 @@ use polars_io::prelude::{ParquetWriteOptions, get_encodings};
 use polars_parquet::arrow::geo::{GEO_KEY, validate_geo_schema};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Encoding, SchemaDescriptor, SortingKey, Version, WriteOptions,
-    leaf_offsets, to_parquet_schema,
+    to_parquet_schema,
 };
 use polars_plan::plans::Sorted;
 use polars_utils::IdxSize;
@@ -36,6 +36,9 @@ pub struct ParquetWriterStarter {
     pub row_group_size: Option<IdxSize>,
     /// A lexicographic order the rows are known to be in.
     sorting_keys: Arc<[SortingKey]>,
+    /// Sets of columns known from the plan to have contiguous equal values; written to the
+    /// file's `polars:sortedness` entry.
+    parted: Vec<Vec<String>>,
 }
 
 /// The leading columns of `input_sorted` that can be stated as the order of the file's rows.
@@ -77,6 +80,7 @@ impl ParquetWriterStarter {
         row_group_schema: ArrowSchemaRef,
         file_schema: &Schema,
         input_sorted: Option<&[Sorted]>,
+        parted: Vec<Vec<String>>,
     ) -> PolarsResult<Self> {
         // Metadata that may set its own `geo` key skips the early checks,
         // as that key replaces the derived one.
@@ -109,6 +113,7 @@ impl ParquetWriterStarter {
 
         Ok(Self {
             sorting_keys,
+            parted,
             row_group_size: options
                 .row_group_size
                 .map(|x| IdxSize::try_from(x).unwrap()),
@@ -209,7 +214,8 @@ impl FileWriterStarter for ParquetWriterStarter {
         let num_leaf_columns = schema_descriptor.columns().len();
         let detect_sorting = self.options.detect_sorting && self.options.encryption.is_none();
         let sorting_keys = Arc::clone(&self.sorting_keys);
-        let leaf_offsets = leaf_offsets(schema_descriptor.fields());
+        let state_sorting = self.options.encryption.is_none()
+            && (detect_sorting || !sorting_keys.is_empty() || !self.parted.is_empty());
 
         let io_handle = tokio_handle_ext::AbortOnDropHandle(
             ASYNC.spawn(
@@ -223,8 +229,9 @@ impl FileWriterStarter for ParquetWriterStarter {
                     key_value_metadata,
                     num_leaf_columns,
                     encryption: self.options.encryption.clone(),
+                    state_sorting,
                     sorting_keys: Arc::clone(&sorting_keys),
-                    leaf_offsets,
+                    parted: self.parted.clone(),
                 }
                 .run(),
             ),

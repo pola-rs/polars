@@ -164,15 +164,23 @@ where
             encryption_properties,
         )?);
 
-        Ok(BatchedWriter {
+        let batched = BatchedWriter {
             writer,
             parquet_schema,
             encodings,
             options,
             parallel: self.parallel,
             key_value_metadata: self.key_value_metadata,
-            detect_sorting: self.detect_sorting && self.encryption.is_none(),
+            detect_sorting: false,
             sorting_keys: Vec::new(),
+            sorting: Mutex::new(None),
+        };
+        // Not for encrypted files: the footer would show which columns are sorted.
+        Ok(if self.detect_sorting && self.encryption.is_none() {
+            let fields = batched.parquet_schema.fields().to_vec();
+            batched.with_sorting(&fields, true, Vec::new(), Vec::new())
+        } else {
+            batched
         })
     }
 

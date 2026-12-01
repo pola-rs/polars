@@ -109,7 +109,10 @@ use polars_error::{PolarsResult, polars_bail};
 pub use polars_parquet_format::SortingColumn;
 pub use row_group::{RowGroupIterator, row_group_iter};
 pub use schema::{schema_to_metadata_key, to_parquet_type};
-pub use sorting::{ColumnOrder, Order, SortingKey, leaf_offsets, sorting_columns};
+pub use sorting::{
+    Boundary, ColumnOrder, FileSortedness, Order, SORTEDNESS_KEY, SortedColumn, SortingKey,
+    SortingState, leaf_offsets, sorting_columns,
+};
 
 use self::pages::{FixedSizeListNested, PrimitiveNested, StructNested};
 use crate::write::dictionary::encode_as_dictionary_optional;

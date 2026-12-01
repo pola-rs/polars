@@ -299,3 +299,154 @@ fn test_read_parquet_with_columns() {
     assert_eq!(df_read.shape(), (3, 2));
     df_read.equals(&expected);
 }
+
+fn write_with_sorting(
+    df: &mut DataFrame,
+    row_group_size: usize,
+    configure: impl FnOnce(
+        polars::io::parquet::write::BatchedWriter<&mut Cursor<Vec<u8>>>,
+    ) -> polars::io::parquet::write::BatchedWriter<&mut Cursor<Vec<u8>>>,
+) -> PolarsResult<polars_parquet::parquet::metadata::FileMetadata> {
+    use polars_core::frame::chunk_df_for_writing;
+
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let chunked = chunk_df_for_writing(df, row_group_size)?;
+        let batched = ParquetWriter::new(&mut buf).batched(chunked.schema())?;
+        let mut batched = configure(batched);
+        batched.write_batch(&chunked)?;
+        batched.finish()?;
+    }
+    buf.set_position(0);
+    Ok(read_metadata(&mut buf)?)
+}
+
+#[test]
+fn test_parquet_sorting_columns_and_sortedness_entry() -> PolarsResult<()> {
+    use polars_parquet::write::FileSortedness;
+
+    // `a` is sorted over the row groups, `b` is not sorted, `c` is sorted in each row group but
+    // not over all of them, `d` has one value.
+    let mut df = df!(
+        "a" => [1, 2, 3, 4, 5, 6],
+        "b" => [2, 1, 3, 4, 6, 5],
+        "c" => [1, 2, 3, 1, 2, 3],
+        "d" => [7, 7, 7, 7, 7, 7],
+    )?;
+    let md = write_with_sorting(&mut df, 3, |b| b)?;
+    assert_eq!(md.row_groups.len(), 2);
+    let sorting = |i: usize| {
+        md.row_groups[i].sorting_columns().map(|s| {
+            s.iter()
+                .map(|s| (s.column_idx, s.descending))
+                .collect::<Vec<_>>()
+        })
+    };
+    // The constant column and the unsorted one are not listed.
+    assert_eq!(sorting(0), Some(vec![(0, false), (2, false)]));
+    assert_eq!(sorting(1), Some(vec![(0, false), (2, false)]));
+
+    let entry = md
+        .key_value_metadata()
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|kv| kv.key == "polars:sortedness")
+        .unwrap();
+    let sortedness = FileSortedness::from_json(entry.value.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        sortedness
+            .sorted
+            .iter()
+            .map(|s| (s.column.as_str(), s.descending))
+            .collect::<Vec<_>>(),
+        [("a", false)]
+    );
+    assert_eq!(sortedness.constant, ["d"]);
+    assert!(sortedness.parted.is_empty());
+    // The Arrow schema is still written.
+    assert!(
+        md.key_value_metadata()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|kv| kv.key == "ARROW:schema")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_parquet_sortedness_entry_keeps_user_metadata() -> PolarsResult<()> {
+    use polars::io::parquet::write::KeyValueMetadata;
+
+    let mut df = df!("a" => [1, 2, 3])?;
+    let mut buf = Cursor::new(Vec::new());
+    ParquetWriter::new(&mut buf)
+        .with_key_value_metadata(Some(KeyValueMetadata::from_static(vec![(
+            "mine".to_string(),
+            "yes".to_string(),
+        )])))
+        .finish(&mut df)?;
+    buf.set_position(0);
+    let md = read_metadata(&mut buf)?;
+    let keys: Vec<_> = md
+        .key_value_metadata()
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|kv| kv.key.as_str())
+        .collect();
+    assert!(keys.contains(&"mine"));
+    assert!(keys.contains(&"polars:sortedness"));
+    assert!(keys.contains(&"ARROW:schema"));
+
+    // A user's entry of the name is kept as is.
+    let mut buf = Cursor::new(Vec::new());
+    ParquetWriter::new(&mut buf)
+        .with_key_value_metadata(Some(KeyValueMetadata::from_static(vec![(
+            "polars:sortedness".to_string(),
+            "mine".to_string(),
+        )])))
+        .finish(&mut df)?;
+    buf.set_position(0);
+    let md = read_metadata(&mut buf)?;
+    let values: Vec<_> = md
+        .key_value_metadata()
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|kv| kv.key == "polars:sortedness")
+        .map(|kv| kv.value.as_deref())
+        .collect();
+    assert_eq!(values, [Some("mine")]);
+    Ok(())
+}
+
+#[test]
+fn test_parquet_parted_columns_come_from_the_writer_hook() -> PolarsResult<()> {
+    use polars_parquet::write::FileSortedness;
+
+    let mut df = df!("a" => [2, 2, 1, 1, 3], "b" => [1, 2, 3, 4, 5])?;
+    let md = write_with_sorting(&mut df, 10, |b| {
+        let fields = b.parquet_schema_fields();
+        b.with_sorting(
+            &fields,
+            true,
+            vec![],
+            // The second set names a column the file doesn't have.
+            vec![vec!["a".to_string()], vec!["nope".to_string()]],
+        )
+    })?;
+    let entry = md
+        .key_value_metadata()
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|kv| kv.key == "polars:sortedness")
+        .unwrap();
+    let sortedness = FileSortedness::from_json(entry.value.as_deref().unwrap()).unwrap();
+    assert_eq!(sortedness.parted, [["a"]]);
+    assert_eq!(sortedness.sorted.len(), 1);
+    assert_eq!(sortedness.sorted[0].column, "b");
+    Ok(())
+}
