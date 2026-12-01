@@ -520,6 +520,7 @@ impl DataType {
                 || dt.is_decimal()
                 || dt.is_categorical()
                 || dt.is_enum()
+                || matches!(dt, DataType::BinaryOffset)
         };
 
         use DataType as D;
@@ -537,9 +538,19 @@ impl DataType {
             #[cfg(feature = "object")]
             (D::Object(_), _) | (_, D::Object(_)) => false,
 
+            // `ExtensionChunked` doesn't cast to other types.
+            #[cfg(feature = "dtype-extension")]
+            (D::Extension(_, _), _) => false,
+
+            // Only a list of bytes casts to and from binary.
+            (D::List(inner), D::Binary) | (D::Binary, D::List(inner)) => match inner.as_ref() {
+                D::UInt8 => true,
+                inner if inner.is_known() => false,
+                _ => return None,
+            },
             (D::List(_), dt) | (dt, D::List(_)) if is_flat(dt) => false,
             #[cfg(feature = "dtype-array")]
-            (D::Array(_, _), dt) | (dt, D::Array(_, _)) if is_flat(dt) => false,
+            (D::Array(_, _), dt) | (dt, D::Array(_, _)) if is_flat(dt) || dt.is_binary() => false,
 
             #[cfg(feature = "dtype-struct")]
             (D::Struct(from_fields), D::Struct(to_fields)) => {

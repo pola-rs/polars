@@ -1255,6 +1255,12 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Int64),
+        (pl.List(pl.Int64), pl.Binary),
+        (pl.Binary, pl.List(pl.String)),
+        (pl.Array(pl.UInt8, 1), pl.Binary),
+        (pl.Binary, pl.Array(pl.UInt8, 1)),
+        (pl.Extension("test.ext", pl.Int64), pl.Int64),
+        (pl.Extension("test.ext", pl.Int64), pl.Boolean),
     ],
 )
 @pytest.mark.parametrize("strict", [True, False])
@@ -1286,6 +1292,8 @@ def test_cast_impossible_struct_field_without_values() -> None:
     [
         (pl.Boolean, pl.Date),
         (pl.Binary, pl.List(pl.UInt8)),
+        (pl.List(pl.UInt8), pl.Binary),
+        (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
         (pl.Int64, pl.Struct({"a": pl.Int64})),
         (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
         (
@@ -1308,3 +1316,12 @@ def test_cast_possible_dtypes_without_values(
         pl.col("a").cast(to_dtype, strict=False)
     )
     assert q.collect_schema() == {"a": to_dtype}
+
+
+def test_cast_extension_any_raises_at_planning() -> None:
+    q = pl.LazyFrame(schema={"a": pl.Extension("test.ext", pl.Int64)}).select(
+        pl.col("a").any()
+    )
+    with pytest.raises(InvalidOperationError, match="expected boolean input"):
+        q.collect_schema()
+
