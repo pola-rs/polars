@@ -1079,6 +1079,12 @@ def test_write_csv_line_terminator(chunk_override: None) -> None:
     assert_frame_equal(df, pl.read_csv(f, eol_char="\n"))
 
 
+def test_write_csv_float_scientific_decimal_comma(chunk_override: None) -> None:
+    df = pl.DataFrame({"a": [1.5, 2.5, 3.5]})
+    out = df.write_csv(float_scientific=True, decimal_comma=True, separator=";")
+    assert out == "a\n1,5e0\n2,5e0\n3,5e0\n"
+
+
 def test_escaped_null_values(chunk_override: None) -> None:
     csv = textwrap.dedent(
         """\
