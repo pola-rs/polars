@@ -2,9 +2,11 @@ use std::borrow::Cow;
 
 use num_traits::{NumCast, Zero};
 use polars_arrow::array::PrimitiveArray;
+use polars_arrow::bitmap::bitmask::BitMask;
 #[cfg(feature = "dtype-decimal")]
 use polars_compute::decimal::{DEC128_MAX_PREC, dec128_fits};
 use polars_compute::float_sum::FloatSum;
+use polars_compute::sum::{WrappingAdd, WrappingSum, wrapping_sum_with_mask_upcast};
 use polars_core::error::constants::LENGTH_LIMIT_MSG;
 use polars_core::prelude::sum_output_dtype;
 use polars_core::with_match_physical_numeric_polars_type;
@@ -71,7 +73,8 @@ impl<T> Clone for NumSumReducer<T> {
 impl<T> Reducer for NumSumReducer<T>
 where
     T: PolarsNumericType,
-    <T as PolarsNumericType>::Native: SumCast + FloatSum<f64>,
+    <T as PolarsNumericType>::Native: SumCast + FloatSum<f64> + WrappingSum,
+    <T::Native as SumCast>::Sum: WrappingAdd,
     ChunkedArray<T>: ChunkAgg<T::Native>,
 {
     type Dtype = T;
@@ -125,7 +128,23 @@ where
         seq_id: u64,
     ) -> bool {
         if !T::Native::is_f64() {
-            return unsafe { reduce_range_per_row(self, v, arr, start, len, seq_id) };
+            if T::Native::is_float() || !arr.has_nulls() {
+                return unsafe { reduce_range_per_row(self, v, arr, start, len, seq_id) };
+            }
+            // Integers with nulls: the masked kernels on the slices, not a check of every row
+            // and no array clone per run.
+            let validity = arr.validity().unwrap();
+            // SAFETY: the rows are in bounds.
+            let vals = unsafe { arr.values().get_unchecked(start..start + len) };
+            let mask = unsafe { BitMask::from_bitmap(validity).sliced_unchecked(start, len) };
+            let sum: <T::Native as SumCast>::Sum =
+                if std::any::TypeId::of::<T::Native>() == std::any::TypeId::of::<Self::Value>() {
+                    WrappingSum::wrapping_sum_with_validity(vals, &mask).into()
+                } else {
+                    wrapping_sum_with_mask_upcast(vals, &mask)
+                };
+            *v += sum;
+            return mask.set_bits() > 0;
         }
         let (sum, num_valid) = unsafe { float_sum_range(arr, start, len) };
         *v += <Self::Value as NumCast>::from(sum).unwrap();

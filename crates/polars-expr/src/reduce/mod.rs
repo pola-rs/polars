@@ -288,6 +288,9 @@ pub trait Reducer: Send + Sync + Clone + 'static {
     /// combined afterwards, changing the result by at most floating-point rounding.
     /// If so, `init` must be an identity of `combine`.
     const ORDER_INDEPENDENT: bool = false;
+    /// Whether [`reduce_range`](Self::reduce_range) is implemented, for any `seq_id`, so that
+    /// runs of rows may be used although the reducer is order dependent.
+    const RUN_ORDERED: bool = false;
     /// Whether reducing a value right after itself into the same state may be skipped,
     /// using [`is_repeat`](Self::is_repeat).
     const SKIP_REPEATS: bool = false;
@@ -319,7 +322,9 @@ pub trait Reducer: Send + Sync + Clone + 'static {
     );
     fn reduce_ca(&self, v: &mut Self::Value, ca: &ChunkedArray<Self::Dtype>, seq_id: u64);
     /// Reduces the rows `start..start + len` of `arr` into `v`. Returns whether one of them is
-    /// valid.
+    /// valid. Only [`VecMaskGroupedReduction`] uses it; reducers that are only used with
+    /// [`VecGroupedReduction`] (first, last, item: they track validity in their value) may
+    /// return anything, and return whether the range was non-empty.
     ///
     /// # Safety
     /// The rows are in bounds.
@@ -927,7 +932,7 @@ where
     }
 
     fn supports_runs(&self) -> bool {
-        R::ORDER_INDEPENDENT
+        R::ORDER_INDEPENDENT || R::RUN_ORDERED
     }
 
     unsafe fn update_groups_runs(
@@ -938,7 +943,7 @@ where
         runs: &[GroupRun],
         seq_id: u64,
     ) -> PolarsResult<()> {
-        if !R::ORDER_INDEPENDENT {
+        if !(R::ORDER_INDEPENDENT || R::RUN_ORDERED) {
             unreachable!()
         }
         let seq_id = seq_id + 1; // So we can use 0 for 'none yet'.
