@@ -1,20 +1,10 @@
 use super::*;
 
-/// The dtype of `chunks` as a `T`. A nested dtype is read from the first chunk, so that a
-/// `List` isn't `List(Null)`.
-fn chunks_dtype<T: PolarsDataType>(chunks: &[ArrayRef]) -> PolarsResult<DataType> {
-    let dtype = T::get_static_dtype();
-    let nested = match dtype {
-        DataType::List(_) => true,
-        #[cfg(feature = "dtype-array")]
-        DataType::Array(_, _) => true,
-        #[cfg(feature = "dtype-struct")]
-        DataType::Struct(_) => true,
-        _ => false,
-    };
+fn from_chunks_list_dtype(chunks: &[ArrayRef], dtype: DataType) -> PolarsResult<DataType> {
+    // ensure we don't get List<null>
     match chunks.first() {
-        Some(arr) if nested => DataType::from_arrow_dtype(arr.dtype()),
-        _ => Ok(dtype),
+        Some(arr) => DataType::from_arrow_dtype(arr.dtype()),
+        None => Ok(dtype),
     }
 }
 
@@ -119,29 +109,23 @@ where
     /// # Safety
     /// The Arrow datatype of all chunks must match the [`PolarsDataType`] `T`.
     pub unsafe fn from_chunks(name: PlSmallStr, chunks: Vec<ArrayRef>) -> Self {
-        let dtype = chunks_dtype::<T>(&chunks).expect("invalid arrow dtype for ChunkedArray");
-        unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) }
+        unsafe { Self::try_from_chunks(name, chunks) }
+            .expect("invalid arrow dtype for ChunkedArray")
     }
 
-    /// Like [`Self::from_chunks`], but errors if the chunks have no valid Polars dtype, or
-    /// nested chunks have different ones.
+    /// Like [`Self::from_chunks`], but errors if the Arrow dtype has no valid Polars dtype.
     ///
     /// # Safety
     /// The Arrow datatype of all chunks must match the [`PolarsDataType`] `T`.
     pub unsafe fn try_from_chunks(name: PlSmallStr, chunks: Vec<ArrayRef>) -> PolarsResult<Self> {
-        let dtype = chunks_dtype::<T>(&chunks)?;
-        if let Some((first, rest)) = chunks.split_first()
-            && dtype.is_nested()
-        {
-            // Converting only on a mismatch keeps the common case to a comparison.
-            for chunk in rest.iter().filter(|c| c.dtype() != first.dtype()) {
-                let chunk_dtype = DataType::from_arrow_dtype(chunk.dtype())?;
-                polars_ensure!(
-                    chunk_dtype == dtype,
-                    SchemaMismatch: "cannot combine chunks of dtype {dtype} and {chunk_dtype}"
-                );
-            }
-        }
+        let dtype = match T::get_static_dtype() {
+            dtype @ DataType::List(_) => from_chunks_list_dtype(&chunks, dtype)?,
+            #[cfg(feature = "dtype-array")]
+            dtype @ DataType::Array(_, _) => from_chunks_list_dtype(&chunks, dtype)?,
+            #[cfg(feature = "dtype-struct")]
+            dtype @ DataType::Struct(_) => from_chunks_list_dtype(&chunks, dtype)?,
+            dt => dt,
+        };
         Ok(unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) })
     }
 
