@@ -2,7 +2,7 @@ use super::*;
 
 pub struct BinViewChunkedBuilder<T: ViewType + ?Sized> {
     pub(crate) chunk_builder: MutableBinaryViewArray<T>,
-    pub(crate) field: FieldRef,
+    pub(crate) field: Arc<Field>,
 }
 
 impl<T: ViewType + ?Sized> Clone for BinViewChunkedBuilder<T> {

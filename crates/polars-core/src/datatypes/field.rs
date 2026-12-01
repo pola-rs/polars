@@ -26,8 +26,6 @@ impl From<Field> for (PlSmallStr, DataType) {
     }
 }
 
-pub type FieldRef = Arc<Field>;
-
 impl Field {
     /// Creates a new `Field`.
     ///
