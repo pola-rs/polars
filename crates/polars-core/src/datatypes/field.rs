@@ -347,12 +347,12 @@ impl DataType {
                 #[cfg(feature = "dtype-map")]
                 if let ArrowDataType::Struct(fields) = &inner.dtype
                     && let [key, value] = fields.as_slice()
-                    && let Ok(map) = DataType::map_from_key_value(
-                        &Self::from_arrow_field(key)?,
-                        &Self::from_arrow_field(value)?,
+                    && let Ok(map) = MapDtype::try_new(
+                        Self::from_arrow_field(key)?,
+                        Self::from_arrow_field(value)?,
                     )
                 {
-                    return Ok(map);
+                    return Ok(DataType::Map(map));
                 }
                 DataType::List(Self::from_arrow_field(inner)?.boxed())
             },

@@ -226,10 +226,10 @@ fn test_series_from_any_values_finest_map_time_units() -> PolarsResult<()> {
         let values = Series::new("value".into(), [value]).cast(&DataType::Datetime(tu, None))?;
         Ok(AnyValue::Map(pack_map_entries(&keys, &values)))
     };
-    let dtype = DataType::Map(
-        Box::new(DataType::String),
-        Box::new(DataType::Datetime(Nanoseconds, None)),
-    );
+    let dtype = DataType::Map(MapDtype::try_new(
+        DataType::String,
+        DataType::Datetime(Nanoseconds, None),
+    )?);
     let expected = Series::from_any_values_and_dtype(
         "x".into(),
         &[map(Nanoseconds, 1_000_000)?, map(Nanoseconds, 1)?],

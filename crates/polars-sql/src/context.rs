@@ -11345,8 +11345,8 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (Date | Datetime(..), Date | Datetime(..)) => true,
         (List(source) | Array(source, _), List(target)) => assignable(source, target, false),
         #[cfg(feature = "dtype-map")]
-        (Map(source_key, source), Map(target_key, target)) => {
-            source_key == target_key && assignable(source, target, false)
+        (Map(source), Map(target)) => {
+            source.key() == target.key() && assignable(source.value(), target.value(), false)
         },
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
