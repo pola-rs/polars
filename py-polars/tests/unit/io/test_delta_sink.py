@@ -96,8 +96,10 @@ def test_delta_delegated_zoned_timestamp_partition_append(
     import deltalake
     from deltalake.transaction import CommitProperties
 
-    if parse_version(deltalake.__version__) >= (1, 7):
-        pytest.skip("deltalake >= 1.7 writes a Z suffix and needs no marker")
+    if not (1, 2) <= parse_version(deltalake.__version__) < (1, 7):
+        pytest.skip(
+            "only deltalake 1.2 to 1.6 write naive UTC timestamps and get the marker"
+        )
 
     df = pl.DataFrame({"x": [1], "t": [datetime(2020, 1, 1, 12, tzinfo=UTC)]})
     df.write_delta(tmp_path, delta_write_options={"partition_by": ["t"]})
