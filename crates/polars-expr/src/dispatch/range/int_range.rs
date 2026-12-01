@@ -6,7 +6,8 @@ use super::utils::{ensure_items_contain_exactly_one_value, numeric_ranges_impl_b
 
 const CAPACITY_FACTOR: usize = 5;
 
-pub(super) fn int_range(s: &[Column], step: i64, dtype: DataType) -> PolarsResult<Column> {
+/// Return `int_range(start, end, step)` for single-value `start` and `end` columns.
+pub fn int_range(s: &[Column], step: i64, dtype: DataType) -> PolarsResult<Column> {
     let start = &s[0];
     let end = &s[1];
     let name = start.name();
