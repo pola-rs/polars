@@ -140,7 +140,7 @@ jobs:
 
       - name: Free some disk space (remove unused packages)
         if: runner.os == 'Linux'
-        uses: jlumbroso/free-disk-space@v1.3.1
+        uses: jlumbroso/free-disk-space@v2.0.0
 
       - name: Set swap space for Linux
         if: runner.os == 'Linux'
@@ -149,7 +149,7 @@ jobs:
           swap-size-gb: 10
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
