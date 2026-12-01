@@ -75,9 +75,9 @@ def test_group_by_on_sorted_file_takes_the_sorted_path(
     # The sorted group_by is fast, so it takes inferred facts too: no hint needed.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
-    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max())
+    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
     assert "sorted-group-by" in physical_plan(q)
-    expected = pl.read_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max())
+    expected = pl.read_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
     for engine in ("streaming", "in-memory"):
         assert_frame_equal(
             q.collect(engine=engine),  # type: ignore[arg-type]
