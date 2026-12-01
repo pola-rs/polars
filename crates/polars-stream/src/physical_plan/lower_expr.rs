@@ -1423,6 +1423,32 @@ fn lower_exprs_with_ctx(
                     transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
                 },
             },
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                expr: inner,
+                names,
+                arms,
+                default,
+            } if !polars_plan::plans::union_arms_read_frame(&arms, ctx.expr_arena) => {
+                let mut inner_exprs = vec![inner];
+                inner_exprs.extend(default);
+                let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &inner_exprs, ctx)?;
+                let union_match = AExpr::UnionMatch {
+                    expr: trans_exprs[0],
+                    names,
+                    arms,
+                    default: default.map(|_| trans_exprs[1]),
+                };
+                input_streams.insert(trans_input);
+                transformed_exprs.push(ctx.expr_arena.add(union_match));
+            },
+            // The arms would need the columns they read lowered along with the union.
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => {
+                let out_name = unique_column_name();
+                fallback_subset.push(ExprIR::new(expr, OutputName::Alias(out_name.clone())));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
             AExpr::StructEval {
                 expr: inner,
                 evaluation,
