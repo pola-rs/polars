@@ -26,18 +26,13 @@ from polars.io.delta._sink import (
     _relative_data_path,
     _stats_column_paths,
 )
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 pytestmark = pytest.mark.write_disk
 
 
 def _sink(lf: pl.LazyFrame, path: Path | str, mode: Any) -> None:
     DeltaSinkState.new(str(path), mode=mode).attach_sink(lf).collect()
-
-
-# deltalake 1.7 writes timestamps without a time zone in maps and commits to tables
-# with domainMetadata or vacuumProtocolCheck. Older versions reject both.
-_DELTALAKE_REJECTS = parse_version(deltalake.__version__) < (1, 7)
 
 
 def _read(path: Path, *sort: str) -> pl.DataFrame:
@@ -150,6 +145,34 @@ def test_delta_checkpoint_recovers_legacy_zoned_timestamp_partitions(
         ComputeError, match="cannot recover checkpoint timestamp partition writer zone"
     ):
         pl.scan_delta(tmp_path, version=1).collect()
+
+
+@pytest.mark.skipif(
+    parse_version(deltalake.__version__) < (1, 7),
+    reason="the native sink needs deltalake >= 1.7, and the read uses its datafusion engine",
+)
+def test_delta_sink_zoned_timestamp_partition_round_trip(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {"x": [1, 2], "t": [datetime(2020, 1, 1, 12), datetime(2020, 1, 2, 12)]}
+    ).with_columns(pl.col("t").dt.replace_time_zone("Europe/Amsterdam"))
+    write_deltalake(str(tmp_path), df.head(0).to_arrow(), partition_by=["t"])
+    df.lazy().sink_delta(tmp_path, mode="append")
+
+    actions = pa.table(DeltaTable(tmp_path).get_add_actions()).to_pylist()
+    values = sorted(a["partition"]["t"].isoformat() for a in actions)
+    assert values == ["2020-01-01T11:00:00+00:00", "2020-01-02T11:00:00+00:00"]
+    log = "".join(
+        p.read_text() for p in sorted((tmp_path / "_delta_log").glob("*.json"))
+    )
+    assert '"t":"2020-01-01T11:00:00.000000Z"' in log
+
+    # Delta timestamps are UTC instants: the zone of the data is not kept.
+    expected = df.get_column("t").dt.convert_time_zone("UTC")
+    result = pl.scan_delta(tmp_path).collect().sort("x")
+    assert_series_equal(result.get_column("t"), expected)
+
+    arrow = DeltaTable(tmp_path).to_pyarrow_table(engine="datafusion").sort_by("x")
+    assert_series_equal(pl.DataFrame(arrow).get_column("t"), expected)
 
 
 def test_delta_sink_append_existing_table(tmp_path: Path) -> None:
@@ -426,6 +449,24 @@ def test_delta_sink_commit_twice_one_version(tmp_path: Path) -> None:
     assert _read(tmp_path, "a")["a"].to_list() == [1, 2, 3]
 
 
+def test_delta_sink_commit_history_error_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = DeltaSinkState.new(str(tmp_path), mode="append")
+    files = _resolve_and_write(state, pl.LazyFrame({"a": [1]}))
+    state.commit(files)
+
+    def fail(self: DeltaTable, *args: Any, **kwargs: Any) -> None:
+        msg = "history read failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(DeltaTable, "history", fail)
+
+    # The retry finds the commit, but not its version.
+    with pytest.raises(RuntimeError, match="history read failed"):
+        state.commit(files)
+
+
 def test_delta_sink_commit_version_concurrent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -614,15 +655,18 @@ def _add_writer_feature(path: Path, feature: str) -> None:
 
 
 @pytest.mark.parametrize("feature", ["domainMetadata", "vacuumProtocolCheck"])
-def test_delta_sink_feature_deltalake_rejects(tmp_path: Path, feature: str) -> None:
+def test_delta_sink_feature_append(tmp_path: Path, feature: str) -> None:
     write_deltalake(str(tmp_path), pa.table({"a": [1]}))
     _add_writer_feature(tmp_path, feature)
-    files = _data_files(tmp_path)
 
-    with pytest.raises(NotImplementedError, match=feature):
-        _sink(pl.LazyFrame({"a": [2]}), tmp_path, "append")
+    _sink(pl.LazyFrame({"a": [2]}), tmp_path, "append")
 
-    assert _data_files(tmp_path) == files
+    table = DeltaTable(str(tmp_path))
+    assert feature in (table.protocol().writer_features or [])
+    # Neither Polars nor pyarrow reads tables with the vacuumProtocolCheck reader
+    # feature, so the commit is checked instead of the data.
+    adds = _adds(tmp_path, table.version())
+    assert [json.loads(add["stats"])["numRecords"] for add in adds] == [1]
 
 
 def test_delta_sink_variant_feature_unused(tmp_path: Path) -> None:
@@ -765,11 +809,12 @@ def _ntz_map_frame() -> pl.DataFrame:
 
 
 def test_delta_sink_new_table_ntz_in_map(tmp_path: Path) -> None:
-    # deltalake would create the table without the timestampNtz feature.
-    with pytest.raises(NotImplementedError, match="without a time zone in a map"):
-        _sink(_ntz_map_frame().lazy(), tmp_path, "error")
+    df = _ntz_map_frame()
+    _sink(df.lazy(), tmp_path, "error")
 
-    assert list(tmp_path.iterdir()) == []
+    protocol = DeltaTable(str(tmp_path)).protocol()
+    assert "timestampNtz" in (protocol.writer_features or [])
+    assert_frame_equal(_read(tmp_path), df)
 
 
 def test_delta_sink_type_casts(tmp_path: Path) -> None:
@@ -1042,11 +1087,13 @@ def test_delta_sink_stats_dotted_column(tmp_path: Path) -> None:
         assert _stats(path, 1)["minValues"] == expected
 
 
-def test_delta_sink_deltalake_api_missing(
+def test_delta_sink_deltalake_too_old(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(DeltaTable, "transaction_version")
-    with pytest.raises(ImportError, match=r"DeltaTable\.transaction_version"):
+    monkeypatch.setattr(deltalake, "__version__", "1.6.6")
+    with pytest.raises(
+        ImportError, match=r"deltalake >= 1\.7\.0 \(installed: 1\.6\.6\)"
+    ):
         DeltaSinkState.new(str(tmp_path), mode="append")
 
 
@@ -1247,27 +1294,18 @@ def test_delta_write_delta_table_target(tmp_path: Path, write: Any) -> None:
 
 @_public_writers
 def test_delta_write_new_table_ntz_in_map(tmp_path: Path, write: Any) -> None:
-    from deltalake.exceptions import DeltaError
-
     df = _ntz_map_frame()
-    if not _DELTALAKE_REJECTS:
-        write(df, tmp_path)
-        assert not _native_commit(tmp_path, 0)
-        assert_frame_equal(_read(tmp_path), df)
-        return
+    write(df, tmp_path)
 
-    # deltalake rejects the data before writing anything.
-    with pytest.raises(DeltaError):
-        write(df, tmp_path)
-
-    assert list(tmp_path.iterdir()) == []
+    assert _native_commit(tmp_path, 0)
+    assert_frame_equal(_read(tmp_path), df)
 
 
 @_public_writers
-def test_delta_write_deltalake_api_missing(
+def test_delta_write_deltalake_too_old(
     tmp_path: Path, write: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(DeltaTable, "transaction_version")
+    monkeypatch.setattr(deltalake, "__version__", "1.6.6")
 
     write(pl.DataFrame({"a": [1]}), tmp_path)
 
@@ -1332,7 +1370,7 @@ def _before_commit(monkeypatch: pytest.MonkeyPatch, fn: Any) -> None:
 
 
 @_public_writers
-def test_delta_write_append_no_log_reads(
+def test_delta_write_append_one_log_read(
     tmp_path: Path, write: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     write_deltalake(str(tmp_path), pa.table({"a": [1]}))
@@ -1341,11 +1379,13 @@ def test_delta_write_append_no_log_reads(
     # Counted up to the commit: resolving the plan again afterwards (as the
     # schema check of the tests does) reads the log to find the commit.
     at_commit: dict[str, int] = {}
+    committed: list[pl.DataFrame] = []
     commit = DeltaSinkState.commit
 
     def commit_and_count(self: DeltaSinkState, files: Any) -> Any:
         out = commit(self, files)
         at_commit.update(counts)
+        committed.append(out)
         return out
 
     monkeypatch.setattr(DeltaSinkState, "commit", commit_and_count)
@@ -1353,11 +1393,13 @@ def test_delta_write_append_no_log_reads(
     write(pl.DataFrame({"a": [2]}), tmp_path, mode="append")
 
     assert _native_commit(tmp_path, 1)
+    # The one log read finds the version of the commit.
     assert at_commit == {
-        "update_incremental": 0,
+        "update_incremental": 1,
         "transaction_version": 0,
         "history": 0,
     }
+    assert [df.to_dict(as_series=False) for df in committed] == [{"version": [1]}]
 
 
 @_public_writers
@@ -1456,25 +1498,13 @@ def test_delta_sink_files_auto_credential_provider(
 
 @_public_writers
 @pytest.mark.parametrize("feature", ["domainMetadata", "vacuumProtocolCheck"])
-def test_delta_write_feature_deltalake_rejects(
-    tmp_path: Path, write: Any, feature: str
-) -> None:
-    from deltalake.exceptions import CommitFailedError
-
+def test_delta_write_feature_native(tmp_path: Path, write: Any, feature: str) -> None:
     write_deltalake(str(tmp_path), pa.table({"a": [1]}))
     _add_writer_feature(tmp_path, feature)
-    files = _data_files(tmp_path)
 
-    if not _DELTALAKE_REJECTS:
-        write(pl.DataFrame({"a": [2]}), tmp_path, mode="append")
-        version = DeltaTable(str(tmp_path)).version()
-        assert not _native_commit(tmp_path, version)
-        assert len(_adds(tmp_path, version)) == 1
-        assert len(_data_files(tmp_path)) == len(files) + 1
-        return
+    write(pl.DataFrame({"a": [2]}), tmp_path, mode="append")
 
-    # deltalake writes the table and fails before writing any file.
-    with pytest.raises(CommitFailedError, match="Unsupported table features"):
-        write(pl.DataFrame({"a": [2]}), tmp_path, mode="append")
-
-    assert _data_files(tmp_path) == files
+    version = DeltaTable(str(tmp_path)).version()
+    assert _native_commit(tmp_path, version)
+    adds = _adds(tmp_path, version)
+    assert [json.loads(add["stats"])["numRecords"] for add in adds] == [1]

@@ -433,3 +433,224 @@ fn prune_iceberg_column_by_id(incoming: &IcebergColumn, target: &IcebergColumn) 
         ..incoming.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use polars_arrow::datatypes::{ArrowDataType as ADT, ArrowSchema, Field as ArrowField};
+    use polars_core::prelude::{Column, DataType, Field, IntoColumn, NamedFrom, Series};
+    use polars_core::schema::iceberg::IcebergSchema;
+    use polars_plan::dsl::CastColumnsPolicy;
+
+    use super::*;
+
+    fn field(name: &str, dtype: ADT, id: u32) -> ArrowField {
+        ArrowField::new(name.into(), dtype, true).with_metadata(
+            [("PARQUET:field_id".into(), id.to_string().into())]
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    fn arrow_schema(fields: Vec<ArrowField>) -> ArrowSchema {
+        fields.into_iter().map(|f| (f.name.clone(), f)).collect()
+    }
+
+    fn table(fields: Vec<ArrowField>, names: &[(u32, &str)]) -> IcebergSchemaRef {
+        let mut schema = IcebergSchema::from_arrow_schema(&arrow_schema(fields)).unwrap();
+        schema.apply_name_mapping(
+            &names
+                .iter()
+                .map(|(id, name)| (*id, vec![(*name).into()]))
+                .collect(),
+        );
+        Arc::new(schema)
+    }
+
+    fn build(
+        table: &IcebergSchemaRef,
+        by_name: bool,
+        file: &ArrowSchema,
+        policy: CastColumnsPolicy,
+    ) -> PolarsResult<Projection> {
+        let projected_schema: SchemaRef = Arc::new(
+            table
+                .values()
+                .map(|c| Field::new(c.name.clone(), c.type_.to_polars_dtype()))
+                .collect(),
+        );
+        let mapping = ColumnMapping::Delta {
+            schema: table.clone(),
+            by_name,
+        };
+        let file_schema = if by_name {
+            IcebergSchema::from_arrow_schema_with_physical_names(file, table)?
+        } else {
+            IcebergSchema::from_arrow_schema_with_strict_ids(file, table)?
+        };
+        ProjectionBuilder::new(projected_schema, Some(&mapping), None, None).build_projection(
+            None,
+            Some(&file_schema),
+            policy,
+            0,
+        )
+    }
+
+    /// `(source_name, output column)` of the transform at `index`, applied to `input`.
+    fn apply(projection: &Projection, index: usize, input: Column) -> (String, Column) {
+        let Projection::Mapped {
+            mapping: Some(mapping),
+            ..
+        } = projection
+        else {
+            panic!("expected a mapped projection");
+        };
+        let t = &mapping[&index];
+        let out = t.transform.select_from_columns(&[input], 2).unwrap();
+        (t.source_name.to_string(), out)
+    }
+
+    fn two_columns() -> IcebergSchemaRef {
+        table(
+            vec![field("a", ADT::Int32, 1), field("b", ADT::Int64, 2)],
+            &[(1, "phys_a"), (2, "phys_b")],
+        )
+    }
+
+    #[test]
+    fn delta_id_mode_matches_ids_and_ignores_names() {
+        let table = two_columns();
+        // Names that match the *mapped* names, but with swapped IDs: id mode must go by ID.
+        let file = arrow_schema(vec![
+            field("phys_a", ADT::Int64, 2),
+            field("phys_b", ADT::Int32, 1),
+        ]);
+        let p = build(&table, false, &file, CastColumnsPolicy::ERROR_ON_MISMATCH).unwrap();
+
+        let a = Series::new("phys_b".into(), [1i32, 2]).into_column();
+        let (source, out) = apply(&p, 0, a);
+        assert_eq!((source.as_str(), out.name().as_str()), ("phys_b", "a"));
+        let b = Series::new("phys_a".into(), [3i64, 4]).into_column();
+        let (source, out) = apply(&p, 1, b);
+        assert_eq!((source.as_str(), out.name().as_str()), ("phys_a", "b"));
+    }
+
+    #[test]
+    fn delta_name_mode_ignores_ids() {
+        let table = two_columns();
+        // Same IDs as the table, but on the other column: name mode must go by physical name.
+        let file = arrow_schema(vec![
+            field("phys_b", ADT::Int64, 1),
+            field("phys_a", ADT::Int32, 2),
+        ]);
+        let p = build(&table, true, &file, CastColumnsPolicy::ERROR_ON_MISMATCH).unwrap();
+
+        let a = Series::new("phys_a".into(), [1i32, 2]).into_column();
+        let (source, out) = apply(&p, 0, a);
+        assert_eq!((source.as_str(), out.name().as_str()), ("phys_a", "a"));
+        let b = Series::new("phys_b".into(), [3i64, 4]).into_column();
+        let (source, out) = apply(&p, 1, b);
+        assert_eq!((source.as_str(), out.name().as_str()), ("phys_b", "b"));
+    }
+
+    #[test]
+    fn delta_id_mode_absent_id_is_missing() {
+        let table = two_columns();
+        let file = arrow_schema(vec![field("phys_a", ADT::Int32, 1)]);
+        let p = build(&table, false, &file, CastColumnsPolicy::ERROR_ON_MISMATCH).unwrap();
+        let Projection::Mapped {
+            missing_columns_mask: Some(mask),
+            ..
+        } = p
+        else {
+            panic!("expected a missing column");
+        };
+        assert!(!mask.get_bit(0) && mask.get_bit(1));
+    }
+
+    #[test]
+    fn delta_type_widening_needs_the_policy() {
+        let table = table(vec![field("a", ADT::Float64, 1)], &[(1, "a")]);
+        let file = arrow_schema(vec![field("a", ADT::Int32, 1)]);
+
+        build(&table, false, &file, CastColumnsPolicy::ERROR_ON_MISMATCH)
+            .expect_err("widening without the policy is a mismatch");
+
+        let policy = CastColumnsPolicy {
+            delta_type_widening: true,
+            ..CastColumnsPolicy::ERROR_ON_MISMATCH
+        };
+        let p = build(&table, false, &file, policy).unwrap();
+        let input = Series::new("a".into(), [1i32, 2]).into_column();
+        let (_, out) = apply(&p, 0, input);
+        assert_eq!(out.dtype(), &DataType::Float64);
+    }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
+    fn delta_map_struct_keys_are_remapped() {
+        use polars_core::prelude::{IntoSeries, MapChunked, StructChunked, pack_map_entries};
+
+        let map_dtype = |key: Vec<ArrowField>| {
+            let entries = ADT::Struct(vec![
+                field("key", ADT::Struct(key), 11),
+                field("value", ADT::Int64, 12),
+            ]);
+            ADT::Map(
+                Box::new(ArrowField::new("entries".into(), entries, false)),
+                false,
+            )
+        };
+        let table = table(
+            vec![field(
+                "m",
+                map_dtype(vec![
+                    field("k1", ADT::Int32, 21),
+                    field("k2", ADT::Int32, 22),
+                ]),
+                10,
+            )],
+            &[],
+        );
+        // The key fields renamed and swapped, as column mapping may do to a file.
+        let file = arrow_schema(vec![field(
+            "m",
+            map_dtype(vec![
+                field("p2", ADT::Int32, 22),
+                field("p1", ADT::Int32, 21),
+            ]),
+            10,
+        )]);
+        let p = build(&table, false, &file, CastColumnsPolicy::ERROR_ON_MISMATCH).unwrap();
+
+        let p2 = Series::new("p2".into(), [1i32, 3]);
+        let p1 = Series::new("p1".into(), [2i32, 4]);
+        let keys = StructChunked::from_series("key".into(), 2, [p2, p1].iter())
+            .unwrap()
+            .into_series();
+        let values = Series::new("value".into(), [10i64, 30]);
+        let storage = pack_map_entries(&keys, &values)
+            .implode()
+            .unwrap()
+            .into_series();
+        let dtype = DataType::Map(Box::new(keys.dtype().clone()), Box::new(DataType::Int64));
+        let map = MapChunked::try_from_storage(dtype, storage)
+            .unwrap()
+            .into_series()
+            .with_name("m".into())
+            .into_column();
+
+        let (_, out) = apply(&p, 0, map);
+        let keys = out.as_materialized_series().map().unwrap().keys();
+        let keys = keys.struct_().unwrap();
+        let names: Vec<_> = keys
+            .struct_fields()
+            .iter()
+            .map(|f| f.name().to_string())
+            .collect();
+        assert_eq!(names, ["k1", "k2"]);
+        let k1 = keys.field_by_name("k1").unwrap();
+        let k2 = keys.field_by_name("k2").unwrap();
+        assert_eq!(k1.i32().unwrap().get(0), Some(2));
+        assert_eq!(k2.i32().unwrap().get(0), Some(1));
+    }
+}

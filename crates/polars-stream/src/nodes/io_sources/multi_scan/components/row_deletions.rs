@@ -248,6 +248,7 @@ impl DeletionFilesProvider {
                                     row_index: None,
                                     pre_slice: None,
                                     predicate: None,
+                                    drop_columns_after_predicate: Default::default(),
                                     cast_columns_policy: CastColumnsPolicy::ERROR_ON_MISMATCH,
                                     extra_columns_policy: ExtraColumnsPolicy::Raise,
                                     missing_columns_policy: MissingColumnsPolicy::Raise,
@@ -1206,6 +1207,135 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let c = native_cache_cell(&cache, &vector);
         assert!(!Weak::ptr_eq(&weak, &Arc::downgrade(&c)));
+    }
+
+    /// A fake decoder, loaded lazily, whose result is shared by identical vectors that load at the
+    /// same time and applied to the rows of a source.
+    ///
+    /// The decoder and its loader are process-wide: this must stay the only test of this crate that
+    /// registers either, as it asserts that none is registered when it starts.
+    #[test]
+    fn native_deletion_vectors_load_decoder_lazily_and_delete_rows() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use polars_arrow::bitmap::Bitmap;
+        use polars_core::df;
+        use polars_core::runtime::ASYNC;
+        use polars_plan::dsl::deletion::{
+            DeltaDeletionVectorDecoder, set_delta_deletion_vector_decoder,
+            set_delta_deletion_vector_decoder_loader,
+        };
+
+        use super::*;
+
+        static DECODES: AtomicUsize = AtomicUsize::new(0);
+        // Decoding waits for this, so that loads can be held in flight.
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+
+        /// The inline bytes are the deleted row indices; rows after the last one are kept.
+        struct Fake;
+
+        impl DeltaDeletionVectorDecoder for Fake {
+            fn decode_inline(
+                &self,
+                data: &[u8],
+                _size: u32,
+                _cardinality: u64,
+                _max_rows: usize,
+            ) -> PolarsResult<Bitmap> {
+                DECODES.fetch_add(1, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                let len = data.iter().max().map_or(0, |m| *m as usize + 1);
+                Ok(Bitmap::from_iter(
+                    (0..len).map(|i| !data.contains(&(i as u8))),
+                ))
+            }
+
+            fn decode_frame(
+                &self,
+                _frame: &[u8],
+                _offset: u64,
+                _expected_size: u32,
+                _cardinality: u64,
+                _max_rows: usize,
+            ) -> PolarsResult<Bitmap> {
+                unreachable!("only inline vectors are used")
+            }
+
+            fn check_file_version(&self, _header: &[u8]) -> PolarsResult<()> {
+                Ok(())
+            }
+        }
+
+        // Nothing is registered: the first vector to load finds the decoder through the loader.
+        assert!(delta_deletion_vector_decoder().is_none());
+        set_delta_deletion_vector_decoder_loader(Box::new(|| {
+            set_delta_deletion_vector_decoder(Arc::new(Fake));
+            Ok(())
+        }));
+
+        let inline = |rows: &[u8]| DeltaDeletionVector {
+            location: DeltaDeletionVectorLocation::Inline(Buffer::from(rows.to_vec())),
+            size_in_bytes: rows.len() as u32,
+            cardinality: rows.len() as u64,
+        };
+        let vectors: Arc<PlIndexMap<usize, DeltaDeletionVector>> = Arc::new(
+            [
+                (0, inline(&[1, 3])),
+                (1, inline(&[1, 3])),
+                (2, inline(&[0])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let provider = DeletionFilesProvider::DeltaNative {
+            files: Arc::new(DeletionVectorFiles::new(&vectors)),
+            vectors,
+            cache: Default::default(),
+            task_metrics: None,
+            io_metrics: None,
+        };
+
+        let init = |source_idx: usize| {
+            provider
+                .spawn_row_deletions_init(source_idx, None, 1, false)
+                .unwrap()
+        };
+        let delete = |init: RowDeletionsInit| {
+            let mask = ASYNC.block_on(init.into_external_filter_mask()).unwrap();
+            let mut df = df!("a" => [0i64, 1, 2, 3, 4]).unwrap();
+            mask.filter_df(&mut df).unwrap();
+            df["a"]
+                .i64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>()
+        };
+        let decodes = || DECODES.load(Ordering::SeqCst);
+
+        // Sources 0 and 1 have equal vectors. Both loads are started while the decoder holds the
+        // first one in flight, so the second shares it: one decode serves both.
+        let (a, b) = (init(0), init(1));
+        RELEASE.store(true, Ordering::SeqCst);
+        assert_eq!(delete(a), [0, 2, 4]);
+        assert_eq!(delete(b), [0, 2, 4]);
+        assert_eq!(decodes(), 1);
+        assert!(delta_deletion_vector_decoder().is_some());
+
+        // A vector that differs is decoded of its own.
+        assert_eq!(delete(init(2)), [1, 2, 3, 4]);
+        assert_eq!(decodes(), 2);
+
+        // A finished load is not kept: the same vector is decoded again.
+        assert_eq!(delete(init(0)), [0, 2, 4]);
+        assert_eq!(decodes(), 3);
+        assert!(
+            provider
+                .spawn_row_deletions_init(7, None, 1, false)
+                .is_none()
+        );
     }
 
     #[test]

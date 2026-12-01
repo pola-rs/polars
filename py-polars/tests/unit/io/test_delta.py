@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import pickle
 import re
@@ -2542,7 +2543,10 @@ def test_scan_delta_supplied_table_after_log_expiry(
     assert pl.read_delta(held).rows() == [(0,)]
 
     # The fallback is remembered: later collects do not retry native planning.
-    if not os.environ.get("POLARS_DELTA_PLANNER"):
+    # Without the plugin installed, native planning is never attempted.
+    if not os.environ.get("POLARS_DELTA_PLANNER") and importlib.util.find_spec(
+        "polars_delta"
+    ):
         calls = []
         original = _plugin.plugin_scan
 

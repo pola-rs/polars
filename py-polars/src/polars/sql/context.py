@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.util
 import re
 from collections.abc import Mapping
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from polars.expr import Expr
     from polars.io.iceberg import IcebergCatalogConfig
     from polars.io.iceberg._dataset import IcebergTableWrap
+    from polars.io.iceberg._delete import _WriteBase
     from polars.io.iceberg._time_travel import TableVersion
     from polars.schema import Schema
 
@@ -603,46 +605,105 @@ class SQLContext(Generic[FrameType]):
         return res.collect() if eager or self._eager_execution else res
 
     def _execute_with_catalogs(
-        self, query: str, params: list[Any] | dict[str, Any] | None = None
+        self,
+        query: str,
+        params: list[Any] | dict[str, Any] | None = None,
+        probes: _RefProbes | None = None,
+        target: tuple[list[str], pyiceberg.table.Table] | None = None,
     ) -> PyLazyFrame:
-        """Execute `query` with its catalog tables scanned."""
+        """Execute `query` with its catalog tables scanned, `probes` per statement.
+
+        Reads of `target`, the table a statement writes, scan its load.
+        """
+        probes = {} if probes is None else probes
         if (stmt := self._ctxt.catalog_statement(query)) is not None:
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
-            return self._execute_catalog_statement(stmt, query)._ldf
+            return self._execute_catalog_statement(stmt, query, probes)._ldf
 
         return self._ctxt.execute_with_catalog_tables(
-            query, self._catalog_scans(query), params
+            query, self._catalog_scans(query, probes, target), params
         )
 
+    def _catalog_ref(
+        self,
+        catalog_name: str,
+        identifier: list[str],
+        ref_suffix: tuple[str, str, list[str]] | None,
+        probes: _RefProbes,
+        *,
+        strict: bool,
+    ) -> _CatalogRef | None:
+        """The ref a suffixed name means, or None; strict, a missing ref raises."""
+        if ref_suffix is None:
+            return None
+        kind, name, parent = ref_suffix
+        key = (catalog_name, tuple(identifier), kind, name, tuple(parent))
+        if key not in probes:
+            probes[key] = _probe_ref_suffix(
+                self._catalog_of(catalog_name, probes),
+                catalog_name,
+                identifier,
+                kind,
+                name,
+                parent,
+            )
+        return _ref_of_probe(catalog_name, identifier, probes[key], strict=strict)
+
+    def _catalog_of(
+        self, catalog_name: str, probes: _RefProbes
+    ) -> pyiceberg.catalog.Catalog:
+        """The catalog of `catalog_name`, made once per statement."""
+        from polars.io.iceberg._catalog_resolver import catalog_from
+
+        config, instance, _ = self._catalogs[catalog_name]
+        if instance is not None:
+            return instance
+        key = ("catalog", catalog_name)
+        if key not in probes:
+            probes[key] = catalog_from(config)
+        return probes[key]  # type: ignore[no-any-return]
+
     def _catalog_scans(
-        self, query: str, target: tuple[list[str], pyiceberg.table.Table] | None = None
+        self,
+        query: str,
+        probes: _RefProbes,
+        target: tuple[list[str], pyiceberg.table.Table] | None = None,
     ) -> list[tuple[list[str], PyLazyFrame]]:
         """
         Scans of the catalog tables `query` reads, by the key each goes back under.
 
         Reads of one table share its loaded metadata, so a statement sees one state of
-        it within a process. `target` is the table a `MERGE` loaded.
+        it within a process. `target` is the table a statement writes, as loaded for
+        it: every read of it, of any ref, scans that load.
         """
-        from polars.io.iceberg._time_travel import resolve_version
-        from polars.io.iceberg.functions import scan_iceberg
+        from polars.io.iceberg.functions import _scan_loaded_table
 
         tables: dict[tuple[str, ...], IcebergTableWrap] = {}
         scans = []
         for read in self._ctxt.catalog_tables(query):
             catalog_name, version = read.catalog, read.version
             identifier: list[str] = read.identifier
+            ref = self._catalog_ref(
+                catalog_name, identifier, read.ref_suffix, probes, strict=True
+            )
+            if ref is not None:
+                if read.ref_spellings_differ:
+                    name = _display_name([catalog_name, *identifier])
+                    msg = f"'{name}' is written as a table and as {ref}"
+                    raise SQLInterfaceError(msg)
+                if version is not None:
+                    msg = (
+                        f"{ref} cannot be read as of a version; use FOR VERSION AS OF "
+                        "on the table"
+                    )
+                    raise SQLInterfaceError(msg)
+                identifier, version = list(ref.parent), ref.version
             if target is not None and [catalog_name, *identifier] == target[0]:
                 # every reference to a MERGE target reads the table loaded for it
-                table = target[1]
-                snapshot_id = (
-                    None if version is None else resolve_version(table, version)
-                )
-                lf = scan_iceberg(
-                    table,
-                    snapshot_id=snapshot_id,
-                    storage_options=self._catalogs[catalog_name][2],
+                lf = _scan_loaded_table(
+                    target[1], self._catalogs[catalog_name][2], version
                 )
             else:
                 lf = self._scan_catalog_relation(
@@ -693,13 +754,28 @@ class SQLContext(Generic[FrameType]):
                 tables[key] = wrap
         return _scan_catalog_table(wrap, version)
 
-    def _execute_catalog_statement(self, stmt: dict[str, Any], query: str) -> LazyFrame:
+    def _execute_catalog_statement(
+        self, stmt: dict[str, Any], query: str, probes: _RefProbes
+    ) -> LazyFrame:
         """Perform the statement of `query` that `catalog_statement` returned."""
+        from pyiceberg.exceptions import NoSuchNamespaceError
+
         from polars.io.iceberg._catalog_resolver import catalog_from
 
         _check_not_metadata_table(stmt)
         config, instance, storage_options = self._catalogs[stmt["catalog"]]
         catalog = instance if instance is not None else catalog_from(config)
+        ref = self._catalog_ref(
+            stmt["catalog"],
+            stmt.get("identifier", []),
+            stmt.get("ref_suffix"),
+            probes,
+            # CREATE and IF EXISTS targets may be missing, a truncated branch not.
+            strict=stmt["kind"] != "create_table"
+            and (stmt["kind"] == "truncate" or not stmt.get("if_exists")),
+        )
+        if ref is not None:
+            _check_ref_statement(stmt, ref)
         if stmt["kind"] == "call":
             return _call_catalog_procedure(
                 catalog,
@@ -712,12 +788,18 @@ class SQLContext(Generic[FrameType]):
         if stmt["kind"] == "drop_table":
             response = _drop_catalog_table(catalog, stmt)
         elif stmt["kind"] == "create_table":
-            response = _create_catalog_table(
-                catalog,
-                stmt,
-                lambda query: wrap_ldf(self._execute_with_catalogs(query)),
-                storage_options,
-            )
+            try:
+                response = _create_catalog_table(
+                    catalog,
+                    stmt,
+                    lambda query: wrap_ldf(
+                        self._execute_with_catalogs(query, None, probes)
+                    ),
+                    storage_options,
+                )
+            except NoSuchNamespaceError as error:
+                _add_ref_suffix_hint(error, stmt)
+                raise
         elif stmt["kind"] == "create_schema":
             response = _create_catalog_namespace(catalog, stmt)
         elif stmt["kind"] == "drop_schema":
@@ -728,11 +810,14 @@ class SQLContext(Generic[FrameType]):
             response = _insert_catalog_table(
                 catalog,
                 stmt,
-                lambda query: wrap_ldf(self._execute_with_catalogs(query)),
+                lambda query, target: wrap_ldf(
+                    self._execute_with_catalogs(query, None, probes, target)
+                ),
                 storage_options,
+                ref,
             )
         elif stmt["kind"] == "truncate":
-            response = _truncate_catalog_table(catalog, stmt, storage_options)
+            response = _truncate_catalog_table(catalog, stmt, storage_options, ref)
         elif stmt["kind"] == "update":
             full_name = [stmt["catalog"], *stmt["identifier"]]
 
@@ -743,10 +828,12 @@ class SQLContext(Generic[FrameType]):
                 return wrap_expr(predicate), [(c, wrap_expr(e)) for c, e in values]
 
             response = _update_catalog_table(
-                catalog, stmt, update_plan, storage_options
+                catalog, stmt, update_plan, storage_options, ref
             )
         elif stmt["kind"] == "merge":
-            response = self._merge_catalog_table(catalog, stmt, query, storage_options)
+            response = self._merge_catalog_table(
+                catalog, stmt, query, storage_options, probes, ref
+            )
         elif stmt["kind"] == "delete":
             full_name = [stmt["catalog"], *stmt["identifier"]]
             response = _delete_catalog_table(
@@ -756,6 +843,7 @@ class SQLContext(Generic[FrameType]):
                     self._ctxt.catalog_delete_predicate(query, [(full_name, scan._ldf)])
                 ),
                 storage_options,
+                ref,
             )
         else:
             msg = f"unsupported catalog statement {stmt['kind']!r}"
@@ -768,14 +856,17 @@ class SQLContext(Generic[FrameType]):
         stmt: dict[str, Any],
         query: str,
         storage_options: StorageOptionsDict | None,
+        probes: _RefProbes,
+        ref: _CatalogRef | None,
     ) -> str:
         """Perform the `MERGE` of `query` on its table, returning the response."""
         full_name = [stmt["catalog"], *stmt["identifier"]]
 
         def source_of(
-            table: pyiceberg.table.Table,
+            table: pyiceberg.table.Table, identifier: tuple[str, ...]
         ) -> tuple[LazyFrame, list[tuple[str, Expr]]]:
-            tables = self._catalog_scans(query, target=(full_name, table))
+            target = ([stmt["catalog"], *identifier], table)
+            tables = self._catalog_scans(query, probes, target=target)
             source, keys = self._ctxt.catalog_merge_source(query, tables)
             return wrap_ldf(source), [(c, wrap_expr(e)) for c, e in keys]
 
@@ -799,7 +890,9 @@ class SQLContext(Generic[FrameType]):
                 clauses(not_matched),
             )
 
-        return _merge_catalog_table(catalog, stmt, source_of, plan_of, storage_options)
+        return _merge_catalog_table(
+            catalog, stmt, source_of, plan_of, storage_options, ref
+        )
 
     def register_catalog(
         self,
@@ -1286,27 +1379,29 @@ def _truncate_catalog_table(
     catalog: pyiceberg.catalog.Catalog,
     stmt: dict[str, Any],
     storage_options: StorageOptionsDict | None,
+    ref: _CatalogRef | None,
 ) -> str:
-    """Delete all rows of the catalog table of a `TRUNCATE`, returning the response."""
+    """Delete all rows of the table or branch of a `TRUNCATE`; returns the response."""
     from pyiceberg.exceptions import NoSuchTableError
     from pyiceberg.expressions import AlwaysTrue
 
     from polars.functions import lit
     from polars.io.iceberg._delete import _delete_rows
 
-    identifier: tuple[str, ...] = tuple(stmt["identifier"])
-    name, full_name = stmt["name"], _display_name([stmt["catalog"], *identifier])
-    response = f"TRUNCATE TABLE {full_name}"
+    name = stmt["name"]
     missing = (
         f"table '{name}' does not exist: catalog table "
-        f"'{_display_name(identifier)}' could not be truncated"
+        f"'{_display_name(stmt['identifier'])}' could not be truncated"
     )
     try:
-        table = _load_catalog_table(catalog, identifier, missing)
+        base, identifier = _write_base(catalog, stmt, ref, missing)
     except NoSuchTableError:
         if stmt["if_exists"]:
-            return response
+            return f"TRUNCATE TABLE {_display_name([stmt['catalog'], *stmt['identifier']])}"
         raise
+    table = base.table
+    full_name = _display_name([stmt["catalog"], *identifier])
+    response = f"TRUNCATE TABLE {full_name}{_on_branch(base)}"
     if table.format_version > 2:
         msg = (
             f"TRUNCATE of an Iceberg v{table.format_version} table is not supported "
@@ -1317,7 +1412,7 @@ def _truncate_catalog_table(
         f"catalog table '{_display_name(identifier)}' of catalog '{stmt['catalog']}'"
     )
     _delete_rows(
-        table,
+        base,
         AlwaysTrue(),
         lit(True),
         storage_options,
@@ -1340,6 +1435,8 @@ def _call_catalog_procedure(
         return _call_rewrite_manifests(catalog, stmt)
     if stmt["procedure"] == "rewrite_data_files":
         return _call_rewrite_data_files(catalog, stmt, predicate_of, storage_options)
+    if stmt["procedure"] == "expire_snapshots":
+        return _call_expire_snapshots(catalog, stmt)
     msg = f"unsupported procedure {stmt['procedure']!r}"
     raise NotImplementedError(msg)
 
@@ -1404,6 +1501,68 @@ def _call_add_files(
     return DataFrame(
         {"added_files_count": [added], "changed_partition_count": [changed]},
         schema={"added_files_count": Int64, "changed_partition_count": Int64},
+    )
+
+
+def _call_expire_snapshots(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    from polars.datatypes import Int64
+    from polars.io.iceberg._maintenance import expire_snapshots
+
+    args = stmt["args"]
+    # Checked before loading the table.
+    retain_last = args.get("retain_last")
+    if retain_last is not None and (
+        not isinstance(retain_last, int)
+        or isinstance(retain_last, bool)
+        or retain_last < 1
+    ):
+        msg = (
+            "CALL expire_snapshots: `retain_last` must be a positive integer, "
+            f"found {retain_last!r}"
+        )
+        raise SQLInterfaceError(msg)
+    snapshot_ids = args.get("snapshot_ids", [])
+    if not isinstance(snapshot_ids, list) or not all(
+        isinstance(i, int) and not isinstance(i, bool) for i in snapshot_ids
+    ):
+        msg = (
+            "CALL expire_snapshots: `snapshot_ids` must be an array of integers such as "
+            f"array(5781943012, 6093317745), found {snapshot_ids!r}"
+        )
+        raise SQLInterfaceError(msg)
+    for arg, kind in (
+        ("max_concurrent_deletes", int),
+        ("stream_results", bool),
+        ("clean_expired_metadata", bool),
+    ):
+        value = args.get(arg)
+        if value is not None and (
+            not isinstance(value, kind) or (kind is int and isinstance(value, bool))
+        ):
+            msg = f"CALL expire_snapshots: `{arg}` must be {kind.__name__}, found {value!r}"
+            raise SQLInterfaceError(msg)
+    if args.get("clean_expired_metadata"):
+        msg = (
+            "CALL expire_snapshots: `clean_expired_metadata => true` is not supported "
+            "yet"
+        )
+        raise NotImplementedError(msg)
+    table = _load_procedure_table(catalog, stmt)
+    # `older_than` arrives as microseconds (UTC); `max_concurrent_deletes` and
+    # `stream_results` tune other engines' execution: no effect here.
+    older_than_us = args.get("older_than")
+    deleted = expire_snapshots(
+        table,
+        older_than_ms=None if older_than_us is None else older_than_us // 1000,
+        retain_last=retain_last,
+        snapshot_ids=snapshot_ids,
+        name=stmt["name"],
+    )
+    counts = dataclasses.asdict(deleted)
+    return DataFrame(
+        {c: [n] for c, n in counts.items()}, schema=dict.fromkeys(counts, Int64)
     )
 
 
@@ -1529,6 +1688,185 @@ def _load_catalog_table(
         raise NoSuchTableError(msg) from error
 
 
+def _write_base(
+    catalog: pyiceberg.catalog.Catalog,
+    stmt: dict[str, Any],
+    ref: _CatalogRef | None,
+    missing: str,
+) -> tuple[_WriteBase, tuple[str, ...]]:
+    """The base a statement writes onto (`ref`, else main), and its table's name."""
+    from polars.io.iceberg._delete import _WriteBase
+
+    if ref is not None:
+        return _WriteBase.of(ref.table, ref.name), ref.parent
+    identifier = tuple(stmt["identifier"])
+    table = _load_catalog_table(catalog, identifier, missing)
+    return _WriteBase.of(table, "main"), identifier
+
+
+def _on_branch(base: _WriteBase) -> str:
+    """What a response adds for a branch other than main."""
+    return "" if base.branch == "main" else f" (branch '{base.branch}')"
+
+
+def _scan_base(
+    base: _WriteBase, storage_options: StorageOptionsDict | None
+) -> LazyFrame:
+    """Lazily scan the head of `base`'s branch, with the table's schema."""
+    from polars.io.iceberg.functions import _scan_loaded_table
+
+    version = None if base.branch == "main" else ("branch", base.branch)
+    return _scan_loaded_table(base.table, storage_options, version)
+
+
+if TYPE_CHECKING:
+    # What suffixed names mean in a statement, by name, and the catalogs it uses.
+    _RefProbes: TypeAlias = dict[tuple[Any, ...], Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class _RefProbe:
+    """What a suffixed name can mean when no table has it: a ref of its parent."""
+
+    kind: str
+    name: str
+    parent: tuple[str, ...]
+    # The kind of the parent's ref of that name, if it has one.
+    found: str | None
+    # The parent, as loaded for the statement.
+    table: pyiceberg.table.Table = dataclasses.field(compare=False, repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class _CatalogRef:
+    """A branch or tag of a catalog table, named with a suffix (`t.branch_dev`)."""
+
+    catalog: str
+    parent: tuple[str, ...]
+    kind: str
+    name: str
+    # The parent, as loaded for the statement.
+    table: pyiceberg.table.Table = dataclasses.field(compare=False, repr=False)
+
+    def __str__(self) -> str:
+        table = _display_name([self.catalog, *self.parent])
+        return f"{self.kind} '{self.name}' of table '{table}'"
+
+    @property
+    def version(self) -> TableVersion | None:
+        """The version a read of the ref is: None for main."""
+        if self.kind == "branch" and self.name == "main":
+            return None
+        return (self.kind, self.name)
+
+
+def _probe_ref_suffix(
+    catalog: pyiceberg.catalog.Catalog,
+    catalog_name: str,
+    identifier: list[str],
+    kind: str,
+    name: str,
+    parent: list[str],
+) -> _RefProbe | None:
+    """The parent's ref a suffixed name can mean, or None if a table has the name."""
+    from polars.io.iceberg._metadata_tables import metadata_table_of
+
+    # A metadata table belongs to its base table.
+    metadata = metadata_table_of(identifier)
+    table_name = identifier if metadata is None else list(metadata[0])
+    try:
+        exists = catalog.table_exists(tuple(table_name))
+    except Exception as error:
+        # E.g. a catalog that rejects a nested namespace rather than report no table.
+        *namespace, base = parent
+        error.add_note(
+            f"to use {kind} '{name}' of table "
+            f"'{_display_name([catalog_name, *parent])}', name it relative to the "
+            f"default namespace ({base}.{kind}_{name}, with the catalog registered "
+            f"with default_namespace '{_display_name(namespace)}'), or read it with "
+            f"FOR VERSION AS OF '{name}'"
+        )
+        raise
+    if exists or not catalog.table_exists(tuple(parent)):
+        return None
+    if metadata is not None:
+        msg = f"metadata tables of a {kind} are not supported: '{name}'"
+        raise SQLInterfaceError(msg)
+    table = catalog.load_table(tuple(parent))
+    ref = table.metadata.refs.get(name)
+    found = None if ref is None else ref.snapshot_ref_type.value
+    return _RefProbe(kind, name, tuple(parent), found, table)
+
+
+def _ref_of_probe(
+    catalog_name: str, identifier: list[str], probe: _RefProbe | None, *, strict: bool
+) -> _CatalogRef | None:
+    """The ref `probe` found, or None; strict, a missing or other kind of ref raises."""
+    from pyiceberg.exceptions import NoSuchTableError
+
+    from polars.exceptions import InvalidOperationError
+
+    if probe is None:
+        return None
+    ref = _CatalogRef(catalog_name, probe.parent, probe.kind, probe.name, probe.table)
+    if probe.found == probe.kind or (probe.kind == "branch" and probe.name == "main"):
+        return ref
+    if not strict:
+        return None
+    if probe.found is None:
+        table = _display_name([catalog_name, *identifier])
+        msg = f"table '{table}' does not exist, nor {ref}"
+        raise NoSuchTableError(msg)
+    table = _display_name([catalog_name, *probe.parent])
+    msg = f"{probe.found} '{probe.name}' of table '{table}' is not a {probe.kind}"
+    raise InvalidOperationError(msg)
+
+
+def _add_ref_suffix_hint(error: Exception, stmt: dict[str, Any]) -> None:
+    """Note on a failed CREATE of `<table>.branch_<name>` that it names no ref."""
+    if (suffix := stmt.get("ref_suffix")) is None:
+        return
+    kind, name, parent = suffix
+    table = _display_name([stmt["catalog"], *parent])
+    error.add_note(
+        f"to make {kind} '{name}' of table '{table}', use ALTER TABLE {table} "
+        f"CREATE {kind.upper()} {name}"
+    )
+
+
+# Statements a ref suffix is refused in, by their kind.
+_REF_STATEMENTS = {
+    "create_table": "CREATE TABLE",
+    "drop_table": "DROP TABLE",
+    "alter_table": "ALTER TABLE",
+    "call": "CALL",
+}
+
+
+# Statements that change the rows of a branch.
+_BRANCH_WRITES = frozenset({"insert", "delete", "update", "merge", "truncate"})
+
+
+def _check_ref_statement(stmt: dict[str, Any], ref: _CatalogRef) -> None:
+    """Refuse a statement on `ref` other than one that writes rows of a branch."""
+    from polars.exceptions import InvalidOperationError
+
+    if stmt["kind"] in _BRANCH_WRITES:
+        if ref.kind == "tag":
+            msg = f"{ref} cannot be written: a tag names one snapshot"
+            raise InvalidOperationError(msg)
+        return
+    if stmt["kind"] == "create_table":
+        msg = f"table '{stmt['name']}' cannot be created: the name refers to {ref}"
+    else:
+        statement = _REF_STATEMENTS.get(stmt["kind"], stmt["kind"])
+        msg = (
+            f"{statement} is not supported on {ref}; a branch supports SELECT, INSERT, "
+            "UPDATE, DELETE, MERGE and TRUNCATE"
+        )
+    raise InvalidOperationError(msg)
+
+
 def _check_not_metadata_table(stmt: dict[str, Any]) -> None:
     """Refuse a statement whose target table names a metadata table (`t$snapshots`)."""
     from polars.exceptions import InvalidOperationError
@@ -1594,6 +1932,7 @@ def _delete_catalog_table(
     stmt: dict[str, Any],
     predicate_of: Callable[[LazyFrame], Expr],
     storage_options: StorageOptionsDict | None,
+    ref: _CatalogRef | None,
 ) -> str:
     """Delete the rows of a `DELETE` from its catalog table, returning the response.
 
@@ -1604,29 +1943,30 @@ def _delete_catalog_table(
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows
-    from polars.io.iceberg.functions import scan_iceberg
 
-    identifier: tuple[str, ...] = tuple(stmt["identifier"])
-    name, table_name = stmt["name"], _display_name(identifier)
-    full_name = _display_name([stmt["catalog"], *identifier])
+    name = stmt["name"]
+    full_name = _display_name([stmt["catalog"], *stmt["identifier"]])
     if stmt["subquery"]:
         raise _condition_error(
             full_name, stmt["condition"], "subquery", statement="DELETE", hint=True
         )
     missing = (
-        f"table '{name}' does not exist: no rows of catalog table '{table_name}' "
-        "could be deleted"
+        f"table '{name}' does not exist: no rows of catalog table "
+        f"'{_display_name(stmt['identifier'])}' could be deleted"
     )
-    table = _load_catalog_table(catalog, identifier, missing)
+    base, identifier = _write_base(catalog, stmt, ref, missing)
+    table, table_name = base.table, _display_name(identifier)
     if table.format_version > 2:
         msg = (
             f"DELETE from an Iceberg v{table.format_version} table is not supported "
             f"yet: catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
-    response = f"DELETE FROM {full_name}"
+    response = (
+        f"DELETE FROM {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
+    )
     # planned against this load, so that the filter binds the same columns
-    predicate = predicate_of(scan_iceberg(table, storage_options=storage_options))
+    predicate = predicate_of(_scan_base(base, storage_options))
     delete_filter = _exact_row_filter(predicate, table, stmt, "DELETE", full_name)
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were deleted: {where}"
@@ -1635,7 +1975,7 @@ def _delete_catalog_table(
     )
     if delete_filter != AlwaysFalse():
         _delete_rows(
-            table,
+            base,
             delete_filter,
             predicate,
             storage_options,
@@ -1650,6 +1990,7 @@ def _update_catalog_table(
     stmt: dict[str, Any],
     plan_of: Callable[[LazyFrame], tuple[Expr, list[tuple[str, Expr]]]],
     storage_options: StorageOptionsDict | None,
+    ref: _CatalogRef | None,
 ) -> str:
     """Update the rows of an `UPDATE` in its catalog table, returning the response.
 
@@ -1667,21 +2008,23 @@ def _update_catalog_table(
         _write_rows,
     )
     from polars.io.iceberg._sink import _ReplaceFiles
-    from polars.io.iceberg.functions import _scan_iceberg_files, scan_iceberg
+    from polars.io.iceberg.functions import _scan_iceberg_files
 
-    identifier: tuple[str, ...] = tuple(stmt["identifier"])
-    name, table_name = stmt["name"], _display_name(identifier)
-    full_name = _display_name([stmt["catalog"], *identifier])
-    response = f"UPDATE {full_name}"
+    name = stmt["name"]
+    full_name = _display_name([stmt["catalog"], *stmt["identifier"]])
     if stmt["subquery"]:
         raise _condition_error(
             full_name, stmt["condition"], "subquery", statement="UPDATE", hint=True
         )
     missing = (
-        f"table '{name}' does not exist: no rows of catalog table '{table_name}' "
-        "could be updated"
+        f"table '{name}' does not exist: no rows of catalog table "
+        f"'{_display_name(stmt['identifier'])}' could be updated"
     )
-    table = _load_catalog_table(catalog, identifier, missing)
+    base, identifier = _write_base(catalog, stmt, ref, missing)
+    table, table_name = base.table, _display_name(identifier)
+    response = (
+        f"UPDATE {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
+    )
     if table.format_version > 2:
         msg = (
             f"UPDATE of an Iceberg v{table.format_version} table is not supported yet: "
@@ -1689,7 +2032,7 @@ def _update_catalog_table(
         )
         raise NotImplementedError(msg)
     # planned against this load: the rows read and the files replaced are its snapshot's
-    scan = scan_iceberg(table, storage_options=storage_options)
+    scan = _scan_base(base, storage_options)
     target = scan.collect_schema()
     for column in stmt["columns"]:
         if column not in target:
@@ -1703,7 +2046,7 @@ def _update_catalog_table(
     refused = f"no rows of table '{name}' were updated: {where}"
     if row_filter == AlwaysFalse():
         return response
-    tasks = _candidate_tasks(table, row_filter)
+    tasks = _candidate_tasks(base, row_filter)
     try:
         # pass 1: the files with a matching row, from the condition's columns
         counts = collect_all(
@@ -1723,11 +2066,12 @@ def _update_catalog_table(
     replace = _ReplaceFiles(
         data_files=[t.file for t in replaced],
         conflict_filter=row_filter,
+        snapshot_id=base.snapshot_id,
         schema_id=table.metadata.current_schema_id,
         spec_id=table.metadata.default_spec_id,
     )
     try:
-        _write_rows(table, rows, "append", storage_options, replace=replace)
+        _write_rows(base, rows, "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
         error.add_note(
             f"rows of table '{name}' may have been updated (commit state unknown): {where}"
@@ -1757,10 +2101,12 @@ def _merge_catalog_table(
     catalog: pyiceberg.catalog.Catalog,
     stmt: dict[str, Any],
     source_of: Callable[
-        [pyiceberg.table.Table], tuple[LazyFrame, list[tuple[str, Expr]]]
+        [pyiceberg.table.Table, tuple[str, ...]],
+        tuple[LazyFrame, list[tuple[str, Expr]]],
     ],
     plan_of: Callable[[LazyFrame, LazyFrame], _MergePlan],
     storage_options: StorageOptionsDict | None,
+    ref: _CatalogRef | None,
 ) -> str:
     """Merge the source rows of a `MERGE` into its catalog table; returns the response.
 
@@ -1778,19 +2124,19 @@ def _merge_catalog_table(
         _write_rows,
     )
     from polars.io.iceberg._sink import _ReplaceFiles
-    from polars.io.iceberg.functions import scan_iceberg
 
-    identifier: tuple[str, ...] = tuple(stmt["identifier"])
-    name, table_name = stmt["name"], _display_name(identifier)
-    full_name = _display_name([stmt["catalog"], *identifier])
-    response = f"MERGE INTO {full_name}"
+    name = stmt["name"]
+    missing = (
+        f"table '{name}' does not exist: no rows of catalog table "
+        f"'{_display_name(stmt['identifier'])}' could be merged"
+    )
+    base, identifier = _write_base(catalog, stmt, ref, missing)
+    table, table_name = base.table, _display_name(identifier)
+    response = (
+        f"MERGE INTO {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
+    )
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were merged: {where}"
-    missing = (
-        f"table '{name}' does not exist: no rows of catalog table '{table_name}' "
-        "could be merged"
-    )
-    table = _load_catalog_table(catalog, identifier, missing)
     if table.format_version > 2:
         msg = (
             f"MERGE into an Iceberg v{table.format_version} table is not yet supported: "
@@ -1798,8 +2144,8 @@ def _merge_catalog_table(
         )
         raise NotImplementedError(msg)
     try:
-        target = scan_iceberg(table, storage_options=storage_options).collect_schema()
-        source_plan, keys = source_of(table)
+        target = _scan_base(base, storage_options).collect_schema()
+        source_plan, keys = source_of(table, identifier)
         # every clause binds and its values convert, before the source is read
         empty = LazyFrame(schema=source_plan.collect_schema())
         _merge_check(
@@ -1815,7 +2161,7 @@ def _merge_catalog_table(
         source = source_plan.collect().with_row_index(_MERGE_SOURCE_ROW)
         row_filter = _merge_key_filter(source, keys, table, target)
         tasks = (
-            [] if row_filter == AlwaysFalse() else _candidate_tasks(table, row_filter)
+            [] if row_filter == AlwaysFalse() else _candidate_tasks(base, row_filter)
         )
 
         # execution A: the files to rewrite and the rows to insert
@@ -1860,6 +2206,7 @@ def _merge_catalog_table(
         replace = _ReplaceFiles(
             data_files=[t.file for t in replaced],
             conflict_filter=row_filter,
+            snapshot_id=base.snapshot_id,
             schema_id=table.metadata.current_schema_id,
             spec_id=table.metadata.default_spec_id,
         )
@@ -1867,7 +2214,7 @@ def _merge_catalog_table(
         error.add_note(refused)
         raise
     try:
-        _write_rows(table, concat(rows), "append", storage_options, replace=replace)
+        _write_rows(base, concat(rows), "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
         error.add_note(
             f"rows of table '{name}' may have been merged (commit state unknown): {where}"
@@ -2724,15 +3071,20 @@ def _fill_created_table(
     storage_options: StorageOptionsDict | None,
     name: str,
 ) -> None:
-    """Append the rows of `lf` to the new, empty `table`, dropping it on failure."""
+    """
+    Append the rows of `lf` to the new, empty `table`, dropping it on failure.
+
+    A commit of another writer meanwhile fails the append, and keeps the table.
+    """
     from pyiceberg.exceptions import CommitStateUnknownException
 
-    from polars.io.iceberg._delete import _write_rows
+    from polars.io.iceberg._delete import _write_rows, _WriteBase
 
     table_name = _display_name(identifier)
     created_location = table.metadata_location
+    base = _WriteBase.of(table, "main")
     try:
-        _write_rows(table, lf, "append", storage_options)
+        _write_rows(base, lf, "append", storage_options, require_empty_table=True)
     except CommitStateUnknownException as error:
         error.add_note(
             f"table '{name}' was created, its rows may be missing: catalog table "
@@ -2755,10 +3107,11 @@ def _fill_created_table(
 def _insert_catalog_table(
     catalog: pyiceberg.catalog.Catalog,
     stmt: dict[str, Any],
-    query_frame: Callable[[str], LazyFrame],
+    query_frame: Callable[[str, tuple[list[str], pyiceberg.table.Table]], LazyFrame],
     storage_options: StorageOptionsDict | None,
+    ref: _CatalogRef | None = None,
 ) -> str:
-    """Write the rows of an `INSERT` to its catalog table, returning the response."""
+    """Write the rows of an `INSERT` to its table or `ref`, returning the response."""
     from pyiceberg.exceptions import CommitStateUnknownException
 
     from polars.datatypes import Null
@@ -2772,17 +3125,20 @@ def _insert_catalog_table(
     from polars.io.iceberg._delete import _write_rows
     from polars.io.iceberg.functions import scan_iceberg
 
-    identifier: tuple[str, ...] = tuple(stmt["identifier"])
-    name, table_name = stmt["name"], _display_name(identifier)
+    name = stmt["name"]
     statement = "INSERT OVERWRITE" if stmt["overwrite"] else "INSERT INTO"
-    response = f"{statement} {_display_name([stmt['catalog'], *identifier])}"
     missing = (
-        f"table '{name}' does not exist: catalog table '{table_name}' could not be "
-        "written"
+        f"table '{name}' does not exist: catalog table "
+        f"'{_display_name(stmt['identifier'])}' could not be written"
     )
-    table = _load_catalog_table(catalog, identifier, missing)
+    base, identifier = _write_base(catalog, stmt, ref, missing)
+    table, table_name = base.table, _display_name(identifier)
+    response = (
+        f"{statement} {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
+    )
 
-    lf = query_frame(stmt["query"])
+    # Reads of the table see the state the write is based on.
+    lf = query_frame(stmt["query"], ([stmt["catalog"], *identifier], table))
     source = lf.collect_schema()
     target = scan_iceberg(table).collect_schema()
     required = {f.name for f in table.schema().fields if f.required}
@@ -2829,7 +3185,7 @@ def _insert_catalog_table(
     rows = lf.select(rounded)
     try:
         _write_rows(
-            table,
+            base,
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,

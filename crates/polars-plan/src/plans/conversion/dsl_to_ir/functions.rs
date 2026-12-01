@@ -1,4 +1,6 @@
 use polars_arrow::legacy::error::PolarsResult;
+#[cfg(feature = "cutqcut")]
+use polars_core::chunked_array::ops::binning;
 use polars_core::utils::{SuperTypeFlags, try_get_supertype, try_get_supertype_with_options};
 use polars_utils::arena::Node;
 use polars_utils::format_pl_smallstr;
@@ -82,6 +84,7 @@ pub(super) fn convert_functions(
                             "arr.to_struct() number of field names provided ({fields_len})
                             does not match width of input ({width})."
                         );
+                        ensure_unique_field_names(&fields)?;
 
                         fields
                     } else {
@@ -241,7 +244,10 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "dtype-array")]
                 L::ToArray(v) => IL::ToArray(v),
                 #[cfg(feature = "list_to_struct")]
-                L::ToStruct(list_to_struct_args) => IL::ToStruct(list_to_struct_args),
+                L::ToStruct(names) => {
+                    ensure_unique_field_names(&names)?;
+                    IL::ToStruct(names)
+                },
                 #[cfg(feature = "dtype-map")]
                 L::ToMap => IL::ToMap,
             })
@@ -1126,7 +1132,7 @@ pub(super) fn convert_functions(
                                         e[0] = ExprIR::new(node, e[0].output_name_inner().clone());
                                     }
 
-                                    input_breaks.cast(&supertype)?
+                                    binning::cast_breaks(&input_breaks, &supertype, right_closed)?
                                 } else {
                                     // Take care to not convert Enum to String.
                                     input_breaks.strict_cast(&input_dtype)?
@@ -1424,6 +1430,19 @@ pub(super) fn convert_functions(
         options,
     };
     Ok((ctx.arena.add(ae_function), output_name))
+}
+
+/// Errors if two of the struct field names in `names` are equal.
+#[cfg(any(
+    feature = "list_to_struct",
+    all(feature = "dtype-array", feature = "array_to_struct")
+))]
+fn ensure_unique_field_names(names: &[PlSmallStr]) -> PolarsResult<()> {
+    let mut seen = PlIndexSet::with_capacity(names.len());
+    for name in names {
+        polars_ensure!(seen.insert(name), duplicate_field = name);
+    }
+    Ok(())
 }
 
 /// Checks the fraction given to `quantile` or `approx_quantile`, and returns its non-null values if

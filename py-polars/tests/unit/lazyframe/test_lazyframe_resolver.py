@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+import re
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -12,14 +13,17 @@ import polars as pl
 from polars._plr import ComputeError
 from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
-from polars.lazyframe.resolver._resolver import ResolvedLazyFrameProps
+from polars.lazyframe.resolver._resolver import (
+    ResolvedLazyFrameProps,
+    _SharedSchemaResolver,
+)
 from polars.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import SchemaDict
+    from polars._typing import EngineType, SchemaDict
     from polars.lazyframe.resolver._resolver import FilterExpr
     from tests.conftest import PlMonkeyPatch
 
@@ -120,6 +124,61 @@ def test_lazyframe_resolver() -> None:
     assert q.collect().item() == 1
 
 
+def test_lazyframe_resolver_optimizes_after_resolving(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    path = tmp_path / "fact.parquet"
+    pl.DataFrame({"k": range(1000), "v": range(1000)}).write_parquet(
+        path, row_group_size=100, statistics="full"
+    )
+    resolver = InMemoryLazyFrameResolver(pl.scan_parquet(path))
+    lf = resolver.lazy()
+    build = pl.LazyFrame({"k": [5, 6], "e": [0, 1]}).filter(pl.col("e") >= 0)
+
+    # The scan only exists after the resolver is called: it still gets the runtime
+    # filter of the join and its pushed down projection.
+    q = lf.join(build, on="k").select("e")
+    plan = q.explain(engine="streaming")
+    assert 'SELECTION: col("k").dynamic_predicate()' in plan
+    assert "PROJECT 1/2 COLUMNS" in plan
+    assert q.collect(engine="streaming").sort("e").to_dict(as_series=False) == {
+        "e": [0, 1]
+    }
+
+    # Common subexpressions are eliminated in the resolved plan.
+    q = lf.with_columns(a=pl.col("k") * 3 + 1, b=pl.col("k") * 3 + 2).select("a", "b")
+    assert "__POLARS_CSER_" in q.explain(engine="streaming")
+    assert q.collect(engine="streaming").head(2).to_dict(as_series=False) == {
+        "a": [1, 4],
+        "b": [2, 5],
+    }
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_file_skipped_predicate_on_pruned_column(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    for part in (1, 2):
+        (tmp_path / f"part={part}").mkdir()
+        pl.DataFrame({"v": [part * 10, part * 10 + 1]}).write_parquet(
+            tmp_path / f"part={part}" / "0.parquet"
+        )
+
+    resolver = InMemoryLazyFrameResolver(
+        pl.scan_parquet(tmp_path, hive_partitioning=True)
+    )
+
+    # The hive filter is fully consumed by skipping files, and the late projection
+    # pushdown then removes the column it references from the scan.
+    q = resolver.lazy().filter(pl.col("part") == 1).select("v")
+    assert_frame_equal(
+        q.collect(engine=engine),
+        pl.DataFrame({"v": [10, 11]}),
+        check_row_order=False,
+    )
+
+
 def test_lazyframe_resolver_uses_ordinary_schema() -> None:
     class Resolver(InMemoryLazyFrameResolver):
         def _schema_for_query(self) -> None:
@@ -130,6 +189,78 @@ def test_lazyframe_resolver_uses_ordinary_schema() -> None:
 
     lf = pl.LazyFrame({"a": [1]})
     assert Resolver(lf).lazy().collect_schema() == lf.collect_schema()
+
+
+def _reused_scan_branches(lf: pl.LazyFrame) -> pl.LazyFrame:
+    return pl.concat([lf.filter(pl.col("a") == i) for i in range(4)])
+
+
+def test_lazyframe_resolver_shared_schema() -> None:
+    class Resolver(_SharedSchemaResolver, InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls: list[str] = []
+
+        def schema(self) -> SchemaDict:
+            self.calls.append("schema")
+            return super().schema()
+
+        def _try_shared_schema(self) -> SchemaDict | None:
+            self.calls.append("shared")
+            return self.lf.collect_schema()
+
+        def _unshared_schema(self) -> SchemaDict:
+            self.calls.append("unshared")
+            return self.lf.collect_schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    assert resolver.calls == ["shared"]
+    assert q.collect().height == 4
+
+
+def test_lazyframe_resolver_shared_schema_declined() -> None:
+    class Resolver(_SharedSchemaResolver, InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls: list[str] = []
+
+        def _try_shared_schema(self) -> SchemaDict | None:
+            self.calls.append("shared")
+            return None
+
+        def _unshared_schema(self) -> SchemaDict:
+            self.calls.append("unshared")
+            return self.lf.collect_schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    # One attempt is shared; each declined visit then fetches its own schema.
+    assert resolver.calls.count("shared") == 1
+    assert resolver.calls.count("unshared") >= 1
+    assert "schema" not in resolver.calls
+
+
+def test_lazyframe_resolver_not_opted_in_schema() -> None:
+    class Resolver(InMemoryLazyFrameResolver):
+        def __init__(self, lf: pl.LazyFrame) -> None:
+            super().__init__(lf)
+            self.calls = 0
+
+        def schema(self) -> SchemaDict:
+            self.calls += 1
+            return super().schema()
+
+    resolver = Resolver(pl.LazyFrame({"a": [0, 1, 2, 3]}))
+    q = _reused_scan_branches(resolver.lazy())
+
+    assert q.collect_schema() == pl.Schema({"a": pl.Int64})
+    # Unchanged: every branch asks for its own schema.
+    assert resolver.calls == 4
 
 
 @pytest.mark.parametrize("n_columns", [1, 2])
@@ -611,3 +742,32 @@ def test_lazyframe_resolver_row_index_then_projection(engine: Any) -> None:
     ]
     for q in queries:
         assert_frame_equal(q(lf).collect(engine=engine), q(df.lazy()).collect())
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_cse_temporary_not_frame_height(engine: Any) -> None:
+    # CSE ran inside the nested optimize of the resolved plan, so the late projection
+    # pushdown took its temporary for a frame-height column and pushed `len()` to the
+    # scan
+    base = pl.LazyFrame({"x": [1, 2, 3, 4, 5]})
+    inner = base.select(pl.col("x").sum() * pl.col("x").sum())
+    nested = InMemoryLazyFrameResolver(inner).lazy()
+
+    for lf in [
+        InMemoryLazyFrameResolver(inner).lazy(),
+        InMemoryLazyFrameResolver(nested).lazy(),  # nested resolver
+    ]:
+        q = lf.select(pl.len())
+        assert q.collect(engine=engine).item() == 1
+        assert lf.collect(engine=engine).item() == 225
+
+
+def test_lazyframe_resolver_cse_applies_once_to_resolved_plan() -> None:
+    base = pl.LazyFrame({"x": [1, 2, 3, 4, 5]})
+    inner = base.select(pl.col("x").sum() * pl.col("x").sum())
+    lf = InMemoryLazyFrameResolver(InMemoryLazyFrameResolver(inner).lazy()).lazy()
+
+    # CSE still applies to the resolved plan, once: one temporary
+    plan = lf.explain()
+    assert len(set(re.findall(r"__POLARS_CSER_\w+", plan))) == 1
+    assert lf.collect().item() == 225

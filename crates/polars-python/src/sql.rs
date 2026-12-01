@@ -1,8 +1,8 @@
 use parking_lot::RwLock;
 use polars::prelude::{PlHashMap, PlSmallStr, Scalar};
 use polars::sql::{
-    CallArg, CatalogAlter, CatalogRefKind, CatalogRefMode, CatalogStatement, QueryParams,
-    SQLContext, VersionSpec, extract_table_identifiers,
+    CallArg, CatalogAlter, CatalogRefKind, CatalogRefMode, CatalogStatement, CatalogTable,
+    QueryParams, SQLContext, VersionSpec, extract_table_identifiers,
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -29,6 +29,29 @@ pub struct PyCatalogRead {
     /// The name to pass the scan of this read back under.
     #[pyo3(get)]
     key: Vec<String>,
+    /// The ref the name means if no table has it: (kind, name, parent).
+    #[pyo3(get)]
+    ref_suffix: Option<(&'static str, String, Vec<String>)>,
+    /// Whether only some spellings of the name may name a ref.
+    #[pyo3(get)]
+    ref_spellings_differ: bool,
+}
+
+/// A ref suffix as (kind, name, parent identifier).
+fn ref_suffix_tuple(table: &CatalogTable) -> Option<(&'static str, String, Vec<String>)> {
+    let suffix = table.ref_suffix.as_ref()?;
+    Some((
+        ref_kind_name(suffix.kind),
+        suffix.name.clone(),
+        suffix.parent.clone(),
+    ))
+}
+
+/// Set the catalog, identifier and ref suffix of a statement's table.
+fn set_table(dict: &Bound<'_, PyDict>, table: CatalogTable) -> PyResult<()> {
+    dict.set_item("ref_suffix", ref_suffix_tuple(&table))?;
+    dict.set_item("catalog", table.catalog)?;
+    dict.set_item("identifier", table.identifier)
 }
 
 fn param_value(ob: &Bound<'_, PyAny>) -> PyResult<Scalar> {
@@ -174,10 +197,12 @@ impl PySQLContext {
                     Some(VersionSpec::Timestamp(us)) => Some(("timestamp", us).into_pyobject(py)?),
                 };
                 Ok(PyCatalogRead {
+                    ref_suffix: ref_suffix_tuple(&read.table),
                     catalog: read.table.catalog,
                     identifier: read.table.identifier,
                     version: version.map(Bound::unbind),
                     key: read.key,
+                    ref_spellings_differ: read.ref_spellings_differ,
                 })
             })
             .collect()
@@ -207,8 +232,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "drop_table")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("if_exists", if_exists)?;
                 dict.set_item("purge", purge)?;
             },
@@ -225,8 +249,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "create_table")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("if_not_exists", if_not_exists)?;
                 dict.set_item("schema", Wrap(schema))?;
                 dict.set_item("query", query)?;
@@ -280,8 +303,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "insert")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("columns", columns)?;
                 dict.set_item("query", query)?;
                 dict.set_item("overwrite", overwrite)?;
@@ -295,8 +317,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "delete")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("condition", condition)?;
                 dict.set_item("subquery", subquery)?;
                 dict.set_item("hint_unsupported_part", hint_unsupported_part)?;
@@ -311,8 +332,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "update")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("columns", columns)?;
                 dict.set_item("condition", condition)?;
                 dict.set_item("subquery", subquery)?;
@@ -321,8 +341,7 @@ impl PySQLContext {
             CatalogStatement::Merge { name, table } => {
                 dict.set_item("kind", "merge")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
             },
             CatalogStatement::Truncate {
                 name,
@@ -331,8 +350,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "truncate")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("if_exists", if_exists)?;
             },
             CatalogStatement::AlterTable {
@@ -343,8 +361,7 @@ impl PySQLContext {
             } => {
                 dict.set_item("kind", "alter_table")?;
                 dict.set_item("name", name)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 dict.set_item("if_exists", if_exists)?;
                 let op = PyDict::new(py);
                 match operation {
@@ -449,8 +466,7 @@ impl PySQLContext {
                 dict.set_item("kind", "call")?;
                 dict.set_item("name", name)?;
                 dict.set_item("procedure", procedure)?;
-                dict.set_item("catalog", table.catalog)?;
-                dict.set_item("identifier", table.identifier)?;
+                set_table(&dict, table)?;
                 let py_args = PyDict::new(py);
                 for (arg, value) in args {
                     match value {
@@ -458,6 +474,8 @@ impl PySQLContext {
                         CallArg::Int(i) => py_args.set_item(arg, i)?,
                         CallArg::Bool(b) => py_args.set_item(arg, b)?,
                         CallArg::Array(values) => py_args.set_item(arg, values)?,
+                        CallArg::IntArray(values) => py_args.set_item(arg, values)?,
+                        CallArg::Timestamp(us) => py_args.set_item(arg, us)?,
                         CallArg::Map(pairs) => {
                             let map = PyDict::new(py);
                             for (k, v) in pairs {

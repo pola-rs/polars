@@ -858,6 +858,7 @@ class PyLazyFrame:
         include_file_paths: str | None,
         cloud_options: dict[str, Any] | None,
         credential_provider: Any | None,
+        extra_columns: Literal["ignore", "raise"] | None,
     ) -> PyLazyFrame: ...
     @staticmethod
     def new_from_csv(
@@ -2804,6 +2805,10 @@ class PyCatalogRead:
     def version(self) -> tuple[str, int | str] | None: ...
     @property
     def key(self) -> pylist[str]: ...
+    @property
+    def ref_suffix(self) -> tuple[str, str, pylist[str]] | None: ...
+    @property
+    def ref_spellings_differ(self) -> bool: ...
 
 class PySQLContext:
     @staticmethod

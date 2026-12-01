@@ -104,20 +104,27 @@ their data by the new order. A field without ``NULLS FIRST`` or ``NULLS LAST`` t
 state the null order in statements that other engines also run. An older sort order with the
 same fields is used again.
 
-A tag or branch is read with ``FOR VERSION AS OF '<name>'`` (see :ref:`time travel
-<time_travel>`), and the ``$refs`` table lists them with their snapshots. Writes go to the
-``main`` branch: writing to another branch is not supported yet. Names are identifiers and
-keep their case. A name that starts with a digit or has characters other than letters,
-digits and ``_`` needs double quotes. ``CREATE`` fails if the name is taken by a tag or
-branch, unless with ``IF NOT EXISTS``. ``REPLACE`` and ``DROP`` fail if the name is a ref of
-the other kind. ``REPLACE`` keeps the retention the statement does not set. To change only
-the retention, give the ref's own snapshot with ``AS OF VERSION``. The ``main`` branch
-cannot be replaced or dropped, and no tag can take its name.
-``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``.
-``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``), how
-long it keeps them (``<n> <unit>``), or both, in that order. Both only store the setting:
-snapshots are expired by the engine that does it. A table without snapshots has none to
-tag or branch.
+Tag and branch names are identifiers and keep their case. Quote a name that starts with a
+digit or has characters other than letters, digits and ``_``.
+
+* ``CREATE`` fails if a tag or branch has the name, unless with ``IF NOT EXISTS``.
+* ``REPLACE`` and ``DROP`` fail if the name is a ref of the other kind.
+* ``REPLACE`` keeps the retention the statement does not set. To change only the retention,
+  give the ref's own snapshot with ``AS OF VERSION``.
+* The ``main`` branch cannot be replaced or dropped, and no tag can take its name.
+* ``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``, counted
+  from its snapshot's time. A ref on an older snapshot can go at the next expiry.
+* ``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``),
+  for how long (``<n> <unit>``), or both, in that order.
+
+Retention is only stored: ``CALL expire_snapshots``, or another engine, expires the
+snapshots. A table without snapshots has nothing to tag or branch.
+
+Read a tag or branch with ``FOR VERSION AS OF '<name>'`` or as ``<table>.tag_<name>`` /
+``<table>.branch_<name>`` (see :ref:`time travel <time_travel>`). The ``$refs`` table lists
+them with their snapshots. ``INSERT``, ``UPDATE``, ``DELETE``, ``MERGE`` and ``TRUNCATE`` on
+``<table>.branch_<name>`` change that branch only. Without the suffix, they change the
+``main`` branch. A tag cannot be written.
 
 Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY`` and
 ``SET SORTED BY`` also take fields of struct columns (``s.f``), as
@@ -153,8 +160,8 @@ Run a procedure on a table of a catalog attached with
 
 * Without ``<catalog>``, the default catalog is used.
 * Arguments are given in order, or by name as ``name => value``.
-* Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``
-  or ``array('a', 'b')``.
+* Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``,
+  ``array('a', 'b')`` or ``array(1, 2)``.
 * The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'``, or
   ``'t'`` in the catalog's default namespace. It may start with the catalog's name.
 
@@ -223,6 +230,66 @@ catalog's credentials then may not reach them. Iceberg v3 tables are not support
     CALL lake.system.add_files(
         table => 'sales.orders',
         source_table => 'parquet.`s3://bucket/hive/orders`'
+    )
+
+**expire_snapshots**
+
+Removes old snapshots in one commit, then deletes the files that only they referenced:
+data and delete files, manifests, manifest lists and statistics files. Time travel to a
+removed snapshot fails afterwards.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 60
+
+   * - Argument
+     - Description
+   * - ``table``
+     - The table. Required.
+   * - ``older_than``
+     - Snapshots older than this go, unless a ref keeps them. A timestamp, as in
+       ``FOR TIMESTAMP AS OF``: without an offset, UTC. Default: now minus
+       ``history.expire.max-snapshot-age-ms`` (default 5 days).
+   * - ``retain_last``
+     - The number of a branch's newest snapshots it keeps whatever their age, at least 1.
+       Default: ``history.expire.min-snapshots-to-keep`` (default 1).
+   * - ``max_concurrent_deletes``
+     - Accepted. Has no effect.
+   * - ``stream_results``
+     - Accepted. Has no effect.
+   * - ``snapshot_ids``
+     - Snapshots to remove as well, whatever their age, such as ``array(5781943012)``.
+       The snapshot of a kept branch or tag cannot be removed.
+   * - ``clean_expired_metadata``
+     - ``true`` is not supported yet.
+
+A branch's or tag's own retention (``RETAIN``, ``WITH SNAPSHOT RETENTION``) overrides
+``older_than`` and ``retain_last``. A branch or tag older than its ``RETAIN`` (or
+``history.expire.max-ref-age-ms``) is removed, never ``main``. Otherwise a tag keeps its
+snapshot. Snapshots
+that no branch or tag reaches are kept while newer than ``older_than``. A table with
+``gc.enabled`` set to false is refused. If another writer moves a branch or tag meanwhile,
+the snapshots are chosen again. A branch or tag created meanwhile on a snapshot being
+removed can be lost, and a file added again meanwhile (``add_files``) can be deleted: do
+neither while snapshots expire. Keep ``older_than`` before the start of any read or write
+still running on the table: those may still use the snapshots it removes.
+
+It returns ``deleted_data_files_count``, ``deleted_position_delete_files_count``,
+``deleted_equality_delete_files_count``, ``deleted_manifest_files_count``,
+``deleted_manifest_lists_count`` and ``deleted_statistics_files_count``. Files are deleted
+after the commit, best effort: a file that cannot be deleted is left in place, with a
+warning.
+
+**Example:**
+
+.. code-block:: sql
+
+    -- Remove the snapshots of `sales.orders` older than November, keeping at least the
+    -- ten newest of each branch, and delete the files only they used.
+    CALL lake.system.expire_snapshots(
+      table => 'sales.orders',
+      older_than => TIMESTAMP '2026-11-01 00:00:00',
+      retain_last => 10
     )
 
 **rewrite_data_files**
@@ -548,7 +615,7 @@ the ``DELETE``, as in Postgres.
 
 On a table of an attached catalog, it deletes the matching rows in one commit, as one
 snapshot. It returns the statement, not the remaining rows. Rows where the condition is NULL
-are kept.
+are kept. On ``<table>.branch_<name>``, it deletes from that branch only.
 
 The condition compares columns with constants (``=``, ``<>``, ``<``, ``<=``, ``>``, ``>=``,
 ``IN``, ``BETWEEN``, ``IS [NOT] NULL``, ``LIKE 'prefix%'``), combined with ``AND``, ``OR``
@@ -675,7 +742,8 @@ the optional ``IF EXISTS`` clause is given.
 
 EXPLAIN
 -------
-Returns the Polars execution plan for a given SQL query.
+Returns the Polars execution plan for a given SQL query, as optimized for the streaming engine,
+which runs queries by default.
 
 **Example:**
 
@@ -712,6 +780,10 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
 ``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
 ``write.delete.isolation-level`` is ``snapshot``.
 
+``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
+``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
+does not change. A table named ``branch_<name>`` comes first.
+
 **Example:**
 
 .. code-block:: sql
@@ -719,6 +791,7 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
 
 .. _merge:
 
@@ -731,7 +804,7 @@ with source rows. Each target row with a matching source row takes the first
 ``DO NOTHING``. Each source row that matches no target row takes the first
 ``WHEN NOT MATCHED`` clause whose condition holds: ``INSERT`` or ``DO NOTHING``. Those
 clauses see the source columns only. A row with no applicable clause is left as it is. It
-returns the statement.
+returns the statement. ``MERGE INTO <table>.branch_<name>`` changes that branch only.
 
 The source can be a catalog table, the target itself, a registered frame, a subquery
 (with an alias), ``VALUES`` with column names or a table function. It is read once, so
@@ -869,7 +942,8 @@ table that does not exist raises an error unless the optional ``IF EXISTS``
 clause is given, in which case the statement is a no-op.
 
 On a catalog table, it commits once and writes no data files. Like ``INSERT OVERWRITE``,
-it fails if another writer added rows.
+it fails if another writer added rows. On ``<table>.branch_<name>``, it empties that branch
+only, and ``IF EXISTS`` applies to the table: a missing branch fails.
 
 **Example:**
 
@@ -898,7 +972,8 @@ result: a value that does not fit shows when the table is read, on each read unt
 is registered again.
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it updates the
-rows in one commit, and returns the statement. The condition has the same limits as in
+rows in one commit, and returns the statement. On ``<table>.branch_<name>``, it updates that
+branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
