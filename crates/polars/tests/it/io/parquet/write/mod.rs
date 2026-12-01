@@ -563,3 +563,101 @@ fn test_frame_sorted_flags_only_for_ordered_types() {
     // Only `a`: the 128-bit integers are written as bytes, which Parquet orders as unsigned.
     assert_eq!(sorting, [0]);
 }
+
+mod footer_sortedness {
+    use polars::io::parquet::sortedness::footer_sortedness;
+    use polars_parquet::write::SortingKey;
+
+    use super::*;
+
+    fn sorted_names(md: &polars_parquet::parquet::metadata::FileMetadata) -> Vec<String> {
+        footer_sortedness(md)
+            .map(|s| s.sorted.into_iter().map(|c| c.column).collect())
+            .unwrap_or_default()
+    }
+
+    /// `a` is sorted over two row groups and `d` is constant.
+    fn polars_file() -> PolarsResult<polars_parquet::parquet::metadata::FileMetadata> {
+        let mut df = df!(
+            "a" => [1, 2, 3, 4, 5, 6],
+            "b" => [2, 1, 3, 4, 6, 5],
+            "d" => [7, 7, 7, 7, 7, 7],
+        )?;
+        let md = write_with_sorting(&mut df, 3, |b| b)?;
+        assert_eq!(md.row_groups.len(), 2);
+        Ok(md)
+    }
+
+    #[test]
+    fn test_polars_entry_gives_order_and_constants() -> PolarsResult<()> {
+        let facts = footer_sortedness(&polars_file()?).unwrap();
+        assert_eq!(facts.sorted.len(), 1);
+        assert_eq!(facts.sorted[0].column, "a");
+        assert_eq!(facts.constant, ["d"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_entry_of_a_file_not_written_by_polars_or_of_other_rows_is_ignored() -> PolarsResult<()>
+    {
+        // Another writer: only `sorting_columns` and the statistics are left, which give `a`
+        // but not the constants of the entry.
+        let mut md = polars_file()?;
+        md.created_by = Some("parquet-cpp-arrow version 1".to_string());
+        let facts = footer_sortedness(&md).unwrap();
+        assert!(facts.constant.is_empty());
+        assert_eq!(sorted_names(&md), ["a"]);
+
+        // The entry is of another file: the row count differs.
+        let mut md = polars_file()?;
+        md.num_rows += 1;
+        assert!(footer_sortedness(&md).unwrap().constant.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_overlapping_row_groups_give_no_order() -> PolarsResult<()> {
+        // The plan says `a` is sorted, the row groups overlap: `sorting_columns` are written for
+        // each row group, the statistics contradict them. Without the entry nothing is left.
+        let mut df = df!("a" => [1, 2, 3, 2, 3, 4])?;
+        let mut md = write_with_sorting(&mut df, 3, |b| {
+            let fields = b.parquet_schema_fields();
+            b.with_sorting(
+                &fields,
+                false,
+                vec![SortingKey {
+                    column: 0,
+                    descending: false,
+                    nulls_last: Some(true),
+                }],
+                vec![],
+            )
+        })?;
+        assert!(
+            md.row_groups
+                .iter()
+                .all(|rg| rg.sorting_columns().is_some())
+        );
+        md.key_value_metadata = None;
+        assert!(footer_sortedness(&md).is_none());
+
+        // The same row groups in order are sorted.
+        let mut df = df!("a" => [1, 2, 3, 3, 4, 5])?;
+        let mut md = write_with_sorting(&mut df, 3, |b| {
+            let fields = b.parquet_schema_fields();
+            b.with_sorting(
+                &fields,
+                false,
+                vec![SortingKey {
+                    column: 0,
+                    descending: false,
+                    nulls_last: Some(true),
+                }],
+                vec![],
+            )
+        })?;
+        md.key_value_metadata = None;
+        assert_eq!(sorted_names(&md), ["a"]);
+        Ok(())
+    }
+}
