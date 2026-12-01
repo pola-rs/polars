@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use polars_defs::join::MaintainOrderJoin;
 use polars_plan::plans::{FactPath, IRPlanSorted, IRSorted, OrderKind, is_sorted};
 
 use super::*;
@@ -359,4 +360,154 @@ fn test_group_by_on_keys_that_are_not_parted_or_all_constant_is_refused() {
         ),
         Some(FactPath::SortedGroupBy)
     );
+}
+
+fn distinct_paths(plan: &IRPlan) -> Vec<Option<FactPath>> {
+    let sortedness =
+        IRPlanSorted::resolve_all(&[plan.lp_top], &plan.lp_arena, &plan.expr_arena, false);
+    plan.lp_arena
+        .iter(plan.lp_top)
+        .filter(|(_, ir)| matches!(ir, IR::Distinct { .. }))
+        .map(|(_, ir)| FactPath::select(ir, &plan.lp_arena, &plan.expr_arena, &sortedness))
+        .collect()
+}
+
+fn left_join_keeping_order(lf: LazyFrame) -> LazyFrame {
+    let right = df!("a" => [1, 2, 3], "r" => [10, 20, 30]).unwrap().lazy();
+    lf.join_builder()
+        .with(right)
+        .left_on([col("a")])
+        .right_on([col("a")])
+        .how(JoinType::Left)
+        .maintain_order(MaintainOrderJoin::Left)
+        .finish()
+        .unwrap()
+}
+
+fn join_flags(plan: &IRPlan) -> Vec<MaintainOrderJoin> {
+    plan.lp_arena
+        .iter(plan.lp_top)
+        .filter_map(|(_, ir)| match ir {
+            IR::Join { options, .. } => Some(options.args.maintain_order),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_fact_path_does_not_keep_the_order_of_a_join() {
+    // The unique would use the order of the scan, but only through a join that keeps its left
+    // order for nothing else: keeping that order costs more than the parted unique saves.
+    let file = sorted_file("joinpin");
+    let plan = unique_a(left_join_keeping_order(file.scan()))
+        .to_alp_optimized()
+        .unwrap();
+    assert_eq!(distinct_paths(&plan), vec![None]);
+    assert_eq!(join_flags(&plan), vec![MaintainOrderJoin::None]);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_fact_path_does_not_keep_the_order_of_a_distinct() {
+    let file = sorted_file("distinctpin");
+    let inner = file.scan().unique_stable(
+        Some(Selector::ByName {
+            names: ["a".into(), "b".into()].into(),
+            strict: true,
+        }),
+        UniqueKeepStrategy::Any,
+    );
+    let plan = unique_a(inner).to_alp_optimized().unwrap();
+    assert_eq!(distinct_paths(&plan), vec![None, None]);
+    assert!(plan.lp_arena.iter(plan.lp_top).all(|(_, ir)| !matches!(
+        ir,
+        IR::Distinct { options, .. } if options.maintain_order
+    )));
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_fact_path_through_a_filter_pins_the_scan() {
+    let file = sorted_file("filterpin");
+    let plan = unique_a(file.scan().filter(col("b").gt(lit(1))))
+        .to_alp_optimized()
+        .unwrap();
+    assert_eq!(distinct_paths(&plan), vec![Some(FactPath::PartedUnique)]);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
+}
+
+#[test]
+fn test_fact_path_uses_a_join_order_kept_for_another_consumer() {
+    // The order of the join is observed by a `cum_sum` in the other branch of the shared join:
+    // it is kept whatever the unique does, so the fact holds and the unique takes its path.
+    let file = sorted_file("joinobserved");
+    let j = left_join_keeping_order(file.scan());
+    let observed = j.clone().select([col("b").cum_sum(false).alias("a")]);
+    let q = concat(
+        [unique_a(j).select([col("a")]), observed],
+        UnionArgs::default(),
+    )
+    .unwrap();
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(distinct_paths(&plan), vec![Some(FactPath::PartedUnique)]);
+    // The shared join is reached from both branches.
+    assert!(
+        join_flags(&plan)
+            .iter()
+            .all(|f| *f == MaintainOrderJoin::Left)
+    );
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
+}
+
+fn group_by_paths(plan: &IRPlan) -> Vec<Option<FactPath>> {
+    let sortedness =
+        IRPlanSorted::resolve_all(&[plan.lp_top], &plan.lp_arena, &plan.expr_arena, false);
+    plan.lp_arena
+        .iter(plan.lp_top)
+        .filter(|(_, ir)| matches!(ir, IR::GroupBy { .. }))
+        .map(|(_, ir)| FactPath::select(ir, &plan.lp_arena, &plan.expr_arena, &sortedness))
+        .collect()
+}
+
+#[test]
+fn test_sorted_group_by_does_not_keep_the_order_of_a_join() {
+    let file = sorted_file("groupby-joinpin");
+    let q = left_join_keeping_order(file.scan())
+        .group_by([col("a")])
+        .agg([col("b").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_paths(&plan), vec![None]);
+    assert_eq!(join_flags(&plan), vec![MaintainOrderJoin::None]);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_sorted_group_by_does_not_keep_the_order_of_a_group_by() {
+    let file = sorted_file("groupby-gbpin");
+    let q = file
+        .scan()
+        .group_by_stable([col("a"), col("b")])
+        .agg([col("c").sum()])
+        .group_by([col("a")])
+        .agg([col("c").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert!(
+        plan.lp_arena
+            .iter(plan.lp_top)
+            .all(|(_, ir)| !matches!(ir, IR::GroupBy { maintain_order, .. } if *maintain_order))
+    );
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_sorted_group_by_through_a_filter_pins_the_scan() {
+    let file = sorted_file("groupby-filterpin");
+    let q = file
+        .scan()
+        .filter(col("b").gt(lit(1)))
+        .group_by([col("a")])
+        .agg([col("c").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_paths(&plan), vec![Some(FactPath::SortedGroupBy)]);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
 }

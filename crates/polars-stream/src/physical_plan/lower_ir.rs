@@ -1881,7 +1881,7 @@ fn lower_ir_inner(
                 .collect_vec();
 
             // Parted unique node (equal keys are contiguous), the fastest strategy. The order
-            // pass pins the input order for the same choice (`FactPath::select`).
+            // pass turns on the scans' order for the same choice (`FactPath::select`).
             let uses_parted_unique =
                 FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
                     == Some(FactPath::PartedUnique);

@@ -62,13 +62,14 @@ impl IRPlanSorted {
 
     /// Resolve the facts of every node below any of the `roots`.
     ///
-    /// With `assume_scans_reorder`, every scan is taken to read out of order, whatever its
-    /// `maintain_order` says: the facts that remain don't depend on a scan's order.
+    /// With `assume_scans_ordered`, every scan is taken to read in order, whatever its
+    /// `maintain_order` says: the facts that are there with it and not without depend on a scan's
+    /// order.
     pub fn resolve_all(
         roots: &[Node],
         ir_arena: &Arena<IR>,
         expr_arena: &Arena<AExpr>,
-        assume_scans_reorder: bool,
+        assume_scans_ordered: bool,
     ) -> Self {
         let mut seen = PlIndexSet::default();
         let mut sortedness = PlIndexMap::default();
@@ -84,7 +85,7 @@ impl IRPlanSorted {
                 &mut cache_proxy,
                 &mut names_set_scratch,
                 true,
-                assume_scans_reorder,
+                assume_scans_ordered,
             );
         }
         Self(sortedness)
@@ -714,9 +715,9 @@ impl FactPath {
     ///
     /// The one place that decides it: streaming lowering calls it with the facts after the order
     /// pass (so a fact on an unordered edge has already been dropped), and the order pass calls it
-    /// with the facts before the pass to pin the input's order for a node that will use them
-    /// (the way a key hint pins it for a join). The choice must not depend on anything else, or
-    /// the two would disagree.
+    /// after its propagation, with the scans taken as ordered, to turn on the order of the scans
+    /// of a node that will use them. The choice must not depend on anything else, or the two would
+    /// disagree.
     pub fn select(
         ir: &IR,
         ir_arena: &Arena<IR>,
@@ -866,7 +867,7 @@ fn is_sorted_rec(
     cache_proxy: &mut PlIndexMap<UniqueId, Option<IRSorted>>,
     names_set_scratch: &mut ScratchIndexSet<PlSmallStr>,
     create_full_map: bool,
-    assume_scans_reorder: bool,
+    assume_scans_ordered: bool,
 ) -> Option<IRSorted> {
     if let Some(s) = sortedness.get(&root) {
         return Some(s.clone());
@@ -886,7 +887,7 @@ fn is_sorted_rec(
                 cache_proxy,
                 names_set_scratch,
                 create_full_map,
-                assume_scans_reorder,
+                assume_scans_ordered,
             )
         }};
     }
@@ -935,7 +936,7 @@ fn is_sorted_rec(
             output_schema.as_ref(),
             scan_type,
             unified_scan_args,
-            *maintain_order && !assume_scans_reorder,
+            *maintain_order || assume_scans_ordered,
         ),
         IR::DataFrameScan {
             df, output_schema, ..
