@@ -11198,6 +11198,49 @@ def test_scan_iceberg_pruned_metadata_without_field_ids(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("extra_columns", "expected"),
+    [("raise", [[(0, 2)]]), ("ignore", [[(0, 1)]])],
+)
+def test_scan_parquet_pruned_metadata_mapped_extra_columns(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    extra_columns: Literal["raise", "ignore"],
+    expected: list[list[tuple[int, int]]],
+) -> None:
+    # extra_columns='raise' must still see `a`, which is not in the mapping.
+    def field(name: str, id: int) -> pa.Field:
+        return pa.field(name, pa.int64(), metadata={"PARQUET:field_id": str(id)})
+
+    path = tmp_path / "x.parquet"
+    pq.write_table(
+        pa.table(
+            {"a": [1], "b": [2]}, schema=pa.schema([field("a", 1), field("b", 2)])
+        ),
+        path,
+    )
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    lf = pl.scan_parquet(
+        path,
+        _column_mapping=(
+            "iceberg-column-mapping",
+            pa.schema([field("b", 2), field("c", 3)]),
+        ),
+        extra_columns=extra_columns,
+        missing_columns="insert",
+    ).select("b")
+
+    assert lf._ldf._retained_parquet_metadata_columns() == expected
+    if extra_columns == "raise":
+        with pytest.raises(pl.exceptions.SchemaError, match="extra column"):
+            lf.collect()
+    else:
+        assert_frame_equal(lf.collect(), pl.DataFrame({"b": [2]}))
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_name_mapping_projections(tmp_path: Path) -> None:
     # Projections that leave out (nested) columns of files without field IDs, or
     # project no column of the file at all.
