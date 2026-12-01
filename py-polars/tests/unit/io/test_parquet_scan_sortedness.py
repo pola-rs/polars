@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyarrow.parquet as pq
 import pytest
@@ -13,6 +13,8 @@ from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from tests.conftest import PlMonkeyPatch
 
 KEY = b"polars:sortedness"
 
@@ -278,3 +280,64 @@ def test_stable_unique_keeps_the_order(tmp_path: Path, sorted_df: pl.DataFrame) 
         pl.read_parquet(path).unique(["k"], keep="first", maintain_order=True),
     )
 
+
+
+def reader_maintain_order(
+    lf: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> set[str]:
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        capfd.readouterr()
+        lf.collect(engine="streaming")
+        capture = capfd.readouterr().err
+    lines = [
+        x
+        for x in capture.splitlines()
+        if x.startswith("[ParquetFileReader]") and "maintain_order:" in x
+    ]
+    assert lines
+    return {x.split("maintain_order:")[1].split()[0].strip(",") for x in lines}
+
+
+def test_scan_order_is_pinned_only_for_a_consumer_of_its_facts(
+    tmp_path: Path,
+    sorted_df: pl.DataFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    sorted_path = tmp_path / "sorted.parquet"
+    sorted_df.sort("k").write_parquet(sorted_path, row_group_size=3)
+    unsorted_path = tmp_path / "unsorted.parquet"
+    # Flags of the frame are stated too: a frame of lists has none.
+    pl.DataFrame(sorted_df.sort("k").to_dict(as_series=False)).write_parquet(
+        unsorted_path, row_group_size=3, detect_sorting=False
+    )
+
+    def order(path: Path, query: Any) -> set[str]:
+        return reader_maintain_order(query(pl.scan_parquet(path)), plmonkeypatch, capfd)
+
+    def unique(lf: pl.LazyFrame) -> pl.LazyFrame:
+        return lf.unique("k", keep="any", maintain_order=False)
+
+    def other_keys(lf: pl.LazyFrame) -> pl.LazyFrame:
+        return lf.unique("v", keep="any", maintain_order=False)
+
+    def group_by(lf: pl.LazyFrame) -> pl.LazyFrame:
+        return lf.group_by("k").agg(pl.col("v").sum())
+
+    # The facts are used: the scan keeps its order.
+    assert order(sorted_path, unique) == {"true"}
+    # Nothing to use, or nothing that uses it: the scan may read out of order.
+    assert order(unsorted_path, unique) == {"false"}
+    assert order(sorted_path, other_keys) == {"false"}
+    assert order(sorted_path, group_by) == {"false"}
+    # The result is ordered.
+    assert order(sorted_path, lambda lf: lf) == {"true"}
+
+
+def test_sort_of_a_sorted_scan_is_removed(tmp_path: Path, sorted_df: pl.DataFrame) -> None:
+    path = tmp_path / "f.parquet"
+    sorted_df.sort("k").write_parquet(path, row_group_size=3)
+    lf = pl.scan_parquet(path).sort("k")
+    assert "SORT BY" not in lf.explain()
+    assert_frame_equal(lf.collect(engine="streaming"), pl.read_parquet(path).sort("k"))

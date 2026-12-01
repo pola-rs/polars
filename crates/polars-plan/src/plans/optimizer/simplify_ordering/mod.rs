@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use ir_graph::{IRNodeEdgeKeys, build_ir_traversal_graph, unpack_edges_mut};
 use polars_core::frame::UniqueKeepStrategy;
-use polars_core::prelude::{PlHashSet, PlIndexMap};
-use polars_utils::aliases::InitHashMaps;
+use polars_core::prelude::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::scratch_vec::ScratchVec;
 use slotmap::{SlotMap, new_key_type};
@@ -125,29 +124,41 @@ struct SimplifyIRNodeOrder<'a> {
     eos_revisit_cache: &'a mut PlIndexMap<Node, ObservableOrders>,
     ae_nodes_scratch: &'a mut ScratchVec<Node>,
     /// Nodes whose input order a fact path needs: their input edge is pinned ordered.
-    fact_path_nodes: &'a PlHashSet<Node>,
+    fact_path_nodes: &'a PlIndexSet<Node>,
 }
 
-/// The nodes that will use a fact about the order of their input, given the facts as they are
-/// before the order pass (every scan still keeps its order).
+/// The nodes that will use a fact that a scan gives, given the facts as they are before the order
+/// pass (every scan still keeps its order).
+///
+/// Only a fact that depends on a scan's order calls for pinning the order: one from a sort, a
+/// group_by output or a frame is there, or isn't, whatever the order pass does with the edge, and
+/// pinning would only keep a sort or an ordered group_by that the node doesn't need.
 fn nodes_with_fact_path(
     roots: &[Node],
     nodes: &[Node],
     ir_arena: &Arena<IR>,
     expr_arena: &Arena<AExpr>,
-) -> PlHashSet<Node> {
-    // Only resolve the facts of the plan if a node could use them.
+) -> PlIndexSet<Node> {
+    // Only resolve the facts of the plan if a node could use them, and a scan could give them.
     if !nodes
         .iter()
         .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. }))
+        || !nodes
+            .iter()
+            .any(|n| matches!(ir_arena.get(*n), IR::Scan { .. }))
     {
-        return PlHashSet::default();
+        return PlIndexSet::default();
     }
-    let sortedness = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena);
+    let with_scan_order = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena, false);
+    let without_scan_order = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena, true);
     nodes
         .iter()
         .copied()
-        .filter(|n| FactPath::select(ir_arena.get(*n), ir_arena, &sortedness).is_some())
+        .filter(|&n| {
+            let ir = ir_arena.get(n);
+            FactPath::select(ir, ir_arena, &with_scan_order).is_some()
+                && FactPath::select(ir, ir_arena, &without_scan_order).is_none()
+        })
         .collect()
 }
 

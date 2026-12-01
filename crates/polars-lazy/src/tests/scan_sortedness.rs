@@ -194,3 +194,32 @@ fn test_group_by_on_a_sorted_scan_does_not_pin_the_order() {
     let plan = q.to_alp_optimized().unwrap();
     assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
 }
+
+#[test]
+fn test_unique_does_not_pin_what_gives_its_facts_without_the_scan_order() {
+    // A sort, a group_by output: their facts don't depend on a scan's order, so the unordered
+    // consumer still lets the order pass drop the sort and the group_by's order.
+    let q = df!("a" => [3, 1, 2, 1], "b" => [1, 2, 3, 4])
+        .unwrap()
+        .lazy()
+        .sort(["a"], Default::default());
+    let plan = unique_a(q).to_alp_optimized().unwrap();
+    assert!(
+        !plan
+            .lp_arena
+            .iter(plan.lp_top)
+            .any(|(_, ir)| matches!(ir, IR::Sort { .. }))
+    );
+
+    let q = df!("a" => [3, 1, 2, 1], "b" => [1, 2, 3, 4])
+        .unwrap()
+        .lazy()
+        .group_by_stable([col("a")])
+        .agg([col("b").sum()]);
+    let plan = unique_a(q).to_alp_optimized().unwrap();
+    assert!(
+        plan.lp_arena
+            .iter(plan.lp_top)
+            .any(|(_, ir)| matches!(ir, IR::GroupBy { maintain_order, .. } if !*maintain_order))
+    );
+}

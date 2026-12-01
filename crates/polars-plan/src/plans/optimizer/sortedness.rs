@@ -55,12 +55,21 @@ impl IRPlanSorted {
             &mut cache_proxy,
             &mut names_set_scratch,
             true,
+            false,
         );
         Self(sortedness)
     }
 
     /// Resolve the facts of every node below any of the `roots`.
-    pub fn resolve_all(roots: &[Node], ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) -> Self {
+    ///
+    /// With `assume_scans_reorder`, every scan is taken to read out of order, whatever its
+    /// `maintain_order` says: the facts that remain don't depend on a scan's order.
+    pub fn resolve_all(
+        roots: &[Node],
+        ir_arena: &Arena<IR>,
+        expr_arena: &Arena<AExpr>,
+        assume_scans_reorder: bool,
+    ) -> Self {
         let mut seen = PlIndexSet::default();
         let mut sortedness = PlIndexMap::default();
         let mut cache_proxy = PlIndexMap::default();
@@ -75,6 +84,7 @@ impl IRPlanSorted {
                 &mut cache_proxy,
                 &mut names_set_scratch,
                 true,
+                assume_scans_reorder,
             );
         }
         Self(sortedness)
@@ -712,6 +722,7 @@ pub fn is_sorted(root: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
         &mut cache_proxy,
         &mut names_set_scratch,
         false,
+        false,
     )
 }
 
@@ -726,6 +737,7 @@ fn is_sorted_rec(
     cache_proxy: &mut PlIndexMap<UniqueId, Option<IRSorted>>,
     names_set_scratch: &mut ScratchIndexSet<PlSmallStr>,
     create_full_map: bool,
+    assume_scans_reorder: bool,
 ) -> Option<IRSorted> {
     if let Some(s) = sortedness.get(&root) {
         return Some(s.clone());
@@ -745,6 +757,7 @@ fn is_sorted_rec(
                 cache_proxy,
                 names_set_scratch,
                 create_full_map,
+                assume_scans_reorder,
             )
         }};
     }
@@ -793,7 +806,7 @@ fn is_sorted_rec(
             output_schema.as_ref(),
             scan_type,
             unified_scan_args,
-            *maintain_order,
+            *maintain_order && !assume_scans_reorder,
         ),
         IR::DataFrameScan {
             df, output_schema, ..
