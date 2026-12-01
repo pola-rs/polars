@@ -90,6 +90,16 @@ impl TimestampPartitions {
         }
     }
 }
+/// The version of a delta-rs Python writer (`engineInfo` of `delta-rs:py-<version>`) that
+/// writes zoned timestamp partition values as naive UTC text: 1.2.0 up to, not including,
+/// 1.7.0, which adds a `Z` suffix.
+fn naive_utc_delta_rs_version(engine: &str) -> Option<&str> {
+    let version = engine.strip_prefix("delta-rs:py-")?;
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor, _patch) = (parts.next()??, parts.next()??, parts.next()??);
+    (parts.next().is_none() && (1, 2) <= (major, minor) && (major, minor) < (1, 7))
+        .then_some(version)
+}
 impl Commit {
     pub fn timestamp_partitions(&mut self, version: i64) -> TimestampPartitions {
         let [info] = self.commit_info.as_mut_slice() else {
@@ -105,16 +115,20 @@ impl Commit {
             return TimestampPartitions::PolarsSink(uuid);
         }
         if info.operation.as_deref() == Some("WRITE")
-            && info.engine.as_deref() == Some("delta-rs:py-1.6.6")
+            && let Some(writer) = info.engine.as_deref().and_then(naive_utc_delta_rs_version)
         {
             if info.partition_utc {
                 return TimestampPartitions::Utc;
             }
-            // The Python native writer creates version 0 with WRITE, metrics, and the table
-            // schema. The direct AddAction creation API uses CREATE TABLE. Later WRITE commits
+            // The Python native writer (the same shape in 1.2 to 1.6.6) creates version 0 with
+            // WRITE, metrics, and the table schema. The direct AddAction creation API uses CREATE TABLE. Later WRITE commits
             // can contain caller-supplied AddActions, and can carry custom operationMetrics.
             if version == 0
-                && info.client.as_deref() == Some("delta-rs.py-1.6.6")
+                && info
+                    .client
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix("delta-rs.py-"))
+                    == Some(writer)
                 && info.added_files == Some(self.adds.len() as u64)
                 && self.removes.is_empty()
                 && self.protocol.len() == 1
@@ -682,6 +696,21 @@ mod tests {
             ]
         ));
         assert!(has_utc(1, &[marked, add]));
+        for old in ["1.2.0", "1.4.2", "1.6.3", "1.6.5"] {
+            let old_marked = marked.replace("1.6.6", old);
+            assert!(has_utc(1, &[old_marked.as_str(), add]), "{old}");
+            let old_native = native.replace("1.6.6", old);
+            assert!(has_utc(0, &[old_native.as_str(), metadata, protocol, add]));
+            assert!(!has_utc(1, &[old_native.as_str(), metadata, protocol, add]));
+        }
+        // Before 1.2.0 is unsupported, and 1.7.0 writes a Z suffix: no marker is needed.
+        for other in ["1.1.9", "1.7.0", "2.0.0", "1.6", "1.6.x"] {
+            let other_marked = marked.replace("1.6.6", other);
+            assert!(!has_utc(1, &[other_marked.as_str(), add]), "{other}");
+        }
+        // The client version must belong to the engine.
+        let mismatch = native.replace("delta-rs.py-1.6.6", "delta-rs.py-1.6.5");
+        assert!(!has_utc(0, &[mismatch.as_str(), metadata, protocol, add]));
         assert!(!has_utc(
             1,
             &[marked.replace("WRITE", "RESTORE").as_str(), add]
