@@ -1,4 +1,6 @@
 use polars_arrow::legacy::error::PolarsResult;
+#[cfg(feature = "cutqcut")]
+use polars_core::chunked_array::ops::binning;
 use polars_core::utils::{SuperTypeFlags, try_get_supertype, try_get_supertype_with_options};
 use polars_utils::arena::Node;
 use polars_utils::format_pl_smallstr;
@@ -1130,7 +1132,7 @@ pub(super) fn convert_functions(
                                         e[0] = ExprIR::new(node, e[0].output_name_inner().clone());
                                     }
 
-                                    input_breaks.cast(&supertype)?
+                                    binning::cast_breaks(&input_breaks, &supertype, right_closed)?
                                 } else {
                                     // Take care to not convert Enum to String.
                                     input_breaks.strict_cast(&input_dtype)?

@@ -3470,6 +3470,7 @@ dependencies = [
  "futures",
  "glob",
  "hashbrown 0.17.1",
+ "http 1.5.0",
  "http-body 1.1.0",
  "itoa",
  "libc",
