@@ -8,7 +8,7 @@ pub use functions::{create_scan_predicate, initialize_scan_predicate};
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{Column, PlIndexMap, PlIndexSet};
+use polars_core::prelude::{Column, PlHashSet, PlIndexMap, PlIndexSet};
 use polars_core::schema::SchemaRef;
 use polars_error::PolarsResult;
 use polars_expr::prelude::{PhysicalExpr, phys_expr_to_io_expr};
@@ -25,12 +25,16 @@ use polars_utils::pl_str::PlSmallStr;
 pub struct StagedScanPredicate {
     pub column_predicates: PlIndexMap<PlSmallStr, PhysicalColumnPredicate>,
     pub rest: Option<Arc<dyn PhysicalExpr>>,
+    /// The columns `rest` reads.
+    pub rest_columns: Arc<PlHashSet<PlSmallStr>>,
 }
 
 #[derive(Clone)]
 pub struct PhysicalColumnPredicate {
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
     pub specialized: Option<SpecializedColumnPredicate>,
+    /// Whether `predicate` can raise on some value, e.g. a strict cast.
+    pub fallible: bool,
     pub dynamic: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn DynamicPredicateSource>)>,
 }
 
@@ -46,6 +50,7 @@ impl StagedScanPredicate {
                             ColumnPredicate {
                                 predicate: p.predicate.clone().map(phys_expr_to_io_expr),
                                 specialized: p.specialized.clone(),
+                                fallible: p.fallible,
                                 dynamic: p
                                     .dynamic
                                     .iter()
@@ -60,6 +65,7 @@ impl StagedScanPredicate {
                     .collect(),
             ),
             rest: self.rest.clone().map(phys_expr_to_io_expr),
+            rest_columns: self.rest_columns.clone(),
         }
     }
 }
