@@ -70,7 +70,7 @@ avro-schema = { version = "0.3" }
 aws-config = { version = "1.10", default-features = false, features = ["credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-credential-types = "1.3"
 aws-runtime = "1.9"
-base64 = "0.22.0"
+base64 = "0.23.1"
 bigdecimal = "0.4.8"
 bincode = { version = "2.0.1,<3", features = ["serde", "std"] }
 bitflags = "2"
@@ -82,7 +82,7 @@ chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 color-backtrace = { version = "0.7.2", default-features = false, features = ["use-btparse-crate"] }
-compact_str = { version = "0.9.0", features = ["serde"] }
+compact_str = { version = "0.10.0", features = ["serde"] }
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.5"
 crossbeam-queue = "0.3"
@@ -110,12 +110,12 @@ memchr = "2.6"
 memmap = { package = "memmap2", version = "0.9" }
 murmur3 = "0.5.2"
 ndarray = { version = "0.17", default-features = false }
-num-bigint = "0.4.6"
-num-derive = "0.4.2"
+num-bigint = "0.5.1"
+num-derive = "0.5.1"
 num-traits = "0.2"
 numpy = "0.30"
 object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 parquet-key-management = { version = "0.8", default-features = false, features = ["aws-lc-rs"] }
 percent-encoding = "2.3"
 pin-project-lite = "0.2"
