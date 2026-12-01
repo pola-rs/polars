@@ -210,19 +210,25 @@ fn test_parted_set_matches_after_dropping_constants() {
 
 #[test]
 fn test_empty_keys_are_never_parted_or_sorted() {
-    let (sorted, mut plan) = facts(sort_ab(df_abcf().lazy().filter(col("c").eq(lit(1)))));
-    let sorted = sorted.unwrap();
-    assert!(!parted(&mut plan, Some(&sorted), &[]));
-    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
-    assert!(
-        polars_plan::plans::are_keys_sorted_any_modulo_constants(
-            Some(&sorted),
-            &[],
-            &plan.expr_arena,
-            schema.as_ref()
-        )
-        .is_none()
-    );
+    // With a constant, and without any constants (where the plain helper gave `Some([])`).
+    for q in [
+        sort_ab(df_abcf().lazy().filter(col("c").eq(lit(1)))),
+        sort_ab(df_abcf().lazy()),
+    ] {
+        let (sorted, mut plan) = facts(q);
+        let sorted = sorted.unwrap();
+        assert!(!parted(&mut plan, Some(&sorted), &[]));
+        let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+        assert!(
+            polars_plan::plans::are_keys_sorted_any_modulo_constants(
+                Some(&sorted),
+                &[],
+                &plan.expr_arena,
+                schema.as_ref()
+            )
+            .is_none()
+        );
+    }
 }
 
 #[test]
