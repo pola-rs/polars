@@ -307,7 +307,8 @@ fn test_empty_keys_are_never_parted_or_sorted() {
             Some(&sorted),
             &[],
             &plan.expr_arena,
-            schema.as_ref()
+            schema.as_ref(),
+            false,
         )
         .is_none()
     );
