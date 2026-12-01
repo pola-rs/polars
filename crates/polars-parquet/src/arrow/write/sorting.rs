@@ -247,6 +247,8 @@ enum Scan {
 
 /// The direction is the one of the first unequal pair; stops at the first violation. Incomparable
 /// values (NaN) count as a violation.
+// The negated comparisons and `prev == prev` are meant: they are false for a NaN.
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::eq_op)]
 fn scan<T: PartialOrd + Copy>(mut it: impl Iterator<Item = T>) -> Scan {
     let Some(mut prev) = it.next() else {
         return Scan::Constant;

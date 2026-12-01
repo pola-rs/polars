@@ -67,6 +67,7 @@ fn compute_num_rows(columns: &[(ColumnChunk, Vec<PageWriteSpec>)]) -> ParquetRes
         .unwrap_or(Ok(0))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_row_group<
     'a,
     W,
