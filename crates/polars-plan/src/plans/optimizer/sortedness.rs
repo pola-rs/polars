@@ -22,8 +22,8 @@ use crate::plans::IRStringFunction;
 use crate::plans::int_literal;
 use crate::plans::schema::join_right_output_names;
 use crate::plans::{
-    AExpr, ExprIR, FunctionIR, GroupbyOptionsIR, HintIR, IR, IRFunctionExpr, Sorted, ToFieldContext,
-    constant_evaluate, into_column,
+    AExpr, ExprIR, FunctionIR, GroupbyOptionsIR, HintIR, IR, IRFunctionExpr, Sorted,
+    ToFieldContext, constant_evaluate, into_column,
 };
 use crate::prelude::{JoinType, MaintainOrderJoin};
 

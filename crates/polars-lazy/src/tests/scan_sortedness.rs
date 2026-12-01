@@ -202,7 +202,10 @@ fn test_group_by_on_a_sorted_scan_selects_the_sorted_path_and_pins_the_scan() {
     assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
 
     // Constants may be anywhere in the keys.
-    let q = file.scan().group_by([col("c"), col("a")]).agg([col("b").sum()]);
+    let q = file
+        .scan()
+        .group_by([col("c"), col("a")])
+        .agg([col("b").sum()]);
     let plan = q.to_alp_optimized().unwrap();
     assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
 }

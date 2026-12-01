@@ -1883,8 +1883,9 @@ fn lower_ir_inner(
 
             // Parted unique node (equal keys are contiguous), the fastest strategy. The order
             // pass pins the input order for the same choice (`FactPath::select`).
-            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
-                == Some(FactPath::PartedUnique);
+            let uses_parted_unique =
+                FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
+                    == Some(FactPath::PartedUnique);
             let are_keys_sorted = ctx
                 .sortedness
                 .are_keys_sorted_any_modulo_constants(
