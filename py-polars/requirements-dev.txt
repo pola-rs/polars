@@ -6,7 +6,7 @@
 # BUILD
 # -----
 
-maturin>=1.15.0
+maturin>=1.16.0
 # extra dependency for maturin (linux-only)
 patchelf; platform_system == 'Linux'
 pip
@@ -17,11 +17,11 @@ pip
 
 polars-nanook
 # Interop
-numba >= 0.54
+numba >= 0.68.1
 numpy
 pandas!=3.0.4
 pyarrow
-pydantic>=2.0.0
+pydantic>=2.14.4
 # Datetime / time zones
 tzdata; platform_system == 'Windows'
 pytz
@@ -37,18 +37,18 @@ azure-identity
 boto3
 cloudpickle
 fsspec
-s3fs>=2026.2.0
+s3fs>=2026.9.0
 # Spreadsheet
 fastexcel>=0.11.5
 openpyxl
 xlsx2csv
-xlsxwriter>=3.2.9
+xlsxwriter>=3.3.4
 # Other I/O
 deltalake>=1.7.0
-lancedb>=0.38.0
+lancedb>=0.41.0
 pyiceberg>=0.12.0; python_version < '3.13'
 pyiceberg-core!=0.9.0  # 0.9.0 is missing a wheel
-pylance>=11.0.0
+pylance>=14.0.3
 # Csv
 zstandard
 # Plotting
@@ -69,12 +69,12 @@ orjson
 # TOOLING
 # -------
 
-pytest==9.0.3
+pytest==9.2.0
 pytest-cov==7.1.0
 pytest-xdist==3.8.0
 
 # Need moto.server to mock s3fs - see: https://github.com/aio-libs/aiobotocore/issues/755
-moto[s3]==5.0.9
+moto[s3]==5.2.6
 flask
 flask-cors
 
