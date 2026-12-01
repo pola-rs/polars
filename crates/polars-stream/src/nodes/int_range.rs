@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use num_traits::NumCast;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
