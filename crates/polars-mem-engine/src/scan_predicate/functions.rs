@@ -787,13 +787,9 @@ where
 
     let original_sources_len = sources.len();
     *sources = sources.gather(selected_path_indices.clone()).unwrap();
-    stats.rows = stats
-        .rows
-        .map(|rows| {
-            rows.div_ceil(original_sources_len as u64)
-                .saturating_mul(sources.len() as u64)
-        })
-        .demote_default();
+    // The statistics of the dropped sources would otherwise count rows the predicate
+    // already removed.
+    stats.gather_sources(original_sources_len, selected_path_indices.clone());
 
     *hive_parts = hive_parts.as_ref().map(|hp| {
         let df = hp.df();
@@ -867,4 +863,71 @@ where
             }))
         },
     });
+}
+
+#[cfg(all(test, feature = "parquet"))]
+mod tests {
+    use polars_buffer::Buffer;
+    use polars_core::prelude::{DataType, Field};
+    use polars_io::prelude::ParquetOptions;
+    use polars_plan::dsl::{FileScanIR, MetadataPerSource};
+    use polars_plan::plans::{RowGroupStats, ScanColumnStats, ScanStats, ValueWidth};
+    use polars_utils::pl_path::PlRefPath;
+
+    use super::*;
+
+    /// Dropping the first of two sources drops the statistics of its row group, and those
+    /// of the second source become those of source 0.
+    #[test]
+    fn filter_scan_ir_gathers_row_groups() {
+        let row_group = |source, rows| RowGroupStats {
+            source,
+            rows,
+            null_count: Some(0),
+            distinct_count: None,
+            value_width: ValueWidth::Fixed(8),
+            uncompressed_size: 8 * rows,
+            dictionary_page_size: None,
+            dictionary_fallback: None,
+            unencoded_byte_array_size: None,
+            bounds: None,
+        };
+        let x = ScanColumnStats {
+            sampled_row_groups: Some([row_group(0, 10), row_group(1, 30)].into()),
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::from_iter([Field::new("x".into(), DataType::Int64)]));
+        let paths = ["a.parquet", "b.parquet"].map(PlRefPath::new);
+        let mut ir = IR::Scan {
+            sources: ScanSources::Paths(Buffer::from_owner(paths.to_vec())),
+            file_info: FileInfo::new(
+                schema,
+                None,
+                ScanStats::exact_rows(40).with_columns([("x".into(), x)].into_iter().collect()),
+            ),
+            hive_parts: None,
+            predicate: None,
+            predicate_file_skip_applied: None,
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Parquet {
+                options: ParquetOptions::default(),
+                metadata_per_source: MetadataPerSource::Unresolved,
+                bytes_per_source: None,
+            }),
+            unified_scan_args: Box::default(),
+            maintain_order: true,
+        };
+
+        filter_scan_ir(&mut ir, [1].into_iter(), false);
+        let IR::Scan { file_info, .. } = &ir else {
+            unreachable!()
+        };
+        let row_groups = file_info
+            .stats
+            .column("x")
+            .unwrap()
+            .sampled_row_groups
+            .as_deref();
+        assert_eq!(row_groups.unwrap(), [row_group(0, 30)]);
+    }
 }
