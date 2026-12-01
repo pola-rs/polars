@@ -19,7 +19,13 @@ def file_metadata(f: io.BytesIO) -> dict[bytes, bytes]:
 
 def sortedness(f: io.BytesIO) -> dict[str, Any] | None:
     value = file_metadata(f).get(KEY)
-    return None if value is None else json.loads(value)
+    if value is None:
+        return None
+    entry = json.loads(value)
+    # The number of rows of the file, for a reader to check the entry against it.
+    f.seek(0)
+    assert entry.pop("rows") == pq.ParquetFile(f).metadata.num_rows
+    return entry  # type: ignore[no-any-return]
 
 
 def written(df: pl.DataFrame, **kwargs: Any) -> io.BytesIO:
