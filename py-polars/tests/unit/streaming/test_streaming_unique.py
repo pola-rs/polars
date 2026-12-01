@@ -219,3 +219,31 @@ def test_streaming_is_first_distinct_many_keys() -> None:
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_map_groups_output_has_no_parted_keys(engine: pl.QueryExecutionEngine) -> None:
+    lf = (
+        pl.LazyFrame({"g": [1, 2]})
+        .group_by("g")
+        .map_groups(lambda df: pl.DataFrame({"g": [1, 2, 1]}), schema={"g": pl.Int64})
+        .unique("g")
+    )
+    assert "parted-unique" not in _physical_plan(lf)
+    assert lf.collect(engine=engine).height == 2
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_map_groups_rewriting_a_constant_key_keeps_the_sort(
+    engine: pl.QueryExecutionEngine,
+) -> None:
+    lf = (
+        pl.LazyFrame({"c": [1, 1, 2], "v": [0, 1, 2]})
+        .filter(pl.col("c") == 1)
+        .group_by("c")
+        .map_groups(
+            lambda df: pl.DataFrame({"c": [3, 2, 1]}), schema={"c": pl.Int64}
+        )
+        .sort("c")
+    )
+    assert lf.collect(engine=engine)["c"].to_list() == [1, 2, 3]

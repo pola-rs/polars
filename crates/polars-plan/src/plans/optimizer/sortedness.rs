@@ -765,10 +765,17 @@ fn is_sorted_rec(
             input,
             keys,
             maintain_order,
+            apply,
             ..
         } => {
             let input = *input;
             let input_sorted = rec!(input);
+
+            // A user function (`map_groups`) may return several rows per key or rewrite the
+            // key columns: nothing is known about its output.
+            if apply.is_some() {
+                return None;
+            }
 
             // The output has one row per distinct key, in any order of the rows.
             let key_names = keys.iter().map(|e| e.output_name().clone()).collect_vec();
