@@ -121,8 +121,9 @@ impl Commit {
                 return TimestampPartitions::Utc;
             }
             // The Python native writer (the same shape in 1.2 to 1.6.6) creates version 0 with
-            // WRITE, metrics, and the table schema. The direct AddAction creation API uses CREATE TABLE. Later WRITE commits
-            // can contain caller-supplied AddActions, and can carry custom operationMetrics.
+            // WRITE, metrics, and the table schema. The direct AddAction creation API uses
+            // CREATE TABLE. Later WRITE commits can contain caller-supplied AddActions, and can
+            // carry custom operationMetrics.
             if version == 0
                 && info
                     .client
