@@ -558,15 +558,25 @@ impl DataType {
                     return Some(true);
                 }
 
-                // Fields are matched by name, as in `StructChunked::cast`.
+                // Fields are matched by name, as in `StructChunked::cast`. The name index is only
+                // built once the field orders diverge.
+                let mut by_name: Option<PlHashMap<&PlSmallStr, &DataType>> = None;
                 let mut all_fields_cast = from_fields.len() == to_fields.len();
-                for to_field in to_fields {
-                    let Some(from_field) = from_fields.iter().find(|f| f.name == to_field.name)
-                    else {
+                for (i, to_field) in to_fields.iter().enumerate() {
+                    let from_dtype = match from_fields.get(i) {
+                        Some(f) if f.name == to_field.name => Some(&f.dtype),
+                        _ => by_name
+                            .get_or_insert_with(|| {
+                                from_fields.iter().map(|f| (&f.name, &f.dtype)).collect()
+                            })
+                            .get(&to_field.name)
+                            .copied(),
+                    };
+                    let Some(from_dtype) = from_dtype else {
                         all_fields_cast = false;
                         continue;
                     };
-                    match from_field.dtype.can_cast_to(&to_field.dtype) {
+                    match from_dtype.can_cast_to(&to_field.dtype) {
                         Some(false) => return Some(false),
                         Some(true) => {},
                         None => all_fields_cast = false,
