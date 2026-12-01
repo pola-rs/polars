@@ -1,7 +1,10 @@
 //! The plan-level sortedness facts (`IRSorted`) and what consumes them.
 
 use polars_plan::plans::expr_ir::ExprIR;
-use polars_plan::plans::{IRPlanSorted, IRSorted, OrderKind, is_sorted};
+use polars_plan::plans::{
+    ColOrder, Constant, IRPlanSorted, IRSorted, OrderKind, are_keys_sorted_any_modulo_constants,
+    is_sorted,
+};
 
 use super::*;
 
@@ -122,11 +125,12 @@ fn test_constant_keys_are_skipped_when_matching_sorted_keys() {
         .collect();
     let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
     assert!(
-        polars_plan::plans::are_keys_sorted_any_modulo_constants(
+        are_keys_sorted_any_modulo_constants(
             Some(&sorted),
             &keys,
             &plan.expr_arena,
-            schema.as_ref()
+            schema.as_ref(),
+            true
         )
         .is_some()
     );
@@ -178,4 +182,88 @@ fn test_resolver_runs_over_the_whole_plan() {
             .get(plan.lp_top)
             .is_some_and(|s| s.is_constant("a"))
     );
+}
+
+fn modulo_constants(facts: &IRSorted, keys: &[&str], stated_only: bool, plan: &mut IRPlan) -> bool {
+    let keys: Vec<ExprIR> = keys
+        .iter()
+        .map(|k| ExprIR::from_column_name((*k).into(), &mut plan.expr_arena))
+        .collect();
+    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+    are_keys_sorted_any_modulo_constants(
+        Some(facts),
+        &keys,
+        &plan.expr_arena,
+        schema.as_ref(),
+        stated_only,
+    )
+    .is_some()
+}
+
+#[test]
+fn test_inferred_facts_do_not_select_the_sorted_group_by() {
+    let (_, mut plan) = facts(df_abcf().lazy());
+    let asc = |c: &str| ColOrder::new(c.into(), OrderKind::Asc, Some(false));
+
+    // Stated order: usable by both.
+    let stated = IRSorted::from_list([asc("a"), asc("b")]);
+    assert!(modulo_constants(&stated, &["a", "b"], true, &mut plan));
+    assert!(modulo_constants(&stated, &["a", "b"], false, &mut plan));
+
+    // An inferred entry within the keys is not enough for the sorted group_by.
+    let inferred = IRSorted::from_list([asc("a"), asc("b").inferred()]);
+    assert!(modulo_constants(&inferred, &["a", "b"], false, &mut plan));
+    assert!(!modulo_constants(&inferred, &["a", "b"], true, &mut plan));
+    // One that comes after the keys is not used.
+    assert!(modulo_constants(&inferred, &["a"], true, &mut plan));
+
+    // Neither is an inferred constant that is skipped.
+    let inferred_const = IRSorted {
+        list: [asc("b")].into(),
+        constants: [Constant::new("c".into(), false)].into(),
+        ..Default::default()
+    };
+    assert!(modulo_constants(
+        &inferred_const,
+        &["c", "b"],
+        false,
+        &mut plan
+    ));
+    assert!(!modulo_constants(
+        &inferred_const,
+        &["c", "b"],
+        true,
+        &mut plan
+    ));
+    let stated_const = IRSorted {
+        constants: [Constant::new("c".into(), true)].into(),
+        ..inferred_const
+    };
+    assert!(modulo_constants(
+        &stated_const,
+        &["c", "b"],
+        true,
+        &mut plan
+    ));
+
+    // The parted consumers don't need the order to be stated.
+    let keys: Vec<ExprIR> = ["b", "a"]
+        .iter()
+        .map(|k| ExprIR::from_column_name((*k).into(), &mut plan.expr_arena))
+        .collect();
+    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+    assert!(polars_plan::plans::are_keys_parted(
+        Some(&inferred),
+        &keys,
+        &plan.expr_arena,
+        schema.as_ref()
+    ));
+}
+
+#[test]
+fn test_derived_facts_are_stated_when_their_sources_are() {
+    let (sorted, _) = facts(sort_ab(df_abcf().lazy()).filter(col("c").eq(lit(3))));
+    let sorted = sorted.unwrap();
+    assert!(sorted.list.iter().all(|c| c.stated));
+    assert!(sorted.is_stated_constant("c"));
 }

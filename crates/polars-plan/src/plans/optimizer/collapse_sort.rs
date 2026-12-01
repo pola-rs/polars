@@ -147,7 +147,7 @@ fn try_prune_sort_with_sortedness(
         .iter()
         .filter(|c| !input_sortedness.is_constant(&c.column));
     let node_sorts_most_columns =
-        prefix_dominance(input_list, node_sortedness, |n1, n2| **n1 == *n2)?;
+        prefix_dominance(input_list, node_sortedness, |n1, n2| n1.same_order(n2))?;
     if !node_sorts_most_columns {
         return None;
     }
