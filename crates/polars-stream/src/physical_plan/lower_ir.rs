@@ -24,8 +24,8 @@ use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTyp
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, column_value_range, into_column,
-    window_exprs_match_keys, write_ir_non_recursive,
+    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, Sorted, column_value_range,
+    into_column, window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::PlIndexMap;
@@ -478,7 +478,21 @@ fn lower_ir_inner(
                 let input_sorted = options
                     .unified_sink_args
                     .maintain_order
-                    .then(|| ctx.sortedness.get(*input).map(|s| Arc::clone(&s.0)))
+                    .then(|| {
+                        ctx.sortedness.get(*input).map(|s| {
+                            // The leading sorted columns: a grouped column ends the order.
+                            s.list
+                                .iter()
+                                .map_while(|c| {
+                                    Some(Sorted {
+                                        column: c.column.clone(),
+                                        descending: c.as_sorted()?.descending,
+                                        nulls_last: c.nulls_last,
+                                    })
+                                })
+                                .collect::<Arc<[_]>>()
+                        })
+                    })
                     .flatten();
                 let input = lower_ir!(*input)?;
                 PhysNodeKind::FileSink {
