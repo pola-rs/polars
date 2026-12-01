@@ -1309,14 +1309,29 @@ JSON_STRUCT_EXTENSION = "testing.json_struct_extension"
 pl.register_extension_type(JSON_STRUCT_EXTENSION, pl.Extension)
 
 
-def _read_json_column(path: str, values: list[str], dtype: pl.DataType) -> pl.Series:
+JSON_PATHS = ["read_json", "json_decode", "read_ndjson", "scan_ndjson"]
+
+
+def _read_json_column(
+    path: str, values: list[str], dtype: pl.DataType, *, ignore_errors: bool = False
+) -> pl.Series:
     if path == "json_decode":
         return pl.Series("a", values).str.json_decode(dtype)
-    doc = "[" + ",".join(f'{{"a":{v}}}' for v in values) + "]"
-    return pl.read_json(io.StringIO(doc), schema={"a": dtype})["a"]
+    lines = [f'{{"a":{v}}}' for v in values]
+    if path == "read_json":
+        doc = "[" + ",".join(lines) + "]"
+        return pl.read_json(io.StringIO(doc), schema={"a": dtype})["a"]
+    ndjson = "\n".join(lines) + "\n"
+    if path == "read_ndjson":
+        return pl.read_ndjson(
+            io.StringIO(ndjson), schema={"a": dtype}, ignore_errors=ignore_errors
+        )["a"]
+    return pl.scan_ndjson(
+        io.BytesIO(ndjson.encode()), schema={"a": dtype}, ignore_errors=ignore_errors
+    ).collect()["a"]
 
 
-@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+@pytest.mark.parametrize("path", JSON_PATHS)
 @pytest.mark.parametrize(
     ("dtype", "values", "expected"),
     [
@@ -1356,22 +1371,32 @@ def test_json_read_array(
     )
 
 
-@pytest.mark.parametrize("path", ["read_json", "json_decode"])
-@pytest.mark.parametrize(
-    ("dtype", "value"),
-    [
-        (pl.Array(pl.Int64, 2), "[1]"),
-        (pl.Array(pl.Int64, 2), "[1,2,3]"),
-        (pl.Array(pl.Int64, 2), "[]"),
-        (pl.List(pl.Array(pl.Int64, 2)), "[[1,2],[3]]"),
-        (pl.Array(pl.Array(pl.Int64, 2), 2), "[[1,2],[3]]"),
-    ],
-)
+ARRAY_WRONG_WIDTH = [
+    (pl.Array(pl.Int64, 2), "[1]", None),
+    (pl.Array(pl.Int64, 2), "[1,2,3]", None),
+    (pl.Array(pl.Int64, 2), "[]", None),
+    (pl.List(pl.Array(pl.Int64, 2)), "[[1,2],[3]]", [[1, 2], None]),
+    (pl.Struct({"x": pl.Array(pl.Int64, 2)}), '{"x":[1]}', {"x": None}),
+    (pl.Array(pl.Array(pl.Int64, 2), 2), "[[1,2],[3]]", [[1, 2], None]),
+]
+
+
+@pytest.mark.parametrize("path", JSON_PATHS)
+@pytest.mark.parametrize(("dtype", "value", "ignored"), ARRAY_WRONG_WIDTH)
 def test_json_read_array_wrong_width_raises(
-    path: str, dtype: pl.DataType, value: str
+    path: str, dtype: pl.DataType, value: str, ignored: Any
 ) -> None:
-    with pytest.raises(ComputeError, match="width"):
+    with pytest.raises(ComputeError, match="not all elements have the specified width"):
         _read_json_column(path, ["null", value], dtype)
+
+
+@pytest.mark.parametrize("path", ["read_ndjson", "scan_ndjson"])
+@pytest.mark.parametrize(("dtype", "value", "ignored"), ARRAY_WRONG_WIDTH)
+def test_ndjson_read_array_wrong_width_ignore_errors(
+    path: str, dtype: pl.DataType, value: str, ignored: Any
+) -> None:
+    s = _read_json_column(path, ["null", value], dtype, ignore_errors=True)
+    assert_series_equal(s, pl.Series("a", [None, ignored], dtype=dtype))
 
 
 @pytest.mark.parametrize("path", ["read_json", "json_decode"])
