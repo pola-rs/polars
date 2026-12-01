@@ -42,14 +42,12 @@ pub enum Boundary {
 }
 
 impl Boundary {
-    fn is_float(&self) -> bool {
-        matches!(self, Self::Float(_))
-    }
-
     fn compare(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
             (Self::UInt(a), Self::UInt(b)) => Some(a.cmp(b)),
+            // Equal under Polars' total equality: all NaNs are equal, and `-0.0 == 0.0`.
+            (Self::Float(a), Self::Float(b)) if a.is_nan() && b.is_nan() => Some(Ordering::Equal),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
             (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
@@ -266,6 +264,12 @@ impl ColumnOrder {
                         if key {
                             key_ok = !values.iter().any(|v| v.is_nan_value());
                             Order::Unknown
+                        } else if !values.is_empty() && values.iter().all(|v| v.is_nan_value()) {
+                            // Only NaNs: all equal under Polars' total equality (not a direction).
+                            Order::Sorted {
+                                descending: None,
+                                nulls_first,
+                            }
                         } else {
                             scan!(values.iter().copied())
                         }
@@ -575,7 +579,9 @@ pub struct SortedColumn {
 /// - `sorted`: the rows of the whole file (across row groups) are in this lexicographic order.
 ///   The columns after the first are only ordered within runs of equal leading columns.
 /// - `constant`: every row has the same value in the column (null is a value), so its minimum
-///   equals its maximum.
+///   equals its maximum. Equal is Polars' total equality, not bit equality: all NaNs are equal
+///   (any sign or payload) and `-0.0 == 0.0`. A consumer must never substitute one value for the
+///   column's data: the values may differ in sign or payload.
 /// - `parted`: for each set, rows with equal values in all of its columns are contiguous
 ///   (in no particular order). Only written from facts of the plan.
 ///
@@ -763,11 +769,7 @@ impl ColumnChain {
         // Constant: every group is all null, or has no nulls and the same single value.
         self.constant = match (&self.constant, all_null) {
             (Constant::Init | Constant::AllNull, true) => Constant::AllNull,
-            (Constant::Init, false)
-                if descending.is_none()
-                    && order.null_count == 0
-                    && !order.first.as_ref().unwrap().is_float() =>
-            {
+            (Constant::Init, false) if descending.is_none() && order.null_count == 0 => {
                 Constant::Value(order.first.clone().unwrap())
             },
             (Constant::Value(v), false)
@@ -955,8 +957,9 @@ mod tests {
     fn nan_is_never_sorted() {
         let a = PrimitiveArray::<f64>::from_slice([1.0, f64::NAN, 3.0]);
         assert_eq!(ColumnOrder::detect(&a).order, Order::Unsorted);
-        let a = PrimitiveArray::<f64>::from_slice([f64::NAN, f64::NAN]);
-        assert_eq!(ColumnOrder::detect(&a).order, Order::Unsorted);
+        // Only NaNs: all equal, and no direction.
+        let a = PrimitiveArray::<f64>::from_slice([f64::NAN, -f64::NAN]);
+        assert_eq!(ColumnOrder::detect(&a).order, sorted(None, None));
         assert!(!ColumnOrder::for_key(&a).key_ok);
         let a = PrimitiveArray::<f64>::from_slice([-0.0, 0.0, 1.0]);
         assert_eq!(ColumnOrder::detect(&a).order, sorted(Some(false), None));
@@ -1132,13 +1135,18 @@ mod tests {
     }
 
     #[test]
-    fn floats_are_never_constant() {
-        // `0.0 == -0.0` and may differ in sign.
-        let a = PrimitiveArray::<f64>::from_slice([0.0, -0.0]);
-        let mut state = SortingState::new(&[field("a")], vec![], vec![]);
-        state.row_group(&[ColumnOrder::detect(&a)]);
-        let f = state.file_sortedness();
-        assert!(f.constant.is_empty());
+    fn floats_are_constant_under_total_equality() {
+        let constant = |a: &[f64]| {
+            let mut state = SortingState::new(&[field("a")], vec![], vec![]);
+            let a = PrimitiveArray::<f64>::from_slice(a);
+            state.row_group(&[ColumnOrder::detect(&a)]);
+            state.row_group(&[ColumnOrder::detect(&a)]);
+            state.file_sortedness()
+        };
+        // `0.0 == -0.0`, and all NaNs are equal.
+        assert_eq!(constant(&[0.0, -0.0]).constant, ["a"]);
+        assert_eq!(constant(&[f64::NAN, -f64::NAN]).constant, ["a"]);
+        assert!(constant(&[1.0, f64::NAN]).constant.is_empty());
     }
 
     #[test]
