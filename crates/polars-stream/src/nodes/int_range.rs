@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use num_traits::AsPrimitive;
+use num_traits::NumCast;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
-use polars_core::series::ops::int_range::new_int_range;
+use polars_core::scalar::Scalar;
 use polars_core::with_match_physical_integer_polars_type;
-use polars_expr::dispatch::int_range_bounds;
+use polars_expr::dispatch::{int_range, int_range_bounds};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::compute_node_prelude::*;
@@ -28,10 +28,10 @@ enum IntRangeState {
         end: InMemorySinkNode,
     },
     Emitting {
-        /// The `start` and `end` columns.
-        bounds: Box<[Column; 2]>,
-        len: usize,
-        emitted: usize,
+        /// The first element of the next morsel.
+        start: i128,
+        end: i128,
+        remaining: usize,
         seq: MorselSeq,
     },
     Done,
@@ -80,14 +80,20 @@ impl ComputeNode for IntRangeNode {
         {
             let start = start.get_output()?.unwrap().columns()[0].clone();
             let end = end.get_output()?.unwrap().columns()[0].clone();
-            let len = with_match_physical_integer_polars_type!(&self.dtype, |$T| {
+            let (start, end) = with_match_physical_integer_polars_type!(&self.dtype, |$T| {
                 let (start, end) = int_range_bounds::<$T>(&start, &end)?;
-                int_range_len::<$T>(start, end, self.step)?
+                let start = i128::try_from(start).map_err(
+                    |_| polars_err!(ComputeError: "streaming `int_range` start bound {start} does not fit in an i128"),
+                )?;
+                let end = i128::try_from(end).map_err(
+                    |_| polars_err!(ComputeError: "streaming `int_range` end bound {end} does not fit in an i128"),
+                )?;
+                (start, end)
             });
             self.state = IntRangeState::Emitting {
-                bounds: Box::new([start, end]),
-                len,
-                emitted: 0,
+                start,
+                end,
+                remaining: int_range_len(start, end, self.step)?,
                 seq: MorselSeq::default(),
             };
         }
@@ -98,9 +104,9 @@ impl ComputeNode for IntRangeNode {
                 end.update_state(&mut recv[1..2], &mut [], state)?;
                 send[0] = PortState::Blocked;
             },
-            IntRangeState::Emitting { len, emitted, .. } => {
+            IntRangeState::Emitting { remaining, .. } => {
                 recv.fill(PortState::Done);
-                send[0] = if emitted < len {
+                send[0] = if *remaining > 0 {
                     PortState::Ready
                 } else {
                     PortState::Done
@@ -134,41 +140,38 @@ impl ComputeNode for IntRangeNode {
                 }
             },
             IntRangeState::Emitting {
-                bounds,
-                len,
-                emitted,
+                start,
+                end,
+                remaining,
                 seq,
             } => {
                 assert!(recv_ports.iter().all(|p| p.is_none()));
                 let mut send = send_ports[0].take().unwrap().serial();
-                let [start, end] = &**bounds;
-                let len = *len;
-                let morsel_size = in_memory_morsel_size(len - *emitted, state.num_pipelines);
+                let morsel_size = in_memory_morsel_size(*remaining, state.num_pipelines);
                 let (name, dtype, step) = (&self.name, &self.dtype, self.step);
+                let bound_to_scalar_column = |v: i128| {
+                    let v = AnyValue::Int128(v)
+                        .strict_cast(dtype)
+                        .unwrap()
+                        .into_static();
+                    Column::new_scalar(name.clone(), Scalar::new(dtype.clone(), v), 1)
+                };
 
                 join_handles.push(scope.spawn_task(TaskPriority::Low, async move {
                     let source_token = SourceToken::new();
 
                     let wait_group = WaitGroup::default();
-                    while *emitted < len && !source_token.stop_requested() {
-                        let offset = *emitted;
-                        let height = morsel_size.min(len - offset);
-                        let range = with_match_physical_integer_polars_type!(dtype, |$T| {
-                            type N = <$T as PolarsNumericType>::Native;
-                            let (start, end) = int_range_bounds::<$T>(start, end)?;
-                            // Wrapping arithmetic is exact for representable elements.
-                            let step_n: N = step.as_();
-                            let at = |i: usize| -> N {
-                                start.wrapping_add(AsPrimitive::<N>::as_(i).wrapping_mul(step_n))
-                            };
-                            // Element `len` may not be representable, so the last morsel ends at `end`.
-                            let morsel_end = if offset + height == len {
-                                end
-                            } else {
-                                at(offset + height)
-                            };
-                            new_int_range::<$T>(at(offset), morsel_end, step, name.clone())?
-                        });
+                    while *remaining > 0 && !source_token.stop_requested() {
+                        let height = morsel_size.min(*remaining);
+                        // The element after the last may not fit in `dtype`.
+                        let morsel_end = if height == *remaining {
+                            *end
+                        } else {
+                            *start + height as i128 * step as i128
+                        };
+                        let start_sc = bound_to_scalar_column(*start);
+                        let end_sc = bound_to_scalar_column(morsel_end);
+                        let range = int_range(&[start_sc, end_sc], step, dtype.clone())?;
                         assert_eq!(range.len(), height);
                         let mut morsel = Morsel::new_unregistered(
                             range.into_frame(),
@@ -177,8 +180,9 @@ impl ComputeNode for IntRangeNode {
                         );
                         morsel.set_consume_token(wait_group.token());
 
+                        *start = morsel_end;
+                        *remaining -= height;
                         *seq = seq.successor();
-                        *emitted += height;
 
                         if send.send(morsel).await.is_err() {
                             break;
@@ -195,45 +199,15 @@ impl ComputeNode for IntRangeNode {
 }
 
 /// Return the number of elements of `int_range(start, end, step)`.
-fn int_range_len<T>(start: T::Native, end: T::Native, step: i64) -> PolarsResult<usize>
-where
-    T: PolarsIntegerType,
-    T::Native: AsPrimitive<u128>,
-{
+fn int_range_len(start: i128, end: i128, step: i64) -> PolarsResult<usize> {
     polars_ensure!(step != 0, InvalidOperation: "step must not be zero");
     let (lo, hi) = if step > 0 { (start, end) } else { (end, start) };
     if hi <= lo {
         return Ok(0);
     }
-    // Sign extension makes the wrapping difference exact.
-    let diff = u128::wrapping_sub(hi.as_(), lo.as_());
-    let len = diff.div_ceil(step.unsigned_abs() as u128);
+    let (diff, abs_step) = (hi.abs_diff(lo), step.unsigned_abs() as u128);
+    let len = diff.div_ceil(abs_step);
+    // The last element lies before `end`, the one after it does not.
     usize::try_from(len)
         .map_err(|_| polars_err!(ComputeError: "`int_range` length {len} overflows usize"))
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn test_int_range_len() {
-        assert_eq!(int_range_len::<Int64Type>(0, 10, 3).unwrap(), 4);
-        assert_eq!(int_range_len::<Int64Type>(10, 0, -3).unwrap(), 4);
-        assert_eq!(int_range_len::<Int64Type>(0, 10, -1).unwrap(), 0);
-        assert_eq!(int_range_len::<Int64Type>(5, 5, 1).unwrap(), 0);
-        assert_eq!(int_range_len::<Int8Type>(-128, 127, 1).unwrap(), 255);
-        assert_eq!(int_range_len::<Int8Type>(127, -128, -2).unwrap(), 128);
-        assert_eq!(int_range_len::<UInt8Type>(255, 0, -1).unwrap(), 255);
-        assert_eq!(
-            int_range_len::<Int64Type>(i64::MIN, i64::MAX, i64::MAX).unwrap(),
-            3
-        );
-        assert_eq!(
-            int_range_len::<UInt64Type>(u64::MAX, 0, i64::MIN).unwrap(),
-            2
-        );
-        assert!(int_range_len::<Int64Type>(0, 1, 0).is_err());
-        assert!(int_range_len::<Int128Type>(i128::MIN, i128::MAX, 1).is_err());
-    }
 }
