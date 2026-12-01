@@ -359,6 +359,13 @@ pub fn _get_rows_encoded_ca_unordered(
     _get_rows_encoded_unordered(by, false).map(|rows| BinaryOffsetChunked::with_chunk(name, rows))
 }
 
+/// Unordered row encoding of `by` with [`RowEncodingOptions::HASH_ONLY`], for hashing.
+pub fn encode_rows_for_hashing(by: &[Column]) -> PolarsResult<BinaryOffsetChunked> {
+    let opt = RowEncodingOptions::NO_ORDER | RowEncodingOptions::HASH_ONLY;
+    let rows = encode_binary_offset(by, &vec![opt; by.len()], false)?;
+    Ok(BinaryOffsetChunked::with_chunk(PlSmallStr::EMPTY, rows))
+}
+
 /// Decodes rows of `layout` into a struct with these fields.
 #[cfg(feature = "dtype-struct")]
 pub fn row_encoding_decode(

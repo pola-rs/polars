@@ -1,6 +1,7 @@
 use std::ops::Deref;
 
 use polars_error::{PolarsResult, polars_err};
+use polars_utils::pl_str::PlSmallStr;
 
 use super::{DataType, Field};
 use crate::frame::validation::find_duplicate_name;
@@ -71,6 +72,13 @@ impl StructFields {
     /// Mutable access to the field dtypes; names cannot change, so they stay unique.
     pub fn dtypes_mut(&mut self) -> impl Iterator<Item = &mut DataType> {
         self.0.iter_mut().map(|f| &mut f.dtype)
+    }
+
+    /// Like [`Self::dtypes_mut`], paired with each field's name.
+    pub fn iter_names_and_dtypes_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&PlSmallStr, &mut DataType)> {
+        self.0.iter_mut().map(|f| (&f.name, &mut f.dtype))
     }
 }
 

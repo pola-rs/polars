@@ -644,7 +644,7 @@ impl LazyFrame {
             Engine::Streaming => Engine::Streaming,
             _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
             Engine::Auto => {
-                if self.opt_state.eager() {
+                if self.opt_state.eager() || cfg!(not(feature = "streaming")) {
                     Engine::InMemory
                 } else {
                     Engine::Streaming
