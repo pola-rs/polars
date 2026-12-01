@@ -753,6 +753,9 @@ fn is_sorted_rec(
                 s
             }
         },
+        // A user function (`map_groups`) may return any rows: nothing is known about its output,
+        // also for rolling and dynamic group_bys.
+        IR::GroupBy { apply: Some(_), .. } => None,
         #[cfg(feature = "dynamic_group_by")]
         IR::GroupBy { keys, options, .. } if options.is_rolling() => {
             let Some(rolling_options) = &options.rolling else {

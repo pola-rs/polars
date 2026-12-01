@@ -452,3 +452,36 @@ def test_unique_after_a_rolling_group_by_with_keys() -> None:
     assert "parted-unique" not in _physical_plan(q)
     _same_in_both_engines(q)
     assert q.collect(engine="streaming").height == 2
+
+
+def _rolling_map_groups() -> pl.LazyFrame:
+    return (
+        pl.LazyFrame({"t": [1, 2, 3]})
+        .rolling("t", period="2i")
+        .map_groups(lambda df: pl.DataFrame({"t": [1, 2, 1]}), schema={"t": pl.Int64})
+    )
+
+
+def _dynamic_map_groups() -> pl.LazyFrame:
+    return (
+        pl.LazyFrame({"t": [1, 2, 3]})
+        .group_by_dynamic("t", every="1i")
+        .map_groups(lambda df: pl.DataFrame({"t": [1, 2, 1]}), schema={"t": pl.Int64})
+    )
+
+
+@pytest.mark.parametrize("make", [_rolling_map_groups, _dynamic_map_groups])
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_map_groups_on_a_windowed_group_by_has_no_facts(
+    make: Any, engine: pl.QueryExecutionEngine
+) -> None:
+    lf = make()
+    u = lf.unique("t")
+    assert "parted-unique" not in _physical_plan(u)
+    assert u.collect(engine=engine).height == 2
+    g = lf.group_by("t").agg(pl.len())
+    assert "sorted-group-by" not in _physical_plan(g)
+    assert g.collect(engine=engine).sort("t").to_dict(as_series=False) == {
+        "t": [1, 2],
+        "len": [2, 1],
+    }
