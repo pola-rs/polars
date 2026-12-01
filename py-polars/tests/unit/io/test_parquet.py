@@ -6205,6 +6205,47 @@ def test_resolve_heavy_sources_with_a_provided_schema(
     assert without_flag._ldf._retained_parquet_footers() == [[]]
 
 
+@pytest.mark.write_disk
+def test_resolve_heavy_sources_samples_for_statistics(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Keeping chunk statistics also reads a sample of the other footers, for their
+    # statistics. The four sources fit the default footer budget, so all are read.
+    paths, sizes = _write_heavy_table(tmp_path, [20, 20, 4000, 20])
+
+    def retained() -> list[list[tuple[int, int]]]:
+        lf = pl.scan_parquet(
+            paths,
+            schema=pl.Schema({"x": pl.Int64}),
+            _source_sizes=sizes,
+            _resolve_heavy_sources=4,
+        )
+        return lf._ldf._retained_parquet_footers()
+
+    assert retained() == [[(0, 1), (2, 8)]]
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+    assert retained() == [[(0, 1), (1, 1), (2, 8), (3, 1)]]
+
+
+@pytest.mark.write_disk
+def test_resolve_heavy_sources_samples_within_the_budget(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Six sources exceed a footer budget of four: source 0, the heavy source 2, and
+    # an evenly spaced sample of two of the others.
+    paths, sizes = _write_heavy_table(tmp_path, [20, 20, 4000, 20, 20, 20])
+    plmonkeypatch.setenv("POLARS_RESOLVE_SAMPLE_LIMIT", "4")
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+
+    lf = pl.scan_parquet(
+        paths,
+        schema=pl.Schema({"x": pl.Int64}),
+        _source_sizes=sizes,
+        _resolve_heavy_sources=4,
+    )
+    assert lf._ldf._retained_parquet_footers() == [[(0, 1), (1, 1), (2, 8), (4, 1)]]
+
+
 @pytest.mark.parametrize("mode", ["none", "row_counts"])
 @pytest.mark.write_disk
 def test_resolve_heavy_sources_is_disabled_by_the_resolve_mode(
