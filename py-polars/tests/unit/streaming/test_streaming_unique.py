@@ -264,3 +264,19 @@ def test_unique_on_an_empty_subset_after_a_group_by() -> None:
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+def test_parted_unique_after_group_by_with_a_constant_key() -> None:
+    lf = (
+        pl.LazyFrame({"a": [1, 2, 1], "b": [1, 1, 2], "c": range(3)})
+        .filter(pl.col("b") == 1)
+        .group_by("a", "b")
+        .agg(pl.col("c").sum())
+    )
+    q = lf.unique(["a", "b"], keep="any")
+    assert "parted-unique" in _physical_plan(q)
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=False,
+    )

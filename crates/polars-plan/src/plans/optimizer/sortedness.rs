@@ -479,7 +479,15 @@ pub fn are_keys_parted(
         return !keys.is_empty();
     }
 
-    if ir_sorted.parted_sets.iter().any(|s| same_set(s, &set)) {
+    // Constants are dropped from the sets as well: they don't split any run.
+    if ir_sorted.parted_sets.iter().any(|s| {
+        let reduced: Vec<PlSmallStr> = s
+            .iter()
+            .filter(|c| !ir_sorted.is_constant(c))
+            .cloned()
+            .collect();
+        same_set(&reduced, &set)
+    }) {
         return true;
     }
     let mut prefix: Vec<&PlSmallStr> = Vec::new();
