@@ -2,6 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 
+use polars_utils::float::IsFloat;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,24 @@ impl Breaks {
     pub fn into_series(self) -> Series {
         self.0
     }
+}
+
+/// Casts `breaks` to `dtype`. An integer break that a float `dtype` cannot represent exactly is
+/// rounded down for right-closed bins and up for left-closed bins, so values of `dtype` fall on
+/// the same side of it as they would of the exact integer.
+pub fn cast_breaks(breaks: &Series, dtype: &DataType, right_closed: bool) -> PolarsResult<Series> {
+    if !(breaks.dtype().is_integer() && dtype.is_float()) {
+        return breaks.cast(dtype);
+    }
+
+    let breaks = crate::with_match_physical_integer_polars_type!(breaks.dtype(), |$T| {
+        let ca: &ChunkedArray<$T> = breaks.as_ref().as_ref();
+        let out: Float64Chunked = ca.apply_nonnull_values_generic(DataType::Float64, |x| {
+            if right_closed { x.to_f64_floor() } else { x.to_f64_ceil() }
+        });
+        out.into_series()
+    });
+    breaks.cast(dtype)
 }
 
 /// Cumulative fractions delimiting bins by proportion.

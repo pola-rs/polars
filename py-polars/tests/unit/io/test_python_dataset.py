@@ -372,6 +372,29 @@ def test_python_dataset_resolves_heavy_footers(
     assert "parquet resolve: pinned 1 / 1 heavy sources" in captured
 
 
+def test_python_dataset_samples_footers_for_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Keeping chunk statistics also reads a sample of the other footers, for their
+    # statistics. The three sources fit the default footer budget, so all are read.
+    paths = []
+    for i, n in enumerate([1, 1, 4000]):
+        path = tmp_path / f"{i}.parquet"
+        pl.DataFrame({"x": range(n)}).write_parquet(path, row_group_size=500)
+        paths.append(path)
+
+    def retained() -> list[list[tuple[int, int]]]:
+        dataset = ParquetDataset(paths)
+        lf = wrap_ldf(
+            PyLazyFrame.new_from_dataset_object(dataset, resolve_heavy_sources=4)
+        )
+        return lf._ldf._retained_parquet_footers()
+
+    assert retained() == [[(0, 1), (2, 8)]]
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+    assert retained() == [[(0, 1), (1, 1), (2, 8)]]
+
+
 def test_python_dataset_leaves_footers_alone_without_the_flag(
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
