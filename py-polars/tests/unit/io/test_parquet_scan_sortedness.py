@@ -69,19 +69,28 @@ def test_unique_on_unsorted_file_takes_the_hash_path(
     check_unique_matches_hash(path, ["k"], parted=False)
 
 
-def test_group_by_on_sorted_file_takes_the_hash_path(
+def test_group_by_on_sorted_file_takes_the_sorted_path(
     tmp_path: Path, sorted_df: pl.DataFrame
 ) -> None:
-    # A group_by over an unhinted sorted file takes the hash path: inferred facts don't select
-    # the sorted group_by until it is fast.
+    # The sorted group_by is fast, so it takes inferred facts too: no hint needed.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
-    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum())
-    dot = physical_plan(q)
-    assert "sorted-group-by" not in dot
+    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max())
+    assert "sorted-group-by" in physical_plan(q)
+    expected = pl.read_parquet(path).group_by("k").agg(pl.col("v").sum(), pl.col("v").max())
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(
+            q.collect(engine=engine),  # type: ignore[arg-type]
+            expected,
+            check_row_order=False,
+        )
+
+    # Not sorted on `v`: the hash path.
+    other = pl.scan_parquet(path).group_by("v").agg(pl.col("k").sum())
+    assert "sorted-group-by" not in physical_plan(other)
     assert_frame_equal(
-        q.collect(engine="streaming"),
-        q.collect(engine="in-memory"),
+        other.collect(engine="streaming"),
+        other.collect(engine="in-memory"),
         check_row_order=False,
     )
 
@@ -407,7 +416,9 @@ def test_scan_order_is_pinned_only_for_a_consumer_of_its_facts(
     # Nothing to use, or nothing that uses it: the scan may read out of order.
     assert order(unsorted_path, unique) == {"false"}
     assert order(sorted_path, other_keys) == {"false"}
-    assert order(sorted_path, group_by) == {"false"}
+    assert order(unsorted_path, group_by) == {"false"}
+    # The sorted group_by uses them too.
+    assert order(sorted_path, group_by) == {"true"}
     # The result is ordered.
     assert order(sorted_path, lambda lf: lf) == {"true"}
 

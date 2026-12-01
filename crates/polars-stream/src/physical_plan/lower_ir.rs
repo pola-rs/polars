@@ -1349,11 +1349,11 @@ fn lower_ir_inner(
             let phys_input = lower_ir!(input)?;
 
             let input_schema = phys_input.output_schema(phys_sm);
-            let are_keys_sorted = ctx
-                .sortedness
-                // The sorted path needs the real order: only stated facts.
-                .are_keys_sorted_any_modulo_constants(input, &keys, expr_arena, input_schema, true)
-                .is_some();
+            // Stated or inferred facts. The order pass pins the input order for the same choice
+            // (`FactPath::select`).
+            let are_keys_sorted =
+                FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
+                    == Some(FactPath::SortedGroupBy);
 
             return build_group_by_stream_with_key_ranges(
                 phys_input,
@@ -1883,7 +1883,7 @@ fn lower_ir_inner(
 
             // Parted unique node (equal keys are contiguous), the fastest strategy. The order
             // pass pins the input order for the same choice (`FactPath::select`).
-            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, ctx.sortedness)
+            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
                 == Some(FactPath::PartedUnique);
             let are_keys_sorted = ctx
                 .sortedness

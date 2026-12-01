@@ -22,7 +22,7 @@ use crate::plans::IRStringFunction;
 use crate::plans::int_literal;
 use crate::plans::schema::join_right_output_names;
 use crate::plans::{
-    AExpr, ExprIR, FunctionIR, HintIR, IR, IRFunctionExpr, Sorted, ToFieldContext,
+    AExpr, ExprIR, FunctionIR, GroupbyOptionsIR, HintIR, IR, IRFunctionExpr, Sorted, ToFieldContext,
     constant_evaluate, into_column,
 };
 use crate::prelude::{JoinType, MaintainOrderJoin};
@@ -501,8 +501,8 @@ pub fn are_keys_sorted_any(
 /// order, as a prefix of the list, and there must be at least one. A constant key gets an
 /// arbitrary ascending sortedness: all its values are equal.
 ///
-/// With `stated_only`, only stated facts count: the sorted path of a group_by needs the real
-/// order, which an inferred fact doesn't promise.
+/// With `stated_only`, only stated facts count (the group_by fallback of a `Distinct` has no
+/// pin for the order an inferred fact depends on; `FactPath::SortedGroupBy` takes both).
 pub fn are_keys_sorted_any_modulo_constants(
     ir_sorted: Option<&IRSorted>,
     keys: &[ExprIR],
@@ -647,6 +647,9 @@ impl IRSorted {
 pub enum FactPath {
     /// `Distinct` on keys that are parted: one pass over the runs of equal keys.
     PartedUnique,
+    /// `GroupBy` on keys that are sorted modulo constants, stated or inferred: the streaming
+    /// `SortedGroupBy`, which closes a group when its run ends.
+    SortedGroupBy,
 }
 
 impl FactPath {
@@ -656,16 +659,65 @@ impl FactPath {
     /// pass (so a fact on an unordered edge has already been dropped), and the order pass calls it
     /// with the facts before the pass to pin the input's order for a node that will use them
     /// (the way a key hint pins it for a join). The choice must not depend on anything else, or
-    /// the two would disagree. The group_by of the sorted path (stated facts only until P8) adds
-    /// its arm here.
-    pub fn select(ir: &IR, ir_arena: &Arena<IR>, sortedness: &IRPlanSorted) -> Option<Self> {
+    /// the two would disagree.
+    pub fn select(
+        ir: &IR,
+        ir_arena: &Arena<IR>,
+        expr_arena: &Arena<AExpr>,
+        sortedness: &IRPlanSorted,
+    ) -> Option<Self> {
         match ir {
+            IR::GroupBy {
+                input,
+                keys,
+                apply,
+                options,
+                ..
+            } => {
+                let input_schema = ir_arena.get(*input).schema(ir_arena);
+                Self::select_group_by(
+                    keys,
+                    apply.is_some(),
+                    options,
+                    input_schema.as_ref(),
+                    expr_arena,
+                    sortedness.get(*input),
+                )
+            },
             IR::Distinct { input, options } => {
                 let input_schema = ir_arena.get(*input).schema(ir_arena);
                 Self::select_distinct(options, input_schema.as_ref(), sortedness.get(*input))
             },
             _ => None,
         }
+    }
+
+    /// `GroupBy`: the sorted path when the keys are sorted modulo constants, stated or inferred
+    /// (the lowering of `SortedGroupBy` needs the real order; stated and inferred facts both promise it).
+    /// Rolling, dynamic and `apply` group_bys, keys of unknown dtype and objects in the input
+    /// are never lowered to it.
+    pub fn select_group_by(
+        keys: &[ExprIR],
+        has_apply: bool,
+        options: &GroupbyOptionsIR,
+        input_schema: &Schema,
+        expr_arena: &Arena<AExpr>,
+        input_sorted: Option<&IRSorted>,
+    ) -> Option<Self> {
+        if keys.is_empty()
+            || has_apply
+            || options.is_rolling()
+            || options.is_dynamic()
+            || input_schema.iter_values().any(|d| d.contains_objects())
+            || keys.iter().any(|k| {
+                k.dtype(input_schema, expr_arena)
+                    .is_ok_and(|dtype| dtype.contains_unknown())
+            })
+        {
+            return None;
+        }
+        are_keys_sorted_any_modulo_constants(input_sorted, keys, expr_arena, input_schema, false)
+            .map(|_| Self::SortedGroupBy)
     }
 
     /// `Distinct`: a parted unique when the keys are contiguous and which row of a run is kept

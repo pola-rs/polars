@@ -202,7 +202,7 @@ fn modulo_constants(facts: &IRSorted, keys: &[&str], stated_only: bool, plan: &m
 }
 
 #[test]
-fn test_inferred_facts_do_not_select_the_sorted_group_by() {
+fn test_stated_only_modulo_constants_ignores_inferred_facts() {
     let (_, mut plan) = facts(df_abcf().lazy());
     let asc = |c: &str| ColOrder::new(c.into(), OrderKind::Asc, Some(false));
 

@@ -142,7 +142,7 @@ fn nodes_with_fact_path(
     // Only resolve the facts of the plan if a node could use them, and a scan could give them.
     if !nodes
         .iter()
-        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. }))
+        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. } | IR::GroupBy { .. }))
         || !nodes
             .iter()
             .any(|n| matches!(ir_arena.get(*n), IR::Scan { .. }))
@@ -156,8 +156,8 @@ fn nodes_with_fact_path(
         .copied()
         .filter(|&n| {
             let ir = ir_arena.get(n);
-            FactPath::select(ir, ir_arena, &with_scan_order).is_some()
-                && FactPath::select(ir, ir_arena, &without_scan_order).is_none()
+            FactPath::select(ir, ir_arena, expr_arena, &with_scan_order).is_some()
+                && FactPath::select(ir, ir_arena, expr_arena, &without_scan_order).is_none()
         })
         .collect()
 }
@@ -379,6 +379,11 @@ impl SimplifyIRNodeOrder<'_> {
                 {
                     *out_edge = Edge::Unordered;
                     *maintain_order = false;
+                }
+
+                // The sorted path needs the order of its input (see `Distinct`).
+                if self.fact_path_nodes.contains(&current_ir_node) {
+                    *in_edge = Edge::Ordered;
                 }
             },
 

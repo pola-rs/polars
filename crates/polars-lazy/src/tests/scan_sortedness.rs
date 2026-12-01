@@ -142,15 +142,22 @@ fn unique_a(lf: LazyFrame) -> LazyFrame {
     )
 }
 
-fn distinct_path(plan: &IRPlan) -> Option<FactPath> {
+fn node_path(plan: &IRPlan, is_node: fn(&IR) -> bool) -> Option<FactPath> {
     let sortedness = IRPlanSorted::resolve(plan.lp_top, &plan.lp_arena, &plan.expr_arena);
-    let (node, ir) = plan
+    let (_, ir) = plan
         .lp_arena
         .iter(plan.lp_top)
-        .find(|(_, ir)| matches!(ir, IR::Distinct { .. }))
+        .find(|(_, ir)| is_node(ir))
         .unwrap();
-    let _ = node;
-    FactPath::select(ir, &plan.lp_arena, &sortedness)
+    FactPath::select(ir, &plan.lp_arena, &plan.expr_arena, &sortedness)
+}
+
+fn distinct_path(plan: &IRPlan) -> Option<FactPath> {
+    node_path(plan, |ir| matches!(ir, IR::Distinct { .. }))
+}
+
+fn group_by_path(plan: &IRPlan) -> Option<FactPath> {
+    node_path(plan, |ir| matches!(ir, IR::GroupBy { .. }))
 }
 
 #[test]
@@ -187,11 +194,46 @@ fn test_unique_on_other_keys_does_not_pin_the_order() {
 }
 
 #[test]
-fn test_group_by_on_a_sorted_scan_does_not_pin_the_order() {
-    // Until the group_by takes inferred facts, it has no use of them: no pin.
+fn test_group_by_on_a_sorted_scan_selects_the_sorted_path_and_pins_the_scan() {
     let file = sorted_file("groupby");
     let q = file.scan().group_by([col("a")]).agg([col("b").sum()]);
     let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
+
+    // Constants may be anywhere in the keys.
+    let q = file.scan().group_by([col("c"), col("a")]).agg([col("b").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
+}
+
+#[test]
+fn test_group_by_on_other_keys_or_without_facts_leaves_the_scan_unordered() {
+    // Sorted on `a` says nothing of `b`.
+    let file = sorted_file("groupby-other");
+    let q = file.scan().group_by([col("b")]).agg([col("a").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_path(&plan), None);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+
+    let file = unsorted_file("groupby-nofacts");
+    let q = file.scan().group_by([col("a")]).agg([col("b").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_path(&plan), None);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_group_by_does_not_pin_what_gives_its_facts_without_the_scan_order() {
+    // The sort gives the order whatever the scan does: the scan stays unordered.
+    let file = sorted_file("groupby-sort");
+    let q = file
+        .scan()
+        .sort(["b"], Default::default())
+        .group_by([col("b")])
+        .agg([col("a").sum()]);
+    let plan = q.to_alp_optimized().unwrap();
+    assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
     assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
 }
 
