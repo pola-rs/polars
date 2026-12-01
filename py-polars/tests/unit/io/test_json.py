@@ -1303,3 +1303,114 @@ def test_ndjson_empty_schema_row_counts_follow_policy_29330(
         lf = pl.scan_ndjson([p1, p2], include_file_paths="p", n_rows=3, **kwargs)  # type: ignore[arg-type]
         out = lf.filter(pl.col("p").str.ends_with("2.ndjson")).collect(engine=engine)
         assert out.height == 1
+
+
+JSON_STRUCT_EXTENSION = "testing.json_struct_extension"
+pl.register_extension_type(JSON_STRUCT_EXTENSION, pl.Extension)
+
+
+def _read_json_column(path: str, values: list[str], dtype: pl.DataType) -> pl.Series:
+    if path == "json_decode":
+        return pl.Series("a", values).str.json_decode(dtype)
+    doc = "[" + ",".join(f'{{"a":{v}}}' for v in values) + "]"
+    return pl.read_json(io.StringIO(doc), schema={"a": dtype})["a"]
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+@pytest.mark.parametrize(
+    ("dtype", "values", "expected"),
+    [
+        (
+            pl.Array(pl.Int64, 2),
+            ["[1,2]", "null", "[3,null]"],
+            [[1, 2], None, [3, None]],
+        ),
+        (
+            pl.List(pl.Array(pl.Int64, 2)),
+            ["[[1,2],null,[3,4]]", "[]", "null"],
+            [[[1, 2], None, [3, 4]], [], None],
+        ),
+        (
+            pl.Struct({"x": pl.Array(pl.Int64, 2), "y": pl.String}),
+            ['{"x":[1,2],"y":"a"}', '{"x":null,"y":"b"}', "null"],
+            [{"x": [1, 2], "y": "a"}, {"x": None, "y": "b"}, None],
+        ),
+        (
+            pl.Array(pl.Array(pl.Int64, 2), 2),
+            ["[[1,2],[3,4]]", "[null,[5,6]]", "null"],
+            [[[1, 2], [3, 4]], [None, [5, 6]], None],
+        ),
+        (
+            pl.Array(pl.Enum(["x", "y"]), 2),
+            ['["y","x"]', '[null,"x"]'],
+            [["y", "x"], [None, "x"]],
+        ),
+    ],
+)
+def test_json_read_array(
+    path: str, dtype: pl.DataType, values: list[str], expected: list[Any]
+) -> None:
+    assert_series_equal(
+        _read_json_column(path, values, dtype),
+        pl.Series("a", expected, dtype=dtype),
+    )
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [
+        (pl.Array(pl.Int64, 2), "[1]"),
+        (pl.Array(pl.Int64, 2), "[1,2,3]"),
+        (pl.Array(pl.Int64, 2), "[]"),
+        (pl.List(pl.Array(pl.Int64, 2)), "[[1,2],[3]]"),
+        (pl.Array(pl.Array(pl.Int64, 2), 2), "[[1,2],[3]]"),
+    ],
+)
+def test_json_read_array_wrong_width_raises(
+    path: str, dtype: pl.DataType, value: str
+) -> None:
+    with pytest.raises(ComputeError, match="width"):
+        _read_json_column(path, ["null", value], dtype)
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+def test_json_read_struct_extension(path: str) -> None:
+    storage = pl.Struct({"x": pl.Int64, "y": pl.Array(pl.Int64, 2)})
+    dtype = pl.Extension(name=JSON_STRUCT_EXTENSION, storage=storage)
+    s = _read_json_column(
+        path, ['{"x":1,"y":[2,3]}', '{"x":null,"y":null}', "null"], dtype
+    )
+    expected = pl.Series(
+        "a", [{"x": 1, "y": [2, 3]}, {"x": None, "y": None}, None], dtype=storage
+    ).ext.to(dtype)
+    assert_series_equal(s, expected)
+
+
+def test_json_roundtrip_array_and_extension() -> None:
+    ext = pl.Extension(
+        name=JSON_STRUCT_EXTENSION, storage=pl.Struct({"x": pl.Array(pl.Int64, 2)})
+    )
+    df = pl.DataFrame(
+        {
+            "arr": [[1, 2], None, [None, 4]],
+            "list": [[[1, 2]], [], None],
+            "nested": [[[1, 2], [3, 4]], None, [None, [5, 6]]],
+            "ext": [{"x": [1, 2]}, None, {"x": None}],
+        },
+        schema={
+            "arr": pl.Array(pl.Int64, 2),
+            "list": pl.List(pl.Array(pl.Int64, 2)),
+            "nested": pl.Array(pl.Array(pl.Int64, 2), 2),
+            "ext": pl.Struct({"x": pl.Array(pl.Int64, 2)}),
+        },
+    ).with_columns(pl.col("ext").ext.to(ext))
+
+    assert_frame_equal(pl.read_json(io.StringIO(df.write_json()), schema=df.schema), df)
+    decoded = (
+        df.select(pl.struct(pl.all()).struct.json_encode())
+        .to_series()
+        .str.json_decode(pl.Struct(df.schema))
+        .struct.unnest()
+    )
+    assert_frame_equal(decoded, df)
