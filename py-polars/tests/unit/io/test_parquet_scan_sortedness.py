@@ -258,6 +258,35 @@ def test_enum_column_is_not_ordered_by_its_statistics(tmp_path: Path) -> None:
     assert "SORT BY" not in lf.explain()
 
 
+def test_scan_with_a_schema_has_no_facts(tmp_path: Path) -> None:
+    # The `polars:sortedness` entry doesn't say which dtype it was written for, so a
+    # read under another one (a downcast of the first key merges its runs, and the
+    # second key is then not sorted within them) must not use it. A scan given a
+    # `schema` reads no footer when planning.
+    eps = 1e-10
+    a = [1.0, 1.0, 1.0 + eps, 1.0 + eps, 2.0]
+    df = pl.DataFrame({"a": a, "b": [1, 2, 1, 2, 0]})
+    path = tmp_path / "f.parquet"
+    df.lazy().sort("a", "b").sink_parquet(path, row_group_size=2)
+    assert KEY in pq.ParquetFile(path).metadata.metadata
+    assert uses_parted_unique(pl.scan_parquet(path).unique(["a", "b"]))
+
+    lf = pl.scan_parquet(
+        path,
+        schema={"a": pl.Float32, "b": pl.Int64},
+        cast_options=pl.ScanCastOptions(float_cast="downcast"),
+    )
+    assert not uses_parted_unique(lf.unique(["a", "b"], maintain_order=False))
+    assert "SORT" in lf.sort("a", "b").explain()
+    expected = lf.collect().sort("a", "b")
+    for engine in ("streaming", "in-memory"):
+        got = lf.sort("a", "b").collect(engine=engine)  # type: ignore[arg-type]
+        assert_frame_equal(got, expected)
+        unique = lf.unique(["a", "b"], maintain_order=False)
+        got = unique.collect(engine=engine)  # type: ignore[arg-type]
+        assert got.height == expected.unique().height
+
+
 def foreign_copy(src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int) -> None:
     """A file of another tool: the Polars metadata is copied over, the data is not sorted."""
     entry = pq.ParquetFile(src).metadata.metadata[KEY]
