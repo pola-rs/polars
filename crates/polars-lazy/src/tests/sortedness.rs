@@ -1,5 +1,6 @@
 //! The plan-level sortedness facts (`IRSorted`) and what consumes them.
 
+use polars_plan::callback::PlanCallback;
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::{
     ColOrder, Constant, IRPlanSorted, IRSorted, OrderKind, are_keys_sorted_any_modulo_constants,
@@ -81,7 +82,7 @@ fn test_group_by_and_unique_output_is_parted_on_its_keys_only() {
 }
 
 #[test]
-fn test_equality_filter_makes_a_non_float_column_constant() {
+fn test_equality_filter_makes_a_column_constant() {
     let (sorted, mut plan) = facts(
         df_abcf().lazy().filter(
             col("a")
@@ -93,8 +94,8 @@ fn test_equality_filter_makes_a_non_float_column_constant() {
     let sorted = sorted.unwrap();
     assert!(sorted.is_constant("a"));
     assert!(!sorted.is_constant("c"));
-    // Floats compare -0.0 to 0.0 and NaN to NaN.
-    assert!(!sorted.is_constant("f"));
+    // Floats too: the passing rows are equal under Polars' total equality.
+    assert!(sorted.is_constant("f"));
     assert!(parted(&mut plan, Some(&sorted), &["a"]));
     assert!(!parted(&mut plan, Some(&sorted), &["a", "b"]));
 }
@@ -266,4 +267,77 @@ fn test_derived_facts_are_stated_when_their_sources_are() {
     let sorted = sorted.unwrap();
     assert!(sorted.list.iter().all(|c| c.stated));
     assert!(sorted.is_stated_constant("c"));
+}
+
+#[test]
+fn test_map_groups_has_no_facts() {
+    let q = df_abcf()
+        .lazy()
+        .filter(col("a").eq(lit(1)))
+        .group_by([col("a")])
+        .apply(
+            PlanCallback::new(|df: DataFrame| Ok(df)),
+            Arc::new(Schema::from_iter([Field::new("a".into(), DataType::Int32)])),
+        );
+    let (sorted, _) = facts(q);
+    assert!(sorted.is_none());
+}
+
+#[test]
+fn test_parted_set_matches_after_dropping_constants() {
+    let q = df_abcf()
+        .lazy()
+        .filter(col("b").eq(lit(1)))
+        .group_by([col("a"), col("b")])
+        .agg([col("c").sum()]);
+    let (sorted, mut plan) = facts(q);
+    let sorted = sorted.unwrap();
+    assert!(parted(&mut plan, Some(&sorted), &["a"]));
+    assert!(parted(&mut plan, Some(&sorted), &["a", "b"]));
+}
+
+#[test]
+fn test_empty_keys_are_never_parted_or_sorted() {
+    let (sorted, mut plan) = facts(sort_ab(df_abcf().lazy().filter(col("c").eq(lit(1)))));
+    let sorted = sorted.unwrap();
+    assert!(!parted(&mut plan, Some(&sorted), &[]));
+    let schema = plan.lp_arena.get(plan.lp_top).schema(&plan.lp_arena);
+    assert!(
+        polars_plan::plans::are_keys_sorted_any_modulo_constants(
+            Some(&sorted),
+            &[],
+            &plan.expr_arena,
+            schema.as_ref()
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn test_filters_without_an_and_of_equalities_have_no_constant() {
+    for predicate in [
+        col("a").eq(lit(1)).or(col("c").eq(lit(1))),
+        col("a").eq(lit(1)).not(),
+        col("a").eq(lit(1)).or(col("a").eq(lit(2))),
+    ] {
+        let (sorted, _) = facts(df_abcf().lazy().filter(predicate));
+        assert!(sorted.is_none_or(|s| !s.is_constant("a")));
+    }
+}
+
+#[test]
+fn test_categorical_and_decimal_equality_make_constants() {
+    let df = df!("k" => &["x", "y"], "d" => &[1i64, 2]).unwrap();
+    let q = df
+        .lazy()
+        .with_columns([
+            col("k").cast(DataType::from_categories(Categories::global())),
+            col("d").cast(DataType::Decimal(10, 2)),
+        ])
+        .filter(col("k").eq(lit("x")))
+        .filter(col("d").eq(lit(1i64).cast(DataType::Decimal(10, 2))));
+    let (sorted, _) = facts(q);
+    let sorted = sorted.unwrap();
+    assert!(sorted.is_constant("k"));
+    assert!(sorted.is_constant("d"));
 }

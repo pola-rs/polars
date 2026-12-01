@@ -333,12 +333,14 @@ pub struct IRSorted {
     /// Column sets whose equal tuples are contiguous in any order of the rows (the output of a
     /// group_by or distinct on exactly these columns). Only matched as an exact set.
     pub parted_sets: Arc<[PartedSet]>,
-    /// Columns that hold a single value in every row.
+    /// Columns that hold a single value in every row: all their values are equal under Polars'
+    /// total equality (every NaN is equal, and `-0.0 == 0.0`), not necessarily bit-identical.
+    /// Consumers must never substitute a literal for the data of such a column.
     pub constants: Arc<[Constant]>,
 }
 
-// Provenance: a fact derived from an inferred one is inferred, and a fact that several sources
-// give is as certain as the least certain of them.
+// Provenance: a fact derived from an inferred one is inferred. A constant that several sources
+// give is stated if any one of them states it (each alone proves it).
 
 impl IRSorted {
     pub fn from_list(list: impl Into<Arc<[ColOrder]>>) -> Self {
@@ -408,7 +410,8 @@ impl IRSorted {
         let mut constants = self.constants.to_vec();
         for c in new {
             match constants.iter_mut().find(|o| o.column == c.column) {
-                Some(o) => o.stated &= c.stated,
+                // Either source proves it: it is stated if one of them states it.
+                Some(o) => o.stated |= c.stated,
                 None => constants.push(c),
             }
         }
@@ -474,6 +477,9 @@ pub fn are_keys_sorted_any_modulo_constants(
     stated_only: bool,
 ) -> Option<Vec<AExprSorted>> {
     let ir_sorted = ir_sorted?;
+    if keys.is_empty() {
+        return None;
+    }
     let is_constant = |c: &str| {
         if stated_only {
             ir_sorted.is_stated_constant(c)
@@ -539,6 +545,9 @@ pub fn are_keys_parted(
     let Some(ir_sorted) = ir_sorted else {
         return false;
     };
+    if keys.is_empty() {
+        return false;
+    }
     if are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema).is_some() {
         return true;
     }
@@ -557,11 +566,16 @@ pub fn are_keys_parted(
         return !keys.is_empty();
     }
 
-    if ir_sorted
-        .parted_sets
-        .iter()
-        .any(|s| same_set(&s.columns, &set))
-    {
+    // Constants are dropped from the sets as well: they don't split any run.
+    if ir_sorted.parted_sets.iter().any(|s| {
+        let reduced: Vec<PlSmallStr> = s
+            .columns
+            .iter()
+            .filter(|c| !ir_sorted.is_constant(c))
+            .cloned()
+            .collect();
+        same_set(&reduced, &set)
+    }) {
         return true;
     }
     let mut prefix: Vec<&PlSmallStr> = Vec::new();
@@ -827,15 +841,18 @@ fn is_sorted_rec(
             }
         },
         #[cfg(feature = "dynamic_group_by")]
-        IR::GroupBy { options, .. } if options.is_rolling() => {
+        IR::GroupBy { keys, options, .. } if options.is_rolling() => {
             let Some(rolling_options) = &options.rolling else {
                 unreachable!()
             };
-            Some(IRSorted::from_list([ColOrder::new(
-                rolling_options.index_column.clone(),
-                OrderKind::SortedUnknown,
-                None,
-            )]))
+            // With keys, the index column is only sorted within each group.
+            keys.is_empty().then(|| {
+                IRSorted::from_list([ColOrder::new(
+                    rolling_options.index_column.clone(),
+                    OrderKind::SortedUnknown,
+                    None,
+                )])
+            })
         },
         #[cfg(feature = "dynamic_group_by")]
         IR::GroupBy { keys, options, .. } if options.is_dynamic() => {
@@ -854,10 +871,17 @@ fn is_sorted_rec(
             input,
             keys,
             maintain_order,
+            apply,
             ..
         } => {
             let input = *input;
             let input_sorted = rec!(input);
+
+            // A user function (`map_groups`) may return several rows per key or rewrite the
+            // key columns: nothing is known about its output.
+            if apply.is_some() {
+                return None;
+            }
 
             // The output has one row per distinct key, in any order of the rows.
             let key_names = keys.iter().map(|e| e.output_name().clone()).collect_vec();
@@ -1146,8 +1170,8 @@ fn expr_constants(
 }
 
 /// Collect the columns that a predicate pins to a single value: the conjuncts `col == literal`
-/// where the column is not a float (`-0.0 == 0.0` and NaNs equal different values) and the literal
-/// is not null.
+/// where the literal is not null. Floats qualify: the rows that pass are equal under Polars' total
+/// equality, which group_by, unique and the sorted checks all use.
 fn filter_constants(
     predicate: Node,
     arena: &Arena<AExpr>,
@@ -1172,10 +1196,10 @@ fn filter_constants(
             if !lit.is_scalar() || lit.is_null() {
                 return;
             }
-            let Some(dtype) = schema.get(col) else {
+            if schema.get(col).is_none() {
                 return;
-            };
-            if !dtype.is_float() && !out.contains(col) {
+            }
+            if !out.contains(col) {
                 out.push(col.clone());
             }
         },
@@ -1480,4 +1504,27 @@ fn int_clip_bounds(inputs: &[ExprIR], arena: &Arena<AExpr>) -> Option<(i128, i12
         int_literal(max.node(), arena)?,
     );
     (min <= max).then_some((min, max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_with_constants_is_stated_if_any_source_states_it() {
+        let inferred = || IRSorted {
+            constants: [Constant::new("c".into(), false)].into(),
+            ..Default::default()
+        };
+        // A filter states `c == lit` itself.
+        let merged = inferred().with_constants([Constant::new("c".into(), true)]);
+        assert!(merged.is_stated_constant("c"));
+        // An inferred source doesn't weaken a stated one.
+        let merged = IRSorted::default()
+            .with_constants([Constant::new("c".into(), true)])
+            .with_constants([Constant::new("c".into(), false)]);
+        assert!(merged.is_stated_constant("c"));
+        let merged = inferred().with_constants([Constant::new("c".into(), false)]);
+        assert!(merged.is_constant("c") && !merged.is_stated_constant("c"));
+    }
 }
