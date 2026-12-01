@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use polars_buffer::Buffer;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
@@ -12,6 +12,13 @@ use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
 use crate::parquet::schema::types::ParquetType;
 pub use crate::parquet::thrift_format::KeyValue;
+use crate::write::FileSortedness;
+
+/// The row order a footer states, as inferred by `polars_io::parquet::sortedness`.
+#[derive(Debug, Clone)]
+pub struct FooterSortedness {
+    pub sortedness: FileSortedness,
+}
 
 /// Metadata for a Parquet file.
 //
@@ -63,6 +70,9 @@ pub struct FileMetadata {
     ///
     /// Not serialized, so is always `None` after deserializing.
     pub(crate) decryptor: Option<Arc<FileDecryptor>>,
+    /// The row order the footer states, computed once by [`Self::sortedness_with`]. Derived from
+    /// the other fields: don't change them after it is read.
+    pub(super) sortedness: OnceLock<Option<FooterSortedness>>,
 }
 
 impl FileMetadata {
@@ -74,6 +84,14 @@ impl FileMetadata {
     /// Returns the file-level key-value metadata, if present.
     pub fn key_value_metadata(&self) -> &Option<Vec<KeyValue>> {
         &self.key_value_metadata
+    }
+
+    /// The row order this footer states, from `compute` on the first call and remembered after.
+    pub fn sortedness_with(
+        &self,
+        compute: impl FnOnce(&Self) -> Option<FooterSortedness>,
+    ) -> Option<&FooterSortedness> {
+        self.sortedness.get_or_init(|| compute(self)).as_ref()
     }
 
     /// Returns column order for the `i`th leaf column in this file.
@@ -198,6 +216,7 @@ impl FileMetadata {
             column_orders,
             footer_buf: self.footer_buf.clone(),
             decryptor: self.decryptor.clone(),
+            sortedness: OnceLock::new(),
         })
     }
 
@@ -265,6 +284,7 @@ impl FileMetadata {
             column_orders,
             footer_buf,
             decryptor,
+            sortedness: OnceLock::new(),
         })
     }
 }
@@ -417,6 +437,7 @@ mod tests {
             schema_descr,
             footer_buf,
             decryptor: None,
+            sortedness: OnceLock::new(),
         }
     }
 

@@ -10,6 +10,8 @@
 // into it; the existing `chunk.statistics(footer_buf)` accessor works
 // unchanged.
 
+use std::sync::OnceLock;
+
 use polars_buffer::Buffer;
 use polars_parquet_format::{ColumnCryptoMetaData, EncryptionWithColumnKey};
 use serde::{Deserialize, Serialize};
@@ -260,6 +262,7 @@ impl<'de> Deserialize<'de> for FileMetadata {
             column_orders,
             footer_buf,
             decryptor: None,
+            sortedness: OnceLock::new(),
         })
     }
 }
@@ -431,6 +434,7 @@ mod tests {
             column_orders: None,
             footer_buf: Buffer::default(),
             decryptor: None,
+            sortedness: OnceLock::new(),
         }
     }
 

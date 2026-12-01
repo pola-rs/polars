@@ -572,7 +572,13 @@ mod footer_sortedness {
 
     fn sorted_names(md: &polars_parquet::parquet::metadata::FileMetadata) -> Vec<String> {
         footer_sortedness(md)
-            .map(|s| s.sorted.into_iter().map(|c| c.column).collect())
+            .map(|s| {
+                s.sortedness
+                    .sorted
+                    .iter()
+                    .map(|c| c.column.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -590,7 +596,10 @@ mod footer_sortedness {
 
     #[test]
     fn test_polars_entry_gives_order_and_constants() -> PolarsResult<()> {
-        let facts = footer_sortedness(&polars_file()?).unwrap();
+        let facts = footer_sortedness(&polars_file()?)
+            .unwrap()
+            .sortedness
+            .clone();
         assert_eq!(facts.sorted.len(), 1);
         assert_eq!(facts.sorted[0].column, "a");
         assert_eq!(facts.constant, ["d"]);
@@ -604,14 +613,20 @@ mod footer_sortedness {
         // but not the constants of the entry.
         let mut md = polars_file()?;
         md.created_by = Some("parquet-cpp-arrow version 1".to_string());
-        let facts = footer_sortedness(&md).unwrap();
+        let facts = &footer_sortedness(&md).unwrap().sortedness;
         assert!(facts.constant.is_empty());
         assert_eq!(sorted_names(&md), ["a"]);
 
         // The entry is of another file: the row count differs.
         let mut md = polars_file()?;
         md.num_rows += 1;
-        assert!(footer_sortedness(&md).unwrap().constant.is_empty());
+        assert!(
+            footer_sortedness(&md)
+                .unwrap()
+                .sortedness
+                .constant
+                .is_empty()
+        );
         Ok(())
     }
 

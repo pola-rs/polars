@@ -39,7 +39,7 @@ pub(super) fn scan_sortedness(
             return None;
         }
         let md = metadata_per_source.first_metadata()?;
-        let facts = polars_io::parquet::sortedness::footer_sortedness(md)?;
+        let facts = &polars_io::parquet::sortedness::footer_sortedness(md)?.sortedness;
 
         let schema = output_schema.unwrap_or(&file_info.schema);
         let present = |c: &str| schema.contains(c);

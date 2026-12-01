@@ -15,17 +15,21 @@
 
 use std::cmp::Ordering;
 
-use polars_parquet::parquet::metadata::{ColumnOrder, FileMetadata, SortOrder, get_sort_order};
+use polars_parquet::parquet::metadata::{
+    ColumnOrder, FileMetadata, FooterSortedness, SortOrder, get_sort_order,
+};
 use polars_parquet::parquet::schema::types::PhysicalType;
 use polars_parquet::parquet::statistics::Statistics;
 use polars_parquet::write::{FileSortedness, SortedColumn, SortingColumn};
 
 /// The facts the footer of a file states about the order of its rows, by column name. `None` if
-/// it states nothing. Every fact is inferred from the file, not stated by the user.
-pub fn footer_sortedness(md: &FileMetadata) -> Option<FileSortedness> {
-    from_polars_entry(md)
-        .or_else(|| from_sorting_columns(md))
-        .filter(|s| !s.is_empty())
+/// it states nothing. Every fact is inferred from the file, not stated by the user. Computed
+/// once per footer.
+pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
+    md.sortedness_with(|md| {
+        let sortedness = from_polars_entry(md).or_else(|| from_sorting_columns(md))?;
+        (!sortedness.is_empty()).then_some(FooterSortedness { sortedness })
+    })
 }
 
 /// Was the file written by Polars?
