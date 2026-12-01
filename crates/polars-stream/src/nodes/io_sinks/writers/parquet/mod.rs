@@ -8,6 +8,7 @@ use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
+use polars_io::parquet::write::can_state_order;
 use polars_io::prelude::{ParquetWriteOptions, get_encodings};
 use polars_parquet::arrow::geo::{GEO_KEY, validate_geo_schema};
 use polars_parquet::write::{
@@ -59,9 +60,8 @@ fn sorting_keys(
         ) else {
             break;
         };
-        // Written values must order as the plan's: categoricals order by their categories or
-        // lexically but are written as their strings.
-        if dtype.is_nested() || dtype.is_categorical() || dtype.is_enum() || dtype.is_object() {
+        // Written values must order as the plan's.
+        if !can_state_order(dtype) {
             break;
         }
         keys.push(SortingKey {

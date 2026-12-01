@@ -10,6 +10,7 @@ use polars::io::parquet::write::ParquetWriter;
 use polars_buffer::Buffer;
 use polars_core::df;
 use polars_core::prelude::*;
+use polars_core::series::IsSorted;
 use polars_parquet::parquet::compression::{BrotliLevel, CompressionOptions};
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::parquet::metadata::{Descriptor, SchemaDescriptor};
@@ -400,7 +401,8 @@ fn test_parquet_sortedness_entry_keeps_user_metadata() -> PolarsResult<()> {
     assert!(keys.contains(&"polars:sortedness"));
     assert!(keys.contains(&"ARROW:schema"));
 
-    // A user's entry of the name is kept as is.
+    // The writer owns the key: a user's entry of the name (often copied from another file) is
+    // replaced by the file's own.
     let mut buf = Cursor::new(Vec::new());
     ParquetWriter::new(&mut buf)
         .with_key_value_metadata(Some(KeyValueMetadata::from_static(vec![(
@@ -418,7 +420,9 @@ fn test_parquet_sortedness_entry_keeps_user_metadata() -> PolarsResult<()> {
         .filter(|kv| kv.key == "polars:sortedness")
         .map(|kv| kv.value.as_deref())
         .collect();
-    assert_eq!(values, [Some("mine")]);
+    assert_eq!(values.len(), 1);
+    let own = polars_parquet::write::FileSortedness::from_json(values[0].unwrap()).unwrap();
+    assert_eq!(own.rows, 3);
     Ok(())
 }
 
@@ -449,4 +453,113 @@ fn test_parquet_parted_columns_come_from_the_writer_hook() -> PolarsResult<()> {
     assert_eq!(sortedness.sorted.len(), 1);
     assert_eq!(sortedness.sorted[0].column, "b");
     Ok(())
+}
+
+/// `sorting_columns` hold leaf indices: the eager reader flags the column they refer to, not the
+/// top-level column with the same position.
+#[test]
+fn test_eager_reader_maps_sorting_column_leaf_to_top_level() {
+    use polars::prelude::get_encodings;
+    use polars_arrow::array::{Int32Array, StructArray};
+    use polars_arrow::datatypes::{ArrowDataType, ArrowSchema, Field};
+    use polars_arrow::record_batch::RecordBatchT;
+    use polars_parquet::write::{
+        CompressionOptions as Compression, FileWriter as ArrowFileWriter, RowGroupIterator,
+        SortingColumn, StatisticsOptions, Version as V, WriteOptions as WOptions,
+    };
+
+    let x = Int32Array::from_slice([9, 8, 7]);
+    let y = Int32Array::from_slice([1, 2, 3]);
+    let struct_dtype = ArrowDataType::Struct(vec![
+        Field::new("x".into(), ArrowDataType::Int32, true),
+        Field::new("y".into(), ArrowDataType::Int32, true),
+    ]);
+    let s = StructArray::new(struct_dtype.clone(), 3, vec![x.boxed(), y.boxed()], None);
+    let a = Int32Array::from_slice([1, 2, 3]);
+    let schema = ArrowSchema::from_iter([
+        Field::new("s".into(), struct_dtype, true),
+        Field::new("a".into(), ArrowDataType::Int32, true),
+    ]);
+    let chunk = RecordBatchT::new(
+        3,
+        std::sync::Arc::new(schema.clone()),
+        vec![s.boxed(), a.boxed()],
+    );
+
+    let flagged = |leaf: i32| {
+        let options = WOptions {
+            statistics: StatisticsOptions::default(),
+            compression: Compression::Uncompressed,
+            version: V::V1,
+            data_page_size: None,
+        };
+        let encodings = get_encodings(&schema);
+        let groups =
+            RowGroupIterator::try_new([Ok(chunk.clone())].into_iter(), &schema, options, encodings)
+                .unwrap();
+        let mut writer =
+            ArrowFileWriter::try_new(Cursor::new(vec![]), schema.clone(), options, None).unwrap();
+        for group in groups {
+            writer
+                .write_with_sorting_columns(
+                    3,
+                    group.unwrap(),
+                    Some(vec![SortingColumn {
+                        column_idx: leaf,
+                        descending: false,
+                        nulls_first: false,
+                    }]),
+                )
+                .unwrap();
+        }
+        writer.end(None).unwrap();
+        let mut buf = writer.into_inner();
+        buf.set_position(0);
+        let df = ParquetReader::new(buf).finish().unwrap();
+        df.column("a").unwrap().is_sorted_flag()
+    };
+    // `a` is the third leaf, after the two of `s`.
+    assert_eq!(flagged(2), IsSorted::Ascending);
+    // The second leaf is `s.y`: `a` is not what it refers to.
+    assert_eq!(flagged(1), IsSorted::Not);
+}
+
+/// Sorted flags of a frame are only written for types whose written order is the frame's.
+#[cfg(all(feature = "dtype-i128", feature = "dtype-struct"))]
+#[test]
+fn test_frame_sorted_flags_only_for_ordered_types() {
+    use polars::io::parquet::write::can_state_order;
+
+    assert!(can_state_order(&DataType::Int32));
+    assert!(can_state_order(&DataType::String));
+    assert!(!can_state_order(&DataType::Int128));
+    assert!(!can_state_order(&DataType::UInt128));
+    assert!(!can_state_order(&DataType::Struct(vec![Field::new(
+        "x".into(),
+        DataType::Int32
+    )])));
+
+    let mut a = Column::new("a".into(), [1i32, 2, 3]);
+    a.set_sorted_flag(IsSorted::Ascending);
+    let mut wide = Column::new("wide".into(), [1i32, 2, 3])
+        .cast(&DataType::Int128)
+        .unwrap();
+    wide.set_sorted_flag(IsSorted::Ascending);
+    let mut df = DataFrame::new_infer_height(vec![a, wide]).unwrap();
+
+    let mut buf = Cursor::new(Vec::new());
+    ParquetWriter::new(&mut buf)
+        .with_detect_sorting(false)
+        .finish(&mut df)
+        .unwrap();
+    buf.set_position(0);
+    let md = read_metadata(&mut buf).unwrap();
+    let sorting: Vec<_> = md.row_groups[0]
+        .sorting_columns()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.column_idx)
+        .collect();
+    // Only `a`: the 128-bit integers are written as bytes, which Parquet orders as unsigned.
+    assert_eq!(sorting, [0]);
 }

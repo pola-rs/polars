@@ -29,6 +29,11 @@ impl<W: Write> FileWriter<W> {
         self.options
     }
 
+    /// The number of rows written so far.
+    pub fn num_rows(&self) -> u64 {
+        self.writer.num_rows()
+    }
+
     /// The [`SchemaDescriptor`] assigned to this file
     pub fn parquet_schema(&self) -> &SchemaDescriptor {
         self.writer.schema()

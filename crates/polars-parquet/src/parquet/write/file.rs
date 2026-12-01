@@ -234,6 +234,14 @@ impl<W: Write> FileWriter<W> {
         &self.schema
     }
 
+    /// The number of rows written so far.
+    pub fn num_rows(&self) -> u64 {
+        self.row_groups
+            .iter()
+            .map(|group| group.num_rows as u64)
+            .sum()
+    }
+
     /// The row groups written so far.
     /// Unlike [`Self::metadata`], these still hold the statistics of encrypted columns!
     /// Check `crypto_metadata` before exposing anything derived from them.

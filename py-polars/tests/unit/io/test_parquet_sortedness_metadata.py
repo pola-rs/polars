@@ -108,7 +108,21 @@ def test_user_metadata_is_written_alongside() -> None:
     assert b"ARROW:schema" in md
 
 
-def test_user_entry_of_the_same_name_wins() -> None:
-    df = pl.DataFrame({"a": [1, 2, 3]})
-    f = written(df, metadata={"polars:sortedness": "mine"})
-    assert file_metadata(f)[KEY] == b"mine"
+def test_user_entry_of_the_same_name_is_replaced() -> None:
+    # The writer owns the key: an entry copied from another file (here by
+    # `write_parquet(metadata=read_parquet_metadata(...))`) or made up is never kept.
+    sorted_df = pl.DataFrame({"a": [1, 2, 3]})
+    stale = file_metadata(written(sorted_df))[KEY].decode()
+    assert json.loads(stale)["rows"] == 3
+
+    # Of another length: the file's own.
+    f = written(sorted_df.head(2), metadata={"polars:sortedness": stale})
+    assert json.loads(file_metadata(f)[KEY])["rows"] == 2
+    # Nothing to say about the file: no entry.
+    f = written(pl.DataFrame({"a": [3, 1, 2]}), metadata={"polars:sortedness": stale})
+    assert KEY not in file_metadata(f)
+    f = written(sorted_df, metadata={"polars:sortedness": "mine"})
+    assert json.loads(file_metadata(f)[KEY])["sorted"][0]["column"] == "a"
+    # Also when detection is off.
+    f = written(sorted_df, metadata={"polars:sortedness": stale}, detect_sorting=False)
+    assert KEY not in file_metadata(f)

@@ -42,6 +42,10 @@ pub enum Boundary {
 }
 
 impl Boundary {
+    fn is_float(&self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
     fn compare(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
@@ -272,7 +276,6 @@ impl ColumnOrder {
                     PrimitiveType::Int16 => prim!(i16),
                     PrimitiveType::Int32 => prim!(i32),
                     PrimitiveType::Int64 => prim!(i64),
-                    PrimitiveType::Int128 => prim!(i128),
                     PrimitiveType::UInt8 => prim!(u8),
                     PrimitiveType::UInt16 => prim!(u16),
                     PrimitiveType::UInt32 => prim!(u32),
@@ -499,10 +502,13 @@ fn plan_nulls_first(key: &SortingKey) -> bool {
 
 /// The `sorting_columns` of one row group.
 ///
-/// `plan` is a lexicographic order known from the plan; it is stated as is (cut where a key
-/// cannot be stated, or a float column holds a NaN) and followed by each other column that is
-/// sorted on its own: a column sorted on its own is sorted within every run of equal leading keys.
-/// Columns whose values are all equal are not stated.
+/// Of the lexicographic order `plan` only the first key is stated: readers up to Polars 1.30 mark
+/// every listed integer column as sorted on its own, which is wrong for the later keys. The whole
+/// order is for `polars:sortedness`. It is followed by each other column that is sorted on its own
+/// (valid for any reader). Columns whose values are all equal are not stated.
+///
+/// Only columns without a nested column before them are stated, as a leaf index is then also the
+/// top-level index, which is what readers up to Polars 1.30 compare it with.
 ///
 /// `orders` is one entry per top-level column and `leaf_offsets` the index of its first leaf.
 /// Nested columns are not stated: their `Order` is `Unknown` and `key_ok` is not set.
@@ -513,16 +519,19 @@ pub fn sorting_columns(
 ) -> Vec<SortingColumn> {
     let mut out = Vec::new();
     let mut listed = vec![false; orders.len()];
-    for key in &plan[..plan_prefix(orders, plan)] {
-        out.push(SortingColumn {
-            column_idx: leaf_offsets[key.column] as i32,
-            descending: key.descending,
-            nulls_first: plan_nulls_first(key),
-        });
-        listed[key.column] = true;
+    let statable = |i: usize| leaf_offsets[i] == i;
+    if let Some(key) = plan[..plan_prefix(orders, plan)].first() {
+        if statable(key.column) {
+            out.push(SortingColumn {
+                column_idx: leaf_offsets[key.column] as i32,
+                descending: key.descending,
+                nulls_first: plan_nulls_first(key),
+            });
+            listed[key.column] = true;
+        }
     }
     for (i, order) in orders.iter().enumerate() {
-        if listed[i] {
+        if listed[i] || !statable(i) {
             continue;
         }
         if let Order::Sorted {
@@ -556,8 +565,11 @@ pub struct SortedColumn {
 
 /// What the file says about its rows, by column name.
 ///
-/// The entry is JSON: `{"version": 1, "sorted": [{"column", "descending", "nulls_first"}, ..],
-/// "constant": [column, ..], "parted": [[column, ..], ..]}`.
+/// The entry is JSON: `{"version": 1, "rows": n, "sorted": [{"column", "descending",
+/// "nulls_first"}, ..], "constant": [column, ..], "parted": [[column, ..], ..]}`.
+/// - `rows`: the number of rows of the file. The writer always replaces the entry of the name, but
+///   other tools copy the metadata of a file into another: a reader trusts the entry only for a
+///   file written by Polars (`created_by`) with this many rows.
 /// - `sorted`: the rows of the whole file (across row groups) are in this lexicographic order.
 ///   The columns after the first are only ordered within runs of equal leading columns.
 /// - `constant`: every row has the same value in the column (null is a value), so its minimum
@@ -568,6 +580,8 @@ pub struct SortedColumn {
 /// Readers ignore keys and versions they don't know.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileSortedness {
+    /// The number of rows of the file, for a reader to check the entry is of this file's data.
+    pub rows: u64,
     pub sorted: Vec<SortedColumn>,
     pub constant: Vec<String>,
     pub parted: Vec<Vec<String>>,
@@ -585,6 +599,7 @@ impl FileSortedness {
         }
         let value = serde_json::json!({
             "version": SORTEDNESS_VERSION,
+            "rows": self.rows,
             "sorted": self.sorted.iter().map(|s| serde_json::json!({
                 "column": s.column,
                 "descending": s.descending,
@@ -632,6 +647,7 @@ impl FileSortedness {
             .map(names)
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            rows: value.get("rows")?.as_u64()?,
             sorted,
             constant,
             parted,
@@ -695,16 +711,17 @@ impl ColumnChain {
         if !self.sorted {
             return;
         }
-        // Without boundaries nothing can be chained (not scanned for them).
+        // Without boundaries nothing can be chained (not scanned for them, or of a type they
+        // are not kept for): a column with no boundary and not all null is unknown.
         let has_values = order.first.is_some();
-        if has_values && order.last.is_none() {
+        let all_null = !has_values && order.null_count > 0;
+        if (has_values && order.last.is_none()) || (!has_values && !all_null) {
             self.sorted = false;
             self.constant = Constant::No;
             return;
         }
 
         // Nulls: all at the start of the file or all at its end.
-        let all_null = !has_values;
         let violated = if all_null {
             // After values they are at the end.
             if self.phase != NullsPhase::Head {
@@ -744,7 +761,11 @@ impl ColumnChain {
         // Constant: every group is all null, or has no nulls and the same single value.
         self.constant = match (&self.constant, all_null) {
             (Constant::Init | Constant::AllNull, true) => Constant::AllNull,
-            (Constant::Init, false) if descending.is_none() && order.null_count == 0 => {
+            (Constant::Init, false)
+                if descending.is_none()
+                    && order.null_count == 0
+                    && !order.first.as_ref().unwrap().is_float() =>
+            {
                 Constant::Value(order.first.clone().unwrap())
             },
             (Constant::Value(v), false)
@@ -967,16 +988,34 @@ mod tests {
             detected.clone(),
             ColumnOrder::sorted(2, false, true),
         ];
-        // The second top-level column has 2 leaves, so later ones shift.
-        let offsets = [0, 1, 3, 4];
-        let got = sorting_columns(&orders, &offsets, &[key(1)]);
-        let want = [(1, false, true), (3, true, false), (4, false, true)];
-        assert_eq!(
+        let cols = |got: Vec<SortingColumn>| {
             got.iter()
                 .map(|s| (s.column_idx, s.descending, s.nulls_first))
-                .collect::<Vec<_>>(),
-            want
+                .collect::<Vec<_>>()
+        };
+        // The second top-level column has 2 leaves, so the leaf index of later ones is not their
+        // top-level index: they are not stated.
+        let offsets = [0, 1, 3, 4];
+        assert_eq!(
+            cols(sorting_columns(&orders, &offsets, &[key(1)])),
+            [(1, false, true)]
         );
+        // Without a nested column, the plan's first key and the independently sorted columns.
+        let offsets = [0, 1, 2, 3];
+        assert_eq!(
+            cols(sorting_columns(&orders, &offsets, &[key(1)])),
+            [(1, false, true), (2, true, false), (3, false, true)]
+        );
+        // Only the first key of a lexicographic order is stated.
+        let mut other_key = plan_col.clone();
+        other_key.null_count = 0;
+        let orders2 = [plan_col.clone(), other_key];
+        assert_eq!(
+            cols(sorting_columns(&orders2, &[0, 1], &[key(0), key(1)])),
+            [(0, false, true)]
+        );
+        // A key after a nested column is not stated.
+        assert!(sorting_columns(&orders2, &[0, 2], &[key(1)]).is_empty());
 
         // A plan key with unknown null placement is only stated without nulls; the list is cut.
         let mut with_nulls = plan_col.clone();
@@ -1083,6 +1122,26 @@ mod tests {
     }
 
     #[test]
+    fn floats_are_never_constant() {
+        // `0.0 == -0.0` and may differ in sign.
+        let a = PrimitiveArray::<f64>::from_slice([0.0, -0.0]);
+        let mut state = SortingState::new(&[field("a")], vec![], vec![]);
+        state.row_group(&[ColumnOrder::detect(&a)]);
+        let f = state.file_sortedness();
+        assert!(f.constant.is_empty());
+    }
+
+    #[test]
+    fn missing_boundaries_are_unknown() {
+        // Sorted by a flag of the frame, for a type no boundary is kept for: it is not all null.
+        let mut state = SortingState::new(&[field("a"), field("b")], vec![], vec![]);
+        state.row_group(&[ColumnOrder::sorted(0, false, false), column(&[Some(1)])]);
+        let f = state.file_sortedness();
+        assert_eq!(f.constant, ["b"]);
+        assert!(f.sorted.is_empty());
+    }
+
+    #[test]
     fn unknown_row_group_breaks_the_file() {
         let mut state = SortingState::new(&[field("a")], vec![], vec![vec!["a".to_string()]]);
         state.row_group(&[column(&[Some(1), Some(2)])]);
@@ -1115,6 +1174,7 @@ mod tests {
     #[test]
     fn metadata_json_round_trips() {
         let f = FileSortedness {
+            rows: 12,
             sorted: vec![sorted_column(true, true)],
             constant: vec!["c".to_string()],
             parted: vec![vec!["a".to_string(), "b".to_string()]],

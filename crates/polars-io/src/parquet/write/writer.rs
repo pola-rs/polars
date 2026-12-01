@@ -176,9 +176,9 @@ where
             sorting: Mutex::new(None),
         };
         // Not for encrypted files: the footer would show which columns are sorted.
-        Ok(if self.detect_sorting && self.encryption.is_none() {
+        Ok(if self.encryption.is_none() {
             let fields = batched.parquet_schema.fields().to_vec();
-            batched.with_sorting(&fields, true, Vec::new(), Vec::new())
+            batched.with_sorting(&fields, self.detect_sorting, Vec::new(), Vec::new())
         } else {
             batched
         })

@@ -10,8 +10,8 @@ use polars_core::series::IsSorted;
 use polars_parquet::read::{ParquetError, fallible_streaming_iterator};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Compressor, DynIter, DynStreamingIterator, Encoding,
-    FallibleStreamingIterator, FileWriter, Page, ParquetType, RowGroupIterColumns, SORTEDNESS_KEY,
-    SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
+    FallibleStreamingIterator, FileSortedness, FileWriter, Page, ParquetType, RowGroupIterColumns,
+    SORTEDNESS_KEY, SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
     schema_to_metadata_key,
 };
 use rayon::prelude::*;
@@ -216,24 +216,27 @@ impl<W: Write> BatchedWriter<W> {
             })
             .transpose()?;
 
-        // The order of the rows, unless the metadata already has an entry of that name.
+        // The order of the rows. The writer owns this key: an entry of a user's metadata (often
+        // copied from another file's) is replaced, or dropped if there is nothing to say.
         let sortedness = self
             .sorting
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|state| state.file_sortedness().to_key_value());
-        let key_value_metadata = match sortedness {
-            Some(kv) => {
-                let mut out = key_value_metadata
-                    .unwrap_or_else(|| vec![schema_to_metadata_key(writer.schema())]);
-                if !out.iter().any(|existing| existing.key == SORTEDNESS_KEY) {
-                    out.push(kv);
-                }
-                Some(out)
-            },
-            None => key_value_metadata,
-        };
+            .map(|state| FileSortedness {
+                rows: writer.num_rows(),
+                ..state.file_sortedness()
+            })
+            .and_then(|f| f.to_key_value());
+        let mut key_value_metadata = key_value_metadata;
+        if let Some(out) = key_value_metadata.as_mut() {
+            out.retain(|kv| kv.key != SORTEDNESS_KEY);
+        }
+        if let Some(kv) = sortedness {
+            key_value_metadata
+                .get_or_insert_with(|| vec![schema_to_metadata_key(writer.schema())])
+                .push(kv);
+        }
 
         let size = writer.end(key_value_metadata)?;
         Ok(size)
@@ -370,11 +373,23 @@ fn create_eager_serializer(
 /// The IsSorted flags of the frame's columns: `Some(descending)` for a sorted column that cannot be
 /// misread: no nulls (the flag does not say where they are) and not a float (it does not say how
 /// NaN orders).
+/// Whether a column of this type is written such that a sorted order of its values is the order
+/// Parquet readers see: not for nested types, categoricals (which order by their categories or
+/// lexically but are written as strings), enums, objects, and 128-bit integers (written as bytes
+/// without a logical type, which Parquet orders as unsigned).
+pub fn can_state_order(dtype: &DataType) -> bool {
+    !(dtype.is_nested()
+        || dtype.is_categorical()
+        || dtype.is_enum()
+        || dtype.is_object()
+        || matches!(dtype, DataType::Int128 | DataType::UInt128))
+}
+
 fn frame_sorted_flags(df: &DataFrame) -> Vec<Option<bool>> {
     df.columns()
         .iter()
         .map(|c| {
-            if c.null_count() > 0 || c.dtype().is_float() {
+            if c.null_count() > 0 || c.dtype().is_float() || !can_state_order(c.dtype()) {
                 return None;
             }
             match c.is_sorted_flag() {

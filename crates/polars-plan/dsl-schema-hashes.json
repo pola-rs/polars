@@ -150,7 +150,7 @@
   "ParquetEncryptionKey": "efc6c56a7bb816b018fcd60d345892a1be35451790d704cb701959977ae194a9",
   "ParquetEncryptionSource": "9b62f23ff4c56281b621d8dec755d78ecbee106e6fe0d8a3fd1a099000e95c05",
   "ParquetOptions": "556efc244732d89b4180740b1e935ee8cf2a37136067ac940a752ad55bd55f12",
-  "ParquetWriteOptions": "ab8246109a6962034928e2076794aedcdb6be006117e0a4a87f817f254bd94cc",
+  "ParquetWriteOptions": "72c49bd05e8b5165add36f643413d34f3c2a7c9bb4ca1dc177953a3175468a20",
   "PartitionStrategy": "0e4535031aa9acf22fdf96ab10483f76e2f6ae6d5e5cd756be9adca490e0d05b",
   "PartitionedSinkOptions": "bc7885b2bb87dc5fad4c5cf96c5a9b381403f8f9db6edefc81899dc9b9227934",
   "PivotColumnNaming": "fce80d657431144c442d1ea35acdf58a1e2dd69133180d1825c67c90c848bc0f",
