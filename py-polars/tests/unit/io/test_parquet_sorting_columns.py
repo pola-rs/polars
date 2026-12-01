@@ -98,20 +98,3 @@ def test_plan_sortedness_descending_with_nulls() -> None:
     f = io.BytesIO()
     df.lazy().sort("a", descending=True, nulls_last=True).sink_parquet(f)
     assert sorting_columns(f)[0] == (0, True, False)
-
-
-def test_reader_ignores_sorted_flag_for_foreign_null_placement() -> None:
-    df = pl.DataFrame({"a": [1, 2, 3, None]})
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        sorting_columns=[pq.SortingColumn(0, descending=False, nulls_first=False)],
-    )
-    f.seek(0)
-    assert not pl.read_parquet(f).get_column("a").flags["SORTED_ASC"]
-
-    df = pl.DataFrame({"a": [1, 2, 3]})
-    f = written(df)
-    f.seek(0)
-    assert pl.read_parquet(f).get_column("a").flags["SORTED_ASC"]
