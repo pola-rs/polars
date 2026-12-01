@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from polars._utils.logging import verbose
@@ -14,6 +15,8 @@ from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.delta._utils import _delta_cloud_root_is_ambiguous
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars import LazyFrame
     from polars.io.delta._scan_resolver import DeltaScanResolver
 
@@ -69,33 +72,44 @@ def _plugin_capsule(supported_ids: list[str]) -> Any:
     return plugin._capsule(max(shared, key=lambda s: int(s.rsplit(".v", 1)[1])))
 
 
-def use_plugin_planner() -> bool:
+def _choose_plugin_planner() -> tuple[bool, Callable[[], None] | None]:
+    """
+    Choose the planner without warning.
+
+    Returns whether to use the plugin, and the warning to issue about the choice.
+    """
     planner = _planner()
     if planner is not None:
-        return planner == "plugin"
+        return planner == "plugin", None
     import polars._plr as plr
 
     if not hasattr(plr, "_delta_plugin_scan"):
-        return False
+        return False, None
     try:
         _plugin_capsule(plr._IO_PLUGIN_IDS)
     except ModuleNotFoundError as e:
         if e.name != "polars_delta":
-            _warn_plugin_unusable(f"failed to load: {e}")
-        else:
-            issue_warning(
-                "Install polars-delta to plan Delta scans natively. Using deltalake; "
-                f"set {PLANNER_ENV_VAR}=deltalake to use deltalake without this warning.",
-                PerformanceWarning,
-            )
-        return False
+            return False, partial(_warn_plugin_unusable, f"failed to load: {e}")
+        return False, partial(
+            issue_warning,
+            "Install polars-delta to plan Delta scans natively. Using deltalake; "
+            f"set {PLANNER_ENV_VAR}=deltalake to use deltalake without this warning.",
+            PerformanceWarning,
+        )
     except IncompatiblePluginError:
-        _warn_plugin_unusable("it is incompatible with this version of Polars")
-        return False
+        return False, partial(
+            _warn_plugin_unusable, "it is incompatible with this version of Polars"
+        )
     except Exception as e:
-        _warn_plugin_unusable(f"failed to load: {e}")
-        return False
-    return True
+        return False, partial(_warn_plugin_unusable, f"failed to load: {e}")
+    return True, None
+
+
+def use_plugin_planner() -> bool:
+    use_plugin, warn = _choose_plugin_planner()
+    if warn is not None:
+        warn()
+    return use_plugin
 
 
 def deltalake_route_hint(*, use_pyarrow: bool, root_uses_deltalake: bool) -> str | None:

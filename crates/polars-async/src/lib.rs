@@ -40,7 +40,14 @@ impl RuntimeManager {
             .on_thread_start(move || {
                 if tokio_thread_count_start.fetch_add(1) + 1 >= (max_total_threads as i64) && !warned.load() {
                     warned.store(true);
-                    polars_warn!("POLARS_MAX_BLOCKING_THREAD_COUNT reached ({max_blocking}), this may indicate a deadlock");
+                    // Not on this thread: a warnings hook can hold a Python lock (CPython 3.14
+                    // holds one across `showwarning`) while it waits for this runtime, which
+                    // needs this thread to run its task.
+                    let _ = std::thread::Builder::new()
+                        .name("polars-blocking-limit-warning".into())
+                        .spawn(move || {
+                            polars_warn!("POLARS_MAX_BLOCKING_THREAD_COUNT reached ({max_blocking}), this may indicate a deadlock");
+                        });
                 }
             })
             .on_thread_stop(move || { tokio_thread_count_stop.fetch_sub(1); })
