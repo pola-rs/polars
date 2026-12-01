@@ -248,10 +248,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     env: *test-python-env
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest]
         python-version: ['3.14']
-        variant: [null]
+        variant: [null, engine_affinity_in_memory]
         ideal_morsel_size: [100000]
 
     steps: *test-python-steps
