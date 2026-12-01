@@ -3425,6 +3425,16 @@ def test_sink_iceberg_schema_overwrite(
         )
 
 
+@pytest.mark.parametrize(
+    "options", [{"schema_mode": "merge"}, {"create_if_not_exists": True}], ids=str
+)
+def test_sink_iceberg_branch_existing_schema(options: dict[str, Any]) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    with pytest.raises(NotImplementedError, match="branch of an existing table"):
+        IcebergSinkState.new("ns.t", branch="dev", **options)
+
+
 @pytest.mark.write_disk
 def test_sink_iceberg_partitioned_schema_overwrite_unsupported(
     tmp_path: Path,
@@ -11528,9 +11538,10 @@ def _add_position_deletes(
     row_bounds: dict[int, tuple[bytes, bytes]] | None = None,
     summary: dict[str, str] | None = None,
     equality_ids: list[int] | None = None,
+    branch: str = "main",
 ) -> Any:
     """
-    Commit a snapshot adding one position delete file per data file.
+    Commit a snapshot to `branch` adding one position delete file per data file.
 
     `row_bounds` adds (lower, upper) bounds of the deleted rows' columns, by field ID.
     `summary` holds properties of the snapshot summary, written as given.
@@ -11611,7 +11622,7 @@ def _add_position_deletes(
         ]
     )
 
-    parent = tbl.current_snapshot()
+    parent = tbl.snapshot_by_name(branch)
     snapshot_id = uuid.uuid4().int >> 65
     sequence_number = tbl.metadata.last_sequence_number + 1
 
@@ -11763,7 +11774,7 @@ def _add_position_deletes(
         }
     )
     set_ref = SetSnapshotRefUpdate.model_validate(
-        {"ref-name": "main", "type": SnapshotRefType.BRANCH, "snapshot-id": snapshot_id}
+        {"ref-name": branch, "type": SnapshotRefType.BRANCH, "snapshot-id": snapshot_id}
     )
     tbl.catalog.commit_table(
         tbl,
