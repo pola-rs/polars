@@ -343,12 +343,18 @@ impl DataType {
             ArrowDataType::LargeBinary | ArrowDataType::Binary => DataType::Binary,
             ArrowDataType::FixedSizeBinary(_) => DataType::Binary,
             ArrowDataType::Map(inner, _keys_sorted) => {
-                let entries = Self::from_arrow_field(inner)?;
+                // The entry names are ignored, so they may collide.
                 #[cfg(feature = "dtype-map")]
-                let map = entries.map_from_positional_entries_dtype();
-                #[cfg(not(feature = "dtype-map"))]
-                let map: Option<DataType> = None;
-                map.unwrap_or_else(|| DataType::List(entries.boxed()))
+                if let ArrowDataType::Struct(fields) = &inner.dtype
+                    && let [key, value] = fields.as_slice()
+                    && let Ok(map) = DataType::map_from_key_value(
+                        &Self::from_arrow_field(key)?,
+                        &Self::from_arrow_field(value)?,
+                    )
+                {
+                    return Ok(map);
+                }
+                DataType::List(Self::from_arrow_field(inner)?.boxed())
             },
             ArrowDataType::Interval(IntervalUnit::MonthDayNano) => {
                 check_allow_importing_interval_as_struct("month_day_nano_interval").unwrap();

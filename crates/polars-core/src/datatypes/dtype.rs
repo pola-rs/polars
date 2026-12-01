@@ -1149,7 +1149,7 @@ impl DataType {
     }
 
     #[cfg(feature = "dtype-map")]
-    fn map_from_key_value(key: &DataType, value: &DataType) -> PolarsResult<DataType> {
+    pub(crate) fn map_from_key_value(key: &DataType, value: &DataType) -> PolarsResult<DataType> {
         key.ensure_valid_map_key()?;
         value.ensure_valid_map_value()?;
         Ok(DataType::Map(
