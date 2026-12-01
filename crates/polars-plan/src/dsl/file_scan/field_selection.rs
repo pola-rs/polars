@@ -377,6 +377,7 @@ impl fmt::Display for ScanFieldSelection {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "dtype-struct")]
     use polars_core::prelude::Field;
     #[cfg(feature = "dtype-struct")]
     use polars_core::schema::Schema;

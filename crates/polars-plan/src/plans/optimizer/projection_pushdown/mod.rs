@@ -7,7 +7,6 @@ use std::sync::Arc;
 use edge::Edge;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::frame::DataFrame;
-#[cfg(feature = "dtype-struct")]
 use polars_core::prelude::{Column, DataType, IdxSize, PlIndexMap, ScratchIndexMap};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;

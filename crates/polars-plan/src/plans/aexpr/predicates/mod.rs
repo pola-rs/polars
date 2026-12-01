@@ -2,6 +2,7 @@ mod column_expr;
 mod skip_batches;
 
 use std::borrow::Cow;
+#[cfg(feature = "dtype-struct")]
 use std::sync::Arc;
 
 pub use column_expr::*;

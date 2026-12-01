@@ -17,7 +17,6 @@ mod field;
 mod into_scalar;
 #[cfg(feature = "object")]
 mod static_array_collect;
-#[cfg(feature = "dtype-struct")]
 mod temporal;
 
 #[cfg(feature = "proptest")]
@@ -64,7 +63,6 @@ pub use schema::SchemaExtPl;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "serde", feature = "serde-lazy"))]
 use serde::{Deserializer, Serializer};
-#[cfg(feature = "dtype-struct")]
 pub use temporal::*;
 
 pub use crate::chunked_array::logical::*;

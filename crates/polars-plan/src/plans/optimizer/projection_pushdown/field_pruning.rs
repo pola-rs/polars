@@ -11,7 +11,6 @@
 use std::sync::Arc;
 
 use polars_core::error::PolarsResult;
-#[cfg(feature = "dtype-struct")]
 use polars_core::prelude::{DataType, PlIndexMap, PlIndexSet};
 use polars_core::schema::Schema;
 #[allow(clippy::disallowed_types)]
