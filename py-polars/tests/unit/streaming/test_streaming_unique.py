@@ -137,6 +137,78 @@ def test_sorted_streaming_unique_vs_in_memory_multikey(
     )
 
 
+def _physical_plan(lf: pl.LazyFrame) -> str:
+    dot = lf.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    return dot
+
+
+def test_parted_unique_keys_in_any_order_of_the_sorted_prefix() -> None:
+    df = pl.DataFrame(
+        {"a": [1, 1, 2, 2, 2], "b": [1, 2, 1, 1, 3], "c": [1, 2, 3, 4, 5]}
+    )
+    lf = df.lazy().set_sorted(["a", "b"]).unique(["b", "a"], keep="first")
+    assert "parted-unique" in _physical_plan(lf)
+    assert_frame_equal(
+        lf.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    # Not a prefix of the sorted columns.
+    lf = df.lazy().set_sorted(["a", "b"]).unique(["b"], keep="first")
+    assert "parted-unique" not in _physical_plan(lf)
+
+
+def test_parted_unique_after_group_by_on_the_same_keys() -> None:
+    lf = (
+        pl.LazyFrame({"a": [1, 2, 1, 2, 1], "b": [1, 1, 2, 2, 1], "c": range(5)})
+        .group_by("a", "b")
+        .agg(pl.col("c").sum())
+    )
+    q = lf.unique(["b", "a"], keep="any")
+    assert "parted-unique" in _physical_plan(q)
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    # Only the exact set of the group keys.
+    assert "parted-unique" not in _physical_plan(lf.unique(["a"], keep="any"))
+
+
+def test_parted_unique_with_a_constant_key() -> None:
+    lf = (
+        pl.LazyFrame({"a": [1, 1, 2, 1], "b": [1, 1, 2, 3], "c": range(4)})
+        .filter(pl.col("a") == 1)
+        .set_sorted("b")
+        .unique(["a", "b"], keep="first")
+    )
+    assert "parted-unique" in _physical_plan(lf)
+    assert_frame_equal(
+        lf.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
+def test_sorted_group_by_with_a_constant_key() -> None:
+    lf = (
+        pl.LazyFrame({"a": [1, 1, 2, 1], "b": [1, 1, 2, 3], "c": range(4)})
+        .filter(pl.col("a") == 1)
+        .set_sorted("b")
+        .group_by("a", "b")
+        .agg(pl.col("c").sum())
+    )
+    assert "sorted-group-by" in _physical_plan(lf)
+    assert_frame_equal(
+        lf.collect(engine="streaming"),
+        lf.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
 def test_streaming_is_first_distinct_many_keys() -> None:
     n = 200_000
     k = pl.int_range(n, eager=True) * 7919 % 50_000
