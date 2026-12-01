@@ -13,7 +13,12 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError, SchemaError
+from polars.exceptions import (
+    ComputeError,
+    InvalidOperationError,
+    PolarsError,
+    SchemaError,
+)
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dtypes, series
 
@@ -1824,6 +1829,18 @@ def test_union_json_round_trips_variants_of_one_kind() -> None:
     for out in json_round_trips(df):
         assert_frame_equal(out, df)
         assert out["u"].union.tag().to_list() == ["a", "b", None, "d", "st", "l"]
+
+
+def test_union_json_untagged_value_names_the_union() -> None:
+    schema = {"u": INT_STR}
+    msg = r"while reading column 'u' of type `union\[i: i64, s: str\]` from JSON"
+    with pytest.raises(PolarsError, match=msg):
+        pl.read_ndjson(io.StringIO('{"u":1}\n'), schema=schema)
+    with pytest.raises(PolarsError, match=msg):
+        pl.read_json(io.StringIO('[{"u":1}]'), schema=schema)
+    msg = r"while reading `union\[i: i64, s: str\]` from JSON"
+    with pytest.raises(PolarsError, match=msg):
+        pl.Series(["1"]).str.json_decode(INT_STR)
 
 
 def test_union_json_more_than_one_variant() -> None:

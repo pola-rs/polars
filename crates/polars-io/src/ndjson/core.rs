@@ -315,6 +315,20 @@ pub fn parse_ndjson(
     ignore_errors: bool,
     extra_keys: &ExtraKeysCheck,
 ) -> PolarsResult<DataFrame> {
+    parse_ndjson_impl(bytes, n_rows_hint, schema, ignore_errors, extra_keys).map_err(|e| {
+        schema
+            .iter()
+            .fold(e, |e, (name, dt)| dt.json_union_context(e, name))
+    })
+}
+
+fn parse_ndjson_impl(
+    bytes: &[u8],
+    n_rows_hint: Option<usize>,
+    schema: &Schema,
+    ignore_errors: bool,
+    extra_keys: &ExtraKeysCheck,
+) -> PolarsResult<DataFrame> {
     let capacity = n_rows_hint.unwrap_or_else(|| estimate_n_lines_in_chunk(bytes));
 
     // Map and Union columns are decoded as other dtypes and rebuilt after deserialization; Map

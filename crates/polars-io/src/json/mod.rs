@@ -368,11 +368,17 @@ where
                     None => json_value.as_ref().unwrap(),
                 };
 
+                let union_context = |e: PolarsError| {
+                    schema
+                        .iter()
+                        .fold(e, |e, (name, dt)| dt.json_union_context(e, name))
+                };
                 let arr = polars_json::json::deserialize(
                     json_value,
                     arrow_dtype,
                     allow_extra_fields_in_struct,
-                )?;
+                )
+                .map_err(union_context)?;
 
                 let arr = arr.as_any().downcast_ref::<StructArray>().ok_or_else(
                     || polars_err!(ComputeError: "can only deserialize json objects"),
@@ -393,7 +399,8 @@ where
                         *col = col
                             .as_materialized_series()
                             .clone()
-                            .from_json_decoded(dt, self.ignore_errors)?
+                            .from_json_decoded(dt, self.ignore_errors)
+                            .map_err(union_context)?
                             .into_column();
                     }
                 }

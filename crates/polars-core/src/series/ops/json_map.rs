@@ -32,6 +32,26 @@ impl DataType {
         })
     }
 
+    /// Adds to `err`, raised while reading `column` of this dtype from JSON, how a union is
+    /// written there: readers decode a union as a struct, and their errors name the struct.
+    pub fn json_union_context(&self, err: PolarsError, column: &str) -> PolarsError {
+        if !self.contains_union() {
+            return err;
+        }
+        let what = if column.is_empty() {
+            format!("`{self}`")
+        } else {
+            format!("column '{column}' of type `{self}`")
+        };
+        err.context(
+            format!(
+                "while reading {what} from JSON, where a union is an object whose only key is \
+                 its variant, e.g. {{\"<variant>\": value}}"
+            )
+            .into(),
+        )
+    }
+
     /// The dtype a JSON reader decodes into before [`Series::from_json_decoded`].
     ///
     /// Maps become `List(Struct {key: String, value})`, Unions become a Struct with a member per

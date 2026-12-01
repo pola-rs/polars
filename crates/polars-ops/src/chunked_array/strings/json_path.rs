@@ -121,10 +121,14 @@ pub trait Utf8JsonPathImpl: AsString {
             ca.len(),
             allow_extra_fields_in_struct,
         )
-        .map_err(|e| polars_err!(ComputeError: "error deserializing JSON: {}", e))?;
-        let s = Series::try_from((PlSmallStr::EMPTY, array))?;
-        match dtype {
-            Some(dt) => s.from_json_decoded(&dt, false),
+        .map_err(|e| polars_err!(ComputeError: "error deserializing JSON: {}", e));
+        let union_context = |e| match &dtype {
+            Some(dt) => dt.json_union_context(e, ""),
+            None => e,
+        };
+        let s = Series::try_from((PlSmallStr::EMPTY, array.map_err(union_context)?))?;
+        match &dtype {
+            Some(dt) => s.from_json_decoded(dt, false).map_err(union_context),
             None => Ok(s),
         }
     }
