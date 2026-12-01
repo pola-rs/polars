@@ -247,3 +247,20 @@ def test_map_groups_rewriting_a_constant_key_keeps_the_sort(
         .sort("c")
     )
     assert lf.collect(engine=engine)["c"].to_list() == [1, 2, 3]
+
+
+def test_unique_on_an_empty_subset_after_a_group_by() -> None:
+    import polars.selectors as cs
+
+    lf = (
+        pl.LazyFrame({"a": [1, 2, 1], "c": range(3)})
+        .group_by("a")
+        .agg(pl.col("c").sum())
+    )
+    q = lf.unique(subset=cs.by_name(), keep="any")
+    assert "parted-unique" not in _physical_plan(q)
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )

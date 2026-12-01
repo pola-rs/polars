@@ -398,6 +398,9 @@ pub fn are_keys_sorted_any_modulo_constants(
     input_schema: &Schema,
 ) -> Option<Vec<AExprSorted>> {
     let ir_sorted = ir_sorted?;
+    if keys.is_empty() {
+        return None;
+    }
     if ir_sorted.constants.is_empty() {
         return are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema);
     }
@@ -455,6 +458,9 @@ pub fn are_keys_parted(
     let Some(ir_sorted) = ir_sorted else {
         return false;
     };
+    if keys.is_empty() {
+        return false;
+    }
     if are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema).is_some() {
         return true;
     }
