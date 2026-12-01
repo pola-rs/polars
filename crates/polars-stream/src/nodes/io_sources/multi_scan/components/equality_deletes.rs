@@ -293,7 +293,6 @@ impl EqualityDeletes {
             })
             .collect();
 
-
         // The data file's keys are read while the maps build. Morsels that arrive before every map
         // exists are encoded and held, then probed in file order once the maps are ready.
         let mut keep = MutableBitmap::new();
