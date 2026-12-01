@@ -14,7 +14,7 @@ trap 'rm -rf "$download_dir"' EXIT
 curl -sSfL "https://github.com/pola-rs/geopolars/archive/$ref.tar.gz" |
     tar -xz -C "$download_dir" --strip-components=1
 
-for dir in user-guide/geo development/geo src/python/user-guide/geo; do
+for dir in geo src/python/geo; do
     rm -rf "docs/source/$dir"
     cp -r "$download_dir/docs/source/$dir" "docs/source/$dir"
 done

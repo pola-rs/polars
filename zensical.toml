@@ -114,8 +114,8 @@ nav = [
         "user-guide/misc/monitoring.md",
       ] },
       "user-guide/gpu-support.md",
-      { Geo = "user-guide/geo/" },
     ] },
+    { Geo = "geo/" },
     { API = [
       "api/reference.md",
     ] },
@@ -128,7 +128,6 @@ nav = [
         "development/contributing/code-style.md",
       ] },
       "development/versioning.md",
-      { Geo = "development/geo/" },
     ] },
     { Releases = [
       { "Upgrade guides" = [

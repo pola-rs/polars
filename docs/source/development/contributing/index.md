@@ -374,8 +374,7 @@ can view it locally and see updates as you make changes.
 The GeoPolars guides live in the [GeoPolars repository](https://github.com/pola-rs/geopolars). To
 include them, run `docs/source/_build/scripts/fetch_geo.sh main` and install GeoPolars from the same
 ref. The docs CI uses the ref in `GEOPOLARS_REF` in `.github/workflows/docs-global.yml`. Without the
-download, the two Geo entries in the nav lead to missing pages, and the build does not warn about
-this.
+download, the Geo entry in the nav leads to a missing page, and the build does not warn about this.
 
 #### Creating a new user guide page
 
