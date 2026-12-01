@@ -1169,3 +1169,11 @@ def test_when_then_guards_fallible_arm_on_dense_condition(engine: EngineType) ->
     q = lf.select(pl.when("m").then(pl.col("s").cast(pl.Int64)))
     expected = pl.DataFrame({"s": [1, None] * 4})
     assert_frame_equal(q.collect(engine=engine), expected)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_when_then_guards_json_decode_arm_31239(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"m": [True, False] * 4, "s": ["1", "bad"] * 4})
+    q = lf.select(pl.when("m").then(pl.col("s").str.json_decode(pl.Int64)))
+    expected = pl.DataFrame({"s": [1, None] * 4})
+    assert_frame_equal(q.collect(engine=engine), expected)

@@ -4440,6 +4440,7 @@ def test_prefiltering_fallible_predicate_skips_null_slots_28521(
         pl.col("d").str.to_date("%Y-%m-%d") > date(2021, 1, 1),
         pl.col("n").str.to_integer() > 5,
         pl.col("n").cast(pl.Int64) > 5,
+        pl.col("n").str.json_decode(pl.Int64) > 5,
     ]:
         f.seek(0)
         q = pl.scan_parquet(f, parallel="prefiltered", use_statistics=False)

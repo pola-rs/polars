@@ -368,6 +368,10 @@ impl AExpr {
                     },
                     #[cfg(feature = "string_to_integer")]
                     IRStringFunction::ToInteger { strict: true, .. } => true,
+                    #[cfg(feature = "extract_jsonpath")]
+                    IRStringFunction::JsonDecode(_) => {
+                        !matches!(arena.get(input[0].node()), AExpr::Literal(_))
+                    },
                     _ => false,
                 },
                 _ => false,
