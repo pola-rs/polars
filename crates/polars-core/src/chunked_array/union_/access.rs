@@ -76,7 +76,10 @@ impl UnionChunked {
 
     /// A union of `dtype` whose row `i` holds row `i` of `members[tags[i]]`, where `members` has one
     /// Series per variant, of its dtype and as long as `tags`; rows unset in `validity` are null.
-    pub fn from_member_rows(
+    ///
+    /// The caller must only set rows of `validity` whose value in `members[tags[i]]` is not null.
+    #[cfg(feature = "dtype-struct")]
+    pub(crate) fn from_member_rows(
         name: PlSmallStr,
         dtype: &DataType,
         members: &[Series],

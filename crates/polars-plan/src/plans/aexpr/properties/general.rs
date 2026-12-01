@@ -236,8 +236,11 @@ pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
 #[cfg(feature = "dtype-union")]
 pub fn union_arms_read_frame(arms: &[Node], expr_arena: &Arena<AExpr>) -> bool {
     arms.iter().any(|arm| {
-        crate::utils::has_aexpr(*arm, expr_arena, |ae| {
-            matches!(ae, AExpr::Column(_) | AExpr::StructField(_) | AExpr::Len)
+        crate::utils::has_aexpr(*arm, expr_arena, |ae| match ae {
+            AExpr::Column(_) | AExpr::Len => true,
+            #[cfg(feature = "dtype-struct")]
+            AExpr::StructField(_) => true,
+            _ => false,
         })
     })
 }

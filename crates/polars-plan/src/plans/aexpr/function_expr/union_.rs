@@ -22,7 +22,7 @@ impl IRUnionFunction {
                 let expected = fields[fields.try_index_of(variant)?].dtype();
                 // Type coercion casts these to the variant's dtype.
                 polars_ensure!(
-                    input == expected || input.is_null() || literal_fits(input, expected),
+                    value_fits(input, expected),
                     SchemaMismatch: "variant `{variant}` of `{dtype}` has dtype `{expected}`, \
                     got a value of dtype `{input}`; cast the value first"
                 );
@@ -70,6 +70,18 @@ pub(crate) fn literal_fits(input: &DataType, to: &DataType) -> bool {
         DataType::Unknown(UnknownKind::Str) => {
             to.is_string() || to.is_categorical() || to.is_enum()
         },
+        _ => false,
+    }
+}
+
+/// Whether a value of dtype `input` can become a variant of dtype `to`: it has that dtype, is
+/// `Null`, or is a dynamic literal, or a list or array of them, of `to`'s kind.
+pub(crate) fn value_fits(input: &DataType, to: &DataType) -> bool {
+    match (input, to) {
+        _ if input == to || input.is_null() || literal_fits(input, to) => true,
+        (DataType::List(input), DataType::List(to)) => value_fits(input, to),
+        #[cfg(feature = "dtype-array")]
+        (DataType::Array(input, iw), DataType::Array(to, tw)) => iw == tw && value_fits(input, to),
         _ => false,
     }
 }

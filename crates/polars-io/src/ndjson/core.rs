@@ -315,20 +315,6 @@ pub fn parse_ndjson(
     ignore_errors: bool,
     extra_keys: &ExtraKeysCheck,
 ) -> PolarsResult<DataFrame> {
-    parse_ndjson_impl(bytes, n_rows_hint, schema, ignore_errors, extra_keys).map_err(|e| {
-        schema
-            .iter()
-            .fold(e, |e, (name, dt)| dt.json_union_context(e, name))
-    })
-}
-
-fn parse_ndjson_impl(
-    bytes: &[u8],
-    n_rows_hint: Option<usize>,
-    schema: &Schema,
-    ignore_errors: bool,
-    extra_keys: &ExtraKeysCheck,
-) -> PolarsResult<DataFrame> {
     let capacity = n_rows_hint.unwrap_or_else(|| estimate_n_lines_in_chunk(bytes));
 
     // Map and Union columns are decoded as other dtypes and rebuilt after deserialization; Map
@@ -370,15 +356,16 @@ fn parse_ndjson_impl(
         height,
         buffers
             .into_values()
-            .zip(schema.iter_values())
-            .map(|(buf, dt)| {
-                let s = buf.into_series()?;
-                let s = if decoded(dt) {
-                    s.from_json_decoded(dt, ignore_errors)?
-                } else {
-                    s
-                };
-                Ok(s.into_column())
+            .zip(schema.iter())
+            .map(|(buf, (name, dt))| {
+                let s = buf.into_series().and_then(|s| {
+                    if decoded(dt) {
+                        s.from_json_decoded(dt, ignore_errors)
+                    } else {
+                        Ok(s)
+                    }
+                });
+                Ok(s.map_err(|e| dt.json_union_context(e, name))?.into_column())
             })
             .collect::<PolarsResult<_>>()
             .map_err(|e| match e {

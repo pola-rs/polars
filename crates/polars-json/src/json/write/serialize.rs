@@ -291,15 +291,23 @@ fn union_serializer<'a>(
         })
         .collect();
 
-    let names: Vec<&str> = UnionArray::get_fields(array.dtype())
+    let fields = UnionArray::get_fields(array.dtype());
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    // A NaN or infinite float is written as `null` but is a value, so its row keeps its variant.
+    let is_float: Vec<bool> = fields
         .iter()
-        .map(|f| f.name.as_str())
+        .map(|f| {
+            matches!(
+                f.dtype(),
+                ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
+            )
+        })
         .collect();
     let f = move |i: usize, buf: &mut Vec<u8>| {
         let (t, slot) = array.index(i);
         let (bytes, ends) = &children[t];
         let value = &bytes[ends[slot]..ends[slot + 1]];
-        if value == b"null" {
+        if value == b"null" && !(is_float[t] && array.fields()[t].is_valid(slot)) {
             buf.extend_from_slice(value);
         } else {
             serialize_item(buf, std::iter::once((names[t], value)), true);

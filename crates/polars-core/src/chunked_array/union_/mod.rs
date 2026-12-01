@@ -254,12 +254,14 @@ impl ChunkZip<UnionType> for UnionChunked {
 }
 
 /// One input of [`zip_chunk`]: a chunk aligned with the mask, or a single row for every row.
+#[cfg(feature = "zip_with")]
 #[derive(Clone, Copy)]
 enum ZipSide<'a> {
     Column(&'a LargeUnionArray),
     Scalar(&'a LargeUnionArray),
 }
 
+#[cfg(feature = "zip_with")]
 impl<'a> ZipSide<'a> {
     fn array(self) -> &'a LargeUnionArray {
         match self {
@@ -272,6 +274,7 @@ impl<'a> ZipSide<'a> {
 ///
 /// Each output child is built from bulk gathers: the values each side contributes, then their
 /// interleaving in row order, instead of one copy per run of the mask.
+#[cfg(feature = "zip_with")]
 fn zip_chunk(
     dtype: &ArrowDataType,
     selected: &polars_arrow::bitmap::Bitmap,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import pickle
 from datetime import date, datetime
 from decimal import Decimal
@@ -1368,6 +1369,20 @@ def test_union_value_literals(value: Any, expected: Any) -> None:
     assert to_pylist(out) == ["a"]
 
 
+def test_union_value_nested_literals() -> None:
+    dtype = pl.Union({"a": pl.Array(pl.Int64, 2), "l": pl.List(pl.Int8)})
+    out = pl.select(
+        a=pl.union_value(dtype, a=pl.concat_arr(pl.lit(1), pl.lit(2))),
+        l=pl.union_value(dtype, l=pl.concat_list(pl.lit(1), pl.lit(2))),
+    )
+    assert out.dtypes == [dtype, dtype]
+    assert out.row(0) == ([1, 2], [1, 2])
+    with pytest.raises(pl.exceptions.SchemaError, match="cast the value first"):
+        pl.select(
+            pl.union_value(dtype, a=pl.concat_arr(pl.lit(1), pl.lit(2), pl.lit(3)))
+        )
+
+
 @pytest.mark.parametrize(
     "variant",
     [
@@ -1793,8 +1808,6 @@ def json_round_trips(df: pl.DataFrame) -> list[pl.DataFrame]:
 
 @pytest.mark.parametrize("s", messy_layouts())
 def test_union_json(s: pl.Series) -> None:
-    import json
-
     df = s.to_frame()
     tags = s.union.tag().to_list()
     expected = [
@@ -1864,11 +1877,41 @@ def test_union_json_untagged_value_names_the_union() -> None:
     msg = r"while reading column 'u' of type `union\[i: i64, s: str\]` from JSON"
     with pytest.raises(PolarsError, match=msg):
         pl.read_ndjson(io.StringIO('{"u":1}\n'), schema=schema)
-    with pytest.raises(PolarsError, match=msg):
+    # The JSON deserializer does not say which column failed.
+    with pytest.raises(PolarsError, match=r"the schema has union columns \('u'\)"):
         pl.read_json(io.StringIO('[{"u":1}]'), schema=schema)
     msg = r"while reading `union\[i: i64, s: str\]` from JSON"
     with pytest.raises(PolarsError, match=msg):
         pl.Series(["1"]).str.json_decode(INT_STR)
+
+
+def test_union_json_map_variant() -> None:
+    m = pl.Map(pl.String, pl.Int64)
+    dtype = pl.Union({"m": m, "i": pl.Int64})
+    entries = {f"k{i}": i for i in range(40)}
+    df = pl.select(u=pl.union_value(dtype, m=pl.lit(pl.Series([entries], dtype=m))))
+    assert (
+        df.write_ndjson()
+        == f'{{"u":{{"m":{json.dumps(entries, separators=(",", ":"))}}}}}\n'
+    )
+    for out in json_round_trips(df):
+        assert_frame_equal(out, df)
+
+
+def test_union_json_nan_keeps_its_variant() -> None:
+    dtype = pl.Union({"f": pl.Float64, "s": pl.String})
+    df = pl.DataFrame({"x": [float("nan"), None]}).select(
+        u=pl.union_value(dtype, f=pl.col("x"))
+    )
+    # JSON has no NaN, so it reads back as a null row.
+    assert df.write_ndjson().splitlines() == ['{"u":{"f":null}}', '{"u":null}']
+
+
+def test_union_json_context_only_for_union_columns() -> None:
+    schema: dict[str, pl.DataType] = {"n": pl.Int64(), "u": INT_STR}
+    with pytest.raises(ComputeError) as exc:
+        pl.read_ndjson(io.StringIO('{"n":"x","u":{"i":1}}\n'), schema=schema)
+    assert "union" not in str(exc.value)
 
 
 def test_union_json_more_than_one_variant() -> None:

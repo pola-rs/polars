@@ -368,17 +368,31 @@ where
                     None => json_value.as_ref().unwrap(),
                 };
 
-                let union_context = |e: PolarsError| {
-                    schema
+                // The deserializer does not say which column failed, so only list the unions.
+                let union_hint = |e: PolarsError| {
+                    let unions: Vec<_> = schema
                         .iter()
-                        .fold(e, |e, (name, dt)| dt.json_union_context(e, name))
+                        .filter(|(_, dt)| dt.contains_union())
+                        .map(|(name, _)| format!("'{name}'"))
+                        .collect();
+                    if unions.is_empty() {
+                        return e;
+                    }
+                    e.context(
+                        format!(
+                            "the schema has union columns ({}); in JSON a union is an object \
+                             whose only key is its variant, e.g. {{\"<variant>\": value}}",
+                            unions.join(", ")
+                        )
+                        .into(),
+                    )
                 };
                 let arr = polars_json::json::deserialize(
                     json_value,
                     arrow_dtype,
                     allow_extra_fields_in_struct,
                 )
-                .map_err(union_context)?;
+                .map_err(union_hint)?;
 
                 let arr = arr.as_any().downcast_ref::<StructArray>().ok_or_else(
                     || polars_err!(ComputeError: "can only deserialize json objects"),
@@ -392,15 +406,14 @@ where
                 }
 
                 if needs_cast {
-                    for (col, dt) in unsafe { df.columns_mut() }
-                        .iter_mut()
-                        .zip(schema.iter_values())
+                    for (col, (name, dt)) in
+                        unsafe { df.columns_mut() }.iter_mut().zip(schema.iter())
                     {
                         *col = col
                             .as_materialized_series()
                             .clone()
                             .from_json_decoded(dt, self.ignore_errors)
-                            .map_err(union_context)?
+                            .map_err(|e| dt.json_union_context(e, name))?
                             .into_column();
                     }
                 }

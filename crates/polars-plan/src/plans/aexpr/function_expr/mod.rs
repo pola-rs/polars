@@ -100,7 +100,7 @@ pub use self::trigonometry::IRTrigonometricFunction;
 #[cfg(feature = "dtype-union")]
 pub use self::union_::IRUnionFunction;
 #[cfg(feature = "dtype-union")]
-pub(crate) use self::union_::{literal_fits as union_literal_fits, union_match_dtype};
+pub(crate) use self::union_::{union_match_dtype, value_fits as union_value_fits};
 use super::*;
 
 /// How `min_by` and `max_by` order the `by` values.

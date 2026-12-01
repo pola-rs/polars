@@ -498,7 +498,7 @@ impl OptimizationRule for TypeCoercionRule {
                 };
                 let to = fields[fields.try_index_of(variant)?].dtype().clone();
                 let from = try_get_dtype(expr_arena, input[0].node(), schema)?;
-                if from == to || !(from.is_null() || union_literal_fits(&from, &to)) {
+                if from == to || !union_value_fits(&from, &to) {
                     return Ok(None);
                 }
                 let function = IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
