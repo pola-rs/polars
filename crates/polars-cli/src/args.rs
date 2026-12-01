@@ -12,9 +12,20 @@ path can be a glob or a cloud URL.
   polars -c \"SELECT * FROM 'sales.parquet' LIMIT 5\"
   polars -c \"DESCRIBE 'events.ndjson'\"
 
+An s3:// path finds AWS credentials as the AWS CLI does: keys in
+AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, web identity, the profile in
+AWS_PROFILE (else default) from ~/.aws/config and ~/.aws/credentials, then the
+container or instance role. A profile can hold keys, SSO (after aws sso login),
+a role or credential_process, and sets the region unless AWS_REGION or
+AWS_DEFAULT_REGION does.
+  AWS_PROFILE=prod polars -c \"SELECT count(*) FROM 's3://bucket/data.parquet'\"
+
 To set options, read the file with read_csv, read_parquet, read_ndjson or
 read_ipc. An unknown option is an error that lists the valid ones.
   polars -c \"SELECT * FROM read_csv('sales.csv', separator => ';')\"
+
+SHOW FUNCTIONS lists the SQL functions, and with LIKE those whose name matches.
+  polars -c \"SHOW FUNCTIONS LIKE '%date%'\"
 
 COPY writes a result to a file, in the format of the file's extension.
   polars -c \"COPY (SELECT * FROM 'sales.parquet') TO 'sales.csv'\"
@@ -28,7 +39,13 @@ share one session. The run stops at the first statement that fails.
 Without -c or -f, the script is read from standard input.
 
 COPY ... TO STDOUT (FORMAT <name>) writes its rows to standard output in the
-format it names, not in that of --format.
+format it names, not in that of --format. With a binary format, such as
+parquet, it must be the last statement and the only one that returns rows.
+
+Standard output holds only the results of queries, in every format, and a
+preview's note on what it left out. Statements
+that change the session or write a file, such as CREATE TABLE and COPY ... TO a
+file, print nothing when they succeed.
 
 Exit codes:
   0    every statement succeeded
@@ -68,6 +85,22 @@ pub struct Args {
     /// Show the plan and the context of an error
     #[arg(long)]
     verbose: bool,
+
+    // `-o`, the output option of the old `polars-cli` (up to 0.9.0), is refused with a pointer to
+    // `--format`.
+    #[arg(short = 'o', hide = true, value_parser = old_output)]
+    #[allow(dead_code)]
+    output: Option<String>,
+}
+
+fn old_output(mode: &str) -> Result<String, String> {
+    let format = match mode {
+        "json" => "ndjson",
+        "arrow" => "arrow-stream",
+        "markdown" | "md" => "table",
+        mode => mode,
+    };
+    Err(format!("-o is now --format; use --format {format}"))
 }
 
 /// Where the SQL script comes from.
@@ -154,8 +187,9 @@ mod tests {
 
     #[test]
     fn formats() {
-        assert_eq!(parse(&[]).unwrap().format(), Format::Table);
+        assert_eq!(parse(&[]).unwrap().format(), Format::Preview);
         for (name, format) in [
+            ("preview", Format::Preview),
             ("table", Format::Table),
             ("csv", Format::Csv),
             ("ndjson", Format::Ndjson),
@@ -197,6 +231,7 @@ mod tests {
             // Nothing on the command line turns it off again.
             &["--read-only=false"],
             &["query.sql"],
+            &["-o", "csv"],
         ] {
             assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
         }

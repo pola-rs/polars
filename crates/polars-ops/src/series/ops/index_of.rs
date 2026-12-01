@@ -125,7 +125,7 @@ pub fn index_of(series: &Series, needle: Scalar) -> PolarsResult<Option<usize>> 
             series.binary_offset()?,
             needle.value().extract_bytes().unwrap(),
         )),
-        DT::Array(_, _) | DT::List(_) | DT::Struct(_) => {
+        dt if dt.is_nested() => {
             // For non-numeric dtypes, we convert to row-encoding, which essentially has
             // us searching the physical representation of the data as a series of
             // bytes.
@@ -161,9 +161,6 @@ pub fn index_of(series: &Series, needle: Scalar) -> PolarsResult<Option<usize>> 
         DT::Categorical(..) | DT::Enum(..) => unreachable!(),
         DT::Date | DT::Datetime(..) | DT::Duration(..) | DT::Time => unreachable!(),
 
-        #[cfg(feature = "object")]
-        DT::Object(_) => polars_bail!(op = "index_of", series.dtype()),
-
-        DT::Unknown(_) => polars_bail!(op = "index_of", series.dtype()),
+        _ => polars_bail!(op = "index_of", series.dtype()),
     }
 }

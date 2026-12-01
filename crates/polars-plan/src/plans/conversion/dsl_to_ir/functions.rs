@@ -54,10 +54,7 @@ pub(super) fn convert_functions(
                     needle_cast: None,
                 },
                 #[cfg(feature = "array_count")]
-                A::CountMatches => {
-                    polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'element' must be a scalar value");
-                    IA::CountMatches
-                },
+                A::CountMatches => IA::CountMatches,
                 A::Shift => IA::Shift,
                 A::Explode(options) => IA::Explode(options),
                 A::Concat => IA::Concat,
@@ -85,6 +82,7 @@ pub(super) fn convert_functions(
                             "arr.to_struct() number of field names provided ({fields_len})
                             does not match width of input ({width})."
                         );
+                        ensure_unique_field_names(&fields)?;
 
                         fields
                     } else {
@@ -104,6 +102,17 @@ pub(super) fn convert_functions(
                 B::Contains => IB::Contains,
                 B::StartsWith => IB::StartsWith,
                 B::EndsWith => IB::EndsWith,
+                B::Find => IB::Find,
+                #[cfg(feature = "find_many")]
+                B::FindMany {
+                    ascii_case_insensitive,
+                    overlapping,
+                    leftmost,
+                } => IB::FindMany {
+                    ascii_case_insensitive,
+                    overlapping,
+                    leftmost,
+                },
                 #[cfg(feature = "binary_encoding")]
                 B::HexDecode(v) => IB::HexDecode(v),
                 #[cfg(feature = "binary_encoding")]
@@ -213,10 +222,7 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "list_gather")]
                 L::GatherEvery => IL::GatherEvery,
                 #[cfg(feature = "list_count")]
-                L::CountMatches => {
-                    polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'element' must be a scalar value");
-                    IL::CountMatches
-                },
+                L::CountMatches => IL::CountMatches,
                 L::Sum => IL::Sum,
                 L::Length => IL::Length,
                 L::Max => IL::Max,
@@ -236,7 +242,10 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "dtype-array")]
                 L::ToArray(v) => IL::ToArray(v),
                 #[cfg(feature = "list_to_struct")]
-                L::ToStruct(list_to_struct_args) => IL::ToStruct(list_to_struct_args),
+                L::ToStruct(names) => {
+                    ensure_unique_field_names(&names)?;
+                    IL::ToStruct(names)
+                },
                 #[cfg(feature = "dtype-map")]
                 L::ToMap => IL::ToMap,
             })
@@ -651,18 +660,13 @@ pub(super) fn convert_functions(
         #[cfg(feature = "arg_where")]
         F::ArgWhere => I::ArgWhere,
         #[cfg(feature = "index_of")]
-        F::IndexOf => {
-            polars_ensure!(e[1].is_scalar(ctx.arena), ShapeMismatch: "non-scalar value passed to `index_of`");
-            I::IndexOf
-        },
+        F::IndexOf => I::IndexOf,
         #[cfg(feature = "search_sorted")]
         F::SearchSorted { side, descending } => I::SearchSorted { side, descending },
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
                 let dtype = dtype.into_datatype(ctx.schema)?;
-                polars_ensure!(e[0].is_scalar(ctx.arena), ShapeMismatch: "non-scalar start passed to `int_range`");
-                polars_ensure!(e[1].is_scalar(ctx.arena), ShapeMismatch: "non-scalar stop passed to `int_range`");
                 polars_ensure!(dtype.is_integer(), SchemaMismatch: "non-integer `dtype` passed to `int_range`: '{dtype}'");
                 IRRangeFunction::IntRange { step, dtype }
             },
@@ -671,12 +675,7 @@ pub(super) fn convert_functions(
                 polars_ensure!(dtype.is_integer(), SchemaMismatch: "non-integer `dtype` passed to `int_ranges`: '{dtype}'");
                 IRRangeFunction::IntRanges { dtype }
             },
-            RangeFunction::LinearSpace { closed } => {
-                polars_ensure!(e[0].is_scalar(ctx.arena), ShapeMismatch: "non-scalar start passed to `linear_space`");
-                polars_ensure!(e[1].is_scalar(ctx.arena), ShapeMismatch: "non-scalar end passed to `linear_space`");
-                polars_ensure!(e[2].is_scalar(ctx.arena), ShapeMismatch: "non-scalar num_samples passed to `linear_space`");
-                IRRangeFunction::LinearSpace { closed }
-            },
+            RangeFunction::LinearSpace { closed } => IRRangeFunction::LinearSpace { closed },
             RangeFunction::LinearSpaces {
                 closed,
                 array_width,
@@ -689,22 +688,10 @@ pub(super) fn convert_functions(
                 interval,
                 closed,
                 arg_type,
-            } => {
-                use DateRangeArgs::*;
-                let arg_names = match arg_type {
-                    StartEndSamples => vec!["start", "end", "num_samples"],
-                    StartEndInterval => vec!["start", "end"],
-                    StartIntervalSamples => vec!["start", "num_samples"],
-                    EndIntervalSamples => vec!["end", "num_samples"],
-                };
-                for (idx, &name) in arg_names.iter().enumerate() {
-                    polars_ensure!(e[idx].is_scalar(ctx.arena), ShapeMismatch: "non-scalar {name} passed to `date_range`");
-                }
-                IRRangeFunction::DateRange {
-                    interval,
-                    closed,
-                    arg_type,
-                }
+            } => IRRangeFunction::DateRange {
+                interval,
+                closed,
+                arg_type,
             },
             #[cfg(all(feature = "range", feature = "dtype-date"))]
             RangeFunction::DateRanges {
@@ -723,24 +710,12 @@ pub(super) fn convert_functions(
                 time_unit,
                 time_zone,
                 arg_type,
-            } => {
-                use DateRangeArgs::*;
-                let arg_names = match arg_type {
-                    StartEndSamples => vec!["start", "end", "num_samples"],
-                    StartEndInterval => vec!["start", "end"],
-                    StartIntervalSamples => vec!["start", "num_samples"],
-                    EndIntervalSamples => vec!["end", "num_samples"],
-                };
-                for (idx, &name) in arg_names.iter().enumerate() {
-                    polars_ensure!(e[idx].is_scalar(ctx.arena), ShapeMismatch: "non-scalar {name} passed to `datetime_range`");
-                }
-                IRRangeFunction::DatetimeRange {
-                    interval,
-                    closed,
-                    time_unit,
-                    time_zone,
-                    arg_type,
-                }
+            } => IRRangeFunction::DatetimeRange {
+                interval,
+                closed,
+                time_unit,
+                time_zone,
+                arg_type,
             },
             #[cfg(all(feature = "range", feature = "dtype-datetime"))]
             RangeFunction::DatetimeRanges {
@@ -758,8 +733,6 @@ pub(super) fn convert_functions(
             },
             #[cfg(all(feature = "range", feature = "dtype-time"))]
             RangeFunction::TimeRange { interval, closed } => {
-                polars_ensure!(e[0].is_scalar(ctx.arena), ShapeMismatch: "non-scalar start passed to `time_range`");
-                polars_ensure!(e[1].is_scalar(ctx.arena), ShapeMismatch: "non-scalar end passed to `time_range`");
                 IRRangeFunction::TimeRange { interval, closed }
             },
             #[cfg(all(feature = "range", feature = "dtype-time"))]
@@ -875,18 +848,17 @@ pub(super) fn convert_functions(
             }
             I::ConcatExpr { rechunk: false }
         },
-        F::ShiftAndFill => {
-            polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'n' must be a scalar value");
-            polars_ensure!(&e[2].is_scalar(ctx.arena), ShapeMismatch: "'fill_value' must be a scalar value");
-            I::ShiftAndFill
-        },
-        F::Shift => {
-            polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'n' must be a scalar value");
-            I::Shift
-        },
+        F::ShiftAndFill => I::ShiftAndFill,
+        F::Shift => I::Shift,
         F::DropNans => I::DropNans,
         F::DropNulls => I::DropNulls,
-        F::Quantile { method } => I::Quantile { method },
+        F::Quantile { method } => {
+            // Planning doesn't know whether a group-by uses the fraction, so it allows lists. A
+            // group-by checks for one number per group when it runs.
+            let allowed = QuantileFractionDtypes::NumberOrList;
+            check_quantile_fraction(&e[1], allowed, ctx.schema, ctx.arena)?;
+            I::Quantile { method }
+        },
         #[cfg(feature = "mode")]
         F::Mode { maintain_order } => I::Mode { maintain_order },
         #[cfg(feature = "moment")]
@@ -916,11 +888,7 @@ pub(super) fn convert_functions(
         F::Product => I::Product,
         #[cfg(feature = "rank")]
         F::Rank { options, seed } => I::Rank { options, seed },
-        F::Repeat => {
-            polars_ensure!(&e[0].is_scalar(ctx.arena), ShapeMismatch: "'value' must be a scalar value");
-            polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'n' must be a scalar value");
-            I::Repeat
-        },
+        F::Repeat => I::Repeat,
         #[cfg(feature = "round_series")]
         F::Clip { has_min, has_max } => I::Clip { has_min, has_max },
         F::AsList => I::AsList,
@@ -975,22 +943,12 @@ pub(super) fn convert_functions(
                 (polars_compute::approx_quantile::MIN_ERROR..1.0).contains(&error),
                 InvalidOperation: "`error` must be in the range [2^-32, 1) (got: {error})"
             );
-            let quantile = match ctx.arena.get(e[1].node()) {
-                AExpr::Literal(LiteralValue::Series(s)) if s.len() == 1 => s.get(0).ok(),
-                AExpr::Literal(
-                    lv @ (LiteralValue::Scalar(_)
-                    | LiteralValue::Dyn(DynLiteralValue::Int(_) | DynLiteralValue::Float(_))),
-                ) => lv.to_any_value(),
-                _ => None,
-            };
-            let quantiles: Option<Vec<f64>> = match quantile {
-                Some(AnyValue::List(s)) => s
-                    .strict_cast(&DataType::Float64)
-                    .ok()
-                    .and_then(|s| s.iter().map(|v| v.extract()).collect()),
-                Some(av) => av.extract().map(|q| vec![q]),
-                None => None,
-            };
+            let quantile_input = e.get(1).ok_or_else(
+                || polars_err!(InvalidOperation: "missing argument 'quantile' in `approx_quantile`"),
+            )?;
+            let allowed = QuantileFractionDtypes::NumberOrList;
+            let quantiles =
+                check_quantile_fraction(quantile_input, allowed, ctx.schema, ctx.arena)?;
             let method = method.resolve(quantiles.as_deref());
             let error = match use_formal_bound {
                 true => error,
@@ -1012,7 +970,10 @@ pub(super) fn convert_functions(
                 ctx.arena,
             );
             let estimate = AExprBuilder::function(
-                vec![sketch.expr_ir_retain_name(ctx.arena), e[1].clone()],
+                vec![
+                    sketch.expr_ir_retain_name(ctx.arena),
+                    quantile_input.clone(),
+                ],
                 I::ApproxQuantileEstimate { values_dtype },
                 ctx.arena,
             );
@@ -1020,10 +981,7 @@ pub(super) fn convert_functions(
         },
         F::Coalesce => I::Coalesce,
         #[cfg(feature = "diff")]
-        F::Diff(n) => {
-            polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'n' must be a scalar value");
-            I::Diff(n)
-        },
+        F::Diff(n) => I::Diff(n),
         #[cfg(feature = "pct_change")]
         F::PctChange => I::PctChange,
         #[cfg(feature = "interpolate")]
@@ -1396,11 +1354,7 @@ pub(super) fn convert_functions(
 
             I::Reinterpret(target_dtype)
         },
-        F::ExtendConstant => {
-            polars_ensure!(&e[1].is_scalar(ctx.arena), ShapeMismatch: "'value' must be a scalar value");
-            polars_ensure!(&e[2].is_scalar(ctx.arena), ShapeMismatch: "'n' must be a scalar value");
-            I::ExtendConstant
-        },
+        F::ExtendConstant => I::ExtendConstant,
 
         F::RowEncode {
             mut variant,
@@ -1474,4 +1428,37 @@ pub(super) fn convert_functions(
         options,
     };
     Ok((ctx.arena.add(ae_function), output_name))
+}
+
+/// Errors if two of the struct field names in `names` are equal.
+#[cfg(any(
+    feature = "list_to_struct",
+    all(feature = "dtype-array", feature = "array_to_struct")
+))]
+fn ensure_unique_field_names(names: &[PlSmallStr]) -> PolarsResult<()> {
+    let mut seen = PlIndexSet::with_capacity(names.len());
+    for name in names {
+        polars_ensure!(seen.insert(name), duplicate_field = name);
+    }
+    Ok(())
+}
+
+/// Checks the fraction given to `quantile` or `approx_quantile`, and returns its non-null values if
+/// it is a literal. `allowed` gives the dtypes the fraction may have. Checking here makes every
+/// engine raise on a bad fraction, even on empty input.
+fn check_quantile_fraction(
+    fraction: &ExprIR,
+    allowed: QuantileFractionDtypes,
+    schema: &Schema,
+    arena: &Arena<AExpr>,
+) -> PolarsResult<Option<Vec<f64>>> {
+    check_quantile_dtype(fraction.dtype(schema, arena)?, allowed)?;
+    let AExpr::Literal(lv) = arena.get(fraction.node()) else {
+        return Ok(None);
+    };
+    let Some(fraction) = lv.to_quantile_fraction()? else {
+        return Ok(None);
+    };
+    let quantiles = extract_quantiles(&fraction, allowed)?.unwrap_or_default();
+    Ok(Some(quantiles.into_iter().flatten().collect()))
 }
