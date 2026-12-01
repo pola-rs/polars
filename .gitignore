@@ -59,9 +59,8 @@ target/
 !/docs/assets/data/pokemon.csv
 !/docs/assets/data/reddit.csv
 # The GeoPolars guides, downloaded by docs/source/_build/scripts/fetch_geo.sh
-/docs/source/user-guide/geo/
-/docs/source/development/geo/
-/docs/source/src/python/user-guide/geo/
+/docs/source/geo/
+/docs/source/src/python/geo/
 /docs/source/_build/API_REFERENCE_LINKS.geo.yml
 
 # User specific source setups
