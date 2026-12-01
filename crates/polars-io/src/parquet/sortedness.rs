@@ -189,6 +189,14 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<FileSortedness> {
         if !ok {
             return None;
         }
+        // A null run over several row groups ties the first column across their boundaries,
+        // which only the later columns could settle, and `row_groups_follow` skips all-null row
+        // groups: claim the first column alone.
+        if c.iter().filter(|ch| ch.nulls != Some(0)).count() > 1 {
+            columns.truncate(1);
+            chunks.truncate(1);
+            names.truncate(1);
+        }
     }
 
     // The longest prefix for which each row group ends before the next starts, in the sort's

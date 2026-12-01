@@ -181,6 +181,34 @@ def test_nulls_in_the_sort_column(tmp_path: Path) -> None:
     check_unique_matches_hash(path, ["k"], parted=False)
 
 
+@pytest.mark.parametrize(
+    ("nulls_first", "a", "b"),
+    [
+        (True, [None, None, None, 1], [1, 5, 1, 0]),
+        (False, [1, None, None, None], [0, 1, 0, 5]),
+    ],
+)
+def test_null_run_over_several_row_groups_claims_the_first_column_only(
+    tmp_path: Path, nulls_first: bool, a: list[int | None], b: list[int]
+) -> None:
+    # Each row group is sorted by (a, b), but the nulls of `a` run over a row group boundary,
+    # where `b` falls: the file is not sorted by (a, b).
+    df = pl.DataFrame({"a": a, "b": b}, schema={"a": pl.Int64, "b": pl.Int64})
+    path = tmp_path / "f.parquet"
+    sorting = [
+        pq.SortingColumn(0, descending=False, nulls_first=nulls_first),
+        pq.SortingColumn(1),
+    ]
+    pq.write_table(df.to_arrow(), path, row_group_size=2, sorting_columns=sorting)
+    lf = pl.scan_parquet(path)
+    expected = pl.read_parquet(path).sort(["a", "b"], nulls_last=not nulls_first)
+    for engine in ("streaming", "in-memory"):
+        got = lf.sort(["a", "b"], nulls_last=not nulls_first).collect(engine=engine)  # type: ignore[arg-type]
+        assert_frame_equal(got, expected)
+    unique = lf.unique(["a", "b"], keep="any", maintain_order=False)
+    assert unique.collect(engine="streaming").height == df.unique().height
+
+
 def foreign_copy(src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int) -> None:
     """A file of another tool: the Polars metadata is copied over, the data is not sorted."""
     entry = pq.ParquetFile(src).metadata.metadata[KEY]
