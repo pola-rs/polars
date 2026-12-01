@@ -67,7 +67,7 @@ pub(super) fn prune_parquet_metadata(
 
         // Mapped scans with extra_columns='raise' need the full schema.
         if unified_scan_args.column_mapping.is_some()
-            && unified_scan_args.extra_columns_policy != ExtraColumnsPolicy::Ignore
+            && unified_scan_args.extra_columns_policy == ExtraColumnsPolicy::Raise
         {
             continue;
         }
@@ -115,11 +115,11 @@ pub(super) fn prune_parquet_metadata(
                 None => m.pruned(&projection, &predicate_cols),
                 Some((keep_ids, predicate_ids)) => {
                     // No field IDs (e.g. `add_files`): leave unpruned.
-                    let Some(keep) = names_for_field_ids(&m.schema_descr, keep_ids) else {
+                    let Some((keep, predicate_names)) =
+                        names_for_field_ids(&m.schema_descr, keep_ids, predicate_ids)
+                    else {
                         return m.clone();
                     };
-                    let predicate_names =
-                        names_for_field_ids(&m.schema_descr, predicate_ids).unwrap_or_default();
                     m.pruned(&keep, &predicate_names)
                 },
             };
@@ -135,20 +135,28 @@ pub(super) fn prune_parquet_metadata(
     }
 }
 
-/// Top-level column names of `ids`. `None` if a top-level field has no field ID.
+/// Top-level column names of `keep_ids` and `predicate_ids`.
+/// `None` if a top-level field has no field ID.
 #[cfg(feature = "parquet")]
 fn names_for_field_ids(
     schema_descr: &polars_parquet::parquet::metadata::SchemaDescriptor,
-    ids: &PlIndexSet<u32>,
-) -> Option<Vec<PlSmallStr>> {
-    let mut out = vec![];
+    keep_ids: &PlIndexSet<u32>,
+    predicate_ids: &PlIndexSet<u32>,
+) -> Option<(Vec<PlSmallStr>, Vec<PlSmallStr>)> {
+    let (mut keep, mut predicate) = (vec![], vec![]);
     for f in schema_descr.fields() {
         let info = f.get_field_info();
-        if u32::try_from(info.id?).is_ok_and(|id| ids.contains(&id)) {
-            out.push(info.name.clone());
+        let Ok(id) = u32::try_from(info.id?) else {
+            continue;
+        };
+        if keep_ids.contains(&id) {
+            keep.push(info.name.clone());
+        }
+        if predicate_ids.contains(&id) {
+            predicate.push(info.name.clone());
         }
     }
-    Some(out)
+    Some((keep, predicate))
 }
 
 #[cfg(all(test, feature = "parquet"))]
@@ -188,16 +196,24 @@ mod tests {
     #[test]
     fn test_names_for_field_ids() {
         let s = schema(&[Some(1), Some(2), Some(3)]);
-        assert_eq!(names_for_field_ids(&s, &ids(&[3, 1])).unwrap(), ["a", "c"]);
+        let (keep, predicate) = names_for_field_ids(&s, &ids(&[3, 1]), &ids(&[2])).unwrap();
+        assert_eq!(keep, ["a", "c"]);
+        assert_eq!(predicate, ["b"]);
         // IDs not in the file are dropped.
-        assert_eq!(names_for_field_ids(&s, &ids(&[1, 4])).unwrap(), ["a"]);
+        let (keep, predicate) = names_for_field_ids(&s, &ids(&[1, 4]), &ids(&[5])).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert!(predicate.is_empty());
     }
 
     #[test]
     fn test_names_for_field_ids_missing_ids() {
-        assert_eq!(names_for_field_ids(&schema(&[None; 3]), &ids(&[1])), None);
+        let none = ids(&[]);
+        assert_eq!(
+            names_for_field_ids(&schema(&[None; 3]), &ids(&[1]), &none),
+            None
+        );
         let s = schema(&[Some(1), None, Some(3)]);
-        assert_eq!(names_for_field_ids(&s, &ids(&[1])), None);
+        assert_eq!(names_for_field_ids(&s, &ids(&[1]), &none), None);
     }
 }
 
