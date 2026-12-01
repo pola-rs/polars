@@ -29,6 +29,19 @@ pub struct CatalogTable {
     pub catalog: String,
     /// The table's identifier in the catalog: namespace parts, then the table name.
     pub identifier: Vec<String>,
+    /// The ref the name means if no table has it (`t.branch_dev`).
+    pub ref_suffix: Option<CatalogRefSuffix>,
+}
+
+/// A ref named by a table suffix: `<table>.branch_<name>` or `<table>.tag_<name>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CatalogRefSuffix {
+    /// Whether the suffix names a branch or a tag.
+    pub kind: CatalogRefKind,
+    /// The ref's name.
+    pub name: String,
+    /// The table's identifier, in the same catalog.
+    pub parent: Vec<String>,
 }
 
 /// A catalog table that a query reads, at a version or as it is now.
@@ -41,6 +54,8 @@ pub struct CatalogRead {
     /// The name to pass the scan of this read back under (see
     /// `SQLContext::execute_with_catalog_tables`): the full name, then the version if any.
     pub key: Vec<String>,
+    /// Whether only some spellings of the name may name a ref.
+    pub ref_spellings_differ: bool,
 }
 
 /// A namespace of an attached catalog.
@@ -587,7 +602,7 @@ pub enum CatalogAlter {
 }
 
 /// The kind of a named Iceberg snapshot reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogRefKind {
     /// A tag: a name for one snapshot.
     Tag,
@@ -770,6 +785,28 @@ impl CatalogRegistry {
         Some(CatalogTable {
             catalog: catalog.name.clone(),
             identifier,
+            ref_suffix: self.ref_suffix(parts, rest),
+        })
+    }
+
+    /// The ref `parts` name if no table has that name (`<table>.branch_<name>`).
+    fn ref_suffix(&self, parts: &[String], rest: &[String]) -> Option<CatalogRefSuffix> {
+        let [_, .., last] = rest else {
+            return None;
+        };
+        let (kind, name) = if let Some(name) = last.strip_prefix("branch_") {
+            (CatalogRefKind::Branch, name)
+        } else {
+            (CatalogRefKind::Tag, last.strip_prefix("tag_")?)
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let parent = self.resolve(&parts[..parts.len() - 1])?;
+        Some(CatalogRefSuffix {
+            kind,
+            name: name.to_string(),
+            parent: parent.identifier,
         })
     }
 
