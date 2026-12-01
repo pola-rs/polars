@@ -96,8 +96,8 @@ def test_delta_delegated_zoned_timestamp_partition_append(
     import deltalake
     from deltalake.transaction import CommitProperties
 
-    if deltalake.__version__ != "1.6.6":
-        pytest.skip("requires the delta-rs writer that emits naive UTC timestamps")
+    if parse_version(deltalake.__version__) >= (1, 7):
+        pytest.skip("deltalake >= 1.7 writes a Z suffix and needs no marker")
 
     df = pl.DataFrame({"x": [1], "t": [datetime(2020, 1, 1, 12, tzinfo=UTC)]})
     df.write_delta(tmp_path, delta_write_options={"partition_by": ["t"]})
@@ -124,7 +124,11 @@ def test_delta_sink_zoned_timestamp_partition_round_trip(tmp_path: Path) -> None
         {"x": [1, 2], "t": [datetime(2020, 1, 1, 12), datetime(2020, 1, 2, 12)]}
     ).with_columns(pl.col("t").dt.replace_time_zone("Europe/Amsterdam"))
     write_deltalake(str(tmp_path), df.head(0).to_arrow(), partition_by=["t"])
-    df.lazy().sink_delta(tmp_path, mode="append")
+    # Delta stores UTC instants. A zone other than UTC makes `sink_delta` delegate to
+    # delta-rs, so convert to UTC (the instants are unchanged) to use the native sink.
+    lf = df.lazy().with_columns(pl.col("t").dt.convert_time_zone("UTC"))
+    lf.sink_delta(tmp_path, mode="append")
+    assert _native_commit(tmp_path, 1)
 
     actions = pa.table(DeltaTable(tmp_path).get_add_actions()).to_pylist()
     values = sorted(a["partition"]["t"].isoformat() for a in actions)
