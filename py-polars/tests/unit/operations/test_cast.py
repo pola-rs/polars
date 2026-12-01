@@ -1259,6 +1259,7 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.Binary, pl.List(pl.String)),
         (pl.Array(pl.UInt8, 1), pl.Binary),
         (pl.Binary, pl.Array(pl.UInt8, 1)),
+        (pl.Boolean, pl.Struct({"a": pl.Enum(["a", "b"])})),
         (pl.Extension("test.ext", pl.Int64), pl.Int64),
         (pl.Extension("test.ext", pl.Int64), pl.Boolean),
     ],
@@ -1295,6 +1296,7 @@ def test_cast_impossible_struct_field_without_values() -> None:
         (pl.List(pl.UInt8), pl.Binary),
         (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
         (pl.Int64, pl.Struct({"a": pl.Int64})),
+        (pl.Int64, pl.Struct({"a": pl.Struct({"b": pl.Int64})})),
         (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
         (
             pl.Struct({"a": pl.Int64, "b": pl.List(pl.Int64)}),
@@ -1325,3 +1327,12 @@ def test_cast_extension_any_raises_at_planning() -> None:
     with pytest.raises(InvalidOperationError, match="expected boolean input"):
         q.collect_schema()
 
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_to_single_field_struct_uses_logical_cast(strict: bool) -> None:
+    s = pl.Series([1])
+    dtype = pl.Struct({"a": pl.Struct({"b": pl.Int64})})
+    assert s.cast(dtype, strict=strict).to_list() == [{"a": {"b": 1}}]
+
+    with pytest.raises(InvalidOperationError, match="Categorical"):
+        pl.Series([True]).cast(pl.Struct({"a": pl.Enum(["a", "b"])}), strict=strict)
