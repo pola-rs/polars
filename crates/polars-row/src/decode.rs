@@ -23,6 +23,7 @@ pub unsafe fn decode_rows_from_array(
     rows: &dyn Array,
     layout: &RowEncodingLayout,
 ) -> Vec<ArrayRef> {
+    assert_decodable(layout);
     if layout.is_pass_through() {
         let rows = match layout.fields()[0].dtype {
             ArrowDataType::Utf8View => rows
@@ -71,11 +72,22 @@ pub unsafe fn decode_rows(
     layout: &RowEncodingLayout,
 ) -> Vec<ArrayRef> {
     assert!(!layout.is_pass_through() && !layout.is_packed());
+    assert_decodable(layout);
     layout
         .fields()
         .iter()
         .map(|f| decode(rows, f.opt, f.ctx.as_ref(), &f.dtype))
         .collect()
+}
+
+fn assert_decodable(layout: &RowEncodingLayout) {
+    assert!(
+        layout
+            .fields()
+            .iter()
+            .all(|f| !f.opt.contains(RowEncodingOptions::HASH_ONLY)),
+        "cannot decode hash-only rows"
+    );
 }
 
 unsafe fn decode_validity(rows: &mut [&[u8]], opt: RowEncodingOptions) -> Option<Bitmap> {

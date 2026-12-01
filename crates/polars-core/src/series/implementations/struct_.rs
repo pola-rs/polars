@@ -4,9 +4,7 @@ use polars_arrow::bitmap::Bitmap;
 
 use super::*;
 use crate::chunked_array::StructChunked;
-use crate::prelude::row_encode::{
-    _get_rows_encoded_ca, _get_rows_encoded_ca_unordered, encode_rows_unordered,
-};
+use crate::prelude::row_encode::{encode_rows_for_hashing, encode_rows_unordered};
 use crate::prelude::*;
 use crate::series::private::{PrivateSeries, PrivateSeriesNumeric};
 
@@ -43,21 +41,7 @@ impl PrivateSeries for SeriesWrap<StructChunked> {
         buf: &mut Vec<u64>,
     ) -> PolarsResult<()> {
         // TODO: don't use row-encoding here.
-        if self.0.dtype().contains_categoricals() {
-            // The unordered encoding uses physicals for categoricals which depends on insertion order,
-            // so we use the ordered one here.
-            _get_rows_encoded_ca(
-                PlSmallStr::EMPTY,
-                &[self.0.clone().into_column()],
-                &[false],
-                &[false],
-                true,
-            )?
-            .vec_hash(build_hasher, buf)
-        } else {
-            _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
-                .vec_hash(build_hasher, buf)
-        }
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?.vec_hash(build_hasher, buf)
     }
 
     fn vec_hash_combine(
@@ -66,21 +50,8 @@ impl PrivateSeries for SeriesWrap<StructChunked> {
         hashes: &mut [u64],
     ) -> PolarsResult<()> {
         // TODO: don't use row-encoding here.
-        if self.0.dtype().contains_categoricals() {
-            // The unordered encoding uses physicals for categoricals which depends on insertion order,
-            // so we use the ordered one here.
-            _get_rows_encoded_ca(
-                PlSmallStr::EMPTY,
-                &[self.0.clone().into_column()],
-                &[false],
-                &[false],
-                true,
-            )?
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?
             .vec_hash_combine(build_hasher, hashes)
-        } else {
-            _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
-                .vec_hash_combine(build_hasher, hashes)
-        }
     }
 
     #[cfg(feature = "algorithm_group_by")]

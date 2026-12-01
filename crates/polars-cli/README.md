@@ -31,9 +31,10 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
   HTTP(S) and public Hugging Face repositories (`hf://`).
-- **Credentials:** environment variables, `~/.aws/credentials`, Google application-default
-  credentials, and the identity of the machine or container it runs on. SQL takes no
-  `storage_options`.
+- **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
+  (static keys, SSO, roles and `credential_process`), Google application-default credentials from
+  `gcloud auth application-default login` or a service-account key, and the identity of the machine
+  or container it runs on. SQL takes no `storage_options`.
 
 ## Coming later
 
@@ -41,8 +42,8 @@ These need Python Polars for now. They are planned for `polars` in later release
 
 - Delta Lake and Iceberg tables, and catalogs. Until then, reading their files directly can return
   removed data.
-- More credential sources, such as AWS named profiles and SSO, which Python Polars gets from
-  `boto3`, `azure-identity` and `google-auth`.
+- More credential sources, such as Azure CLI logins and AWS roles that need an MFA code, which
+  Python Polars gets from `boto3`, `azure-identity` and `google-auth`.
 - Excel and databases.
 
 ## CPU

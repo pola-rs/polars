@@ -221,7 +221,14 @@ impl IRFunctionExpr {
                     _ => T::Int64,
                 }
             }),
-            Repeat => mapper.with_same_dtype(),
+            Repeat => {
+                let n_dtype = mapper.args()[1].dtype();
+                polars_ensure!(
+                    n_dtype.is_integer(),
+                    SchemaMismatch: "expected expression of dtype 'integer', got '{n_dtype}'"
+                );
+                mapper.with_same_dtype()
+            },
             #[cfg(feature = "rank")]
             Rank { options, .. } => mapper.with_dtype(match options.method {
                 RankMethod::Average => DataType::Float64,
