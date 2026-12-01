@@ -364,7 +364,19 @@ impl PolarsError {
     }
 
     pub fn wrap_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        self.map_msg(func, false)
+    }
+
+    /// Like [`Self::wrap_msg`], for a `func` that removes secrets from the message: if it
+    /// changes the message, nothing else of the original error is kept.
+    pub fn redact_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        self.map_msg(func, true)
+    }
+
+    fn map_msg<F: FnOnce(&str) -> String>(&self, func: F, redact: bool) -> Self {
         use PolarsError::*;
+        #[cfg(not(feature = "python"))]
+        let _ = redact;
         match self {
             AssertionError(msg) => AssertionError(func(msg).into()),
             ColumnNotFound(msg) => ColumnNotFound(func(msg).into()),
@@ -394,65 +406,21 @@ impl PolarsError {
                 error,
                 msg: context_msg,
             } => Context {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 msg: context_msg.clone(),
             },
             ExprContext { error, expr } => ExprContext {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 expr: expr.clone(),
             },
             Attached { error, attachment } => Attached {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
-            Python { error } => pyo3::Python::attach(|py| {
-                use pyo3::exceptions::{PyBaseException, PyRuntimeError};
-                use pyo3::types::{PyAnyMethods, PyStringMethods};
-                use pyo3::{Bound, PyAny, PyErr, PyResult};
-
-                let value = error.value(py);
-                let original = match value.str() {
-                    Ok(s) => s.to_string_lossy().into_owned(),
-                    Err(_) => "<exception str() failed>".to_string(),
-                };
-                let msg = func(&original);
-
-                let rebuilt = (|| -> PyResult<Bound<'_, PyAny>> {
-                    let out = value.get_type().call1((msg.as_str(),))?;
-                    out.cast::<PyBaseException>()?;
-                    out.call_method1("with_traceback", (value.getattr("__traceback__")?,))
-                })();
-
-                let out = match rebuilt {
-                    Ok(out) => PyErr::from_value(out),
-                    // `cls(msg)` fails for exceptions whose constructor takes other
-                    // arguments, like botocore's. Raising the original keeps its type and
-                    // attributes, so put what was appended to its message in a note.
-                    Err(_) => match msg.strip_prefix(original.as_str()) {
-                        Some(appended) => {
-                            let appended = appended.trim();
-                            // The same exception object can be raised again, e.g. by
-                            // collecting a query twice.
-                            let noted = value
-                                .getattr("__notes__")
-                                .and_then(|notes| notes.contains(appended))
-                                .unwrap_or(false);
-                            if !appended.is_empty() && !noted {
-                                let _ = value.call_method1("add_note", (appended,));
-                            }
-                            error.0.clone_ref(py)
-                        },
-                        // The message was rewritten, e.g. to redact secrets, so the
-                        // original must not be raised.
-                        None => PyRuntimeError::new_err(msg),
-                    },
-                };
-
-                Python {
-                    error: python::PyErrWrap(out),
-                }
-            }),
+            Python { error } => Python {
+                error: error.map_msg(func, redact),
+            },
         }
     }
 

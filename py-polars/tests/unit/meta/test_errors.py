@@ -941,7 +941,10 @@ def test_python_error_that_cannot_be_rebuilt_keeps_type_and_message(
     for _ in range(2):
         with pytest.raises(type(error)) as exc:
             lf.collect()
-        assert exc.value is error
+        # A copy is raised: the note of one query must not show up in the next.
+        assert exc.value is not error
+        assert not hasattr(error, "__notes__")
+        assert exc.value.args == error.args
         assert str(exc.value) == msg
         assert any(entry.name == "schema" for entry in exc.traceback)
         (note,) = exc.value.__notes__
@@ -956,3 +959,38 @@ def test_python_error_is_rebuilt_with_context() -> None:
     assert str(exc.value).startswith("boom\n\nThis error occurred")
     assert any(entry.name == "schema" for entry in exc.traceback)
     assert not hasattr(exc.value, "__notes__")
+
+
+def test_python_error_is_rebuilt_with_context_and_notes() -> None:
+    context = OSError("disk")
+    error = ValueError("boom")
+    error.__context__ = context
+    error.add_note("row 17")
+    with pytest.raises(ValueError) as exc:
+        _scan_dataset_raising(error).collect()
+    assert exc.value is not error
+    assert str(exc.value).startswith("boom\n\nThis error occurred")
+    assert exc.value.__context__ is context
+    assert exc.value.__notes__ == ["row 17"]
+    # `schema()` runs in a thread pool that does `raise e from e`.
+    assert error.__cause__ is error
+    assert exc.value.__cause__ is None
+
+
+def test_python_error_whose_message_is_not_its_argument() -> None:
+    # `KeyError(msg)` shows the repr of `msg`, so it is not rebuilt.
+    with pytest.raises(KeyError) as exc:
+        _scan_dataset_raising(KeyError("a")).collect()
+    assert str(exc.value) == "'a'"
+    (note,) = exc.value.__notes__
+    assert note.startswith("This error occurred")
+
+
+def test_python_error_that_cannot_be_copied_keeps_context() -> None:
+    error = _TwoArgumentError({"Code": "AccessDenied"}, "GetTable")
+    # Not a list, so a note can't be added.
+    vars(error)["__notes__"] = ()
+    with pytest.raises(RuntimeError) as exc:
+        _scan_dataset_raising(error).collect()
+    assert str(exc.value).startswith(f"{error}\n\nThis error occurred")
+    assert exc.value.__cause__ is error
