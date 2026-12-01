@@ -1755,6 +1755,15 @@ def test_group_by_having(maintain_order: bool) -> None:
     assert_frame_equal(result, expected, check_row_order=maintain_order)
 
 
+def test_lazy_group_by_having_does_not_mutate_31242() -> None:
+    lgb = pl.LazyFrame({"k": ["a", "a", "b"]}).group_by("k", maintain_order=True)
+    before = lgb.agg(pl.len())
+
+    lgb.having(pl.len() > 1)
+
+    assert_frame_equal(lgb.agg(pl.len()), before)
+
+
 def test_group_by_tuple_typing_24112() -> None:
     df = pl.DataFrame({"id": ["a", "b", "a"], "val": [1, 2, 3]})
     for (id_,), _ in df.group_by("id"):
