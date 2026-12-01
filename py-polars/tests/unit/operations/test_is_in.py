@@ -2219,3 +2219,49 @@ def test_bin_contains_literal_flat() -> None:
     s = pl.Series([b"abcabc", b"", None, b"xbc", b"ab"])
     assert s.bin.contains(b"bc").to_list() == [True, False, None, True, False]
     assert s.bin.contains(b"").to_list() == [True, True, None, True, True]
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+@pytest.mark.parametrize(
+    ("hit", "miss"),
+    [
+        pytest.param(1, 5, id="int"),
+        pytest.param(1.0, 5.0, id="float"),
+        pytest.param(10_000_000_000, 5, id="int64"),
+    ],
+)
+def test_is_in_unknown_element_container_31241(
+    op: str, hit: int | float, miss: int | float
+) -> None:
+    container = (
+        pl.concat_arr(pl.lit(hit)) if _is_array(op) else pl.concat_list(pl.lit(hit))
+    )
+    out = pl.select(
+        hit=_membership(op, pl.lit(hit), container),
+        miss=_membership(op, pl.lit(miss), container),
+    )
+    assert out["hit"].to_list() == [True]
+    assert out["miss"].to_list() == [False]
+
+    null_lf = pl.LazyFrame().select(
+        null=_membership(op, pl.lit(None), container),
+    )
+    assert null_lf.collect_schema() == {"null": pl.Boolean}
+    expected_null = None if op.startswith("is_in") else False
+    assert null_lf.collect()["null"].to_list() == [expected_null]
+
+
+@pytest.mark.parametrize("op", MEMBERSHIP_OPS)
+def test_is_in_int64_column_unknown_int_container_31241(op: str) -> None:
+    container = pl.concat_arr(pl.lit(1)) if _is_array(op) else pl.concat_list(pl.lit(1))
+    df = pl.DataFrame({"a": pl.Series([1, 5, 10_000_000_000, None], dtype=pl.Int64)})
+    out = df.select(o=_membership(op, pl.col("a"), container))
+    expected_null = None if op.startswith("is_in") else False
+    assert out["o"].to_list() == [True, False, False, expected_null]
+
+
+def test_is_in_null_needle_deprecated_unknown_int_31241() -> None:
+    with pytest.warns(DeprecationWarning, match="implode"):
+        lf = pl.LazyFrame().select(o=pl.lit(None).is_in(pl.lit(1)))
+        assert lf.collect_schema() == {"o": pl.Boolean}
+        assert lf.collect()["o"].to_list() == [None]

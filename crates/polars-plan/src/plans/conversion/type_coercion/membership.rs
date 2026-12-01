@@ -98,7 +98,8 @@ pub(super) fn resolve_map_key(
         return Ok(None);
     };
     let needle = needle.materialize_unknown(false)?;
-    resolve_needle(&needle, key, Container::Map, op, &map)
+    let key = key.clone().materialize_unknown(false)?;
+    resolve_needle(&needle, &key, Container::Map, op, &map)
 }
 
 /// Resolve the cast that makes a membership function's operands comparable.
@@ -137,10 +138,12 @@ See https://github.com/pola-rs/polars/issues/22149 for more information."
     }
 
     let type_left_materialized = type_left.materialize_unknown(false)?;
-    let Some(type_other_inner) = type_other.inner_dtype() else {
+    if type_other.inner_dtype().is_none() {
         polars_bail!(InvalidOperation: "'{op}' cannot check for {type_left_materialized:?} values in {type_other:?} data.\n\
         Hint: container dtype ({type_other:?}) must be nested{}", map_hint(form, &type_other, None));
-    };
+    }
+    let type_other = type_other.materialize_unknown(false)?;
+    let type_other_inner = type_other.inner_dtype().expect("nested container dtype");
 
     resolve_needle(
         &type_left_materialized,
