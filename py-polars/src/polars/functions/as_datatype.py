@@ -826,8 +826,8 @@ def union_value(
     first. Without it, a literal such as `1` takes its default data type, as in
     :func:`lit`. A null value gives a null row.
 
-    A union casts to a union with more variants, so combine constructors with
-    :func:`when` and cast the result, or pass the full `dtype` to each.
+    To mix variants, for example with :func:`when`, pass the full `dtype` to each
+    constructor, or cast each one to it before combining them.
 
     Examples
     --------

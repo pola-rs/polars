@@ -1899,8 +1899,9 @@ def test_union_json_round_trips_variants_of_one_kind() -> None:
 def test_union_json_untagged_value_names_the_union() -> None:
     schema = {"u": INT_STR}
     msg = r"while reading column 'u' of type `union\[i: i64, s: str\]` from JSON"
-    with pytest.raises(PolarsError, match=msg):
-        pl.read_ndjson(io.StringIO('{"u":1}\n'), schema=schema)
+    for line in ['{"u":1}', '{"u":[]}']:
+        with pytest.raises(PolarsError, match=msg):
+            pl.read_ndjson(io.StringIO(line), schema=schema)
     # The JSON deserializer does not say which column failed.
     with pytest.raises(PolarsError, match=r"the schema has union columns \('u'\)"):
         pl.read_json(io.StringIO('[{"u":1}]'), schema=schema)
@@ -1929,6 +1930,21 @@ def test_union_json_nan_keeps_its_variant() -> None:
     )
     # JSON has no NaN, so it reads back as a null row.
     assert df.write_ndjson().splitlines() == ['{"u":{"f":null}}', '{"u":null}']
+
+
+def test_union_json_extension_nan_keeps_its_variant() -> None:
+    class Temperature(pl.BaseExtension):
+        pass
+
+    pl.register_extension_type("test.union.temperature", Temperature)
+    try:
+        ext = Temperature("test.union.temperature", pl.Float64)
+        dtype = pl.Union({"t": ext})
+        x = pl.Series([float("inf")]).cast(ext)
+        df = pl.select(u=pl.union_value("t", pl.lit(x), dtype))
+        assert df.write_ndjson() == '{"u":{"t":null}}\n'
+    finally:
+        pl.unregister_extension_type("test.union.temperature")
 
 
 def test_union_json_context_only_for_union_columns() -> None:

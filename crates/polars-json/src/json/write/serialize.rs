@@ -298,7 +298,7 @@ fn union_serializer<'a>(
         .iter()
         .map(|f| {
             matches!(
-                f.dtype(),
+                f.dtype().to_storage(),
                 ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
             )
         })

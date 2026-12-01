@@ -208,6 +208,7 @@ impl<'a> CoreJsonReader<'a> {
 #[inline(always)]
 fn parse_impl(
     bytes: &[u8],
+    schema: &Schema,
     buffers: &mut PlIndexMap<BufferKey, Buffer>,
     scratch: &mut Scratch,
     guide: Option<&TapeGuide>,
@@ -234,7 +235,13 @@ fn parse_impl(
                 match s.0.map_lookup(&value) {
                     Some(v) => {
                         n_found += 1;
-                        inner.add(v)?
+                        inner.add(v).map_err(|e| {
+                            let name = s.0.key();
+                            match schema.get(name) {
+                                Some(dt) => dt.json_union_context(e, name),
+                                None => e,
+                            }
+                        })?
                     },
                     None => inner.add_null(),
                 }
@@ -286,6 +293,7 @@ pub fn is_json_line(bytes: &[u8]) -> bool {
 /// Returns the number of records.
 fn parse_lines(
     bytes: &[u8],
+    schema: &Schema,
     buffers: &mut PlIndexMap<BufferKey, Buffer>,
     guide: Option<&TapeGuide>,
     ignore_errors: bool,
@@ -297,6 +305,7 @@ fn parse_lines(
     for bytes in json_lines(bytes) {
         parse_impl(
             bytes,
+            schema,
             buffers,
             &mut scratch,
             guide,
@@ -346,6 +355,7 @@ pub fn parse_ndjson(
     )?;
     let height = parse_lines(
         bytes,
+        schema,
         &mut buffers,
         guide.as_ref(),
         ignore_errors,
