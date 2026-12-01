@@ -30,7 +30,11 @@ _XFAIL_METADATA_FILE_CACHE = [
 ]
 
 
-def _xfail_copy(f: Any, reason: str, raises: type[BaseException] | None = None) -> Any:
+def _xfail_copy(
+    f: Any,
+    reason: str,
+    raises: type[BaseException] | tuple[type[BaseException], ...] | None = None,
+) -> Any:
     # Wrap so the mark does not leak onto the test in `test_iceberg.py`.
     @functools.wraps(f)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -52,17 +56,7 @@ test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
     raises=FileNotFoundError,
 )
 
-# The plugin refuses equality deletes; refusal tests fail on its message instead.
-_EQUALITY_REFUSAL_TESTS = {
-    "test_scan_iceberg_equality_deletes_float_key",
-    "test_scan_iceberg_equality_deletes_nan_partition",
-    "test_scan_iceberg_equality_deletes_nested_float_partition",
-    "test_scan_iceberg_equality_deletes_nested_key",
-    "test_scan_iceberg_equality_deletes_other_file_format",
-    "test_scan_iceberg_equality_deletes_planner_override_not_called",
-    "test_scan_iceberg_equality_deletes_reader_fallback",
-    "test_scan_iceberg_equality_deletes_without_sequence_number",
-}
+# The plugin refuses equality deletes; the refusal test fails on its message instead.
 for _name in [
     n
     for n in list(globals())
@@ -72,8 +66,8 @@ for _name in [
     globals()[_name] = _xfail_copy(
         globals()[_name],
         "the plugin refuses equality deletes",
-        raises=AssertionError
-        if _name in _EQUALITY_REFUSAL_TESTS
+        raises=(AssertionError, NotImplementedError)
+        if _name == "test_scan_iceberg_equality_deletes_refused"
         else NotImplementedError,
     )
 

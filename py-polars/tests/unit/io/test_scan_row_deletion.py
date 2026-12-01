@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
+from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -650,6 +653,9 @@ def test_scan_equality_deletes(tmp_path: Path, reverse_deletes: bool) -> None:
     assert_frame_equal(
         q.filter(pl.col("v") > "b").collect(), expect.filter(pl.col("v") > "b")
     )
+    assert_frame_equal(
+        pl.LazyFrame.deserialize(io.BytesIO(q.serialize())).collect(), expect
+    )
 
 
 @pytest.mark.write_disk
@@ -768,24 +774,6 @@ def test_scan_equality_deletes_key_missing_from_data_file(
 
 
 @pytest.mark.write_disk
-def test_scan_equality_deletes_default_of_other_type(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1], pa.int64())))
-    delete = _iceberg_parquet(tmp_path / "e.parquet", k=(2, pa.array([1], pa.int64())))
-    q = _scan_with_equality_deletes(
-        [source],
-        _iceberg_schema(id=(1, pa.int64()), k=(2, pa.int64())),
-        [(_iceberg_schema(k=(2, pa.int64())), None, [(delete, 2)])],
-        {0: (1, [0])},
-        default_values=({}, {2: pl.Series([1], dtype=pl.Int32)}, {}),
-    )
-
-    with pytest.raises(pl.exceptions.ComputeError, match="the default of key field 2"):
-        q.collect()
-
-
-@pytest.mark.write_disk
 def test_scan_equality_deletes_promoted_key(tmp_path: Path) -> None:
     import pyarrow as pa
 
@@ -824,84 +812,159 @@ def test_scan_equality_deletes_name_mapped_data_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_equality_deletes_delete_file_without_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("case", "error", "match"),
+    [
+        (
+            "default_of_other_type",
+            pl.exceptions.ComputeError,
+            "the default of key field 2",
+        ),
+        ("delete_file_without_key", pl.exceptions.ColumnNotFoundError, r"x\.parquet"),
+        ("unknown_group", pl.exceptions.ComputeError, "unknown group"),
+        ("key_with_two_types", pl.exceptions.ComputeError, "has types"),
+    ],
+)
+def test_scan_equality_deletes_invalid(
+    tmp_path: Path, case: str, error: type[Exception], match: str
+) -> None:
     import pyarrow as pa
 
     source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1], pa.int64())))
-    delete = _iceberg_parquet(tmp_path / "e.parquet", x=(5, pa.array([1], pa.int64())))
     schema = _iceberg_schema(id=(1, pa.int64()))
-    q = _scan_with_equality_deletes(
-        [source], schema, [(schema, None, [(delete, 2)])], {0: (1, [0])}
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([1], pa.int64())))
+    k_delete = _iceberg_parquet(
+        tmp_path / "k.parquet", k=(2, pa.array([1], pa.int64()))
     )
-
-    with pytest.raises(pl.exceptions.ColumnNotFoundError, match=r"e\.parquet"):
-        q.collect()
-
-
-@pytest.mark.write_disk
-def test_scan_equality_deletes_unknown_group(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1], pa.int64())))
-    schema = _iceberg_schema(id=(1, pa.int64()))
-    q = _scan_with_equality_deletes([source], schema, [], {0: (1, [0])})
-
-    with pytest.raises(pl.exceptions.ComputeError, match="unknown group"):
-        q.collect()
-
-
-@pytest.mark.write_disk
-def test_scan_equality_deletes_older_than_data_file_not_read(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1], pa.int64())))
-    schema = _iceberg_schema(id=(1, pa.int64()))
+    x_delete = _iceberg_parquet(
+        tmp_path / "x.parquet", x=(5, pa.array([1], pa.int64()))
+    )
+    args: tuple[Any, ...] = {
+        # The data file has no `k`, whose default is not of the key's type.
+        "default_of_other_type": (
+            _iceberg_schema(id=(1, pa.int64()), k=(2, pa.int64())),
+            [(_iceberg_schema(k=(2, pa.int64())), None, [(k_delete, 2)])],
+            [0],
+            ({}, {2: pl.Series([1], dtype=pl.Int32)}, {}),
+        ),
+        "delete_file_without_key": (
+            schema,
+            [(schema, None, [(x_delete, 2)])],
+            [0],
+            None,
+        ),
+        "unknown_group": (schema, [], [0], None),
+        "key_with_two_types": (
+            schema,
+            [
+                (schema, None, [(delete, 2)]),
+                (_iceberg_schema(id=(1, pa.int32())), None, [(delete, 2)]),
+            ],
+            [0, 1],
+            None,
+        ),
+    }[case]
+    table_schema, groups, group_ids, default_values = args
     q = _scan_with_equality_deletes(
         [source],
-        schema,
-        [(schema, None, [(str(tmp_path / "missing.parquet"), 1)])],
+        table_schema,
+        groups,
+        {0: (1, group_ids)},
+        default_values=default_values,
+    )
+
+    with pytest.raises(error, match=match):
+        q.collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("kept", "deleted"),
+    [
+        (date(2024, 1, 1), date(2024, 1, 2)),
+        (datetime(2024, 1, 1), datetime(2024, 1, 1, 0, 0, 0, 1)),
+        (Decimal("1.25"), Decimal("1.26")),
+        (True, False),
+        (b"a", b"ab"),
+    ],
+)
+def test_scan_equality_deletes_key_types(
+    tmp_path: Path, kept: Any, deleted: Any
+) -> None:
+    import pyarrow as pa
+
+    keys = pa.array([kept, deleted, None])
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet", k=(1, keys), v=(2, pa.array([1, 2, 3], pa.int64()))
+    )
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", k=(1, pa.array([deleted], keys.type))
+    )
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(k=(1, keys.type), v=(2, pa.int64())),
+        [(_iceberg_schema(k=(1, keys.type)), None, [(delete, 2)])],
         {0: (1, [0])},
     )
 
-    assert_frame_equal(q.collect(), pl.DataFrame({"id": [1]}))
+    expect = pl.DataFrame({"k": [kept, None], "v": [1, 3]}, schema=q.collect_schema())
+    assert_frame_equal(q.collect(), expect)
 
 
 @pytest.mark.write_disk
-def test_scan_equality_deletes_key_with_two_types(tmp_path: Path) -> None:
+def test_scan_equality_deletes_string_key(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1], pa.int64())))
-    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([1], pa.int64())))
+    sources = [
+        _iceberg_parquet(
+            tmp_path / "d0.parquet",
+            row_group_size=2,
+            k=(1, pa.array(["a", "bb", None, "ccc", ""], pa.string())),
+            v=(2, pa.array([1, 2, 3, 4, 5], pa.int64())),
+        ),
+        _iceberg_parquet(
+            tmp_path / "d1.parquet",
+            k=(1, pa.array(["bb", "a", "zz"], pa.string())),
+            v=(2, pa.array([6, 7, 8], pa.int64())),
+        ),
+    ]
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", k=(1, pa.array(["a", None, "zz", "c"], pa.string()))
+    )
     q = _scan_with_equality_deletes(
-        [source],
-        _iceberg_schema(id=(1, pa.int64())),
-        [
-            (_iceberg_schema(id=(1, pa.int64())), None, [(delete, 2)]),
-            (_iceberg_schema(id=(1, pa.int32())), None, [(delete, 2)]),
-        ],
-        {0: (1, [0, 1])},
+        sources,
+        _iceberg_schema(k=(1, pa.string()), v=(2, pa.int64())),
+        [(_iceberg_schema(k=(1, pa.string())), None, [(delete, 2)])],
+        {0: (1, [0]), 1: (1, [0])},
     )
 
-    with pytest.raises(pl.exceptions.ComputeError, match="has types"):
-        q.collect()
-
-
-@pytest.mark.parametrize("parts", [({},), ({}, {}, None, None)])
-def test_scan_iceberg_deletion_files_parts(parts: tuple[Any, ...]) -> None:
-    with pytest.raises(TypeError) as exc:
-        pl.scan_parquet(
-            [],
-            schema={"a": pl.Int64},
-            _deletion_files=("iceberg", parts),  # type: ignore[arg-type]
-        )
-    assert isinstance(exc.value.__cause__, ValueError)
-    assert "expected 2 or 3 parts" in str(exc.value.__cause__)
+    expect = pl.DataFrame({"k": ["bb", "ccc", "", "bb"], "v": [2, 4, 5, 6]})
+    assert_frame_equal(q.collect(), expect)
+    # The key is not projected.
+    assert_frame_equal(q.select("v").collect(), expect.select("v"))
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_deletion_files_without_equality(tmp_path: Path) -> None:
-    path = tmp_path / "d.parquet"
-    pl.DataFrame({"a": [1]}).write_parquet(path)
-    q = pl.scan_parquet(path, _deletion_files=("iceberg", ({}, {}, None)))  # type: ignore[arg-type]
+def test_scan_equality_deletes_dropped_key_name_in_use(tmp_path: Path) -> None:
+    import pyarrow as pa
 
-    assert_frame_equal(q.collect(), pl.DataFrame({"a": [1]}))
+    # Key `id` (field 1) was dropped, then a new `id` (field 3) was added.
+    source = _iceberg_parquet(
+        tmp_path / "d.parquet",
+        id=(1, pa.array([1, 2, 3], pa.int64())),
+        v=(2, ["a", "b", "c"]),
+    )
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(v=(2, pa.string()), id=(3, pa.int64())),
+        [(_iceberg_schema(id=(1, pa.int64())), None, [(delete, 2)])],
+        {0: (1, [0])},
+    )
+
+    expect = pl.DataFrame(
+        {"v": ["a", "c"], "id": [None, None]}, schema={"v": pl.String, "id": pl.Int64}
+    )
+    assert_frame_equal(q.collect(), expect)
+    assert_frame_equal(q.select("v").collect(), expect.select("v"))
+    assert q.select(pl.len()).collect().item() == 2

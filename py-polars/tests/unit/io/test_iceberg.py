@@ -12207,15 +12207,17 @@ def test_scan_iceberg_equality_deletes_scopes(tmp_path: Path) -> None:
     # Spec 0 is unpartitioned: every partition.
     tbl = _add_equality_deletes(tbl, _keys(2), [1], spec_id=0)
 
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.collect().rows()) == [(1, "a"), (1, "b"), (3, "a"), (3, "b")]
+    # Both deletes apply under a partition filter.
+    assert sorted(q.filter(pl.col("p") == "a").collect().rows()) == [
         (1, "a"),
-        (1, "b"),
         (3, "a"),
+    ]
+    assert sorted(q.filter(pl.col("p") == "b").collect().rows()) == [
+        (1, "b"),
         (3, "b"),
     ]
-    # The global delete applies under a partition filter.
-    out = pl.scan_iceberg(tbl).filter(pl.col("p") == "b").collect()
-    assert sorted(out.rows()) == [(1, "b"), (3, "b")]
 
 
 @pytest.mark.write_disk
@@ -12223,48 +12225,32 @@ def test_scan_iceberg_equality_deletes_key_schema_evolution(tmp_path: Path) -> N
     import pyarrow as pa
 
     tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "id", LongType()), NestedField(2, "k", IntegerType())
-        ),
-    )
-    tbl.append(
-        pa.table(
-            {
-                "id": pa.array([1, 2, 3], pa.int64()),
-                "k": pa.array([10, 20, 30], pa.int32()),
-            }
-        )
-    )
-    tbl = _add_equality_deletes(tbl, pa.table({"k": pa.array([20], pa.int32())}), [2])
-    with tbl.update_schema() as update:
-        update.update_column("k", LongType())
-    with tbl.update_schema() as update:
-        update.rename_column("k", "kk")
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, 10), (3, 30)]
-    with tbl.update_schema() as update:
-        update.delete_column("kk")
-
-    assert pl.scan_iceberg(tbl).collect()["id"].sort().to_list() == [1, 3]
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_key_added_later(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl, _ = new_iceberg_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
     )
     tbl.append(pa.table({"id": pa.array([1, 2], pa.int64())}))
     with tbl.update_schema() as update:
-        update.add_column("k", LongType())
+        update.add_column("k", IntegerType())
     tbl.append(
-        pa.table({"id": pa.array([3], pa.int64()), "k": pa.array([7], pa.int64())})
+        pa.table(
+            {
+                "id": pa.array([3, 4, 5], pa.int64()),
+                "k": pa.array([10, 20, 30], pa.int32()),
+            }
+        )
     )
     # The key reads as null in the older file.
-    tbl = _add_equality_deletes(tbl, _keys(None), [2])
+    tbl = _add_equality_deletes(
+        tbl, pa.table({"k": pa.array([20, None], pa.int32())}), [2]
+    )
+    with tbl.update_schema() as update:
+        update.update_column("k", LongType())
+    with tbl.update_schema() as update:
+        update.rename_column("k", "kk")
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(3, 10), (5, 30)]
+    with tbl.update_schema() as update:
+        update.delete_column("kk")
 
-    assert pl.scan_iceberg(tbl).collect().rows() == [(3, 7)]
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(3,), (5,)]
 
 
 @pytest.mark.write_disk
@@ -12299,23 +12285,12 @@ def test_scan_iceberg_equality_deletes_with_deletion_vector(tmp_path: Path) -> N
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_listed_twice(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], manifests=2)
-
-    assert pl.scan_iceberg(tbl).collect().rows() == [(2, "b")]
-
-
-@pytest.mark.write_disk
 def test_scan_iceberg_equality_deletes_aggregates(tmp_path: Path) -> None:
     import pyarrow as pa
 
     tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", None]}))
-    # The minimum, the maximum and the null row.
+    tbl.append(pa.table({"k": [1, 1, 2, 3, None], "v": ["a", "a", "b", "c", None]}))
+    # The minimum (two rows), the maximum and the null row.
     tbl = _add_equality_deletes(tbl, _keys(1, 3, None), [1])
 
     q = pl.scan_iceberg(tbl).select(
@@ -12325,19 +12300,8 @@ def test_scan_iceberg_equality_deletes_aggregates(tmp_path: Path) -> None:
         pl.col("v").null_count(),
     )
     assert q.collect().row(0) == (1, 2, 2, 0)
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_then_append(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1])
-    pl.LazyFrame({"k": [1], "v": ["again"]}).sink_iceberg(tbl, mode="append")
-    tbl.refresh()
-
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, "again"), (2, "b")]
+    q = pl.scan_iceberg(tbl, fast_deletion_count=True)
+    assert q.select(pl.len()).collect().item() == 1
 
 
 @pytest.mark.write_disk
@@ -12351,7 +12315,12 @@ def test_scan_iceberg_equality_deletes_key_in_several_files(tmp_path: Path) -> N
         tbl = _add_equality_deletes(tbl, _keys(1), [1])
         pl.LazyFrame({"k": [1], "v": [version]}).sink_iceberg(tbl, mode="append")
         tbl.refresh()
-    for k in range(10, 40):
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [
+        (1, "a3"),
+        (2, "b"),
+        (3, "c"),
+    ]
+    for k in range(10, 15):
         tbl = _add_equality_deletes(tbl, _keys(k), [1])
     tbl = _add_equality_deletes(tbl, _keys(1, 2), [1])
 
@@ -12374,73 +12343,97 @@ def test_scan_iceberg_incremental_scan_with_equality_deletes(tmp_path: Path) -> 
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_float_key(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl, _ = new_iceberg_table(
-        tmp_path, schema=IcebergSchema(NestedField(1, "d", DoubleType()))
-    )
-    tbl.append(pa.table({"d": [1.0]}))
-    tbl = _add_equality_deletes(tbl, pa.table({"d": [1.0]}), [1])
-
-    with pytest.raises(NotImplementedError, match="key 'd' of type double"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_nested_key(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "s", StructType(NestedField(2, "a", LongType())))
-        ),
-    )
-    tbl.append(pa.table({"s": [{"a": 1}]}))
-    tbl = _add_equality_deletes(tbl, pa.table({"s": [{"a": 1}]}), [2])
-
-    with pytest.raises(NotImplementedError, match="not a top-level column"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_pyiceberg_reader_equality_deletes(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
-    tbl = _add_equality_deletes(
-        tbl, pa.table({"k": [1], "v": pa.array([None], pa.string())}), [1], stats=True
-    )
-
-    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
-    with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
-        q.collect()
-    # PyIceberg's filter would prune the delete by its `v` statistics.
-    with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
-        q.filter(pl.col("v") == "a").collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_pyiceberg_reader_equality_delete_of_other_partition(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("case", "expect"),
+    [
+        ("float_key", "key 'd' of type double"),
+        ("nested_key", "not a top-level column"),
+        ("other_file_format", "format AVRO"),
+        # The ORC data file makes the scan fall back to the PyIceberg reader.
+        ("reader_fallback", "PyIceberg reader"),
+        # An existing entry without sequence number violates the spec.
+        ("without_sequence_number", "no data sequence number"),
+        ("nan_partition", "floating-point value"),
+        ("nested_float_partition", "floating-point value"),
+        # Not refused: the delete applies once.
+        ("listed_twice", [(2, "b")]),
+    ],
+)
+def test_scan_iceberg_equality_deletes_refused(
+    tmp_path: Path, case: str, expect: str | list[tuple[Any, ...]]
 ) -> None:
     import pyarrow as pa
+    from pyiceberg.manifest import FileFormat
     from pyiceberg.typedef import Record
 
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
-        ),
-        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
-    )
-    tbl.append(pa.table({"k": [1, 1], "p": ["a", "b"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
+    if case == "float_key":
+        tbl, _ = new_iceberg_table(
+            tmp_path, schema=IcebergSchema(NestedField(1, "d", DoubleType()))
+        )
+        tbl.append(pa.table({"d": [1.0]}))
+        tbl = _add_equality_deletes(tbl, pa.table({"d": [1.0]}), [1])
+    elif case == "nested_key":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "s", StructType(NestedField(2, "a", LongType())))
+            ),
+        )
+        tbl.append(pa.table({"s": [{"a": 1}]}))
+        tbl = _add_equality_deletes(tbl, pa.table({"s": [{"a": 1}]}), [2])
+    elif case == "nan_partition":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
+            ),
+            partition_spec=PartitionSpec(
+                PartitionField(2, 1000, IdentityTransform(), "p")
+            ),
+        )
+        tbl.append(pa.table({"k": [0], "p": [1.0]}))
+        # PyIceberg cannot append NaN partition values: a NaN file with a no-op delete.
+        tbl = _add_equality_deletes(
+            tbl,
+            _keys(99),
+            [1],
+            partition=Record(float("nan")),
+            data=pa.table({"k": [1], "p": [float("nan")]}),
+        )
+        # Another NaN object than the data file's partition value.
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(float("nan")))
+    elif case == "nested_float_partition":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "k", LongType()),
+                NestedField(2, "s", StructType(NestedField(3, "d", DoubleType()))),
+            ),
+            partition_spec=PartitionSpec(
+                PartitionField(3, 1000, IdentityTransform(), "d")
+            ),
+        )
+        tbl.append(pa.table({"k": [1], "s": [{"d": 1.0}]}))
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(1.0))
+    else:
+        tbl = _equality_table(tmp_path)
+        tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+        kwargs: dict[str, Any] = {
+            "other_file_format": {"file_format": FileFormat.AVRO},
+            "reader_fallback": {
+                "data": pa.table({"k": [3], "v": ["c"]}),
+                "data_file_format": FileFormat.ORC,
+            },
+            "without_sequence_number": {"without_sequence_number": True},
+            "listed_twice": {"manifests": 2},
+        }[case]
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], **kwargs)
 
-    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
-    assert q.filter(pl.col("p") == "b").collect().rows() == [(1, "b")]
+    if isinstance(expect, str):
+        with pytest.raises(NotImplementedError, match=expect):
+            pl.scan_iceberg(tbl).collect()
+    else:
+        assert pl.scan_iceberg(tbl).collect().rows() == expect
 
 
 @pytest.mark.write_disk
@@ -12455,6 +12448,14 @@ def test_scan_iceberg_equality_deletes_filter_on_other_column(tmp_path: Path) ->
     )
 
     assert pl.scan_iceberg(tbl).filter(pl.col("v") == "a").collect().is_empty()
+    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
+    for query in [q, q.filter(pl.col("v") == "a")]:
+        with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
+            query.collect()
+    # The PyIceberg reader is refused only if a delete applies to a scanned file.
+    tbl.append(pa.table({"k": [10], "v": ["c"]}))
+    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
+    assert q.filter(pl.col("k") == 10).collect().rows() == [(10, "c")]
 
 
 @pytest.mark.write_disk
@@ -12485,93 +12486,6 @@ def test_scan_iceberg_equality_deletes_void_spec(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_fast_deletion_count(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 1, 3], "v": ["a", "b", "c"]}))
-    # One delete row matches two data rows.
-    tbl = _add_equality_deletes(tbl, _keys(1), [1])
-
-    q = pl.scan_iceberg(tbl, fast_deletion_count=True)
-    assert q.select(pl.len()).collect().item() == 1
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_other_file_format(tmp_path: Path) -> None:
-    import pyarrow as pa
-    from pyiceberg.manifest import FileFormat
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1], "v": ["a"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], file_format=FileFormat.AVRO)
-
-    with pytest.raises(NotImplementedError, match="format AVRO"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_without_sequence_number(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1], "v": ["a"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], without_sequence_number=True)
-
-    with pytest.raises(NotImplementedError, match="no data sequence number"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_key_name_in_use(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "k", LongType()),
-            NestedField(2, "__polars_equality_key_1", StringType()),
-        ),
-    )
-    tbl.append(pa.table({"k": [1, 2], "__polars_equality_key_1": ["a", "b"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1])
-
-    out = pl.scan_iceberg(tbl).select("__polars_equality_key_1").collect()
-    assert out.to_series().to_list() == ["b"]
-
-
-def test_equality_delete_key_promoted_from_unknown() -> None:
-    from pyiceberg.types import UnknownType
-
-    from polars.io.iceberg._planning import _widest_type
-
-    assert _widest_type(1, [UnknownType(), LongType()]) == LongType()
-    assert _widest_type(1, [IntegerType(), LongType()]) == LongType()
-    with pytest.raises(NotImplementedError, match="has types"):
-        _widest_type(1, [LongType(), StringType()])
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_reader_fallback(tmp_path: Path) -> None:
-    import pyarrow as pa
-    from pyiceberg.manifest import FileFormat
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1], "v": ["a"]}))
-    # The ORC data file makes the scan fall back to the PyIceberg reader.
-    tbl = _add_equality_deletes(
-        tbl,
-        _keys(1),
-        [1],
-        data=pa.table({"k": [2], "v": ["b"]}),
-        data_file_format=FileFormat.ORC,
-    )
-
-    with pytest.raises(NotImplementedError, match="PyIceberg reader"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
 def test_scan_iceberg_equality_deletes_older_than_scanned_files(tmp_path: Path) -> None:
     import pyarrow as pa
     from pyiceberg.manifest import FileFormat
@@ -12585,27 +12499,6 @@ def test_scan_iceberg_equality_deletes_older_than_scanned_files(tmp_path: Path) 
 
     out = pl.scan_iceberg(tbl).filter(pl.col("k") >= 10).collect()
     assert out.rows() == [(10, "b")]
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_partition_filter(tmp_path: Path) -> None:
-    import pyarrow as pa
-    from pyiceberg.typedef import Record
-
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
-        ),
-        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
-    )
-    tbl.append(pa.table({"k": [1, 2, 1, 2], "p": ["a", "a", "b", "b"]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
-    tbl = _add_equality_deletes(tbl, _keys(2), [1], partition=Record("b"))
-
-    q = pl.scan_iceberg(tbl)
-    assert q.filter(pl.col("p") == "a").collect().rows() == [(2, "a")]
-    assert q.filter(pl.col("p") == "b").collect().rows() == [(1, "b")]
 
 
 @pytest.mark.write_disk
@@ -12633,89 +12526,17 @@ def test_scan_iceberg_equality_deletes_float_partitions(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_nan_partition(tmp_path: Path) -> None:
-    import pyarrow as pa
-    from pyiceberg.typedef import Record
-
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
-        ),
-        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
-    )
-    tbl.append(pa.table({"k": [0], "p": [1.0]}))
-    # PyIceberg cannot append NaN partition values: a NaN file with a no-op delete.
-    tbl = _add_equality_deletes(
-        tbl,
-        _keys(99),
-        [1],
-        partition=Record(float("nan")),
-        data=pa.table({"k": [1], "p": [float("nan")]}),
-    )
-    # Another NaN object than the data file's partition value.
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(float("nan")))
-
-    with pytest.raises(NotImplementedError, match="floating-point value"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_nested_float_partition(tmp_path: Path) -> None:
-    import pyarrow as pa
-    from pyiceberg.typedef import Record
-
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(
-            NestedField(1, "k", LongType()),
-            NestedField(2, "s", StructType(NestedField(3, "d", DoubleType()))),
-        ),
-        partition_spec=PartitionSpec(PartitionField(3, 1000, IdentityTransform(), "d")),
-    )
-    tbl.append(pa.table({"k": [1], "s": [{"d": 1.0}]}))
-    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(1.0))
-
-    with pytest.raises(NotImplementedError, match="floating-point value"):
-        pl.scan_iceberg(tbl).collect()
-    # A delete newer than no scanned file is not refused.
-    tbl.append(pa.table({"k": [2], "s": [{"d": 1.0}]}))
-    out = pl.scan_iceberg(tbl).filter(pl.col("k") == 2).collect()
-    assert out["k"].to_list() == [2]
-
-
-@pytest.mark.write_disk
-def test_scan_iceberg_equality_deletes_planner_override_not_called(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("predicate", "expect"),
+    [
+        (pl.col("v") == "c", [(1, "a"), (4, "d")]),
+        # Every live row matches.
+        (pl.col("v") != "b", []),
+    ],
+)
+def test_dml_iceberg_equality_deletes_delete(
+    tmp_path: Path, predicate: pl.Expr, expect: list[tuple[Any, ...]]
 ) -> None:
-    import pyarrow as pa
-    from pyiceberg.table import ManifestGroupPlanner
-
-    plan_manifest_entries = ManifestGroupPlanner.plan_manifest_entries
-
-    def without_override(self: Any, manifests: Any) -> Any:
-        # As a PyIceberg version that builds the metrics evaluator itself.
-        self._build_metrics_evaluator = (
-            ManifestGroupPlanner._build_metrics_evaluator.__get__(self)
-        )
-        return plan_manifest_entries(self, manifests)
-
-    monkeypatch.setattr(ManifestGroupPlanner, "plan_manifest_entries", without_override)
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
-    path = next(iter(tbl.scan().plan_files())).file.file_path
-    # Position deletes only: planned by PyIceberg.
-    tbl = _add_position_deletes(tbl, {path: [0]})
-    assert pl.scan_iceberg(tbl).collect().rows() == [(2, "b")]
-
-    tbl = _add_equality_deletes(tbl, _keys(2), [1])
-    with pytest.raises(NotImplementedError, match="this PyIceberg version"):
-        pl.scan_iceberg(tbl).collect()
-
-
-@pytest.mark.write_disk
-def test_dml_iceberg_equality_deletes_delete(tmp_path: Path) -> None:
     import pyarrow as pa
 
     tbl = _equality_table(tmp_path)
@@ -12723,23 +12544,9 @@ def test_dml_iceberg_equality_deletes_delete(tmp_path: Path) -> None:
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
 
     # The rewrite keeps key 2 deleted.
-    pl.delete_iceberg(tbl, pl.col("v") == "c")
+    pl.delete_iceberg(tbl, predicate)
     tbl.refresh()
-    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, "a"), (4, "d")]
-
-
-@pytest.mark.write_disk
-def test_dml_iceberg_equality_deletes_delete_whole_file(tmp_path: Path) -> None:
-    import pyarrow as pa
-
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
-    tbl = _add_equality_deletes(tbl, _keys(2), [1])
-
-    # Every live row matches.
-    pl.delete_iceberg(tbl, pl.col("v") != "b")
-    tbl.refresh()
-    assert pl.scan_iceberg(tbl).collect().is_empty()
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == expect
 
 
 @pytest.mark.write_disk

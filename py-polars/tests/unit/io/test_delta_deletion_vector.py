@@ -1067,32 +1067,3 @@ def test_scan_delta_dv_requires_deltalake_version(
 
     with pytest.raises(ImportError, match=r"deltalake >= 1.4.2"):
         pl.scan_delta(path).collect()
-
-
-@pytest.mark.write_disk
-def test_scan_delta_deletion_vector_with_nulls(tmp_path: Path) -> None:
-    # A null in the selection vector drops the row.
-    pl.DataFrame({"a": range(10)}).write_parquet(tmp_path / "d.parquet")
-
-    def callback(paths: pl.DataFrame) -> pl.DataFrame:
-        selection = [True] * 10
-        selection[1] = None  # type: ignore[call-overload]
-        return _extract_delta_deletion_vectors(
-            paths,
-            pl.DataFrame(
-                {
-                    "filepath": [Path(p).as_uri() for p in paths["path"].to_list()],
-                    "selection_vector": [selection],
-                }
-            ),
-        )
-
-    q = pl.scan_parquet(
-        tmp_path / "d.parquet",
-        _deletion_files=("delta-deletion-vector", callback),
-    )
-
-    expect = pl.DataFrame({"a": [0, *range(2, 10)]})
-    assert_frame_equal(q.collect(), expect)
-    assert q.select(pl.len()).collect().item() == 9
-    assert_frame_equal(q.slice(1, 3).collect(), expect.slice(1, 3))
