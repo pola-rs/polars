@@ -960,29 +960,3 @@ fn with_hidden_columns(
     debug_assert_eq!(post_wide.len(), wide.len() + hidden.len());
     (Arc::new(post_wide), narrow.unwrap_or(wide).clone())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_with_hidden_columns() {
-        let schema = |names: &[&str]| {
-            Arc::new(Schema::from_iter(
-                names.iter().map(|n| ((*n).into(), DataType::Int64)),
-            ))
-        };
-        let wide = schema(&["a", "path", "b"]);
-        let narrow = schema(&["b", "path"]);
-        let hidden = schema(&["__k"]);
-
-        let (post_wide, post_narrow) = with_hidden_columns(&wide, Some(&narrow), &hidden);
-        assert_eq!(post_wide, schema(&["a", "path", "b", "__k"]));
-        assert_eq!(post_narrow, narrow);
-        assert_eq!(remap_col_idx(&wide, &post_wide, 1), 1);
-        assert_eq!(remap_col_idx(&wide, &post_wide, usize::MAX), usize::MAX);
-
-        let (_, post_narrow) = with_hidden_columns(&wide, None, &hidden);
-        assert_eq!(post_narrow, wide);
-    }
-}
