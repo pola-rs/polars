@@ -4514,7 +4514,8 @@ def test_read_write_metadata(static: bool, lazy: bool) -> None:
     f.seek(0)
     actual = pl.read_parquet_metadata(f)
     assert "ARROW:schema" in actual
-    assert metadata == {k: v for k, v in actual.items() if k != "ARROW:schema"}
+    ignored = {"ARROW:schema", "polars:sortedness"}
+    assert metadata == {k: v for k, v in actual.items() if k not in ignored}
 
 
 @pytest.mark.write_disk
