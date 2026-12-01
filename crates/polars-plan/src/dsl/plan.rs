@@ -113,6 +113,7 @@ pub enum DslPlan {
         callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
         /// Output of `callback`, so that converting this plan again does not need to convert the
         /// inputs and call `callback` again.
+        #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         cached_output: Arc<Mutex<Option<DslPlan>>>,
     },
     #[cfg(feature = "pivot")]
