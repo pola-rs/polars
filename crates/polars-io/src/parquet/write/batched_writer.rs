@@ -312,11 +312,23 @@ fn create_eager_serializer(
 /// The IsSorted flags of the frame's columns: `Some(descending)` for a sorted column that cannot be
 /// misread: no nulls (the flag does not say where they are) and not a float (it does not say how
 /// NaN orders).
+/// Whether a column of this type is written such that a sorted order of its values is the order
+/// Parquet readers see: not for nested types, categoricals (which order by their categories or
+/// lexically but are written as strings), enums, objects, and 128-bit integers (written as bytes
+/// without a logical type, which Parquet orders as unsigned).
+pub fn can_state_order(dtype: &DataType) -> bool {
+    !(dtype.is_nested()
+        || dtype.is_categorical()
+        || dtype.is_enum()
+        || dtype.is_object()
+        || matches!(dtype, DataType::Int128 | DataType::UInt128))
+}
+
 fn frame_sorted_flags(df: &DataFrame) -> Vec<Option<bool>> {
     df.columns()
         .iter()
         .map(|c| {
-            if c.null_count() > 0 || c.dtype().is_float() {
+            if c.null_count() > 0 || c.dtype().is_float() || !can_state_order(c.dtype()) {
                 return None;
             }
             match c.is_sorted_flag() {
