@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 
 import pyarrow.parquet as pq
-import pytest
 
 import polars as pl
 from polars.testing import assert_frame_equal
@@ -73,7 +72,7 @@ def test_detect_sorting_off() -> None:
 
 
 def test_plan_sortedness_lexicographic() -> None:
-    # `b` is not sorted on its own: only the plan knows the files rows are sorted by (a, b).
+    # `b` is not sorted on its own: only the plan knows the rows are sorted by (a, b).
     df = pl.DataFrame({"a": [2, 1, 2, 1], "b": [3, 9, 1, 2]})
     for detect_sorting in (True, False):
         f = io.BytesIO()
