@@ -41,10 +41,12 @@ impl SchemaExt for Schema {
     }
 
     fn from_arrow_schema(value: &ArrowSchema) -> PolarsResult<Self> {
-        value
-            .iter_values()
-            .map(|x| Ok((x.name.clone(), DataType::from_arrow_field(x)?)))
-            .collect()
+        Self::try_from_iter_check_duplicates(
+            value
+                .iter_values()
+                .map(|x| Ok((x.name.clone(), DataType::from_arrow_field(x)?))),
+            |name| polars_err!(duplicate = name),
+        )
     }
 
     /// Look up the name in the schema and return an owned [`Field`] by cloning the data.

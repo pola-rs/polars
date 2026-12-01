@@ -640,16 +640,19 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let items = ob.cast::<PyMapping>()?.items()?;
+        let fields = items
+            .iter()
+            .map(|item| {
+                let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
+                Ok(Field::new((&*key).into(), val.0))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(Wrap(
-            items
-                .iter()
-                .map(|item| {
-                    let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
-                    Ok(Field::new((&*key).into(), val.0))
-                })
-                .collect::<PyResult<Schema>>()?,
-        ))
+        let schema = Schema::try_from_iter_check_duplicates(fields.into_iter().map(Ok), |name| {
+            polars_err!(duplicate = name)
+        })
+        .map_err(PyPolarsErr::from)?;
+        Ok(Wrap(schema))
     }
 }
 
