@@ -3,6 +3,7 @@ mod boolean;
 #[cfg(feature = "dtype-categorical")]
 mod categorical;
 mod dispatch;
+mod slice_kernels;
 mod string;
 
 use std::borrow::Cow;
@@ -681,15 +682,13 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
-                    _agg_helper_slice::<T, _>(groups_slice, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice::<T, _>(groups_slice, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                ChunkAgg::min(&arr_group)
-                            },
+                            1 => slice_kernels::single(&group),
+                            _ => slice_kernels::min(&group),
                         }
                     })
                 }
@@ -788,18 +787,31 @@ where
 
                     IdxCa::from(idx_arr).into_series()
                 } else {
-                    _agg_helper_slice::<IdxType, _>(groups_slice, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
-                            0 => None,
-                            1 => unsafe { self.get_unchecked(first as usize) }.map(|_| 0),
-                            _ => {
-                                let group_ca = _slice_from_offsets(self, first, len);
-                                let pos_in_group: Option<usize> = arg_min_numeric(&group_ca);
-                                pos_in_group.map(|p| p as IdxSize)
-                            },
-                        }
-                    })
+                    if self.is_sorted_flag() == IsSorted::Not {
+                        // Borrowed slices; same results as `arg_min_numeric` on the group.
+                        let input = slice_kernels::SliceInput::new(self);
+                        _agg_helper_slice::<IdxType, _>(groups_slice, |g| {
+                            let group = input.group(g);
+                            match group.len() {
+                                0 => None,
+                                1 => slice_kernels::single(&group).map(|_| 0),
+                                _ => slice_kernels::arg_min(&group).map(|p| p as IdxSize),
+                            }
+                        })
+                    } else {
+                        _agg_helper_slice::<IdxType, _>(groups_slice, |[first, len]| {
+                            debug_assert!(len <= self.len() as IdxSize);
+                            match len {
+                                0 => None,
+                                1 => unsafe { self.get_unchecked(first as usize) }.map(|_| 0),
+                                _ => {
+                                    let group_ca = _slice_from_offsets(self, first, len);
+                                    let pos_in_group: Option<usize> = arg_min_numeric(&group_ca);
+                                    pos_in_group.map(|p| p as IdxSize)
+                                },
+                            }
+                        })
+                    }
                 }
             },
         }
@@ -864,15 +876,13 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
-                    _agg_helper_slice::<T, _>(groups_slice, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice::<T, _>(groups_slice, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                ChunkAgg::max(&arr_group)
-                            },
+                            1 => slice_kernels::single(&group),
+                            _ => slice_kernels::max(&group),
                         }
                     })
                 }
@@ -973,18 +983,31 @@ where
                     };
                     IdxCa::from(idx_arr).into_series()
                 } else {
-                    _agg_helper_slice::<IdxType, _>(groups_slice, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
-                            0 => None,
-                            1 => unsafe { self.get_unchecked(first as usize) }.map(|_| 0),
-                            _ => {
-                                let group_ca = _slice_from_offsets(self, first, len);
-                                let pos_in_group: Option<usize> = arg_max_numeric(&group_ca);
-                                pos_in_group.map(|p| p as IdxSize)
-                            },
-                        }
-                    })
+                    if self.is_sorted_flag() == IsSorted::Not {
+                        // Borrowed slices; same results as `arg_max_numeric` on the group.
+                        let input = slice_kernels::SliceInput::new(self);
+                        _agg_helper_slice::<IdxType, _>(groups_slice, |g| {
+                            let group = input.group(g);
+                            match group.len() {
+                                0 => None,
+                                1 => slice_kernels::single(&group).map(|_| 0),
+                                _ => slice_kernels::arg_max(&group).map(|p| p as IdxSize),
+                            }
+                        })
+                    } else {
+                        _agg_helper_slice::<IdxType, _>(groups_slice, |[first, len]| {
+                            debug_assert!(len <= self.len() as IdxSize);
+                            match len {
+                                0 => None,
+                                1 => unsafe { self.get_unchecked(first as usize) }.map(|_| 0),
+                                _ => {
+                                    let group_ca = _slice_from_offsets(self, first, len);
+                                    let pos_in_group: Option<usize> = arg_max_numeric(&group_ca);
+                                    pos_in_group.map(|p| p as IdxSize)
+                                },
+                            }
+                        })
+                    }
                 }
             },
         }
@@ -1048,15 +1071,13 @@ where
                     };
                     Self::from(arr).into_series()
                 } else {
-                    _agg_helper_slice_no_null::<T, _>(groups, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice_no_null::<T, _>(groups, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => T::Native::zero(),
-                            1 => self.get(first as usize).unwrap_or(T::Native::zero()),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.sum().unwrap_or(T::Native::zero())
-                            },
+                            1 => slice_kernels::single(&group).unwrap_or(T::Native::zero()),
+                            _ => slice_kernels::sum(&group),
                         }
                     })
                 }
@@ -1141,15 +1162,13 @@ where
                     };
                     ChunkedArray::<T>::from(arr).into_series()
                 } else {
-                    _agg_helper_slice::<T, _>(groups, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(&self.0);
+                    _agg_helper_slice::<T, _>(groups, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.mean().map(|flt| NumCast::from(flt).unwrap())
-                            },
+                            1 => slice_kernels::single(&group),
+                            _ => slice_kernels::mean(&group).map(|flt| NumCast::from(flt).unwrap()),
                         }
                     })
                 }
@@ -1161,10 +1180,9 @@ where
     where
         <T as datatypes::PolarsNumericType>::Native: num_traits::Float,
     {
-        let ca = &self.0.rechunk();
         match groups {
             GroupsType::Idx(groups) => {
-                let ca = ca.rechunk();
+                let ca = self.0.rechunk();
                 let arr = ca.downcast_iter().next().unwrap();
                 let no_nulls = arr.null_count() == 0;
                 agg_helper_idx_on_all::<T, _>(groups, |idx| {
@@ -1186,6 +1204,7 @@ where
                 monotonic,
             } => {
                 if _use_rolling_kernels(groups, *overlapping, *monotonic, self.chunks()) {
+                    let ca = self.0.rechunk();
                     let arr = ca.downcast_as_array();
                     let values = arr.values().as_slice();
                     let offset_iter = groups.iter().map(|[first, len]| (*first, *len));
@@ -1214,21 +1233,22 @@ where
                     };
                     ChunkedArray::<T>::from(arr).into_series()
                 } else {
-                    _agg_helper_slice::<T, _>(groups, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(&self.0);
+                    _agg_helper_slice::<T, _>(groups, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize).filter(|_| ddof == 0).map(|x| {
-                                if Float::is_finite(x) {
-                                    T::Native::zero()
-                                } else {
-                                    Float::nan()
-                                }
-                            }),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.var(ddof).map(|flt| NumCast::from(flt).unwrap())
-                            },
+                            1 => slice_kernels::single(&group)
+                                .filter(|_| ddof == 0)
+                                .map(|x| {
+                                    if Float::is_finite(x) {
+                                        T::Native::zero()
+                                    } else {
+                                        Float::nan()
+                                    }
+                                }),
+                            _ => slice_kernels::var(&group, ddof)
+                                .map(|flt| NumCast::from(flt).unwrap()),
                         }
                     })
                 }
@@ -1239,9 +1259,9 @@ where
     where
         <T as datatypes::PolarsNumericType>::Native: num_traits::Float,
     {
-        let ca = &self.0.rechunk();
         match groups {
             GroupsType::Idx(groups) => {
+                let ca = self.0.rechunk();
                 let arr = ca.downcast_iter().next().unwrap();
                 let no_nulls = arr.null_count() == 0;
                 agg_helper_idx_on_all::<T, _>(groups, |idx| {
@@ -1263,6 +1283,7 @@ where
                 monotonic,
             } => {
                 if _use_rolling_kernels(groups, *overlapping, *monotonic, self.chunks()) {
+                    let ca = self.0.rechunk();
                     let arr = ca.downcast_as_array();
                     let values = arr.values().as_slice();
                     let offset_iter = groups.iter().map(|[first, len]| (*first, *len));
@@ -1294,21 +1315,22 @@ where
                     ca.apply_mut(|v| v.powf(NumCast::from(0.5).unwrap()));
                     ca.into_series()
                 } else {
-                    _agg_helper_slice::<T, _>(groups, |[first, len]| {
-                        debug_assert!(len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(&self.0);
+                    _agg_helper_slice::<T, _>(groups, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize).filter(|_| ddof == 0).map(|x| {
-                                if Float::is_finite(x) {
-                                    T::Native::zero()
-                                } else {
-                                    Float::nan()
-                                }
-                            }),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.std(ddof).map(|flt| NumCast::from(flt).unwrap())
-                            },
+                            1 => slice_kernels::single(&group)
+                                .filter(|_| ddof == 0)
+                                .map(|x| {
+                                    if Float::is_finite(x) {
+                                        T::Native::zero()
+                                    } else {
+                                        Float::nan()
+                                    }
+                                }),
+                            _ => slice_kernels::var(&group, ddof)
+                                .map(|flt| NumCast::from(flt.sqrt()).unwrap()),
                         }
                     })
                 }
@@ -1434,15 +1456,13 @@ where
                         .unwrap();
                     ca.agg_mean(groups)
                 } else {
-                    _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
-                        debug_assert!(first + len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice::<Float64Type, _>(groups_slice, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize).map(|v| NumCast::from(v).unwrap()),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.mean()
-                            },
+                            1 => slice_kernels::single(&group).map(|v| NumCast::from(v).unwrap()),
+                            _ => slice_kernels::mean(&group),
                         }
                     })
                 }
@@ -1479,15 +1499,15 @@ where
                         .unwrap();
                     ca.agg_var(groups, ddof)
                 } else {
-                    _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
-                        debug_assert!(first + len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice::<Float64Type, _>(groups_slice, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize).filter(|_| ddof == 0).map(|_| 0.0),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.var(ddof)
-                            },
+                            1 => slice_kernels::single(&group)
+                                .filter(|_| ddof == 0)
+                                .map(|_| 0.0),
+                            _ => slice_kernels::var(&group, ddof),
                         }
                     })
                 }
@@ -1524,15 +1544,15 @@ where
                         .unwrap();
                     ca.agg_std(groups, ddof)
                 } else {
-                    _agg_helper_slice::<Float64Type, _>(groups_slice, |[first, len]| {
-                        debug_assert!(first + len <= self.len() as IdxSize);
-                        match len {
+                    let input = slice_kernels::SliceInput::new(self);
+                    _agg_helper_slice::<Float64Type, _>(groups_slice, |g| {
+                        let group = input.group(g);
+                        match group.len() {
                             0 => None,
-                            1 => self.get(first as usize).filter(|_| ddof == 0).map(|_| 0.0),
-                            _ => {
-                                let arr_group = _slice_from_offsets(self, first, len);
-                                arr_group.std(ddof)
-                            },
+                            1 => slice_kernels::single(&group)
+                                .filter(|_| ddof == 0)
+                                .map(|_| 0.0),
+                            _ => slice_kernels::var(&group, ddof).map(|v| v.sqrt()),
                         }
                     })
                 }
