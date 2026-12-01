@@ -13,11 +13,12 @@ impl PyExpr {
         self.inner.clone().union().field(name.into()).into()
     }
 
-    fn union_value(&self, dtype: PyDataTypeExpr, variant: &str) -> Self {
+    #[pyo3(signature = (variant, dtype))]
+    fn union_value(&self, variant: &str, dtype: Option<PyDataTypeExpr>) -> Self {
         self.inner
             .clone()
             .union()
-            .value(dtype.inner, variant.into())
+            .value(variant.into(), dtype.map(|d| d.inner))
             .into()
     }
 

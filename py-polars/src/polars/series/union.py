@@ -34,7 +34,7 @@ class UnionNameSpace:
         Examples
         --------
         >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
-        >>> s = pl.select(pl.union_value(dtype, i=pl.Series([1, None]))).to_series()
+        >>> s = pl.select(pl.union_value("i", pl.Series([1, None]), dtype)).to_series()
         >>> s.union.tag()
         shape: (2,)
         Series: '' [enum]
@@ -60,7 +60,7 @@ class UnionNameSpace:
         Examples
         --------
         >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
-        >>> s = pl.select(pl.union_value(dtype, i=pl.Series([1, None]))).to_series()
+        >>> s = pl.select(pl.union_value("i", pl.Series([1, None]), dtype)).to_series()
         >>> s.union.field("i")
         shape: (2,)
         Series: '' [i64]
@@ -105,7 +105,7 @@ class UnionNameSpace:
         Examples
         --------
         >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
-        >>> s = pl.select(pl.union_value(dtype, i=pl.Series([1, None]))).to_series()
+        >>> s = pl.select(pl.union_value("i", pl.Series([1, None]), dtype)).to_series()
         >>> s.union.match(i=pl.element() * 10, default=0)
         shape: (2,)
         Series: '' [i64]

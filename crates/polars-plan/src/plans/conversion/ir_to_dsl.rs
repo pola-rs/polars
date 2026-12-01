@@ -477,8 +477,8 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
             IRUnionFunction::Tag => UnionFunction::Tag,
             IRUnionFunction::Field(name) => UnionFunction::Field(name),
             IRUnionFunction::Value { dtype, variant } => UnionFunction::Value {
-                dtype: DataTypeExpr::Literal(dtype),
                 variant,
+                dtype: Some(DataTypeExpr::Literal(dtype)),
             },
         }),
         #[cfg(feature = "dtype-extension")]

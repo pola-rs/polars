@@ -6,10 +6,11 @@ use super::*;
 pub enum UnionFunction {
     Tag,
     Field(PlSmallStr),
-    /// Every row holds the input as the variant `variant` of the union `dtype`.
+    /// Every row holds the input as the variant `variant` of the union `dtype`, which defaults to
+    /// the union whose only variant is `variant` with the input's dtype.
     Value {
-        dtype: DataTypeExpr,
         variant: PlSmallStr,
+        dtype: Option<DataTypeExpr>,
     },
     /// The inputs are the union, an arm per name in `names`, and the default if `has_default`.
     ///

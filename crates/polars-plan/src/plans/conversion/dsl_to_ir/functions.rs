@@ -184,13 +184,36 @@ pub(super) fn convert_functions(
         F::UnionExpr(f) => I::UnionExpr(match f {
             UnionFunction::Tag => IRUnionFunction::Tag,
             UnionFunction::Field(name) => IRUnionFunction::Field(name),
-            UnionFunction::Value { dtype, variant } => {
+            UnionFunction::Value {
+                variant,
+                dtype: Some(dtype),
+            } => {
                 let dtype = dtype.into_datatype(ctx.schema)?;
                 let DataType::Union(fields) = &dtype else {
                     polars_bail!(InvalidOperation: "`pl.union_value` requires a Union dtype, got `{dtype}`");
                 };
                 fields.try_index_of(&variant)?;
                 IRUnionFunction::Value { dtype, variant }
+            },
+            UnionFunction::Value {
+                variant,
+                dtype: None,
+            } => {
+                let value = e[0]
+                    .dtype(ctx.schema, ctx.arena)?
+                    .clone()
+                    .materialize_unknown(false)?;
+                let fields = UnionFields::try_new(vec![Field::new(variant.clone(), value.clone())])
+                    .map_err(|_| {
+                        polars_err!(
+                            InvalidOperation: "a variant cannot have dtype `{value}`; pass the \
+                            Union dtype to `pl.union_value` with `dtype=`"
+                        )
+                    })?;
+                IRUnionFunction::Value {
+                    dtype: DataType::Union(fields),
+                    variant,
+                }
             },
             UnionFunction::Match { .. } => unreachable!("lowered above"),
         }),

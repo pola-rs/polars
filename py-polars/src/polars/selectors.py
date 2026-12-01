@@ -1666,7 +1666,7 @@ def union() -> Selector:
     >>> import polars.selectors as cs
     >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
     >>> df = pl.select(
-    ...     foo=pl.union_value(dtype, i=pl.Series([1, 2])),
+    ...     foo=pl.union_value("i", pl.Series([1, 2]), dtype),
     ...     bar=pl.Series([123, 456]),
     ... )
 

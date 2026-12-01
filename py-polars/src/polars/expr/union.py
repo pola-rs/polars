@@ -52,8 +52,8 @@ class ExprUnionNameSpace(_NamespaceSuggestMixin):
         >>> df = pl.DataFrame({"x": [1, None], "y": ["a", "b"]})
         >>> df.select(
         ...     u=pl.when(pl.col("x").is_not_null())
-        ...     .then(pl.union_value(dtype, i=pl.col("x")))
-        ...     .otherwise(pl.union_value(dtype, s=pl.col("y")))
+        ...     .then(pl.union_value("i", pl.col("x"), dtype))
+        ...     .otherwise(pl.union_value("s", pl.col("y"), dtype))
         ... ).select(pl.col("u").union.tag())
         shape: (2, 1)
         ┌──────┐
@@ -86,8 +86,8 @@ class ExprUnionNameSpace(_NamespaceSuggestMixin):
         >>> df = pl.DataFrame({"x": [1, None], "y": ["a", "b"]})
         >>> df.select(
         ...     u=pl.when(pl.col("x").is_not_null())
-        ...     .then(pl.union_value(dtype, i=pl.col("x")))
-        ...     .otherwise(pl.union_value(dtype, s=pl.col("y")))
+        ...     .then(pl.union_value("i", pl.col("x"), dtype))
+        ...     .otherwise(pl.union_value("s", pl.col("y"), dtype))
         ... ).select(pl.col("u").union.field("i"))
         shape: (2, 1)
         ┌──────┐
@@ -140,8 +140,8 @@ class ExprUnionNameSpace(_NamespaceSuggestMixin):
         >>> df = pl.DataFrame({"x": [1, None, 3], "y": ["a", "bc", "d"]})
         >>> df = df.select(
         ...     u=pl.when(pl.col("x").is_not_null())
-        ...     .then(pl.union_value(dtype, i=pl.col("x")))
-        ...     .otherwise(pl.union_value(dtype, s=pl.col("y")))
+        ...     .then(pl.union_value("i", pl.col("x"), dtype))
+        ...     .otherwise(pl.union_value("s", pl.col("y"), dtype))
         ... )
         >>> df.select(
         ...     pl.col("u").union.match(

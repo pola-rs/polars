@@ -75,13 +75,21 @@ pub(crate) fn literal_fits(input: &DataType, to: &DataType) -> bool {
 }
 
 /// Whether a value of dtype `input` can become a variant of dtype `to`: it has that dtype, is
-/// `Null`, or is a dynamic literal, or a list or array of them, of `to`'s kind.
+/// `Null`, or is a dynamic literal, or a list, array or struct of them, of `to`'s kind.
 pub(crate) fn value_fits(input: &DataType, to: &DataType) -> bool {
     match (input, to) {
         _ if input == to || input.is_null() || literal_fits(input, to) => true,
         (DataType::List(input), DataType::List(to)) => value_fits(input, to),
         #[cfg(feature = "dtype-array")]
         (DataType::Array(input, iw), DataType::Array(to, tw)) => iw == tw && value_fits(input, to),
+        #[cfg(feature = "dtype-struct")]
+        (DataType::Struct(input), DataType::Struct(to)) => {
+            input.len() == to.len()
+                && input
+                    .iter()
+                    .zip(to)
+                    .all(|(i, t)| i.name() == t.name() && value_fits(i.dtype(), t.dtype()))
+        },
         _ => false,
     }
 }

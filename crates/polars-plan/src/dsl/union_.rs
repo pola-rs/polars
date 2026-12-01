@@ -14,9 +14,11 @@ impl UnionNameSpace {
         self.0.map_unary(UnionFunction::Field(name))
     }
 
-    /// A union of `dtype` in which every row holds this expression as the variant `variant`.
-    pub fn value(self, dtype: DataTypeExpr, variant: PlSmallStr) -> Expr {
-        self.0.map_unary(UnionFunction::Value { dtype, variant })
+    /// A union in which every row holds this expression as the variant `variant`.
+    ///
+    /// Without `dtype`, the union has only that variant, of this expression's dtype.
+    pub fn value(self, variant: PlSmallStr, dtype: Option<DataTypeExpr>) -> Expr {
+        self.0.map_unary(UnionFunction::Value { variant, dtype })
     }
 
     /// Evaluates the arm of each row's variant, where `pl.element()` is the variant's value.

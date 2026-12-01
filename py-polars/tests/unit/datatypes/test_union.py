@@ -1070,7 +1070,7 @@ def test_union_cast_variants_non_strict() -> None:
     assert out.union.tag().to_list() == ["i", None, "i", "s", None, None, "i"]
 
     # A single-variant value casts to a union with more variants and a wider dtype.
-    one = pl.select(pl.union_value(pl.Union({"i": pl.Int32}), i=1)).to_series()
+    one = pl.select(pl.union_value("i", 1)).to_series()
     out = one.cast(INT_STR)
     assert out.dtype == INT_STR
     assert out.to_list() == [1]
@@ -1336,21 +1336,21 @@ def test_union_value() -> None:
     df = pl.DataFrame({"x": [1, None, 3], "y": ["a", "b", None]})
     u = df.select(
         pl.when(pl.col("x").is_not_null())
-        .then(pl.union_value(INT_STR, i=pl.col("x")))
-        .otherwise(pl.union_value(INT_STR, s=pl.col("y")))
+        .then(pl.union_value("i", pl.col("x"), INT_STR))
+        .otherwise(pl.union_value("s", pl.col("y"), INT_STR))
     ).to_series()
     assert u.dtype == INT_STR
     assert to_pylist(u) == [1, "b", 3]
     assert u.union.tag().to_list() == ["i", "s", "i"]
 
     # A null value gives a null row.
-    out = df.select(pl.union_value(INT_STR, s=pl.col("y"))).to_series()
+    out = df.select(pl.union_value("s", pl.col("y"), INT_STR)).to_series()
     assert out.null_count() == 1
     assert out.union.tag().to_list() == ["s", "s", None]
 
     # Multiple chunks, eager and streaming.
     x = pl.concat([pl.Series("x", [1, 2]), pl.Series("x", [None, 4])], rechunk=False)
-    lf = x.to_frame().lazy().select(pl.union_value(INT_STR, i=pl.col("x")))
+    lf = x.to_frame().lazy().select(pl.union_value("i", pl.col("x"), INT_STR))
     for engine in ["in-memory", "streaming"]:
         out = lf.collect(engine=engine).to_series()  # type: ignore[call-overload]
         assert to_pylist(out) == [1, 2, None, 4]
@@ -1362,57 +1362,79 @@ def test_union_value() -> None:
     [(1, 1), (None, None), (pl.lit(1, pl.Int64), 1)],
 )
 def test_union_value_literals(value: Any, expected: Any) -> None:
-    out = pl.select(pl.union_value(INT_STR, i=value)).to_series()
+    out = pl.select(pl.union_value("i", value, INT_STR)).to_series()
     assert out.dtype == INT_STR
     assert to_pylist(out) == [expected]
-    out = pl.select(pl.union_value(INT_STR, {"s": "a"})).to_series()
+    out = pl.select(pl.union_value("s", "a", INT_STR)).to_series()
     assert to_pylist(out) == ["a"]
 
 
 def test_union_value_nested_literals() -> None:
     dtype = pl.Union({"a": pl.Array(pl.Int64, 2), "l": pl.List(pl.Int8)})
     out = pl.select(
-        a=pl.union_value(dtype, a=pl.concat_arr(pl.lit(1), pl.lit(2))),
-        l=pl.union_value(dtype, l=pl.concat_list(pl.lit(1), pl.lit(2))),
+        a=pl.union_value("a", pl.concat_arr(pl.lit(1), pl.lit(2)), dtype),
+        l=pl.union_value("l", pl.concat_list(pl.lit(1), pl.lit(2)), dtype),
     )
     assert out.dtypes == [dtype, dtype]
     assert out.row(0) == ([1, 2], [1, 2])
     with pytest.raises(pl.exceptions.SchemaError, match="cast the value first"):
         pl.select(
-            pl.union_value(dtype, a=pl.concat_arr(pl.lit(1), pl.lit(2), pl.lit(3)))
+            pl.union_value("a", pl.concat_arr(pl.lit(1), pl.lit(2), pl.lit(3)), dtype)
         )
 
 
 @pytest.mark.parametrize(
-    "variant",
-    [
-        {"i": pl.lit(1, pl.Int32)},
-        {"i": 1.5},
-        {"i": "a"},
-        {"s": 1},
-    ],
+    ("name", "value"),
+    [("i", pl.lit(1, pl.Int32)), ("i", 1.5), ("i", "a"), ("s", 1)],
 )
-def test_union_value_dtype_mismatch(variant: dict[str, Any]) -> None:
+def test_union_value_dtype_mismatch(name: str, value: Any) -> None:
     with pytest.raises(pl.exceptions.SchemaError, match="cast the value first"):
-        pl.select(pl.union_value(INT_STR, variant))
+        pl.select(pl.union_value(name, value, INT_STR))
 
 
 def test_union_value_arguments() -> None:
     dtype = pl.Union({"a b": pl.Int64, "default": pl.String})
     out = pl.select(
-        pl.union_value(dtype, {"a b": 1}), pl.union_value(dtype, default="x").alias("d")
+        pl.union_value("a b", 1, dtype),
+        pl.union_value("default", "x", dtype).alias("d"),
     )
     assert out.dtypes == [dtype, dtype]
-    with pytest.raises(TypeError, match="exactly one variant, got 0"):
-        pl.union_value(INT_STR)
-    with pytest.raises(TypeError, match="exactly one variant, got 2"):
-        pl.union_value(INT_STR, i=1, s="a")
-    with pytest.raises(ValueError, match="more than once"):
-        pl.union_value(INT_STR, {"i": 1}, i=2)
     with pytest.raises(pl.exceptions.StructFieldNotFoundError, match="no variant `z`"):
-        pl.select(pl.union_value(INT_STR, z=1))
+        pl.select(pl.union_value("z", 1, INT_STR))
     with pytest.raises(InvalidOperationError, match="requires a Union dtype"):
-        pl.select(pl.union_value(pl.Int64, i=1))
+        pl.select(pl.union_value("i", 1, pl.Int64))
+
+
+def test_union_value_without_dtype() -> None:
+    df = pl.DataFrame({"x": [1, None]}, schema={"x": pl.UInt8})
+    exprs = {
+        "c": pl.union_value("c", pl.col("x")),
+        "i": pl.union_value("i", 1),
+        "f": pl.union_value("f", 1.5),
+        "s": pl.union_value("s", "a"),
+        "l": pl.union_value("l", pl.concat_list(pl.lit(1), pl.lit(2))),
+        "st": pl.union_value("st", pl.struct(a=1)),
+    }
+    out = df.select(**exprs)
+    assert df.lazy().select(**exprs).collect_schema() == out.schema
+    assert out.schema == {
+        "c": pl.Union({"c": pl.UInt8}),
+        "i": pl.Union({"i": pl.Int32}),
+        "f": pl.Union({"f": pl.Float64}),
+        "s": pl.Union({"s": pl.String}),
+        "l": pl.Union({"l": pl.List(pl.Int32)}),
+        "st": pl.Union({"st": pl.Struct({"a": pl.Int32})}),
+    }
+    assert {c: to_pylist(out[c]) for c in out.columns} == {
+        "c": [1, None],
+        "i": [1, 1],
+        "f": [1.5, 1.5],
+        "s": ["a", "a"],
+        "l": [[1, 2], [1, 2]],
+        "st": [{"a": 1}, {"a": 1}],
+    }
+    with pytest.raises(InvalidOperationError, match="dtype="):
+        pl.select(pl.union_value("n", None))
 
 
 def match_frame() -> pl.DataFrame:
@@ -1420,8 +1442,8 @@ def match_frame() -> pl.DataFrame:
     return df.with_columns(
         k=pl.Series([5, 6, 7, 8]),
         u=pl.when(pl.col("x").is_not_null())
-        .then(pl.union_value(INT_STR, i=pl.col("x")))
-        .otherwise(pl.union_value(INT_STR, s=pl.col("y"))),
+        .then(pl.union_value("i", pl.col("x"), INT_STR))
+        .otherwise(pl.union_value("s", pl.col("y"), INT_STR)),
     )
 
 
@@ -1477,7 +1499,8 @@ def test_union_match_converts_unions() -> None:
     to = pl.Union({"n": pl.Int64, "t": pl.String})
     out = match_frame().select(
         pl.col("u").union.match(
-            i=pl.union_value(to, n=pl.element()), s=pl.union_value(to, t=pl.element())
+            i=pl.union_value("n", pl.element(), to),
+            s=pl.union_value("t", pl.element(), to),
         )
     )
     assert out.schema == {"u": to}
@@ -1491,7 +1514,7 @@ def test_union_match_nested() -> None:
     # The inner `element()` is the inner union's variant.
     out = df.select(
         pl.col("u").union.match(
-            i=pl.union_value(inner, a=pl.element()).union.match(a=pl.element() + 1),
+            i=pl.union_value("a", pl.element(), inner).union.match(a=pl.element() + 1),
             default=None,
         )
     )
@@ -1551,7 +1574,7 @@ def test_union_match_errors(expr: pl.Expr, error: type[Exception], match: str) -
 
 def test_union_match_arguments() -> None:
     dtype = pl.Union({"a b": pl.Int64, "default": pl.Int64})
-    df = pl.select(u=pl.union_value(dtype, {"a b": pl.Series([1, 2])}))
+    df = pl.select(u=pl.union_value("a b", pl.Series([1, 2]), dtype))
     out = df.select(pl.col("u").union.match({"a b": pl.element(), "default": 0}))
     assert out.to_series().to_list() == [1, 2]
     with pytest.raises(ValueError, match="more than once"):
@@ -1616,9 +1639,9 @@ def test_union_match_arms_see_their_rows(context: str, expected: list[Any]) -> N
 
     dtype = pl.Union({"i": pl.Int64, "s": pl.String, "f": pl.Float64})
     df = pl.select(
-        u=pl.union_value(dtype, i=pl.Series([1, 22, 333, 4444]))
-        .append(pl.union_value(dtype, s=pl.Series(["a", "bb"])))
-        .append(pl.union_value(dtype, f=pl.Series([1.0, 2.0, 3.0])))
+        u=pl.union_value("i", pl.Series([1, 22, 333, 4444]), dtype)
+        .append(pl.union_value("s", pl.Series(["a", "bb"]), dtype))
+        .append(pl.union_value("f", pl.Series([1.0, 2.0, 3.0]), dtype))
         .append(pl.lit(None, dtype=dtype)),
         k=pl.int_range(10),
     )
@@ -1704,7 +1727,7 @@ def test_union_match_layouts(s: pl.Series) -> None:
 
 def test_union_match_scalar_union() -> None:
     df = match_frame()
-    u = pl.union_value(INT_STR, i=pl.lit(2))
+    u = pl.union_value("i", pl.lit(2), INT_STR)
     out = df.lazy().select(
         a=u.union.match(i=pl.element() + pl.col("k"), default=0),
         b=u.union.match(i=pl.element() + 1, default=0),
@@ -1841,21 +1864,22 @@ def test_union_json_round_trips_variants_of_one_kind() -> None:
     x = pl.col("x")
     df = pl.DataFrame({"x": [0, 1, None, 3, 4, 5]}).select(
         u=pl.when(x == 0)
-        .then(pl.union_value(dtype, a=1))
+        .then(pl.union_value("a", 1, dtype))
         .when(x == 1)
-        .then(pl.union_value(dtype, b=1))
+        .then(pl.union_value("b", 1, dtype))
         .when(x == 3)
-        .then(pl.union_value(dtype, d=pl.date(2024, 1, 2)))
+        .then(pl.union_value("d", pl.date(2024, 1, 2), dtype))
         .when(x == 4)
-        .then(pl.union_value(dtype, st=pl.struct(x=pl.lit(7, pl.Int8))))
+        .then(pl.union_value("st", pl.struct(x=pl.lit(7, pl.Int8)), dtype))
         .when(x == 5)
         .then(
             pl.union_value(
-                dtype,
-                l=pl.concat_list(
-                    pl.union_value(inner, y=pl.lit("p")),
-                    pl.union_value(inner, x=pl.lit('q"')),
+                "l",
+                pl.concat_list(
+                    pl.union_value("y", pl.lit("p"), inner),
+                    pl.union_value("x", pl.lit('q"'), inner),
                 ),
+                dtype,
             )
         )
     )
@@ -1889,7 +1913,7 @@ def test_union_json_map_variant() -> None:
     m = pl.Map(pl.String, pl.Int64)
     dtype = pl.Union({"m": m, "i": pl.Int64})
     entries = {f"k{i}": i for i in range(40)}
-    df = pl.select(u=pl.union_value(dtype, m=pl.lit(pl.Series([entries], dtype=m))))
+    df = pl.select(u=pl.union_value("m", pl.lit(pl.Series([entries], dtype=m)), dtype))
     assert (
         df.write_ndjson()
         == f'{{"u":{{"m":{json.dumps(entries, separators=(",", ":"))}}}}}\n'
@@ -1901,7 +1925,7 @@ def test_union_json_map_variant() -> None:
 def test_union_json_nan_keeps_its_variant() -> None:
     dtype = pl.Union({"f": pl.Float64, "s": pl.String})
     df = pl.DataFrame({"x": [float("nan"), None]}).select(
-        u=pl.union_value(dtype, f=pl.col("x"))
+        u=pl.union_value("f", pl.col("x"), dtype)
     )
     # JSON has no NaN, so it reads back as a null row.
     assert df.write_ndjson().splitlines() == ['{"u":{"f":null}}', '{"u":null}']
@@ -1947,9 +1971,9 @@ def test_union_parquet_nested(sink: bool) -> None:
     dtype = pl.Union({"c": pl.Categorical, "l": pl.List(pl.Int32), "s": pl.String})
     df = pl.DataFrame({"y": ["a", None, "b"]}).with_columns(
         u=pl.when(pl.col("y") == "a")
-        .then(pl.union_value(dtype, c=pl.col("y").cast(pl.Categorical)))
+        .then(pl.union_value("c", pl.col("y").cast(pl.Categorical), dtype))
         .when(pl.col("y").is_not_null())
-        .then(pl.union_value(dtype, s=pl.col("y")))
+        .then(pl.union_value("s", pl.col("y"), dtype))
         .otherwise(None)
     )
     df = df.with_columns(l=pl.concat_list("u"), st=pl.struct("u", "y"))
@@ -1996,8 +2020,8 @@ def test_union_parquet_scan() -> None:
     dtype = INT_STR
     df = pl.DataFrame({"k": list(range(10))}).with_columns(
         u=pl.when(pl.col("k") % 2 == 0)
-        .then(pl.union_value(dtype, i=pl.col("k")))
-        .otherwise(pl.union_value(dtype, s=pl.col("k").cast(pl.String)))
+        .then(pl.union_value("i", pl.col("k"), dtype))
+        .otherwise(pl.union_value("s", pl.col("k").cast(pl.String), dtype))
     )
     buf = io.BytesIO()
     df.write_parquet(buf, row_group_size=3)
