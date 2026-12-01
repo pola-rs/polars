@@ -52,8 +52,7 @@ test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
     raises=FileNotFoundError,
 )
 
-# The plugin's `iceberg.v1` contract refuses equality deletes. Refusal tests match their
-# own message, so they fail on the plugin's message instead.
+# The plugin refuses equality deletes; refusal tests fail on its message instead.
 _EQUALITY_REFUSAL_TESTS = {
     "test_scan_iceberg_equality_deletes_float_key",
     "test_scan_iceberg_equality_deletes_nan_partition",

@@ -767,8 +767,8 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
-    /// Validates Iceberg deletes, and drops `row_count` if equality deletes make the number of
-    /// live rows unknown until the files are read.
+    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
+    /// after reading.
     pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
         let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
             return Ok(());

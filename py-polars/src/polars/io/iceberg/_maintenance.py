@@ -522,8 +522,6 @@ class _BinPack:
         from polars.io.iceberg._planning import equality_delete_count
 
         deletes = task.delete_files
-        # Position and equality delete files. Iceberg Java does not count equality
-        # deletes whose key bounds cannot overlap the file's.
         if len(deletes) + equality_delete_count(task) >= self.delete_file_threshold:
             return True
         rows = task.file.record_count
@@ -673,7 +671,6 @@ def _unrewritable(
                     f"delete file '{delete.file_path}' is not a Parquet position "
                     "delete file of one data file"
                 )
-    # Each equality delete group once.
     try:
         groups, _ = group_equality_deletes(selected)
         for ids in {g.equality_ids for g in groups}:

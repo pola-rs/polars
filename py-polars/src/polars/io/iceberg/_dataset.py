@@ -793,8 +793,7 @@ class IcebergScanResolver:
                     )
             equality_group_keys = [keys_by_ids[g.equality_ids] for g in groups]
             if equality_group_keys:
-                # Keys that are not projected also take their defaults (identity
-                # partition values, `initial-default`) in files that lack them.
+                # Unprojected keys also take their defaults in files that lack them.
                 from pyiceberg.schema import Schema
                 from pyiceberg.types import NestedField
 
@@ -1040,7 +1039,6 @@ class IcebergScanResolver:
             )
 
             mapped_names = name_mapping_by_field_id(tbl)
-            # One schema per distinct key set.
             key_schemas = {
                 ids: _equality_key_schema(keys) for ids, keys in keys_by_ids.items()
             }
@@ -1183,8 +1181,7 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     ]
     position_delete_files: dict[int, list[str]]
     deletion_vectors: dict[int, str]
-    # (groups, {source index: (data sequence number, group indices)}), see
-    # `polars._typing.DeletionFiles`.
+    # See `polars._typing.DeletionFiles`.
     equality_deletes: Any
     min_max_statistics: pl.DataFrame | None
     # This is here for test purposes, as the `min_max_statistics` on this

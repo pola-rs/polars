@@ -170,7 +170,7 @@ impl DeletionFilesProvider {
                 use polars_plan::dsl::{ExtraColumnsPolicy, MissingColumnsPolicy};
 
                 let file_deletes = deletes.by_source.get(&scan_source_idx)?;
-                // Equality deletes all older than the data file.
+                // `None` if all equality deletes are older than the data file.
                 let file_equality = file_deletes.equality.as_ref().filter(|refs| {
                     equality
                         .as_ref()
@@ -416,7 +416,7 @@ impl DeletionFilesProvider {
                         let data_path = data_paths[scan_source_idx].clone();
                         let cloud_options = cloud_options.clone();
 
-                        // Position deletes load as their own task while the equality key read runs.
+                        // Position deletes load concurrently with the equality key read.
                         let position = position_fut.map(|fut| {
                             AbortOnDropHandle::new(executor::spawn(
                                 TaskPriority::Low,
@@ -571,8 +571,8 @@ fn delete_reader_builder(
     reader_builder
 }
 
-/// `keep` (over all physical rows of a data file) with the rows `position` deletes unset.
-/// `position` ends at its last deleted row and may name rows past the end of the file.
+/// `keep` with the rows that `position` deletes unset. `position` may end before or past the
+/// end of the file.
 #[cfg(feature = "parquet")]
 fn combine_masks(
     position: Option<&ExternalFilterMask>,

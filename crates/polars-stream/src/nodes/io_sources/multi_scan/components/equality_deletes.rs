@@ -1,8 +1,7 @@
-//! Iceberg equality deletes, applied as a positional mask per data file.
+//! Iceberg equality deletes, applied as a keep-mask per data file.
 //!
-//! Per group (one set of equality field IDs in one scope), the group's delete files are read once
-//! into a map from row-encoded key to the greatest data sequence number of a delete file holding
-//! it. A data row is deleted if that number is greater than its data file's.
+//! Each group's delete files are read into one map: key -> greatest data sequence number. A
+//! data row is deleted if that number is greater than its data file's.
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -40,9 +39,8 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 use crate::nodes::io_sources::multi_scan::reader_interface::{BeginReadArgs, FileReaderCallbacks};
 use crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder;
 
-/// How a group's keys are stored. Keys of flat fixed-width columns that fit in 128 bits are packed
-/// into an integer by the row encoder, other keys are row-encoded bytes. Both encode nulls, so null
-/// equals null.
+/// Fixed-width keys of at most 128 bits are packed into an integer, others are row-encoded bytes.
+/// Both encode nulls, so null equals null.
 #[derive(Clone)]
 enum KeyLayout {
     Packed(RowEncodingLayout),
@@ -101,8 +99,7 @@ impl KeyMap {
         }
     }
 
-    /// Records `seq` for the keys of `encoded`, keeping the greatest per key. Returns the key bytes
-    /// of the new keys.
+    /// Keeps the greatest `seq` per key. Returns the bytes of the new keys.
     fn insert_max(&mut self, encoded: &EncodedKeys, seq: i64) -> usize {
         match (self, encoded) {
             (Self::Packed(map), EncodedKeys::Packed(keys)) => {
@@ -133,8 +130,7 @@ impl KeyMap {
         }
     }
 
-    /// Clears the keep bits of the rows from `offset` on whose key has a delete newer than the data
-    /// file.
+    /// Clears the keep bits from `offset` of rows whose key has a greater sequence number.
     fn probe(
         &self,
         keep: &mut MutableBitmap,
@@ -164,13 +160,13 @@ impl KeyMap {
 
 pub struct EqualityDeletes {
     deletes: Arc<IcebergDeletionFiles>,
-    /// Reads key columns. Not the scan's builder, so key reads keep their own byte window.
+    /// Separate from the scan's builder: key reads have their own byte window.
     reader_builder: Box<ParquetReaderBuilder>,
     reader_capabilities: ReaderCapabilities,
     cast_columns_policy: CastColumnsPolicy,
     default_values: Option<Arc<IcebergDefaultFieldValues>>,
     table_has_name_mapping: bool,
-    /// Per group, how its keys are stored.
+    /// Per group.
     layouts: Vec<KeyLayout>,
     /// Per group, built on first use.
     maps: Vec<tokio::sync::OnceCell<Arc<KeyMap>>>,
@@ -258,8 +254,7 @@ impl EqualityDeletes {
             .any(|g| self.max_sequence_numbers[*g as usize] > refs.data_sequence_number)
     }
 
-    /// The keep-mask of the data file over its physical rows. `None` if no group has a delete
-    /// file newer than the data file.
+    /// The keep-mask over the data file's physical rows, `None` if no delete applies.
     pub async fn keep_mask(
         &self,
         data_path: PlRefPath,
@@ -293,8 +288,8 @@ impl EqualityDeletes {
             })
             .collect();
 
-        // The data file's keys are read while the maps build. Morsels that arrive before every map
-        // exists are encoded and held, then probed in file order once the maps are ready.
+        // The data file's keys are read while the maps build; morsels that arrive before the maps
+        // are held and probed once they are ready.
         let mut keep = MutableBitmap::new();
         let mut held: Vec<(usize, Vec<EncodedKeys>)> = Vec::new();
         let mut ready: Option<Vec<Arc<KeyMap>>> = None;
@@ -386,8 +381,7 @@ impl EqualityDeletes {
         let keys = key_union(std::iter::once(&group.key_schema))?;
         let columns: Vec<PlSmallStr> = keys.keys().map(|id| key_column_name(*id)).collect();
 
-        // The delete files are read concurrently and merged as they complete: the greatest sequence
-        // number per key does not depend on the order.
+        // Merged in completion order: the greatest sequence number per key does not depend on it.
         let n_concurrent = calc_max_concurrent_scans(num_pipelines, group.files.len(), None);
         if self.verbose {
             eprintln!(
@@ -446,7 +440,7 @@ impl EqualityDeletes {
         Ok(Arc::new(map))
     }
 
-    /// The row-encoded keys of a delete file, and its data sequence number.
+    /// The encoded keys of a delete file, and its data sequence number.
     async fn read_delete_keys(
         &self,
         keys: &IcebergSchemaRef,
@@ -478,8 +472,7 @@ impl EqualityDeletes {
         Ok((file.data_sequence_number, encoded))
     }
 
-    /// Reads the `keys` columns of a file, mapped by field ID with the scan's casts and the given
-    /// defaults, and passes the morsels to `on_morsel`, in file order with `maintain_order`.
+    /// Reads the `keys` columns of a file by field ID, in file order if `maintain_order`.
     #[allow(clippy::too_many_arguments)]
     async fn read_key_columns(
         &self,
@@ -599,7 +592,6 @@ impl EqualityDeletes {
     }
 }
 
-/// Clears the keep bits of the rows from `offset` on whose key one of `maps` deletes.
 fn probe(
     keep: &mut MutableBitmap,
     offset: usize,
@@ -612,8 +604,7 @@ fn probe(
     }
 }
 
-/// Key columns are named by field ID. Columns are matched by field ID or name mapping, and a
-/// dropped key may share its name with a newer column.
+/// Named by field ID: a dropped key may share its name with a newer column.
 fn key_column_name(field_id: u32) -> PlSmallStr {
     PlSmallStr::from(field_id.to_string())
 }
@@ -650,7 +641,6 @@ fn key_union<'a>(
     Ok(Arc::new(out))
 }
 
-/// The keys of `df` in `layout`. Nulls are equal to nulls.
 fn encode_keys(
     df: &DataFrame,
     columns: &[PlSmallStr],

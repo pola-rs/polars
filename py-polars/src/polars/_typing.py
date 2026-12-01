@@ -247,9 +247,8 @@ DefaultFieldValues: TypeAlias = tuple[
     tuple[dict[int, Union["Series", str]], dict[int, "Series"]]
     | tuple[dict[int, Union["Series", str]], dict[int, "Series"], dict[int, "Series"]],
 ]
-# (key schema with field IDs, name mapping of the keys,
-#  [(delete file, data sequence number)]). Keys without names take them from the scan's
-# column mapping, so keys dropped from the table need them here.
+# (key schema with field IDs, key name mapping, [(delete file, data sequence number)]).
+# The name mapping covers keys dropped from the table.
 IcebergEqualityDeleteGroup: TypeAlias = tuple[
     Any, dict[int, list[str]] | None, list[tuple[str, int]]
 ]

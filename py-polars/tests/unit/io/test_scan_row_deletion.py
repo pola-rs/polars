@@ -633,8 +633,7 @@ def test_scan_equality_deletes(tmp_path: Path, reverse_deletes: bool) -> None:
         sources,
         _iceberg_schema(id=(1, pa.int64()), v=(2, pa.string())),
         [(_iceberg_schema(id=(1, pa.int64())), None, deletes)],
-        # Data sequence numbers 1, 3 and 4. A delete applies to data files with a
-        # smaller one: key 5 (deleted at 2 and 4) goes from the first two files only.
+        # Data sequence numbers 1, 3, 4: key 5 (deleted at 2 and 4) goes from d0 and d1.
         {0: (1, [0]), 1: (3, [0]), 2: (4, [0])},
     )
 
@@ -733,11 +732,11 @@ def test_scan_equality_and_position_deletes(
 @pytest.mark.parametrize(
     ("default_values", "expect_ids"),
     [
-        # A key column added after the data file was written reads as null in it.
+        # The missing key reads as null.
         (None, [4]),
         # Or as its initial default.
         (({}, {2: pl.Series([5], dtype=pl.Int64)}, {}), [1, 2, 4]),
-        # Or as the identity-partition value of the file.
+        # Or as the file's identity-partition value.
         (({2: pl.Series([5, None], dtype=pl.Int64)}, {}, {}), [1, 2, 4]),
     ],
 )
@@ -790,7 +789,6 @@ def test_scan_equality_deletes_default_of_other_type(tmp_path: Path) -> None:
 def test_scan_equality_deletes_promoted_key(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    # The data file was written before `id` was promoted from int to long.
     source = _iceberg_parquet(
         tmp_path / "d.parquet", id=(1, pa.array([1, 2], pa.int32()))
     )
@@ -807,7 +805,6 @@ def test_scan_equality_deletes_promoted_key(tmp_path: Path) -> None:
 def test_scan_equality_deletes_name_mapped_data_file(tmp_path: Path) -> None:
     import pyarrow as pa
 
-    # A data file without field IDs, matched through the table's name mapping.
     source = tmp_path / "d.parquet"
     pl.DataFrame({"old_id": [1, 2, 3], "v": ["a", "b", "c"]}).write_parquet(source)
     delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))

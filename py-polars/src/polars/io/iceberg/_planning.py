@@ -1,8 +1,4 @@
-"""Scan planning that assigns equality delete files, on PyIceberg's manifest reading.
-
-PyIceberg's `plan_files()` refuses equality delete files. `plan_files` here plans the
-same tasks and attaches the equality deletes that apply to each data file.
-"""
+"""Scan planning with equality delete files, which PyIceberg's plan_files() refuses."""
 
 from __future__ import annotations
 
@@ -84,10 +80,9 @@ def group_equality_deletes(
     tasks: Sequence[FileScanTask],
 ) -> tuple[list[EqualityGroup], dict[int, tuple[int, list[int]]]]:
     """
-    The equality delete groups of `tasks`, and the groups of each task.
+    The equality delete groups of `tasks`, and per task its sequence number and groups.
 
-    Per task index: its data sequence number and group indices. Only deletes that apply
-    to a task are checked and grouped, each once.
+    Only deletes that apply to a task are checked and grouped, each once.
     """
     from pyiceberg.manifest import FileFormat
 
@@ -159,8 +154,6 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
 
     An equality delete applies to the data files with a smaller data sequence number in
     its partition, or in every partition if its partition spec has no non-void field.
-    Scans without delete files, incremental append scans and server-side planned scans
-    are planned by PyIceberg.
     """
     from pyiceberg.manifest import DataFileContent, ManifestContent
     from pyiceberg.table import DataScan
@@ -201,8 +194,7 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
     class Planner(ManifestGroupPlanner):  # type: ignore[misc]
         metrics_evaluator_built = False
 
-        # The statistics of an equality delete file's columns do not bound the rows it
-        # deletes: such entries are not pruned by the filter's metrics.
+        # Keeps equality deletes: their statistics do not bound the rows they delete.
         def _build_metrics_evaluator(self) -> Callable[[DataFile], bool]:
             self.metrics_evaluator_built = True
             evaluator = super()._build_metrics_evaluator()
@@ -284,8 +276,7 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
                 for scope in (None, (file.spec_id, _partition_key(file.partition)))
                 if (start := index.start(scope, sequence_number)) is not None
             )
-            # PyIceberg 0.12 decodes double partition values as float32, so a
-            # partition with a floating-point value is not matched exactly.
+            # PyIceberg 0.12 decodes double partition values as float32.
             partition: Any = file.partition
             if any(scope is not None for scope, _ in starts) and any(
                 isinstance(v, float) for v in partition
@@ -316,7 +307,7 @@ def _scope(spec: PartitionSpec, file: DataFile) -> Any:
 
 
 def _partition_key(partition: Any) -> Hashable:
-    # NaNs equal each other, so that deletes of a NaN partition find its files.
+    # NaN equals NaN, so deletes of a NaN partition find its files.
     return tuple(
         ("NaN",) if isinstance(v, float) and math.isnan(v) else v for v in partition
     )
@@ -352,8 +343,7 @@ def key_fields(
 ) -> list[Any]:
     """The key fields of equality deletes on `equality_ids`, in field ID order.
 
-    A key in the scanned schema has its type there. A key dropped since takes the widest
-    type it had. Keys must be top-level primitive fields, not floating point.
+    A key dropped from the scanned schema takes the widest type it had.
     """
     from pyiceberg.types import DoubleType, FloatType, NestedField
 

@@ -11922,18 +11922,10 @@ def _add_equality_deletes(
     """
     Commit a snapshot adding an equality delete file holding `rows`.
 
-    `rows` is a pyarrow table whose columns are named like the table's (other columns of
-    the deleted rows may be included). `partition` and `spec_id` give the delete file's
-    partition (default: unpartitioned, a global delete) and spec (default: the current).
-    With `data`, a data file of those rows is added in the same snapshot, with the same
-    sequence number as the delete, and `position_deletes` (positions by "data" for that
-    file, or by data file path) adds a position delete file in it. With `manifests=2`,
-    the delete file is listed in two delete manifests. `stats` adds column bounds and
-    counts of `rows`, `file_format` labels the delete file with another format, and
-    `without_sequence_number` lists it as an existing entry without sequence number.
-    `data_file_format` labels the data file with another format.
-
-    PyIceberg cannot write delete files, so they are written with its low-level writers.
+    Without `partition`, the delete is global. `data` adds a data file in the same
+    snapshot (same sequence number); `position_deletes` maps "data" (that file) or a
+    data file path to deleted positions. `file_format` and `data_file_format` only label
+    the files. PyIceberg cannot write delete files, so this uses its low-level writers.
     """
     import uuid
 
@@ -12177,7 +12169,7 @@ def test_scan_iceberg_equality_deletes(tmp_path: Path) -> None:
     tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
     tbl = _add_equality_deletes(tbl, _keys(2, None), [1])
     after_first_delete = tbl.metadata.current_snapshot_id
-    # A data file and a delete in one snapshot: the delete applies to older data only.
+    # Same snapshot: the delete applies to older data only.
     tbl = _add_equality_deletes(
         tbl, _keys(3), [1], data=pa.table({"k": [3], "v": ["same commit"]})
     )
@@ -12205,7 +12197,6 @@ def test_scan_iceberg_equality_deletes_scopes(tmp_path: Path) -> None:
             NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
         ),
     )
-    # A file of the unpartitioned spec 0, then partitioned files of spec 1.
     tbl.append(pa.table({"k": [1, 2], "p": ["a", "a"]}))
     with tbl.update_spec() as update:
         update.add_identity("p")
@@ -12246,7 +12237,6 @@ def test_scan_iceberg_equality_deletes_key_schema_evolution(tmp_path: Path) -> N
         )
     )
     tbl = _add_equality_deletes(tbl, pa.table({"k": pa.array([20], pa.int32())}), [2])
-    # The key is promoted, renamed, then dropped: the delete still applies.
     with tbl.update_schema() as update:
         update.update_column("k", LongType())
     with tbl.update_schema() as update:
@@ -12283,8 +12273,7 @@ def test_scan_iceberg_equality_deletes_upsert_in_one_commit(tmp_path: Path) -> N
 
     tbl = _equality_table(tmp_path)
     tbl.append(pa.table({"k": [5, 6], "v": ["old", "x"]}))
-    # One commit updates key 5 twice: the equality delete removes the older file's
-    # row, a position delete the first new version.
+    # The equality delete removes the old row, the position delete `new 1`.
     tbl = _add_equality_deletes(
         tbl,
         _keys(5),
@@ -12357,9 +12346,7 @@ def test_scan_iceberg_equality_deletes_key_in_several_files(tmp_path: Path) -> N
 
     tbl = _equality_table(tmp_path)
     tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
-    # Key 1 is in three delete files, with a new version written after each of the first
-    # two. Only the last delete is newer than the last version, whatever the order the
-    # delete files are read in.
+    # Only the last delete of key 1 is newer than its last version, in any read order.
     for version in ("a2", "a3"):
         tbl = _add_equality_deletes(tbl, _keys(1), [1])
         pl.LazyFrame({"k": [1], "v": [version]}).sink_iceberg(tbl, mode="append")
@@ -12381,7 +12368,7 @@ def test_scan_iceberg_incremental_scan_with_equality_deletes(tmp_path: Path) -> 
     tbl.append(pa.table({"k": [2], "v": ["b"]}))
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
 
-    # Appended rows: deletes are not applied, as by PyIceberg.
+    # Deletes are not applied to appended rows.
     rows = pl.scan_iceberg(tbl, from_snapshot_id_exclusive=start).collect().rows()
     assert rows == [(2, "b")]
 
@@ -12452,7 +12439,6 @@ def test_scan_iceberg_pyiceberg_reader_equality_delete_of_other_partition(
     tbl.append(pa.table({"k": [1, 1], "p": ["a", "b"]}))
     tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
 
-    # No delete applies to the files of partition `b`.
     q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
     assert q.filter(pl.col("p") == "b").collect().rows() == [(1, "b")]
 
@@ -12491,7 +12477,7 @@ def test_scan_iceberg_equality_deletes_void_spec(tmp_path: Path) -> None:
         update.remove_field("p")
     tbl.refresh()
     assert all(isinstance(f.transform, VoidTransform) for f in tbl.spec().fields)
-    # The current spec has only a void field: its deletes apply to every partition.
+    # Deletes of an all-void spec apply to every partition.
     tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(None))
 
     assert pl.scan_iceberg(tbl).collect().is_empty()
@@ -12572,8 +12558,7 @@ def test_scan_iceberg_equality_deletes_reader_fallback(tmp_path: Path) -> None:
 
     tbl = _equality_table(tmp_path)
     tbl.append(pa.table({"k": [1], "v": ["a"]}))
-    # A data file the native reader does not read makes the scan fall back to the
-    # PyIceberg reader, which cannot apply the older file's equality delete.
+    # The ORC data file makes the scan fall back to the PyIceberg reader.
     tbl = _add_equality_deletes(
         tbl,
         _keys(1),
@@ -12593,8 +12578,7 @@ def test_scan_iceberg_equality_deletes_older_than_scanned_files(tmp_path: Path) 
 
     tbl = _equality_table(tmp_path)
     tbl.append(pa.table({"k": [1], "v": ["a"]}))
-    # A delete that only the old file could have: an unsupported format must not refuse
-    # a scan that prunes that file.
+    # The AVRO delete applies only to the pruned old file, so it is not refused.
     tbl = _add_equality_deletes(tbl, _keys(1), [1], file_format=FileFormat.AVRO)
     tbl.append(pa.table({"k": [10, 11], "v": ["b", "c"]}))
     tbl = _add_equality_deletes(tbl, _keys(11), [1])
@@ -12638,12 +12622,11 @@ def test_scan_iceberg_equality_deletes_float_partitions(tmp_path: Path) -> None:
     with tbl.update_spec() as update:
         update.add_identity("p")
     tbl.append(pa.table({"k": [1, 2], "p": [0.5, 1.5]}))
-    # Of every partition (the unpartitioned spec 0).
+    # Spec 0 is unpartitioned: a global delete.
     tbl = _add_equality_deletes(tbl, _keys(1), [1], spec_id=0)
     assert pl.scan_iceberg(tbl).collect().rows() == [(2, 1.5)]
 
-    # Of one partition of a double column: refused, as the partition values PyIceberg
-    # reads are not exact.
+    # A delete of one double partition: refused.
     tbl = _add_equality_deletes(tbl, _keys(2), [1], spec_id=1, partition=Record(1.5))
     with pytest.raises(NotImplementedError, match="floating-point value"):
         pl.scan_iceberg(tbl).collect()
@@ -12662,8 +12645,7 @@ def test_scan_iceberg_equality_deletes_nan_partition(tmp_path: Path) -> None:
         partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
     )
     tbl.append(pa.table({"k": [0], "p": [1.0]}))
-    # PyIceberg cannot append NaN partition values: a data file of the NaN partition
-    # (with a delete of no row), then a delete of its row.
+    # PyIceberg cannot append NaN partition values: a NaN file with a no-op delete.
     tbl = _add_equality_deletes(
         tbl,
         _keys(99),
@@ -12740,7 +12722,7 @@ def test_dml_iceberg_equality_deletes_delete(tmp_path: Path) -> None:
     tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
     tbl = _add_equality_deletes(tbl, _keys(2), [1])
 
-    # Rewrites part of the file. The deleted row stays deleted.
+    # The rewrite keeps key 2 deleted.
     pl.delete_iceberg(tbl, pl.col("v") == "c")
     tbl.refresh()
     assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(1, "a"), (4, "d")]

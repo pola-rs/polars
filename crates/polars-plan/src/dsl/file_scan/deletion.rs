@@ -25,19 +25,17 @@ pub enum DeletionFilesList {
     Delta(DeltaDeletionVectorProvider),
 }
 
-/// The Iceberg delete files of a scan.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct IcebergDeletionFiles {
-    /// Deletes by scan source index. Sources without deletes have no entry, and an entry has at
-    /// least one part. `PlIndexMap` instead of `PlHashMap` for schemars compatibility.
+    /// By scan source index. Sources without deletes have no entry; an entry has at least one
+    /// part. `PlIndexMap` for schemars compatibility.
     pub by_source: PlIndexMap<usize, IcebergFileDeletes>,
     /// Equality delete groups, referenced by index from [`IcebergEqualityRefs::groups`].
     pub equality_groups: Buffer<IcebergEqualityGroup>,
 }
 
-/// The deletes of one data file.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
@@ -46,27 +44,24 @@ pub struct IcebergFileDeletes {
     pub equality: Option<IcebergEqualityRefs>,
 }
 
-/// The equality delete groups that apply to one data file.
+/// The equality delete groups of one data file.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct IcebergEqualityRefs {
-    /// Data sequence number of the data file. A row is deleted if a delete file of one of
-    /// `groups` with a greater data sequence number has its key.
+    /// A row is deleted if a delete file of `groups` with a greater sequence number has its key.
     pub data_sequence_number: i64,
     /// Indices into [`IcebergDeletionFiles::equality_groups`], non-empty and distinct.
     pub groups: Buffer<u32>,
 }
 
-/// Equality delete files with the same equality field IDs and the same scope (all partitions, or
-/// one partition).
+/// Equality delete files with the same equality field IDs and scope (all or one partition).
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct IcebergEqualityGroup {
-    /// The key columns by field ID, in ascending field ID order. Top-level, primitive, not
-    /// floating point. Defaults of keys missing from a data file come from the scan's default
-    /// values.
+    /// By ascending field ID. Top-level, primitive, not floating point. Keys missing from a data
+    /// file take the scan's default values.
     pub key_schema: IcebergSchemaRef,
     /// Non-empty.
     pub files: Buffer<IcebergEqualityDeleteFile>,
@@ -81,8 +76,7 @@ pub struct IcebergEqualityDeleteFile {
 }
 
 impl IcebergDeletionFiles {
-    /// Checks the invariants documented on the fields. With `num_sources`, also that every
-    /// source index is in range.
+    /// Checks the field invariants and, with `num_sources`, that source indices are in range.
     pub fn validate(&self, num_sources: Option<usize>) -> PolarsResult<()> {
         for (source_idx, deletes) in &self.by_source {
             if let Some(n) = num_sources {
@@ -152,14 +146,12 @@ impl IcebergDeletionFiles {
         Ok(())
     }
 
-    /// Whether a source has equality deletes.
     pub fn has_equality_deletes(&self) -> bool {
         self.by_source.values().any(|d| d.equality.is_some())
     }
 }
 
 impl DeletionFilesList {
-    /// Whether some source has Iceberg equality deletes.
     pub fn has_equality_deletes(&self) -> bool {
         matches!(self, Self::Iceberg(deletes) if deletes.has_equality_deletes())
     }

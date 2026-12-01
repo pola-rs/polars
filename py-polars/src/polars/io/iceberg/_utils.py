@@ -185,8 +185,8 @@ def _scan_pyarrow_dataset_impl(
 
     from polars.io.iceberg._planning import applies_equality_deletes
 
-    # PyIceberg's reader cannot apply equality deletes. It skips those its filter
-    # prunes by statistics that do not bound the deleted rows, which can return them.
+    # PyIceberg's reader cannot apply equality deletes, and skips those its filter
+    # prunes by statistics.
     filtered = (
         scan.filter(iceberg_table_filter) if iceberg_table_filter is not None else scan
     )
