@@ -19,7 +19,6 @@ from polars.exceptions import (
     ComputeError,
     DuplicateError,
     InvalidOperationError,
-    PanicException,
     UnstableWarning,
 )
 from polars.interchange.protocol import CompatLevel
