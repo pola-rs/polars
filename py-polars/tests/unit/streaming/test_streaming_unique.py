@@ -96,7 +96,7 @@ def test_sorted_streaming_unique_vs_in_memory(
     )
     dot = lf.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert isinstance(dot, str)
-    assert "sorted-unique" in dot
+    assert "parted-unique" in dot
 
     assert_frame_equal(
         lf.collect(engine="streaming"),
@@ -128,7 +128,7 @@ def test_sorted_streaming_unique_vs_in_memory_multikey(
     )
     dot = lf.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert isinstance(dot, str)
-    assert "sorted-unique" in dot
+    assert "parted-unique" in dot
 
     assert_frame_equal(
         lf.collect(engine="streaming"),

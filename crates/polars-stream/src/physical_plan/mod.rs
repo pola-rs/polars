@@ -392,7 +392,7 @@ pub enum PhysNodeKind {
     },
     Rle(PhysStream),
     RleId(PhysStream),
-    SortedUnique {
+    PartedUnique {
         input: PhysStream,
         keys: Vec<PlSmallStr>,
     },
@@ -723,7 +723,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::BackwardFill { input, .. }
             | PhysNodeKind::Rle(input)
             | PhysNodeKind::RleId(input)
-            | PhysNodeKind::SortedUnique { input, .. }
+            | PhysNodeKind::PartedUnique { input, .. }
             | PhysNodeKind::PeakMinMax { input, .. }
             | PhysNodeKind::IsSorted { input, .. } => {
                 rec!(input.node);

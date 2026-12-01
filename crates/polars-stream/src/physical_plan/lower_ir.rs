@@ -1850,7 +1850,7 @@ fn lower_ir_inner(
                 .map(|name| ExprIR::from_column_name(name.clone(), expr_arena))
                 .collect_vec();
 
-            // Sorted unique node, the fastest strategy.
+            // Parted unique node (equal keys are contiguous), the fastest strategy.
             let are_keys_parted =
                 ctx.sortedness
                     .are_keys_parted(input, &keys, expr_arena, input_schema.as_ref());
@@ -1871,7 +1871,7 @@ fn lower_ir_inner(
             {
                 let sorted_uniq_node = phys_sm.insert(PhysNode::new(
                     input_schema.clone(),
-                    PhysNodeKind::SortedUnique {
+                    PhysNodeKind::PartedUnique {
                         input: phys_input,
                         keys: key_name_set.into_iter().collect(),
                     },

@@ -19,14 +19,16 @@ use crate::graph::PortState;
 use crate::pipe::{RecvPort, SendPort};
 use crate::utils::morsel_distributor::morsel_distributor;
 
-pub struct SortedUnique {
+/// Keeps the first row of each run of equal keys. It deduplicates if equal keys are contiguous,
+/// the runs can be in any order.
+pub struct PartedUnique {
     keys: Vec<usize>,
     row_encode: bool,
     last: Vec<Option<AnyValue<'static>>>,
     seq_offset: Arc<RelaxedCell<u64>>,
 }
 
-impl SortedUnique {
+impl PartedUnique {
     pub fn new(keys: &[PlSmallStr], schema: &Schema) -> Self {
         assert!(!keys.is_empty());
         let mut row_encode = keys.len() > 1;
@@ -48,9 +50,9 @@ impl SortedUnique {
     }
 }
 
-impl ComputeNode for SortedUnique {
+impl ComputeNode for PartedUnique {
     fn name(&self) -> &str {
-        "sorted_unique"
+        "parted_unique"
     }
 
     fn update_state(
