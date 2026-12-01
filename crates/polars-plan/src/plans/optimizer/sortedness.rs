@@ -703,8 +703,9 @@ impl IRSorted {
 pub enum FactPath {
     /// `Distinct` on keys that are parted: one pass over the runs of equal keys.
     PartedUnique,
-    /// `GroupBy` on keys that are sorted modulo constants, stated or inferred: the streaming
-    /// `SortedGroupBy`, which closes a group when its run ends.
+    /// `GroupBy` on keys that are sorted modulo constants, or plain columns that are parted
+    /// modulo constants, stated or inferred: the streaming `SortedGroupBy`, which closes a group
+    /// when its run ends.
     SortedGroupBy,
 }
 
@@ -748,8 +749,10 @@ impl FactPath {
         }
     }
 
-    /// `GroupBy`: the sorted path when the keys are sorted modulo constants, stated or inferred
-    /// (the lowering of `SortedGroupBy` needs the real order; stated and inferred facts both promise it).
+    /// `GroupBy`: the sorted path when the keys are sorted modulo constants, or are plain columns
+    /// that are parted modulo constants (the node cuts runs of equal keys, in any order of the
+    /// runs), stated or inferred (the lowering of `SortedGroupBy` needs the real order; stated and
+    /// inferred facts both promise it). Keys that are all constant are refused.
     /// Rolling, dynamic and `apply` group_bys, keys of unknown dtype and objects in the input
     /// are never lowered to it.
     pub fn select_group_by(
@@ -772,8 +775,26 @@ impl FactPath {
         {
             return None;
         }
-        are_keys_sorted_any_modulo_constants(input_sorted, keys, expr_arena, input_schema, false)
-            .map(|_| Self::SortedGroupBy)
+        if are_keys_sorted_any_modulo_constants(input_sorted, keys, expr_arena, input_schema, false)
+            .is_some()
+        {
+            return Some(Self::SortedGroupBy);
+        }
+        // The node only needs equal keys to be contiguous, in any order of the runs: plain
+        // columns that are parted (a prefix of the order in another order, a parted set), as
+        // a set modulo constants.
+        let input_sorted = input_sorted?;
+        let columns = keys
+            .iter()
+            .map(|k| into_column(k.node(), expr_arena))
+            .collect::<Option<Vec<_>>>()?;
+        // Every row has the same key: the sorted path has nothing to gain.
+        if columns.iter().all(|c| input_sorted.is_constant(c)) {
+            return None;
+        }
+        input_sorted
+            .are_columns_parted(&columns)
+            .then_some(Self::SortedGroupBy)
     }
 
     /// `Distinct`: a parted unique when the keys are contiguous and which row of a run is kept

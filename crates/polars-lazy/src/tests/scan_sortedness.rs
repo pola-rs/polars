@@ -269,3 +269,94 @@ fn test_unique_does_not_pin_what_gives_its_facts_without_the_scan_order() {
             .any(|(_, ir)| matches!(ir, IR::GroupBy { maintain_order, .. } if !*maintain_order))
     );
 }
+
+fn abc() -> LazyFrame {
+    df!(
+        "a" => [1, 1, 1, 2, 2, 3],
+        "b" => [1, 1, 2, 1, 2, 1],
+        "c" => [1, 2, 3, 4, 5, 6],
+    )
+    .unwrap()
+    .lazy()
+}
+
+/// The path of the group_by of `keys` over `lf`, from the plan as converted (the order pass would
+/// drop the sort below an unordered group_by).
+fn parted_group_by_path(lf: LazyFrame, keys: Vec<Expr>) -> Option<FactPath> {
+    let plan = lf
+        .group_by(keys)
+        .agg([col("c").sum().alias("s")])
+        .to_alp()
+        .unwrap();
+    group_by_path(&plan)
+}
+
+#[test]
+fn test_group_by_on_parted_keys_selects_the_sorted_path() {
+    let sorted_ab = || abc().sort(["a", "b"], Default::default());
+    // Sorted, in the order of the list.
+    assert_eq!(
+        parted_group_by_path(sorted_ab(), vec![col("a"), col("b")]),
+        Some(FactPath::SortedGroupBy)
+    );
+    // The same set in another order: parted, not sorted.
+    assert_eq!(
+        parted_group_by_path(sorted_ab(), vec![col("b"), col("a")]),
+        Some(FactPath::SortedGroupBy)
+    );
+    // Constants are skipped in the keys and the order.
+    let sorted_acb = abc()
+        .sort(["a", "c", "b"], Default::default())
+        .with_columns([lit(7).alias("k")]);
+    assert_eq!(
+        parted_group_by_path(sorted_acb.clone(), vec![col("c"), col("k"), col("a")]),
+        Some(FactPath::SortedGroupBy)
+    );
+    // A parted set of a group_by output, in any order.
+    let grouped = abc().group_by([col("a"), col("b")]).agg([col("c").sum()]);
+    assert_eq!(
+        parted_group_by_path(grouped, vec![col("b"), col("a")]),
+        Some(FactPath::SortedGroupBy)
+    );
+}
+
+#[test]
+fn test_group_by_on_keys_that_are_not_parted_or_all_constant_is_refused() {
+    let sorted_ab = || abc().sort(["a", "b"], Default::default());
+    // Not a prefix of the order as a set.
+    assert_eq!(parted_group_by_path(sorted_ab(), vec![col("b")]), None);
+    assert_eq!(
+        parted_group_by_path(sorted_ab(), vec![col("a"), col("c")]),
+        None
+    );
+    // Every row has the same key.
+    let constant = abc()
+        .sort(["a", "b"], Default::default())
+        .with_columns([lit(7).alias("k")]);
+    assert_eq!(parted_group_by_path(constant.clone(), vec![col("k")]), None);
+    assert_eq!(
+        parted_group_by_path(constant, vec![col("k"), col("k").alias("k2")]),
+        None
+    );
+    // Expression keys are only taken when sorted (and row aligned), not as a parted set.
+    assert_eq!(
+        parted_group_by_path(
+            sorted_ab(),
+            vec![
+                col("b").cast(DataType::Int64),
+                col("a").cast(DataType::Int64)
+            ]
+        ),
+        None
+    );
+    assert_eq!(
+        parted_group_by_path(
+            sorted_ab(),
+            vec![
+                col("a").cast(DataType::Int64),
+                col("b").cast(DataType::Int64)
+            ]
+        ),
+        Some(FactPath::SortedGroupBy)
+    );
+}
