@@ -152,11 +152,11 @@ fn from_json_decoded_rec(
         #[cfg(feature = "dtype-struct")]
         DataType::Struct(fields) => {
             let ca = series.struct_()?;
+            // The decode dtype keeps the target's fields in order.
+            let mut fields = fields.iter();
             let out = ca.try_apply_fields(|field| {
-                let f = fields
-                    .iter()
-                    .find(|f| f.name() == field.name())
-                    .expect("the decode dtype keeps the target's struct fields");
+                let f = fields.next().unwrap();
+                debug_assert_eq!(f.name(), field.name());
                 from_json_decoded_rec(field, f.dtype(), ignore_errors)
             })?;
             Ok(out.into_series())
