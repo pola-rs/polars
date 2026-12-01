@@ -319,7 +319,7 @@ fn write_with_sorting(
         batched.finish()?;
     }
     buf.set_position(0);
-    Ok(read_metadata(&mut buf)?)
+    read_metadata(&mut buf)
 }
 
 #[test]
