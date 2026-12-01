@@ -101,7 +101,7 @@ pub trait Utf8JsonPathImpl: AsString {
         // Ignore extra fields instead of erroring if the dtype was explicitly given.
         let allow_extra_fields_in_struct = dtype.is_some();
         let decode_dtype = match &dtype {
-            // Decode enums, categoricals and maps as their decode dtype, and rebuild later.
+            // Decode enums, categoricals, maps and unions as their decode dtype, and rebuild later.
             Some(dt) => dt.json_decode_dtype(),
             None => ca.json_infer(infer_schema_len)?,
         };

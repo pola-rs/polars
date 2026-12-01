@@ -317,16 +317,18 @@ pub fn parse_ndjson(
 ) -> PolarsResult<DataFrame> {
     let capacity = n_rows_hint.unwrap_or_else(|| estimate_n_lines_in_chunk(bytes));
 
-    // Map columns are parsed in source order and decoded after deserialization.
+    // Map and Union columns are decoded as other dtypes and rebuilt after deserialization; Map
+    // columns are parsed in source order.
+    let decoded = |dt: &DataType| dt.contains_map() || dt.contains_union();
     let has_map = schema.iter_values().any(|dt| dt.contains_map());
     let guide_dtype = has_map
         .then(|| DataType::Struct(schema.iter_fields().collect()).to_arrow(CompatLevel::newest()));
     let guide = guide_dtype.as_ref().map(TapeGuide::new);
-    let decode_schema: Option<Schema> = has_map.then(|| {
+    let decode_schema: Option<Schema> = schema.iter_values().any(decoded).then(|| {
         schema
             .iter()
             .map(|(name, dt)| {
-                let dt = if dt.contains_map() {
+                let dt = if decoded(dt) {
                     dt.json_decode_dtype()
                 } else {
                     dt.clone()
@@ -357,7 +359,7 @@ pub fn parse_ndjson(
             .zip(schema.iter_values())
             .map(|(buf, dt)| {
                 let s = buf.into_series()?;
-                let s = if dt.contains_map() {
+                let s = if decoded(dt) {
                     s.from_json_decoded(dt, ignore_errors)?
                 } else {
                     s

@@ -1,5 +1,6 @@
 //! Building a union from one variant, and reading the variant and the values of a union.
 use polars_arrow::array::{ChildPositions, LargeUnionArray, PrimitiveArray, new_empty_array};
+use polars_arrow::bitmap::Bitmap;
 use polars_buffer::Buffer;
 use polars_compute::gather::gather_child;
 
@@ -71,6 +72,57 @@ impl UnionChunked {
         Ok(unsafe {
             Self::from_chunks_and_dtype_unchecked(values.name().clone(), chunks, dtype.clone())
         })
+    }
+
+    /// A union of `dtype` whose row `i` holds row `i` of `members[tags[i]]`, where `members` has one
+    /// Series per variant, of its dtype and as long as `tags`; rows unset in `validity` are null.
+    pub fn from_member_rows(
+        name: PlSmallStr,
+        dtype: &DataType,
+        members: &[Series],
+        tags: Vec<i8>,
+        validity: Bitmap,
+    ) -> PolarsResult<Self> {
+        let DataType::Union(fields) = dtype else {
+            polars_bail!(InvalidOperation: "expected a Union dtype, got `{dtype}`");
+        };
+        let n = tags.len();
+        polars_ensure!(
+            members.len() == fields.len() && validity.len() == n,
+            ShapeMismatch: "expected {} members and {n} validity bits", fields.len()
+        );
+        for (m, f) in members.iter().zip(fields.iter()) {
+            polars_ensure!(
+                m.dtype() == f.dtype() && m.len() == n,
+                SchemaMismatch: "member `{}` of `{dtype}` must be {n} rows of `{}`, got {} of `{}`",
+                f.name(), f.dtype(), m.len(), m.dtype()
+            );
+        }
+        polars_ensure!(
+            tags.iter().all(|&t| (t as usize) < fields.len()),
+            OutOfBounds: "a tag of `{dtype}` is out of bounds"
+        );
+        let children = members
+            .iter()
+            .map(|m| m.rechunk().chunks()[0].clone())
+            .collect();
+        // SAFETY: slot `i` points at row `i` of its variant's member, which has the variant's
+        // physical dtype and `n` rows, and the tags are in bounds.
+        let arr = unsafe {
+            LargeUnionArray::new_unchecked(
+                dtype.to_physical_arrow(CompatLevel::newest()),
+                tags.into(),
+                (0..n as i64).collect(),
+                children,
+                Some(validity),
+            )
+        };
+        // SAFETY: the chunk has the physical arrow dtype of `dtype`.
+        Ok(
+            unsafe {
+                Self::from_chunks_and_dtype_unchecked(name, vec![arr.boxed()], dtype.clone())
+            },
+        )
     }
 
     /// The variant of every row, as an `Enum` of the variant names; null for null rows.

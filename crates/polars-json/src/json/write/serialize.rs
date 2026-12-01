@@ -268,7 +268,7 @@ fn struct_serializer<'a>(
     materialize_serializer(f, iter, offset, take)
 }
 
-/// Writes each value as the value of its variant.
+/// Writes each row as `{"<variant>": value}`, as DuckDB does, and a null row as `null`.
 fn union_serializer<'a>(
     array: &'a UnionArray,
     offset: usize,
@@ -291,10 +291,19 @@ fn union_serializer<'a>(
         })
         .collect();
 
+    let names: Vec<&str> = UnionArray::get_fields(array.dtype())
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
     let f = move |i: usize, buf: &mut Vec<u8>| {
         let (t, slot) = array.index(i);
         let (bytes, ends) = &children[t];
-        buf.extend_from_slice(&bytes[ends[slot]..ends[slot + 1]]);
+        let value = &bytes[ends[slot]..ends[slot + 1]];
+        if value == b"null" {
+            buf.extend_from_slice(value);
+        } else {
+            serialize_item(buf, std::iter::once((names[t], value)), true);
+        }
     };
     materialize_serializer(f, 0..array.len(), offset, take)
 }

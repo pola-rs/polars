@@ -13,8 +13,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import polars as pl
-from polars.exceptions import InvalidOperationError, SchemaError
-from polars.testing import assert_series_equal
+from polars.exceptions import ComputeError, InvalidOperationError, SchemaError
+from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dtypes, series
 
 if TYPE_CHECKING:
@@ -1745,12 +1745,29 @@ def test_union_distinct_flags(s: pl.Series) -> None:
     assert s.is_duplicated().to_list() == [not u for u in unique]
 
 
+def json_round_trips(df: pl.DataFrame) -> list[pl.DataFrame]:
+    """Read the column `u` of `df` back from every JSON writer, with its schema."""
+    buf = io.BytesIO()
+    df.lazy().sink_ndjson(buf)
+    encoded = df.select(pl.struct("u").struct.json_encode())
+    return [
+        pl.read_json(io.StringIO(df.write_json()), schema=df.schema),
+        pl.read_ndjson(io.StringIO(df.write_ndjson()), schema=df.schema),
+        pl.scan_ndjson(io.BytesIO(buf.getvalue()), schema=df.schema).collect(),
+        encoded.select(pl.col("u").str.json_decode(pl.Struct(df.schema))).unnest("u"),
+    ]
+
+
 @pytest.mark.parametrize("s", messy_layouts())
-def test_union_write_json(s: pl.Series) -> None:
+def test_union_json(s: pl.Series) -> None:
     import json
 
     df = s.to_frame()
-    expected = [{"u": v} for v in to_pylist(s)]
+    tags = s.union.tag().to_list()
+    expected = [
+        {"u": None if t is None else {t: v}}
+        for t, v in zip(tags, to_pylist(s), strict=True)
+    ]
     assert json.loads(df.write_json()) == expected
     assert [json.loads(line) for line in df.write_ndjson().splitlines()] == expected
     buf = io.BytesIO()
@@ -1758,6 +1775,64 @@ def test_union_write_json(s: pl.Series) -> None:
     assert [json.loads(line) for line in buf.getvalue().splitlines()] == expected
     encoded = df.select(pl.struct("u").struct.json_encode()).to_series()
     assert [json.loads(v) for v in encoded] == expected
+    for out in json_round_trips(df):
+        assert_frame_equal(out, df)
+        assert_series_equal(out["u"].union.tag(), s.union.tag())
+
+
+def test_union_json_round_trips_variants_of_one_kind() -> None:
+    inner = pl.Union({"x": pl.String, "y": pl.String})
+    dtype = pl.Union(
+        {
+            "a": pl.Int64,
+            "b": pl.Int64,
+            "s": pl.String,
+            "d": pl.Date,
+            "st": pl.Struct({"x": pl.Int8}),
+            "l": pl.List(inner),
+        }
+    )
+    x = pl.col("x")
+    df = pl.DataFrame({"x": [0, 1, None, 3, 4, 5]}).select(
+        u=pl.when(x == 0)
+        .then(pl.union_value(dtype, a=1))
+        .when(x == 1)
+        .then(pl.union_value(dtype, b=1))
+        .when(x == 3)
+        .then(pl.union_value(dtype, d=pl.date(2024, 1, 2)))
+        .when(x == 4)
+        .then(pl.union_value(dtype, st=pl.struct(x=pl.lit(7, pl.Int8))))
+        .when(x == 5)
+        .then(
+            pl.union_value(
+                dtype,
+                l=pl.concat_list(
+                    pl.union_value(inner, y=pl.lit("p")),
+                    pl.union_value(inner, x=pl.lit('q"')),
+                ),
+            )
+        )
+    )
+    assert df.write_ndjson().splitlines() == [
+        '{"u":{"a":1}}',
+        '{"u":{"b":1}}',
+        '{"u":null}',
+        '{"u":{"d":"2024-01-02"}}',
+        '{"u":{"st":{"x":7}}}',
+        '{"u":{"l":[{"y":"p"},{"x":"q\\""}]}}',
+    ]
+    for out in json_round_trips(df):
+        assert_frame_equal(out, df)
+        assert out["u"].union.tag().to_list() == ["a", "b", None, "d", "st", "l"]
+
+
+def test_union_json_more_than_one_variant() -> None:
+    schema = {"u": INT_STR}
+    lines = '{"u":{"i":1,"s":"a"}}\n{"u":{"i":2}}\n'
+    with pytest.raises(ComputeError, match="must have one variant as its only key"):
+        pl.read_ndjson(io.StringIO(lines), schema=schema)
+    out = pl.read_ndjson(io.StringIO(lines), schema=schema, ignore_errors=True)
+    assert out["u"].to_list() == [None, 2]
 
 
 def parquet_round_trip(df: pl.DataFrame, *, sink: bool) -> pl.DataFrame:
