@@ -50,6 +50,7 @@ fn ref_suffix_tuple(table: &CatalogTable) -> Option<(&'static str, String, Vec<S
 /// Set the catalog, identifier and ref suffix of a statement's table.
 fn set_table(dict: &Bound<'_, PyDict>, table: CatalogTable) -> PyResult<()> {
     dict.set_item("ref_suffix", ref_suffix_tuple(&table))?;
+    dict.set_item("branch", table.branch)?;
     dict.set_item("catalog", table.catalog)?;
     dict.set_item("identifier", table.identifier)
 }
