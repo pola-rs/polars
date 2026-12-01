@@ -134,7 +134,6 @@ impl ColumnOrder {
                     PrimitiveType::Int16 => prim!(i16),
                     PrimitiveType::Int32 => prim!(i32),
                     PrimitiveType::Int64 => prim!(i64),
-                    PrimitiveType::Int128 => prim!(i128),
                     PrimitiveType::UInt8 => prim!(u8),
                     PrimitiveType::UInt16 => prim!(u16),
                     PrimitiveType::UInt32 => prim!(u32),
@@ -322,10 +321,13 @@ pub fn leaf_offsets(fields: &[ParquetType]) -> Vec<usize> {
 
 /// The `sorting_columns` of one row group.
 ///
-/// `plan` is a lexicographic order known from the plan; it is stated as is (cut where a key
-/// cannot be stated, or a float column holds a NaN) and followed by each other column that is
-/// sorted on its own: a column sorted on its own is sorted within every run of equal leading keys.
-/// Columns whose values are all equal are not stated.
+/// Of the lexicographic order `plan` only the first key is stated: readers up to Polars 1.30 mark
+/// every listed integer column as sorted on its own, which is wrong for the later keys. The whole
+/// order is for `polars:sortedness`. It is followed by each other column that is sorted on its own
+/// (valid for any reader). Columns whose values are all equal are not stated.
+///
+/// Only columns without a nested column before them are stated, as a leaf index is then also the
+/// top-level index, which is what readers up to Polars 1.30 compare it with.
 ///
 /// `orders` is one entry per top-level column and `leaf_offsets` the index of its first leaf.
 /// Nested columns are not stated: their `Order` is `Unknown` and `key_ok` is not set.
@@ -336,27 +338,28 @@ pub fn sorting_columns(
 ) -> Vec<SortingColumn> {
     let mut out = Vec::new();
     let mut listed = vec![false; orders.len()];
-    for key in plan {
-        let Some(order) = orders.get(key.column) else {
-            break;
-        };
-        let nulls_last = match (key.nulls_last, order.null_count) {
-            (_, 0) => false,
-            (Some(nulls_last), _) => nulls_last,
-            (None, _) => break,
-        };
-        if !order.key_ok {
-            break;
+    let statable = |i: usize| leaf_offsets[i] == i;
+    if let Some(key) = plan.first() {
+        if let Some(order) = orders.get(key.column) {
+            let nulls_last = match (key.nulls_last, order.null_count) {
+                (_, 0) => Some(false),
+                (Some(nulls_last), _) => Some(nulls_last),
+                (None, _) => None,
+            };
+            if let Some(nulls_last) = nulls_last {
+                if order.key_ok && statable(key.column) {
+                    out.push(SortingColumn {
+                        column_idx: leaf_offsets[key.column] as i32,
+                        descending: key.descending,
+                        nulls_first: !nulls_last,
+                    });
+                    listed[key.column] = true;
+                }
+            }
         }
-        out.push(SortingColumn {
-            column_idx: leaf_offsets[key.column] as i32,
-            descending: key.descending,
-            nulls_first: !nulls_last,
-        });
-        listed[key.column] = true;
     }
     for (i, order) in orders.iter().enumerate() {
-        if listed[i] {
+        if listed[i] || !statable(i) {
             continue;
         }
         if let Order::Sorted {
@@ -460,16 +463,34 @@ mod tests {
             detected,
             ColumnOrder::sorted(2, false, true),
         ];
-        // The second top-level column has 2 leaves, so later ones shift.
-        let offsets = [0, 1, 3, 4];
-        let got = sorting_columns(&orders, &offsets, &[key(1)]);
-        let want = [(1, false, true), (3, true, false), (4, false, true)];
-        assert_eq!(
+        let cols = |got: Vec<SortingColumn>| {
             got.iter()
                 .map(|s| (s.column_idx, s.descending, s.nulls_first))
-                .collect::<Vec<_>>(),
-            want
+                .collect::<Vec<_>>()
+        };
+        // The second top-level column has 2 leaves, so the leaf index of later ones is not their
+        // top-level index: they are not stated.
+        let offsets = [0, 1, 3, 4];
+        assert_eq!(
+            cols(sorting_columns(&orders, &offsets, &[key(1)])),
+            [(1, false, true)]
         );
+        // Without a nested column, the plan's first key and the independently sorted columns.
+        let offsets = [0, 1, 2, 3];
+        assert_eq!(
+            cols(sorting_columns(&orders, &offsets, &[key(1)])),
+            [(1, false, true), (2, true, false), (3, false, true)]
+        );
+        // Only the first key of a lexicographic order is stated.
+        let mut other_key = plan_col;
+        other_key.null_count = 0;
+        let orders2 = [plan_col, other_key];
+        assert_eq!(
+            cols(sorting_columns(&orders2, &[0, 1], &[key(0), key(1)])),
+            [(0, false, true)]
+        );
+        // A key after a nested column is not stated.
+        assert!(sorting_columns(&orders2, &[0, 2], &[key(1)]).is_empty());
 
         // A plan key with unknown null placement is only stated without nulls; the list is cut.
         let mut with_nulls = plan_col;
