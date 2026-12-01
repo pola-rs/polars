@@ -78,7 +78,8 @@ def test_plan_sortedness_lexicographic() -> None:
     for detect_sorting in (True, False):
         f = io.BytesIO()
         df.lazy().sort("a", "b").sink_parquet(f, detect_sorting=detect_sorting)
-        assert sorting_columns(f) == [(0, False, False), (1, False, False)]
+        # `sort` puts nulls first.
+        assert sorting_columns(f) == [(0, False, True), (1, False, True)]
         f.seek(0)
         assert pl.read_parquet(f).rows() == [(1, 2), (1, 9), (2, 1), (2, 3)]
 
@@ -87,8 +88,9 @@ def test_plan_sortedness_needs_maintain_order() -> None:
     df = pl.DataFrame({"a": [2, 1, 2, 1], "b": [3, 9, 1, 2]})
     f = io.BytesIO()
     df.lazy().sort("a", "b").sink_parquet(f, maintain_order=False)
-    # `a` is found by detection (the order is kept here), `b` only by the plan.
-    assert sorting_columns(f) == [(0, False, False)]
+    # The rows may reach the file in any order: the plan's order is not stated.
+    assert (0, False, True) not in sorting_columns(f)
+    assert all(column != 1 for column, _, _ in sorting_columns(f))
 
 
 def test_plan_sortedness_descending_with_nulls() -> None:
