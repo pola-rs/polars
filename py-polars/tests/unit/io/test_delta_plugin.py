@@ -192,13 +192,18 @@ import pickle
 import sys
 import warnings
 
+import deltalake
 import polars as pl
+import pyarrow
 
 os.environ.pop("POLARS_DELTA_PLANNER", None)
 sys.modules["polars_delta"] = None
 scan = pickle.loads(sys.stdin.buffer.read())
 inside = False
 
+# CPython 3.14 holds the warnings lock while it calls this hook, so the re-entered
+# resolve, on another thread, must not touch `warnings`: it must not import them
+# (above) or warn again.
 def reenter(message, category, filename, lineno, file=None, line=None):
     global inside
     if not inside and "Install polars-delta" in str(message):

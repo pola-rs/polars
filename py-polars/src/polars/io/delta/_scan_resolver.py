@@ -231,11 +231,11 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
     def _plugin_scan(self, **options: Any) -> tuple[LazyFrame | None, int] | None:
         from polars.io.delta._plugin import (
             IncompatiblePluginError,
+            _choose_plugin_planner,
             _planner,
             _warn_plugin_unusable,
             plugin_planner_required,
             plugin_scan,
-            use_plugin_planner,
         )
 
         if self.use_pyarrow:
@@ -249,7 +249,12 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
             # The environment variable is read at collect, whatever it was at scan.
             self._plugin_enabled = None
         if self._plugin_enabled is None:
-            self._plugin_enabled = use_plugin_planner()
+            self._plugin_enabled, warn = _choose_plugin_planner()
+            if warn is not None:
+                # After recording the choice: CPython 3.14 holds a lock across a
+                # warnings hook, which can resolve this scan again on another thread
+                # that would warn too, and wait for the lock held here.
+                warn()
         if not self._plugin_enabled:
             return None
         if (
