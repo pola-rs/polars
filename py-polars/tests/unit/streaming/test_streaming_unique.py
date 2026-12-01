@@ -14,7 +14,7 @@ from polars.testing.parametric.strategies import column, dataframes
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import UniqueKeepStrategy
+    from polars._typing import EngineType, UniqueKeepStrategy
     from tests.conftest import PlMonkeyPatch
 
 
@@ -222,7 +222,7 @@ def test_streaming_is_first_distinct_many_keys() -> None:
 
 
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
-def test_map_groups_output_has_no_parted_keys(engine: pl.QueryExecutionEngine) -> None:
+def test_map_groups_output_has_no_parted_keys(engine: EngineType) -> None:
     lf = (
         pl.LazyFrame({"g": [1, 2]})
         .group_by("g")
@@ -235,7 +235,7 @@ def test_map_groups_output_has_no_parted_keys(engine: pl.QueryExecutionEngine) -
 
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
 def test_map_groups_rewriting_a_constant_key_keeps_the_sort(
-    engine: pl.QueryExecutionEngine,
+    engine: EngineType,
 ) -> None:
     lf = (
         pl.LazyFrame({"c": [1, 1, 2], "v": [0, 1, 2]})
@@ -257,7 +257,8 @@ def test_unique_on_an_empty_subset_after_a_group_by() -> None:
     )
     q = lf.unique(subset=cs.by_name(), keep="any")
     # An error as in memory, not a panic in the parted unique node.
-    for engine in ["streaming", "in-memory"]:
+    engines: list[EngineType] = ["streaming", "in-memory"]
+    for engine in engines:
         with pytest.raises(
             pl.exceptions.ComputeError, match="at least one key is required"
         ):
@@ -473,7 +474,7 @@ def _dynamic_map_groups() -> pl.LazyFrame:
 @pytest.mark.parametrize("make", [_rolling_map_groups, _dynamic_map_groups])
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
 def test_map_groups_on_a_windowed_group_by_has_no_facts(
-    make: Any, engine: pl.QueryExecutionEngine
+    make: Any, engine: EngineType
 ) -> None:
     lf = make()
     u = lf.unique("t")
