@@ -209,6 +209,24 @@ def test_null_run_over_several_row_groups_claims_the_first_column_only(
     assert unique.collect(engine="streaming").height == df.unique().height
 
 
+def test_inferred_facts_are_not_written_to_a_polars_file(tmp_path: Path) -> None:
+    df = pl.DataFrame({"k": [1, 1, 2, 2, 3, 3], "v": [5, 4, 3, 2, 1, 0]})
+    src = tmp_path / "src.parquet"
+    write_pyarrow(src, df, [("k", False)], row_group_size=2)
+    check_unique_matches_hash(src, ["k"], parted=True)
+
+    def written(**kwargs: Any) -> list[str]:
+        dst = tmp_path / "dst.parquet"
+        pl.scan_parquet(src).sink_parquet(dst, **kwargs)
+        entry = pq.ParquetFile(dst).metadata.metadata.get(KEY, b"{}")
+        return [c["column"] for c in json.loads(entry).get("sorted", [])]
+
+    # The fact of the foreign file is not passed on: Polars trusts its own entry.
+    assert written(detect_sorting=False) == []
+    # What the data shows is still written.
+    assert written()[:1] == ["k"]
+
+
 def foreign_copy(src: Path, dst: Path, df: pl.DataFrame, *, row_group_size: int) -> None:
     """A file of another tool: the Polars metadata is copied over, the data is not sorted."""
     entry = pq.ParquetFile(src).metadata.metadata[KEY]

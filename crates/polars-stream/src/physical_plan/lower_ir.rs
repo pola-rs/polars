@@ -480,10 +480,16 @@ fn lower_ir_inner(
                     .maintain_order
                     .then(|| {
                         ctx.sortedness.get(*input).map(|s| {
-                            // The leading sorted columns: a grouped column ends the order.
+                            // The leading stated sorted columns: a grouped column ends the
+                            // order. An inferred fact (from a foreign file's footer, say) is
+                            // not written: Polars trusts its own entry unconditionally, and the
+                            // writer's detection still keeps the order the data shows.
                             s.list
                                 .iter()
                                 .map_while(|c| {
+                                    if !c.stated {
+                                        return None;
+                                    }
                                     Some(Sorted {
                                         column: c.column.clone(),
                                         descending: c.as_sorted()?.descending,
