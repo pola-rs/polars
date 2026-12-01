@@ -57,9 +57,10 @@ pub(super) fn drop_fields(
     let ca = s.struct_()?;
     if strict {
         debug_assert!(
-            names
-                .iter()
-                .all(|name| ca.struct_fields().iter().any(|fld| name == fld.name())),
+            names.iter().all(|name| ca
+                .struct_fields()
+                .iter_field_refs()
+                .any(|fld| name == fld.name())),
             "strictness should have already been checked during planning"
         );
     }

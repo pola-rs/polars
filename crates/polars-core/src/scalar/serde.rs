@@ -6,8 +6,6 @@ use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Scalar;
-#[cfg(feature = "dtype-struct")]
-use crate::prelude::StructFields;
 use crate::prelude::{AnyValue, DataType, Field};
 use crate::series::Series;
 
@@ -229,7 +227,7 @@ impl TryFrom<Scalar> for SerializableScalar {
                 Self::Struct(
                     arr.values()
                         .iter()
-                        .zip(fields.iter())
+                        .zip(fields.iter_field_refs())
                         .map(|(arr, field)| {
                             let series = unsafe {
                                 Series::from_chunks_and_dtype_unchecked(
@@ -255,11 +253,11 @@ impl TryFrom<Scalar> for SerializableScalar {
 
                 Self::Struct(
                     avs.into_iter()
-                        .zip(fields)
+                        .zip(fields.iter_field_refs())
                         .map(|(av, field)| {
                             PolarsResult::Ok((
-                                field.name,
-                                Self::try_from(Scalar::new(field.dtype, av.into_static()))?,
+                                field.name.clone(),
+                                Self::try_from(Scalar::new(field.dtype.clone(), av.into_static()))?,
                             ))
                         })
                         .collect::<Result<Vec<_>, _>>()?,
@@ -333,8 +331,11 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let fields = StructFields::try_new(fields)?;
-                let dtype = DataType::Struct(fields.clone());
+                let dtype = DataType::try_struct(fields)?;
+                let DataType::Struct(fields) = &dtype else {
+                    unreachable!()
+                };
+                let fields = fields.clone();
                 Self::new(dtype, AnyValue::StructOwned(Box::new((avs, fields))))
             },
         })

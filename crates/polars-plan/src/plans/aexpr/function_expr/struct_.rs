@@ -22,11 +22,9 @@ impl IRStructFunction {
         match self {
             FieldByName(name) => mapper.try_map_field(|field| {
                 if let DataType::Struct(ref fields) = field.dtype {
-                    let fld = fields
-                        .iter()
-                        .find(|fld| fld.name() == name)
-                        .ok_or_else(|| polars_err!(StructFieldNotFound: "{name}"))?;
-                    Ok(fld.clone())
+                    fields
+                        .get_field(name)
+                        .ok_or_else(|| polars_err!(StructFieldNotFound: "{name}"))
                 } else {
                     polars_bail!(StructFieldNotFound: "{name}");
                 }
@@ -43,11 +41,11 @@ impl IRStructFunction {
                         than the struct it operates on ({} vs {}).{hint_addition}", names.len(), fields.len());
                     }
                     let fields = fields
-                        .iter()
+                        .iter_field_refs()
                         .zip(names.as_ref())
                         .map(|(fld, name)| Field::new(name.clone(), fld.dtype().clone()))
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_struct(fields)?)
                 },
                 _ => polars_bail!(op = "rename_fields", got = dt, expected = "Struct"),
             }),
@@ -55,41 +53,41 @@ impl IRStructFunction {
                 DataType::Struct(fields)=> {
                     // Use PlIndexSets to prevent quadratic behavior
                     if *strict {
-                        let fields_set = PlIndexSet::from_iter(fields.iter().map(|fld| fld.name()));
+                        let fields_set = PlIndexSet::from_iter(fields.iter_field_refs().map(|fld| fld.name()));
                         for name in names.iter() {
                             polars_ensure!(fields_set.contains(name), StructFieldNotFound: "{name}");
                         }
                     }
                     let names_set = PlIndexSet::from_iter(names.iter());
-                    Ok(DataType::Struct(fields.filter_map_fields(|fld| {
+                    Ok(DataType::Struct(Arc::new(fields.filter_map_values(|fld| {
                         (!names_set.contains(fld.name())).then(|| fld.dtype().clone())
-                    })))
+                    }))))
                 },
                 _ => polars_bail!(op = "struct.drop", got = dt, expected = "Struct"),
             }),
             PrefixFields(prefix) => mapper.try_map_dtype(|dt| match dt {
                 DataType::Struct(fields) => {
                     let fields = fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|fld| {
                             let name = fld.name();
                             Field::new(format_pl_smallstr!("{prefix}{name}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_struct(fields)?)
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),
             SuffixFields(suffix) => mapper.try_map_dtype(|dt| match dt {
                 DataType::Struct(fields) => {
                     let fields = fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|fld| {
                             let name = fld.name();
                             Field::new(format_pl_smallstr!("{name}{suffix}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_struct(fields)?)
                 },
                 _ => polars_bail!(op = "suffix_fields", got = dt, expected = "Struct"),
             }),
@@ -98,14 +96,14 @@ impl IRStructFunction {
             MapFieldNames(function) => mapper.try_map_dtype(|dt| match dt {
                 DataType::Struct(fields) => {
                     let fields = fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|fld| {
                             let name = fld.name();
                             let new_name = function.call(name.clone()).map_err(|e| polars_err!(ComputeError: "'name.map_fields' produced an error: {e}."))?;
                             Ok(Field::new(new_name, fld.dtype().clone()))
                         })
                         .collect::<PolarsResult<Vec<_>>>()?;
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_struct(fields)?)
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),

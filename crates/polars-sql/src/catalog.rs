@@ -1143,10 +1143,9 @@ pub(crate) fn create_table_columns(columns: &[ColumnDef]) -> PolarsResult<(Schem
             not_null = Some(is_not_null);
         }
         let dtype = map_sql_dtype_to_polars(&col.data_type)?;
-        polars_ensure!(
-            schema.insert(name.into(), dtype).is_none(),
-            Duplicate: "column '{}' is defined more than once", name
-        );
+        schema
+            .try_insert(name.into(), dtype)
+            .map_err(|_| polars_err!(Duplicate: "column '{}' is defined more than once", name))?;
         if not_null == Some(true) {
             required.push(name.to_string());
         }

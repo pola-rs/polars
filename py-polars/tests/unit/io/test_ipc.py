@@ -50,6 +50,17 @@ def test_read_ipc_stream_duplicate_struct_field_names() -> None:
         pl.read_ipc_stream(buf.getvalue())
 
 
+@pytest.mark.parametrize("is_stream", [False, True])
+def test_read_ipc_duplicate_column_names(is_stream: bool) -> None:
+    tbl = pa.table([pa.array([1]), pa.array(["x"])], names=["a", "a"])
+    buf = io.BytesIO()
+    new_writer = pa.ipc.new_stream if is_stream else pa.ipc.new_file
+    with new_writer(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    with pytest.raises(pl.exceptions.DuplicateError, match="column 'a' is duplicate"):
+        read_ipc(is_stream, buf.getvalue())
+
+
 @pytest.mark.parametrize("compression", COMPRESSIONS)
 @given(
     df=dataframes(

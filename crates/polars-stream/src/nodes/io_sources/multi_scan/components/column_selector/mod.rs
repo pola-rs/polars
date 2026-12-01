@@ -141,8 +141,11 @@ impl ColumnSelector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use polars_core::chunked_array::cast::CastOptions;
     use polars_core::datatypes::{AnyValue, DataType, Field};
+    use polars_core::schema::Schema;
 
     use super::*;
 
@@ -177,7 +180,10 @@ mod tests {
     }
 
     fn struct_dtype() -> DataType {
-        DataType::Struct(Field::new("y".into(), DataType::Int64).into())
+        DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "y".into(),
+            DataType::Int64,
+        )])))
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_core::chunked_array::cast::CastOptions;
-use polars_core::datatypes::{AnyValue, StructFields};
+use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
     DataType, Field, IDX_DTYPE, InitHashMaps, PlHashSet, PlIndexMap, PlIndexSet,
@@ -458,7 +458,7 @@ fn lower_exprs_with_ctx(
 
                         let mut distinct_out_schema =
                             input_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                        distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
+                        distinct_out_schema.with_column(distinct_name.clone(), DataType::Boolean);
                         let is_first_distinct_node = ctx.phys_sm.insert(PhysNode::new(
                             Arc::new(distinct_out_schema),
                             PhysNodeKind::IsFirstDistinct {
@@ -533,7 +533,7 @@ fn lower_exprs_with_ctx(
                 )?;
 
                 let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(tmp_count_name.clone(), IDX_DTYPE);
+                group_by_output_schema.with_column(tmp_count_name.clone(), IDX_DTYPE);
                 let group_by_output_schema = Arc::new(group_by_output_schema);
 
                 let keys = [AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name)];
@@ -710,7 +710,7 @@ fn lower_exprs_with_ctx(
                 )?;
 
                 let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(tmp_count_name.clone(), IDX_DTYPE);
+                group_by_output_schema.with_column(tmp_count_name.clone(), IDX_DTYPE);
 
                 let keys = [AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena)
                     .expr_ir(tmp_value_name.clone())];
@@ -806,7 +806,7 @@ fn lower_exprs_with_ctx(
                 )?;
 
                 let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(idx_name.clone(), IDX_DTYPE);
+                group_by_output_schema.with_column(idx_name.clone(), IDX_DTYPE);
 
                 let stream = build_row_idx_stream(stream, idx_name.clone(), None, ctx.phys_sm);
 
@@ -1123,13 +1123,13 @@ fn lower_exprs_with_ctx(
 
                 let output_schema = Schema::from_iter([(
                     value_key.clone(),
-                    DataType::Struct(StructFields::try_new(vec![
+                    DataType::try_struct(vec![
                         Field::new(
                             PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME),
                             value_dtype.clone(),
                         ),
                         Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
-                    ])?),
+                    ])?,
                 )]);
                 let node_key = ctx
                     .phys_sm
@@ -1434,7 +1434,7 @@ fn lower_exprs_with_ctx(
                 let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &[inner], ctx)?;
                 let cast = ctx.expr_arena.add(AExpr::Cast {
                     expr: trans_exprs[0],
-                    dtype: DataType::Struct(StructFields::default()),
+                    dtype: DataType::Struct(Default::default()),
                     options: CastOptions::NonStrict,
                 });
                 input_streams.insert(trans_input);
@@ -1849,7 +1849,7 @@ fn lower_exprs_with_ctx(
                     columns: vec![val_name],
                 };
                 let mut output_schema = val_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                output_schema.insert(distinct_name.clone(), DataType::Boolean);
+                output_schema.with_column(distinct_name.clone(), DataType::Boolean);
                 let node = PhysNode::new(Arc::new(output_schema), kind);
                 let is_distinct_node_key = ctx.phys_sm.insert(node);
 
@@ -2758,7 +2758,7 @@ pub(crate) fn build_hstack_stream_with_ctx(
     {
         let mut output_schema = input_schema.as_ref().clone();
         for expr in exprs {
-            output_schema.insert(
+            output_schema.with_column(
                 expr.output_name().clone(),
                 expr.dtype(input_schema, ctx.expr_arena)?
                     .clone()
@@ -2808,8 +2808,8 @@ pub(crate) fn input_height_expr(input_schema: &Schema, expr_arena: &mut Arena<AE
 
         // repeat(lit({}), len()), where len() counts all rows of the input.
         let value = expr_arena.add(AExpr::Literal(LiteralValue::Scalar(Scalar::new(
-            DataType::Struct(StructFields::default()),
-            AnyValue::StructOwned(Box::new((vec![], StructFields::default()))),
+            DataType::Struct(Default::default()),
+            AnyValue::StructOwned(Box::new((vec![], Default::default()))),
         ))));
         let n = expr_arena.add(AExpr::Len);
         AExpr::Function {

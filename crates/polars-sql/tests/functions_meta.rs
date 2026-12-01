@@ -99,7 +99,7 @@ fn describe_types(dtypes: &[DataType]) -> Vec<String> {
 #[test]
 fn test_describe_type_names_cast_back() {
     let time_zone = |name: &'static str| TimeZone::opt_try_new(Some(name)).unwrap();
-    let struct_of = |fields: Vec<Field>| DataType::Struct(StructFields::try_new(fields).unwrap());
+    let struct_of = |fields: Vec<Field>| DataType::Struct(Arc::new(Schema::from_iter(fields)));
     let geo = struct_of(vec![
         Field::new("lat".into(), DataType::Float64),
         Field::new("lon".into(), DataType::Float64),
@@ -222,14 +222,11 @@ fn test_describe_type_names_cast_back() {
 fn test_describe_type_without_sql_name() {
     // A type that has no SQL name is given by its Polars name, also inside a nested type.
     let array = DataType::Array(Box::new(DataType::Int32), 3);
-    let nested = DataType::Struct(
-        StructFields::try_new(vec![
-            Field::new("xyz".into(), array.clone()),
-            Field::new("label".into(), DataType::String),
-        ])
-        .unwrap(),
-    );
-    let empty = DataType::Struct(StructFields::default());
+    let nested = DataType::Struct(Arc::new(Schema::from_iter(vec![
+        Field::new("xyz".into(), array.clone()),
+        Field::new("label".into(), DataType::String),
+    ])));
+    let empty = DataType::Struct(Default::default());
     assert_eq!(
         describe_types(&[array, nested, empty, DataType::Null]),
         [

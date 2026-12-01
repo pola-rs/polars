@@ -45,7 +45,7 @@ fn expected_row_bits(dtype: &DataType) -> u64 {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, width) => (*width as u64).saturating_mul(expected_row_bits(inner)),
             D::Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| expected_row_bits(f.dtype()))
                 .fold(0, u64::saturating_add),
             #[cfg(feature = "dtype-map")]

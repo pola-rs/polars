@@ -1521,7 +1521,7 @@ pub fn try_build_sorted_group_by(
     }
 
     let mut gb_output_schema = Schema::with_capacity(aggs.len() + 1);
-    gb_output_schema.insert(
+    gb_output_schema.with_column(
         input_column.clone(),
         schema.get(input_column.as_str()).unwrap().clone(),
     );
@@ -1533,7 +1533,7 @@ pub fn try_build_sorted_group_by(
         } else {
             dtype.implode()
         };
-        gb_output_schema.insert(field.name, dtype);
+        gb_output_schema.with_column(field.name, dtype);
     }
     input = PhysStream::first(phys_sm.insert(PhysNode::new(
         Arc::new(gb_output_schema.clone()),

@@ -294,12 +294,12 @@ impl DataType {
             },
 
             #[cfg(feature = "dtype-struct")]
-            ArrowDataType::Struct(fields) => DataType::Struct(StructFields::try_new(
+            ArrowDataType::Struct(fields) => DataType::try_struct(
                 fields
                     .iter()
                     .map(Field::try_from)
                     .collect::<PolarsResult<Vec<_>>>()?,
-            )?),
+            )?,
             #[cfg(not(feature = "dtype-struct"))]
             ArrowDataType::Struct(_) => {
                 panic!("activate the 'dtype-struct' feature to handle struct data types")

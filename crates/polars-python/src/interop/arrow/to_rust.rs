@@ -60,11 +60,8 @@ pub fn to_rust_df(
         return Err(PyPolarsErr::Other("invalid top-level schema".into()).into());
     };
 
-    let schema = ArrowSchema::from_iter(fields.iter().cloned());
-
-    // Verify that field names are not duplicated. Arrow permits duplicate field names, we do not.
-    // Required to uphold safety invariants for unsafe block below.
-    if schema.len() != fields.len() {
+    // Arrow permits duplicate field names, we do not; the unchecked frames below rely on it.
+    let schema = ArrowSchema::from_iter_check_duplicates(fields.iter().cloned()).map_err(|_| {
         let mut field_map: PlHashMap<PlSmallStr, u64> = PlHashMap::with_capacity(fields.len());
         fields.iter().for_each(|field| {
             field_map
@@ -79,12 +76,11 @@ pub fn to_rust_df(
             .filter_map(|(k, v)| (v > 1).then_some(k))
             .collect();
 
-        return Err(PyPolarsErr::Polars(PolarsError::Duplicate(
+        PyPolarsErr::Polars(PolarsError::Duplicate(
             format!("column appears more than once; names must be unique: {duplicate_fields:?}")
                 .into(),
         ))
-        .into());
-    }
+    })?;
 
     if rb.is_empty() {
         let columns = schema

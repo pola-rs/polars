@@ -1,5 +1,7 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
+#[cfg(feature = "dtype-struct")]
+use std::sync::Arc;
 
 use polars_core::prelude::{ArrowDataType, ArrowField, DataType, PlIndexMap};
 use polars_utils::pl_str::PlSmallStr;
@@ -165,7 +167,7 @@ impl FieldSelection {
             let mut out = PlIndexMap::with_capacity_and_hasher(fields.len(), Default::default());
             let mut all_whole = true;
 
-            for field in dtype_fields {
+            for field in dtype_fields.iter_field_refs() {
                 match fields.get(field.name()) {
                     Some(selection) => {
                         let selection = selection.clone().normalize(field.dtype());
@@ -192,10 +194,10 @@ impl FieldSelection {
         match (self, dtype) {
             #[cfg(feature = "dtype-struct")]
             (Self::Fields(fields), DataType::Struct(dtype_fields)) => {
-                DataType::Struct(dtype_fields.filter_map_fields(|field| {
+                DataType::Struct(Arc::new(dtype_fields.filter_map_values(|field| {
                     let selection = fields.get(field.name())?;
                     Some(selection.prune_dtype(field.dtype()))
-                }))
+                })))
             },
             (Self::Element(element), DataType::List(inner)) => {
                 DataType::List(Box::new(element.prune_dtype(inner)))
@@ -278,12 +280,12 @@ impl FieldSelection {
             #[cfg(feature = "dtype-struct")]
             (DataType::Struct(fields), DataType::Struct(target_fields)) => {
                 let target_fields: PlIndexMap<&str, &DataType> = target_fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|f| (f.name().as_str(), f.dtype()))
                     .collect();
                 let mut out = Self::validity_only();
                 let mut found = 0;
-                for field in fields {
+                for field in fields.iter_field_refs() {
                     if let Some(target) = target_fields.get(field.name().as_str()) {
                         found += 1;
                         out.insert_child(
@@ -375,7 +377,9 @@ impl fmt::Display for ScanFieldSelection {
 
 #[cfg(test)]
 mod tests {
-    use polars_core::prelude::{Field, StructFields};
+    use polars_core::prelude::Field;
+    #[cfg(feature = "dtype-struct")]
+    use polars_core::schema::Schema;
 
     use super::*;
 
@@ -425,28 +429,25 @@ mod tests {
     fn test_normalize_and_prune() {
         use FieldSelection as FS;
 
-        let inner = DataType::Struct(
-            StructFields::try_new(vec![
-                Field::new("x".into(), DataType::Int64),
-                Field::new("y".into(), DataType::String),
-            ])
-            .unwrap(),
-        );
-        let dtype = DataType::Struct(
-            StructFields::try_new(vec![
-                Field::new("a".into(), DataType::Int64),
-                Field::new("b".into(), inner.clone()),
-            ])
-            .unwrap(),
-        );
+        let inner = DataType::Struct(Arc::new(Schema::from_iter(vec![
+            Field::new("x".into(), DataType::Int64),
+            Field::new("y".into(), DataType::String),
+        ])));
+        let dtype = DataType::Struct(Arc::new(Schema::from_iter(vec![
+            Field::new("a".into(), DataType::Int64),
+            Field::new("b".into(), inner.clone()),
+        ])));
 
         let s = fields(&[("b", fields(&[("y", FS::All)]))]);
         assert_eq!(
             s.prune_dtype(&dtype),
-            DataType::Struct(StructFields::from(Field::new(
+            DataType::Struct(Arc::new(Schema::from_iter([Field::new(
                 "b".into(),
-                DataType::Struct(Field::new("y".into(), DataType::String).into())
-            )))
+                DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+                    "y".into(),
+                    DataType::String
+                )])))
+            )])))
         );
 
         let s = fields(&[
@@ -459,7 +460,7 @@ mod tests {
         assert_eq!(FS::validity_only().normalize(&dtype), FS::validity_only());
         assert_eq!(
             FS::validity_only().prune_dtype(&dtype),
-            DataType::Struct(StructFields::default())
+            DataType::Struct(Default::default())
         );
     }
 
@@ -514,13 +515,10 @@ mod tests {
         s.insert_child("b".into(), FS::All);
         assert_eq!(s, FS::All);
 
-        let element = DataType::Struct(
-            StructFields::try_new(vec![
-                Field::new("a".into(), DataType::Int64),
-                Field::new("b".into(), DataType::String),
-            ])
-            .unwrap(),
-        );
+        let element = DataType::Struct(Arc::new(Schema::from_iter(vec![
+            Field::new("a".into(), DataType::Int64),
+            Field::new("b".into(), DataType::String),
+        ])));
         let list = DataType::List(Box::new(element.clone()));
 
         assert_eq!(
@@ -554,15 +552,14 @@ mod tests {
 
         assert_eq!(
             FS::element(b.clone()).prune_dtype(&list),
-            DataType::List(Box::new(DataType::Struct(StructFields::from(Field::new(
-                "b".into(),
-                DataType::String
-            )))))
+            DataType::List(Box::new(DataType::Struct(Arc::new(Schema::from_iter([
+                Field::new("b".into(), DataType::String)
+            ])))))
         );
         #[cfg(feature = "dtype-array")]
         assert_eq!(
             FS::element(FS::validity_only()).prune_dtype(&DataType::Array(Box::new(element), 3)),
-            DataType::Array(Box::new(DataType::Struct(StructFields::default())), 3)
+            DataType::Array(Box::new(DataType::Struct(Default::default())), 3)
         );
 
         let outer = FS::element(fields(&[("a", FS::All), ("b", a.clone())]));

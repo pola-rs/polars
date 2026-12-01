@@ -38,7 +38,7 @@ pub fn check_is_valid_struct_cast(
                     r_fields.len(),
                 )));
             }
-            for (l, r) in Iterator::zip(l_fields.iter(), r_fields.iter()) {
+            for (l, r) in Iterator::zip(l_fields.iter_field_refs(), r_fields.iter_field_refs()) {
                 if l.name() != r.name() {
                     return Err(err(&format!(
                         "structs field name mismatch: {} vs {}",
@@ -80,17 +80,17 @@ pub fn match_struct_fields(input_dtype: &DataType, output_dtype: &DataType) -> D
         #[cfg(feature = "dtype-struct")]
         (D::Struct(l_fields), D::Struct(r_fields)) => {
             if !l_fields
-                .iter()
-                .all(|l| r_fields.iter().any(|r| r.name() == l.name()))
+                .iter_field_refs()
+                .all(|l| r_fields.iter_field_refs().any(|r| r.name() == l.name()))
             {
                 return input_dtype.clone();
             }
-            D::Struct(r_fields.map_fields(
-                |r| match l_fields.iter().find(|l| l.name() == r.name()) {
-                    Some(l) => match_struct_fields(l.dtype(), r.dtype()),
+            D::Struct(Arc::new(r_fields.map_values(
+                |r| match l_fields.get(r.name()) {
+                    Some(l) => match_struct_fields(l, r.dtype()),
                     None => r.dtype().clone(),
                 },
-            ))
+            )))
         },
         (D::List(l), D::List(r)) => D::List(Box::new(match_struct_fields(l, r))),
         #[cfg(feature = "dtype-array")]

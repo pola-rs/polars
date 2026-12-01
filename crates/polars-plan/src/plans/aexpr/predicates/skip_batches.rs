@@ -132,7 +132,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
                 return None;
             };
             dtype = fields
-                .iter()
+                .iter_field_refs()
                 .find(|f| f.name() == field)
                 .map(|f| f.dtype())?;
         }
@@ -146,7 +146,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
 fn struct_leaf_targets(base: &StatTarget, dtype: &DataType, out: &mut Vec<StatTarget>) {
     match dtype {
         DataType::Struct(fields) => {
-            for f in fields {
+            for f in fields.iter_field_refs() {
                 let mut child = base.clone();
                 child.path.push(f.name().clone());
                 struct_leaf_targets(&child, f.dtype(), out);

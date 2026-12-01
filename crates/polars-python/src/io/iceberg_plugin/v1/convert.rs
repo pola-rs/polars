@@ -259,9 +259,9 @@ fn parse_field_id(name: &str) -> PolarsResult<u32> {
 /// Null counts use the index type (per leaf for structs).
 fn idx_null_count_dtype(dtype: &DataType) -> DataType {
     match dtype {
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.map_fields(|f| idx_null_count_dtype(f.dtype())))
-        },
+        DataType::Struct(fields) => DataType::Struct(Arc::new(
+            fields.map_values(|f| idx_null_count_dtype(f.dtype())),
+        )),
         _ => IDX_DTYPE,
     }
 }

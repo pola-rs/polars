@@ -77,7 +77,7 @@ pub fn get_row_encoding_context(dtype: &DataType) -> Option<RowEncodingContext> 
         DataType::Struct(fs) => {
             let mut ctxts = Vec::new();
 
-            for (i, f) in fs.iter().enumerate() {
+            for (i, f) in fs.iter_field_refs().enumerate() {
                 if let Some(ctxt) = get_row_encoding_context(f.dtype()) {
                     ctxts.reserve(fs.len());
                     ctxts.extend(std::iter::repeat_n(None, i));
@@ -91,9 +91,9 @@ pub fn get_row_encoding_context(dtype: &DataType) -> Option<RowEncodingContext> 
             }
 
             ctxts.extend(
-                fs[ctxts.len()..]
-                    .iter()
-                    .map(|f| get_row_encoding_context(f.dtype())),
+                fs.iter_values()
+                    .skip(ctxts.len())
+                    .map(get_row_encoding_context),
             );
 
             Some(RowEncodingContext::Struct(ctxts))
@@ -412,7 +412,7 @@ pub fn row_encoding_decode(
         StructChunked::from_chunks_and_dtype(
             rows.name().clone(),
             chunks,
-            DataType::Struct(StructFields::try_new(fields.to_vec())?),
+            DataType::try_struct(fields.iter().cloned())?,
         )
     })
 }

@@ -151,7 +151,10 @@ fn into_datatype_impl(
         D::Struct(dt_expr, f) => {
             let fields: Vec<Field> = match into_datatype_impl(*dt_expr, schema, self_dtype)? {
                 #[cfg(feature = "dtype-struct")]
-                DataType::Struct(fields) => fields.into_vec(),
+                DataType::Struct(fields) => fields
+                    .iter()
+                    .map(|(name, dtype)| Field::new(name.clone(), dtype.clone()))
+                    .collect(),
                 dt => polars_bail!(InvalidOperation: "`{dt}` is not a `struct`"),
             };
             match f {
@@ -196,7 +199,7 @@ fn into_datatype_impl(
             )
         }),
         D::StructWithFields(field_exprs) => feature_gated!("dtype-struct", {
-            use polars_core::prelude::{Field, StructFields};
+            use polars_core::prelude::Field;
             let fields = field_exprs
                 .into_iter()
                 .map(|(name, dt_expr)| {
@@ -206,7 +209,7 @@ fn into_datatype_impl(
                     ))
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
-            DataType::Struct(StructFields::try_new(fields)?)
+            DataType::try_struct(fields)?
         }),
     };
 

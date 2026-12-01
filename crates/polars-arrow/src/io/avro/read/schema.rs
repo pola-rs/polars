@@ -1,5 +1,5 @@
 use avro_schema::schema::{Enum, Fixed, Record, Schema as AvroSchema};
-use polars_error::{PolarsResult, polars_bail};
+use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::datatypes::*;
@@ -22,10 +22,8 @@ fn external_props(schema: &AvroSchema) -> Metadata {
 /// Infers an [`ArrowSchema`] from the root [`Record`].
 /// This
 pub fn infer_schema(record: &Record) -> PolarsResult<ArrowSchema> {
-    record
-        .fields
-        .iter()
-        .map(|field| {
+    ArrowSchema::try_from_iter_check_duplicates(
+        record.fields.iter().map(|field| {
             let field = schema_to_field(
                 &field.schema,
                 Some(&field.name),
@@ -33,8 +31,9 @@ pub fn infer_schema(record: &Record) -> PolarsResult<ArrowSchema> {
             )?;
 
             Ok((field.name.clone(), field))
-        })
-        .collect::<PolarsResult<ArrowSchema>>()
+        }),
+        |name| polars_err!(duplicate = name),
+    )
 }
 
 fn schema_to_field(

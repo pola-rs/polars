@@ -296,8 +296,8 @@ pub(crate) fn expr_irs_to_schema<I: IntoIterator<Item = K>, K: AsRef<ExprIR>>(
     schema: &Schema,
     arena: &Arena<AExpr>,
 ) -> PolarsResult<Schema> {
-    expr.into_iter()
-        .map(|e| {
+    Schema::try_from_iter_check_duplicates(
+        expr.into_iter().map(|e| {
             let e = e.as_ref();
             let field = e.field(schema, arena).map(move |mut field| {
                 // TODO! (can this be removed?)
@@ -308,8 +308,9 @@ pub(crate) fn expr_irs_to_schema<I: IntoIterator<Item = K>, K: AsRef<ExprIR>>(
                 field
             })?;
             Ok(field)
-        })
-        .collect()
+        }),
+        |name| polars_err!(duplicate = name),
+    )
 }
 
 /// Concatenate multiple schemas into one, disallowing duplicate field names

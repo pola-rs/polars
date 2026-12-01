@@ -1841,7 +1841,7 @@ fn lower_ir_inner(
                 .iter()
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     ExprIR::from_column_name(name.clone(), expr_arena)
                 })
                 .collect_vec();
@@ -1886,7 +1886,7 @@ fn lower_ir_inner(
             {
                 let distinct_name = unique_column_name();
                 let mut distinct_out_schema = (**input_schema).clone();
-                distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
+                distinct_out_schema.with_column(distinct_name.clone(), DataType::Boolean);
                 let is_first_distinct_node = phys_sm.insert(PhysNode::new(
                     Arc::new(distinct_out_schema),
                     PhysNodeKind::IsFirstDistinct {
@@ -1966,7 +1966,7 @@ fn lower_ir_inner(
                 .filter(|name| !key_name_set.contains(*name))
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     let col_expr = expr_arena.add(AExpr::Column(name.clone()));
                     use UniqueKeepStrategy::*;
                     let agg_expr = match options.keep_strategy {
@@ -1982,7 +1982,7 @@ fn lower_ir_inner(
             if options.keep_strategy == UniqueKeepStrategy::None {
                 // Track the length so we can filter out non-unique keys later.
                 let name = unique_column_name();
-                group_by_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                group_by_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
                 aggs.push(ExprIR::new(
                     expr_arena.add(AExpr::Len),
                     OutputName::Alias(name),

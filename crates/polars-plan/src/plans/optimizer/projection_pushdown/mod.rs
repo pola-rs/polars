@@ -8,7 +8,6 @@ use edge::Edge;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::frame::DataFrame;
 #[cfg(feature = "dtype-struct")]
-use polars_core::prelude::StructFields;
 use polars_core::prelude::{Column, DataType, IdxSize, PlIndexMap, ScratchIndexMap};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
@@ -1633,7 +1632,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         )];
                         max_horizontal_inputs
                             .push(ExprIR::from_column_name(name.clone(), self.expr_arena));
-                        new_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                        new_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
 
                         let select_ir_node = storage.add(IR::Select {
                             input: *input_ir_node,
@@ -1975,7 +1974,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     for (name, selection) in predicate_selection.drain(..) {
                         Arc::make_mut(&mut scan_projected_schema)
-                            .insert(name.clone(), scan_schema.get(&name).unwrap().clone());
+                            .with_column(name.clone(), scan_schema.get(&name).unwrap().clone());
                         if select_fields {
                             scan_selection.insert_merged(name, selection);
                         }
@@ -2732,7 +2731,7 @@ fn small_dummy_column(name: PlSmallStr, height: usize) -> Column {
     // Prefer 0-field struct if possible, as it doesn't need validity allocation when
     // materialized.
     #[cfg(feature = "dtype-struct")]
-    let dtype = DataType::Struct(StructFields::default());
+    let dtype = DataType::Struct(Default::default());
     #[cfg(not(feature = "dtype-struct"))]
     let dtype = DataType::Null;
 

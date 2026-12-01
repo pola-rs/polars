@@ -448,12 +448,12 @@ impl Series {
                 D::Struct(fields) => {
                     // @NOTE: We only allocate if we really need to.
                     let (i, first) = fields
-                        .iter()
+                        .iter_field_refs()
                         .enumerate()
-                        .find_map(|(i, f)| Some((i, cast_dtype(&f.dtype)?)))?;
+                        .find_map(|(i, f)| Some((i, cast_dtype(f.dtype)?)))?;
 
                     let mut new_fields = fields.clone();
-                    let mut dtypes = new_fields.dtypes_mut().skip(i);
+                    let mut dtypes = Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
                     *dtypes.next().unwrap() = first;
                     for dtype in dtypes {
                         if let Some(new_dtype) = cast_dtype(dtype) {
@@ -605,7 +605,7 @@ impl Series {
             (D::Struct(_), D::Struct(to)) => unsafe {
                 self.struct_()
                     .unwrap()
-                    .from_physical_unchecked(to.as_slice())
+                    .from_physical_unchecked(to)
                     .map(|ca| ca.into_series())
             },
 
@@ -1285,8 +1285,8 @@ mod test {
     #[test]
     #[cfg(feature = "dtype-struct")]
     fn new_series_from_empty_structs() {
-        let dtype = DataType::Struct(StructFields::default());
-        let empties = vec![AnyValue::StructOwned(Box::new((vec![], StructFields::default()))); 3];
+        let dtype = DataType::Struct(Default::default());
+        let empties = vec![AnyValue::StructOwned(Box::new((vec![], Default::default()))); 3];
         let s = Series::from_any_values_and_dtype("".into(), &empties, &dtype, false).unwrap();
         assert_eq!(s.len(), 3);
     }

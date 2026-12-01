@@ -486,7 +486,7 @@ fn to_graph_rec<'a>(
                         .iter()
                         .map(|e| {
                             let field = e.field(input_schema.as_ref(), ctx.expr_arena)?;
-                            key_schema.extend([field]);
+                            key_schema.try_insert(field.name, field.dtype)?;
 
                             create_stream_expr(e, ctx, &input_schema)
                         })
@@ -1343,7 +1343,8 @@ fn to_graph_rec<'a>(
                         &Arc::new(eval_schema.clone()),
                     )?);
                     let name = e.output_name();
-                    eval_schema.insert(name.clone(), augmented_schema.get(name).unwrap().clone());
+                    eval_schema
+                        .with_column(name.clone(), augmented_schema.get(name).unwrap().clone());
                 }
 
                 payload_per_input.push(nodes::group_by::InputPayload {
@@ -1561,10 +1562,10 @@ fn to_graph_rec<'a>(
             let left_input_schema = input_left.output_schema(ctx.phys_sm).clone();
             let right_input_schema = input_right.output_schema(ctx.phys_sm).clone();
 
-            let left_key_schema =
-                compute_output_schema(&left_input_schema, left_on, ctx.expr_arena)?;
-            let right_key_schema =
-                compute_output_schema(&right_input_schema, right_on, ctx.expr_arena)?;
+            let left_key_names: PlIndexSet<PlSmallStr> =
+                left_on.iter().map(|e| e.output_name().clone()).collect();
+            let right_key_names: PlIndexSet<PlSmallStr> =
+                right_on.iter().map(|e| e.output_name().clone()).collect();
 
             // We want to make sure here that the key types match, otherwise we get garbage out
             // since the hashes will be calculated differently.
@@ -1679,8 +1680,8 @@ fn to_graph_rec<'a>(
                             nodes::joins::equi_join::EquiJoinNode::new(
                                 left_input_schema,
                                 right_input_schema,
-                                left_key_schema,
-                                right_key_schema,
+                                left_key_names,
+                                right_key_names,
                                 key_encoder,
                                 output_schema,
                                 candidate_schema,

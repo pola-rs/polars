@@ -48,7 +48,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, width) => D::Array(Box::new(inner.json_decode_dtype()), *width),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => D::Struct(fields.map_fields(|f| f.dtype.json_decode_dtype())),
+            D::Struct(fields) => {
+                D::Struct(Arc::new(fields.map_values(|f| f.dtype.json_decode_dtype())))
+            },
             #[cfg(feature = "dtype-extension")]
             D::Extension(_, storage) if storage.contains_map() => storage.json_decode_dtype(),
             #[cfg(feature = "dtype-extension")]
@@ -155,7 +157,7 @@ fn from_json_decoded_rec(
             let ca = series.struct_()?;
             let out = ca.try_apply_fields(|field| {
                 let f = fields
-                    .iter()
+                    .iter_field_refs()
                     .find(|f| f.name() == field.name())
                     .expect("the decode dtype keeps the target's struct fields");
                 from_json_decoded_rec(field, f.dtype(), ignore_errors)

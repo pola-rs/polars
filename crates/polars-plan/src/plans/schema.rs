@@ -288,7 +288,7 @@ pub(crate) fn validate_arrow_schema_conversion(
         let pl_struct_series = Series::full_null(
             PlSmallStr::EMPTY,
             0,
-            &DataType::Struct(StructFields::from(input_schema)),
+            &DataType::Struct(Arc::new(input_schema.clone())),
         );
 
         let arrow_array = pl_struct_series.to_arrow_with_field(

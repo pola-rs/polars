@@ -1,5 +1,5 @@
 use polars_core::chunked_array::cast::CastOptions;
-use polars_core::prelude::{Column, DataType, IntoColumn as _, PlHashMap, PlHashSet};
+use polars_core::prelude::{Column, DataType, IntoColumn as _, PlHashSet};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergColumn, IcebergColumnType, LIST_ELEMENT_DEFAULT_ID};
@@ -91,45 +91,30 @@ impl ColumnSelectorBuilder {
                 return mismatch_err("");
             };
 
-            // Construct index lookups. We don't construct a full schema here to avoid recursive
-            // cloning of nested DataTypes.
-            let target_fields_lookup: PlHashMap<&str, usize> = target_fields
-                .iter()
-                .enumerate()
-                .map(|(i, field)| (field.name.as_str(), i))
-                .collect();
-            let incoming_fields_lookup: PlHashMap<&str, usize> = incoming_fields
-                .iter()
-                .enumerate()
-                .map(|(i, field)| (field.name.as_str(), i))
-                .collect();
-
             if matches!(
                 &self.cast_columns_policy.extra_struct_fields,
                 ExtraColumnsPolicy::Raise
             ) && let Some(extra_field) = incoming_fields
-                .iter()
-                .find(|x| !target_fields_lookup.contains_key(x.name().as_str()))
+                .iter_names()
+                .find(|name| !target_fields.contains(name))
             {
                 return mismatch_err(&format!(
-                    "encountered extra struct field: {}, \
+                    "encountered extra struct field: {extra_field}, \
                     hint: specify this field in the schema, or pass \
                     cast_options=pl.ScanCastOptions(extra_struct_fields='ignore')",
-                    extra_field.name(),
                 ));
             }
 
             let mut field_selectors: Vec<ColumnSelector> = Vec::with_capacity(target_fields.len());
             let mut is_input_passthrough = incoming_fields.len() == target_fields.len();
 
-            for (output_index, output_field) in target_fields.iter().enumerate() {
-                let selector = if let Some(incoming_index) = incoming_fields_lookup
-                    .get(output_field.name().as_str())
-                    .copied()
+            for (output_index, output_field) in target_fields.iter_field_refs().enumerate() {
+                let selector = if let Some((incoming_index, _, incoming_field_dtype)) =
+                    incoming_fields.get_full(output_field.name())
                 {
                     self.attach_transforms(
                         ColumnSelector::Position(incoming_index),
-                        incoming_fields[incoming_index].dtype(),
+                        incoming_field_dtype,
                         output_field.dtype(),
                         output_field.name().as_str(),
                     )?

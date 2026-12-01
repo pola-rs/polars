@@ -37,7 +37,7 @@ pub fn normalize_dtype(dtype: &DataType) -> DataType {
             Box::new(normalize_dtype(value)),
         ),
         DataType::Struct(fields) => {
-            DataType::Struct(fields.map_fields(|f| normalize_dtype(f.dtype())))
+            DataType::Struct(Arc::new(fields.map_values(|f| normalize_dtype(f.dtype()))))
         },
         dt => dt.clone(),
     }
@@ -57,7 +57,7 @@ fn has_utc_alias(dtype: &DataType) -> bool {
         DataType::Datetime(_, Some(tz)) => is_utc_alias(tz.as_str()),
         DataType::List(inner) | DataType::Array(inner, _) => has_utc_alias(inner),
         DataType::Map(key, value) => has_utc_alias(key) || has_utc_alias(value),
-        DataType::Struct(fields) => fields.iter().any(|f| has_utc_alias(f.dtype())),
+        DataType::Struct(fields) => fields.iter_field_refs().any(|f| has_utc_alias(f.dtype())),
         _ => false,
     }
 }
@@ -361,8 +361,11 @@ fn check_bigquery_json_kind(actual: &DataType, planned: &DataType, path: &str) -
             check_bigquery_json_kind(a, b, &format!("{path}[]"))
         },
         (DataType::Struct(a), DataType::Struct(b)) => {
-            for field in b {
-                if let Some(actual) = a.iter().find(|actual| actual.name() == field.name()) {
+            for field in b.iter_field_refs() {
+                if let Some(actual) = a
+                    .iter_field_refs()
+                    .find(|actual| actual.name() == field.name())
+                {
                     check_bigquery_json_kind(
                         actual.dtype(),
                         field.dtype(),
@@ -529,28 +532,33 @@ fn any_leaf_pair(
         },
         // a map cast to its storage, a list of `key` / `value` structs, and back
         (DataType::Map(k, v), DataType::List(entries)) => match entries.as_ref() {
-            DataType::Struct(fields) => fields.iter().any(|fb| match fb.name().as_str() {
-                "key" => any_leaf_pair(k, fb.dtype(), f),
-                "value" => any_leaf_pair(v, fb.dtype(), f),
-                _ => false,
-            }),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().any(|fb| match fb.name().as_str() {
+                    "key" => any_leaf_pair(k, fb.dtype(), f),
+                    "value" => any_leaf_pair(v, fb.dtype(), f),
+                    _ => false,
+                })
+            },
             _ => false,
         },
         (DataType::List(entries), DataType::Map(k, v)) => match entries.as_ref() {
-            DataType::Struct(fields) => fields.iter().any(|fa| match fa.name().as_str() {
-                "key" => any_leaf_pair(fa.dtype(), k, f),
-                "value" => any_leaf_pair(fa.dtype(), v, f),
-                _ => false,
-            }),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().any(|fa| match fa.name().as_str() {
+                    "key" => any_leaf_pair(fa.dtype(), k, f),
+                    "value" => any_leaf_pair(fa.dtype(), v, f),
+                    _ => false,
+                })
+            },
             _ => false,
         },
-        (DataType::Struct(a), DataType::Struct(b)) => b.iter().any(|fb| {
-            a.iter()
-                .find(|fa| fa.name() == fb.name())
-                .is_some_and(|fa| any_leaf_pair(fa.dtype(), fb.dtype(), f))
+        (DataType::Struct(a), DataType::Struct(b)) => b.iter_field_refs().any(|fb| {
+            a.get(fb.name())
+                .is_some_and(|fa| any_leaf_pair(fa, fb.dtype(), f))
         }),
         // a value cast to a struct of one field is cast to the field
-        (_, DataType::Struct(b)) if b.len() == 1 => any_leaf_pair(from, b[0].dtype(), f),
+        (_, DataType::Struct(b)) if b.len() == 1 => {
+            any_leaf_pair(from, b.field_at(0).unwrap().dtype(), f)
+        },
         _ => f(from, to),
     }
 }
@@ -560,7 +568,9 @@ fn temporal_leaves_are(dtype: &DataType, ticks: &DataType) -> bool {
     match dtype {
         DataType::List(inner) | DataType::Array(inner, _) => temporal_leaves_are(inner, ticks),
         DataType::Map(k, v) => temporal_leaves_are(k, ticks) && temporal_leaves_are(v, ticks),
-        DataType::Struct(fields) => fields.iter().all(|f| temporal_leaves_are(f.dtype(), ticks)),
+        DataType::Struct(fields) => fields
+            .iter_field_refs()
+            .all(|f| temporal_leaves_are(f.dtype(), ticks)),
         DataType::Datetime(unit, _) => matches!(ticks, DataType::Datetime(u, _) if u == unit),
         DataType::Date | DataType::Time | DataType::Duration(_) => dtype == ticks,
         _ => true,
@@ -657,11 +667,13 @@ fn relabel_map_zones(s: &Series) -> PolarsResult<Option<Series>> {
         DataType::Array(inner, _) if inner.contains_map() => {
             Some(s.array()?.apply_to_inner(&nested)?.into_series())
         },
-        DataType::Struct(fields) if fields.iter().any(|f| f.dtype().contains_map()) => Some(
-            s.struct_()?
-                .try_apply_fields(|f| nested(f.clone()))?
-                .into_series(),
-        ),
+        DataType::Struct(fields) if fields.iter_field_refs().any(|f| f.dtype().contains_map()) => {
+            Some(
+                s.struct_()?
+                    .try_apply_fields(|f| nested(f.clone()))?
+                    .into_series(),
+            )
+        },
         _ => None,
     })
 }
@@ -793,13 +805,12 @@ fn check_exact_at(src: &Column, cast: &Column, root: &PlSmallStr) -> PolarsResul
         },
         (DataType::List(_), DataType::Map(key, value)) => {
             // checked as the list of entries, before a repeated key collapses them
-            let entries = DataType::List(Box::new(DataType::Struct(
-                StructFields::try_new(vec![
+            let entries = DataType::List(Box::new(DataType::Struct(Arc::new(Schema::from_iter(
+                vec![
                     Field::new("key".into(), key.as_ref().clone()),
                     Field::new("value".into(), value.as_ref().clone()),
-                ])
-                .unwrap(),
-            )));
+                ],
+            )))));
             return match src.cast(&entries) {
                 Ok(entries) => check_exact_at(src, &entries, root),
                 Err(_) => Ok(()),
@@ -1280,28 +1291,29 @@ mod tests {
             &map(DataType::Float64)
         ));
         // and of its storage
-        let entries = DataType::List(Box::new(DataType::Struct(
-            StructFields::try_new(vec![
+        let entries = DataType::List(Box::new(DataType::Struct(Arc::new(Schema::from_iter(
+            vec![
                 Field::new("key".into(), DataType::String),
                 Field::new(
                     "value".into(),
                     DataType::Datetime(TimeUnit::Microseconds, None),
                 ),
-            ])
-            .unwrap(),
-        )));
+            ],
+        )))));
         assert!(numeric_to_temporal(&map(DataType::Int64), &entries));
-        let ints = DataType::List(Box::new(DataType::Struct(
-            StructFields::try_new(vec![
+        let ints = DataType::List(Box::new(DataType::Struct(Arc::new(Schema::from_iter(
+            vec![
                 Field::new("key".into(), DataType::String),
                 Field::new("value".into(), DataType::Int64),
-            ])
-            .unwrap(),
-        )));
+            ],
+        )))));
         let ticks = map(DataType::Datetime(TimeUnit::Microseconds, None));
         assert!(numeric_to_temporal(&ints, &ticks));
         // a struct of one field
-        let one = DataType::Struct(Field::new("t".into(), DataType::Date).into());
+        let one = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "t".into(),
+            DataType::Date,
+        )])));
         assert!(numeric_to_temporal(&DataType::Int64, &one));
     }
 
@@ -1336,10 +1348,16 @@ mod tests {
             TimeZone::opt_try_new(Some("Etc/UTC")).unwrap(),
         );
         let utc = DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC));
-        let nested = DataType::Struct(Field::new("b".into(), est.clone()).into());
+        let nested = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "b".into(),
+            est.clone(),
+        )])));
         assert_eq!(
             normalize_dtype(&nested),
-            DataType::Struct(Field::new("b".into(), utc.clone()).into())
+            DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+                "b".into(),
+                utc.clone()
+            )])))
         );
         assert_eq!(
             normalize_dtype(&DataType::Array(Box::new(est), 2)),
@@ -1372,7 +1390,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            fields[0].dtype(),
+            fields.field_at(0).unwrap().dtype(),
             &DataType::Map(
                 Box::new(DataType::Datetime(tu, Some(TimeZone::UTC))),
                 Box::new(DataType::Int32)
@@ -1472,7 +1490,10 @@ mod tests {
         let st = StructChunked::from_series("x".into(), 1, [field].iter())
             .unwrap()
             .into_column();
-        let target = DataType::Struct(Field::new("a".into(), DataType::Int64).into());
+        let target = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "a".into(),
+            DataType::Int64,
+        )])));
         let e = cast(st.clone(), target.clone()).unwrap_err();
         assert!(e.to_string().contains("x.a"), "{e}");
         let in_list = Series::new("x".into(), &[st.as_materialized_series().clone()]);
@@ -1499,17 +1520,17 @@ mod tests {
             Series::new("b".into(), &[1.0]),
         );
         // by name, not position: `a` (1.5) is the one that would be cut
-        let reordered = DataType::Struct(
-            StructFields::try_new(vec![
-                Field::new("b".into(), DataType::Float64),
-                Field::new("a".into(), DataType::Int64),
-            ])
-            .unwrap(),
-        );
+        let reordered = DataType::Struct(Arc::new(Schema::from_iter(vec![
+            Field::new("b".into(), DataType::Float64),
+            Field::new("a".into(), DataType::Int64),
+        ])));
         // (the strict cast refuses these itself; the check pairs by name regardless)
         assert!(cast(st(&[a.clone(), b.clone()]), reordered).is_err());
         // a planned field the column lacks
-        let missing = DataType::Struct(Field::new("c".into(), DataType::Int64).into());
+        let missing = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "c".into(),
+            DataType::Int64,
+        )])));
         assert!(cast(st(&[a.clone(), b.clone()]), missing).is_err());
         // decimals in a struct and in a list of structs
         let dec = |v: &str, scale: usize| {
@@ -1517,7 +1538,10 @@ mod tests {
                 .cast(&DataType::Decimal(20, scale))
                 .unwrap()
         };
-        let target = DataType::Struct(Field::new("d".into(), DataType::Decimal(20, 1)).into());
+        let target = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "d".into(),
+            DataType::Decimal(20, 1),
+        )])));
         let e = cast(st(&[dec("1.25", 2)]), target.clone()).unwrap_err();
         assert!(e.to_string().contains("round"), "{e}");
         assert!(cast(st(&[dec("1.20", 2)]), target.clone()).is_ok());

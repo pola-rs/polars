@@ -1056,7 +1056,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             for value in values.iter() {
                 out.clear();
                 let value_dtype = input_schema.try_get(value)?;
-                expr_schema.insert(get_pl_element_name(), value_dtype.clone());
+                expr_schema.with_column(get_pl_element_name(), value_dtype.clone());
                 expand_expression(
                     &agg,
                     &Default::default(),
@@ -1909,16 +1909,6 @@ fn resolve_group_by(
 
     let mut aggs_schema = expr_irs_to_schema(&aggs, input_schema, expr_arena)?;
 
-    // Make sure aggregation columns do not contain duplicates
-    if aggs_schema.len() < aggs.len() {
-        let mut names = PlIndexSet::with_capacity(aggs.len());
-        for agg in aggs.iter() {
-            let name = agg.output_name();
-            polars_ensure!(names.insert(name.clone()), duplicate = name)
-        }
-    }
-
-    assert!(aggs_schema.len() == aggs.len());
     for ((_name, dtype), expr) in aggs_schema.iter_mut().zip(aggs.iter_mut()) {
         if !expr.is_scalar(expr_arena) {
             polars_ensure!(

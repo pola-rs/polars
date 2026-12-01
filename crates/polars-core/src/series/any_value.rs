@@ -219,7 +219,9 @@ impl Series {
                 .into_series()
                 .cast(&DataType::Array(inner.clone(), *size))?,
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => any_values_to_struct(values, Some(fields), strict)?,
+            DataType::Struct(fields) => {
+                any_values_to_struct(values, Some(fields.as_ref()), strict)?
+            },
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
@@ -922,7 +924,7 @@ fn any_values_to_array(
 /// A Struct's Fields, compared and hashed by name.
 #[cfg(feature = "dtype-struct")]
 #[derive(Clone, Copy)]
-struct FieldsByName<'a>(&'a [Field]);
+struct FieldsByName<'a>(&'a Schema);
 
 #[cfg(feature = "dtype-struct")]
 impl Eq for FieldsByName<'_> {}
@@ -930,15 +932,14 @@ impl Eq for FieldsByName<'_> {}
 #[cfg(feature = "dtype-struct")]
 impl PartialEq for FieldsByName<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let names_eq = |(l, r): (&Field, &Field)| l.name == r.name;
-        self.0.len() == other.0.len() && self.0.iter().zip(other.0).all(names_eq)
+        self.0.len() == other.0.len() && self.0.iter_names().eq(other.0.iter_names())
     }
 }
 
 #[cfg(feature = "dtype-struct")]
 impl std::hash::Hash for FieldsByName<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.iter().for_each(|fld| fld.name.hash(state));
+        self.0.iter_names().for_each(|name| name.hash(state));
     }
 }
 
@@ -946,7 +947,7 @@ impl std::hash::Hash for FieldsByName<'_> {
 /// being built, once per distinct ordered sequence of field names.
 #[cfg(feature = "dtype-struct")]
 struct StructFieldResolver<'a> {
-    target: Option<&'a [Field]>,
+    target: Option<&'a Schema>,
     fields: PlIndexMap<&'a str, Option<&'a DataType>>,
     ordering_ids: PlHashMap<FieldsByName<'a>, usize>,
     last: (FieldsByName<'a>, usize),
@@ -956,13 +957,16 @@ struct StructFieldResolver<'a> {
 
 #[cfg(feature = "dtype-struct")]
 impl<'a> StructFieldResolver<'a> {
-    fn new(target: Option<&'a [Field]>) -> Self {
+    fn new(target: Option<&'a Schema>) -> Self {
+        static NO_FIELDS: std::sync::LazyLock<Schema> = std::sync::LazyLock::new(Schema::default);
         // Values without fields (or that aren't structs) have ordering id 0.
-        let no_fields = FieldsByName(&[]);
-        let to_entry = |fld: &'a Field| (fld.name.as_str(), Some(&fld.dtype));
+        let no_fields = FieldsByName(&NO_FIELDS);
+        let to_entry = |(name, dtype): (&'a PlSmallStr, &'a DataType)| (name.as_str(), Some(dtype));
         Self {
             target,
-            fields: target.unwrap_or_default().iter().map(to_entry).collect(),
+            fields: target
+                .map(|t| t.iter().map(to_entry).collect())
+                .unwrap_or_default(),
             ordering_ids: PlHashMap::from_iter([(no_fields, 0)]),
             last: (no_fields, 0),
             indexes: Vec::new(),
@@ -972,7 +976,7 @@ impl<'a> StructFieldResolver<'a> {
 
     /// Returns the ordering id of `av_fields` (potentially merging dtypes).
     #[inline]
-    fn resolve(&mut self, av_fields: &'a [Field]) -> usize {
+    fn resolve(&mut self, av_fields: &'a Schema) -> usize {
         // Values from the same struct array share (already resolved) fields.
         if std::ptr::eq(av_fields, self.last.0.0) {
             return self.last.1;
@@ -982,10 +986,10 @@ impl<'a> StructFieldResolver<'a> {
             let next_id = self.ordering_ids.len();
             let id = *self.ordering_ids.entry(av_fields).or_insert_with(|| {
                 self.offsets.push(self.indexes.len());
-                for fld in av_fields.0 {
-                    let entry = self.fields.entry(fld.name.as_str());
+                for (name, dtype) in av_fields.0.iter() {
+                    let entry = self.fields.entry(name.as_str());
                     self.indexes.push(entry.index());
-                    entry.or_insert(Some(&fld.dtype));
+                    entry.or_insert(Some(dtype));
                 }
                 next_id
             });
@@ -994,14 +998,14 @@ impl<'a> StructFieldResolver<'a> {
         let id = self.last.1;
         if self.target.is_none() {
             let indexes = &self.indexes[self.offsets[id]..];
-            for (fld, &idx) in av_fields.0.iter().zip(indexes) {
+            for (fld_dtype, &idx) in av_fields.0.iter_values().zip(indexes) {
                 let dtype = &mut self.fields[idx];
-                if !fld.dtype.is_null()
+                if !fld_dtype.is_null()
                     && let Some(dt) = *dtype
-                    && *dt != fld.dtype
+                    && dt != fld_dtype
                 {
                     // `Null` data type gives way to the first non-null one
-                    *dtype = dt.is_null().then_some(&fld.dtype);
+                    *dtype = dt.is_null().then_some(fld_dtype);
                 }
             }
         }
@@ -1009,7 +1013,7 @@ impl<'a> StructFieldResolver<'a> {
     }
 
     /// Returns the struct's fields, and the position (if any) of each in each ordering.
-    fn finish(mut self) -> (Cow<'a, [Field]>, Vec<Option<usize>>) {
+    fn finish(mut self) -> (Cow<'a, Schema>, Vec<Option<usize>>) {
         let fields = match self.target {
             Some(fields) => Cow::Borrowed(fields),
             None => {
@@ -1039,7 +1043,7 @@ impl<'a> StructFieldResolver<'a> {
 #[cfg(feature = "dtype-struct")]
 fn any_values_to_struct(
     values: &[AnyValue],
-    fields: Option<&[Field]>,
+    fields: Option<&Schema>,
     strict: bool,
 ) -> PolarsResult<Series> {
     let mut field_resolver = StructFieldResolver::new(fields);
@@ -1064,7 +1068,7 @@ fn any_values_to_struct(
         _ => false,
     };
     if strict && let Some(av) = values.iter().find(|av| !av.is_null() && !is_valid(av)) {
-        let dtype = DataType::Struct(StructFields::try_new(fields.to_vec())?);
+        let dtype = DataType::Struct(Arc::new(fields.into_owned()));
         return Err(invalid_value_error(&dtype, av));
     }
 
@@ -1078,7 +1082,7 @@ fn any_values_to_struct(
     // The physical series fields of the struct.
     let mut series_fields = Vec::with_capacity(n_fields);
     let mut field_avs = Vec::with_capacity(values.len());
-    for (i, field) in fields.iter().enumerate() {
+    for (i, field) in fields.iter_field_refs().enumerate() {
         field_avs.clear();
 
         for (av, &field_order_id) in values.iter().zip(&av_field_order_ids) {
@@ -1091,7 +1095,8 @@ fn any_values_to_struct(
                 AnyValue::Struct(idx, arr, av_fields) => {
                     field_avs.push(position.map_or(AnyValue::Null, |j| {
                         // SAFETY: `idx` and `j` are in bounds; `av_fields[j]` describes this child.
-                        unsafe { arr_to_any_value(&*arr.values()[j], *idx, av_fields[j].dtype()) }
+                        let dtype = av_fields.field_at(j).unwrap().dtype;
+                        unsafe { arr_to_any_value(&*arr.values()[j], *idx, dtype) }
                     }));
                 },
                 AnyValue::List(s) if s.len() == n_fields => {
@@ -1113,7 +1118,7 @@ fn any_values_to_struct(
             Series::from_any_values_and_dtype(
                 field.name().clone(),
                 &field_avs,
-                &field.dtype,
+                field.dtype,
                 strict,
             )?
         };

@@ -98,7 +98,7 @@ fn int96_options(
         DataType::Struct(fields) => (
             default.int96_coerce_to_timeunit,
             fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| (f.name().clone(), int96_options(f.dtype(), default)))
                 .collect(),
         ),

@@ -78,7 +78,7 @@ impl<'a> ExprToIRContext<'a> {
                 let DataType::Struct(fields) = &dtype else {
                     unreachable!()
                 };
-                let struct_schema = Schema::from_iter(fields.iter().cloned());
+                let struct_schema = fields.as_ref().clone();
                 Some(struct_schema)
             },
             _ => None,
@@ -507,7 +507,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let element_dtype = variant.element_dtype(&expr_dtype)?;
 
             let mut evaluation_schema = ctx.schema.clone();
-            evaluation_schema.insert(get_pl_element_name(), element_dtype.clone());
+            evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
             let mut evaluation_ctx = ExprToIRContext {
                 with_fields: ctx.with_fields.clone(),
                 schema: &evaluation_schema,
@@ -572,9 +572,9 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 polars_bail!(op = variant.to_name(), expr_dtype);
             };
 
-            let struct_schema = Schema::from_iter(fields.iter().cloned());
+            let struct_schema = fields.as_ref().clone();
             let mut eval_schema = ctx.schema.clone();
-            eval_schema.insert(get_pl_structfields_name(), expr_dtype.clone());
+            eval_schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
 
             let mut eval_ir = Vec::with_capacity(evaluation.len());
 

@@ -327,7 +327,7 @@ where
                         polars_bail!(ComputeError: "can only deserialize json objects")
                     };
 
-                    Schema::from_iter(fields)
+                    Arc::unwrap_or_clone(fields)
                 };
 
                 if let Some(overwrite) = self.schema_overwrite {
@@ -349,7 +349,7 @@ where
                     }
                 };
                 let arrow_dtype = as_document_dtype(
-                    DataType::Struct(StructFields::from(&deserialize_schema))
+                    DataType::Struct(Arc::new(deserialize_schema.clone()))
                         .to_arrow(CompatLevel::newest()),
                 );
 
@@ -357,7 +357,7 @@ where
                 let json_value = match &tape {
                     Some(tape) => {
                         let guide = as_document_dtype(
-                            DataType::Struct(StructFields::from(&schema))
+                            DataType::Struct(Arc::new(schema.clone()))
                                 .to_arrow(CompatLevel::newest()),
                         );
                         let guide = polars_json::json::ordered::TapeGuide::new(&guide);

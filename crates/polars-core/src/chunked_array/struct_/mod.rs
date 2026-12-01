@@ -87,9 +87,7 @@ impl StructChunked {
         length: usize,
         fields: I,
     ) -> PolarsResult<Self> {
-        let dtype = DataType::Struct(StructFields::try_from_iter(
-            fields.clone().map(|s| s.field().into_owned()),
-        )?);
+        let dtype = DataType::try_struct(fields.clone().map(|s| s.field().into_owned()))?;
 
         let mut needs_to_broadcast = false;
         for s in fields.clone() {
@@ -180,11 +178,11 @@ impl StructChunked {
     /// This can lead to invalid memory access in downstream code.
     pub unsafe fn from_physical_unchecked(
         &self,
-        to_fields: &[Field],
+        to_fields: &Schema,
     ) -> PolarsResult<StructChunked> {
         if cfg!(debug_assertions) {
-            for f in self.struct_fields() {
-                assert!(!f.dtype().is_logical());
+            for dtype in self.struct_fields().iter_values() {
+                assert!(!dtype.is_logical());
             }
         }
 
@@ -192,8 +190,8 @@ impl StructChunked {
         let fields = self
             .fields_as_series()
             .iter()
-            .zip(to_fields)
-            .map(|(f, to)| unsafe { f.from_physical_unchecked(to.dtype()) })
+            .zip(to_fields.iter_values())
+            .map(|(f, to)| unsafe { f.from_physical_unchecked(to) })
             .collect::<PolarsResult<Vec<_>>>()?;
 
         let mut out = StructChunked::from_series(self.name().clone(), length, fields.iter())?;
@@ -201,7 +199,7 @@ impl StructChunked {
         Ok(out)
     }
 
-    pub fn struct_fields(&self) -> &[Field] {
+    pub fn struct_fields(&self) -> &SchemaRef {
         let DataType::Struct(fields) = self.dtype() else {
             unreachable!()
         };
@@ -217,21 +215,24 @@ impl StructChunked {
     }
 
     fn _fields_iter(&self) -> impl Iterator<Item = Series> {
-        self.struct_fields().iter().enumerate().map(|(i, field)| {
-            let field_chunks = self
-                .downcast_iter()
-                .map(|chunk| chunk.values()[i].clone())
-                .collect::<Vec<_>>();
+        self.struct_fields()
+            .iter_field_refs()
+            .enumerate()
+            .map(|(i, field)| {
+                let field_chunks = self
+                    .downcast_iter()
+                    .map(|chunk| chunk.values()[i].clone())
+                    .collect::<Vec<_>>();
 
-            // SAFETY: correct type.
-            unsafe {
-                Series::from_chunks_and_dtype_unchecked(
-                    field.name.clone(),
-                    field_chunks,
-                    &field.dtype,
-                )
-            }
-        })
+                // SAFETY: correct type.
+                unsafe {
+                    Series::from_chunks_and_dtype_unchecked(
+                        field.name.clone(),
+                        field_chunks,
+                        field.dtype,
+                    )
+                }
+            })
     }
 
     unsafe fn cast_impl(
@@ -246,19 +247,19 @@ impl StructChunked {
                 let map = PlHashMap::from_iter(fields.iter().map(|s| (s.name(), s)));
                 let struct_len = self.len();
                 let new_fields = dtype_fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|new_field| match map.get(new_field.name()) {
                         Some(s) => {
                             if unchecked {
-                                s.cast_unchecked(&new_field.dtype)
+                                s.cast_unchecked(new_field.dtype)
                             } else {
-                                s.cast_with_options(&new_field.dtype, cast_options)
+                                s.cast_with_options(new_field.dtype, cast_options)
                             }
                         },
                         None => Ok(Series::full_null(
                             new_field.name().clone(),
                             struct_len,
-                            &new_field.dtype,
+                            new_field.dtype,
                         )),
                     })
                     .collect::<PolarsResult<Vec<_>>>()?;

@@ -142,20 +142,20 @@ fn cast_impl(
 fn cast_single_to_struct(
     name: PlSmallStr,
     chunks: &[ArrayRef],
-    fields: &[Field],
+    fields: &Schema,
     options: CastOptions,
 ) -> PolarsResult<Series> {
     polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
     let mut new_fields = Vec::with_capacity(fields.len());
     // cast to first field dtype
-    let mut fields = fields.iter();
+    let mut fields = fields.iter_field_refs();
     let fld = fields.next().unwrap();
-    let s = cast_impl_inner(fld.name.clone(), chunks, &fld.dtype, options)?;
+    let s = cast_impl_inner(fld.name.clone(), chunks, fld.dtype, options)?;
     let length = s.len();
     new_fields.push(s);
 
     for fld in fields {
-        new_fields.push(Series::full_null(fld.name.clone(), length, &fld.dtype));
+        new_fields.push(Series::full_null(fld.name.clone(), length, fld.dtype));
     }
 
     StructChunked::from_series(name, length, new_fields.iter()).map(|ca| ca.into_series())

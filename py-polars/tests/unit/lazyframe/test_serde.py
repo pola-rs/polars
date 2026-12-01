@@ -59,6 +59,14 @@ def test_lf_deserialize_struct_duplicate_field_names() -> None:
         pl.LazyFrame.deserialize(io.StringIO(serialized), format="json")
 
 
+@pytest.mark.filterwarnings("ignore")
+def test_lf_deserialize_schema_duplicate_column_names() -> None:
+    lf = pl.LazyFrame({"a": [1], "b": ["x"]})
+    serialized = lf.serialize(format="json").replace('"b":"String"', '"a":"String"')
+    with pytest.raises(ComputeError, match="duplicate name 'a' in schema"):
+        pl.LazyFrame.deserialize(io.StringIO(serialized), format="json")
+
+
 @pytest.fixture
 def lf() -> pl.LazyFrame:
     """Sample LazyFrame for testing serialization/deserialization."""

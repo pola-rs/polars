@@ -174,11 +174,11 @@ impl StringNameSpace {
             })
             .collect::<Vec<_>>();
 
-        let dtype = DataType::Struct(StructFields::try_from_iter(
+        let dtype = DataType::try_struct(
             names
                 .iter()
                 .map(|name| Field::new(name.clone(), DataType::String)),
-        )?);
+        )?;
 
         Ok(self.0.map_unary(StringFunction::ExtractGroups {
             dtype,
