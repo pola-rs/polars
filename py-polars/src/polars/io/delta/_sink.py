@@ -479,10 +479,16 @@ def _partition_value(series: pl.Series) -> str | None:
 
 
 def _deltalake_write_options(options: dict[str, Any] | None) -> dict[str, Any]:
-    """Declare the writer zone when delegating a write to delta-rs 1.6.6."""
+    """
+    Declare the writer zone when delegating a write to delta-rs before 1.7.
+
+    Those versions write zoned timestamp partition values as naive UTC text, which
+    the reader can't tell from a local time. delta-rs 1.7 writes a `Z` suffix and
+    needs no marker. The marker goes into the custom metadata of the commit.
+    """
     import deltalake
 
-    if deltalake.__version__ != "1.6.6":
+    if parse_version(deltalake.__version__) >= (1, 7):
         return options or {}
 
     from deltalake.transaction import CommitProperties
