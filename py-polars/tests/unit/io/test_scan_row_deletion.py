@@ -1723,7 +1723,9 @@ def test_scan_equality_deletes_hidden_key_with_struct_field_selection(
     _assert_mask_path_agrees(
         scan, 1, write_position_deletes, plmonkeypatch, capfd, query=query
     )
-    assert 'single pass, keys: ["__polars_equality_key_1"]' in log
+    assert "single pass" in log
+    assert len(_data_reads(log, 2)) == 1
+    assert "project: 2 / 2" in _data_reads(log, 2)[0]
 
 
 @pytest.mark.write_disk
@@ -1773,7 +1775,10 @@ def test_scan_equality_deletes_file_paths_filter_and_hidden_key(
         _assert_mask_path_agrees(
             scan, 2, write_position_deletes, plmonkeypatch, capfd, query=query
         )
-        assert 'hidden: ["__polars_equality_key_1"]' in log
+        assert "single pass" in log
+        data_reads = _data_reads(log, 2)
+        assert data_reads
+        assert all("project: 2 / 2" in x for x in data_reads)
 
 
 @pytest.mark.write_disk

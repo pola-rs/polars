@@ -155,7 +155,7 @@ impl ReaderStarter {
                 None
             };
 
-            // Awaited before any skip, so that the errors of the key maps are raised.
+            // Awaited before any skip: key map errors raise.
             let equality_probe = match equality_probe {
                 Some(init) => Some(init.into_read().await?),
                 None => None,
@@ -240,6 +240,8 @@ impl ReaderStarter {
                     }
                 }
 
+                // Only deletes known before the read count: a single-pass file whose rows are
+                // all deleted is still read.
                 if n_rows_in_file.num_rows()? == 0 {
                     skip_read_reason = Some("0 rows")
                 } else if pre_slice_this_file.as_ref().is_some_and(|phys_slice| {
@@ -492,8 +494,8 @@ async fn start_reader_impl(
         max_concurrent_scans,
     } = args_this_file;
 
-    // Extra columns are those of the scan's projection: under a name mapping, a key column read
-    // for the probe gives a file column a table field ID.
+    // Extra columns are checked against the scan's projection: under a name mapping, a hidden
+    // key gives a file column a table field ID.
     let forbid_file_iceberg_schema = match (&equality_probe, &forbid_extra_columns) {
         (Some(_), Some(_)) => {
             resolve_file_iceberg_schema(reader.as_mut(), &scan_projection_builder).await?
@@ -836,6 +838,9 @@ async fn start_reader_impl(
         }
         .initialize(first_morsel.df().await.schema())?
     } else {
+        if verbose && let Some(probe) = &equality_probe {
+            probe.log_counts();
+        }
         ApplyExtraOps::Noop
     };
 

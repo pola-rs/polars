@@ -5,7 +5,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{AnyValue, Column, DataType};
 use polars_core::scalar::Scalar;
 use polars_core::schema::SchemaRef;
-use polars_error::{PolarsResult, polars_err};
+use polars_error::{PolarsResult, polars_ensure, polars_err};
 use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
 use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy, ScanSource};
@@ -110,6 +110,12 @@ impl ApplyExtraOps {
                 if let Some(Slice::Negative { .. }) = pre_slice {
                     panic!("impl error: negative pre_slice at post")
                 }
+
+                // Deleted rows are not counted by position.
+                polars_ensure!(
+                    equality_probe.is_none() || (pre_slice.is_none() && row_index.is_none()),
+                    ComputeError: "iceberg equality deletes: key probe with a slice or row index"
+                );
 
                 let mut column_selectors = Vec::with_capacity(final_output_schema.len());
                 let selector_builder = ColumnSelectorBuilder {
@@ -330,8 +336,6 @@ impl ApplyExtraOps {
         };
 
         if let Some(equality_probe) = equality_probe {
-            // Deleted rows are not counted by position.
-            debug_assert!(physical_pre_slice.is_none() && row_index.is_none());
             equality_probe.filter_df(df)?;
         }
 
@@ -394,13 +398,12 @@ impl ApplyExtraOps {
     }
 }
 
-/// Removes the rows of a morsel that equality deletes delete. Runs before the column selectors,
-/// on the key columns selected on their own, so that the other columns are only selected for the
-/// rows kept.
+/// Removes the deleted rows of a morsel. Runs before the column selectors, on its own key
+/// selectors.
 #[derive(Debug)]
 pub struct EqualityProbeStep {
     pub probe: EqualityProbe,
-    /// Select the key columns from the incoming morsel, ordered like `probe.key_names()`.
+    /// Ordered like `probe.key_names()`.
     key_selectors: Vec<ColumnSelector>,
 }
 

@@ -207,14 +207,6 @@ impl DeletionFilesProvider {
                     };
                     match probe {
                         Ok(probe) => {
-                            if verbose {
-                                eprintln!(
-                                    "[EqualityDeletes]: scan_source_idx: {scan_source_idx}, \
-                                    single pass, keys: {:?}, hidden: {:?}",
-                                    probe.key_names,
-                                    probe.hidden_columns.iter_names().collect::<Vec<_>>(),
-                                );
-                            }
                             return FileDeletesInit {
                                 mask: None,
                                 equality_probe: Some(probe),
@@ -586,8 +578,7 @@ impl DeletionFilesProvider {
 #[cfg(feature = "parquet")]
 type MaskFuture = std::pin::Pin<Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>>;
 
-/// The scan's projection for data files read in one pass with their equality deletes, or the
-/// reason all are read with a mask.
+/// The scan's projection for single-pass files, or the reason all files use two passes.
 #[cfg(feature = "parquet")]
 fn single_pass_scan(
     config: &MultiScanConfig,

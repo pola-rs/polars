@@ -141,6 +141,8 @@ impl PostApplyExtraOps {
             })
             .collect::<Vec<_>>();
 
+        // Dropped when the post step ends or stops.
+        let probe_counts = verbose.then(|| ProbeCountsLog(ops_applier.clone()));
         let handle = executor::spawn(TaskPriority::Low, metrics, async move {
             for handle in worker_handles {
                 handle.await?;
@@ -153,18 +155,27 @@ impl PostApplyExtraOps {
                     rows_before.load(),
                     rows_after.load(),
                 );
-                if let ApplyExtraOps::Initialized {
-                    equality_probe: Some(step),
-                    ..
-                } = ops_applier.as_ref()
-                {
-                    step.probe.log_counts();
-                }
             }
+            drop(probe_counts);
 
             Ok(())
         });
 
         (rx, AbortOnDropHandle::new(handle))
+    }
+}
+
+/// Logs the equality probe counts of a file on drop.
+struct ProbeCountsLog(Arc<ApplyExtraOps>);
+
+impl Drop for ProbeCountsLog {
+    fn drop(&mut self) {
+        if let ApplyExtraOps::Initialized {
+            equality_probe: Some(step),
+            ..
+        } = self.0.as_ref()
+        {
+            step.probe.log_counts();
+        }
     }
 }

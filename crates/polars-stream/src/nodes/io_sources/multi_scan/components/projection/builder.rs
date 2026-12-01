@@ -358,14 +358,11 @@ impl ProjectionBuilder {
         })
     }
 
-    /// `self` with the columns of `keys` (by field ID) that it does not project appended, under
-    /// names that are not in `used_names`. Returns the builder, the output name of each key, and
-    /// the appended columns.
+    /// `self` with the `keys` (by field ID) it does not project appended, under names not in
+    /// `used_names`. Returns the builder, the output name of each key, and the appended columns.
     ///
-    /// Errs with the reason if the keys cannot be read with this projection: a key projected with
-    /// another type or other mapped names, or, with a name mapping, a key sharing a mapped name
-    /// with another column (a data file without field IDs gives a name to the first column that
-    /// maps it).
+    /// Errs with the reason if a key is projected with another type or other mapped names, or,
+    /// under a name mapping, shares a mapped name with another column.
     pub fn with_key_columns(
         &self,
         keys: &IcebergSchema,

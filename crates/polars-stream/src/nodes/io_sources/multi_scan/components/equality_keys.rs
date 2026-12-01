@@ -1,5 +1,4 @@
-//! Iceberg equality delete keys: their encoding, the key maps built from delete files, and the
-//! probe of a data file's rows against those maps.
+//! Iceberg equality delete keys: encoding, key maps, and the probe of data rows.
 use std::fmt;
 use std::sync::Arc;
 
@@ -158,7 +157,6 @@ pub fn probe_maps(
     }
 }
 
-/// The keys of the rows of `columns` in `layout`. Nulls are equal to nulls.
 pub fn encode_keys(columns: &[Column], layout: &KeyLayout) -> PolarsResult<EncodedKeys> {
     Ok(match layout {
         KeyLayout::Packed(layout) => EncodedKeys::Packed(packed_keys(&encode_rows_with_layout(
@@ -184,9 +182,9 @@ fn key_iter(encoded: &BinaryOffsetChunked) -> impl Iterator<Item = &[u8]> {
     encoded.downcast_iter().flat_map(|arr| arr.values_iter())
 }
 
-/// A data file read with its equality delete key columns, while the key maps build.
+/// A single-pass data file while its key maps build.
 pub struct EqualityProbeInit {
-    /// The scan's projection with the key columns it does not project.
+    /// The scan's projection plus the hidden key columns.
     pub projection_builder: ProjectionBuilder,
     /// The key columns read for the probe only.
     pub hidden_columns: SchemaRef,
@@ -196,7 +194,7 @@ pub struct EqualityProbeInit {
     pub key_names: Vec<PlSmallStr>,
     /// Per group: its key columns (indices into `key_names`) and layout.
     pub groups: Vec<(Vec<usize>, KeyLayout)>,
-    /// Per group, its key map.
+    /// Per group.
     pub maps: AbortOnDropHandle<PolarsResult<Vec<Arc<KeyMap>>>>,
 }
 
@@ -328,7 +326,7 @@ impl EqualityProbe {
 
     pub fn log_counts(&self) {
         eprintln!(
-            "[EqualityDeletes]: scan_source_idx: {}, rows probed: {}, deleted: {}",
+            "[EqualityDeletes]: scan_source_idx: {}, single pass, rows probed: {}, deleted: {}",
             self.scan_source_idx,
             self.rows_probed.load(),
             self.rows_deleted.load(),

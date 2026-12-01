@@ -12728,7 +12728,8 @@ def test_scan_iceberg_equality_deletes_struct_field_selection(
     log = capfd.readouterr().err
     assert out["x"].to_list() == [10, 30]
     assert_frame_equal(query(pl.scan_iceberg(tbl).head(10**9)).collect(), out)
-    assert 'single pass, keys: ["__polars_equality_key_1"]' in log
+    assert "single pass" in log
+    assert "[ParquetFileReader]: project: 2 / 2" in log
 
 
 @pytest.mark.write_disk
