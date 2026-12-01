@@ -1195,6 +1195,14 @@ def test_from_arrow_unreadable_time_zone_is_an_error_not_a_panic(
         pa.table(
             {"s": pa.array([{"t": v} for v in values], pa.struct([("t", ts.type)]))}
         ),
+        pa.table(
+            {
+                "m": pa.array(
+                    [[("k", v) for v in values]] * n_rows,
+                    pa.map_(pa.string(), ts.type),
+                )
+            }
+        ),
     ]:
         with pytest.raises(ComputeError, match="unable to parse time zone"):
             pl.from_arrow(table)
@@ -1744,13 +1752,13 @@ def test_month_day_nano_from_ffi_15969(plmonkeypatch: PlMonkeyPatch) -> None:
         "that may change at any time."
     )
 
-    with pytest.raises(PanicException, match=import_err_msg):
+    with pytest.raises(ComputeError, match=import_err_msg):
         pl.scan_ipc(ipc_bytes).collect_schema()
 
-    with pytest.raises(PanicException, match=import_err_msg):
+    with pytest.raises(ComputeError, match=import_err_msg):
         pl.scan_ipc(ipc_bytes).collect()
 
-    with pytest.raises(PanicException, match=import_err_msg):
+    with pytest.raises(ComputeError, match=import_err_msg):
         pl.DataFrame(
             pa.Table.from_pydict(
                 {"interval": pa.array([], type=pa.month_day_nano_interval())}
@@ -1759,6 +1767,10 @@ def test_month_day_nano_from_ffi_15969(plmonkeypatch: PlMonkeyPatch) -> None:
 
     with pytest.raises(ComputeError, match=import_err_msg):
         pl.Series(pa.array([], type=pa.month_day_nano_interval()))
+
+    interval_map = pa.map_(pa.string(), pa.month_day_nano_interval())
+    with pytest.raises(ComputeError, match=import_err_msg):
+        pl.Series(pa.array([[("k", new_interval_scalar(1, 0, 0))]], interval_map))
 
     plmonkeypatch.setenv("POLARS_IMPORT_INTERVAL_AS_STRUCT", "1")
 

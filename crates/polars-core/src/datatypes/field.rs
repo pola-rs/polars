@@ -236,7 +236,7 @@ impl DataType {
             },
             ArrowDataType::Date32 => DataType::Date,
             ArrowDataType::Timestamp(tu, tz) => {
-                DataType::Datetime(tu.into(), TimeZone::opt_try_new(tz.clone()).unwrap())
+                DataType::Datetime(tu.into(), TimeZone::opt_try_new(tz.clone())?)
             },
             ArrowDataType::Duration(tu) => DataType::Duration(tu.into()),
             ArrowDataType::Date64 => DataType::Datetime(TimeUnit::Milliseconds, None),
@@ -357,11 +357,11 @@ impl DataType {
                 DataType::List(Self::from_arrow_field(inner)?.boxed())
             },
             ArrowDataType::Interval(IntervalUnit::MonthDayNano) => {
-                check_allow_importing_interval_as_struct("month_day_nano_interval").unwrap();
+                check_allow_importing_interval_as_struct("month_day_nano_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())
             },
             ArrowDataType::Interval(IntervalUnit::MonthDayMillis) => {
-                check_allow_importing_interval_as_struct("month_day_millisecond_interval").unwrap();
+                check_allow_importing_interval_as_struct("month_day_millisecond_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())
             },
             dt => panic!(
