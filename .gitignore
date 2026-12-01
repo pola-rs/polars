@@ -63,7 +63,6 @@ target/
 /docs/source/development/geo/
 /docs/source/src/python/user-guide/geo/
 /docs/source/_build/API_REFERENCE_LINKS.geo.yml
-/zensical.geo.toml
 
 # User specific source setups
 # You can put anything here that needs to be done to prepare your env.

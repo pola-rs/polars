@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Downloads the GeoPolars guides and fuses them into the user guide.
-# makes a combined `zensical.geo.toml` config with the GeoPolars nav merged in.
-# Build with `zensical build -f zensical.geo.toml`.
+# Downloads the GeoPolars guides at the given ref into the user guide.
+# Their nav comes along as `.nav.md` files, so a plain `zensical build` includes them.
+# The examples import GeoPolars, so install it at the same ref.
 # The docs CI uses `GEOPOLARS_REF` from `.github/workflows/docs-global.yml`.
 set -euo pipefail
 
@@ -20,6 +20,3 @@ for dir in user-guide/geo development/geo src/python/user-guide/geo; do
 done
 cp "$download_dir/docs/source/_build/API_REFERENCE_LINKS.yml" \
     docs/source/_build/API_REFERENCE_LINKS.geo.yml
-
-python docs/source/_build/scripts/merge_geo_nav.py "$download_dir/docs/nav.toml" \
-    >zensical.geo.toml
