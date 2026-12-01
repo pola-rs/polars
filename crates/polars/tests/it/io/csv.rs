@@ -39,6 +39,26 @@ fn write_csv() {
 }
 
 #[test]
+fn write_csv_float_scientific_decimal_comma() {
+    use polars_core::df;
+
+    let df = df![
+        "a" => [1.5, 2.5, 3.5]
+    ].unwrap();
+
+    let mut buf = Vec::new();
+    CsvWriter::new(&mut buf)
+        .include_header(true)
+        .with_float_scientific(Some(true))
+        .with_decimal_comma(true)
+        .with_separator(b';')
+        .finish(&mut df)
+        .expect("csv written");
+    let csv = std::str::from_utf8(&buf).unwrap();
+    assert_eq!("a\n1,5e0\n2,5e0\n3,5e0\n", csv);
+}
+
+#[test]
 #[cfg(feature = "timezones")]
 fn write_dates() {
     use chrono;
