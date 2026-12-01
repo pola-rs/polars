@@ -12,10 +12,11 @@ use polars_core::prelude::{AnyValue, DataType};
 use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_core::schema::{Schema, SchemaRef};
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
 use polars_plan::dsl::{MissingColumnsPolicy, ScanSource};
 use polars_utils::IdxSize;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
 use polars_utils::slice_enum::Slice;
 use tokio::sync::Semaphore;
@@ -264,7 +265,10 @@ impl ReaderStarter {
                         skip read ({skip_read_reason}): \
                         n_rows_in_file: {n_rows_in_file:?}, \
                         pre_slice: {pre_slice_this_file:?}"
-                    )
+                    );
+                    if let Some(read) = &equality_probe {
+                        read.probe.log_counts();
+                    }
                 }
 
                 if started_reader_tx.is_closed() {
@@ -523,6 +527,12 @@ async fn start_reader_impl(
         scan_source_idx,
     )?;
 
+    // Deleted rows are not counted by position.
+    polars_ensure!(
+        equality_probe.is_none() || !extra_ops_this_file.has_row_index_or_slice(),
+        ComputeError: "iceberg equality deletes: key probe with a slice or row index"
+    );
+
     let mut extra_ops_post = extra_ops_this_file;
 
     // A simple predicate also runs in the reader of a file with a probe, before the probe.
@@ -548,9 +558,10 @@ async fn start_reader_impl(
     // Columns that are only read to evaluate the predicate.
     //
     // * If the reader got the predicate and it is not evaluated in post, the reader (which
-    //   evaluates it, and has checked the predicate columns exist) need not emit them, and the
-    //   post-applied operations produce the narrowed schema directly. The reader can still
-    //   use the row index and file path to evaluate its predicate.
+    //   evaluates it, and has checked the predicate columns exist) need not emit them. The
+    //   post-applied operations produce the narrowed schema, plus the probe's key columns outside
+    //   it, which they drop after the probe. The reader can still use the row index and file path
+    //   to evaluate its predicate.
     // * Otherwise the post-applied operations keep the wide schema (so that a post-applied
     //   predicate has its columns, and missing columns are still reported), and narrow it after.
     let mut final_output_schema = final_output_schema;
@@ -580,15 +591,22 @@ async fn start_reader_impl(
             .collect();
 
         // Key columns outside `narrow` are appended, and dropped after the probe.
-        let post_schema: Schema = narrow
-            .iter()
-            .chain(
-                final_output_schema
-                    .iter()
-                    .filter(|(name, _)| !narrow.contains(name) && probe_keys.contains(name)),
-            )
-            .map(|(name, dtype)| (name.clone(), dtype.clone()))
-            .collect();
+        let is_key_outside =
+            |name: &PlSmallStr| !narrow.contains(name) && probe_keys.contains(name);
+        let post_schema = if final_output_schema.iter_names().any(is_key_outside) {
+            let post_schema: Schema = narrow
+                .iter()
+                .chain(
+                    final_output_schema
+                        .iter()
+                        .filter(|(name, _)| is_key_outside(name)),
+                )
+                .map(|(name, dtype)| (name.clone(), dtype.clone()))
+                .collect();
+            Arc::new(post_schema)
+        } else {
+            narrow.clone()
+        };
 
         // A synthetic column may be absent from either schema.
         extra_ops_post.row_index_col_idx = remap_col_idx(
@@ -603,7 +621,7 @@ async fn start_reader_impl(
         );
 
         output_schema_after_predicate = (post_schema.len() > narrow.len()).then_some(narrow);
-        final_output_schema = Arc::new(post_schema);
+        final_output_schema = post_schema;
     }
 
     // Key columns read for the probe only are dropped after the predicate.

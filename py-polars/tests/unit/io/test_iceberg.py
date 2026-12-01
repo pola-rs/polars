@@ -12756,3 +12756,40 @@ def test_scan_iceberg_equality_deletes_filter_in_reader(tmp_path: Path) -> None:
         assert_frame_equal(
             query(q.head(10**9)).collect(), expect, check_row_order=False
         )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_join_runtime_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    import pyarrow as pa
+
+    # The scans here are far smaller than the probe sides worth filtering by default.
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    tbl = _equality_table(tmp_path)
+    for i in range(2):
+        ks = range(100 * i, 100 * i + 100)
+        tbl.append(pa.table({"k": pa.array(ks, pa.int64()), "v": [str(k) for k in ks]}))
+    tbl = _add_equality_deletes(tbl, _keys(150, 160), [1])
+
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.join(small_build_side(150, 160, 170, key="k"), on="k")
+
+    q = pl.scan_iceberg(tbl)
+    assert 'col("k").dynamic_predicate()' in query(q).explain(engine="streaming")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = query(q).collect(engine="streaming")
+    log = capfd.readouterr().err
+
+    expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
+    assert_frame_equal(out, expect)
+    assert_frame_equal(query(q.head(10**9)).collect(), expect)
+    assert log.count("single pass") == 2
+    # The join's filter reaches the reader of each data file, before the probe.
+    empty = os.environ.get("POLARS_FORCE_EMPTY_READER_CAPABILITIES") == "1"
+    reads = [
+        x for x in log.splitlines() if x.startswith("[ParquetFileReader]: project:")
+    ]
+    n = sum('predicate: Some("<predicate>")' in x for x in reads)
+    assert n == (0 if empty else 2)

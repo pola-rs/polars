@@ -1133,7 +1133,11 @@ fn to_graph_rec<'a>(
             let hive_parts = hive_parts.clone();
 
             let predicate_is_simple = predicate.as_ref().is_some_and(|pred| {
-                polars_plan::plans::is_simple_predicate_rec(pred.node(), ctx.expr_arena)
+                polars_plan::plans::is_simple_predicate_rec(
+                    pred.node(),
+                    ctx.expr_arena,
+                    output_schema,
+                )
             });
             let predicate = predicate
                 .as_ref()
