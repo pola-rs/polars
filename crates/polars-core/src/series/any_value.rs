@@ -885,8 +885,14 @@ fn any_values_to_array(
                         to_arr(b)
                     } else {
                         let s = match b.cast(inner_type) {
-                            Ok(out) => out,
-                            Err(_) => Series::full_null(b.name().clone(), b.len(), inner_type),
+                            Ok(out) => {
+                                valid &= out.null_count() == b.null_count();
+                                out
+                            },
+                            Err(_) => {
+                                valid = false;
+                                Series::full_null(b.name().clone(), b.len(), inner_type)
+                            },
                         };
                         to_arr(&s)
                     }
