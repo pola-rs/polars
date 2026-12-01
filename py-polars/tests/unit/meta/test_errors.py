@@ -11,6 +11,8 @@ import pandas as pd
 import pytest
 
 import polars as pl
+from polars._plr import PyLazyFrame
+from polars._utils.wrap import wrap_ldf
 from polars.datatypes.convert import dtype_to_py_type
 from polars.exceptions import (
     ArgumentRemovedError,
@@ -897,3 +899,60 @@ def test_planning_error_shows_the_plan_until_the_failure() -> None:
     )
     stack = msg.index("This error occurred with the following context stack:\n")
     assert plan < expr < stack
+
+
+class _KeywordOnlyError(Exception):
+    # Like botocore's `BotoCoreError`: `cls(msg)` raises `TypeError`.
+    def __init__(self, *, endpoint_url: str) -> None:
+        super().__init__(f"Could not connect to the endpoint URL: {endpoint_url!r}")
+
+
+class _TwoArgumentError(Exception):
+    # Like botocore's `ClientError`: `cls(msg)` raises `TypeError`.
+    def __init__(self, error_response: dict[str, str], operation_name: str) -> None:
+        super().__init__(
+            f"An error occurred ({error_response['Code']}) when calling the "
+            f"{operation_name} operation"
+        )
+
+
+def _scan_dataset_raising(error: Exception) -> pl.LazyFrame:
+    # Like `scan_iceberg`, which loads the table from the catalog in `schema()`.
+    class Dataset:
+        def schema(self) -> None:
+            raise error
+
+    return wrap_ldf(PyLazyFrame.new_from_dataset_object(Dataset()))
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [
+        lambda: _KeywordOnlyError(endpoint_url="https://glue.invalid/"),
+        lambda: _TwoArgumentError({"Code": "AccessDenied"}, "GetTable"),
+    ],
+)
+def test_python_error_that_cannot_be_rebuilt_keeps_type_and_message(
+    make_error: Callable[[], Exception],
+) -> None:
+    error = make_error()
+    msg = str(error)
+    lf = _scan_dataset_raising(error)
+    for _ in range(2):
+        with pytest.raises(type(error)) as exc:
+            lf.collect()
+        assert exc.value is error
+        assert str(exc.value) == msg
+        assert any(entry.name == "schema" for entry in exc.traceback)
+        (note,) = exc.value.__notes__
+        assert note.startswith("This error occurred")
+        assert msg not in note
+
+
+def test_python_error_is_rebuilt_with_context() -> None:
+    with pytest.raises(ValueError) as exc:
+        _scan_dataset_raising(ValueError("boom")).collect()
+    assert type(exc.value) is ValueError
+    assert str(exc.value).startswith("boom\n\nThis error occurred")
+    assert any(entry.name == "schema" for entry in exc.traceback)
+    assert not hasattr(exc.value, "__notes__")

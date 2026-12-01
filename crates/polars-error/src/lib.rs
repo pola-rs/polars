@@ -407,31 +407,46 @@ impl PolarsError {
             },
             #[cfg(feature = "python")]
             Python { error } => pyo3::Python::attach(|py| {
+                use pyo3::exceptions::{PyBaseException, PyRuntimeError};
                 use pyo3::types::{PyAnyMethods, PyStringMethods};
-                use pyo3::{IntoPyObject, PyErr};
+                use pyo3::{Bound, PyAny, PyErr, PyResult};
 
                 let value = error.value(py);
-
-                let msg = if let Ok(s) = value.str() {
-                    func(&s.to_string_lossy())
-                } else {
-                    func("<exception str() failed>")
+                let original = match value.str() {
+                    Ok(s) => s.to_string_lossy().into_owned(),
+                    Err(_) => "<exception str() failed>".to_string(),
                 };
+                let msg = func(&original);
 
-                let cls = value.get_type();
+                let rebuilt = (|| -> PyResult<Bound<'_, PyAny>> {
+                    let out = value.get_type().call1((msg.as_str(),))?;
+                    out.cast::<PyBaseException>()?;
+                    out.call_method1("with_traceback", (value.getattr("__traceback__")?,))
+                })();
 
-                let out = PyErr::from_type(cls, (msg,));
-
-                let out = if let Ok(out_with_traceback) = (|| {
-                    out.clone_ref(py)
-                        .into_pyobject(py)?
-                        .getattr("with_traceback")
-                        .unwrap()
-                        .call1((value.getattr("__traceback__").unwrap(),))
-                })() {
-                    PyErr::from_value(out_with_traceback)
-                } else {
-                    out
+                let out = match rebuilt {
+                    Ok(out) => PyErr::from_value(out),
+                    // `cls(msg)` fails for exceptions whose constructor takes other
+                    // arguments, like botocore's. Raising the original keeps its type and
+                    // attributes, so put what was appended to its message in a note.
+                    Err(_) => match msg.strip_prefix(original.as_str()) {
+                        Some(appended) => {
+                            let appended = appended.trim();
+                            // The same exception object can be raised again, e.g. by
+                            // collecting a query twice.
+                            let noted = value
+                                .getattr("__notes__")
+                                .and_then(|notes| notes.contains(appended))
+                                .unwrap_or(false);
+                            if !appended.is_empty() && !noted {
+                                let _ = value.call_method1("add_note", (appended,));
+                            }
+                            error.0.clone_ref(py)
+                        },
+                        // The message was rewritten, e.g. to redact secrets, so the
+                        // original must not be raised.
+                        None => PyRuntimeError::new_err(msg),
+                    },
                 };
 
                 Python {
