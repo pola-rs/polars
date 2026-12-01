@@ -489,7 +489,7 @@ def test_sorted_group_by_does_not_keep_the_order_of_a_join(
             expected,
             check_row_order=False,
         )
-    # The order is kept for another consumer: the group_by uses it.
+    # A stated hint on the keys pins the order: the group_by uses it.
     observed = (
         pl.scan_parquet(path)
         .join(right, on="v", how="left", maintain_order="left")
