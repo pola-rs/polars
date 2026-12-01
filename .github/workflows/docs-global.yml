@@ -119,7 +119,7 @@ jobs:
           set -o pipefail
 
           # zensical renders traceback in the page; error out if any code block failed
-          zensical build -f zensical.geo.toml 2>&1 | tee zensical-build.log
+          zensical build 2>&1 | tee zensical-build.log
           if grep -q 'Execution of python code block exited with errors' zensical-build.log; then
             echo '::error::A Python code block failed to execute, see the build log above'
             exit 1

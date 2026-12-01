@@ -373,8 +373,9 @@ can view it locally and see updates as you make changes.
 
 The GeoPolars guides live in the [GeoPolars repository](https://github.com/pola-rs/geopolars). To
 include them, run `docs/source/_build/scripts/fetch_geo.sh main` and install GeoPolars from the same
-ref, then serve with `zensical serve -f zensical.geo.toml`. The docs CI uses the ref in
-`GEOPOLARS_REF` in `.github/workflows/docs-global.yml`.
+ref. The docs CI uses the ref in `GEOPOLARS_REF` in `.github/workflows/docs-global.yml`. Without the
+download, the two Geo entries in the nav lead to missing pages, and the build does not warn about
+this.
 
 #### Creating a new user guide page
 
