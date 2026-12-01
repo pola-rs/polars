@@ -234,7 +234,13 @@ fn rg_to_dfs_optionally_par_over_columns(
                 store,
             )?;
 
-            try_set_sorted_flag(&mut series, *column_i, &sorting_map);
+            // `sorting_columns` hold leaf indices, which are not the top-level indices after a
+            // nested column.
+            if let Some(leaf) = md.columns_idxs_under_root_iter(name) {
+                if leaf.len() == 1 {
+                    try_set_sorted_flag(&mut series, leaf[0], &sorting_map);
+                }
+            }
             Ok(series.into_column())
         };
 
@@ -376,7 +382,11 @@ fn rg_to_dfs_par_over_rg(
                             store,
                         )?;
 
-                        try_set_sorted_flag(&mut series, *column_i, &sorting_map);
+                        if let Some(leaf) = md.columns_idxs_under_root_iter(name) {
+                            if leaf.len() == 1 {
+                                try_set_sorted_flag(&mut series, leaf[0], &sorting_map);
+                            }
+                        }
                         Ok(series.into_column())
                     })
                     .collect::<PolarsResult<Vec<_>>>()?;
