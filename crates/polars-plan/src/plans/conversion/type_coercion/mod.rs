@@ -808,12 +808,12 @@ impl OptimizationRule for TypeCoercionRule {
             AExpr::Function {
                 function: IRFunctionExpr::ListExpr(IRListFunction::Concat),
                 ..
-            } => coerce_concat_dyn_inputs(expr_node, expr_arena, schema, false)?,
+            } => coerce_concat_inputs(expr_node, expr_arena, schema)?,
             #[cfg(feature = "dtype-array")]
             AExpr::Function {
                 function: IRFunctionExpr::ArrayExpr(IRArrayFunction::Concat),
                 ..
-            } => coerce_concat_dyn_inputs(expr_node, expr_arena, schema, true)?,
+            } => coerce_concat_inputs(expr_node, expr_arena, schema)?,
             #[cfg(all(feature = "temporal", feature = "dtype-duration"))]
             AExpr::Function {
                 function: IRFunctionExpr::TemporalExpr(IRTemporalFunction::Duration(_)),
@@ -1488,7 +1488,11 @@ fn cast_expr_ir(
         return Ok(());
     }
 
-    check_cast(from_dtype, to_dtype)?;
+    let cast_options = supertype_cast_options(from_dtype, to_dtype);
+    // `can_cast_to` rejects struct field changes, which only a strict cast refuses.
+    if cast_options == CastOptions::Strict {
+        check_cast(from_dtype, to_dtype)?;
+    }
 
     if let AExpr::Literal(lv) = expr_arena.get(e.node()) {
         if let Some(literal) = try_inline_literal_cast(lv, to_dtype, options)? {
@@ -1501,7 +1505,7 @@ fn cast_expr_ir(
     e.set_node(expr_arena.add(AExpr::Cast {
         expr: e.node(),
         dtype: to_dtype.clone(),
-        options: supertype_cast_options(from_dtype, to_dtype),
+        options: cast_options,
     }));
     e.set_dtype(to_dtype.clone());
 
@@ -1566,32 +1570,19 @@ fn supertype_literal_cast_options(super_type: &DataType) -> CastOptions {
     }
 }
 
-/// Cast the dynamic inputs of `concat_list`/`concat_arr` to the planned inner dtype, which the
-/// kernels would otherwise derive from the materialized literal's dtype.
-fn coerce_concat_dyn_inputs(
+/// Cast the inputs of `concat_list`/`concat_arr` to the planned inner dtype, which the kernels
+/// require of all inputs.
+fn coerce_concat_inputs(
     node: Node,
     expr_arena: &mut Arena<AExpr>,
     schema: &Schema,
-    is_concat_arr: bool,
 ) -> PolarsResult<Option<AExpr>> {
-    let AExpr::Function { input, .. } = expr_arena.get(node) else {
-        unreachable!()
-    };
-    let mut has_dyn_input = false;
-    for e in input {
-        has_dyn_input |= try_get_dtype(expr_arena, e.node(), schema)?.contains_unknown();
-    }
-    if !has_dyn_input {
-        return Ok(None);
-    }
-
-    let inner = match try_get_dtype(expr_arena, node, schema)? {
-        DataType::List(inner) => *inner,
-        #[cfg(feature = "dtype-array")]
-        DataType::Array(inner, _) => *inner,
-        dt => unreachable!("concat output dtype {dt}"),
-    };
-    let inner = inner.materialize_unknown(true)?;
+    let out = try_get_dtype(expr_arena, node, schema)?;
+    let inner = out
+        .inner_dtype()
+        .unwrap()
+        .clone()
+        .materialize_unknown(true)?;
     if !inner.is_known() {
         return Ok(None);
     }
@@ -1602,19 +1593,29 @@ fn coerce_concat_dyn_inputs(
         schema,
         supertype_literal_cast_options(&inner),
         |_, dtype| {
-            Ok(match dtype {
-                // `concat_arr` requires equal inner dtypes, so it casts every input.
+            let is_container = match (&out, dtype) {
+                (DataType::List(_), DataType::List(_)) => true,
                 #[cfg(feature = "dtype-array")]
-                DataType::Array(_, width) if is_concat_arr => {
-                    Some(DataType::Array(Box::new(inner.clone()), *width))
-                },
-                _ if is_concat_arr => Some(inner.clone()),
-                _ if !dtype.contains_unknown() => None,
-                DataType::List(_) => Some(DataType::List(Box::new(inner.clone()))),
-                _ => Some(inner.clone()),
-            })
+                (DataType::Array(..), DataType::Array(..)) => true,
+                _ => false,
+            };
+            Ok(Some(if is_container {
+                with_inner(dtype, inner.clone())
+            } else {
+                inner.clone()
+            }))
         },
     )
+}
+
+/// `container` with its elements replaced by `inner`.
+fn with_inner(container: &DataType, inner: DataType) -> DataType {
+    match container {
+        DataType::List(_) => DataType::List(Box::new(inner)),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => DataType::Array(Box::new(inner), *width),
+        _ => unreachable!("a List or Array container"),
+    }
 }
 
 fn check_cast(from: &DataType, to: &DataType) -> PolarsResult<()> {

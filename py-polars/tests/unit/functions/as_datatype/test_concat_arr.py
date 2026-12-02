@@ -280,15 +280,37 @@ def test_concat_arr_dyn_literals() -> None:
     assert_frame_equal(q.collect(), expected)
 
 
-def test_concat_arr_dyn_literal_mismatched_columns() -> None:
+def test_concat_arr_supertype() -> None:
     lf = pl.LazyFrame(
         {
-            "x": pl.Series([1], dtype=pl.UInt8),
-            "y": pl.Series([2], dtype=pl.Int16),
+            "i8": pl.Series([1, 2], dtype=pl.Int8),
+            "i16": pl.Series([3, None], dtype=pl.Int16),
+            "a8": pl.Series([[4, 5], [6, 7]], dtype=pl.Array(pl.Int8, 2)),
+            "n": pl.Series([None, None], dtype=pl.Null),
         }
     )
-    with pytest.raises(SchemaError, match="concat_arr dtype mismatch"):
-        lf.select(pl.concat_arr("x", "y", pl.lit(700))).collect()
+    q = lf.select(
+        a=pl.concat_arr("i8", "i16"),
+        b=pl.concat_arr("a8", "i16", pl.lit(None), pl.lit(700)),
+        c=pl.concat_arr("n", "a8"),
+    )
+    expected = pl.DataFrame(
+        {
+            "a": [[1, 3], [2, None]],
+            "b": [[4, 5, 3, None, 700], [6, 7, None, None, 700]],
+            "c": [[None, 4, 5], [None, 6, 7]],
+        },
+        schema={
+            "a": pl.Array(pl.Int16, 2),
+            "b": pl.Array(pl.Int16, 5),
+            "c": pl.Array(pl.Int8, 3),
+        },
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+    with pytest.raises(SchemaError, match="failed to determine supertype"):
+        lf.select(pl.concat_arr("a8", pl.lit([1]))).collect_schema()
 
 
 @pytest.mark.parametrize(
