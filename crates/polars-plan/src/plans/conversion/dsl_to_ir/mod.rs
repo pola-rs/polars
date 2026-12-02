@@ -43,6 +43,8 @@ pub(crate) use expr_expansion::needs_expansion;
 pub use expr_expansion::{expand_expression, is_regex_projection, prepare_projection};
 pub use expr_to_ir::{ExprToIRContext, to_expr_ir};
 use expr_to_ir::{to_expr_ir_materialized_lit, to_expr_irs};
+#[cfg(feature = "parquet")]
+pub(crate) use scans::planning_footers;
 use sinks::validate_sinks;
 use utils::DslConversionContext;
 
@@ -1048,7 +1050,12 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             polars_ensure!(!values.is_empty(), InvalidOperation: "`pivot` called without `values` columns.");
 
             let on_titles = if on_columns.width() == 1 {
-                on_columns.columns()[0].cast(&DataType::String)?
+                let on = &on_columns.columns()[0];
+                if on.dtype() == &DataType::Binary {
+                    on.strict_cast(&DataType::String)?
+                } else {
+                    on.cast(&DataType::String)?
+                }
             } else {
                 on_columns
                     .as_ref()

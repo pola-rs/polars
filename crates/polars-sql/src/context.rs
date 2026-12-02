@@ -46,8 +46,8 @@ use crate::catalog::{
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
     RewrittenName, alter_table_column, alter_table_properties, call_parts, create_schema_options,
     create_table_columns, create_table_options, create_table_partitioning, display_name,
-    hint_unsupported_part, name_parts, name_position, rewrite_catalog_names, set_partitioning,
-    set_sort_order, table_name_parts,
+    hint_unsupported_part, name_parts, name_position, refuse_at_alias, refuse_at_name,
+    rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -90,7 +90,10 @@ use crate::subquery::{
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
 use crate::table_functions::{PolarsTableFunctions, expand_home_dir};
-use crate::time_travel::{split_version, unversioned_key, with_version};
+use crate::time_travel::{
+    VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
+    unversioned_key, with_version,
+};
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
 use crate::{col, unique_column_name};
 
@@ -600,21 +603,39 @@ impl SQLContext {
         let Ok(mut stmt) = iceberg_alter::parse_single_statement_or_alter(query)? else {
             return Ok(Vec::new());
         };
+        // The branch a write names is no read.
+        take_write_version(&mut stmt)?;
         copy_table_as_query(&mut stmt)?;
         self.macros.expand(&mut stmt)?;
-        let mut reads = Vec::new();
-        for (_, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
+        let mut reads: Vec<CatalogRead> = Vec::new();
+        for (written, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
             let (full_name, version) = split_version(&key);
+            // The written name decides: `ns.branch_x` can be a ref, `branch_x` (same key) not.
+            let ref_suffix = self
+                .catalogs
+                .resolve(split_version(&written).0)
+                .and_then(|table| table.ref_suffix);
             let read = CatalogRead {
                 table: CatalogTable {
                     catalog: full_name[0].clone(),
                     identifier: full_name[1..].to_vec(),
+                    ref_suffix,
+                    branch: None,
                 },
                 version,
                 key: key.clone(),
+                ref_spellings_differ: false,
             };
-            if !reads.contains(&read) {
-                reads.push(read);
+            match reads.iter_mut().find(|r| r.key == read.key) {
+                // The caller refuses it only if the name means a ref.
+                Some(other) if other.table.ref_suffix != read.table.ref_suffix => {
+                    other.ref_spellings_differ = true;
+                    if other.table.ref_suffix.is_none() {
+                        other.table.ref_suffix = read.table.ref_suffix;
+                    }
+                },
+                Some(_) => {},
+                None => reads.push(read),
             }
         }
         Ok(reads)
@@ -638,7 +659,11 @@ impl SQLContext {
             .macros
             .expand(&mut stmt)
             .map_err(|e| locate_in_statement(e, query))?;
-        self.describe_catalog_statement(stmt)
+        take_write_version(&mut stmt)
+            .and_then(|branch| {
+                let described = self.describe_catalog_statement(stmt)?;
+                with_write_branch(described, branch)
+            })
             .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))
     }
 
@@ -727,6 +752,7 @@ impl SQLContext {
             return Ok(None);
         };
         if let Some(table) = self.catalogs.resolve(&parts) {
+            refuse_at_name(name)?;
             return Ok(Some(table));
         }
         let temp_hint = match named {
@@ -750,6 +776,7 @@ impl SQLContext {
         self.validate_create_table(create_table, true)?;
         let CreateTable {
             name,
+            or_replace,
             if_not_exists,
             columns,
             query,
@@ -764,6 +791,9 @@ impl SQLContext {
         polars_ensure!(query.is_none() || columns.is_empty(), SQLInterface: "`CREATE TABLE ... AS SELECT` does not take column definitions");
         polars_ensure!(query.is_some() || !columns.is_empty(), SQLInterface: "CREATE TABLE expected a query, column definitions, or LIKE clause");
         let (schema, required) = create_table_columns(columns)?;
+        if let Some(query) = query {
+            ensure_query_reads_only(query, "CREATE TABLE")?;
+        }
         let query = query.as_deref().map(catalog_query_sql).transpose()?;
         let location = hive_formats.as_ref().and_then(|f| f.location.as_deref());
         let (location, properties) = create_table_options(table_options, location)?;
@@ -794,6 +824,7 @@ impl SQLContext {
         Ok(Some(CatalogStatement::CreateTable {
             name: tbl_name,
             table,
+            or_replace: *or_replace,
             if_not_exists: *if_not_exists,
             schema,
             query,
@@ -1279,6 +1310,8 @@ impl SQLContext {
     /// As `parse_catalog_dml`, on the clock of the statement's earlier planning calls.
     fn parse_catalog_dml_keeping_clock(&mut self, query: &str) -> PolarsResult<Statement> {
         let mut stmt = parse_single_statement(query)?;
+        // The written branch is scanned under the table's name.
+        take_write_version(&mut stmt)?;
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
@@ -1498,10 +1531,14 @@ impl SQLContext {
         let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => return Err(self.alter_table_error(&alter.name)),
-            Err(OtherStatement::Macro(stmt)) => {
+            Err(OtherStatement::Macro(mut stmt)) => {
+                refuse_write_versions(&mut stmt)?;
                 return self.execute_macro_statement(stmt, params);
             },
         };
+        if let Some(version) = take_write_version(&mut stmt)? {
+            polars_bail!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version);
+        }
         let bound = bind_params(&mut stmt, params).map_err(|e| locate_in_statement(e, query))?;
         copy_table_as_query(&mut stmt)?;
         // A view expands its macros when it is read.
@@ -1569,6 +1606,7 @@ impl SQLContext {
         let Ok(mut stmt) = iceberg_alter::parse_single_statement_or_alter(query)? else {
             return Ok(None);
         };
+        refuse_write_versions(&mut stmt)?;
         if !matches!(
             stmt,
             Statement::Copy {
@@ -3251,6 +3289,7 @@ impl SQLContext {
             if self.registered_table_key(&tbl)?.is_some() {
                 continue;
             }
+            refuse_at_name(name)?;
             polars_ensure!(
                 names.len() == 1,
                 SQLInterface: "DROP TABLE of catalog table '{}' ('{}') takes one table name",
@@ -3324,9 +3363,15 @@ impl SQLContext {
         if self.registered_table_key(&tbl)?.is_some() {
             return Ok(None);
         }
-        Ok(name_parts(name)
-            .and_then(|parts| self.catalogs.resolve(&parts))
-            .map(|table| (tbl, table)))
+        polars_ensure!(
+            !name_parts(name).is_some_and(|parts| parts.iter().any(|part| is_version_part(part))),
+            SQLInterface: "invalid table name {}", name
+        );
+        let Some(table) = name_parts(name).and_then(|parts| self.catalogs.resolve(&parts)) else {
+            return Ok(None);
+        };
+        refuse_at_name(name)?;
+        Ok(Some((tbl, table)))
     }
 
     /// The catalog statement of an `ALTER TABLE`, if its name resolves to a catalog table.
@@ -3772,13 +3817,13 @@ impl SQLContext {
     /// The catalog statement of a `DELETE`, if its table resolves to a catalog table.
     fn catalog_delete(&self, delete: &Delete) -> PolarsResult<Option<CatalogStatement>> {
         let (from, selection) = delete_parts(delete)?;
-        ensure_no_version(&from.relation, "DELETE")?;
-        let TableFactor::Table { name, .. } = &from.relation else {
+        let TableFactor::Table { name, alias, .. } = &from.relation else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Delete {
             name: tbl,
             table,
@@ -3791,13 +3836,13 @@ impl SQLContext {
     /// The catalog statement of an `UPDATE`, if its table resolves to a catalog table.
     fn catalog_update(&self, update: &Update) -> PolarsResult<Option<CatalogStatement>> {
         let (target, assignments, selection) = update_parts(update)?;
-        ensure_no_version(&target.relation, "UPDATE")?;
-        let TableFactor::Table { name, .. } = &target.relation else {
+        let TableFactor::Table { name, alias, .. } = &target.relation else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Update {
             name: tbl,
             table,
@@ -3887,13 +3932,13 @@ impl SQLContext {
     /// The catalog statement of a `MERGE`, if its target resolves to a catalog table.
     fn catalog_merge(&self, merge: &Merge) -> PolarsResult<Option<CatalogStatement>> {
         let parts = merge_parts(merge)?;
-        ensure_no_version(parts.target, "MERGE")?;
-        let TableFactor::Table { name, .. } = parts.target else {
+        let TableFactor::Table { name, alias, .. } = parts.target else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Merge { name: tbl, table }))
     }
 
@@ -4747,8 +4792,7 @@ impl SQLContext {
         polars_ensure!(!dynamic, SQLInterface: "`CREATE DYNAMIC TABLE` is not supported");
         polars_ensure!(!external, SQLInterface: "`CREATE EXTERNAL TABLE` is not supported");
         polars_ensure!(!iceberg, SQLInterface: "`CREATE ICEBERG TABLE` is not supported");
-        polars_ensure!(!*or_replace || *temporary || !for_catalog, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported for catalog tables");
-        polars_ensure!(!*or_replace || *temporary, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported");
+        polars_ensure!(!*or_replace || *temporary || for_catalog, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported");
         polars_ensure!(!(*or_replace && *if_not_exists), SQLInterface: "`OR REPLACE` and `IF NOT EXISTS` cannot be combined");
         polars_ensure!(!require_user, SQLInterface: "`REQUIRE USER` is not supported");
         polars_ensure!(!snapshot, SQLInterface: "`CREATE SNAPSHOT TABLE` is not supported");
@@ -9931,7 +9975,10 @@ pub fn extract_table_identifiers(
 ) -> PolarsResult<Vec<String>> {
     let mut tables = Vec::new();
     match iceberg_alter::parse_statements_or_alter(query)? {
-        Ok(ast) => {
+        Ok(mut ast) => {
+            for stmt in &mut ast {
+                take_write_version(stmt)?;
+            }
             for stmt in &ast {
                 tables.extend(statement_table_identifiers(stmt, include_schema, false));
             }
@@ -11183,13 +11230,7 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
         !matches!(source.body.as_ref(), SetExpr::Table(_)),
         SQLInterface: "`{} ... TABLE <name>` is not supported; write `SELECT * FROM <name>`", statement
     );
-    polars_ensure!(
-        !matches!(
-            source.body.as_ref(),
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
-        ),
-        SQLInterface: "the query of {} must not change a table", statement
-    );
+    ensure_query_reads_only(source, statement)?;
     let mut source = (**source).clone();
     if let Some(outer) = outer {
         polars_ensure!(
@@ -11359,20 +11400,34 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
     }
 }
 
-/// An error for a time travel clause on the table a statement changes: only reads can travel.
-fn ensure_no_version(target: &TableFactor, statement: &str) -> PolarsResult<()> {
-    if let TableFactor::Table {
-        name,
-        version: Some(version),
-        ..
-    } = target
-    {
+/// The catalog write `described`, on the branch its clause names, if any.
+fn with_write_branch(
+    described: Option<CatalogStatement>,
+    version: Option<VersionSpec>,
+) -> PolarsResult<Option<CatalogStatement>> {
+    let Some(version) = version else {
+        return Ok(described);
+    };
+    let mut described = described.ok_or_else(|| {
+        polars_err!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version)
+    })?;
+    let VersionSpec::Ref(branch) = version else {
         polars_bail!(
-            SQLInterface: "{} cannot change table '{}' as of a version (`{}`): time travel is for reads only",
-            statement, name, version
+            SQLInterface: "a write takes a branch, not `{}`: write FOR VERSION AS OF '<branch>'", version
         );
-    }
-    Ok(())
+    };
+    let table = match &mut described {
+        CatalogStatement::Insert { table, .. }
+        | CatalogStatement::Delete { table, .. }
+        | CatalogStatement::Update { table, .. }
+        | CatalogStatement::Merge { table, .. }
+        | CatalogStatement::Truncate { table, .. } => table,
+        _ => {
+            polars_bail!(SQLInterface: "`FOR VERSION AS OF '{}'` must follow the name of a table", branch)
+        },
+    };
+    table.branch = Some(branch);
+    Ok(Some(described))
 }
 
 /// `COPY <table> [(<columns>)] TO` as `COPY (SELECT <columns> FROM <table>) TO`, so that the
@@ -11420,6 +11475,18 @@ fn parse_single_statement(query: &str) -> PolarsResult<Statement> {
     let ast = parse_sql(query)?;
     polars_ensure!(ast.len() == 1, SQLInterface: "one (and only one) statement can be parsed at a time");
     Ok(ast.into_iter().next().unwrap())
+}
+
+/// An error if the query of `statement` changes a table (`INSERT INTO t1 DELETE FROM t2`).
+fn ensure_query_reads_only(query: &Query, statement: &str) -> PolarsResult<()> {
+    polars_ensure!(
+        !matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ),
+        SQLInterface: "the query of {} must not change a table", statement
+    );
+    Ok(())
 }
 
 /// `query` as the SQL that a catalog write runs. A positional join would print as a CROSS JOIN.
