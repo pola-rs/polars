@@ -545,8 +545,8 @@ fn create_physical_expr_inner(
                 falsy_filter_columns,
                 always_filter,
                 always_filter && is_elementwise_rec(expression, expr_arena),
-                is_scalar_ae(truthy, expr_arena),
-                is_scalar_ae(falsy, expr_arena),
+                is_input_independent_scalar_rec(truthy, expr_arena),
+                is_input_independent_scalar_rec(falsy, expr_arena),
                 output_dtype,
             )))
         },

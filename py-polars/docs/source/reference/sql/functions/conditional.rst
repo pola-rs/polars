@@ -130,8 +130,9 @@ Returns the first non-null value in the provided values/columns.
 ERROR
 -----
 Raises an error with the given message for the rows that evaluate it; a NULL message
-gives NULL. In a ``CASE`` branch, only the rows that take the branch evaluate it. Its
-type is that of the other branches.
+gives NULL. Its type is that of the other branches. In a ``CASE`` branch, only the rows
+that take the branch evaluate it, except that a message computed with a window function
+or from a lambda's element is computed for all rows.
 
 **Example:**
 

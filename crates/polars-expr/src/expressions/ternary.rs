@@ -26,10 +26,10 @@ pub struct TernaryExpr {
     // Evaluate on the rows rather than per group, so that a fallible arm only
     // sees the rows it selects.
     flat_on_groups: bool,
-    // Whether an arm always gives a single value, so that its height is known
-    // without evaluating it.
-    truthy_is_scalar: bool,
-    falsy_is_scalar: bool,
+    // Whether an arm is a scalar that doesn't depend on the input, so that its
+    // height is known and it can be replaced without evaluating it.
+    truthy_is_constant: bool,
+    falsy_is_constant: bool,
     // The dtype of this expression, which is the supertype of the arms and thus
     // can differ from the dtype of an individual arm.
     output_dtype: Option<DataType>,
@@ -48,8 +48,8 @@ impl TernaryExpr {
         falsy_filter_columns: Vec<PlSmallStr>,
         always_filter: bool,
         flat_on_groups: bool,
-        truthy_is_scalar: bool,
-        falsy_is_scalar: bool,
+        truthy_is_constant: bool,
+        falsy_is_constant: bool,
         output_dtype: Option<DataType>,
     ) -> Self {
         Self {
@@ -63,8 +63,8 @@ impl TernaryExpr {
             falsy_filter_columns,
             always_filter,
             flat_on_groups,
-            truthy_is_scalar,
-            falsy_is_scalar,
+            truthy_is_constant,
+            falsy_is_constant,
             output_dtype,
         }
     }
@@ -135,6 +135,7 @@ impl PhysicalExpr for TernaryExpr {
         let mask_series = self.predicate.evaluate(df, &state)?;
         let mask = mask_series.bool()?;
         if mask.is_empty()
+            && df.height() == 0
             && self.always_filter
             && let Some(dtype) = &self.output_dtype
         {
@@ -207,7 +208,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), falsy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(falsy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(falsy),
-                (1, 1) if self.truthy_is_scalar => return self.cast_arm(falsy),
+                (1, 1) if self.truthy_is_constant => return self.cast_arm(falsy),
                 (1, 1) if !self.truthy_filter_columns.is_empty() => {
                     let height = arm_height(&self.truthy_filter_columns)?;
                     return self.cast_arm(falsy.new_from_index(0, height));
@@ -224,7 +225,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), truthy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(truthy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(truthy),
-                (1, 1) if self.falsy_is_scalar => return self.cast_arm(truthy),
+                (1, 1) if self.falsy_is_constant => return self.cast_arm(truthy),
                 (1, 1) if !self.falsy_filter_columns.is_empty() => {
                     let height = arm_height(&self.falsy_filter_columns)?;
                     return self.cast_arm(truthy.new_from_index(0, height));
@@ -278,39 +279,28 @@ impl PhysicalExpr for TernaryExpr {
         use AggState::*;
 
         let (mut ac_mask, mut ac_truthy, mut ac_falsy);
-        if self.always_filter {
-            // An arm that no row selects is not evaluated, as it may raise.
+        if self.always_filter && (self.truthy_is_constant || self.falsy_is_constant) {
+            // A constant arm that no row selects is replaced by a null, as it may raise.
             ac_mask = op_mask()?;
-            let (skip_truthy, skip_falsy) = match ac_mask.agg_state() {
-                AggregatedList(_) => (false, false),
-                _ => {
-                    let mask = ac_mask.flat_naive();
-                    let true_count = mask.bool()?.num_trues();
-                    (true_count == 0, true_count == mask.len())
-                },
+            let (true_count, len) = {
+                let mask = ac_mask.flat_naive();
+                (mask.bool()?.num_trues(), mask.len())
             };
-            let name = self.truthy.to_field(df.schema())?.name;
-            // A null of the output dtype, or else of the dtype of the other arm.
-            let null_arm = |other: &dyn PhysicalExpr| -> PolarsResult<_> {
-                let dtype = match &self.output_dtype {
-                    Some(dtype) => dtype.clone(),
-                    None => other
-                        .to_field(df.schema())?
-                        .dtype
-                        .materialize_unknown(true)?,
-                };
+            let null_arm = |arm: &dyn PhysicalExpr| -> PolarsResult<_> {
+                let field = arm.to_field(df.schema())?;
+                let dtype = field.dtype.materialize_unknown(true)?;
                 Ok(AggregationContext::from_agg_state(
-                    LiteralScalar(Column::full_null(name.clone(), 1, &dtype)),
+                    LiteralScalar(Column::full_null(field.name, 1, &dtype)),
                     Cow::Borrowed(groups),
                 ))
             };
-            ac_truthy = if skip_truthy {
-                null_arm(self.falsy.as_ref())?
+            ac_truthy = if self.truthy_is_constant && true_count == 0 {
+                null_arm(self.truthy.as_ref())?
             } else {
                 op_truthy()?
             };
-            ac_falsy = if skip_falsy {
-                null_arm(self.truthy.as_ref())?
+            ac_falsy = if self.falsy_is_constant && true_count == len {
+                null_arm(self.falsy.as_ref())?
             } else {
                 op_falsy()?
             };

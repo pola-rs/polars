@@ -1858,6 +1858,7 @@ def test_last_day() -> None:
         pl.col("ts").dt.replace_time_zone("America/New_York")
     )
     assert df.sql("SELECT LAST_DAY(ts) AS d FROM self").item() == date(2024, 2, 29)
+    assert df.select(pl.sql_expr("LAST_DAY(ts)")).item() == date(2024, 2, 29)
 
 
 def test_timezone_function() -> None:

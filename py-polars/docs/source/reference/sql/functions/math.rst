@@ -235,7 +235,7 @@ Computes the exponential of the given value.
 FACTORIAL
 ---------
 Computes the factorial of an integer from 0 to 33, as an ``Int128``. Raises an error
-for a negative number or a number above 33.
+for a negative number, a number above 33, or a number that is not an integer.
 
 **Example:**
 

@@ -1842,16 +1842,7 @@ impl SQLFunctionVisitor<'_> {
             Erf => self.visit_unary(Expr::erf),
             Erfc => self.visit_unary(Expr::erfc),
             Exp => self.visit_unary(Expr::exp),
-            Factorial => self.try_visit_unary_typed(|n, dtype| match dtype {
-                Some(dtype)
-                    if !(dtype.is_integer()
-                        || dtype.is_null()
-                        || matches!(dtype, DataType::Unknown(UnknownKind::Int(_)))) =>
-                {
-                    polars_bail!(SQLInterface: "FACTORIAL expects an integer, got {}", dtype)
-                },
-                _ => Ok(factorial(n)),
-            }),
+            Factorial => self.visit_unary(factorial),
             Floor => self.visit_unary(Expr::floor),
             Ln => self.visit_unary(|e| log_with_base(e, std::f64::consts::E)),
             Log => match extract_args(function)?.len() {
@@ -1994,8 +1985,10 @@ impl SQLFunctionVisitor<'_> {
             DateTrunc => self.visit_date_trunc(),
             LastDay => self.try_visit_unary_typed(|e, dtype| {
                 let date = match dtype {
-                    Some(DataType::Datetime(..)) => e.dt().date(),
-                    _ => e.strict_cast(DataType::Date),
+                    Some(DataType::String | DataType::Unknown(UnknownKind::Str)) => {
+                        e.strict_cast(DataType::Date)
+                    },
+                    _ => e.dt().date(),
                 };
                 Ok(date.dt().month_end())
             }),
@@ -4378,7 +4371,7 @@ fn code_point(e: Expr, empty: i32) -> Expr {
         .otherwise(e.str().to_code_point().cast(DataType::Int32))
 }
 
-/// The factorial of an integer from 0 to 33, as `Int128`.
+/// The factorial of an integer from 0 to 33, as `Int128`. Other values raise.
 fn factorial(n: Expr) -> Expr {
     let mut value = 1i128;
     let factorials: Vec<i128> = (0..=33i128)
@@ -4387,12 +4380,14 @@ fn factorial(n: Expr) -> Expr {
             value
         })
         .collect();
-    let n = n.strict_cast(DataType::Int64);
-    when(n.clone().lt(lit(0)))
+    let int = n.clone().strict_cast(DataType::Int64);
+    when(int.clone().neq(n))
+        .then(lit("factorial is only defined for integers").raise_error())
+        .when(int.clone().lt(lit(0)))
         .then(lit("factorial of a negative number is undefined").raise_error())
-        .when(n.clone().gt(lit(33)))
+        .when(int.clone().gt(lit(33)))
         .then(lit("factorial is out of range for numbers above 33").raise_error())
-        .otherwise(n.replace_strict(
+        .otherwise(int.replace_strict(
             lit(Series::new(
                 PlSmallStr::EMPTY,
                 (0..=33i64).collect::<Vec<_>>(),
