@@ -241,9 +241,6 @@ pub enum PhysicalPropsDescription {
         maintain_order: bool,
         limit: Option<u64>,
     },
-    // The wire name is kept for the consumers of the descriptions.
-    #[serde(rename = "SortedUnique")]
-    #[strum(serialize = "SortedUnique")]
     PartedUnique {
         keys: Vec<String>,
     },
