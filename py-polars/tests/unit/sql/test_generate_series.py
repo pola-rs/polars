@@ -192,6 +192,11 @@ def test_series_errors() -> None:
             "SELECT * FROM range(DATE '2026-01-01', DATE '2026-01-02', 0 * INTERVAL '1 day')",
             eager=True,
         )
+    with pytest.raises(SQLInterfaceError, match="expects date or timestamp bounds"):
+        pl.sql(
+            "SELECT * FROM generate_series(1, 3, 1 * INTERVAL '1 microsecond')",
+            eager=True,
+        )
 
 
 def test_series_interval_expression_step() -> None:
@@ -254,3 +259,19 @@ def test_series_interval_expression_step() -> None:
     )
     assert res["s"].dtype == pl.List(pl.Datetime("ms", "Europe/Amsterdam"))
     assert res["s"].list.len().item() == 3
+
+    # A date bound is local midnight, as with an INTERVAL literal step.
+    df = pl.DataFrame(
+        {"d": [date(2024, 3, 10)], "t": [datetime(2024, 3, 10, 3)]}
+    ).with_columns(pl.col("t").dt.replace_time_zone("America/New_York"))
+    res = pl.sql(
+        """
+        SELECT
+          generate_series(d, t, 1 * INTERVAL '1 hour') AS a,
+          generate_series(d, t, INTERVAL '1 hour') AS b
+        FROM df
+        """,
+        eager=True,
+    )
+    assert res["a"].to_list() == res["b"].to_list()
+    assert len(res["a"].item()) == 3

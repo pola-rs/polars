@@ -1,8 +1,8 @@
 use chrono::Timelike;
 use polars_core::chunked_array::ops::{SortMultipleOptions, SortOptions};
 use polars_core::prelude::{
-    AnyValue, DataType, ExplodeOptions, PolarsResult, QuantileFractionDtypes, QuantileMethod,
-    Scalar, Schema, TimeUnit, TimeZone, UnknownKind, datetime_to_timestamp_us,
+    AnyValue, DataType, ExplodeOptions, NonExistent, PolarsResult, QuantileFractionDtypes,
+    QuantileMethod, Scalar, Schema, TimeUnit, TimeZone, UnknownKind, datetime_to_timestamp_us,
     extract_non_null_quantiles, polars_bail, polars_ensure, polars_err,
 };
 use polars_core::utils::try_get_supertype;
@@ -1905,38 +1905,8 @@ impl SQLFunctionVisitor<'_> {
             // ----
             // Date functions
             // ----
-            DatePart => {
-                let schema = self.active_schema;
-                self.try_visit_binary(|part, e| {
-                let dtype = resolve_expr_dtype(&e, schema);
-                match part {
-                    Expr::Literal(p) if p.extract_str().is_some() => {
-                        let p = p.extract_str().unwrap();
-                        // note: 'DATE_PART' and 'EXTRACT' are minor syntactic
-                        // variations on otherwise identical functionality
-                        parse_extract_date_part(
-                            e,
-                            &DateTimeField::Custom(Ident {
-                                value: p.to_string(),
-                                quote_style: None,
-                                span: Span::empty(),
-                            }),
-                            dtype,
-                        )
-                    },
-                    _ => {
-                        polars_bail!(SQLSyntax: "invalid 'part' for EXTRACT/DATE_PART ({})", part);
-                    },
-                }
-            })
-            },
-            DatePartOf(field) => {
-                let schema = self.active_schema;
-                self.try_visit_unary(|e| {
-                    let dtype = resolve_expr_dtype(&e, schema);
-                    parse_extract_date_part(e, &field, dtype)
-                })
-            },
+            DatePart => self.visit_date_part(None),
+            DatePartOf(field) => self.visit_date_part(Some(field)),
             CurrentDate => {
                 let date = self.ctx.statement_time().date().to_epoch_days();
                 self.visit_nullary(|| lit(Scalar::new(DataType::Date, AnyValue::Date(date))))
@@ -3562,6 +3532,33 @@ impl SQLFunctionVisitor<'_> {
         }
     }
 
+    /// `DATE_PART('part', e)`, or a function for one part, as `HOUR(e)`.
+    fn visit_date_part(&mut self, field: Option<DateTimeField>) -> PolarsResult<Expr> {
+        let args = extract_args(self.func)?;
+        let (field, sql_expr) = match (field, args.as_slice()) {
+            (Some(field), [FunctionArgExpr::Expr(sql_expr)]) => (field, sql_expr),
+            (None, [FunctionArgExpr::Expr(part), FunctionArgExpr::Expr(sql_expr)]) => {
+                let part = self.parse_sql_arg(part)?;
+                let Some(value) = (match &part {
+                    Expr::Literal(p) => p.extract_str(),
+                    _ => None,
+                }) else {
+                    polars_bail!(SQLSyntax: "invalid 'part' for EXTRACT/DATE_PART ({})", part);
+                };
+                let field = DateTimeField::Custom(Ident {
+                    value: value.to_string(),
+                    quote_style: None,
+                    span: Span::empty(),
+                });
+                (field, sql_expr)
+            },
+            _ => return self.not_supported_error(),
+        };
+        let e = self.parse_sql_arg(sql_expr)?;
+        let dtype = self.arg_dtype(&e)?;
+        parse_extract_date_part(e, &field, dtype).and_then(|e| self.apply_window_spec(e))
+    }
+
     /// The dtype of `e`, with each subquery typed by its result.
     fn arg_dtype(&mut self, e: &Expr) -> PolarsResult<Option<DataType>> {
         let typed = self.ctx.with_typed_subqueries(e)?;
@@ -4589,19 +4586,44 @@ pub(crate) fn series_expr(
             let Some(DataType::Duration(_)) = step_dtype else {
                 return Ok(int_series(start, stop, step));
             };
+            let is_bound = |dtype: &Option<DataType>| {
+                matches!(
+                    dtype,
+                    Some(DataType::Date | DataType::Datetime(..) | DataType::Null)
+                )
+            };
+            polars_ensure!(
+                is_bound(&start_dtype) && is_bound(&stop_dtype),
+                SQLInterface: "{} with an INTERVAL step expects date or timestamp bounds", fname
+            );
             // A step computed from an INTERVAL is a fixed duration: step over the timestamps'
             // integer values.
-            let dtype = match (start_dtype, stop_dtype) {
+            let dtype = match (&start_dtype, &stop_dtype) {
                 (Some(dtype @ DataType::Datetime(..)), _)
-                | (_, Some(dtype @ DataType::Datetime(..))) => dtype,
+                | (_, Some(dtype @ DataType::Datetime(..))) => dtype.clone(),
                 _ => DataType::Datetime(TimeUnit::Microseconds, None),
             };
-            let DataType::Datetime(time_unit, _) = &dtype else {
+            let DataType::Datetime(time_unit, time_zone) = &dtype else {
                 unreachable!()
             };
+            // A date is local midnight in the time zone of the other bound.
+            let physical = |e: Expr, bound_dtype: Option<DataType>| {
+                match (bound_dtype, time_zone) {
+                    (Some(DataType::Date), Some(time_zone)) => e
+                        .cast(DataType::Datetime(*time_unit, None))
+                        .dt()
+                        .replace_time_zone(
+                            Some(time_zone.clone()),
+                            lit("raise"),
+                            NonExistent::Raise,
+                        ),
+                    _ => e.cast(dtype.clone()),
+                }
+                .to_physical()
+            };
             let series = int_series(
-                start.cast(dtype.clone()).to_physical(),
-                stop.cast(dtype.clone()).to_physical(),
+                physical(start, start_dtype),
+                physical(stop, stop_dtype),
                 step.cast(DataType::Duration(*time_unit)).to_physical(),
             );
             Ok(series.cast(DataType::List(Box::new(dtype))))

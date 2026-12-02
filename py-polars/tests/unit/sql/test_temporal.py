@@ -907,6 +907,64 @@ def test_extract_time_parts_from_date() -> None:
     )
     assert res.rows() == [(0, 0, 0, 0.0, 0, 0, 31), (None,) * 7]
 
+    res = pl.sql(
+        """
+        SELECT
+          DATE_PART('hour', (SELECT DATE '2024-01-01')) AS a,
+          HOUR((SELECT DATE '2024-01-01')) AS b,
+          EXTRACT(HOUR FROM (SELECT DATE '2024-01-01')) AS c,
+          EXTRACT(EPOCH FROM DATE '2500-01-01') AS e
+        """,
+        eager=True,
+    )
+    assert res.row(0) == (0, 0, 0, 16725225600.0)
+
+
+def test_signed_interval_keeps_calendar_days() -> None:
+    df = pl.DataFrame(
+        {"t": [datetime(2024, 3, 10, 12)]},
+        schema={"t": pl.Datetime("us", "America/New_York")},
+    )
+    res = df.sql(
+        """
+        SELECT
+          t + -INTERVAL '1 day' AS a,
+          t - INTERVAL '1 day' AS b,
+          t + INTERVAL '-1 day' AS c,
+          t - -(INTERVAL '1 day') AS d,
+          t + -INTERVAL '1 month' AS e
+        FROM self
+        """
+    )
+    day_before = df["t"].dt.offset_by("-1d").item()
+    assert res.row(0) == (
+        day_before,
+        day_before,
+        day_before,
+        df["t"].dt.offset_by("1d").item(),
+        df["t"].dt.offset_by("-1mo").item(),
+    )
+
+
+def test_date_plus_interval_with_time_gives_timestamp() -> None:
+    df = pl.DataFrame({"d": [date(2024, 1, 31)], "n": [1]})
+    res = df.sql(
+        """
+        SELECT
+          d + INTERVAL '2 hours' AS a,
+          d - INTERVAL '2 hours' AS b,
+          d + n * INTERVAL '1 month 2 hours' AS c,
+          d + INTERVAL '1 day' AS e
+        FROM self
+        """
+    )
+    assert res.row(0) == (
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 30, 22),
+        datetime(2024, 2, 29, 2),
+        date(2024, 2, 1),
+    )
+
 
 def test_typed_literal_invalid_date() -> None:
     with pytest.raises(SQLSyntaxError, match="invalid DATE literal '2023-02-30'"):
