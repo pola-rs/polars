@@ -286,8 +286,10 @@ def test_duration_from_i128_23050() -> None:
         ({"seconds": 1.0, "microseconds": -1.0}, "ms", 999),
         ({"nanoseconds": 4_413_651_200_609_999.5}, "us", 4_413_651_200_609),
         ({"nanoseconds": 71, "microseconds": 0.9289999999999999}, "us", 0),
-        # Add the float subtotal after truncating the exact integer subtotal.
-        ({"nanoseconds": 999, "microseconds": 0.9995}, "us", 0),
+        # Add the float subtotal to the exact integer subtotal, then truncate once.
+        ({"nanoseconds": 999, "microseconds": 0.9995}, "us", 1),
+        ({"nanoseconds": 500, "microseconds": -1.2}, "us", 0),
+        ({"seconds": 1, "nanoseconds": -1, "milliseconds": 0.5}, "ms", 1_000),
         ({"nanoseconds": 2**53 + 1, "seconds": 0.0}, "ns", 2**53 + 1),
         (
             {"nanoseconds": 2**53 + 1, "seconds": 0.5, "milliseconds": -500.0},
@@ -301,7 +303,30 @@ def test_duration_from_i128_23050() -> None:
         ),
         ({"days": 200_000, "hours": -4_800_000.0}, "ns", 0),
         ({"nanoseconds": -(9 * 10**18), "seconds": 1.8e10}, "ns", 9 * 10**18),
-        ({"nanoseconds": 2**53 + 1, "microseconds": 0.5}, "ns", 2**53 + 500),
+        # Add the float subtotal's integer part exactly, rounding only the fractions.
+        ({"nanoseconds": 2**53 + 1, "microseconds": 0.5}, "ns", 2**53 + 501),
+        ({"nanoseconds": 2**60 + 1, "seconds": 1e-9}, "ns", 2**60 + 2),
+        ({"nanoseconds": 2**60, "microseconds": -0.0005}, "ns", 2**60 - 1),
+        ({"nanoseconds": -(2**60), "microseconds": 0.0005}, "ns", -(2**60) + 1),
+        (
+            {"nanoseconds": 9_100_000_000_000_001_999, "microseconds": 1.5},
+            "us",
+            9_100_000_000_000_003,
+        ),
+        (
+            {"nanoseconds": 1_700_000_000_123_456_789, "seconds": 0.5},
+            "ns",
+            1_700_000_000_623_456_789,
+        ),
+        (
+            {"days": 200_000, "nanoseconds": 1, "hours": -4_800_000.5},
+            "us",
+            -1_799_999_999,
+        ),
+        # Near the Int64 limits.
+        ({"nanoseconds": -(2**63), "microseconds": -0.0005}, "ns", -(2**63)),
+        ({"nanoseconds": 2**63 - 2, "microseconds": 0.0015}, "ns", 2**63 - 1),
+        ({"nanoseconds": 2**63 - 2, "microseconds": 0.0025}, "ns", None),
         ({"days": 1, "seconds": float("nan")}, "ns", None),
         ({"milliseconds": float("inf")}, "ms", None),
         ({"milliseconds": float(2**63)}, "ms", None),
@@ -324,11 +349,12 @@ def test_duration_combines_components(
 
 
 def test_duration_broadcast_scalars() -> None:
-    df = pl.DataFrame({"h": [-4_800_000.0, -4_799_999.0, None]}).with_columns(
-        ns=pl.lit(1501), missing=pl.lit(None, dtype=pl.Int64)
-    )
+    df = pl.DataFrame(
+        {"h": [-4_800_000.0, -4_799_999.0, None], "i": [2, -25, 2**61]}
+    ).with_columns(ns=pl.lit(1501), missing=pl.lit(None, dtype=pl.Int64))
     result = df.select(
         wide=pl.duration(days=200_000, hours="h", time_unit="ns"),
+        int_col=pl.duration(days=1, hours="i"),
         scalar=pl.duration(nanoseconds="ns"),
         mixed=pl.duration(nanoseconds="ns", seconds=pl.col("h").first()),
         null_int=pl.duration(nanoseconds="missing", hours="h"),
@@ -338,6 +364,7 @@ def test_duration_broadcast_scalars() -> None:
     ).select(pl.all().to_physical())
     assert result.to_dict(as_series=False) == {
         "wide": [0, 3_600 * 10**9, None],
+        "int_col": [93_600 * 10**6, -3_600 * 10**6, None],
         "scalar": [1501] * 3,
         "mixed": [1501 - 4_800_000 * 10**9] * 3,
         "null_int": [None] * 3,

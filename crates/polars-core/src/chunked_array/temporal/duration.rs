@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 
 use chrono::Duration as ChronoDuration;
-use num_traits::ToPrimitive;
 use polars_arrow::array::{PrimitiveArray, Splitable};
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
@@ -107,8 +106,9 @@ const COMPONENT_NS: [i64; 8] = [
 ];
 
 /// The duration in `time_unit` of the (weeks, days, hours, minutes, seconds, milliseconds,
-/// microseconds, nanoseconds) inputs: integers summed exactly and truncated once, with floats
-/// then added (to float precision); null where the total does not fit.
+/// microseconds, nanoseconds) inputs: the exact integer sum plus the float sum (summed in float
+/// precision), truncated once; null where the total does not fit. Integer inputs must fit Int64
+/// (the type coercion and the literal fold both cast them to it).
 pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> {
     polars_ensure!(
         s.len() == 8 && s.iter().all(|c| c.dtype().is_integer() || c.dtype().is_float()),
@@ -156,7 +156,7 @@ pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> 
         });
     }
 
-    // Integers are summed exactly and truncated to `time_unit` before floats are added.
+    // Integers are summed exactly, then truncated to `time_unit` together with the floats.
     let total = match (ints.as_slice(), float_sum) {
         ([], Some(sum)) => sum.into_column(),
         ([], None) => Column::new_scalar(name.clone(), 0i64.into(), len),
@@ -175,7 +175,7 @@ pub fn impl_duration(s: &[Column], time_unit: TimeUnit) -> PolarsResult<Column> 
 }
 
 /// The exact sum of the integer `terms` in the finest unit that they need (so that rescaling
-/// them only multiplies), truncated to `time_unit` before adding `floats`; null where the final
+/// them only multiplies), plus `floats`, truncated once to `time_unit`; null where the final
 /// duration does not fit.
 fn integer_sum(
     terms: &[(&Column, i64)],
@@ -191,15 +191,12 @@ fn integer_sum(
             total_ns += c.get(0)?.extract::<i64>().unwrap() as i128 * component_ns as i128;
         }
         let q = total_ns / unit_ns as i128;
+        let r = (total_ns % unit_ns as i128) as i64;
         let Some(f) = floats else {
             let scalar = Scalar::new(DataType::Int64, i64::try_from(q).ok().into());
             return Ok(scalar.into_column(PlSmallStr::EMPTY));
         };
-        if q as f64 as i128 == q {
-            // (the non-strict cast nulls totals that do not fit, as `add_float` does)
-            return (f + q as f64).into_column().cast(&DataType::Int64);
-        }
-        let out: Int64Chunked = unary_elementwise(f, |value| add_float(q, value?));
+        let out: Int64Chunked = unary_elementwise(f, |value| add_float(q, r, unit_ns, value?));
         return Ok(out.into_column());
     }
 
@@ -225,8 +222,8 @@ fn integer_sum(
             ))
         })
         .collect::<PolarsResult<_>>()?;
-    // Sum chunk by chunk (so the overflow fallback only covers the chunks that need it), split at
-    // every input's chunk boundaries, so that slicing the inputs to them never copies
+    // Sum chunk by chunk (so only chunks with an overflowing row take the slower i128 path), split
+    // at every input's chunk boundaries, so that slicing the inputs to them never copies
     let mut bounds: Vec<usize> = cast_terms
         .iter()
         .map(|(c, _)| (c.len(), c.chunk_lengths()))
@@ -292,7 +289,8 @@ fn split_chunks<T: PolarsNumericType>(
         .collect()
 }
 
-/// Sum a contiguous span of integer input arrays, with a row-local i128 fallback.
+/// Sum a contiguous span of integer input arrays in i64 (in the finest unit), redoing the whole
+/// span row by row in i128 if the sum of a non-null row might not fit i64.
 fn integer_sum_chunk(
     arrays: &[(PrimitiveArray<i64>, i64)],
     len: usize,
@@ -329,13 +327,14 @@ fn integer_sum_chunk(
         if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
             // Most rows fit i64 even when a few wide rows require i128.
             let divide = |v: i128| match i64::try_from(v) {
-                Ok(v) => (v / k) as i128,
-                Err(_) => v / k as i128,
+                Ok(v) => ((v / k) as i128, v % k),
+                Err(_) => (v / k as i128, (v % k as i128) as i64),
             };
+            // (k == 1 gets its own copy, as skipping the division saves 5-20%)
             return Ok(if k == 1 {
-                exact_integer_sum(arrays, validity, len, floats, |v| v)
+                exact_integer_sum(arrays, validity, len, k, floats, |v| (v, 0))
             } else {
-                exact_integer_sum(arrays, validity, len, floats, divide)
+                exact_integer_sum(arrays, validity, len, k, floats, divide)
             });
         }
     }
@@ -348,20 +347,23 @@ fn finish_integer_sum(
     k: i64,
     floats: Option<&Float64Chunked>,
 ) -> PolarsResult<Column> {
-    let sum = if k == 1 {
-        sum
-    } else {
-        sum.wrapping_trunc_div_scalar(k)
+    let Some(floats) = floats else {
+        return Ok(if k == 1 {
+            sum
+        } else {
+            sum.wrapping_trunc_div_scalar(k)
+        });
     };
-    match floats {
-        Some(floats) => {
-            let sum = sum.as_materialized_series_maintain_scalar();
-            let out: Int64Chunked =
-                broadcast_binary_elementwise(sum.i64()?, floats, |v, f| add_float(v? as i128, f?));
-            Ok(out.into_column())
-        },
-        None => Ok(sum),
-    }
+    let sum = sum.as_materialized_series_maintain_scalar();
+    let out: Int64Chunked = if k == 1 {
+        broadcast_binary_elementwise(sum.i64()?, floats, |v, f| add_float(v? as i128, 0, 1, f?))
+    } else {
+        broadcast_binary_elementwise(sum.i64()?, floats, |v, f| {
+            let v = v?;
+            add_float((v / k) as i128, v % k, k, f?)
+        })
+    };
+    Ok(out.into_column())
 }
 
 /// [`integer_sum`] when it overflows i64: summed row by row in i128 (which cannot overflow,
@@ -371,8 +373,9 @@ fn exact_integer_sum(
     arrays: &[(PrimitiveArray<i64>, i64)],
     validity: Option<Bitmap>,
     len: usize,
+    k: i64,
     floats: Option<&Float64Chunked>,
-    truncate: impl Fn(i128) -> i128,
+    divide: impl Fn(i128) -> (i128, i64),
 ) -> Column {
     let sum = |i: usize| -> i128 {
         let value = |arr: &PrimitiveArray<i64>| arr.value(i.min(arr.len() - 1)) as i128;
@@ -385,22 +388,47 @@ fn exact_integer_sum(
             if !is_valid(i) {
                 return None;
             }
-            let v = truncate(sum(i));
+            let (q, r) = divide(sum(i));
             match &floats {
-                Some(f) => add_float(v, f.get(i.min(f.len() - 1))?),
-                None => i64::try_from(v).ok(),
+                Some(f) => add_float(q, r, k, f.get(i.min(f.len() - 1))?),
+                None => i64::try_from(q).ok(),
             }
         })
         .collect();
     out.into_column()
 }
 
+/// The integer quotient `q` (with remainder `r / k`) plus `f`, truncated towards zero. The integer
+/// parts are added exactly, so only the fractional parts are rounded (to float precision).
 #[inline]
-fn add_float(v: i128, f: f64) -> Option<i64> {
-    if f == 0.0 {
-        return i64::try_from(v).ok();
+fn add_float(q: i128, r: i64, k: i64, f: f64) -> Option<i64> {
+    // The total is `q + t + fl` plus `g - fl` in [0, 1), where only `g` (in (-2, 2)) is rounded
+    let t = f.trunc();
+    let g = (f - t) + r as f64 / k as f64;
+    let fl = g.floor();
+    // (i64 arithmetic is much faster, and almost always suffices)
+    if let Ok(q) = i64::try_from(q)
+        && t.abs() < i64::MAX as f64
+        && let Some(n) = q
+            .checked_add(t as i64)
+            .and_then(|n| n.checked_add(fl as i64))
+    {
+        // (truncating towards zero, a negative total with a fraction is one more than its floor)
+        return Some(n + (n < 0 && g != fl) as i64);
     }
-    (v as f64 + f).to_i64()
+    add_float_wide(q, t, g, fl)
+}
+
+/// [`add_float`] in i128, when i64 does not suffice.
+#[cold]
+fn add_float_wide(q: i128, t: f64, g: f64, fl: f64) -> Option<i64> {
+    // (|q| < 2^116, so no total fits if |t| >= 2^126, or if `t` is NaN or infinite)
+    if t.abs() < (1u128 << 126) as f64 {
+        let n = q + t as i128 + fl as i128;
+        i64::try_from(n + (n < 0 && g != fl) as i128).ok()
+    } else {
+        None
+    }
 }
 
 /// Add the (`scale`d) `values` (a single value is broadcast to `len`) into `sum`, returning
