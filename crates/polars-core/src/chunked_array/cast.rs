@@ -423,6 +423,9 @@ impl ChunkCast for BooleanChunked {
             DataType::Categorical(_, _) | DataType::Enum(_, _) => {
                 polars_bail!(InvalidOperation: "cannot cast Boolean to Categorical");
             },
+            dt if dt.is_temporal() => {
+                polars_bail!(InvalidOperation: "casting from Boolean to {dt:?} not supported")
+            },
             _ => cast_impl(self.name().clone(), &self.chunks, dtype, options),
         }
     }

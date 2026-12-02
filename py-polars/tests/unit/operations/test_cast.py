@@ -1260,6 +1260,10 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.Array(pl.UInt8, 1), pl.Binary),
         (pl.Binary, pl.Array(pl.UInt8, 1)),
         (pl.Boolean, pl.Struct({"a": pl.Enum(["a", "b"])})),
+        (pl.Boolean, pl.Date),
+        (pl.Boolean, pl.Datetime("us")),
+        (pl.Boolean, pl.Duration("us")),
+        (pl.Boolean, pl.Time),
         (pl.Extension("test.ext", pl.Int64), pl.Int64),
         (pl.Extension("test.ext", pl.Int64), pl.Boolean),
     ],
@@ -1291,7 +1295,6 @@ def test_cast_impossible_struct_field_without_values() -> None:
 @pytest.mark.parametrize(
     ("from_dtype", "to_dtype"),
     [
-        (pl.Boolean, pl.Date),
         (pl.Binary, pl.List(pl.UInt8)),
         (pl.List(pl.UInt8), pl.Binary),
         (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
@@ -1336,3 +1339,12 @@ def test_cast_to_single_field_struct_uses_logical_cast(strict: bool) -> None:
 
     with pytest.raises(InvalidOperationError, match="Categorical"):
         pl.Series([True]).cast(pl.Struct({"a": pl.Enum(["a", "b"])}), strict=strict)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date, pl.Datetime("us"), pl.Duration("us"), pl.Time]
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_boolean_to_temporal_raises(dtype: PolarsDataType, strict: bool) -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([True, None]).cast(dtype, strict=strict)

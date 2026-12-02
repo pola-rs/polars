@@ -620,8 +620,6 @@ impl DataType {
                 #[cfg(feature = "dtype-decimal")]
                 D::Decimal(_, _) => true,
                 D::String | D::Binary => true,
-                // Booleans cast to temporal types through their physical integer.
-                dt if self.is_bool() && dt.is_temporal() => return None,
                 D::Null => return None,
                 #[cfg(feature = "dtype-extension")]
                 D::Extension(_, _) => return None,
