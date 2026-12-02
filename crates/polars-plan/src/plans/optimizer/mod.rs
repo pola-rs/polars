@@ -111,6 +111,27 @@ pub struct ExecutionHooks {
     pub hive_join: HiveJoinFn,
 }
 
+/// A resolver can return a recursive query. The passes after the resolvers then need what the
+/// earlier ones got: the streaming engine mode, and the recursive handling of caches.
+fn refresh_recursive(
+    root: Node,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+    has_recursive: &mut bool,
+    opt_flags: &mut OptFlags,
+) {
+    if *has_recursive {
+        return;
+    }
+    let mut members = MemberCollector::new();
+    members.collect(root, ir_arena, expr_arena, false);
+    if members.has_recursive {
+        *has_recursive = true;
+        *opt_flags |= OptFlags::STREAMING;
+        *opt_flags &= !OptFlags::GPU;
+    }
+}
+
 #[recursive::recursive]
 pub fn optimize(
     mut root: Node,
@@ -158,7 +179,7 @@ pub fn optimize(
 
     // A recursive query runs on the streaming engine, and some optimizations depend on the
     // engine.
-    let has_recursive = get_or_init_members!().has_recursive;
+    let mut has_recursive = get_or_init_members!().has_recursive;
     if has_recursive {
         opt_flags |= OptFlags::STREAMING;
         opt_flags &= !OptFlags::GPU;
@@ -290,6 +311,13 @@ pub fn optimize(
                 hooks,
                 Some(&early),
             )?;
+            refresh_recursive(
+                root,
+                ir_arena,
+                expr_arena,
+                &mut has_recursive,
+                &mut opt_flags,
+            );
         }
     }
 
@@ -458,17 +486,14 @@ pub fn optimize(
 
     call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks, None)?;
 
-    // A resolver can return a recursive query. The late passes then need what the early ones
-    // got: the streaming engine mode, and the recursive handling of caches.
-    let mut has_recursive = has_recursive;
-    if has_dsl_resolvers && !has_recursive {
-        let mut members = MemberCollector::new();
-        members.collect(root, ir_arena, expr_arena, false);
-        if members.has_recursive {
-            has_recursive = true;
-            opt_flags |= OptFlags::STREAMING;
-            opt_flags &= !OptFlags::GPU;
-        }
+    if has_dsl_resolvers {
+        refresh_recursive(
+            root,
+            ir_arena,
+            expr_arena,
+            &mut has_recursive,
+            &mut opt_flags,
+        );
     }
 
     // Resolver scans are available only now. Attach filters solely to joins
