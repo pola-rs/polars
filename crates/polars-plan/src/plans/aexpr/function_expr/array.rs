@@ -1,8 +1,10 @@
 #[cfg(feature = "array_to_struct")]
 use polars_buffer::Buffer;
 use polars_core::utils::try_get_supertype;
+use polars_utils::format_list;
 use polars_utils::slice_enum::Slice;
 
+use super::schema::concat_inner_supertype;
 use super::*;
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
@@ -267,31 +269,16 @@ fn concat_arr_output_dtype(
         .collect();
 
     let is_dyn = |dt: &DataType| matches!(dt, DataType::Unknown(kind) if *kind != UnknownKind::Any);
-    // Dynamic literals take the supertype with the other inputs, which must share one inner dtype.
     let &(first_name, first_dtype, first_inner_dtype, _) = inputs
         .iter()
         .find(|(_, _, inner_dtype, _)| !is_dyn(inner_dtype))
         .unwrap_or(&inputs[0]);
 
-    let mut out_inner_dtype = first_inner_dtype.clone();
     let mut out_width = 0;
-
     for &(col_name, dtype, inner_dtype, width) in &inputs {
         out_width += width;
 
-        let compatible = if is_dyn(inner_dtype) {
-            match try_get_supertype(&out_inner_dtype, inner_dtype) {
-                Ok(DataType::Unknown(UnknownKind::Any)) | Err(_) => false,
-                Ok(st) => {
-                    out_inner_dtype = st;
-                    true
-                },
-            }
-        } else {
-            inner_dtype == first_inner_dtype
-        };
-
-        if !compatible {
+        if !is_dyn(inner_dtype) && inner_dtype != first_inner_dtype {
             polars_bail!(
                 SchemaMismatch:
                 "concat_arr dtype mismatch: expected {} or array[{}] dtype to match dtype of first \
@@ -300,6 +287,22 @@ fn concat_arr_output_dtype(
             )
         }
     }
+
+    // Dynamic literals widen the inner dtype as they do in `concat_list`.
+    let out_inner_dtype = concat_inner_supertype(inputs.iter().map(|(_, _, inner, _)| *inner))
+        .ok()
+        .filter(|dt| {
+            !matches!(dt, DataType::Unknown(UnknownKind::Any))
+                || matches!(first_inner_dtype, DataType::Unknown(UnknownKind::Any))
+        })
+        .ok_or_else(|| {
+            let dtypes: Vec<_> = inputs.iter().map(|(_, dtype, _, _)| *dtype).collect();
+            polars_err!(
+                SchemaMismatch:
+                "concat_arr dtype mismatch: failed to determine supertype of {}",
+                format_list!(&dtypes),
+            )
+        })?;
 
     Ok(DataType::Array(Box::new(out_inner_dtype), out_width))
 }

@@ -289,3 +289,28 @@ def test_concat_arr_dyn_literal_mismatched_columns() -> None:
     )
     with pytest.raises(SchemaError, match="concat_arr dtype mismatch"):
         lf.select(pl.concat_arr("x", "y", pl.lit(700))).collect()
+
+
+@pytest.mark.parametrize(
+    ("args", "inner_dtype"),
+    [
+        (("x", 700, -1), pl.Int32),
+        (("x", -1, 700), pl.Int16),
+        ((700, -1, "x"), pl.Int16),
+        ((700, "x", -1), pl.Int32),
+        (("x", 1.5, 700), pl.Float64),
+    ],
+)
+def test_concat_arr_dyn_literal_order_matches_concat_list(
+    args: tuple[Any, ...], inner_dtype: pl.DataType
+) -> None:
+    lf = pl.LazyFrame({"x": pl.Series([1], dtype=pl.UInt8)})
+    exprs = [pl.col(a) if isinstance(a, str) else pl.lit(a) for a in args]
+    q = lf.select(l=pl.concat_list(exprs), a=pl.concat_arr(exprs))
+    values = [1 if isinstance(a, str) else a for a in args]
+    expected = pl.DataFrame(
+        {"l": [values], "a": [values]},
+        schema={"l": pl.List(inner_dtype), "a": pl.Array(inner_dtype, len(args))},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)

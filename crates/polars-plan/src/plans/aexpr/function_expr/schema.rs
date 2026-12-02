@@ -922,25 +922,11 @@ impl<'a> FieldsMapper<'a> {
     /// Map the dtypes to the "supertype" of a list of lists.
     pub fn map_to_list_supertype(&self) -> PolarsResult<Field> {
         self.try_map_dtypes(|dts| {
-            let mut super_type_inner = None;
-
-            for dt in dts {
-                match dt {
-                    DataType::List(inner) => match super_type_inner {
-                        None => super_type_inner = Some(*inner.clone()),
-                        Some(st_inner) => {
-                            super_type_inner = Some(try_get_supertype(&st_inner, inner)?)
-                        },
-                    },
-                    dt => match super_type_inner {
-                        None => super_type_inner = Some((*dt).clone()),
-                        Some(st_inner) => {
-                            super_type_inner = Some(try_get_supertype(&st_inner, dt)?)
-                        },
-                    },
-                }
-            }
-            Ok(DataType::List(Box::new(super_type_inner.unwrap())))
+            let inner = concat_inner_supertype(dts.iter().map(|dt| match dt {
+                DataType::List(inner) => inner.as_ref(),
+                dt => dt,
+            }))?;
+            Ok(DataType::List(Box::new(inner)))
         })
     }
 
@@ -1071,6 +1057,14 @@ impl<'a> FieldsMapper<'a> {
 
         Ok(self)
     }
+}
+
+/// Supertype of the elements combined by `concat_list` and `concat_arr`, folded left to right.
+pub(super) fn concat_inner_supertype<'a>(
+    mut inner_dtypes: impl Iterator<Item = &'a DataType>,
+) -> PolarsResult<DataType> {
+    let first = inner_dtypes.next().unwrap().clone();
+    inner_dtypes.try_fold(first, |st, dt| try_get_supertype(&st, dt))
 }
 
 pub(crate) fn args_to_supertype<D: AsRef<DataType>>(dtypes: &[D]) -> PolarsResult<DataType> {
