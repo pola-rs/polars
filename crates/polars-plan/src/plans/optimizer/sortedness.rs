@@ -282,6 +282,12 @@ impl ColOrder {
         }
     }
 
+    /// Mark this order as inferred.
+    pub fn inferred(mut self) -> Self {
+        self.stated = false;
+        self
+    }
+
     fn with_stated(mut self, stated: bool) -> Self {
         self.stated = stated;
         self
