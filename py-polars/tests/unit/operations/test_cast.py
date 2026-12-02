@@ -1255,6 +1255,8 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Int64),
+        (pl.Struct({"a": pl.Int64}), pl.Int64),
+        (pl.Struct({"a": pl.Boolean}), pl.Boolean),
         (pl.List(pl.Int64), pl.Binary),
         (pl.Binary, pl.List(pl.String)),
         (pl.Array(pl.UInt8, 1), pl.Binary),
@@ -1348,3 +1350,9 @@ def test_cast_to_single_field_struct_uses_logical_cast(strict: bool) -> None:
 def test_cast_boolean_to_temporal_raises(dtype: PolarsDataType, strict: bool) -> None:
     with pytest.raises(InvalidOperationError, match="not supported"):
         pl.Series([True, None]).cast(dtype, strict=strict)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_struct_to_non_struct_raises(strict: bool) -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([{"a": 1, "b": 2}]).cast(pl.Int64, strict=strict)

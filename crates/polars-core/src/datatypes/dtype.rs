@@ -587,14 +587,10 @@ impl DataType {
                 }
                 true
             },
-            // Every field is cast to `to`, except when formatting the struct as a string.
+            // A struct only casts to a struct, or to a string by formatting it.
             #[cfg(feature = "dtype-struct")]
-            (D::Struct(fields), to) => {
-                if to.is_string()
-                    || fields
-                        .iter()
-                        .all(|f| f.dtype.can_cast_to(to) != Some(false))
-                {
+            (D::Struct(_), to) => {
+                if to.is_string() {
                     return None;
                 }
                 false

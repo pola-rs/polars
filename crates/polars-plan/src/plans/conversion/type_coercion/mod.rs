@@ -559,10 +559,8 @@ impl OptimizationRule for TypeCoercionRule {
                 }
 
                 // If input cannot be cast to boolean, raise a error.
-                // A struct cast to a boolean casts its fields instead.
                 polars_ensure!(
-                    !in_dtype.is_struct()
-                        && in_dtype.can_cast_to(&DataType::Boolean) != Some(false),
+                    in_dtype.can_cast_to(&DataType::Boolean) != Some(false),
                     InvalidOperation: "expected boolean input for '{}()' (got {})",
                     function,
                     in_dtype

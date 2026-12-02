@@ -15,7 +15,6 @@ import pytest
 import polars as pl
 import polars.selectors as cs
 from polars.exceptions import (
-    ComputeError,
     DuplicateError,
     InvalidOperationError,
     SchemaError,
@@ -1224,6 +1223,30 @@ def test_struct_arithmetic_rejects_non_numeric_fields(
 
 
 @pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("s") == 1,
+        pl.col("s") > 1,
+        pl.col("s").fill_null(0),
+        pl.when(pl.col("s").is_null()).then(1).otherwise(pl.col("s")),
+    ],
+)
+def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
+    q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None]}).select(expr)
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        q.collect_schema()
+
+
+def test_struct_series_truediv() -> None:
+    s = pl.Series("s", [{"x": 1, "y": 2}, None])
+    expected = pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
+    assert_series_equal(s / 2, expected)
+    assert_series_equal(
+        s / pl.Series([2, 4]), pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
+    )
+
+
+@pytest.mark.parametrize(
     ("dtype", "value", "rhs", "op", "reverse", "expected_dtype", "result"),
     [
         (pl.Int8, 4, 1, operator.add, False, pl.Int8, 5),
@@ -2398,12 +2421,13 @@ def test_join_struct_error_lazy_26276() -> None:
         lhs.join(rhs, on="x").collect()
 
 
-def test_from_dicts_mixed_struct_schema_raises_not_panics_27170() -> None:
+def test_from_dicts_mixed_struct_schema_does_not_panic_27170() -> None:
     records = [{"id": f"id_{i}", "vals": [{"value": i}]} for i in range(200)]
     records += [{"id": f"bad_{i}", "vals": [{"value": {"key": i}}]} for i in range(5)]
 
-    with pytest.raises(ComputeError):
-        pl.DataFrame(records)
+    df = pl.DataFrame(records)
+    assert df.schema["vals"] == pl.List(pl.Struct({"value": pl.Int64}))
+    assert df["vals"].tail(5).to_list() == [None] * 5
 
 
 def test_with_fields_optimize_expr_fused_multiply_add_27233() -> None:
