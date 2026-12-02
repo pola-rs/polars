@@ -1185,3 +1185,8 @@ def test_when_then_fallible_arm_in_group_keeps_shape(engine: EngineType) -> None
     expr = pl.when(pl.col("x").sum() > 0).then(7).otherwise(pl.col("s").cast(pl.Int64))
     out = lf.group_by("g").agg(expr.sum()).collect(engine=engine)
     assert out.rows() == [(1, 14)]
+
+    lf = pl.LazyFrame({"m": [], "s": []}, schema={"m": pl.Boolean, "s": pl.String})
+    expr = pl.when("m").then(pl.col("s").cast(pl.Int64)).otherwise(pl.int_range(0, 3))
+    with pytest.raises(ShapeError):
+        lf.select(expr).collect(engine=engine)

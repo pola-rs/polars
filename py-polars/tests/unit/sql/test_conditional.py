@@ -277,6 +277,10 @@ def test_error_function(engine: EngineType) -> None:
     )
     assert res.rows() == [(1, 1, 2), (2, 1, 1)]
     res = run(
+        "SELECT CASE WHEN COUNT(*) > 0 THEN 42 ELSE ERROR('x') + MAX(a) END AS c FROM self"
+    )
+    assert res.rows() == [(42,)]
+    res = run(
         "SELECT CASE WHEN a > 0 THEN a ELSE ERROR('x') END AS c FROM self WHERE FALSE"
     )
     assert res.schema == {"c": pl.Int64}

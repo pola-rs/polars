@@ -1842,7 +1842,17 @@ impl SQLFunctionVisitor<'_> {
             Erf => self.visit_unary(Expr::erf),
             Erfc => self.visit_unary(Expr::erfc),
             Exp => self.visit_unary(Expr::exp),
-            Factorial => self.visit_unary(factorial),
+            Factorial => self.try_visit_unary_typed(|n, dtype| match dtype {
+                Some(dtype)
+                    if !(dtype.is_primitive_numeric()
+                        || dtype.is_decimal()
+                        || dtype.is_null()
+                        || matches!(dtype, DataType::Unknown(_))) =>
+                {
+                    polars_bail!(SQLInterface: "FACTORIAL expects a number, got {}", dtype)
+                },
+                _ => Ok(factorial(n)),
+            }),
             Floor => self.visit_unary(Expr::floor),
             Ln => self.visit_unary(|e| log_with_base(e, std::f64::consts::E)),
             Log => match extract_args(function)?.len() {
@@ -1986,7 +1996,10 @@ impl SQLFunctionVisitor<'_> {
             LastDay => self.try_visit_unary_typed(|e, dtype| {
                 let date = match dtype {
                     Some(DataType::String | DataType::Unknown(UnknownKind::Str)) => {
-                        e.strict_cast(DataType::Date)
+                        e.str().to_date(StrptimeOptions::default())
+                    },
+                    Some(DataType::Null | DataType::Unknown(UnknownKind::Any)) => {
+                        e.cast(DataType::Date)
                     },
                     _ => e.dt().date(),
                 };
@@ -4380,13 +4393,13 @@ fn factorial(n: Expr) -> Expr {
             value
         })
         .collect();
-    let int = n.clone().strict_cast(DataType::Int64);
-    when(int.clone().neq(n))
-        .then(lit("factorial is only defined for integers").raise_error())
-        .when(int.clone().lt(lit(0)))
+    let int = n.clone().cast(DataType::Int64);
+    when(n.clone().lt(lit(0)))
         .then(lit("factorial of a negative number is undefined").raise_error())
-        .when(int.clone().gt(lit(33)))
+        .when(n.clone().gt(lit(33)))
         .then(lit("factorial is out of range for numbers above 33").raise_error())
+        .when(int.clone().neq(n))
+        .then(lit("factorial is only defined for integers").raise_error())
         .otherwise(int.replace_strict(
             lit(Series::new(
                 PlSmallStr::EMPTY,

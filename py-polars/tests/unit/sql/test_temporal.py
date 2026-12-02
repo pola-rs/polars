@@ -1859,6 +1859,9 @@ def test_last_day() -> None:
     )
     assert df.sql("SELECT LAST_DAY(ts) AS d FROM self").item() == date(2024, 2, 29)
     assert df.select(pl.sql_expr("LAST_DAY(ts)")).item() == date(2024, 2, 29)
+    res = pl.sql("SELECT LAST_DAY(NULL) AS n, LAST_DAY('2024-02-01') AS s", eager=True)
+    assert res.schema == {"n": pl.Date, "s": pl.Date}
+    assert res.row(0) == (None, date(2024, 2, 29))
 
 
 def test_timezone_function() -> None:

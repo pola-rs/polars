@@ -721,8 +721,8 @@ pub fn as_list(s: &mut [Column]) -> PolarsResult<Column> {
 }
 
 pub(super) fn raise_error(s: &Column) -> PolarsResult<Column> {
-    if let Some(msg) = s.str()?.iter().flatten().next() {
-        polars_bail!(ComputeError: "{msg}");
+    if let Some(idx) = s.first_non_null() {
+        polars_bail!(ComputeError: "{}", s.str()?.get(idx).unwrap());
     }
     Ok(Column::full_null(
         s.name().clone(),

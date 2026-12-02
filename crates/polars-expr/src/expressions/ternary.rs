@@ -7,6 +7,15 @@ use recursive::recursive;
 use super::*;
 use crate::expressions::{AggregationContext, PhysicalExpr};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArmHeight {
+    /// A scalar that doesn't depend on the input, which can be replaced by a null.
+    Constant,
+    /// A single value.
+    Scalar,
+    Unknown,
+}
+
 pub struct TernaryExpr {
     predicate: Arc<dyn PhysicalExpr>,
     truthy: Arc<dyn PhysicalExpr>,
@@ -26,10 +35,9 @@ pub struct TernaryExpr {
     // Evaluate on the rows rather than per group, so that a fallible arm only
     // sees the rows it selects.
     flat_on_groups: bool,
-    // Whether an arm is a scalar that doesn't depend on the input, so that its
-    // height is known and it can be replaced without evaluating it.
-    truthy_is_constant: bool,
-    falsy_is_constant: bool,
+    // What is known about the height of an arm without evaluating it.
+    truthy_height: ArmHeight,
+    falsy_height: ArmHeight,
     // The dtype of this expression, which is the supertype of the arms and thus
     // can differ from the dtype of an individual arm.
     output_dtype: Option<DataType>,
@@ -48,8 +56,8 @@ impl TernaryExpr {
         falsy_filter_columns: Vec<PlSmallStr>,
         always_filter: bool,
         flat_on_groups: bool,
-        truthy_is_constant: bool,
-        falsy_is_constant: bool,
+        truthy_height: ArmHeight,
+        falsy_height: ArmHeight,
         output_dtype: Option<DataType>,
     ) -> Self {
         Self {
@@ -63,8 +71,8 @@ impl TernaryExpr {
             falsy_filter_columns,
             always_filter,
             flat_on_groups,
-            truthy_is_constant,
-            falsy_is_constant,
+            truthy_height,
+            falsy_height,
             output_dtype,
         }
     }
@@ -134,18 +142,25 @@ impl PhysicalExpr for TernaryExpr {
         state.remove_cache_window_flag();
         let mask_series = self.predicate.evaluate(df, &state)?;
         let mask = mask_series.bool()?;
-        if mask.is_empty()
-            && df.height() == 0
-            && self.always_filter
-            && let Some(dtype) = &self.output_dtype
-        {
-            let name = self.falsy.to_field(df.schema())?.name;
-            return Ok(Column::new_empty(name, dtype));
-        }
 
         // Nulls count as false.
         let true_count = mask.num_trues();
         let false_count = mask.len() - true_count;
+
+        // An empty mask selects no row of either arm, so a constant arm, which
+        // may raise, is not evaluated.
+        let empty_mask = mask.is_empty() && self.always_filter;
+        if empty_mask
+            && self.truthy_height == ArmHeight::Constant
+            && self.falsy_height == ArmHeight::Constant
+        {
+            let field = self.falsy.to_field(df.schema())?;
+            let dtype = match &self.output_dtype {
+                Some(dtype) => dtype.clone(),
+                None => field.dtype.materialize_unknown(true)?,
+            };
+            return Ok(Column::new_empty(field.name, &dtype));
+        }
 
         // An arm that selects some but not all rows is evaluated on only those
         // rows if it selects at most a quarter of them or `always_filter` is set,
@@ -203,12 +218,12 @@ impl PhysicalExpr for TernaryExpr {
             |names: &[PlSmallStr]| broadcast_len(names.iter().map(|n| df.column(n).unwrap()));
 
         let (truthy, falsy);
-        if true_count == 0 {
+        if true_count == 0 && !(empty_mask && self.falsy_height == ArmHeight::Constant) {
             falsy = op_falsy()?;
             match (mask.len(), falsy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(falsy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(falsy),
-                (1, 1) if self.truthy_is_constant => return self.cast_arm(falsy),
+                (1, 1) if self.truthy_height != ArmHeight::Unknown => return self.cast_arm(falsy),
                 (1, 1) if !self.truthy_filter_columns.is_empty() => {
                     let height = arm_height(&self.truthy_filter_columns)?;
                     return self.cast_arm(falsy.new_from_index(0, height));
@@ -225,7 +240,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), truthy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(truthy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(truthy),
-                (1, 1) if self.falsy_is_constant => return self.cast_arm(truthy),
+                (1, 1) if self.falsy_height != ArmHeight::Unknown => return self.cast_arm(truthy),
                 (1, 1) if !self.falsy_filter_columns.is_empty() => {
                     let height = arm_height(&self.falsy_filter_columns)?;
                     return self.cast_arm(truthy.new_from_index(0, height));
@@ -279,7 +294,10 @@ impl PhysicalExpr for TernaryExpr {
         use AggState::*;
 
         let (mut ac_mask, mut ac_truthy, mut ac_falsy);
-        if self.always_filter && (self.truthy_is_constant || self.falsy_is_constant) {
+        if self.always_filter
+            && (self.truthy_height == ArmHeight::Constant
+                || self.falsy_height == ArmHeight::Constant)
+        {
             // A constant arm that no row selects is replaced by a null, as it may raise.
             ac_mask = op_mask()?;
             let (true_count, len) = {
@@ -294,12 +312,12 @@ impl PhysicalExpr for TernaryExpr {
                     Cow::Borrowed(groups),
                 ))
             };
-            ac_truthy = if self.truthy_is_constant && true_count == 0 {
+            ac_truthy = if self.truthy_height == ArmHeight::Constant && true_count == 0 {
                 null_arm(self.truthy.as_ref())?
             } else {
                 op_truthy()?
             };
-            ac_falsy = if self.falsy_is_constant && true_count == len {
+            ac_falsy = if self.falsy_height == ArmHeight::Constant && true_count == len {
                 null_arm(self.falsy.as_ref())?
             } else {
                 op_falsy()?

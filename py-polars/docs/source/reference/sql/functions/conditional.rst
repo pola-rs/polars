@@ -132,7 +132,9 @@ ERROR
 Raises an error with the given message for the rows that evaluate it; a NULL message
 gives NULL. Its type is that of the other branches. In a ``CASE`` branch, only the rows
 that take the branch evaluate it, except that a message computed with a window function
-or from a lambda's element is computed for all rows.
+or from a lambda's element is computed for all rows. With the in-memory engine, a
+``CASE`` on aggregates in a ``GROUP BY`` may also evaluate it for groups that an
+earlier branch took.
 
 **Example:**
 

@@ -516,6 +516,15 @@ fn create_physical_expr_inner(
                     Vec::new()
                 }
             };
+            let arm_height = |arm: Node| {
+                if is_input_independent_scalar_rec(arm, expr_arena) {
+                    ArmHeight::Constant
+                } else if is_scalar_ae(arm, expr_arena) {
+                    ArmHeight::Scalar
+                } else {
+                    ArmHeight::Unknown
+                }
+            };
             let truthy_filter_columns = filter_columns(truthy);
             let falsy_filter_columns = filter_columns(falsy);
             // The condition guards against errors in the rows it doesn't select.
@@ -545,8 +554,8 @@ fn create_physical_expr_inner(
                 falsy_filter_columns,
                 always_filter,
                 always_filter && is_elementwise_rec(expression, expr_arena),
-                is_input_independent_scalar_rec(truthy, expr_arena),
-                is_input_independent_scalar_rec(falsy, expr_arena),
+                arm_height(truthy),
+                arm_height(falsy),
                 output_dtype,
             )))
         },

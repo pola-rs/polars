@@ -1241,9 +1241,11 @@ def test_factorial() -> None:
         engines=["in-memory", "streaming"],
     )
     with pytest.raises(ComputeError, match="only defined for integers"):
-        pl.sql("SELECT FACTORIAL(33.9)", eager=True)
+        pl.sql("SELECT FACTORIAL(2.5)", eager=True)
     with pytest.raises(ComputeError, match="only defined for integers"):
-        pl.DataFrame({"f": [33.9]}).select(pl.sql_expr("FACTORIAL(f)"))
+        pl.DataFrame({"f": [2.5]}).select(pl.sql_expr("FACTORIAL(f)"))
+    with pytest.raises(SQLInterfaceError, match="FACTORIAL expects a number"):
+        pl.sql("SELECT FACTORIAL(DATE '1970-01-03')", eager=True)
     for n, msg in [(-1, "factorial of a negative number"), (34, "above 33")]:
         for engine in ("in-memory", "streaming"):
             with pytest.raises(ComputeError, match=msg):
