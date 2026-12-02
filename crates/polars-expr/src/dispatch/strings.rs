@@ -332,7 +332,7 @@ pub(super) fn pad_start(s: &[Column], fill_char: char) -> PolarsResult<Column> {
     );
     let length = length.as_materialized_series().u64()?;
     let ca = s1.str()?;
-    Ok(ca.pad_start(length, fill_char).into_column())
+    Ok(ca.pad_start(length, fill_char)?.into_column())
 }
 
 #[cfg(feature = "string_pad")]
@@ -345,7 +345,7 @@ pub(super) fn pad_end(s: &[Column], fill_char: char) -> PolarsResult<Column> {
     );
     let length = length.as_materialized_series().u64()?;
     let ca = s1.str()?;
-    Ok(ca.pad_end(length, fill_char).into_column())
+    Ok(ca.pad_end(length, fill_char)?.into_column())
 }
 
 #[cfg(feature = "string_pad")]
@@ -358,7 +358,7 @@ pub(super) fn zfill(s: &[Column]) -> PolarsResult<Column> {
     );
     let length = length.as_materialized_series().u64()?;
     let ca = s1.str()?;
-    Ok(ca.zfill(length).into_column())
+    Ok(ca.zfill(length)?.into_column())
 }
 
 pub(super) fn strip_chars(s: &[Column]) -> PolarsResult<Column> {

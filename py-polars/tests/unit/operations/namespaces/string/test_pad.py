@@ -3,8 +3,8 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
-from polars.exceptions import ShapeError
-from polars.testing import assert_frame_equal
+from polars.exceptions import InvalidOperationError, ShapeError
+from polars.testing import assert_frame_equal, assert_series_equal
 
 
 def test_str_pad_start() -> None:
@@ -178,3 +178,77 @@ def test_str_zfill_unicode_not_respected() -> None:
 
     expected = pl.LazyFrame({"a": ["00Café", "000345", "0000東京", None]})
     assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("value", ["", "1", "-1", "+1", "é", "-é"])
+@pytest.mark.parametrize("width", [65536, 65537, 65538])
+def test_str_zfill_large_width(value: str, width: int) -> None:
+    result = pl.Series("s", [value]).str.zfill(width)
+    assert result.item() == value.zfill(width)
+
+
+@pytest.mark.parametrize("method", ["zfill", "pad_start", "pad_end"])
+@pytest.mark.parametrize("width", [2**32, 2**32 + 1, 2**63, 2**64 - 1])
+def test_str_pad_exceeds_maximum_length(method: str, width: int) -> None:
+    with pytest.raises(InvalidOperationError, match="maximum string length"):
+        getattr(pl.Series(["a"]).str, method)(width)
+
+
+@pytest.mark.parametrize("method", ["zfill", "pad_start", "pad_end"])
+@pytest.mark.parametrize("value", ["é", "東京", "🦀"])
+def test_str_pad_exceeds_maximum_byte_length(method: str, value: str) -> None:
+    with pytest.raises(InvalidOperationError, match="maximum string length"):
+        getattr(pl.Series([value]).str, method)(2**32 - 1)
+
+
+@pytest.mark.parametrize("method", ["pad_start", "pad_end"])
+@pytest.mark.parametrize("value", ["a", "é"])
+@pytest.mark.parametrize("fill_char", ["é", "日", "🦀"])
+def test_str_pad_multibyte_fill_exceeds_maximum_length(
+    method: str, value: str, fill_char: str
+) -> None:
+    max_padding = ((2**32 - 1) - len(value.encode())) // len(fill_char.encode())
+    width = len(value) + max_padding + 1
+    with pytest.raises(InvalidOperationError, match="maximum string length"):
+        getattr(pl.Series([value]).str, method)(width, fill_char)
+
+
+@pytest.mark.parametrize("method", ["zfill", "pad_start", "pad_end"])
+def test_str_pad_null_and_empty_with_large_width(method: str) -> None:
+    values = pl.Series("s", ["a", None, "é"])
+    widths = pl.Series("width", [None, 2**64 - 1, None], dtype=pl.UInt64)
+    assert getattr(values.str, method)(widths).to_list() == [None, None, None]
+    assert getattr(pl.Series([None], dtype=pl.String).str, method)(
+        2**64 - 1
+    ).to_list() == [None]
+    assert getattr(pl.Series([], dtype=pl.String).str, method)(2**64 - 1).is_empty()
+
+
+@pytest.mark.parametrize("method", ["zfill", "pad_start", "pad_end"])
+def test_str_pad_large_width_in_length_column(method: str) -> None:
+    values = pl.Series("s", ["a", "b"])
+    widths = pl.Series("width", [3, 2**64 - 1], dtype=pl.UInt64)
+    with pytest.raises(InvalidOperationError, match="maximum string length"):
+        getattr(values.str, method)(widths)
+
+
+@pytest.mark.parametrize(
+    ("method", "python_method"),
+    [("zfill", "zfill"), ("pad_start", "rjust"), ("pad_end", "ljust")],
+)
+def test_str_pad_chunked_lengths(method: str, python_method: str) -> None:
+    values = pl.Series("s", ["1", None, "-é", "+1", "", None])
+    widths = pl.Series("width", [2, None, 7, 0, 5, 9], dtype=pl.UInt64)
+    values = pl.concat([values[:2], values[2:]], rechunk=False)
+    widths = pl.concat([widths[:3], widths[3:]], rechunk=False)
+    expected = pl.Series(
+        "s",
+        [
+            getattr(value, python_method)(width)
+            if value is not None and width is not None
+            else None
+            for value, width in zip(values, widths, strict=True)
+        ],
+    )
+    result = getattr(values.str, method)(widths)
+    assert_series_equal(result, expected)
