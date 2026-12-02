@@ -883,6 +883,19 @@ def test_interval_with_months_times_column() -> None:
         "h": [date(2025, 1, 31), date(2025, 2, 28), date(2025, 3, 1)],
     }
 
+    # The left operand names the result.
+    res = df.sql(
+        """
+        SELECT
+          n * INTERVAL '1 hour' + ts,
+          n * INTERVAL '1 month' + d,
+          INTERVAL '1 month' * n + d,
+          INTERVAL '2 hours' + d
+        FROM self
+        """
+    )
+    assert res.columns == ["n", "n:1", "literal", "literal:1"]
+
     with pytest.raises(
         SQLInterfaceError,
         match="an INTERVAL with years, quarters or months can only be multiplied by an integer",
@@ -965,6 +978,11 @@ def test_duration_plus_interval() -> None:
     )
     with pytest.raises(SQLSyntaxError, match="fixed-duration interval"):
         df.sql("SELECT x + INTERVAL '1 month' FROM self")
+    assert df.select(pl.sql_expr("x + (INTERVAL '1 hour')")).item() == timedelta(
+        days=2, hours=1
+    )
+    res = pl.sql("SELECT (INTERVAL '2 hours') / (INTERVAL '1 hour') AS r", eager=True)
+    assert res.item() == 2.0
 
 
 def test_signed_interval_comparison() -> None:

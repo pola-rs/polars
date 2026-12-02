@@ -292,3 +292,5 @@ def test_series_interval_expression_step() -> None:
     df = pl.DataFrame({"d": [date(2024, 1, 1)]})
     res = df.select(pl.sql_expr("generate_series(d, d, 1 * INTERVAL '1 day')"))
     assert res["d"].to_list() == [[datetime(2024, 1, 1)]]
+    res = df.select(pl.sql_expr("generate_series(d, d, CAST(NULL AS INTERVAL))"))
+    assert res["d"].to_list() == [None]

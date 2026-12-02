@@ -1486,7 +1486,9 @@ impl SQLExprVisitor<'_> {
         op: &SQLBinaryOperator,
         right: &SQLExpr,
     ) -> PolarsResult<Option<Expr>> {
-        fn scaled_interval(e: &SQLExpr) -> Option<(&SQLExpr, &Interval, bool)> {
+        /// `n * INTERVAL '...'`: the factor, the interval, whether its signs negate it, and
+        /// whether the factor is the left operand.
+        fn scaled_interval(e: &SQLExpr) -> Option<(&SQLExpr, &Interval, bool, bool)> {
             let SQLExpr::BinaryOp {
                 left,
                 op: SQLBinaryOperator::Multiply,
@@ -1496,8 +1498,8 @@ impl SQLExprVisitor<'_> {
                 return None;
             };
             match (signed_interval(left), signed_interval(right)) {
-                (_, Some((interval, negated))) => Some((left, interval, negated)),
-                (Some((interval, negated)), _) => Some((right, interval, negated)),
+                (_, Some((interval, negated))) => Some((left, interval, negated, true)),
+                (Some((interval, negated)), _) => Some((right, interval, negated, false)),
                 _ => None,
             }
         }
@@ -1506,6 +1508,15 @@ impl SQLExprVisitor<'_> {
             SQLBinaryOperator::Minus => true,
             _ => return Ok(None),
         };
+        let is_interval_operand =
+            |e: &SQLExpr| signed_interval(e).is_some() || scaled_interval(e).is_some();
+        let (base, interval_expr, interval_on_left) = if is_interval_operand(right) {
+            (left, right, false)
+        } else if !subtract && is_interval_operand(left) {
+            (right, left, true)
+        } else {
+            return Ok(None);
+        };
         let signed = |duration: Duration, negated: bool| {
             if negated != subtract {
                 -duration
@@ -1513,57 +1524,64 @@ impl SQLExprVisitor<'_> {
                 duration
             }
         };
-        let plain = match signed_interval(right) {
-            Some(found) => Some((left, found, right)),
-            None if !subtract => signed_interval(left).map(|found| (right, found, left)),
-            None => None,
+        let to_duration = |interval: &Interval| {
+            interval_to_duration(interval, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))
         };
-        if let Some((base, (interval, negated), interval_expr)) = plain {
-            let duration = interval_to_duration(interval, false)
-                .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))?;
-            let duration = signed(duration, negated);
+        // Arithmetic on the operands in their SQL order, which names the result.
+        let arithmetic =
+            |this: &Self, base: Expr, interval: Expr| match (subtract, interval_on_left) {
+                (true, _) => this.convert_temporal_strings(&interval, &base) - interval,
+                (false, false) => base + interval,
+                (false, true) => interval + base,
+            };
+
+        if let Some((interval, negated)) = signed_interval(interval_expr) {
+            let duration = signed(to_duration(interval)?, negated);
             let base = self.visit_expr(base)?;
             let base_dtype = self.typed_expr_dtype(&base)?;
-            if let Some(DataType::Duration(_)) = base_dtype {
-                polars_ensure!(
-                    duration.months() == 0,
-                    SQLSyntax: "fixed-duration interval cannot contain years, quarters, or months; found {}", interval
-                );
-                return Ok(Some(base + lit(duration)));
+            // A duration operand, or an operand of unknown type next to a parenthesized or
+            // signed interval, takes plain arithmetic.
+            let offset = match &base_dtype {
+                Some(DataType::Duration(_)) => false,
+                None => !interval_on_left && matches!(interval_expr, SQLExpr::Interval(_)),
+                Some(_) => true,
+            };
+            if !offset {
+                let interval = self.visit_expr(interval_expr)?;
+                return Ok(Some(arithmetic(self, base, interval)));
             }
             let base = promote_date(base, base_dtype, &duration);
-            return offset_by(base, duration.to_string()).map(Some);
-        }
-        let (base, factor, interval, negated, interval_expr) = match scaled_interval(right) {
-            Some((factor, interval, negated)) => (left, factor, interval, negated, right),
-            None => match scaled_interval(left) {
-                Some((factor, interval, negated)) if !subtract => {
-                    (right, factor, interval, negated, left)
-                },
-                _ => return Ok(None),
-            },
-        };
-        let duration = interval_to_duration(interval, false)
-            .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))?;
-        if duration.months() == 0 {
-            if duration.nanoseconds() == 0 {
-                return Ok(None);
-            }
-            let base = self.visit_expr(base)?;
-            let base_dtype = self.typed_expr_dtype(&base)?;
-            let base = promote_date(base, base_dtype, &duration);
-            let product = self.visit_expr(interval_expr)?;
-            return Ok(Some(if subtract {
-                self.convert_temporal_strings(&product, &base) - product
+            let offset = offset_by(base, duration.to_string())?;
+            return Ok(Some(if interval_on_left {
+                offset.alias(get_literal_name())
             } else {
-                base + product
+                offset
             }));
         }
-        let duration = signed(duration, negated);
+
+        let Some((factor, interval, negated, factor_first)) = scaled_interval(interval_expr) else {
+            unreachable!()
+        };
+        let duration = signed(to_duration(interval)?, negated);
+        if duration.months() == 0 && duration.nanoseconds() == 0 {
+            return Ok(None);
+        }
         let base = self.visit_expr(base)?;
         let base_dtype = self.typed_expr_dtype(&base)?;
         let base = promote_date(base, base_dtype, &duration);
+        if duration.months() == 0 {
+            let product = self.visit_expr(interval_expr)?;
+            return Ok(Some(arithmetic(self, base, product)));
+        }
         let factor_expr = self.visit_expr(factor)?;
+        let name = match (interval_on_left, factor_first) {
+            (false, _) => None,
+            (true, true) => {
+                Some(expr_output_name(&factor_expr).unwrap_or_else(|_| get_literal_name()))
+            },
+            (true, false) => Some(get_literal_name()),
+        };
         let n = match self.typed_expr_dtype(&factor_expr)? {
             Some(dtype)
                 if dtype.is_integer()
@@ -1602,7 +1620,11 @@ impl SQLExprVisitor<'_> {
                 offset.push(lit(unit));
             }
         }
-        Ok(Some(base.dt().offset_by(concat_str(offset, "", false))))
+        let offset = base.dt().offset_by(concat_str(offset, "", false));
+        Ok(Some(match name {
+            Some(name) => offset.alias(name),
+            None => offset,
+        }))
     }
 
     /// The dtype of `expr`, with each subquery typed by its result.
@@ -1715,7 +1737,16 @@ impl SQLExprVisitor<'_> {
         }
         if let (Some((v1, negated1)), Some((v2, negated2))) =
             (signed_interval(left), signed_interval(right))
-            && !matches!(op, SQLBinaryOperator::Plus | SQLBinaryOperator::Minus)
+            && matches!(
+                op,
+                SQLBinaryOperator::Gt
+                    | SQLBinaryOperator::Lt
+                    | SQLBinaryOperator::GtEq
+                    | SQLBinaryOperator::LtEq
+                    | SQLBinaryOperator::NotEq
+                    | SQLBinaryOperator::Eq
+                    | SQLBinaryOperator::Spaceship
+            )
         {
             // shortcut interval comparison evaluation (-> bool)
             let signed = |d: Duration, negated: bool| if negated { -d } else { d };
@@ -1742,8 +1773,7 @@ impl SQLExprVisitor<'_> {
                 SQLBinaryOperator::GtEq => Ok(lit(order.is_ge())),
                 SQLBinaryOperator::LtEq => Ok(lit(order.is_le())),
                 SQLBinaryOperator::NotEq => Ok(lit(!equal)),
-                SQLBinaryOperator::Eq | SQLBinaryOperator::Spaceship => Ok(lit(equal)),
-                _ => polars_bail!(SQLInterface: "invalid interval comparison operator"),
+                _ => Ok(lit(equal)),
             };
         }
         if let Some(expr) = self.visit_interval_offset(left, op, right)? {
@@ -3175,7 +3205,7 @@ fn promote_date(base: Expr, dtype: Option<DataType>, duration: &Duration) -> Exp
     } else {
         TimeUnit::Nanoseconds
     };
-    base.cast(DataType::Datetime(time_unit, None))
+    base.strict_cast(DataType::Datetime(time_unit, None))
 }
 
 /// An INTERVAL literal under parentheses and unary signs, and whether the signs negate it.

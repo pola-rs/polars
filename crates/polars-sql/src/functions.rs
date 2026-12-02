@@ -4602,7 +4602,13 @@ pub(crate) fn series_expr(
                         Some(AnyValue::Duration(ns, _)) => {
                             temporal_series(start, stop, Duration::from_nsecs(ns))
                         },
-                        _ => Ok(lit(LiteralValue::untyped_null())),
+                        // A NULL step gives a NULL series.
+                        _ => {
+                            let null_stop = when(lit(false))
+                                .then(stop)
+                                .otherwise(lit(LiteralValue::untyped_null()));
+                            temporal_series(start, null_stop, Duration::new_days(1))
+                        },
                     },
                     _ => unreachable!(),
                 };
@@ -4626,7 +4632,7 @@ pub(crate) fn series_expr(
             let physical = |e: Expr, bound_dtype: DataType| {
                 match (bound_dtype, time_zone) {
                     (DataType::Date, Some(time_zone)) => e
-                        .cast(DataType::Datetime(*time_unit, None))
+                        .strict_cast(DataType::Datetime(*time_unit, None))
                         .dt()
                         .replace_time_zone(
                             Some(time_zone.clone()),
