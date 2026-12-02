@@ -163,8 +163,8 @@ impl From<AExprSorted> for IsSorted {
 
 /// How the rows are ordered by a column, given equal values of the columns before it in the list.
 ///
-/// `AExprSorted` and the `Sorted` hint keep their `descending: Option<bool>` wire format (they are
-/// part of the serialized DSL); `OrderKind` is what the resolver reasons with.
+/// `AExprSorted` and the `Sorted` hint describe the direction as `descending: Option<bool>`;
+/// `OrderKind` is what the resolver reasons with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OrderKind {
     Asc,
