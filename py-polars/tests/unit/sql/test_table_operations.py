@@ -145,6 +145,51 @@ def test_show_tables(test_frame: pl.LazyFrame) -> None:
 
 
 @pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("SHOW TABLES LIKE 'tbl_'", ["tbl1", "tbl2"]),
+        ("SHOW TABLES ILIKE 'TBL%2'", ["tbl2"]),
+        ("SHOW TABLES LIKE 'TBL%'", []),
+        # As the LIKE operator, a backslash is itself.
+        ("SHOW TABLES LIKE 'a\\b'", ["a\\b"]),
+        # A leading empty statement is skipped.
+        ("; SHOW TABLES LIKE 'ab'", ["ab"]),
+    ],
+)
+def test_show_tables_like(query: str, names: list[str]) -> None:
+    frame = pl.LazyFrame({"k": [1]})
+    ctx = pl.SQLContext({"tbl1": frame, "tbl2": frame, "a\\b": frame, "ab": frame})
+    assert ctx.execute(query, eager=True)["name"].to_list() == names
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        ("SHOW TABLES IN sales", "supported only for attached catalogs"),
+        ("SHOW SCHEMAS", "supported only for attached catalogs"),
+        ("SHOW TABLES WHERE name IN ('x')", "does not support WHERE"),
+        ("SHOW TABLES LIKE 'x' FROM 'y'", "does not support FROM after the pattern"),
+        ("SHOW TABLES LIMIT 1", "does not support LIMIT"),
+        ("SHOW TABLES LIMIT ALL", "does not support LIMIT"),
+        ("SHOW TABLES IN SCHEMA where LIMIT ALL", "does not support LIMIT"),
+        ("SHOW TABLES IN a FROM b", "takes one IN or FROM"),
+        ("SHOW TABLES STARTS WITH 'a'", "does not support STARTS WITH"),
+        ("SHOW TABLES HISTORY", "does not support HISTORY"),
+        ("SHOW TABLES 'x%'", "write LIKE before the pattern"),
+        ("SHOW GLOBAL TABLES", "write `SHOW TABLES`"),
+        ("SHOW TABLES IN schema", "to name a schema 'schema', quote it"),
+        ("SHOW TABLES IN DATABASE db", "IN DATABASE is not supported"),
+        ("SHOW TABLES IN 'sales'", "not a string"),
+        ("SHOW DATABASES", "`SHOW SCHEMAS` lists the schemas"),
+        ("SHOW NAMESPACES", "`SHOW SCHEMAS` lists the schemas"),
+    ],
+)
+def test_show_refused(query: str, match: str) -> None:
+    with pytest.raises(SQLInterfaceError, match=match):
+        pl.SQLContext(frame=pl.LazyFrame({"k": [1]})).execute(query)
+
+
+@pytest.mark.parametrize(
     "truncate_sql",
     [
         "TRUNCATE TABLE frame",
