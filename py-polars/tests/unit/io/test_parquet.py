@@ -2234,18 +2234,11 @@ def test_read_parquet_struct_leaf_types(use_dictionary: bool, tmp_path: Path) ->
         for i in range(n)
     ]
     dtype = pl.Struct({"b": pl.Boolean, "f": pl.Float64, "i": pl.Int8, "s": pl.String})
-    expected = pl.DataFrame(
-        {"idx": range(n), "s": rows}, schema={"idx": pl.Int32, "s": dtype}
-    )
+    columns = {"idx": range(n), "s": rows}
+    expected = pl.DataFrame(columns, schema={"idx": pl.Int32, "s": dtype})
     path = tmp_path / "leaves.parquet"
-    pq.write_table(
-        expected.to_arrow(),
-        path,
-        data_page_size=512,
-        write_batch_size=64,
-        row_group_size=1000,
-        use_dictionary=use_dictionary,
-    )
+    schema = expected.to_arrow().schema
+    _write_small_pages(path, columns, schema, use_dictionary=use_dictionary)
     _assert_nested_reads(path, expected)
 
 
@@ -2289,26 +2282,22 @@ def test_read_parquet_nullable_struct_required_delta_and_bss_leaves(
     _assert_nested_reads(path, expected)
 
 
-def _write_half_null_struct(path: Path) -> bytearray:
-    """Write a struct that is null in the first 500 of 1000 rows, as uncompressed V1."""
-    struct_type = pa.struct([pa.field("a", pa.int64())])
-    pq.write_table(
-        pa.table(
-            {"idx": range(1000), "s": [None] * 500 + [{"a": i} for i in range(500)]},
-            schema=pa.schema(
-                [
-                    pa.field("idx", pa.int32(), nullable=False),
-                    pa.field("s", struct_type),
-                ]
-            ),
-        ),
-        path,
-        compression="none",
-        data_page_version="1.0",
-        use_dictionary=False,
-        write_statistics=False,
-    )
+def _write_v1(
+    path: Path, columns: dict[str, Any], *fields: pa.Field, **options: Any
+) -> bytearray:
+    """Write `idx` and `columns` as uncompressed V1 pages without statistics."""
+    num_rows = len(next(iter(columns.values())))
+    schema = pa.schema([pa.field("idx", pa.int32(), nullable=False), *fields])
+    table = pa.table({"idx": range(num_rows), **columns}, schema=schema)
+    options = {"use_dictionary": False, "write_statistics": False, **options}
+    pq.write_table(table, path, compression="none", data_page_version="1.0", **options)
     return bytearray(path.read_bytes())
+
+
+def _write_half_null_struct(path: Path) -> bytearray:
+    """Write a struct that is null in the first 500 of 1000 rows."""
+    rows = [None] * 500 + [{"a": i} for i in range(500)]
+    return _write_v1(path, {"s": rows}, pa.field("s", pa.struct([("a", pa.int64())])))
 
 
 def _assert_reads_raise(path: Path, match: str) -> None:
@@ -2362,118 +2351,84 @@ def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
     _assert_reads_raise(path, r"column 's(\.a)?' has 999 rows where 1000 were expected")
 
 
-def test_read_parquet_negative_page_num_values_raises(tmp_path: Path) -> None:
-    # Set the i32 `num_values` in the header of the second page of `s.a` to -1000.
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("in_footer", [False, True])
+def test_read_parquet_negative_num_values_raises(
+    dictionary: bool, in_footer: bool, tmp_path: Path
+) -> None:
+    # Negate the i32 `num_values` in the header of the second page of a struct field or
+    # of a dictionary-encoded string column (whose page headers are read ahead to decide
+    # whether to decode it as dictionary codes), or the i64 one of its column chunk.
     path = tmp_path / "negative_num_values.parquet"
-    pq.write_table(
-        pa.table(
-            {"idx": range(2000), "s": [{"a": i} for i in range(2000)]},
-            schema=pa.schema(
-                [
-                    pa.field("idx", pa.int32(), nullable=False),
-                    pa.field("s", pa.struct([pa.field("a", pa.int64())])),
-                ]
-            ),
-        ),
+    values = [str(i % 4) if dictionary else {"a": i} for i in range(2000)]
+    dtype = pa.string() if dictionary else pa.struct([("a", pa.int64())])
+    data = _write_v1(
         path,
-        compression="none",
-        data_page_version="1.0",
-        use_dictionary=False,
-        write_statistics=False,
+        {"s": values},
+        pa.field("s", dtype),
+        use_dictionary=["s"] if dictionary else False,
         write_batch_size=1000,
         data_page_size=1,
     )
-    column = pq.ParquetFile(path).metadata.row_group(0).column(1)
-    start = column.data_page_offset
-    end = start + column.total_compressed_size
-    data = bytearray(path.read_bytes())
-    page_num_values = b"\x15\xd0\x0f"
-    assert data.count(page_num_values, start, end) == 2
-
-    data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag varint -> -1000
+    if in_footer:
+        # The i64 2000 follows `path_in_schema`, the strings "s" (and "a"), and codec 0.
+        path_in_schema = b"\x18\x01s" if dictionary else b"\x28\x01s\x01a"
+        num_values = path_in_schema + b"\x15\x00\x16\xa0\x1f"
+        assert data.count(num_values) == 1
+        data[data.index(num_values) + len(num_values) - 2] = 0x9F  # zigzag -> -2000
+    else:
+        column = pq.ParquetFile(path).metadata.row_group(0).column(1)
+        start = column.dictionary_page_offset if dictionary else column.data_page_offset
+        end = start + column.total_compressed_size
+        page_num_values = b"\x15\xd0\x0f"
+        assert data.count(page_num_values, start, end) == 2
+        data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag -> -1000
     path.write_bytes(data)
-    _assert_reads_raise(
-        path, r"column 's\.a' has a negative number of values \(-1000\)"
-    )
+    name = "s" if dictionary else r"s\.a"
+    _assert_reads_raise(path, rf"column '{name}' has a negative number of values \(-")
 
 
-def test_read_parquet_dictionary_page_negative_num_values_raises(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        ("v", "990 of its 1000"),
+        ("w", "989 of its 999"),
+        ("s.a", "990 of its 1000"),
+    ],
+)
+def test_read_parquet_page_with_too_few_values_raises(
+    column: str, message: str, tmp_path: Path
 ) -> None:
-    # As above, for a dictionary-encoded string column, whose page headers are read
-    # ahead to decide whether to decode it as dictionary codes.
-    path = tmp_path / "negative_num_values_dictionary.parquet"
-    pq.write_table(
-        pa.table(
-            {"idx": range(2000), "s": [str(i % 4) for i in range(2000)]},
-            schema=pa.schema(
-                [
-                    pa.field("idx", pa.int32(), nullable=False),
-                    pa.field("s", pa.string()),
-                ]
-            ),
-        ),
-        path,
-        compression="none",
-        data_page_version="1.0",
-        use_dictionary=["s"],
-        write_statistics=False,
-        write_batch_size=1000,
-        data_page_size=1,
-    )
-    column = pq.ParquetFile(path).metadata.row_group(0).column(1)
-    assert column.has_dictionary_page
-    start = column.dictionary_page_offset
-    end = start + column.total_compressed_size
-    data = bytearray(path.read_bytes())
-    page_num_values = b"\x15\xd0\x0f"
-    assert data.count(page_num_values, start, end) == 2
-
-    data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag varint -> -1000
-    path.write_bytes(data)
-    _assert_reads_raise(path, r"column 's' has a negative number of values \(-1000\)")
-
-
-def test_read_parquet_required_struct_page_with_too_few_values_raises(
-    tmp_path: Path,
-) -> None:
-    # Shrink the page of the required `s.a` to 990 of its 1000 values: its header keeps
-    # 1000 values, but its uncompressed and compressed sizes drop from 8000 to 7920
-    # bytes. A prefiltered read decodes a struct field without nulls without a validity.
+    # Drop 10 of the int64 values of a required, an optional (with 1 null) and a struct
+    # column, which a prefiltered read decodes without a validity, from their pages.
     path = tmp_path / "too_few_values.parquet"
     struct_type = pa.struct([pa.field("a", pa.int64(), nullable=False)])
-    pq.write_table(
-        pa.table(
-            {"idx": range(1000), "s": [{"a": i} for i in range(1000)]},
-            schema=pa.schema(
-                [
-                    pa.field("idx", pa.int32(), nullable=False),
-                    pa.field("s", struct_type, nullable=False),
-                ]
-            ),
-        ),
+    data = _write_v1(
         path,
-        compression="none",
-        data_page_version="1.0",
-        use_dictionary=False,
-        write_statistics=False,
+        {
+            "v": range(1000),
+            "w": [None, *range(1, 1000)],
+            "s": [{"a": i} for i in range(1000)],
+        },
+        pa.field("v", pa.int64(), nullable=False),
+        pa.field("w", pa.int64()),
+        pa.field("s", struct_type, nullable=False),
     )
-    column = pq.ParquetFile(path).metadata.row_group(0).column(1)
-    start = column.data_page_offset
-    end = start + column.total_compressed_size
-    data = bytearray(path.read_bytes())
-    page_sizes = b"\x15\x80\x7d" * 2  # zigzag varints of 8000
-    assert data.count(page_sizes, start, end) == 1
-
-    i = data.index(page_sizes, start, end)
-    data[i : i + len(page_sizes)] = b"\x15\xe0\x7b" * 2  # zigzag varints of 7920
+    index = ["idx", "v", "w", "s.a"].index(column)
+    offset = pq.ParquetFile(path).metadata.row_group(0).column(index).data_page_offset
+    # The page header starts with its type and sizes: zigzag varints of 2 bytes here.
+    sizes = re.compile(rb"\x15\x00(\x15[\x80-\xff][\x00-\x7f])\1").match(data, offset)
+    assert sizes is not None
+    zigzag = (sizes[1][1] & 0x7F | sizes[1][2] << 7) - 2 * 80
+    size = bytes([0x15, zigzag & 0x7F | 0x80, zigzag >> 7])
+    data[sizes.start(1) : sizes.end()] = size * 2
     path.write_bytes(data)
-    scan = pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
-    for parity in (0, 1):
-        with pytest.raises(
-            pl.exceptions.ComputeError, match="page holds 990 values but has 1000 rows"
-        ):
-            scan.filter(pl.col("idx") % 2 == parity).collect()
+    match = rf"column '{re.escape(column)}': a page holds {message} values"
+    _assert_reads_raise(path, match)
+    # Predicates on a flat column, specialized (==) or not (!=), run while decoding.
+    for predicate in [pl.col(column) == 5, pl.col(column) != 5] * (column != "s.a"):
+        with pytest.raises(pl.exceptions.ComputeError, match=match):
+            pl.scan_parquet(path).filter(predicate).collect()
 
 
 @pytest.mark.slow
@@ -4546,6 +4501,22 @@ def test_categorical_dictionary_columns_with_plain_page_28959() -> None:
 
     assert result["cat"].dtype == pl.Categorical
     assert_frame_equal(result, df, categorical_as_str=True)
+
+
+def test_categorical_dictionary_encoded_page_without_dictionary_raises(
+    tmp_path: Path,
+) -> None:
+    # Mark the PLAIN page of a column chunk without a dictionary page as RLE_DICTIONARY.
+    path = tmp_path / "no_dictionary.parquet"
+    df = pl.DataFrame({"idx": range(1000), "cat": [str(i % 7) for i in range(1000)]})
+    df = df.cast({"idx": pl.Int32, "cat": pl.Categorical})
+    pq.write_table(df.to_arrow(), path, compression="none", use_dictionary=False)
+    offset = pq.ParquetFile(path).metadata.row_group(0).column(1).data_page_offset
+    data = bytearray(path.read_bytes())
+    encoding = b"\x2c\x15\xd0\x0f\x15\x00"  # `num_values` 1000, `encoding` PLAIN
+    data[data.index(encoding, offset) + len(encoding) - 1] = 0x10  # RLE_DICTIONARY
+    path.write_bytes(data)
+    _assert_reads_raise(path, r'"RleDictionary"-encoded optional parquet pages')
 
 
 @pytest.mark.parametrize("use_dictionary", [False, True])

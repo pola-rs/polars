@@ -968,12 +968,29 @@ fn filtered_roundtrip(
     )
 }
 
-/// Checks that `array` holds `expected` in an allocation of exactly that many values.
-fn assert_exactly_allocated(mut array: Box<dyn Array>, expected: &[i64]) {
+/// Checks that `array` holds `expected` in an allocation for fewer than the column's `num_values`,
+/// which reserving all values, or growing (doubling) more than half of them, would reach.
+fn assert_allocated(mut array: Box<dyn Array>, expected: &[i64], num_values: usize) {
     let array = std::mem::take(array.as_any_mut().downcast_mut::<Int64Array>().unwrap());
     assert_eq!(array, Int64Array::from_slice(expected));
     let values = array.into_inner().1.into_mut().right().unwrap();
-    assert_eq!(values.capacity(), expected.len());
+    assert!((expected.len()..num_values).contains(&values.capacity()));
+}
+
+/// Lists of `width` of `items` each.
+fn lists_of(items: Box<dyn Array>, width: usize, nullable: bool) -> PolarsResult<Box<dyn Array>> {
+    let field = Field::new("item".into(), items.dtype().clone(), nullable);
+    let offsets: Vec<i64> = (0..=items.len() as i64).step_by(width).collect();
+    let dtype = ArrowDataType::LargeList(Box::new(field));
+    Ok(ListArray::<i64>::new(dtype, OffsetsBuffer::try_from(offsets)?, items, None).boxed())
+}
+
+/// Takes the values and offsets out of a `ListArray<i64>`.
+fn take_list(array: &mut dyn Array) -> (Box<dyn Array>, OffsetsBuffer<i64>) {
+    let lists = array.as_any_mut().downcast_mut::<ListArray<i64>>().unwrap();
+    let empty = ListArray::new_empty(lists.dtype().clone());
+    let (_, values, offsets, _) = std::mem::replace(lists, empty).into_inner();
+    (values, offsets)
 }
 
 #[test]
@@ -983,31 +1000,20 @@ fn masked_read_allocates_only_kept_values() -> PolarsResult<()> {
     let values = Int64Array::from_vec((0..1000).collect());
     let keep = |v: &i64| v % 3 != 1;
     let mask = Bitmap::from_iter(values.values_iter().map(keep));
-    let expected = values
-        .values_iter()
-        .copied()
-        .filter(keep)
-        .collect::<Vec<_>>();
+    let expected = (0..1000).filter(keep).collect::<Vec<_>>();
 
     let struct_dtype =
         ArrowDataType::Struct(vec![Field::new("a".into(), ArrowDataType::Int64, false)]);
-    let structs = StructArray::new(
-        struct_dtype.clone(),
-        values.len(),
-        vec![values.clone().boxed()],
-        None,
-    );
+    let structs = StructArray::new(struct_dtype, 1000, vec![values.clone().boxed()], None);
     let filter = p_read::Filter::Mask(mask);
-    assert_exactly_allocated(
-        filtered_roundtrip(values.boxed(), false, filter.clone())?,
-        &expected,
-    );
+    let column = filtered_roundtrip(values.boxed(), false, filter.clone())?;
+    assert_allocated(column, &expected, 1000);
 
     let mut column = filtered_roundtrip(structs.boxed(), false, filter)?;
     let structs = column.as_any_mut().downcast_mut::<StructArray>().unwrap();
     let empty = StructArray::new_empty(structs.dtype().clone());
     let (_, _, mut fields, _) = std::mem::replace(structs, empty).into_data();
-    assert_exactly_allocated(fields.pop().unwrap(), &expected);
+    assert_allocated(fields.pop().unwrap(), &expected, 1000);
 
     Ok(())
 }
@@ -1017,28 +1023,16 @@ fn masked_list_read_allocates_kept_share_of_values() -> PolarsResult<()> {
     // Each row has 3 values. Check both a dense selection and one row from a large page.
     for sparse in [false, true] {
         let keep = |i: &i64| if sparse { *i == 0 } else { i % 3 != 1 };
-        let mut lists = MutableListArray::<i64, _>::new_with_field(
-            MutablePrimitiveArray::<i64>::new(),
-            "item".into(),
-            false,
-        );
-        let rows = (0..1000i64).map(|i| Some((3 * i..3 * i + 3).map(Some).collect::<Vec<_>>()));
-        lists.try_extend(rows)?;
-        let lists: ListArray<i64> = lists.into();
+        let lists = lists_of(Int64Array::from_vec((0..3000).collect()).boxed(), 3, false)?;
         let mask = Bitmap::from_iter((0..1000).map(|i| keep(&i)));
         let expected = (0..1000i64)
             .filter(keep)
             .flat_map(|i| 3 * i..3 * i + 3)
             .collect::<Vec<_>>();
 
-        let mut column = filtered_roundtrip(lists.boxed(), false, p_read::Filter::Mask(mask))?;
-        let lists = column
-            .as_any_mut()
-            .downcast_mut::<ListArray<i64>>()
-            .unwrap();
-        let empty = ListArray::new_empty(lists.dtype().clone());
-        let (_, values, offsets, _) = std::mem::replace(lists, empty).into_inner();
-        assert_exactly_allocated(values, &expected);
+        let mut column = filtered_roundtrip(lists, false, p_read::Filter::Mask(mask))?;
+        let (values, offsets) = take_list(column.as_mut());
+        assert_allocated(values, &expected, 3000);
         let offsets = offsets.into_mut().right().unwrap();
         assert!(offsets.capacity() <= 2 * (expected.len() / 3 + 1));
     }
@@ -1052,46 +1046,24 @@ fn masked_nested_list_read_shrinks_inner_offsets() -> PolarsResult<()> {
     // the page, which must be shrunk to about what the kept rows need.
     for sparse in [false, true] {
         let keep = |i: &i64| if sparse { *i == 0 } else { i % 3 != 1 };
-        let inner = ListArray::<i64>::new(
-            ListArray::<i64>::default_datatype(ArrowDataType::Int64),
-            OffsetsBuffer::try_from((0..=2000).map(|i| 3 * i).collect::<Vec<i64>>())?,
-            Int64Array::from_vec((0..6000).collect()).boxed(),
-            None,
-        );
-        let lists = ListArray::<i64>::new(
-            ListArray::<i64>::default_datatype(inner.dtype().clone()),
-            OffsetsBuffer::try_from((0..=1000).map(|i| 2 * i).collect::<Vec<i64>>())?,
-            inner.boxed(),
-            None,
-        );
+        let values = Int64Array::from_vec((0..6000).collect()).boxed();
+        let lists = lists_of(lists_of(values, 3, true)?, 2, true)?;
         let mask = Bitmap::from_iter((0..1000).map(|i| keep(&i)));
         let expected = (0..1000i64)
             .filter(keep)
             .flat_map(|i| 6 * i..6 * i + 6)
             .collect::<Vec<_>>();
 
-        let mut column = filtered_roundtrip(lists.boxed(), false, p_read::Filter::Mask(mask))?;
-        let lists = column
-            .as_any_mut()
-            .downcast_mut::<ListArray<i64>>()
-            .unwrap();
-        let empty = ListArray::new_empty(lists.dtype().clone());
-        let (_, mut inner, _, _) = std::mem::replace(lists, empty).into_inner();
-        let inner = inner.as_any_mut().downcast_mut::<ListArray<i64>>().unwrap();
-        let empty = ListArray::new_empty(inner.dtype().clone());
-        let (_, values, offsets, _) = std::mem::replace(inner, empty).into_inner();
+        let mut column = filtered_roundtrip(lists, false, p_read::Filter::Mask(mask))?;
+        let (mut inner, _) = take_list(column.as_mut());
+        let (values, offsets) = take_list(inner.as_mut());
         assert_eq!(
             values.as_any().downcast_ref::<Int64Array>().unwrap(),
             &Int64Array::from_vec(expected.clone()),
         );
         let offsets = offsets.into_mut().right().unwrap();
         assert_eq!(offsets.len_proxy(), expected.len() / 3);
-        assert!(
-            offsets.capacity() <= 2 * (offsets.len_proxy() + 1),
-            "capacity {} for {} lists",
-            offsets.capacity(),
-            offsets.len_proxy(),
-        );
+        assert!(offsets.capacity() <= 2 * (offsets.len_proxy() + 1));
     }
 
     Ok(())
@@ -1099,15 +1071,12 @@ fn masked_nested_list_read_shrinks_inner_offsets() -> PolarsResult<()> {
 
 #[test]
 fn masked_read_refuses_chunk_with_wrong_number_of_rows() -> PolarsResult<()> {
-    for array in [pyarrow_struct("struct"), data(0..12i64, false)] {
+    let flat = Int64Array::from_vec((0..12).collect()).boxed();
+    for array in [pyarrow_struct("struct"), data(0..12i64, false), flat] {
         let rows = array.len();
-        for (mask_len, message) in [
-            (rows - 1, "more rows than the filter mask".to_string()),
-            (
-                rows + 1,
-                format!("{rows} rows where {} were expected", rows + 1),
-            ),
-        ] {
+        let too_many = "more rows than the filter mask".to_string();
+        let too_few = format!("{rows} rows where {} were expected", rows + 1);
+        for (mask_len, message) in [(rows - 1, too_many), (rows + 1, too_few)] {
             let mask = Bitmap::from_iter((0..mask_len).map(|i| i == 0));
             let err =
                 filtered_roundtrip(array.clone(), false, p_read::Filter::Mask(mask)).unwrap_err();

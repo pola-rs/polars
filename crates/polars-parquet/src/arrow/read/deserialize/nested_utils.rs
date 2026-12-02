@@ -1,12 +1,13 @@
 use std::ops::Range;
 
+use polars_arrow::array::Splitable;
 use polars_arrow::bitmap::utils::BitmapIter;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::trusted_len::TrustedLen;
 use polars_compute::filter::filter_boolean_kernel;
 
 use super::utils::PageDecoder;
-use super::{Filter, utils};
+use super::{BasicDecompressor, Filter, utils};
 use crate::parquet::encoding::hybrid_rle::{HybridRleChunk, HybridRleDecoder};
 use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::page::{DataPage, split_buffer};
@@ -371,7 +372,9 @@ impl<'a> LeafRows<'a> {
         let num_row_items = rows[0].len();
         let list = rows.last_mut().unwrap();
         let num_list_rows = list.len();
-        // As in `collect_value`, each new top-level row takes a collect.
+        // As in `collect_value`, each new top-level row takes a collect. These are the rows of the
+        // list if it is the top level, else those of the outermost level. Counting them is cheaper
+        // than checking the repetition level of each value.
         let (max_rows, max_outer_rows) = if self.row_rep == 0 {
             (*num_collects, 0)
         } else {
@@ -388,8 +391,6 @@ impl<'a> LeafRows<'a> {
             _ => unreachable!(),
         };
 
-        // These are the list rows at the top level, or the rows of the outermost level.
-        // Counting them is cheaper than checking the repetition level of each value.
         let mut num_rows = 0;
         let mut num_outer_rows = 0;
         let mut is_misaligned = false;
@@ -772,11 +773,10 @@ impl NestedState {
 fn collect_level_values(
     target: &mut Vec<u16>,
     hybrid_rle: HybridRleDecoder<'_>,
-    column: &str,
+    iter: &BasicDecompressor,
 ) -> ParquetResult<()> {
-    let num_levels = hybrid_rle.len();
-    let end_length = target.len() + num_levels;
-    target.reserve(num_levels);
+    let end_length = target.len() + hybrid_rle.len();
+    target.reserve(hybrid_rle.len());
 
     for chunk in hybrid_rle.into_chunk_iter() {
         let chunk = chunk?;
@@ -793,7 +793,8 @@ fn collect_level_values(
 
     if target.len() != end_length {
         return Err(ParquetError::oos(format!(
-            "a page of column '{column}' has fewer definition or repetition levels than values",
+            "a page of column '{}' has fewer definition or repetition levels than values",
+            iter.column_path(),
         )));
     }
     Ok(())
@@ -1020,7 +1021,6 @@ impl<D: utils::Decoder> PageDecoder<D> {
                 descriptor.max_def_level, descriptor.max_rep_level,
             )));
         }
-        let column = self.iter.column_path();
 
         let mut current_def_levels = Vec::<u16>::new();
         let mut current_rep_levels = Vec::<u16>::new();
@@ -1055,14 +1055,9 @@ impl<D: utils::Decoder> PageDecoder<D> {
         };
         let mask_len = mask.as_ref().map(Bitmap::len);
         // Without a list, each value is a row: a mask applies to the values directly.
-        let row_mask = if max_rep_level == 0 {
-            mask.clone()
-        } else {
-            None
-        };
+        let mut row_mask = mask.clone().filter(|_| max_rep_level == 0);
         let top_level_filter = mask.unwrap_or_default();
         let mut top_level_filter = top_level_filter.iter();
-        let mut num_page_rows = 0;
 
         // Only columns with a fixed-size list pay for checking its rows.
         let has_fixed_size_list = nested_state
@@ -1080,16 +1075,13 @@ impl<D: utils::Decoder> PageDecoder<D> {
             let page = page?;
 
             // A page without kept rows is not decompressed.
-            let page_mask = match &row_mask {
+            let page_mask = match &mut row_mask {
                 Some(row_mask) => {
-                    let num_rows = page.num_values();
-                    if num_rows > row_mask.len() - num_page_rows {
-                        return Err(ParquetError::oos(format!(
-                            "column '{column}' has more rows than the filter mask",
-                        )));
+                    if page.num_values() > row_mask.len() {
+                        return Err(utils::more_rows_than_mask(&self.iter));
                     }
-                    let page_mask = row_mask.clone().sliced(num_page_rows, num_rows);
-                    num_page_rows += num_rows;
+                    let page_mask;
+                    (page_mask, *row_mask) = row_mask.split_at(page.num_values());
                     if page_mask.set_bits() == 0 {
                         continue;
                     }
@@ -1108,7 +1100,7 @@ impl<D: utils::Decoder> PageDecoder<D> {
             // Without a nullable level, the definition levels are all 0, which a row mask
             // doesn't need.
             if page_mask.is_none() || max_def_level > 0 {
-                collect_level_values(&mut current_def_levels, def_iter, &column)?;
+                collect_level_values(&mut current_def_levels, def_iter, &self.iter)?;
             }
 
             let (leaf_validity, leaf_filter) = if let Some(page_mask) = page_mask {
@@ -1120,7 +1112,7 @@ impl<D: utils::Decoder> PageDecoder<D> {
                 );
                 (leaf_validity, page_mask)
             } else {
-                collect_level_values(&mut current_rep_levels, rep_iter, &column)?;
+                collect_level_values(&mut current_rep_levels, rep_iter, &self.iter)?;
                 let mut leaf_filter = BitmapBuilder::with_capacity(num_levels);
                 let mut leaf_validity = BitmapBuilder::with_capacity(num_levels);
 
@@ -1144,9 +1136,7 @@ impl<D: utils::Decoder> PageDecoder<D> {
                     &rep_levels,
                 )?;
                 if mask_len.is_some() && has_more_rows {
-                    return Err(ParquetError::oos(format!(
-                        "column '{column}' has more rows than the filter mask",
-                    )));
+                    return Err(utils::more_rows_than_mask(&self.iter));
                 }
                 // A row may continue on the next page, so the last one is only checked for excess
                 // children.
@@ -1161,30 +1151,23 @@ impl<D: utils::Decoder> PageDecoder<D> {
 
             let state =
                 utils::State::new_nested(&self.decoder, &page, self.dict.as_ref(), leaf_validity)?;
-            state.decode(
-                &mut self.decoder,
-                &mut target,
-                Some(Filter::Mask(leaf_filter)),
-                &mut chunks,
-            )?;
+            let filter = Some(Filter::Mask(leaf_filter));
+            state
+                .decode(&mut self.decoder, &mut target, filter, &mut chunks)
+                .map_err(|e| self.iter.in_column(e))?;
 
             self.iter.reuse_page_buffer(page);
         }
 
         if let Some(mask_len) = mask_len {
-            let missing_rows = if row_mask.is_some() {
-                mask_len - num_page_rows
+            let missing_rows = if let Some(row_mask) = &row_mask {
+                row_mask.len()
             } else {
                 top_level_filter.num_remaining()
                     + decode_state.num_skips.unwrap_or(0)
                     + decode_state.num_collects.unwrap_or(0)
             };
-            if missing_rows != 0 {
-                return Err(ParquetError::oos(format!(
-                    "column '{column}' has {} rows where {mask_len} were expected",
-                    mask_len - missing_rows,
-                )));
-            }
+            utils::check_mask_rows(&self.iter, mask_len - missing_rows, mask_len)?;
             nested_state.compact_offsets();
         }
 

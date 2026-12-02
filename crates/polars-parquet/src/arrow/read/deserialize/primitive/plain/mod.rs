@@ -179,6 +179,16 @@ pub fn decode_aligned_bytes_dispatch<B: AlignedBytes>(
     validity: &mut BitmapBuilder,
     target: &mut Vec<B>,
 ) -> ParquetResult<()> {
+    // The kernels read a value for each row they keep, or each valid row of an optional page.
+    let num_rows = filter.as_ref().map_or(0, |f| f.max_offset(0));
+    let num_needed = page_validity.map_or(num_rows, Bitmap::set_bits);
+    if num_needed > values.len() {
+        return Err(ParquetError::oos(format!(
+            "a page holds {} of its {num_needed} values",
+            values.len(),
+        )));
+    }
+
     if is_optional {
         append_validity(page_validity, filter.as_ref(), validity, values.len());
     }
@@ -307,14 +317,6 @@ pub(super) fn decode_masked_required<B: AlignedBytes>(
     mut mask: Bitmap,
     target: &mut Vec<B>,
 ) -> ParquetResult<()> {
-    if mask.len() > values.len() {
-        return Err(ParquetError::oos(format!(
-            "a page holds {} values but has {} rows",
-            values.len(),
-            mask.len(),
-        )));
-    }
-
     // Remove leading or trailing filtered values. This may allow dispatch to a faster kernel or
     // may remove iterations from the slower kernel below.
     let num_leading_filtered = mask.take_leading_zeros();

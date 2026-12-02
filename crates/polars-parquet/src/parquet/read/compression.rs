@@ -179,6 +179,16 @@ impl BasicDecompressor {
         self.reader.column_path()
     }
 
+    /// Names the column in an out-of-specification error.
+    pub fn in_column(&self, error: ParquetError) -> ParquetError {
+        match error {
+            ParquetError::OutOfSpec(message) => {
+                ParquetError::OutOfSpec(format!("column '{}': {message}", self.column_path()))
+            },
+            error => error,
+        }
+    }
+
     /// Returns its internal buffer, consuming itself.
     pub fn into_inner(self) -> Vec<u8> {
         self.buffer
