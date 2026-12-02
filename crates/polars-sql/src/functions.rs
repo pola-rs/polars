@@ -15,7 +15,6 @@ use polars_defs::time::group_by::ClosedWindow;
 use polars_lazy::dsl::Expr;
 #[cfg(feature = "approx_quantile")]
 use polars_lazy::prelude::ApproxQuantileMethod;
-use polars_lazy::prelude::DataTypeExpr;
 use polars_plan::dsl::functions::{
     DatetimeArgs, by_name, coalesce, concat_str, date_diff, datetime, datetime_ranges, element,
     format_str, int_range, int_ranges, len, lit, max_horizontal, min_horizontal, when,
@@ -4001,13 +4000,12 @@ impl SQLFunctionVisitor<'_> {
         };
         let rows = self.rows_read();
         let sum = c.clone().sum();
-        // The product with a NULL can't be cast back to the Null dtype of its SUM.
-        let total = if is_distinct || matches!(&c, Expr::Literal(lv) if lv.is_null()) {
+        let total = if is_distinct {
             sum
         } else {
             // Signed: an integer constant takes the other operand's type.
             let rows = rows.clone().cast(DataType::Int64);
-            (sum.clone() * rows).cast(DataTypeExpr::OfExpr(Box::new(sum)))
+            sum.map_binary(FunctionExpr::Sql(SqlFunction::SumTimesRows), rows)
         };
         when(rows.gt(lit(0)).and(c.is_not_null()))
             .then(total)

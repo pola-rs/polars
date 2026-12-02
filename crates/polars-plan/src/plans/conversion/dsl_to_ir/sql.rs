@@ -43,6 +43,19 @@ pub(super) fn lower_sql_function(
             let function = IRFunctionExpr::Round { decimals, mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
+        SqlFunction::SumTimesRows => {
+            let dtype = e[0]
+                .dtype(ctx.schema, ctx.arena)?
+                .clone()
+                .materialize_unknown(true)?;
+            if dtype.is_null() {
+                return Ok(e[0].node());
+            }
+            Ok(AExprBuilder::new_from_node(e[0].node())
+                .multiply(e[1].node(), ctx.arena)
+                .cast(dtype, ctx.arena)
+                .node())
+        },
     }
 }
 
