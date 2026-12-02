@@ -1039,7 +1039,12 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             polars_ensure!(!values.is_empty(), InvalidOperation: "`pivot` called without `values` columns.");
 
             let on_titles = if on_columns.width() == 1 {
-                on_columns.columns()[0].cast(&DataType::String)?
+                let on = &on_columns.columns()[0];
+                if on.dtype() == &DataType::Binary {
+                    on.strict_cast(&DataType::String)?
+                } else {
+                    on.cast(&DataType::String)?
+                }
             } else {
                 on_columns
                     .as_ref()

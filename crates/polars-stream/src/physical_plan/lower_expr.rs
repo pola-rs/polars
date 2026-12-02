@@ -369,7 +369,9 @@ fn lower_exprs_with_ctx(
                 let first_ir = inner_exprs[0].with_alias(out_name.clone());
                 let out_dtype = first_ir.dtype(input_schema, ctx.expr_arena)?;
                 let mut value_expr_ir = inner_exprs[1].with_alias(out_name.clone());
-                let repeats_expr_ir = inner_exprs[2].clone();
+                let repeats_expr_ir = AExprBuilder::new_from_node(inner_exprs[2].node())
+                    .cast(DataType::UInt64, ctx.expr_arena)
+                    .expr_ir(unique_column_name());
 
                 // Cast the value if necessary.
                 if value_expr_ir.dtype(input_schema, ctx.expr_arena)? != out_dtype {
@@ -1275,6 +1277,31 @@ fn lower_exprs_with_ctx(
                     ctx,
                 )?;
                 input_streams.insert(row_idx_stream);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
+            #[cfg(feature = "range")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step, dtype }),
+                options: _,
+            } => {
+                assert_eq!(inner_exprs.len(), 2);
+                let start = build_select_stream_with_ctx(input, &inner_exprs[0..1], ctx)?;
+                let end = build_select_stream_with_ctx(input, &inner_exprs[1..2], ctx)?;
+
+                let out_name = unique_column_name();
+                let output_schema = Schema::from_iter([(out_name.clone(), dtype.clone())]);
+                let kind = PhysNodeKind::IntRange {
+                    start,
+                    end,
+                    step,
+                    dtype,
+                };
+                let node_key = ctx
+                    .phys_sm
+                    .insert(PhysNode::new(Arc::new(output_schema), kind));
+                input_streams.insert(PhysStream::first(node_key));
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
