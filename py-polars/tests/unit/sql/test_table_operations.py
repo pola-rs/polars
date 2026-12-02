@@ -334,7 +334,7 @@ def test_from_item_alias_is_not_readable_as_a_table(from_item: str) -> None:
 def _execute(ctx: pl.SQLContext[Any], query: str, *, eager_path: bool) -> pl.DataFrame:
     # `CREATE TABLE ... AS` resolves the query eagerly; a plain query is deferred
     if eager_path:
-        ctx.execute(f"CREATE TABLE res AS {query}")
+        ctx.execute(f"CREATE OR REPLACE TABLE res AS {query}")
         query = "SELECT * FROM res"
     return ctx.execute(query, eager=True)
 
@@ -439,7 +439,7 @@ def test_create_temp_table(temp: str) -> None:
         ctx.execute(f"CREATE {temp} TABLE frame AS SELECT 1 AS x")
         assert ctx.execute("SELECT x FROM frame", eager=True).item() == 1
 
-        # an existing table (matched ignoring case) is an error, unlike CREATE TABLE
+        # an existing table (matched ignoring case) is an error
         for sql in (
             f"CREATE {temp} TABLE frame AS SELECT 2 AS x",
             f"CREATE {temp} TABLE FRAME (x INT)",
@@ -463,10 +463,6 @@ def test_create_temp_table(temp: str) -> None:
 @pytest.mark.parametrize(
     ("sql", "error"),
     [
-        (
-            "CREATE OR REPLACE TABLE t AS SELECT 1 AS x",
-            "`CREATE OR REPLACE TABLE` is not supported",
-        ),
         (
             "CREATE OR REPLACE TEMP TABLE IF NOT EXISTS t AS SELECT 1 AS x",
             "cannot be combined",
@@ -579,11 +575,22 @@ def test_relation_name_case_insensitive_ambiguity() -> None:
                 _execute(ctx, query, eager_path=eager_path)
 
 
-def test_create_table_matching_existing_name_ignoring_case() -> None:
-    # CREATE TABLE finds an existing table as FROM does, ignoring case
+def test_create_table_existing() -> None:
+    # only OR REPLACE replaces an existing table (matched ignoring case), never a view
     with pl.SQLContext({"frame": pl.LazyFrame({"x": [1]})}) as ctx:
-        ctx.execute("CREATE TABLE FRAME AS SELECT 2 AS x")
-        assert ctx.tables() == ["frame"]
+        ctx.execute("CREATE VIEW v AS SELECT 1 AS x")
+        for sql in (
+            "CREATE TABLE FRAME AS SELECT 2 AS x",
+            "CREATE OR REPLACE TABLE frame AS SELECT * FROM nosuch",
+            "CREATE OR REPLACE TABLE V AS SELECT 2 AS x",
+        ):
+            with pytest.raises(SQLInterfaceError):
+                ctx.execute(sql)
+        assert ctx.execute("SELECT x FROM frame", eager=True).item() == 1
+        assert ctx.execute("SELECT x FROM v", eager=True).item() == 1
+
+        ctx.execute("CREATE OR REPLACE TABLE FRAME AS SELECT x + 1 AS x FROM frame")
+        assert ctx.tables() == ["frame", "v"]
         assert ctx.execute("SELECT x FROM Frame", eager=True).item() == 2
 
         ctx.execute("CREATE TABLE other LIKE FRAME")

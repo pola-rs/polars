@@ -4837,9 +4837,9 @@ impl SQLContext {
             columns: _,
             query: _,
             like: _,
+            temporary: _,
             ref if_not_exists,
             ref or_replace,
-            ref temporary,
 
             // Unsupported `CREATE [...] TABLE` modifiers
             ref copy_grants,
@@ -4907,7 +4907,6 @@ impl SQLContext {
         polars_ensure!(!dynamic, SQLInterface: "`CREATE DYNAMIC TABLE` is not supported");
         polars_ensure!(!external, SQLInterface: "`CREATE EXTERNAL TABLE` is not supported");
         polars_ensure!(!iceberg, SQLInterface: "`CREATE ICEBERG TABLE` is not supported");
-        polars_ensure!(!*or_replace || *temporary || for_catalog, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported");
         polars_ensure!(!(*or_replace && *if_not_exists), SQLInterface: "`OR REPLACE` and `IF NOT EXISTS` cannot be combined");
         polars_ensure!(!require_user, SQLInterface: "`REQUIRE USER` is not supported");
         polars_ensure!(!snapshot, SQLInterface: "`CREATE SNAPSHOT TABLE` is not supported");
@@ -7501,9 +7500,9 @@ impl SQLContext {
                     SQLInterface: "'{}' is a view, not a table", existing
                 );
                 polars_ensure!(
-                    !*temporary || *or_replace,
-                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE TEMP TABLE`, or `IF NOT EXISTS`",
-                    existing
+                    *or_replace,
+                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE {}TABLE`, or `DROP TABLE` first",
+                    existing, if *temporary { "TEMP " } else { "" }
                 );
             }
             // A table matching ignoring case is replaced under its existing name.
