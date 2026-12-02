@@ -32,7 +32,7 @@ from polars.testing import assert_frame_equal
 pytest.importorskip("pyiceberg.catalog.sql")
 
 from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.exceptions import NoSuchTableError, ServerError
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, ServerError
 
 from tests.unit.io.conftest import (
     failing_catalog_resolver,
@@ -2878,6 +2878,337 @@ def test_drop_catalog_schema_quoted(lake: CountingCatalog, quoted: str) -> None:
     lake.create_namespace(namespace)
     lake_ctx(lake).execute(f"DROP SCHEMA lake.{quoted}")
     assert not lake.namespace_exists(namespace)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("SHOW TABLES IN lake.tpch", ["lineitem", "orders"]),
+        # Of the default catalog.
+        ("SHOW TABLES FROM tpch", ["lineitem", "orders"]),
+        ("SHOW TABLES IN SCHEMA lake.tpch", ["lineitem", "orders"]),
+        ('SHOW TABLES IN lake."CH0010"', ["lineitem"]),
+        ("SHOW TABLES IN lake.prod.tpch", ["lineitem"]),
+        # A namespace with only child namespaces.
+        ("SHOW TABLES IN lake.prod", []),
+        ("SHOW TABLES IN lake.tpch LIKE 'o%'", ["orders"]),
+        ("SHOW TABLES IN lake.tpch ILIKE 'LINE%'", ["lineitem"]),
+    ],
+)
+def test_show_catalog_tables(
+    lake: CountingCatalog, query: str, names: list[str]
+) -> None:
+    res = lake_ctx(lake).execute(query, eager=True)
+    assert_frame_equal(res, pl.DataFrame({"name": names}, schema={"name": pl.String}))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "rows"),
+    [
+        (
+            "SHOW SCHEMAS",
+            [
+                ("lake", "CH0010", False),
+                ("lake", "prod", False),
+                ("lake", "tpch", True),
+                ("other", "x", False),
+            ],
+        ),
+        ("SHOW SCHEMAS IN lake LIKE 't%'", [("lake", "tpch", True)]),
+        ("SHOW SCHEMAS FROM LAKE.prod", [("lake", "tpch", False)]),
+        ("SHOW SCHEMAS IN other.x", []),
+    ],
+)
+def test_show_catalog_schemas(
+    lake: CountingCatalog, tmp_path: Path, query: str, rows: list[tuple[Any, ...]]
+) -> None:
+    other = SqlCatalog(
+        "other",
+        uri=f"sqlite:///{tmp_path / 'other.db'}",
+        warehouse=f"file://{tmp_path}",
+    )
+    other.create_namespace("x")
+    ctx = lake_ctx(lake).register_catalog("other", other)
+    res = ctx.execute(query, eager=True)
+    schema = {
+        "database_name": pl.String,
+        "schema_name": pl.String,
+        "current": pl.Boolean,
+    }
+    assert_frame_equal(res, pl.DataFrame(rows, schema=schema, orient="row"))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("query", ["SHOW TABLES IN lake.tpch", "SHOW SCHEMAS"])
+def test_show_catalog_frame_level(lake: CountingCatalog, query: str) -> None:
+    # The statement goes to the catalog, not to the frame-level execute.
+    with pytest.raises(SQLInterfaceError, match="must be performed on the catalog"):
+        lake_ctx(lake)._ctxt.execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_plain_tables(lake: CountingCatalog) -> None:
+    # The plain listing has the registered tables only.
+    ctx = lake_ctx(lake)
+    ctx.register("frame", pl.LazyFrame({"k": [1]}))
+    assert ctx.execute("SHOW TABLES", eager=True)["name"].to_list() == ["frame"]
+
+
+@pytest.mark.write_disk
+def test_show_catalog_loads_no_table(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("SHOW TABLES IN lake.tpch")
+    ctx.execute("SHOW SCHEMAS")
+    assert lake.loads == []
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "height"),
+    [
+        ("SHOW SCHEMAS IN lake.limit", 1),
+        ("SHOW TABLES IN limit.in", 0),
+        ("SHOW TABLES IN SCHEMA in", 0),
+    ],
+)
+def test_show_catalog_keyword_names(
+    lake: CountingCatalog, query: str, height: int
+) -> None:
+    # A keyword after IN, IN SCHEMA or a dot is a name.
+    lake.create_namespace(("limit", "in"))
+    lake.create_namespace(("in",))
+    assert lake_ctx(lake).execute(query, eager=True).height == height
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "error", "match"),
+    [
+        (
+            "SHOW TABLES IN lake.missing",
+            NoSuchNamespaceError,
+            r"schema 'lake\.missing' does not exist",
+        ),
+        (
+            "SHOW SCHEMAS IN lake.missing",
+            NoSuchNamespaceError,
+            r"schema 'lake\.missing' does not exist",
+        ),
+        ("SHOW TABLES IN lake", SQLInterfaceError, "`SHOW SCHEMAS IN lake` for its"),
+        (
+            "SHOW SCHEMAS IN nope",
+            SQLInterfaceError,
+            r"`SHOW SCHEMAS IN lake\.nope`",
+        ),
+    ],
+)
+def test_show_catalog_errors(
+    lake: CountingCatalog, query: str, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        lake_ctx(lake).execute(query)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "hint"),
+    [
+        ("SHOW SCHEMAS IN nope", r'`SHOW SCHEMAS IN "la\.ke"\.nope`'),
+        (
+            'SHOW TABLES IN "la.ke"',
+            r'`SHOW SCHEMAS IN "la\.ke"`.*\'<catalog>\."la\.ke"\'',
+        ),
+    ],
+)
+def test_show_catalog_hint_quotes_catalog(
+    lake: CountingCatalog, query: str, hint: str
+) -> None:
+    ctx = pl.SQLContext().register_catalog(
+        "la.ke", lake, default=True, default_namespace="tpch"
+    )
+    with pytest.raises(SQLInterfaceError, match=hint):
+        ctx.execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_without_default(lake: CountingCatalog) -> None:
+    ctx = pl.SQLContext().register_catalog("lake", lake)
+    with pytest.raises(SQLInterfaceError, match=r"write '<catalog>\.\"n\.s\"'"):
+        ctx.execute('SHOW TABLES IN "n.s"')
+
+
+@pytest.mark.write_disk
+def test_show_catalog_params(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    assert ctx.execute("SHOW TABLES IN tpch", params=[], eager=True).height == 2
+    with pytest.raises(SQLInterfaceError, match="not supported in a SHOW statement"):
+        ctx.execute("SHOW TABLES IN tpch", params=[1])
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("listing", ["empty", "missing", "fails"])
+@pytest.mark.parametrize("exists", [True, False, None])
+def test_show_catalog_namespace_existence(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    listing: str,
+    exists: bool | None,
+) -> None:
+    # A failed listing never becomes a result: existence only picks the error.
+    raised: list[Exception] = []
+
+    def list_tables(namespace: Any) -> list[Any]:
+        if listing == "empty":
+            return []
+        error = (
+            NoSuchNamespaceError("listed as missing")
+            if listing == "missing"
+            else ServerError("listing failed")
+        )
+        raised.append(error)
+        raise error
+
+    def namespace_exists(namespace: Any) -> bool:
+        if exists is None:
+            msg = "existence unknown"
+            raise ServerError(msg)
+        return exists
+
+    monkeypatch.setattr(lake, "list_tables", list_tables)
+    monkeypatch.setattr(lake, "namespace_exists", namespace_exists)
+    ctx = lake_ctx(lake)
+    query = "SHOW TABLES IN lake.tpch"
+    if exists is False:
+        with pytest.raises(
+            NoSuchNamespaceError, match=r"'lake\.tpch' does not exist"
+        ) as missing:
+            ctx.execute(query)
+        # The listing's own error is the cause.
+        assert missing.value.__cause__ is (raised[0] if raised else None)
+    elif listing == "empty" and exists:
+        assert ctx.execute(query, eager=True).height == 0
+    elif listing == "empty":
+        with pytest.raises(ServerError, match="existence unknown"):
+            ctx.execute(query)
+    else:
+        failed = NoSuchNamespaceError if listing == "missing" else ServerError
+        with pytest.raises(failed, match=r"^list") as error:
+            ctx.execute(query)
+        note = "but could not list it" if exists else "could not be checked either"
+        assert note in str(error.value.__notes__)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "method", "listed", "hint"),
+    [
+        (
+            "SHOW TABLES IN lake.tpch",
+            "list_tables",
+            ("TP CH", "t"),
+            r'write `SHOW TABLES IN lake\."TP CH"`',
+        ),
+        (
+            "SHOW TABLES IN lake.tpch",
+            "list_tables",
+            ("prod", "tpch", "t"),
+            r"write `SHOW TABLES IN lake\.prod\.tpch`",
+        ),
+        (
+            "SHOW SCHEMAS IN lake.prod",
+            "list_namespaces",
+            ("PROD", "x"),
+            r'write `SHOW SCHEMAS IN lake\."PROD"`',
+        ),
+        # A schema entry of another length has no namespace to name.
+        ("SHOW SCHEMAS IN lake", "list_namespaces", ("my", "db"), "`list_namespaces`"),
+    ],
+)
+def test_show_catalog_listed_outside_parent(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    method: str,
+    listed: tuple[str, ...],
+    hint: str,
+) -> None:
+    monkeypatch.setattr(lake, method, lambda namespace: [listed])
+    with pytest.raises(SQLInterfaceError, match=f"which is not directly in .*{hint}"):
+        lake_ctx(lake).execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_dotted_part(lake: CountingCatalog) -> None:
+    # The SQL catalog keeps no dot inside a part: "P.q" lists as P.q would not.
+    lake.create_namespace(("P", "q", "r"))
+    with pytest.raises(
+        SQLInterfaceError, match=r'ambiguous: .* `SHOW SCHEMAS IN lake\."P"\.q`'
+    ):
+        lake_ctx(lake).execute('SHOW SCHEMAS IN lake."P.q"')
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("namespace", "split_exists"), [("x.y", False), ("a.", True)])
+def test_show_catalog_dotted_part_alone(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    namespace: str,
+    split_exists: bool,
+) -> None:
+    # Without the split form, or with an empty part in it, the empty listing stands.
+    monkeypatch.setattr(lake, "list_tables", lambda ns: [])
+    monkeypatch.setattr(
+        lake, "namespace_exists", lambda ns: ns == (namespace,) or split_exists
+    )
+    query = f'SHOW TABLES IN lake."{namespace}"'
+    assert lake_ctx(lake).execute(query, eager=True).height == 0
+
+
+@pytest.mark.write_disk
+def test_show_catalog_dotted_part_probe_fails(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def namespace_exists(namespace: Any) -> bool:
+        if namespace == ("x.y",):
+            return True
+        msg = "probe refused"
+        raise ServerError(msg)
+
+    monkeypatch.setattr(lake, "list_tables", lambda ns: [])
+    monkeypatch.setattr(lake, "namespace_exists", namespace_exists)
+    with pytest.raises(ServerError, match="probe refused") as error:
+        lake_ctx(lake).execute('SHOW TABLES IN lake."x.y"')
+    assert "holds a dot inside a part" in str(error.value.__notes__)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("failing", "error"), [("lake", ServerError), ("other", SQLInterfaceError)]
+)
+def test_show_catalog_schemas_listing_fails(
+    lake: CountingCatalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    error: type[Exception],
+) -> None:
+    # A failed listing or an entry outside the root, in either catalog.
+    def fail(namespace: Any) -> Any:
+        msg = "listing failed"
+        raise ServerError(msg)
+
+    other = SqlCatalog("other", uri=f"sqlite:///{tmp_path / 'other.db'}")
+    if failing == "lake":
+        monkeypatch.setattr(lake, "list_namespaces", fail)
+    else:
+        monkeypatch.setattr(other, "list_namespaces", lambda ns: [("bad", "child")])
+    ctx = lake_ctx(lake).register_catalog("other", other)
+    with pytest.raises(error) as raised:
+        ctx.execute("SHOW SCHEMAS")
+    note = f"schemas of catalog '{failing}' could not be listed"
+    assert note in str(raised.value.__notes__)
 
 
 @pytest.mark.write_disk
