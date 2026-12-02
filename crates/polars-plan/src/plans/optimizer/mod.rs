@@ -62,7 +62,7 @@ pub use simplify_expr::{SimplifyBooleanRule, SimplifyExprRule};
 use slice_pushdown_lp::SlicePushDown;
 pub use sortedness::{
     AExprSorted, ColOrder, IRPlanSorted, IRSorted, OrderKind, are_keys_parted, are_keys_sorted_any,
-    are_keys_sorted_any_modulo_constants, expr_is_sorted, is_sorted,
+    are_keys_sorted_any_ignoring_constants, expr_is_sorted, is_sorted,
 };
 pub use stack_opt::{
     OptimizationRule, OptimizeExprContext, StackOptimizer, passes_on_filter_predicate,

@@ -81,14 +81,14 @@ impl IRPlanSorted {
         are_keys_sorted_any(self.get(at), keys, expr_arena, input_schema)
     }
 
-    pub fn are_keys_sorted_any_modulo_constants(
+    pub fn are_keys_sorted_any_ignoring_constants(
         &self,
         at: Node,
         keys: &[ExprIR],
         expr_arena: &Arena<AExpr>,
         input_schema: &Schema,
     ) -> Option<Vec<AExprSorted>> {
-        are_keys_sorted_any_modulo_constants(self.get(at), keys, expr_arena, input_schema)
+        are_keys_sorted_any_ignoring_constants(self.get(at), keys, expr_arena, input_schema)
     }
 
     pub fn are_keys_parted(
@@ -442,7 +442,7 @@ pub fn are_keys_sorted_any(
 /// constant columns of the order list are skipped. The keys left over must still be sorted, in
 /// order, as a prefix of the list, and there must be at least one. A constant key gets an
 /// arbitrary ascending sortedness: all its values are equal.
-pub fn are_keys_sorted_any_modulo_constants(
+pub fn are_keys_sorted_any_ignoring_constants(
     ir_sorted: Option<&IRSorted>,
     keys: &[ExprIR],
     expr_arena: &Arena<AExpr>,
