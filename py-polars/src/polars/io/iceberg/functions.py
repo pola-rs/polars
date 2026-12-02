@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Literal
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
-from polars.io.iceberg._catalog_resolver import check_catalog_name
+from polars.io.iceberg._catalog_resolver import (
+    CatalogDescriptor,
+    check_catalog_name,
+)
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
     IcebergCatalogTableDescriptor,
@@ -271,7 +274,7 @@ def scan_iceberg(
             # Resolved where the table is loaded, which may be another process.
             table_descriptor_ = IcebergCatalogTableDescriptor(
                 table_identifier=source,
-                catalog_config=check_catalog_name(catalog),
+                catalog_config=CatalogDescriptor(check_catalog_name(catalog)),
             )
         else:
             catalog_config, catalog_instance = (
@@ -425,7 +428,9 @@ def _catalog_table_wrap(
         table_=NoPickleOption(None),
         table_descriptor_=IcebergCatalogTableDescriptor(
             table_identifier=identifier,
-            catalog_config=catalog,
+            catalog_config=(
+                CatalogDescriptor(catalog) if isinstance(catalog, str) else catalog
+            ),
             catalog_=NoPickleOption(_reusable_catalog(catalog_instance)),
             display_name=display_name,
         ),

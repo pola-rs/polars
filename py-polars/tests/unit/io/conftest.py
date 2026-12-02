@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
     from pyiceberg.catalog import Catalog
 
+    from polars.io.iceberg._catalog_resolver import ResolvedCatalog
+
 
 @pytest.fixture
 def io_files_path() -> Path:
@@ -48,18 +50,20 @@ def reset_iceberg_catalog_resolver() -> Iterator[None]:
 
 
 def recording_catalog_resolver(
-    catalog: Catalog,
-) -> tuple[Callable[[str], Catalog], list[str]]:
+    catalog: Catalog, version: str = "v1"
+) -> tuple[Callable[[str], ResolvedCatalog], list[str]]:
     """A resolver that returns `catalog`, and the names it has been called with."""
+    from polars.io.iceberg._catalog_resolver import ResolvedCatalog
+
     names: list[str] = []
 
-    def resolve(name: str) -> Catalog:
+    def resolve(name: str) -> ResolvedCatalog:
         names.append(name)
-        return catalog
+        return ResolvedCatalog(catalog, version)
 
     return resolve, names
 
 
-def failing_catalog_resolver(name: str) -> Catalog:
+def failing_catalog_resolver(name: str) -> ResolvedCatalog:
     """A resolver for tests in which no catalog name may be resolved."""
     pytest.fail(f"resolver called for {name!r}")

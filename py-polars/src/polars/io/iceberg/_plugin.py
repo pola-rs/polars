@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from polars import LazyFrame
     from polars._typing import StorageOptionsDict
+    from polars.io.iceberg._catalog_resolver import CatalogDescriptor
 
 # Python distribution name of the plugin, as used with pip.
 PLUGIN_PACKAGE_NAME = "polars_iceberg"
@@ -128,7 +129,7 @@ def plugin_scan(
     use_metadata_statistics: bool,
     fast_deletion_count: bool,
     user_storage_options: StorageOptionsDict | None,
-    catalog_name: str | None = None,
+    catalog_descriptor: CatalogDescriptor | None = None,
 ) -> LazyFrame:
     """Plan the scan of `tbl` with the plugin; returns the native parquet scan."""
     from polars.io.iceberg._credentials import renewing_credential_provider
@@ -160,7 +161,7 @@ def plugin_scan(
         storage_options,
         user_storage_options,
         _table_location(tbl),
-        catalog_name=catalog_name,
+        catalog_descriptor=catalog_descriptor,
     )
     credential_provider = _init_credential_provider_builder(
         renewing_provider, metadata_location, storage_options, "scan_iceberg"

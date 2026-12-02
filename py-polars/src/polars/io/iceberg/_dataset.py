@@ -20,7 +20,11 @@ from polars.io.iceberg._cache import (
     get_metadata_file_cache,
     load_static_table,
 )
-from polars.io.iceberg._catalog_resolver import catalog_from
+from polars.io.iceberg._catalog_resolver import (
+    CatalogDescriptor,
+    catalog_from,
+    resolve_catalog_for_plan,
+)
 from polars.io.iceberg._planning import (
     group_equality_deletes,
     manifest_loader,
@@ -84,8 +88,10 @@ class IcebergScanTableSerializer(IcebergTableSerializer):
 @dataclass(kw_only=True)
 class IcebergCatalogTableDescriptor:
     table_identifier: str | pyiceberg.typedef.Identifier
-    # Either the catalog properties or the unresolved catalog_name
-    catalog_config: IcebergCatalogConfig | str
+    # Either the catalog properties, or the name to resolve it by. The name's
+    # version is pickled with it, so that every later resolution, also in another
+    # process, gets the same catalog or fails.
+    catalog_config: IcebergCatalogConfig | CatalogDescriptor
     # Used for table loads when set; `catalog_config` is the fallback after
     # unpickling, and for descriptors pickled without this field.
     catalog_: NoPickleOption[pyiceberg.catalog.Catalog] | None = None
@@ -100,11 +106,16 @@ class IcebergCatalogTableDescriptor:
             if verbose():
                 eprint("IcebergCatalogTableDescriptor: reuse catalog instance")
             return catalog
+        # A catalog name is resolved each time: caching is up to the resolver.
+        if isinstance(self.catalog_config, CatalogDescriptor):
+            resolved = resolve_catalog_for_plan(self.catalog_config)
+            self.catalog_config = CatalogDescriptor(
+                self.catalog_config.name, resolved.version
+            )
+            return resolved.catalog
         catalog = catalog_from(self.catalog_config)
-        # Kept for the next loads, e.g. credential renewals. A catalog name is
-        # resolved each time: caching is up to the resolver.
-        if not isinstance(self.catalog_config, str):
-            self.catalog_ = NoPickleOption(_reusable_catalog(catalog))
+        # Kept for the next loads, e.g. credential renewals.
+        self.catalog_ = NoPickleOption(_reusable_catalog(catalog))
         return catalog
 
 
@@ -190,8 +201,8 @@ class IcebergTableWrap:
                     "catalog table descriptor: "
                     f"{descriptor.table_identifier = }, "
                     + (
-                        f"catalog name {descriptor.catalog_config!r}"
-                        if isinstance(descriptor.catalog_config, str)
+                        f"catalog name {descriptor.catalog_config.name!r}"
+                        if isinstance(descriptor.catalog_config, CatalogDescriptor)
                         else f"{descriptor.catalog_config.class_ = }"
                     )
                     if isinstance(descriptor, IcebergCatalogTableDescriptor)
@@ -215,11 +226,11 @@ class IcebergTableWrap:
 
         return self.table_.get()  # type: ignore[return-value]
 
-    def catalog_name(self) -> str | None:
-        """The catalog's name, if the table is loaded from a catalog by name."""
+    def catalog_descriptor(self) -> CatalogDescriptor | None:
+        """The catalog's name and version, if the table is loaded by catalog name."""
         descriptor = self.table_descriptor_
         if isinstance(descriptor, IcebergCatalogTableDescriptor) and isinstance(
-            descriptor.catalog_config, str
+            descriptor.catalog_config, CatalogDescriptor
         ):
             return descriptor.catalog_config
         return None
@@ -231,10 +242,7 @@ class IcebergTableWrap:
         return schema_to_pyarrow(self.get().schema())
 
     def __getstate__(self) -> dict[str, Any]:
-        descriptor = self.table_descriptor_
-        by_name = isinstance(descriptor, IcebergCatalogTableDescriptor) and isinstance(
-            descriptor.catalog_config, str
-        )
+        by_name = self.catalog_descriptor() is not None
 
         # A catalog name stays a name: the table loaded here is not pinned, so the
         # process that unpickles this loads it through its own resolver.
@@ -637,7 +645,7 @@ class IcebergScanResolver:
                     use_metadata_statistics=self.use_metadata_statistics,
                     fast_deletion_count=self.fast_deletion_count,
                     user_storage_options=self.table.iceberg_storage_properties,
-                    catalog_name=self.table.catalog_name(),
+                    catalog_descriptor=self.table.catalog_descriptor(),
                 )
             except NotImplementedError as e:
                 # A table feature the plugin does not support (e.g. equality deletes),
@@ -1058,7 +1066,7 @@ class IcebergScanResolver:
                 storage_options,
                 self.table.iceberg_storage_properties,
                 _data_location(tbl),
-                catalog_name=self.table.catalog_name(),
+                catalog_descriptor=self.table.catalog_descriptor(),
             )
 
             mapped_names = name_mapping_by_field_id(tbl)

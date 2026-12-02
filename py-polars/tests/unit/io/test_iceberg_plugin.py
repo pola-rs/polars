@@ -1576,7 +1576,9 @@ def test_iceberg_plugin_renews_vended_credentials(
 
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: tbl)
     plmonkeypatch.setattr(
-        _catalog_resolver, "ICEBERG_CATALOG_RESOLVER", lambda name: catalog
+        _catalog_resolver,
+        "ICEBERG_CATALOG_RESOLVER",
+        lambda name: _catalog_resolver.ResolvedCatalog(catalog, "v1"),
     )
     with pytest.raises(_ScanArgs) as e:
         pl.scan_iceberg("ns.t", catalog="sales").collect()
