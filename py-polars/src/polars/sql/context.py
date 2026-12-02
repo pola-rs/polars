@@ -617,6 +617,11 @@ class SQLContext(Generic[FrameType]):
         """
         probes = {} if probes is None else probes
         if (stmt := self._ctxt.catalog_statement(query)) is not None:
+            if stmt["kind"] in ("show_tables", "show_schemas"):
+                if params:
+                    msg = "query parameters are not supported in a SHOW statement"
+                    raise SQLInterfaceError(msg)
+                return self._show_catalog(stmt, probes)._ldf
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
@@ -650,6 +655,25 @@ class SQLContext(Generic[FrameType]):
                 parent,
             )
         return _ref_of_probe(catalog_name, identifier, probes[key], strict=strict)
+
+    def _show_catalog(self, stmt: dict[str, Any], probes: _RefProbes) -> LazyFrame:
+        """The listing of a `SHOW TABLES IN` or `SHOW SCHEMAS` of attached catalogs."""
+        from polars.functions import col
+
+        if stmt["kind"] == "show_tables":
+            catalog = self._catalog_of(stmt["catalog"], probes)
+            listing = _list_catalog_tables(catalog, stmt)
+            column = "name"
+        else:
+            parents = [
+                (name, self._catalog_of(name, probes), tuple(namespace))
+                for name, namespace in stmt["parents"]
+            ]
+            listing = _list_catalog_schemas(parents, stmt["current"])
+            column = "schema_name"
+        if stmt["regex"] is not None:
+            listing = listing.filter(col(column).str.contains(stmt["regex"]))
+        return listing.lazy()
 
     def _catalog_of(
         self, catalog_name: str, probes: _RefProbes
@@ -1016,6 +1040,10 @@ class SQLContext(Generic[FrameType]):
         A catalog table can be read as of a snapshot, a branch or tag, or a point
         in time: `FROM <name> FOR VERSION AS OF <id or 'ref'>`, `FOR TIMESTAMP AS OF
         <timestamp>`, or `AT (VERSION => ...)`. See :ref:`FROM <from>`.
+
+        `SHOW TABLES IN <schema>` lists the tables of a catalog namespace, and
+        `SHOW SCHEMAS` the namespaces of the attached catalogs. See
+        :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>`.
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
         like the tables registered there. If that detaches the default catalog, the
@@ -2689,6 +2717,178 @@ def _create_catalog_namespace(
     return response
 
 
+def _list_catalog_tables(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    """The names of the tables in the namespace of a `SHOW TABLES IN`, sorted."""
+    from polars.datatypes import String
+
+    namespace: tuple[str, ...] = tuple(stmt["namespace"])
+    identifiers = _list_namespace(
+        catalog.list_tables,
+        catalog,
+        stmt["catalog"],
+        stmt["name"],
+        namespace,
+        "SHOW TABLES",
+    )
+    names = _listed_children(identifiers, namespace, "table", stmt["catalog"])
+    return DataFrame({"name": sorted(names)}, schema={"name": String})
+
+
+def _list_catalog_schemas(
+    parents: list[tuple[str, pyiceberg.catalog.Catalog, tuple[str, ...]]],
+    current: tuple[str, list[str]] | None,
+) -> DataFrame:
+    """The child namespaces of `parents` for a `SHOW SCHEMAS`, sorted."""
+    from polars.datatypes import Boolean, String
+
+    rows = []
+    for name, catalog, parent in parents:
+        try:
+            if parent:
+                written = _display_name([name, *parent])
+                children = _list_namespace(
+                    catalog.list_namespaces,
+                    catalog,
+                    name,
+                    written,
+                    parent,
+                    "SHOW SCHEMAS",
+                )
+            else:
+                children = catalog.list_namespaces(parent)
+            listed = _listed_children(children, parent, "schema", name)
+        except Exception as error:
+            if len(parents) > 1:
+                error.add_note(
+                    f"the schemas of catalog '{name}' could not be listed; "
+                    "`SHOW SCHEMAS IN <catalog>` lists one catalog"
+                )
+            raise
+        for child in listed:
+            full = [*parent, child]
+            is_current = current is not None and current == (name, full)
+            rows.append((name, child, is_current))
+    return DataFrame(
+        sorted(rows),
+        schema={"database_name": String, "schema_name": String, "current": Boolean},
+        orient="row",
+    )
+
+
+def _list_namespace(
+    list_children: Callable[[tuple[str, ...]], list[tuple[str, ...]]],
+    catalog: pyiceberg.catalog.Catalog,
+    catalog_name: str,
+    name: str,
+    namespace: tuple[str, ...],
+    statement: str,
+) -> list[tuple[str, ...]]:
+    """The listing of `namespace`; an error if it does not exist."""
+    # A failed listing never becomes a result: existence only picks the error.
+    try:
+        listed = list(list_children(namespace))
+    except Exception as error:
+        exists: bool | None
+        try:
+            exists = bool(catalog.namespace_exists(namespace))
+        except Exception as probe_error:
+            exists = None
+            error.add_note(
+                "whether the namespace exists could not be checked either: "
+                f"{type(probe_error).__name__}: {probe_error}"
+            )
+        if exists is None:
+            raise
+        if not exists:
+            raise _missing_namespace(catalog_name, name, namespace) from error
+        error.add_note(
+            f"catalog '{catalog_name}' has namespace "
+            f"'{_display_name(namespace)}', but could not list it"
+        )
+        raise
+    if not listed:
+        if not catalog.namespace_exists(namespace):
+            raise _missing_namespace(catalog_name, name, namespace)
+        _check_dotted_parts(catalog, catalog_name, namespace, statement)
+    return listed
+
+
+def _missing_namespace(
+    catalog_name: str, name: str, namespace: tuple[str, ...]
+) -> Exception:
+    """The error for a listed namespace that does not exist."""
+    from pyiceberg.exceptions import NoSuchNamespaceError
+
+    msg = (
+        f"schema '{name}' does not exist: catalog '{catalog_name}' has no namespace "
+        f"'{_display_name(namespace)}'; catalog identifiers are case-sensitive"
+    )
+    return NoSuchNamespaceError(msg)
+
+
+def _check_dotted_parts(
+    catalog: pyiceberg.catalog.Catalog,
+    catalog_name: str,
+    namespace: tuple[str, ...],
+    statement: str,
+) -> None:
+    """An error if a part of `namespace` holds a dot and the split form exists too."""
+    split = tuple(part for written in namespace for part in written.split("."))
+    # A catalog refuses a namespace with an empty or blank part.
+    if split == namespace or not all(part.strip() for part in split):
+        return
+    display = _display_name(namespace)
+    try:
+        ambiguous = catalog.namespace_exists(split)
+    except Exception as error:
+        error.add_note(
+            f"checking namespace '{'.'.join(split)}' of catalog '{catalog_name}', as "
+            f"namespace '{display}' holds a dot inside a part and lists empty"
+        )
+        raise
+    if ambiguous:
+        msg = (
+            f"namespace '{display}' of catalog '{catalog_name}' is ambiguous: the "
+            f"catalog also has '{'.'.join(split)}', and may not keep a dot inside a "
+            f"part; write `{statement} IN {_sql_name([catalog_name, *split])}`"
+        )
+        raise SQLInterfaceError(msg)
+
+
+def _listed_children(
+    identifiers: Sequence[Sequence[str]],
+    parent: tuple[str, ...],
+    kind: str,
+    catalog_name: str,
+) -> list[str]:
+    """The names in a listing of `parent`, each checked to be directly in it."""
+    names = []
+    for identifier in identifiers:
+        parts = tuple(identifier)
+        if len(parts) != len(parent) + 1 or parts[:-1] != parent:
+            where = f"namespace '{_display_name(parent)}'" if parent else "its root"
+            # A table's parts before its name are its namespace as the catalog has it.
+            if (
+                parent
+                and len(parts) > 1
+                and (kind == "table" or len(parts) == len(parent) + 1)
+            ):
+                statement = "SHOW TABLES" if kind == "table" else "SHOW SCHEMAS"
+                spelled = _sql_name([catalog_name, *parts[:-1]])
+                hint = f"write `{statement} IN {spelled}` for the catalog's spelling"
+            else:
+                hint = "the catalog's `list_namespaces` lists it as the catalog has it"
+            msg = (
+                f"catalog '{catalog_name}' listed {kind} {_display_name(parts)!r}, "
+                f"which is not directly in {where}; {hint}"
+            )
+            raise SQLInterfaceError(msg)
+        names.append(parts[-1])
+    return names
+
+
 def _drop_catalog_namespace(
     catalog: pyiceberg.catalog.Catalog, ddl: dict[str, Any]
 ) -> str:
@@ -3617,6 +3817,21 @@ def _iceberg_promotes(current: Any, target: Any) -> bool:
 def _display_name(parts: Sequence[str]) -> str:
     """A table name for messages, with parts containing dots quoted."""
     return ".".join(f'"{part}"' if "." in part else part for part in parts)
+
+
+def _sql_name(parts: Sequence[str]) -> str:
+    """A name as SQL writes it, each part quoted unless a plain lowercase identifier."""
+    # Keep in step with `sql_name` in crates/polars-sql/src/show.rs.
+    return ".".join(
+        part
+        if re.fullmatch(r"[a-z_][a-z0-9_]*", part) and part not in _PARENT_TYPES
+        else '"' + part.replace('"', '""') + '"'
+        for part in parts
+    )
+
+
+# Words the parser takes as a parent type right after `SHOW ... IN`.
+_PARENT_TYPES = {"account", "database", "schema", "table", "view"}
 
 
 def _listed(identifiers: Sequence[tuple[str, ...]], limit: int = 3) -> str:

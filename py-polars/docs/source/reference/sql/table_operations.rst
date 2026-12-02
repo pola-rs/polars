@@ -41,8 +41,10 @@ Table Operations
      - Update, delete and insert rows of a table in an attached catalog from a source.
    * - :ref:`SHOW FUNCTIONS <show_functions>`
      - Returns the names of the SQL functions, optionally those that match a pattern.
+   * - :ref:`SHOW SCHEMAS <show_schemas>`
+     - Lists the schemas (namespaces) of the attached catalogs.
    * - :ref:`SHOW TABLES <show_tables>`
-     - Returns a list of all tables and views registered in the given context.
+     - Lists the tables and views registered in the context, or the tables in a catalog schema.
    * - :ref:`INFORMATION_SCHEMA.COLUMNS <information_schema_columns>`
      - A table with a row per column of each table and view registered in the given context.
    * - :ref:`GENERATE_SERIES <generate_series_table_func>`
@@ -571,10 +573,20 @@ an empty table from the schema of an existing table.
 
     CREATE TABLE new_table LIKE existing_table
 
+**Existing tables:** a table of the same name, registered or created by SQL, is an error,
+unless ``IF NOT EXISTS`` (leave it as it is) or ``OR REPLACE`` (replace it) is given. The
+query of ``OR REPLACE`` can read the table it replaces. A view of that name is never
+replaced. Postgres has no ``CREATE OR REPLACE TABLE``; there, use ``DROP TABLE IF EXISTS``
+first, which works here too.
+
+.. code-block:: sql
+
+    CREATE OR REPLACE TABLE staging AS
+    SELECT * FROM staging WHERE value > 42
+
 **Temporary tables:** ``CREATE TEMP TABLE`` (or ``TEMPORARY``) always registers the
-table in the context, also when a default catalog is attached. Unlike ``CREATE TABLE``,
-it raises an error if the table already exists, unless ``IF NOT EXISTS`` (leave it as it
-is) or ``OR REPLACE`` (replace it) is given.
+table in the context, also when a default catalog is attached, where ``CREATE TABLE``
+creates a catalog table.
 
 .. code-block:: sql
 
@@ -943,17 +955,50 @@ case-insensitive, and so is the pattern.
 
     SHOW FUNCTIONS LIKE 'regexp%'
 
+.. _show_schemas:
+
+SHOW SCHEMAS
+------------
+Lists the schemas (namespaces) of the catalogs attached with
+:meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
+catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
+unqualified table names resolve to, which is the ``default_namespace`` of the default catalog.
+
+On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. Use
+``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
+nested inside a schema. ``FROM`` works the same as ``IN``.
+
+To filter by name, add ``LIKE`` with a pattern (matched as by the ``LIKE`` operator), or
+``ILIKE`` to ignore case.
+
+**Example:**
+
+.. code-block:: sql
+
+    SHOW SCHEMAS
+    SHOW SCHEMAS IN lake LIKE 'sales%'
+
 .. _show_tables:
 
 SHOW TABLES
 -----------
-Returns a list of all tables and views registered in the given context.
+Lists the tables and views registered in the context, in a column ``name``.
+
+To list the tables in a schema of an attached catalog, add ``IN <catalog>.<schema>`` (or
+``FROM``). The schema is named the same way as in ``CREATE SCHEMA``, so ``IN <schema>``
+uses the default catalog. Views in the catalog are not included. If the schema does not
+exist, an error is raised.
+
+To filter by name, add ``LIKE`` with a pattern (matched as by the ``LIKE`` operator), or
+``ILIKE`` to ignore case.
 
 **Example:**
 
 .. code-block:: sql
 
     SHOW TABLES
+    SHOW TABLES IN lake.sales
+    SHOW TABLES IN lake.sales LIKE 'order%'
 
 .. _information_schema_columns:
 
