@@ -434,6 +434,19 @@ pub fn optimize(
 
     call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
 
+    // A resolver can return a recursive query. The late passes then need what the early ones
+    // got: the streaming engine mode, and the recursive handling of caches.
+    let mut has_recursive = has_recursive;
+    if has_dsl_resolvers && !has_recursive {
+        let mut members = MemberCollector::new();
+        members.collect(root, ir_arena, expr_arena, false);
+        if members.has_recursive {
+            has_recursive = true;
+            opt_flags |= OptFlags::STREAMING;
+            opt_flags &= !OptFlags::GPU;
+        }
+    }
+
     // Resolver scans are available only now. Attach filters solely to joins
     // containing them; existing runtime filters and cache boundaries are retained.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE)

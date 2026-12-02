@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pickle
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -128,6 +130,23 @@ def test_independent_plugin_capsule_ids(
         pl.exceptions.ComputeError, match="unsupported polars_delta plugin ID"
     ):
         pl.scan_delta(tmp_path).collect()
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+def test_resolver_explicit_version_rejects_replaced_table(
+    tmp_path: Path, planner: str, pickled: bool
+) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    scan = pl.scan_delta(
+        DeltaTable(tmp_path), version=0, use_pyarrow=planner == "pyarrow"
+    )
+    if pickled:
+        scan = pickle.loads(pickle.dumps(scan))
+    # The scan reopens the URI for time travel: another table there is not its table.
+    shutil.rmtree(tmp_path)
+    pl.DataFrame({"a": [2]}).write_delta(tmp_path)
+    with pytest.raises(pl.exceptions.ComputeError, match="it was replaced"):
+        scan.collect()
 
 
 def test_resolver_runtime_filter_mixed_scan_and_repeated_collect(
