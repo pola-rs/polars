@@ -551,8 +551,9 @@ pub fn are_keys_sorted_any(
 /// order, as a prefix of the list, and there must be at least one. A constant key gets an
 /// arbitrary ascending sortedness: all its values are equal.
 ///
-/// With `stated_only`, only stated facts count: the sorted path of a group_by needs the real
-/// order, which an inferred fact doesn't promise.
+/// With `stated_only`, only stated facts count. Inferred facts are trusted as much as stated
+/// ones; the flag is for speed: the sorted group_by can be slower than hash, so a group_by uses
+/// only stated facts (as before) until the sorted path is fast.
 pub fn are_keys_sorted_any_modulo_constants(
     ir_sorted: Option<&IRSorted>,
     keys: &[ExprIR],
