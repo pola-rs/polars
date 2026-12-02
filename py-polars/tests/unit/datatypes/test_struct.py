@@ -1766,7 +1766,12 @@ def test_struct_field_list_eval_17356() -> None:
                     {"name": "Alice", "age": 65, "car": "Volvo"},
                 ],
             ]
-        }
+        },
+        schema={
+            "items": pl.List(
+                pl.Struct({"name": pl.String, "age": pl.Int64, "car": pl.String})
+            )
+        },
     )
 
     assert df.select(
@@ -1778,7 +1783,7 @@ def test_struct_field_list_eval_17356() -> None:
     ).to_dict(as_series=False) == {
         "items": [
             [{"name": "JOHN", "age": 30, "car": "Mazda"}],
-            [{"name": "ALICE", "age": 65, "car": "Mazda"}],
+            [{"name": "ALICE", "age": 65, "car": "Volvo"}],
         ],
     }
 

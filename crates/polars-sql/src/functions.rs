@@ -3989,7 +3989,8 @@ impl SQLFunctionVisitor<'_> {
         };
         let rows = self.rows_read();
         let sum = c.clone().sum();
-        let total = if is_distinct {
+        // The product with a NULL can't be cast back to the Null dtype of its SUM.
+        let total = if is_distinct || matches!(&c, Expr::Literal(lv) if lv.is_null()) {
             sum
         } else {
             // Signed: an integer constant takes the other operand's type.

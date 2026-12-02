@@ -525,6 +525,8 @@ impl DataType {
 
         use DataType as D;
         Some(match (self, to) {
+            (_, D::Null) => false,
+
             #[cfg(feature = "dtype-categorical")]
             (D::Categorical(_, _) | D::Enum(_, _), D::Binary)
             | (D::Binary, D::Categorical(_, _) | D::Enum(_, _)) => false, // TODO @ cat-rework: why can we not cast to Binary?
@@ -616,7 +618,6 @@ impl DataType {
                 #[cfg(feature = "dtype-decimal")]
                 D::Decimal(_, _) => true,
                 D::String | D::Binary => true,
-                D::Null => return None,
                 #[cfg(feature = "dtype-extension")]
                 D::Extension(_, _) => return None,
                 _ => false,

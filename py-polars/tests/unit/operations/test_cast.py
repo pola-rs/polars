@@ -1266,6 +1266,9 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.Boolean, pl.Datetime("us")),
         (pl.Boolean, pl.Duration("us")),
         (pl.Boolean, pl.Time),
+        (pl.Int64, pl.Null),
+        (pl.Boolean, pl.Null),
+        (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Null})),
         (pl.Extension("test.ext", pl.Int64), pl.Int64),
         (pl.Extension("test.ext", pl.Int64), pl.Boolean),
     ],
@@ -1356,3 +1359,8 @@ def test_cast_boolean_to_temporal_raises(dtype: PolarsDataType, strict: bool) ->
 def test_cast_struct_to_non_struct_raises(strict: bool) -> None:
     with pytest.raises(InvalidOperationError, match="not supported"):
         pl.Series([{"a": 1, "b": 2}]).cast(pl.Int64, strict=strict)
+
+
+def test_cast_to_null_raises() -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([1, None]).cast(pl.Null, strict=False)
