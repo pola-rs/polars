@@ -8982,7 +8982,7 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
 
     assert lf.collect().to_series().to_list() == [1, 2, 3]
     # 1 of 2 columns kept.
-    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, 1)]]
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 1)]]
 
 
 def _count_opens(
@@ -11161,7 +11161,7 @@ def test_scan_iceberg_pruned_metadata_by_field_id(
     plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
 
     assert_frame_equal(q.collect(), expected)
-    assert q._ldf._retained_parquet_metadata_columns() == [[(0, n_columns)]]
+    assert q._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
 
 
 @pytest.mark.write_disk
@@ -11193,7 +11193,7 @@ def test_scan_iceberg_pruned_metadata_without_field_ids(
     lf = scan_resolved_heavy(tbl).select("renamed")
 
     assert_frame_equal(lf.collect(), pl.DataFrame({"renamed": [1, 2]}))
-    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, 2)]]
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
 
 
 @pytest.mark.write_disk
@@ -11228,7 +11228,7 @@ def test_scan_parquet_pruned_metadata_mapped_extra_columns(
         missing_columns="insert",
     ).select("b")
 
-    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, n_columns)]]
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
     with (
         pytest.raises(pl.exceptions.SchemaError, match="extra column")
         if extra_columns == "raise"

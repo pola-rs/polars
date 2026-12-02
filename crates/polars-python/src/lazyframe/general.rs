@@ -589,17 +589,48 @@ impl PyLazyFrame {
     }
 
     /// Optimize and return retained `(source index, row group count)` pairs for tests,
-    /// grouped by Parquet scan.
+    /// grouped by Parquet scan. With `columns`, the column count instead.
     #[cfg(feature = "parquet")]
-    fn _retained_parquet_footers(&self, py: Python) -> PyResult<Vec<Vec<(usize, usize)>>> {
-        retained_parquet_footers(self, py, |md| md.row_groups.len())
-    }
+    #[pyo3(signature = (columns=false))]
+    fn _retained_parquet_footers(
+        &self,
+        py: Python,
+        columns: bool,
+    ) -> PyResult<Vec<Vec<(usize, usize)>>> {
+        use polars_plan::dsl::FileScanIR;
+        use polars_plan::plans::{ArenaLpIter as _, IR};
 
-    /// Optimize and return retained `(source index, column count)` pairs for tests,
-    /// grouped by Parquet scan.
-    #[cfg(feature = "parquet")]
-    fn _retained_parquet_metadata_columns(&self, py: Python) -> PyResult<Vec<Vec<(usize, usize)>>> {
-        retained_parquet_footers(self, py, |md| md.schema_descr.columns().len())
+        py.enter_polars(|| {
+            let plan = self.ldf.read().clone().to_alp_optimized()?;
+
+            PolarsResult::Ok(
+                plan.lp_arena
+                    .iter(plan.lp_top)
+                    .filter_map(|(_, ir)| match ir {
+                        IR::Scan { scan_type, .. } => match scan_type.as_ref() {
+                            FileScanIR::Parquet {
+                                metadata_per_source,
+                                ..
+                            } => Some(
+                                metadata_per_source
+                                    .iter_resolved()
+                                    .map(|(i, md)| {
+                                        let n = if columns {
+                                            md.schema_descr.columns().len()
+                                        } else {
+                                            md.row_groups.len()
+                                        };
+                                        (i, n)
+                                    })
+                                    .collect(),
+                            ),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        })
     }
 
     fn to_dot(&self, py: Python<'_>, optimized: bool) -> PyResult<String> {
@@ -1799,39 +1830,4 @@ impl Iterator for ArrowStreamIterator {
             }
         }
     }
-}
-
-#[cfg(feature = "parquet")]
-fn retained_parquet_footers(
-    ldf: &PyLazyFrame,
-    py: Python,
-    f: fn(&polars_parquet::parquet::metadata::FileMetadata) -> usize,
-) -> PyResult<Vec<Vec<(usize, usize)>>> {
-    use polars_plan::dsl::FileScanIR;
-    use polars_plan::plans::ArenaLpIter as _;
-
-    py.enter_polars(|| {
-        let plan = ldf.ldf.read().clone().to_alp_optimized()?;
-
-        PolarsResult::Ok(
-            plan.lp_arena
-                .iter(plan.lp_top)
-                .filter_map(|(_, ir)| match ir {
-                    IR::Scan { scan_type, .. } => match scan_type.as_ref() {
-                        FileScanIR::Parquet {
-                            metadata_per_source,
-                            ..
-                        } => Some(
-                            metadata_per_source
-                                .iter_resolved()
-                                .map(|(i, md)| (i, f(md)))
-                                .collect(),
-                        ),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect(),
-        )
-    })
 }
