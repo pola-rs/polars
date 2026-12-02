@@ -50,6 +50,7 @@ fn ref_suffix_tuple(table: &CatalogTable) -> Option<(&'static str, String, Vec<S
 /// Set the catalog, identifier and ref suffix of a statement's table.
 fn set_table(dict: &Bound<'_, PyDict>, table: CatalogTable) -> PyResult<()> {
     dict.set_item("ref_suffix", ref_suffix_tuple(&table))?;
+    dict.set_item("branch", table.branch)?;
     dict.set_item("catalog", table.catalog)?;
     dict.set_item("identifier", table.identifier)
 }
@@ -239,6 +240,7 @@ impl PySQLContext {
             CatalogStatement::CreateTable {
                 name,
                 table,
+                or_replace,
                 if_not_exists,
                 schema,
                 query,
@@ -250,6 +252,7 @@ impl PySQLContext {
                 dict.set_item("kind", "create_table")?;
                 dict.set_item("name", name)?;
                 set_table(&dict, table)?;
+                dict.set_item("or_replace", or_replace)?;
                 dict.set_item("if_not_exists", if_not_exists)?;
                 dict.set_item("schema", Wrap(schema))?;
                 dict.set_item("query", query)?;
