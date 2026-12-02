@@ -8019,6 +8019,202 @@ def test_catalog_branch_dml(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_catalog_branch_clause(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "ALTER TABLE t CREATE BRANCH x",
+        "INSERT INTO t VALUES (3, 'main')",
+    ]:
+        ctx.execute(statement)
+    main = table_rows(lake, "tpch", "t")
+    # A table named as a ref of `t`, with its own branch.
+    lake.create_namespace(("tpch", "t"))
+    nested = lake.create_table(
+        ("tpch", "t", "branch_dev"),
+        schema=pl.Schema({"k": pl.Int64, "v": pl.String}).to_arrow(),
+    )
+    pl.DataFrame({"k": [1], "v": ["a"]}).write_iceberg(nested, mode="append")
+    snapshot = nested.current_snapshot()
+    assert snapshot is not None
+    nested.manage_snapshots().create_branch(snapshot.snapshot_id, "b").commit()
+    # A write keyword in a qualified name is a name part.
+    ctx.execute('CREATE TABLE "update" (k BIGINT)')
+    ctx.execute('INSERT INTO "update" VALUES (1)')
+    for name in ["update", "tpch.update"]:
+        query = f"SELECT * FROM {name} u FOR VERSION AS OF 'main'"
+        assert ctx.execute(query, eager=True).rows() == [(1,)]
+    table_exists = lake.table_exists
+
+    # A catalog that rejects nested namespaces: the clause needs no probe.
+    def flat_only(identifier: Any) -> bool:
+        if len(identifier) > 2:
+            raise ServerError(str(identifier))
+        return bool(table_exists(identifier))
+
+    monkeypatch.setattr(lake, "table_exists", flat_only)
+    # The written name is a table's: no probe, no ref of `t` written.
+    with pytest.raises(NoSuchTableError) as exc:
+        ctx.execute(
+            "INSERT INTO lake.tpch.t.branch_x FOR VERSION AS OF 'x' VALUES (9, 'z')"
+        )
+    assert "write lake.tpch.t FOR VERSION AS OF 'x'" in exc.value.__notes__[-1]
+    ctx.execute(
+        "MERGE INTO tpch.t.branch_dev FOR VERSION AS OF 'b' AS d "
+        "USING tpch.t.branch_dev AS s ON d.k = s.k WHEN MATCHED THEN UPDATE SET v = 'm'"
+    )
+    # An alias written with AS stays an alias.
+    assert ctx.execute('SELECT * FROM t AS "@dev"', eager=True).height == 3
+
+    def dev() -> list[tuple[Any, ...]]:
+        query = "SELECT * FROM t FOR VERSION AS OF 'dev' ORDER BY k"
+        return ctx.execute(query, eager=True).rows()
+
+    res = ctx.execute(
+        "INSERT INTO lake.tpch.t FOR VERSION AS OF 'dev' (k, v) SELECT k + 10, v FROM t",
+        eager=True,
+    )
+    assert res.item() == "INSERT INTO lake.tpch.t (branch 'dev')"
+    assert dev() == [(1, "a"), (2, "b"), (11, "a"), (12, "b"), (13, "main")]
+    ctx.execute("UPDATE t AS d FOR VERSION AS OF 'dev' SET v = 'u' WHERE k = 1")
+    assert dev()[0] == (1, "u")
+    ctx.execute("DELETE FROM t VERSION AS OF 'dev' WHERE k > 11")
+    ctx.execute(
+        "MERGE INTO t FOR VERSION AS OF 'dev' AS d USING t AS s ON d.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = 'm' WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'n')"
+    )
+    assert dev() == [(1, "m"), (2, "m"), (3, "n"), (11, "a")]
+    ctx.execute(
+        "WITH s AS (SELECT k FROM t FOR VERSION AS OF 'dev' WHERE k > 10) "
+        "INSERT OVERWRITE t FOR VERSION AS OF 'dev' SELECT k, 'o' FROM s"
+    )
+    assert dev() == [(11, "o")]
+    res = ctx.execute("TRUNCATE TABLE t FOR VERSION AS OF 'dev'", eager=True)
+    assert res.item() == "TRUNCATE TABLE lake.tpch.t (branch 'dev')"
+    assert dev() == []
+    ctx.execute("INSERT INTO t FOR VERSION AS OF 'main' VALUES (4, 'main')")
+    query = "SELECT * FROM t FOR VERSION AS OF 'x' ORDER BY k"
+    assert ctx.execute(query, eager=True).rows() == [(1, "a"), (2, "b")]
+    assert dev() == []
+    assert table_rows(lake, "tpch", "t") == [*main, (4, "main")]
+    monkeypatch.setattr(lake, "table_exists", table_exists)
+    query = "SELECT * FROM tpch.t.branch_dev FOR VERSION AS OF '{}'"
+    assert ctx.execute(query.format("b"), eager=True).rows() == [(1, "m")]
+    assert ctx.execute(query.format("main"), eager=True).rows() == [(1, "a")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "error", "match"),
+    [
+        (
+            "INSERT INTO hist FOR VERSION AS OF 'v1' VALUES (9)",
+            InvalidOperationError,
+            "a tag names",
+        ),
+        (
+            "DELETE FROM hist FOR VERSION AS OF 'nope' WHERE k = 0",
+            ValueError,
+            "no branch 'nope'",
+        ),
+        (
+            "TRUNCATE TABLE IF EXISTS hist FOR VERSION AS OF 'nope'",
+            ValueError,
+            "no branch 'nope'",
+        ),
+        (
+            "UPDATE hist FOR TIMESTAMP AS OF '2024-01-01' SET k = 1",
+            SQLInterfaceError,
+            "a write takes a branch",
+        ),
+        (
+            "MERGE INTO hist FOR VERSION AS OF b1 USING hist AS s ON hist.k = s.k WHEN MATCHED THEN DELETE",
+            SQLInterfaceError,
+            "quote a branch or tag name, 'b1'",
+        ),
+        (
+            "INSERT INTO hist VALUES (9) FOR VERSION AS OF 'b1'",
+            SQLInterfaceError,
+            None,
+        ),
+        (
+            "INSERT INTO frame FOR VERSION AS OF 'b1' VALUES (9, 'z')",
+            SQLInterfaceError,
+            "of a catalog table can be written",
+        ),
+        (
+            "DELETE FROM frame FOR VERSION AS OF 'b1' WHERE k = 0",
+            SQLInterfaceError,
+            "of a catalog table can be written",
+        ),
+        (
+            "SELECT * FROM hist FOR VERSION AS OF 'b1' FOR VERSION AS OF 'v1'",
+            SQLInterfaceError,
+            "takes one time travel clause",
+        ),
+        (
+            "TRUNCATE TABLE hist AT (VERSION => 'b1')",
+            SQLInterfaceError,
+            "not `AT (VERSION => 'b1')`",
+        ),
+        (
+            "DELETE FROM hist AT (VERSION => 'b1') WHERE k = 0",
+            SQLInterfaceError,
+            "not `AT (VERSION => 'b1')`",
+        ),
+        (
+            "CREATE MACRO m() AS TABLE INSERT INTO hist FOR VERSION AS OF 'b1' VALUES (9)",
+            SQLInterfaceError,
+            "not supported here",
+        ),
+        (
+            "CREATE TABLE c AS INSERT INTO hist FOR VERSION AS OF 'b1' VALUES (9)",
+            SQLInterfaceError,
+            "not supported here",
+        ),
+        ("TRUNCATE TABLE IF EXISTS hist@b1", SQLInterfaceError, "unquoted `@`"),
+        ("CREATE TABLE hist@b1 (k INT)", SQLInterfaceError, "unquoted `@`"),
+        ("DROP TABLE IF EXISTS hist@b1", SQLInterfaceError, "unquoted `@`"),
+        ("SELECT * FROM hist@b1", SQLInterfaceError, "unquoted `@`"),
+        (
+            "DELETE FROM hist @b1 WHERE k = 0",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+        ("SELECT * FROM hist @b1", SQLInterfaceError, "write FOR VERSION AS OF 'b1'"),
+        (
+            "UPDATE hist @b1 SET k = 1",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+        (
+            "MERGE INTO hist @b1 USING hist AS s ON k = s.k WHEN MATCHED THEN DELETE",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+    ],
+)
+def test_catalog_branch_clause_refused(
+    history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
+    query: str,
+    error: type[Exception],
+    match: str | None,
+) -> None:
+    ctx, _ = history
+    ctx.register("frame", pl.DataFrame({"k": [1], "v": ["a"]}))
+    read = "SELECT * FROM hist FOR VERSION AS OF '{}' ORDER BY k"
+    rows = [ctx.execute(read.format(ref), eager=True) for ref in ["main", "b1"]]
+    with pytest.raises(error, match=None if match is None else re.escape(match)):
+        ctx.execute(query, eager=True)
+    for ref, before in zip(["main", "b1"], rows, strict=True):
+        assert_frame_equal(ctx.execute(read.format(ref), eager=True), before)
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["deleted", "appended", "rolled back"])
 def test_catalog_branch_replace_from_newer_table(
     lake: CountingCatalog, change: str
@@ -8206,7 +8402,7 @@ def test_catalog_branch_dml_concurrent(
         (
             "DELETE FROM hist FOR VERSION AS OF {0} WHERE k = 0",
             SQLInterfaceError,
-            "time travel is for reads only",
+            "a write takes a branch",
         ),
         (
             "SELECT substring(v FROM k FOR VERSION AS OF 1) FROM local",
@@ -8424,8 +8620,14 @@ def test_catalog_time_travel_table_without_snapshots(lake: CountingCatalog) -> N
     query = "SELECT * FROM empty FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 00:00:00'"
     with pytest.raises(ValueError, match="has no snapshots"):
         ctx.execute(query, eager=True)
-    with pytest.raises(SQLInterfaceError, match="invalid table name"):
-        ctx.execute('SELECT * FROM lineitem."\x00snapshot:1"', eager=True)
+    # No written name holds a version part, also on a write.
+    for query, match in [
+        ('SELECT * FROM lineitem."\x00snapshot:1"', "invalid table name"),
+        ("TRUNCATE TABLE lineitem.'\x00ref:main'", "invalid table name"),
+        ('DROP TABLE IF EXISTS lineitem."\x00ref:main"', "invalid table name"),
+    ]:
+        with pytest.raises(SQLInterfaceError, match=match):
+            ctx.execute(query)
 
 
 @pytest.mark.write_disk

@@ -8,8 +8,8 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator, ColumnDef, ColumnOption, CreateTableOptions,
     DataType as SQLDataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
     FunctionArguments, HiveDistributionStyle, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, SetExpr, SqlOption, Statement, TableFactor, UnaryOperator, Value,
-    ValueWithSpan, Visitor, VisitorMut, With,
+    OrderBySort, Query, SetExpr, SqlOption, Statement, TableAlias, TableFactor, UnaryOperator,
+    Value, ValueWithSpan, Visitor, VisitorMut, With,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -31,6 +31,8 @@ pub struct CatalogTable {
     pub identifier: Vec<String>,
     /// The ref the name means if no table has it (`t.branch_dev`).
     pub ref_suffix: Option<CatalogRefSuffix>,
+    /// The branch a write names with `FOR VERSION AS OF`, if any.
+    pub branch: Option<String>,
 }
 
 /// A ref named by a table suffix: `<table>.branch_<name>` or `<table>.tag_<name>`.
@@ -805,6 +807,7 @@ impl CatalogRegistry {
             catalog: catalog.name.clone(),
             identifier,
             ref_suffix: self.ref_suffix(parts, rest),
+            branch: None,
         })
     }
 
@@ -1099,6 +1102,7 @@ where
             name,
             args: None,
             version,
+            alias,
             ..
         } = factor
         else {
@@ -1128,6 +1132,11 @@ where
         // A versioned read is its own relation, known by the name and the version.
         let key = with_version(parts.clone(), spec.as_ref());
         if let Some(full) = (self.resolve)(&key) {
+            if let Err(err) =
+                refuse_at_name(name).and_then(|_| refuse_at_alias(name, alias.as_ref()))
+            {
+                return ControlFlow::Break(err);
+            }
             if let Err(err) = self.record(&key, &full) {
                 return ControlFlow::Break(err);
             }
@@ -1142,6 +1151,37 @@ where
         }
         ControlFlow::Continue(())
     }
+}
+
+/// An error for an unquoted `@` in a catalog table name (`t@dev`).
+pub(crate) fn refuse_at_name(name: &ObjectName) -> PolarsResult<()> {
+    let at = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .find(|ident| ident.quote_style.is_none() && ident.value.contains('@'));
+    if let Some(ident) = at {
+        polars_bail!(
+            SQLInterface: "unquoted `@` in table name {}: for a branch, write <table> FOR VERSION AS OF '<branch>'; for a table of that name, quote it (\"{}\")",
+            name, ident.value
+        );
+    }
+    Ok(())
+}
+
+/// An error for an alias such as `@dev` without `AS` on a catalog table.
+pub(crate) fn refuse_at_alias(name: &ObjectName, alias: Option<&TableAlias>) -> PolarsResult<()> {
+    let Some(alias) = alias.filter(|alias| !alias.explicit && alias.name.quote_style.is_none())
+    else {
+        return Ok(());
+    };
+    if let Some(branch) = alias.name.value.strip_prefix('@') {
+        polars_bail!(
+            SQLInterface: "`{} {}` would name table '{}' with alias '{}': for branch '{}', write FOR VERSION AS OF '{}' (for the alias, AS \"{}\")",
+            name, alias.name, name, alias.name, branch, branch, alias.name
+        );
+    }
+    Ok(())
 }
 
 /// A table name whose parts all have `span`, so the name keeps the position it was written at.

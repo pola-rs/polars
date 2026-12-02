@@ -123,8 +123,8 @@ snapshots. A table without snapshots has nothing to tag or branch.
 Read a tag or branch with ``FOR VERSION AS OF '<name>'`` or as ``<table>.tag_<name>`` /
 ``<table>.branch_<name>`` (see :ref:`time travel <time_travel>`). The ``$refs`` table lists
 them with their snapshots. ``INSERT``, ``UPDATE``, ``DELETE``, ``MERGE`` and ``TRUNCATE`` on
-``<table>.branch_<name>`` change that branch only. Without the suffix, they change the
-``main`` branch. A tag cannot be written.
+``<table>.branch_<name>``, or on ``<table> FOR VERSION AS OF '<name>'``, change that branch
+only. Otherwise they change the ``main`` branch. A tag cannot be written.
 
 Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY`` and
 ``SET SORTED BY`` also take fields of struct columns (``s.f``), as
@@ -692,7 +692,8 @@ the ``DELETE``, as in Postgres.
 
 On a table of an attached catalog, it deletes the matching rows in one commit, as one
 snapshot. It returns the statement, not the remaining rows. Rows where the condition is NULL
-are kept. On ``<table>.branch_<name>``, it deletes from that branch only.
+are kept. On ``<table>.branch_<name>``, or ``<table> FOR VERSION AS OF '<name>'``, it
+deletes from that branch only.
 
 The condition compares columns with constants (``=``, ``<>``, ``<``, ``<=``, ``>``, ``>=``,
 ``IN``, ``BETWEEN``, ``IS [NOT] NULL``, ``LIKE 'prefix%'``), combined with ``AND``, ``OR``
@@ -860,6 +861,10 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
 ``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
 ``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
 does not change. A table named ``branch_<name>`` comes first.
+``INSERT INTO <table> FOR VERSION AS OF '<name>'`` does the same without that lookup, so it
+also works on a catalog that rejects nested namespaces. The clause (``FOR`` is optional)
+comes before the column list, takes a branch name, and the table name is then always a
+table's.
 
 **Example:**
 
@@ -869,6 +874,7 @@ does not change. A table named ``branch_<name>`` comes first.
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
     INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
+    INSERT INTO lake.sales.orders FOR VERSION AS OF 'audit' SELECT * FROM staged
 
 .. _merge:
 
@@ -881,7 +887,8 @@ with source rows. Each target row with a matching source row takes the first
 ``DO NOTHING``. Each source row that matches no target row takes the first
 ``WHEN NOT MATCHED`` clause whose condition holds: ``INSERT`` or ``DO NOTHING``. Those
 clauses see the source columns only. A row with no applicable clause is left as it is. It
-returns the statement. ``MERGE INTO <table>.branch_<name>`` changes that branch only.
+returns the statement. ``MERGE INTO <table>.branch_<name>``, or
+``MERGE INTO <table> FOR VERSION AS OF '<name>'``, changes that branch only.
 
 The source can be a catalog table, the target itself, a registered frame, a subquery
 (with an alias), ``VALUES`` with column names or a table function. It is read once, so
@@ -1019,7 +1026,8 @@ table that does not exist raises an error unless the optional ``IF EXISTS``
 clause is given, in which case the statement is a no-op.
 
 On a catalog table, it commits once and writes no data files. Like ``INSERT OVERWRITE``,
-it fails if another writer added rows. On ``<table>.branch_<name>``, it empties that branch
+it fails if another writer added rows. On ``<table>.branch_<name>``, or
+``<table> FOR VERSION AS OF '<name>'``, it empties that branch
 only, and ``IF EXISTS`` applies to the table: a missing branch fails.
 
 **Example:**
@@ -1049,7 +1057,8 @@ result: a value that does not fit shows when the table is read, on each read unt
 is registered again.
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it updates the
-rows in one commit, and returns the statement. On ``<table>.branch_<name>``, it updates that
+rows in one commit, and returns the statement. On ``<table>.branch_<name>``, or
+``<table> FOR VERSION AS OF '<name>'``, it updates that
 branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
