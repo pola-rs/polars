@@ -795,6 +795,12 @@ def test_lazyframe_resolver_resolved_before_join_order() -> None:
     # The resolved statistics reach join ordering.
     assert join_columns(lf) == expected
     assert_frame_equal(lf.collect(), in_memory.collect(), check_row_order=False)
+    # Called once per collect: early, and not again late.
+    fresh = JoinOrderResolver(frames["a"].lazy())
+    fresh.resolve_lazyframe = Mock(wraps=fresh.resolve_lazyframe)  # type: ignore[method-assign]
+    fresh.lazy().join(early["b"].lazy(), on="k").collect()
+    assert fresh.resolve_lazyframe.call_count == 1
+
     # Resolved before projection pushdown: the projection is not passed.
     assert early["a"].resolve_lazyframe.call_args.kwargs["projection"] is None
     # Pushdown still prunes the resolved plan.
@@ -810,3 +816,66 @@ def test_lazyframe_resolver_resolved_before_join_order() -> None:
         "k",
         "x",
     ]
+
+
+class RecursiveJoinResolver(RecursiveQueryResolver, _ResolveBeforeJoinOrder):  # noqa: D101
+    pass
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_recursive_query_resolved_before_join_order(
+    engine: Any,
+) -> None:
+    # The step reads a single-reader cache every round: the projection pushdown that
+    # follows the early resolution must not unlink it
+    calls: list[None] = []
+
+    def stamp(_: pl.DataFrame) -> pl.DataFrame:
+        calls.append(None)
+        return pl.DataFrame({"x": [len(calls)]})
+
+    src = pl.LazyFrame({"x": [0]}).map_batches(stamp, schema={"x": pl.Int64}).cache()
+    resolver = RecursiveJoinResolver(
+        """
+        WITH RECURSIVE t AS (
+          SELECT 0 AS n, CAST(0 AS BIGINT) AS x
+          UNION ALL
+          SELECT n + 1, src.x FROM t CROSS JOIN src WHERE n < 2
+        )
+        SELECT * FROM t ORDER BY n
+        """,
+        src=src,
+    )
+    lf = resolver.lazy().join(pl.LazyFrame({"n": [0, 1, 2]}), on="n")
+    assert lf.collect(engine=engine).sort("n").rows() == [(0, 0), (1, 1), (2, 1)]
+    assert len(calls) == 1
+
+
+class ReorderingResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:  # type: ignore[override]
+        lf = super().resolve_lazyframe(**kwargs)
+        assert isinstance(lf, pl.LazyFrame)
+        if kwargs["projection"] is None:
+            lf = lf.select(reversed(lf.collect_schema().names()))
+        return lf
+
+
+class ReorderingJoinOrderResolver(ReorderingResolver, _ResolveBeforeJoinOrder):  # noqa: D101
+    pass
+
+
+@pytest.mark.parametrize("cls", [ReorderingResolver, ReorderingJoinOrderResolver])
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_resolved_column_order_differs(
+    cls: type[ReorderingResolver], engine: Any
+) -> None:
+    # The resolved plan orders the columns differently from the declared schema: the
+    # parents (cached the declared order) must keep seeing the declared order.
+    df = pl.DataFrame({"a": [1, 2], "k": [1, 2], "b": ["x", "y"]})
+    small = pl.LazyFrame({"k": [1, 2], "c": [10, 20]})
+    lf = cls(df.lazy()).lazy().join(small, on="k")
+    expected = df.join(small.collect(), on="k")
+    assert lf.collect_schema().names() == expected.columns
+    out = lf.collect(engine=engine)
+    assert out.columns == expected.columns
+    assert_frame_equal(out, expected, check_row_order=False)
