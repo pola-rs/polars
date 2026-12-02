@@ -2426,12 +2426,13 @@ def test_join_struct_error_lazy_26276() -> None:
         lhs.join(rhs, on="x").collect()
 
 
-def test_from_dicts_mixed_struct_schema_does_not_panic_27170() -> None:
+def test_from_dicts_mixed_struct_schema_raises_not_panics_27170() -> None:
     records = [{"id": f"id_{i}", "vals": [{"value": i}]} for i in range(200)]
     records += [{"id": f"bad_{i}", "vals": [{"value": {"key": i}}]} for i in range(5)]
 
-    df = pl.DataFrame(records)
-    assert df.schema["vals"] == pl.List(pl.Struct({"value": pl.Int64}))
+    with pytest.raises(SchemaError):
+        pl.DataFrame(records)
+    df = pl.DataFrame(records, strict=False)
     assert df["vals"].tail(5).to_list() == [None] * 5
 
 
