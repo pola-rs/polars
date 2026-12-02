@@ -9,6 +9,8 @@ polars -c "SELECT city, avg(temp) FROM 'weather/*.parquet' GROUP BY city"
 polars -f report.sql --format csv > report.csv
 ```
 
+`polars --help` explains scripts, the options of each reader and the exit codes.
+
 ## Install
 
 ```shell
