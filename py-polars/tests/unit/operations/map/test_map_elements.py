@@ -545,7 +545,7 @@ def test_polars_map_elements_with_list_of_structs_in_group_by(
 
 
 @pytest.mark.filterwarnings("ignore::polars.exceptions.UnstableWarning")
-def test_map_elements_strategy_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_map_elements_strategy_joblib(monkeypatch: pytest.MonkeyPatch) -> None:
     joblib = pytest.importorskip("joblib")
 
     # Starting worker processes takes about a second, so use joblib's threading
@@ -558,7 +558,7 @@ def test_map_elements_strategy_processes(monkeypatch: pytest.MonkeyPatch) -> Non
     df = pl.DataFrame({"a": [*range(100), None]})
     result = df.select(
         pl.col("a").map_elements(
-            lambda x: x * k, return_dtype=pl.Int64, strategy="processes"
+            lambda x: x * k, return_dtype=pl.Int64, strategy="joblib"
         )
     )
     expected = pl.DataFrame({"a": [x * k for x in range(100)] + [None]})

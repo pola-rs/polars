@@ -5760,7 +5760,7 @@ class Expr(metaclass=_Meta):
             Don't map the function over values that contain nulls (this is faster).
         pass_name
             Pass the Series name to the custom function (this is more expensive).
-        strategy : {'thread_local', 'threading', 'processes'}
+        strategy : {'thread_local', 'threading', 'joblib'}
             The threading strategy to use.
 
             - 'thread_local': run the python function on a single thread.
@@ -5769,10 +5769,12 @@ class Expr(metaclass=_Meta):
               your code if the amount of work per element is significant
               and the python function releases the GIL (e.g. via calling
               a c function)
-            - 'processes': run the python function on separate processes
-              (requires `joblib`). This can speed up expensive pure-python
-              functions, but has a heavy overhead: starting the processes can
-              take around a second, and the data has to be copied to them.
+            - 'joblib': run the python function in parallel using `joblib`
+              (by default, on separate processes via its `loky` backend; this
+              can be changed with `joblib.parallel_config`). This can speed up
+              expensive pure-python functions, but has a heavy overhead:
+              starting the processes can take around a second, and the data
+              has to be copied to them.
 
             .. warning::
                 This functionality is considered **unstable**. It may be changed
@@ -5896,7 +5898,7 @@ class Expr(metaclass=_Meta):
         ... ).sort("key")  # doctest: +IGNORE_RESULT
 
         """
-        if strategy in ("threading", "processes"):
+        if strategy in ("threading", "joblib"):
             issue_unstable_warning(
                 f"the {strategy!r} strategy for `map_elements` is considered unstable."
             )
@@ -5994,10 +5996,10 @@ class Expr(metaclass=_Meta):
                 returns_scalar=False,
                 is_elementwise=True,
             )
-        elif strategy == "processes":
+        elif strategy == "joblib":
             joblib = import_optional("joblib")
 
-            def wrap_processes(x: Series, **kwargs: Any) -> Series:
+            def wrap_joblib(x: Series, **kwargs: Any) -> Series:
                 n_jobs = thread_pool_size()
                 if n_jobs <= 1 or x.len() <= 1:
                     return wrap_f(x, **kwargs)
@@ -6011,7 +6013,7 @@ class Expr(metaclass=_Meta):
                 return F.concat(out, rechunk=False)
 
             return self.map_batches(
-                wrap_processes,
+                wrap_joblib,
                 return_dtype=return_dtype,
                 returns_scalar=False,
                 is_elementwise=True,
