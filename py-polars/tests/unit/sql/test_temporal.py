@@ -985,6 +985,21 @@ def test_duration_plus_interval() -> None:
     assert res.item() == 2.0
 
 
+def test_negative_zero_interval_frame_offset() -> None:
+    df = pl.DataFrame(
+        {"d": [date(2024, 1, 1), date(2024, 1, 1), date(2024, 1, 2)], "n": [1, 2, 3]}
+    )
+    res = df.sql(
+        """
+        SELECT SUM(n) OVER (
+          ORDER BY d RANGE BETWEEN INTERVAL '-0 days' PRECEDING AND CURRENT ROW
+        ) AS s
+        FROM self
+        """
+    )
+    assert res["s"].to_list() == [3, 3, 3]
+
+
 def test_signed_interval_comparison() -> None:
     res = pl.sql(
         """

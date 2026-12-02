@@ -172,8 +172,7 @@ def test_fixed_intervals() -> None:
               INTERVAL '-1 day, -2 hours' AS i2,
               INTERVAL '+3 minutes' AS i3,
               INTERVAL '-2' HOUR AS i4,
-              -INTERVAL '1 day' AS i5,
-              INTERVAL '-0 days' AS i6
+              -INTERVAL '1 day' AS i5
             FROM df
             """
         )
@@ -184,7 +183,6 @@ def test_fixed_intervals() -> None:
                 "i3": [timedelta(minutes=3)],
                 "i4": [timedelta(hours=-2)],
                 "i5": [timedelta(days=-1)],
-                "i6": [timedelta(0)],
             },
         ).cast(pl.Duration("ns"))
         assert_frame_equal(expected, out)
