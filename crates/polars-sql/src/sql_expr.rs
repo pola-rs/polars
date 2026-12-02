@@ -3188,7 +3188,11 @@ pub(crate) fn interval_to_duration(interval: &Interval, fixed: bool) -> PolarsRe
     // years, quarters, and months do not have a fixed duration; these
     // interval parts can only be used with respect to a reference point
     let duration = Duration::try_parse_interval(&unsigned)?;
-    let duration = if negative { -duration } else { duration };
+    let duration = if negative && !duration.is_zero() {
+        -duration
+    } else {
+        duration
+    };
     if fixed && duration.months() != 0 {
         polars_bail!(SQLSyntax: "fixed-duration interval cannot contain years, quarters, or months; found {}", s)
     };

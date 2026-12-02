@@ -4646,7 +4646,7 @@ pub(crate) fn series_expr(
             let series = int_series(
                 physical(start, start_dtype),
                 physical(stop, stop_dtype),
-                step.cast(DataType::Duration(*time_unit)).to_physical(),
+                step.strict_cast(DataType::Duration(*time_unit)).to_physical(),
             );
             Ok(series.cast(DataType::List(Box::new(dtype))))
         },
