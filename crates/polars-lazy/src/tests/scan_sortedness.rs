@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use polars_defs::join::MaintainOrderJoin;
-use polars_plan::plans::{FactPath, IRPlanSorted, IRSorted, OrderKind, is_sorted};
+use polars_plan::plans::expr_ir::ExprIR;
+use polars_plan::plans::{
+    FactPath, IRPlanSorted, IRSorted, OrderKind, are_keys_sorted_any_modulo_constants, is_sorted,
+};
 
 use super::*;
 
@@ -240,6 +243,50 @@ fn test_group_by_does_not_pin_what_gives_its_facts_without_the_scan_order() {
     let plan = q.to_alp_optimized().unwrap();
     assert_eq!(group_by_path(&plan), Some(FactPath::SortedGroupBy));
     assert!(scan_nodes(&plan).iter().all(|(_, ordered)| !*ordered));
+}
+
+#[test]
+fn test_distinct_fallback_takes_inferred_facts() {
+    // `keep: none` is not a parted unique: the lowering falls back to a group_by, whose sorted
+    // path takes the inferred facts of the scan. The stable unique observes the order, so the
+    // scan stays ordered and the fact is there.
+    let file = sorted_file("distinct-fallback");
+    let q = file.scan().unique_stable(
+        Some(Selector::ByName {
+            names: ["a".into()].into(),
+            strict: true,
+        }),
+        UniqueKeepStrategy::None,
+    );
+    let mut plan = q.to_alp_optimized().unwrap();
+    assert_eq!(distinct_path(&plan), None);
+    assert!(scan_nodes(&plan).iter().all(|(_, ordered)| *ordered));
+
+    let sortedness =
+        IRPlanSorted::resolve_all(&[plan.lp_top], &plan.lp_arena, &plan.expr_arena, false);
+    let (_, ir) = plan
+        .lp_arena
+        .iter(plan.lp_top)
+        .find(|(_, ir)| matches!(ir, IR::Distinct { .. }))
+        .unwrap();
+    let IR::Distinct { input, .. } = ir else {
+        unreachable!()
+    };
+    let input = *input;
+    let keys = [ExprIR::from_column_name("a".into(), &mut plan.expr_arena)];
+    let schema = plan.lp_arena.get(input).schema(&plan.lp_arena);
+    let is_sorted = |stated_only| {
+        are_keys_sorted_any_modulo_constants(
+            sortedness.get(input),
+            &keys,
+            &plan.expr_arena,
+            schema.as_ref(),
+            stated_only,
+        )
+        .is_some()
+    };
+    assert!(is_sorted(false));
+    assert!(!is_sorted(true));
 }
 
 #[test]

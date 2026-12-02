@@ -1885,6 +1885,9 @@ fn lower_ir_inner(
             let uses_parted_unique =
                 FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
                     == Some(FactPath::PartedUnique);
+            // The fallback to a group_by takes stated and inferred facts, as a group_by does. It
+            // has no pin of its own, and needs none: a fact is only there while the order pass
+            // left the input ordered, so the sorted path is taken only on an order that is read.
             let are_keys_sorted = ctx
                 .sortedness
                 .are_keys_sorted_any_modulo_constants(
@@ -1892,7 +1895,7 @@ fn lower_ir_inner(
                     &keys,
                     expr_arena,
                     input_schema.as_ref(),
-                    true,
+                    false,
                 )
                 .is_some();
             if uses_parted_unique {

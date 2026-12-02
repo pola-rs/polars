@@ -69,6 +69,22 @@ def test_unique_on_unsorted_file_takes_the_hash_path(
     check_unique_matches_hash(path, ["k"], parted=False)
 
 
+def test_unique_none_on_sorted_file_falls_back_to_the_sorted_group_by(
+    tmp_path: Path, sorted_df: pl.DataFrame
+) -> None:
+    # keep="none" has no parted unique: it lowers to a group_by, which takes inferred facts.
+    path = tmp_path / "f.parquet"
+    sorted_df.sort("k").write_parquet(path, row_group_size=3)
+    q = pl.scan_parquet(path).unique("k", keep="none", maintain_order=True)
+    assert "sorted-group-by" in physical_plan(q)
+    expected = pl.read_parquet(path).unique("k", keep="none", maintain_order=True)
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(q.collect(engine=engine), expected)  # type: ignore[arg-type]
+
+    other = pl.scan_parquet(path).unique("v", keep="none", maintain_order=True)
+    assert "sorted-group-by" not in physical_plan(other)
+
+
 def test_group_by_on_sorted_file_takes_the_sorted_path(
     tmp_path: Path, sorted_df: pl.DataFrame
 ) -> None:
