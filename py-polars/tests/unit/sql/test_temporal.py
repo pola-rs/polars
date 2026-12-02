@@ -800,6 +800,114 @@ def test_typed_literal_interval_arithmetic() -> None:
     )
 
 
+def test_negative_interval_arithmetic() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1)],
+            "ts": [datetime(2024, 1, 31, 10, 30)] * 3,
+        }
+    )
+    res = df.sql(
+        """
+        SELECT
+          d + INTERVAL '-1 months' AS d1,
+          d - INTERVAL '-1 month' AS d2,
+          d + INTERVAL '-1 month -2 days' AS d3,
+          d + INTERVAL '-3' MONTH AS d4,
+          ts - INTERVAL '-2 hours' AS ts1,
+          INTERVAL '-1 day' < INTERVAL '1 hour' AS lt,
+          INTERVAL '-1 month' = INTERVAL '1 month' AS eq
+        FROM self
+        """
+    )
+    assert res.rows() == [
+        (
+            date(2023, 12, 31),
+            date(2024, 2, 29),
+            date(2023, 12, 29),
+            date(2023, 10, 31),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+        (
+            date(2024, 1, 29),
+            date(2024, 3, 29),
+            date(2024, 1, 27),
+            date(2023, 11, 29),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+        (
+            date(2024, 2, 1),
+            date(2024, 4, 1),
+            date(2024, 1, 30),
+            date(2023, 12, 1),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+    ]
+
+
+def test_interval_with_months_times_column() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1)],
+            "ts": [datetime(2024, 1, 31, 10, 30)] * 3,
+            "n": [2, -1, None],
+            "f": [1.5, 2.0, 3.0],
+        }
+    )
+    res = df.sql(
+        """
+        SELECT
+          d + n * INTERVAL '1 month' AS a,
+          d - n * INTERVAL '1 month' AS b,
+          d + INTERVAL '1 month 1 day' * n AS c,
+          n * INTERVAL '-1 month' + d AS e,
+          d + (2 * INTERVAL '1 month') AS f,
+          ts + n * INTERVAL '1 month 2 hours' AS g,
+          d + (SELECT 1) * INTERVAL '1 year' AS h
+        FROM self
+        """
+    )
+    assert res.to_dict(as_series=False) == {
+        "a": [date(2024, 3, 31), date(2024, 1, 29), None],
+        "b": [date(2023, 11, 30), date(2024, 3, 29), None],
+        "c": [date(2024, 4, 2), date(2024, 1, 28), None],
+        "e": [date(2023, 11, 30), date(2024, 3, 29), None],
+        "f": [date(2024, 3, 31), date(2024, 4, 29), date(2024, 5, 1)],
+        "g": [datetime(2024, 3, 31, 14, 30), datetime(2023, 12, 31, 8, 30), None],
+        "h": [date(2025, 1, 31), date(2025, 2, 28), date(2025, 3, 1)],
+    }
+
+    with pytest.raises(
+        SQLInterfaceError,
+        match="an INTERVAL with years, quarters or months can only be multiplied by an integer",
+    ):
+        df.sql("SELECT d + f * INTERVAL '1 month' FROM self")
+
+
+def test_extract_time_parts_from_date() -> None:
+    df = pl.DataFrame({"d": [date(2024, 1, 31), None]})
+    res = df.sql(
+        """
+        SELECT
+          EXTRACT(HOUR FROM d) AS h,
+          EXTRACT(MINUTE FROM d) AS m,
+          EXTRACT(SECOND FROM d) AS s,
+          EXTRACT(MILLISECOND FROM d) AS ms,
+          DATE_PART('minute', d) AS dp,
+          HOUR(d) AS hf,
+          EXTRACT(DAY FROM d) AS day
+        FROM self
+        """
+    )
+    assert res.rows() == [(0, 0, 0, 0.0, 0, 0, 31), (None,) * 7]
+
+
 def test_typed_literal_invalid_date() -> None:
     with pytest.raises(SQLSyntaxError, match="invalid DATE literal '2023-02-30'"):
         pl.LazyFrame({"a": [1]}).sql(
