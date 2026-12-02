@@ -104,21 +104,27 @@ their data by the new order. A field without ``NULLS FIRST`` or ``NULLS LAST`` t
 state the null order in statements that other engines also run. An older sort order with the
 same fields is used again.
 
-A tag or branch is read with ``FOR VERSION AS OF '<name>'`` (see :ref:`time travel
-<time_travel>`), and the ``$refs`` table lists them with their snapshots. Writes go to the
-``main`` branch: writing to another branch is not supported yet. Names are identifiers and
-keep their case. A name that starts with a digit or has characters other than letters,
-digits and ``_`` needs double quotes. ``CREATE`` fails if the name is taken by a tag or
-branch, unless with ``IF NOT EXISTS``. ``REPLACE`` and ``DROP`` fail if the name is a ref of
-the other kind. ``REPLACE`` keeps the retention the statement does not set. To change only
-the retention, give the ref's own snapshot with ``AS OF VERSION``. The ``main`` branch
-cannot be replaced or dropped, and no tag can take its name.
-``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``, counted
-from the time of its snapshot: a ref on an older snapshot can go at the next expiry.
-``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``), how
-long it keeps them (``<n> <unit>``), or both, in that order. Both only store the setting:
-snapshots are expired by ``CALL expire_snapshots`` or the engine that does it. A table without snapshots has none to
-tag or branch.
+Tag and branch names are identifiers and keep their case. Quote a name that starts with a
+digit or has characters other than letters, digits and ``_``.
+
+* ``CREATE`` fails if a tag or branch has the name, unless with ``IF NOT EXISTS``.
+* ``REPLACE`` and ``DROP`` fail if the name is a ref of the other kind.
+* ``REPLACE`` keeps the retention the statement does not set. To change only the retention,
+  give the ref's own snapshot with ``AS OF VERSION``.
+* The ``main`` branch cannot be replaced or dropped, and no tag can take its name.
+* ``RETAIN`` sets how long the ref is kept, in ``DAYS``, ``HOURS`` or ``MINUTES``, counted
+  from its snapshot's time. A ref on an older snapshot can go at the next expiry.
+* ``WITH SNAPSHOT RETENTION`` sets how many snapshots a branch keeps (``<n> SNAPSHOTS``),
+  for how long (``<n> <unit>``), or both, in that order.
+
+Retention is only stored: ``CALL expire_snapshots``, or another engine, expires the
+snapshots. A table without snapshots has nothing to tag or branch.
+
+Read a tag or branch with ``FOR VERSION AS OF '<name>'`` or as ``<table>.tag_<name>`` /
+``<table>.branch_<name>`` (see :ref:`time travel <time_travel>`). The ``$refs`` table lists
+them with their snapshots. ``INSERT``, ``UPDATE``, ``DELETE``, ``MERGE`` and ``TRUNCATE`` on
+``<table>.branch_<name>``, or on ``<table> FOR VERSION AS OF '<name>'``, change that branch
+only. Otherwise they change the ``main`` branch. A tag cannot be written.
 
 Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY`` and
 ``SET SORTED BY`` also take fields of struct columns (``s.f``), as
@@ -284,6 +290,58 @@ warning.
       table => 'sales.orders',
       older_than => TIMESTAMP '2026-11-01 00:00:00',
       retain_last => 10
+    )
+
+**remove_orphan_files**
+
+Deletes the files under the table location that the table no longer references, such as
+files of failed writes. A file is referenced if a snapshot uses it (data and delete files,
+manifests, manifest lists), or it is a metadata file of the log or a statistics file.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 60
+
+   * - Argument
+     - Description
+   * - ``table``
+     - The table. Required.
+   * - ``older_than``
+     - Only files modified before this go. A timestamp, as in ``FOR TIMESTAMP AS OF``:
+       without an offset, UTC. Default: 3 days ago. It must be at least 24 hours ago,
+       except with ``dry_run``.
+   * - ``location``
+     - The directory to clean: the table location or a directory below it. Default: the
+       table location.
+   * - ``dry_run``
+     - ``true`` lists the files that would go, and deletes nothing. Default: ``false``.
+   * - ``equal_schemes``, ``equal_authorities``
+     - Schemes and authorities that name the same storage, such as
+       ``map('s3a,s3n', 's3')`` (the default for ``equal_schemes``).
+   * - ``prefix_mismatch_mode``
+     - For a file with the path of a referenced file under another scheme or authority:
+       ``'ERROR'`` (the default) refuses the ``CALL``, ``'IGNORE'`` keeps the file.
+   * - ``max_concurrent_deletes``, ``prefix_listing``, ``stream_results``
+     - Accepted. Have no effect.
+
+Files and directories whose names start with ``_`` or ``.`` are kept. A table with
+``gc.enabled`` set to false is refused. Keep ``older_than`` before the start of any write
+still running on the table, and do not run ``add_files`` while orphan files are removed:
+their files may not be referenced yet.
+
+It returns ``orphan_file_location``: one row per file deleted, or with ``dry_run``, per
+file that would be. A file that cannot be deleted is left in place, with a warning.
+
+**Example:**
+
+.. code-block:: sql
+
+    -- List what would go, then delete the files of `sales.orders` that it does not use
+    -- and that are older than a week.
+    CALL lake.system.remove_orphan_files(table => 'sales.orders', dry_run => true)
+    CALL lake.system.remove_orphan_files(
+      table => 'sales.orders',
+      older_than => TIMESTAMP '2026-11-19 00:00:00'
     )
 
 **rewrite_data_files**
@@ -558,7 +616,32 @@ creates the table in the catalog.
   :meth:`LazyFrame.sink_iceberg`: write properties such as
   ``write.parquet.compression-codec`` are stored, but not applied to them.
 - ``IF NOT EXISTS`` leaves an existing table as it is; its query is checked, but not run.
-- ``LIKE`` and ``OR REPLACE`` are not supported for catalog tables.
+- ``OR REPLACE`` replaces an existing table in one commit, or creates an absent one. The
+  query may read the table itself.
+
+  - Replaced: the columns, partitioning (``PARTITION BY``, else none), sort order (none)
+    and rows. ``NOT NULL``, identifier fields and column comments come from the
+    statement.
+  - Kept: the history, branches, tags, and the properties ``WITH`` does not set. A column
+    keeps its field id if its type stays the same or widens (``INT`` to ``BIGINT``,
+    ``FLOAT`` to ``DOUBLE``, a wider ``DECIMAL`` of the same scale).
+  - If another writer changes the table meanwhile, the statement fails: run it again.
+  - These need ``DROP TABLE`` and ``CREATE TABLE`` instead:
+
+    - a v3 table, or another ``LOCATION`` or ``'format-version'``
+    - new partitioning on a v1 table
+    - a column named like another column's partition field, as when an identity
+      partition column changes type
+    - on a table with a name mapping, a type change that needs a new field id
+
+- ``LIKE`` is not supported for catalog tables.
+
+.. code-block:: sql
+
+    CREATE OR REPLACE TABLE lake.sales.daily_totals
+    PARTITION BY (day)
+    AS SELECT ordered_at::DATE AS day, SUM(amount) AS total
+    FROM lake.sales.orders GROUP BY 1
 
 .. _create_view:
 
@@ -609,7 +692,8 @@ the ``DELETE``, as in Postgres.
 
 On a table of an attached catalog, it deletes the matching rows in one commit, as one
 snapshot. It returns the statement, not the remaining rows. Rows where the condition is NULL
-are kept.
+are kept. On ``<table>.branch_<name>``, or ``<table> FOR VERSION AS OF '<name>'``, it
+deletes from that branch only.
 
 The condition compares columns with constants (``=``, ``<>``, ``<``, ``<=``, ``>``, ``>=``,
 ``IN``, ``BETWEEN``, ``IS [NOT] NULL``, ``LIKE 'prefix%'``), combined with ``AND``, ``OR``
@@ -774,6 +858,14 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
 ``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
 ``write.delete.isolation-level`` is ``snapshot``.
 
+``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
+``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
+does not change. A table named ``branch_<name>`` comes first.
+``INSERT INTO <table> FOR VERSION AS OF '<name>'`` does the same without that lookup, so it
+also works on a catalog that rejects nested namespaces. The clause (``FOR`` is optional)
+comes before the column list, takes a branch name, and the table name is then always a
+table's.
+
 **Example:**
 
 .. code-block:: sql
@@ -781,6 +873,8 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
+    INSERT INTO lake.sales.orders FOR VERSION AS OF 'audit' SELECT * FROM staged
 
 .. _merge:
 
@@ -793,7 +887,8 @@ with source rows. Each target row with a matching source row takes the first
 ``DO NOTHING``. Each source row that matches no target row takes the first
 ``WHEN NOT MATCHED`` clause whose condition holds: ``INSERT`` or ``DO NOTHING``. Those
 clauses see the source columns only. A row with no applicable clause is left as it is. It
-returns the statement.
+returns the statement. ``MERGE INTO <table>.branch_<name>``, or
+``MERGE INTO <table> FOR VERSION AS OF '<name>'``, changes that branch only.
 
 The source can be a catalog table, the target itself, a registered frame, a subquery
 (with an alias), ``VALUES`` with column names or a table function. It is read once, so
@@ -931,7 +1026,9 @@ table that does not exist raises an error unless the optional ``IF EXISTS``
 clause is given, in which case the statement is a no-op.
 
 On a catalog table, it commits once and writes no data files. Like ``INSERT OVERWRITE``,
-it fails if another writer added rows.
+it fails if another writer added rows. On ``<table>.branch_<name>``, or
+``<table> FOR VERSION AS OF '<name>'``, it empties that branch
+only, and ``IF EXISTS`` applies to the table: a missing branch fails.
 
 **Example:**
 
@@ -960,7 +1057,9 @@ result: a value that does not fit shows when the table is read, on each read unt
 is registered again.
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it updates the
-rows in one commit, and returns the statement. The condition has the same limits as in
+rows in one commit, and returns the statement. On ``<table>.branch_<name>``, or
+``<table> FOR VERSION AS OF '<name>'``, it updates that
+branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as

@@ -30,16 +30,18 @@ pub mod hyperloglogplus;
 pub mod if_then_else;
 pub mod min_max;
 pub mod moment;
-pub mod nan;
+pub mod nonfinite;
 pub mod propagate_dictionary;
 pub mod propagate_nulls;
 pub mod rebuild_list;
+pub mod reverse;
 pub mod rolling;
 pub mod selection;
 pub mod size;
 pub mod sum;
 pub mod trim_lists_to_normalized_offsets;
 pub mod unique;
+pub mod utf8;
 
 // Trait to enable the scalar blanket implementation.
 pub trait NotSimdPrimitive: NativeType {}

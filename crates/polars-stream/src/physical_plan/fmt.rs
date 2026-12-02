@@ -532,6 +532,16 @@ fn visualize_plan_rec(
             )
         },
         PhysNodeKind::Repeat { value, repeats } => ("repeat".to_owned(), &[*value, *repeats][..]),
+        #[cfg(feature = "range")]
+        PhysNodeKind::IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => (
+            format!("int-range\\nstep: {step}\\ndtype: {dtype}"),
+            &[*start, *end][..],
+        ),
         #[cfg(feature = "cum_agg")]
         PhysNodeKind::CumAgg { input, kind } => {
             use crate::nodes::cum_agg::CumAggKind;
@@ -618,6 +628,7 @@ fn visualize_plan_rec(
             cloud_options: _,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
@@ -684,6 +695,21 @@ fn visualize_plan_rec(
 
             if let Some(predicate) = predicate {
                 write!(f, "\nfilter: {}", predicate.display(expr_arena)).unwrap();
+            }
+
+            if let Some(after) = output_schema_after_predicate {
+                write!(
+                    f,
+                    "\nproject after filter: {} / {}: {}",
+                    after.len(),
+                    output_schema.len(),
+                    after
+                        .iter_names()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
             }
 
             if let Some(v) = hive_parts.as_ref().map(|h| h.df().width()) {

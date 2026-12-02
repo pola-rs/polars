@@ -882,6 +882,33 @@ fn to_graph_rec<'a>(
             )
         },
 
+        #[cfg(feature = "range")]
+        IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => {
+            let name = node.output_schema(0).get_at_index(0).unwrap().0.clone();
+            let start_key = to_graph_rec(start.node, ctx)?;
+            let end_key = to_graph_rec(end.node, ctx)?;
+            let start_schema = start.output_schema(ctx.phys_sm).clone();
+            let end_schema = end.output_schema(ctx.phys_sm).clone();
+            ctx.add_node_with_metrics(
+                |registry| {
+                    nodes::int_range::IntRangeNode::new(
+                        name,
+                        dtype.clone(),
+                        *step,
+                        start_schema,
+                        end_schema,
+                        registry.task_metrics(),
+                    )
+                },
+                [(start_key, start.port), (end_key, end.port)],
+            )
+        },
+
         #[cfg(feature = "cum_agg")]
         CumAgg { input, kind } => {
             let input_key = to_graph_rec(input.node, ctx)?;
@@ -1086,6 +1113,7 @@ fn to_graph_rec<'a>(
             cloud_options,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
@@ -1175,6 +1203,7 @@ fn to_graph_rec<'a>(
             let cloud_options = cloud_options.clone();
 
             let final_output_schema = output_schema.clone();
+            let output_schema_after_predicate = output_schema_after_predicate.clone();
             let file_projection_builder = file_projection_builder.clone();
 
             let row_index = row_index.clone();
@@ -1201,6 +1230,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,
@@ -2062,6 +2092,7 @@ fn to_graph_rec<'a>(
             let sources = ScanSources::Paths(Buffer::from_iter([PlRefPath::new("python-scan-0")]));
             let cloud_options = None;
             let final_output_schema = output_schema.clone();
+            let output_schema_after_predicate = None;
             let file_projection_builder = ProjectionBuilder::new(output_schema, None, None, None);
             let row_index = None;
             let pre_slice = None;
@@ -2088,6 +2119,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,

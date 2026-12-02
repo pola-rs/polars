@@ -98,6 +98,14 @@ impl FromStr for PolarsTableFunctions {
             "read_ndjson" => PolarsTableFunctions::ReadNdjson,
             "generate_series" => PolarsTableFunctions::GenerateSeries,
             "range" => PolarsTableFunctions::Range,
+            "read_delta" | "delta_scan" | "scan_delta" => polars_bail!(
+                SQLInterface: "'{}' is not supported; read Delta Lake tables with \
+                `pl.scan_delta` in Python Polars", s
+            ),
+            "read_iceberg" | "iceberg_scan" | "scan_iceberg" => polars_bail!(
+                SQLInterface: "'{}' is not supported; read Iceberg tables with \
+                `pl.scan_iceberg` in Python Polars", s
+            ),
             _ => polars_bail!(SQLInterface: "'{}' is not a supported table function", s),
         })
     }
@@ -263,13 +271,15 @@ impl PolarsTableFunctions {
                 _ => polars_bail!(SQLSyntax: "`{}` expects positional arguments; found {}", fname, arg),
             })
             .collect::<PolarsResult<Vec<_>>>()?;
-        let mut expr = series_expr(fname, &args, include_end, None, |e| {
+        let mut expr = series_expr(fname, &args, include_end, |e| {
             let expr = parse_sql_expr(e, ctx, None)?;
             polars_ensure!(
                 expr_to_leaf_column_names_iter(&expr).next().is_none(),
                 SQLInterface: "`{}` in FROM takes only constant arguments; use UNNEST({}(...)) in the SELECT list for a series per row", fname, fname
             );
-            Ok(expr)
+            let typed = ctx.with_typed_subqueries(&expr)?;
+            let dtype = ctx.expr_dtype(&typed, None);
+            Ok((expr, dtype))
         })?;
         let (lf, _) = ctx.process_subqueries(
             DataFrame::empty_with_height(1).lazy(),

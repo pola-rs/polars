@@ -1,8 +1,8 @@
 use chrono::Timelike;
 use polars_core::chunked_array::ops::{SortMultipleOptions, SortOptions};
 use polars_core::prelude::{
-    AnyValue, DataType, ExplodeOptions, PolarsResult, QuantileFractionDtypes, QuantileMethod,
-    Scalar, Schema, TimeUnit, TimeZone, UnknownKind, datetime_to_timestamp_us,
+    AnyValue, DataType, ExplodeOptions, NonExistent, PolarsResult, QuantileFractionDtypes,
+    QuantileMethod, Scalar, Schema, TimeUnit, TimeZone, UnknownKind, datetime_to_timestamp_us,
     extract_non_null_quantiles, polars_bail, polars_ensure, polars_err,
 };
 use polars_core::utils::try_get_supertype;
@@ -26,6 +26,7 @@ use polars_plan::plans::{
 };
 use polars_plan::prelude::StrptimeOptions;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::version::get_polars_lib_version;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, DateTimeField, DuplicateTreatment, Expr as SQLExpr,
@@ -45,8 +46,8 @@ use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
     null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, resolve_expr_dtype, sql_binary, sql_position, substring_offset,
-    temporal_string_as,
+    parse_sql_expr, read_year_first, resolve_expr_dtype, sql_binary, sql_position,
+    substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::types::sql_type_name;
@@ -1132,6 +1133,18 @@ pub(crate) enum PolarsSQLFunctions {
     Typeof,
 
     // ----
+    // System functions
+    // ----
+    /// SQL 'version' function.
+    /// Returns the version that the program using Polars sets when it starts (see
+    /// `polars_utils::version`): Python Polars', the CLI's, or else the Rust crates'. It is
+    /// read when the query is planned.
+    /// ```sql
+    /// SELECT VERSION();
+    /// ```
+    Version,
+
+    // ----
     // Column selection
     // ----
     Columns,
@@ -1409,6 +1422,7 @@ impl PolarsSQLFunctions {
             "var",
             "var_samp",
             "variance",
+            "version",
             "week",
             "xor",
             "year",
@@ -1637,6 +1651,11 @@ impl PolarsSQLFunctions {
             // Type functions
             // ----
             "typeof" => Self::Typeof,
+
+            // ----
+            // System functions
+            // ----
+            "version" => Self::Version,
 
             // ----
             // Column selection
@@ -1887,27 +1906,8 @@ impl SQLFunctionVisitor<'_> {
             // ----
             // Date functions
             // ----
-            DatePart => self.try_visit_binary(|part, e| {
-                match part {
-                    Expr::Literal(p) if p.extract_str().is_some() => {
-                        let p = p.extract_str().unwrap();
-                        // note: 'DATE_PART' and 'EXTRACT' are minor syntactic
-                        // variations on otherwise identical functionality
-                        parse_extract_date_part(
-                            e,
-                            &DateTimeField::Custom(Ident {
-                                value: p.to_string(),
-                                quote_style: None,
-                                span: Span::empty(),
-                            }),
-                        )
-                    },
-                    _ => {
-                        polars_bail!(SQLSyntax: "invalid 'part' for EXTRACT/DATE_PART ({})", part);
-                    },
-                }
-            }),
-            DatePartOf(field) => self.try_visit_unary(|e| parse_extract_date_part(e, &field)),
+            DatePart => self.visit_date_part(None),
+            DatePartOf(field) => self.visit_date_part(Some(field)),
             CurrentDate => {
                 let date = self.ctx.statement_time().date().to_epoch_days();
                 self.visit_nullary(|| lit(Scalar::new(DataType::Date, AnyValue::Date(date))))
@@ -1948,9 +1948,11 @@ impl SQLFunctionVisitor<'_> {
             },
             ToChar => self.visit_to_char(),
             ToDate => {
-                self.visit_parse_template("TO_DATE", false, |e, options| e.str().to_date(options))
+                self.visit_parse_template("TO_DATE", false, true, |e, options| {
+                    e.str().to_date(options)
+                })
             },
-            ToTimestamp => self.visit_parse_template("TO_TIMESTAMP", true, |e, options| {
+            ToTimestamp => self.visit_parse_template("TO_TIMESTAMP", true, false, |e, options| {
                 e.str().to_datetime(
                     Some(TimeUnit::Microseconds),
                     None,
@@ -1988,7 +1990,7 @@ impl SQLFunctionVisitor<'_> {
             Date => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    1 => self.visit_unary(|e| e.str().to_date(StrptimeOptions::default())),
+                    1 => self.visit_year_first(true, |e, options| e.str().to_date(options)),
                     2 => self.visit_binary(|e, fmt| e.str().to_date(fmt)),
                     _ => {
                         polars_bail!(SQLSyntax: "DATE expects 1-2 arguments (found {})", args.len())
@@ -2289,9 +2291,8 @@ impl SQLFunctionVisitor<'_> {
             Timestamp => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    1 => self.visit_unary(|e| {
-                        e.str()
-                            .to_datetime(None, None, StrptimeOptions::default(), lit("latest"))
+                    1 => self.visit_year_first(false, |e, options| {
+                        e.str().to_datetime(None, None, options, lit("latest"))
                     }),
                     2 => self
                         .visit_binary(|e, fmt| e.str().to_datetime(None, None, fmt, lit("latest"))),
@@ -2450,6 +2451,20 @@ impl SQLFunctionVisitor<'_> {
             // Type functions
             // ----
             Typeof => self.visit_typeof(),
+
+            // ----
+            // System functions
+            // ----
+            Version => {
+                if self.func.over.is_some() {
+                    polars_bail!(SQLSyntax: "VERSION() cannot be used as a window function");
+                }
+                if self.func.filter.is_some() {
+                    polars_bail!(SQLSyntax: "VERSION() does not support a FILTER clause");
+                }
+                let version = get_polars_lib_version();
+                self.visit_nullary(|| lit(version.as_str()).alias("version"))
+            },
 
             // ----
             // Column selection
@@ -3078,8 +3093,10 @@ impl SQLFunctionVisitor<'_> {
             })
             .collect::<PolarsResult<Vec<_>>>()?;
         let fname = self.func.name.to_string();
-        series_expr(&fname, &args, include_end, self.active_schema, |e| {
-            self.parse_sql_arg(e)
+        series_expr(&fname, &args, include_end, |e| {
+            let e = self.parse_sql_arg(e)?;
+            let dtype = self.arg_dtype(&e)?;
+            Ok((e, dtype))
         })
         .and_then(|e| self.apply_window_spec(e))
     }
@@ -3516,6 +3533,35 @@ impl SQLFunctionVisitor<'_> {
         }
     }
 
+    /// `DATE_PART('part', e)`, or a function for one part, as `HOUR(e)`.
+    fn visit_date_part(&mut self, field: Option<DateTimeField>) -> PolarsResult<Expr> {
+        let args = extract_args(self.func)?;
+        let wildcard = SQLExpr::Wildcard(AttachedToken::empty());
+        let (field, sql_expr) = match (field, args.as_slice()) {
+            (Some(field), [FunctionArgExpr::Expr(sql_expr)]) => (field, sql_expr),
+            (Some(field), [FunctionArgExpr::Wildcard]) => (field, &wildcard),
+            (None, [FunctionArgExpr::Expr(part), FunctionArgExpr::Expr(sql_expr)]) => {
+                let part = self.parse_sql_arg(part)?;
+                let Some(value) = (match &part {
+                    Expr::Literal(p) => p.extract_str(),
+                    _ => None,
+                }) else {
+                    polars_bail!(SQLSyntax: "invalid 'part' for EXTRACT/DATE_PART ({})", part);
+                };
+                let field = DateTimeField::Custom(Ident {
+                    value: value.to_string(),
+                    quote_style: None,
+                    span: Span::empty(),
+                });
+                (field, sql_expr)
+            },
+            _ => return self.not_supported_error(),
+        };
+        let e = self.parse_sql_arg(sql_expr)?;
+        let dtype = self.arg_dtype(&e)?;
+        parse_extract_date_part(e, &field, dtype).and_then(|e| self.apply_window_spec(e))
+    }
+
     /// The dtype of `e`, with each subquery typed by its result.
     fn arg_dtype(&mut self, e: &Expr) -> PolarsResult<Option<DataType>> {
         let typed = self.ctx.with_typed_subqueries(e)?;
@@ -3758,11 +3804,13 @@ impl SQLFunctionVisitor<'_> {
     }
 
     /// TO_DATE or TO_TIMESTAMP, where `parse` converts the string. With `from_epoch`, a
-    /// number is the seconds since the Unix epoch, giving a UTC datetime.
+    /// number is the seconds since the Unix epoch, giving a UTC datetime. Without a
+    /// template, it parses like a cast (year-first only).
     fn visit_parse_template(
         &mut self,
         function: &str,
         from_epoch: bool,
+        date_only: bool,
         parse: impl Fn(Expr, StrptimeOptions) -> Expr,
     ) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
@@ -3797,15 +3845,43 @@ impl SQLFunctionVisitor<'_> {
             },
             _ => value,
         };
-        let mut options = StrptimeOptions::default();
-        if let Some(template) = template {
-            let ParseFormat { format, defaults } = parse_format(&template, function)?;
-            if !defaults.is_empty() {
-                value = concat_str([value, lit(defaults)], "", false);
-            }
-            options.format = Some(format.into());
+        let Some(template) = template else {
+            let e = read_year_first(value, date_only, true, parse);
+            return self.apply_window_spec(e);
+        };
+        let ParseFormat { format, defaults } = parse_format(&template, function)?;
+        if !defaults.is_empty() {
+            value = concat_str([value, lit(defaults)], "", false);
         }
+        let options = StrptimeOptions {
+            format: Some(format.into()),
+            ..Default::default()
+        };
         let e = parse(value, options);
+        self.apply_window_spec(e)
+    }
+
+    /// One-argument DATE or TIMESTAMP: parses like a cast (year-first only).
+    fn visit_year_first(
+        &mut self,
+        date_only: bool,
+        parse: impl Fn(Expr, StrptimeOptions) -> Expr,
+    ) -> PolarsResult<Expr> {
+        let args = extract_args(self.func)?;
+        let value = match args.as_slice() {
+            [FunctionArgExpr::Expr(value)] => {
+                let value = self.parse_sql_arg(value)?;
+                match self.arg_dtype(&value)? {
+                    Some(DataType::Null) => value.cast(DataType::String),
+                    _ => value,
+                }
+            },
+            [FunctionArgExpr::Wildcard] => {
+                self.parse_sql_arg(&SQLExpr::Wildcard(AttachedToken::empty()))?
+            },
+            _ => return self.not_supported_error(),
+        };
+        let e = read_year_first(value, date_only, true, parse);
         self.apply_window_spec(e)
     }
 
@@ -4468,8 +4544,7 @@ pub(crate) fn series_expr(
     fname: &str,
     args: &[&SQLExpr],
     include_end: bool,
-    schema: Option<&Schema>,
-    mut parse: impl FnMut(&SQLExpr) -> PolarsResult<Expr>,
+    mut parse: impl FnMut(&SQLExpr) -> PolarsResult<(Expr, Option<DataType>)>,
 ) -> PolarsResult<Expr> {
     let int_series = |start: Expr, stop: Expr, step: Expr| {
         let stop = if include_end {
@@ -4501,47 +4576,80 @@ pub(crate) fn series_expr(
     };
     match args {
         [start, stop, SQLExpr::Interval(interval)] => temporal_series(
-            parse(start)?,
-            parse(stop)?,
+            parse(start)?.0,
+            parse(stop)?.0,
             interval_to_duration(interval, false)?,
         ),
-        [_, _, SQLExpr::UnaryOp { expr, .. }] if matches!(**expr, SQLExpr::Interval(_)) => {
-            polars_bail!(SQLInterface: "{} does not support negative INTERVAL steps", fname)
-        },
-        [stop] => Ok(int_series(lit(0i64), parse(stop)?, lit(1i64))),
-        [start, stop] => Ok(int_series(parse(start)?, parse(stop)?, lit(1i64))),
+        [stop] => Ok(int_series(lit(0i64), parse(stop)?.0, lit(1i64))),
+        [start, stop] => Ok(int_series(parse(start)?.0, parse(stop)?.0, lit(1i64))),
         [start, stop, step] => {
-            let (start, stop, step) = (parse(start)?, parse(stop)?, parse(step)?);
-            if !matches!(
-                resolve_expr_dtype(&step, schema),
-                Some(DataType::Duration(_))
-            ) {
+            let (start, start_dtype) = parse(start)?;
+            let (stop, stop_dtype) = parse(stop)?;
+            let (step, step_dtype) = parse(step)?;
+            let Some(DataType::Duration(_)) = step_dtype else {
                 return Ok(int_series(start, stop, step));
-            }
+            };
+            let (Some(start_dtype), Some(stop_dtype)) = (start_dtype, stop_dtype) else {
+                // Without a schema, a constant step is folded for `datetime_ranges`.
+                polars_ensure!(
+                    is_constant_key(&step),
+                    SQLInterface: "{} takes only a constant INTERVAL step", fname
+                );
+                let step =
+                    fold_scalar(step.strict_cast(DataType::Duration(TimeUnit::Nanoseconds)))?;
+                return match step {
+                    Expr::Literal(step) => match step.to_any_value() {
+                        Some(AnyValue::Duration(ns, _)) => {
+                            temporal_series(start, stop, Duration::from_nsecs(ns))
+                        },
+                        // A NULL step gives a NULL series.
+                        _ => {
+                            let null_stop = when(lit(false))
+                                .then(stop)
+                                .otherwise(lit(LiteralValue::untyped_null()));
+                            temporal_series(start, null_stop, Duration::new_days(1))
+                        },
+                    },
+                    _ => unreachable!(),
+                };
+            };
             polars_ensure!(
-                is_constant_key(&step),
-                SQLInterface: "{} takes only a constant INTERVAL step", fname
+                [&start_dtype, &stop_dtype]
+                    .iter()
+                    .all(|dtype| matches!(dtype, DataType::Date | DataType::Datetime(..) | DataType::Null)),
+                SQLInterface: "{} with an INTERVAL step expects date or timestamp bounds", fname
             );
-            let step = fold_scalar(step.strict_cast(DataType::Duration(TimeUnit::Nanoseconds)))?;
-            let Expr::Literal(step) = step else {
+            // A step computed from an INTERVAL is a fixed duration: step over the timestamps'
+            // integer values.
+            let dtype = match try_get_supertype(&start_dtype, &stop_dtype)? {
+                dtype @ DataType::Datetime(..) => dtype,
+                _ => DataType::Datetime(TimeUnit::Microseconds, None),
+            };
+            let DataType::Datetime(time_unit, time_zone) = &dtype else {
                 unreachable!()
             };
-            match step.to_any_value() {
-                Some(AnyValue::Duration(ns, _)) => {
-                    polars_ensure!(
-                        ns >= 0,
-                        SQLInterface: "{} does not support negative INTERVAL steps", fname
-                    );
-                    temporal_series(start, stop, Duration::from_nsecs(ns))
-                },
-                // A NULL step gives a NULL series.
-                _ => {
-                    let null_stop = when(lit(false))
-                        .then(stop)
-                        .otherwise(lit(LiteralValue::untyped_null()));
-                    temporal_series(start, null_stop, Duration::new_days(1))
-                },
-            }
+            // A date is local midnight in the time zone of the other bound.
+            let physical = |e: Expr, bound_dtype: DataType| {
+                match (bound_dtype, time_zone) {
+                    (DataType::Date, Some(time_zone)) => e
+                        .strict_cast(DataType::Datetime(*time_unit, None))
+                        .dt()
+                        .replace_time_zone(
+                            Some(time_zone.clone()),
+                            lit("raise"),
+                            NonExistent::Raise,
+                        ),
+                    _ => e.strict_cast(dtype.clone()),
+                }
+                .to_physical()
+            };
+            let series = int_series(
+                physical(start, start_dtype),
+                physical(stop, stop_dtype),
+                step.strict_cast(DataType::Duration(*time_unit))
+                    .to_physical(),
+            );
+            Ok(series.cast(DataType::List(Box::new(dtype))))
         },
         _ => polars_bail!(SQLSyntax: "{} expects 1 to 3 arguments; found {}", fname, args.len()),
     }

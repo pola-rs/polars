@@ -84,6 +84,13 @@ def test_date_func() -> None:
     expected = pl.DataFrame({"date": [True, False, False]})
     assert_frame_equal(result, expected)
 
+    df = pl.DataFrame({"a": ["2021-03-20", None], "b": ["2021-03-21", "2021-03-22"]})
+    result = df.select(pl.sql_expr("DATE(*)"))
+    assert result.rows() == [
+        (date(2021, 3, 20), date(2021, 3, 21)),
+        (None, date(2021, 3, 22)),
+    ]
+
     result = pl.select(pl.sql_expr("CAST(DATE('2023-03', '%Y-%m') as STRING)"))
     expected = pl.DataFrame({"literal": ["2023-03-01"]})
     assert_frame_equal(result, expected)
@@ -791,6 +798,249 @@ def test_typed_literal_interval_arithmetic() -> None:
         """,
         compare_with="duckdb",
     )
+
+
+def test_negative_interval_arithmetic() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1)],
+            "ts": [datetime(2024, 1, 31, 10, 30)] * 3,
+        }
+    )
+    res = df.sql(
+        """
+        SELECT
+          d + INTERVAL '-1 months' AS d1,
+          d - INTERVAL '-1 month' AS d2,
+          d + INTERVAL '-1 month -2 days' AS d3,
+          d + INTERVAL '-3' MONTH AS d4,
+          ts - INTERVAL '-2 hours' AS ts1,
+          INTERVAL '-1 day' < INTERVAL '1 hour' AS lt,
+          INTERVAL '-1 month' = INTERVAL '1 month' AS eq
+        FROM self
+        """
+    )
+    assert res.rows() == [
+        (
+            date(2023, 12, 31),
+            date(2024, 2, 29),
+            date(2023, 12, 29),
+            date(2023, 10, 31),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+        (
+            date(2024, 1, 29),
+            date(2024, 3, 29),
+            date(2024, 1, 27),
+            date(2023, 11, 29),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+        (
+            date(2024, 2, 1),
+            date(2024, 4, 1),
+            date(2024, 1, 30),
+            date(2023, 12, 1),
+            datetime(2024, 1, 31, 12, 30),
+            True,
+            False,
+        ),
+    ]
+
+
+def test_interval_with_months_times_column() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1)],
+            "ts": [datetime(2024, 1, 31, 10, 30)] * 3,
+            "n": [2, -1, None],
+            "f": [1.5, 2.0, 3.0],
+        }
+    )
+    res = df.sql(
+        """
+        SELECT
+          d + n * INTERVAL '1 month' AS a,
+          d - n * INTERVAL '1 month' AS b,
+          d + INTERVAL '1 month 1 day' * n AS c,
+          n * INTERVAL '-1 month' + d AS e,
+          d + (2 * INTERVAL '1 month') AS f,
+          ts + n * INTERVAL '1 month 2 hours' AS g,
+          d + (SELECT 1) * INTERVAL '1 year' AS h
+        FROM self
+        """
+    )
+    assert res.to_dict(as_series=False) == {
+        "a": [date(2024, 3, 31), date(2024, 1, 29), None],
+        "b": [date(2023, 11, 30), date(2024, 3, 29), None],
+        "c": [date(2024, 4, 2), date(2024, 1, 28), None],
+        "e": [date(2023, 11, 30), date(2024, 3, 29), None],
+        "f": [date(2024, 3, 31), date(2024, 4, 29), date(2024, 5, 1)],
+        "g": [datetime(2024, 3, 31, 14, 30), datetime(2023, 12, 31, 8, 30), None],
+        "h": [date(2025, 1, 31), date(2025, 2, 28), date(2025, 3, 1)],
+    }
+
+    # The left operand names the result.
+    res = df.sql(
+        """
+        SELECT
+          n * INTERVAL '1 hour' + ts,
+          n * INTERVAL '1 month' + d,
+          INTERVAL '1 month' * n + d,
+          INTERVAL '2 hours' + d
+        FROM self
+        """
+    )
+    assert res.columns == ["n", "n:1", "literal", "literal:1"]
+
+    with pytest.raises(
+        SQLInterfaceError,
+        match="an INTERVAL with years, quarters or months can only be multiplied by an integer",
+    ):
+        df.sql("SELECT d + f * INTERVAL '1 month' FROM self")
+
+
+def test_extract_time_parts_from_date() -> None:
+    df = pl.DataFrame({"d": [date(2024, 1, 31), None]})
+    res = df.sql(
+        """
+        SELECT
+          EXTRACT(HOUR FROM d) AS h,
+          EXTRACT(MINUTE FROM d) AS m,
+          EXTRACT(SECOND FROM d) AS s,
+          EXTRACT(MILLISECOND FROM d) AS ms,
+          DATE_PART('minute', d) AS dp,
+          HOUR(d) AS hf,
+          EXTRACT(DAY FROM d) AS day
+        FROM self
+        """
+    )
+    assert res.rows() == [(0, 0, 0, 0.0, 0, 0, 31), (None,) * 7]
+    assert df.select(pl.sql_expr("YEAR(*)")).rows() == [(2024,), (None,)]
+
+    res = pl.sql(
+        """
+        SELECT
+          DATE_PART('hour', (SELECT DATE '2024-01-01')) AS a,
+          HOUR((SELECT DATE '2024-01-01')) AS b,
+          EXTRACT(HOUR FROM (SELECT DATE '2024-01-01')) AS c,
+          EXTRACT(EPOCH FROM DATE '2500-01-01') AS e
+        """,
+        eager=True,
+    )
+    assert res.row(0) == (0, 0, 0, 16725225600.0)
+
+
+def test_signed_interval_keeps_calendar_days() -> None:
+    df = pl.DataFrame(
+        {"t": [datetime(2024, 3, 10, 12)]},
+        schema={"t": pl.Datetime("us", "America/New_York")},
+    )
+    res = df.sql(
+        """
+        SELECT
+          t + -INTERVAL '1 day' AS a,
+          t - INTERVAL '1 day' AS b,
+          t + INTERVAL '-1 day' AS c,
+          t - -(INTERVAL '1 day') AS d,
+          t + -INTERVAL '1 month' AS e
+        FROM self
+        """
+    )
+    day_before = df["t"].dt.offset_by("-1d").item()
+    assert res.row(0) == (
+        day_before,
+        day_before,
+        day_before,
+        df["t"].dt.offset_by("1d").item(),
+        df["t"].dt.offset_by("-1mo").item(),
+    )
+
+
+def test_duration_plus_interval() -> None:
+    df = pl.DataFrame({"x": [timedelta(days=2)]})
+    res = df.sql(
+        """
+        SELECT
+          x + (INTERVAL '1 hour') AS a,
+          x - INTERVAL '1 hour' AS b,
+          INTERVAL '1 day' + INTERVAL '2 hours' AS c
+        FROM self
+        """
+    )
+    assert res.row(0) == (
+        timedelta(days=2, hours=1),
+        timedelta(days=1, hours=23),
+        timedelta(days=1, hours=2),
+    )
+    with pytest.raises(SQLSyntaxError, match="fixed-duration interval"):
+        df.sql("SELECT x + INTERVAL '1 month' FROM self")
+    assert df.select(pl.sql_expr("x + (INTERVAL '1 hour')")).item() == timedelta(
+        days=2, hours=1
+    )
+    res = pl.sql("SELECT (INTERVAL '2 hours') / (INTERVAL '1 hour') AS r", eager=True)
+    assert res.item() == 2.0
+
+
+def test_negative_zero_interval_frame_offset() -> None:
+    df = pl.DataFrame(
+        {"d": [date(2024, 1, 1), date(2024, 1, 1), date(2024, 1, 2)], "n": [1, 2, 3]}
+    )
+    res = df.sql(
+        """
+        SELECT SUM(n) OVER (
+          ORDER BY d RANGE BETWEEN INTERVAL '-0 days' PRECEDING AND CURRENT ROW
+        ) AS s
+        FROM self
+        """
+    )
+    assert res["s"].to_list() == [3, 3, 3]
+
+
+def test_signed_interval_comparison() -> None:
+    res = pl.sql(
+        """
+        SELECT
+          -INTERVAL '1 month' = INTERVAL '-1 month' AS a,
+          (-INTERVAL '1 month') < (INTERVAL '1 day') AS b
+        """,
+        eager=True,
+    )
+    assert res.row(0) == (True, True)
+
+
+def test_date_plus_interval_with_time_gives_timestamp() -> None:
+    df = pl.DataFrame({"d": [date(2024, 1, 31)], "n": [1]})
+    res = df.sql(
+        """
+        SELECT
+          d + INTERVAL '2 hours' AS a,
+          d - INTERVAL '2 hours' AS b,
+          d + n * INTERVAL '1 month 2 hours' AS c,
+          d + INTERVAL '1 day' AS e,
+          d + (n * INTERVAL '2 hours') AS f,
+          INTERVAL '2 hours' + d AS g,
+          d - 2 * INTERVAL '2 hours' AS h
+        FROM self
+        """
+    )
+    assert res.row(0) == (
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 30, 22),
+        datetime(2024, 2, 29, 2),
+        date(2024, 2, 1),
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 30, 20),
+    )
+    res = pl.sql(
+        "SELECT EXTRACT(NANOSECOND FROM DATE '2024-01-01' + INTERVAL '1500 nanoseconds') AS ns",
+        eager=True,
+    )
+    assert res.item() == 1500.0
 
 
 def test_typed_literal_invalid_date() -> None:
