@@ -86,7 +86,18 @@ impl AExpr {
                 let e = ctx.arena.get(*function);
                 let mut field = e.to_field_impl(ctx)?;
 
-                if matches!(mapping, WindowMapping::Join) && !is_scalar_ae(*function, ctx.arena) {
+                // A literal sorted by a column stays a literal at runtime, so it is not imploded.
+                let sorts_literal = match ctx.arena.get(*function) {
+                    AExpr::SortBy { expr, .. } => {
+                        matches!(ctx.arena.get(*expr), AExpr::Literal(_))
+                            && is_scalar_ae(*expr, ctx.arena)
+                    },
+                    _ => false,
+                };
+                if matches!(mapping, WindowMapping::Join)
+                    && !is_scalar_ae(*function, ctx.arena)
+                    && !sorts_literal
+                {
                     field.dtype = field.dtype.implode();
                 }
 

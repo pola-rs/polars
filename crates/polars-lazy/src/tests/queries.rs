@@ -2031,6 +2031,20 @@ fn test_over_with_options_empty_join() -> PolarsResult<()> {
 }
 
 #[test]
+fn test_over_join_literal_sort_by_schema() -> PolarsResult<()> {
+    let lf = DataFrame::new_infer_height(vec![Column::new("k".into(), vec![1, 2, 1])])?.lazy();
+    let e = lit(1.0)
+        .sort_by([col("k")], Default::default())
+        .over_with_options(Some([col("k")]), None, WindowMapping::Join)?;
+
+    let schema = lf.clone().select([e.clone()]).collect_schema()?;
+    let out = lf.select([e]).collect()?;
+
+    assert_eq!(&**out.schema(), &*schema);
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "serde")]
 fn test_named_udfs() -> PolarsResult<()> {
     use polars_plan::dsl::named_serde::{ExprRegistry, set_named_serde_registry};
