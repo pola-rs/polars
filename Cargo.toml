@@ -110,7 +110,6 @@ memchr = "2.6"
 memmap = { package = "memmap2", version = "0.9" }
 murmur3 = "0.5.2"
 ndarray = { version = "0.17", default-features = false }
-num-bigint = "0.5.1"
 num-derive = "0.5.1"
 num-traits = "0.2"
 numpy = "0.30"
