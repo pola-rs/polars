@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import ComputeError, SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 @pytest.fixture
@@ -231,3 +235,54 @@ def test_conditional_temporal_strings(expr: str) -> None:
         check_row_order=False,
         engines=["in-memory", "streaming"],
     )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_error_function(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2], "a": [1, 2, 3]})
+
+    def run(query: str) -> pl.DataFrame:
+        return lf.sql(query).collect(engine=engine)
+
+    # Only rows that reach ERROR raise.
+    for msg in ["'boom'", "'boom ' || a"]:
+        query = (
+            f"SELECT CASE WHEN a > {{n}} THEN ERROR({msg}) ELSE a END AS r FROM self"
+        )
+        assert run(query.format(n=5))["r"].to_list() == [1, 2, 3]
+        with pytest.raises(ComputeError, match=r"^boom"):
+            run(query.format(n=2))
+    with pytest.raises(ComputeError, match=r"(?m)^boom 3$"):
+        run("SELECT CASE WHEN a > 2 THEN ERROR('boom ' || a) END FROM self")
+
+    # The same ERROR in several places, in WHERE, and in an aggregate.
+    res = run(
+        """
+        SELECT
+          g,
+          SUM(CASE WHEN a > 5 THEN ERROR('x') ELSE a END) AS s,
+          MAX(CASE WHEN a < 0 THEN ERROR('x') WHEN a > 9 THEN ERROR('x') ELSE a END) AS m
+        FROM self
+        WHERE CASE WHEN a > 5 THEN ERROR('x') ELSE TRUE END
+        GROUP BY g
+        ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 3, 2), (2, 3, 3)]
+    res = run(
+        """
+        SELECT
+          CASE WHEN a > 5 THEN ERROR('x' || a) ELSE a END AS r1,
+          CASE WHEN a > 6 THEN ERROR('x' || a) ELSE a END + 1 AS r2
+        FROM self
+        """
+    )
+    assert res.rows() == [(1, 2), (2, 3), (3, 4)]
+
+    # A NULL message gives NULL, and ERROR takes the type of the other branches.
+    res = run(
+        "SELECT ERROR(NULL) AS e, CASE WHEN a > 5 THEN ERROR('x') ELSE a END AS r FROM self"
+    )
+    assert res.schema == {"e": pl.Null, "r": pl.Int64}
+    with pytest.raises(ComputeError, match=r"(?m)^unconditional$"):
+        run("SELECT a, ERROR('unconditional') FROM self")

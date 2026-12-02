@@ -720,6 +720,17 @@ pub fn as_list(s: &mut [Column]) -> PolarsResult<Column> {
         .map(IntoColumn::into_column)
 }
 
+pub(super) fn raise_error(s: &Column) -> PolarsResult<Column> {
+    if let Some(msg) = s.str()?.iter().flatten().next() {
+        polars_bail!(ComputeError: "{msg}");
+    }
+    Ok(Column::full_null(
+        s.name().clone(),
+        s.len(),
+        &DataType::Null,
+    ))
+}
+
 /// The truncated remainder or quotient. Decimals (with integers) use the exact decimal
 /// kernels; other operands have been cast to one numeric type.
 pub(super) fn trunc_arith(

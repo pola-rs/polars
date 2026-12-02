@@ -2387,6 +2387,17 @@ def test_string_from_code_point_unicode() -> None:
     assert pl.Series([None, None]).str.from_code_point().to_list() == [None, None]
 
 
+def test_string_to_code_point() -> None:
+    s = pl.Series("s", ["A", "é", "€uro", "😀", "", None])
+    expected = pl.Series("s", [65, 233, 8364, 128512, None, None], dtype=pl.UInt32)
+    assert_series_equal(s.str.to_code_point(), expected)
+    for engine in ("in-memory", "streaming"):
+        out = s.to_frame().lazy().select(pl.col("s").str.to_code_point())
+        assert_series_equal(out.collect(engine=engine).to_series(), expected)
+    first = ["A", "é", "€", "😀", None, None]
+    assert s.str.to_code_point().str.from_code_point().to_list() == first
+
+
 @pytest.mark.parametrize("value", [-1, 0x110000, 0xD800, 0xDFFF])
 def test_string_from_code_point_invalid(value: int) -> None:
     with pytest.raises(ComputeError, match=f"invalid Unicode code point: {value}"):

@@ -12,7 +12,7 @@ from polars.exceptions import (
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.sql import assert_sql_matches
 
 
@@ -1832,3 +1832,46 @@ def test_to_date_errors() -> None:
         df.sql("SELECT TO_TIMESTAMP(s, 'SS.MS.US') FROM self")
     with pytest.raises(SQLSyntaxError, match=r"TO_TIMESTAMP expects 1-2 arguments"):
         df.sql("SELECT TO_TIMESTAMP(s, 'YYYY', 'x') FROM self")
+
+
+def test_last_day() -> None:
+    df = pl.DataFrame(
+        {
+            "d": [date(2024, 2, 10), date(2023, 2, 28), date(2024, 12, 1), None],
+            "ts": [datetime(2024, 2, 10, 10), None, datetime(2024, 4, 30, 23), None],
+        }
+    )
+    assert_sql_matches(
+        df,
+        query="SELECT LAST_DAY(d) AS d, LAST_DAY(ts) AS ts, LAST_DAY(DATE '2024-02-10') AS l FROM self",
+        compare_with="duckdb",
+        expected={
+            "d": [date(2024, 2, 29), date(2023, 2, 28), date(2024, 12, 31), None],
+            "ts": [date(2024, 2, 29), None, date(2024, 4, 30), None],
+            "l": [date(2024, 2, 29)] * 4,
+        },
+        check_dtypes=True,
+        engines=["in-memory", "streaming"],
+    )
+
+
+def test_timezone_function() -> None:
+    df = pl.DataFrame({"ts": [datetime(2024, 1, 1, 10), datetime(2024, 7, 1, 10)]})
+    res = df.sql(
+        """
+        SELECT
+          TIMEZONE('Europe/Amsterdam', ts) AS a,
+          ts AT TIME ZONE 'Europe/Amsterdam' AS b,
+          TIMEZONE('UTC', TIMEZONE('Europe/Amsterdam', ts)) AS c
+        FROM self
+        """
+    )
+    assert_series_equal(res["a"], res["b"], check_names=False)
+    assert res["a"].dtype == pl.Datetime("us", "UTC")
+    assert res["a"].to_list() == [
+        datetime(2024, 1, 1, 9, tzinfo=UTC),
+        datetime(2024, 7, 1, 8, tzinfo=UTC),
+    ]
+    assert res["c"].to_list() == [datetime(2024, 1, 1, 9), datetime(2024, 7, 1, 8)]
+    with pytest.raises(SQLSyntaxError, match="TIMEZONE expects 2 arguments"):
+        df.sql("SELECT TIMEZONE(ts) FROM self")

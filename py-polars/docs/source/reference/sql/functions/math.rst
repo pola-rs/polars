@@ -21,12 +21,14 @@ Math
      - Computes the complementary error function of the given value.
    * - :ref:`EXP <exp>`
      - Computes the exponential of the given value.
+   * - :ref:`FACTORIAL <factorial>`
+     - Computes the factorial of an integer from 0 to 33.
    * - :ref:`FLOOR <floor_function>`
      - Returns the nearest integer away from zero.
    * - :ref:`LN <ln>`
      - Computes the natural logarithm of the given value.
    * - :ref:`LOG <log>`
-     - Computes the `base` logarithm of the given value.
+     - Computes the `base` logarithm of the given value (default: 10).
    * - :ref:`LOG2 <log2>`
      - Computes the logarithm of the given value in base 2.
    * - :ref:`LOG10 <log10>`
@@ -228,6 +230,32 @@ Computes the exponential of the given value.
     # │ 4   ┆ 54.59815 │
     # └─────┴──────────┘
 
+.. _factorial:
+
+FACTORIAL
+---------
+Computes the factorial of an integer from 0 to 33, as an ``Int128``. Raises an error
+for a negative number or a number above 33.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"n": [0, 5, 20]})
+    df.sql("""
+      SELECT n, FACTORIAL(n) AS f FROM self
+    """)
+    # shape: (3, 2)
+    # ┌─────┬─────────────────────┐
+    # │ n   ┆ f                   │
+    # │ --- ┆ ---                 │
+    # │ i64 ┆ i128                │
+    # ╞═════╪═════════════════════╡
+    # │ 0   ┆ 1                   │
+    # │ 5   ┆ 120                 │
+    # │ 20  ┆ 2432902008176640000 │
+    # └─────┴─────────────────────┘
+
 .. _floor_function:
 
 FLOOR
@@ -282,7 +310,7 @@ Computes the natural logarithm of the given value.
 
 LOG
 ---
-Computes the `base` logarithm of the given value.
+Computes the `base` logarithm of the given value. With one argument, the base is 10.
 
 **Example:**
 

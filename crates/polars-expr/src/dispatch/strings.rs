@@ -53,6 +53,7 @@ pub fn function_expr_to_udf(func: IRStringFunction) -> SpecialEq<Arc<dyn Columns
         LenBytes => map!(strings::len_bytes),
         LenChars => map!(strings::len_chars),
         FromCodePoint => map!(strings::from_code_point),
+        ToCodePoint => map!(strings::to_code_point),
         #[cfg(feature = "string_pad")]
         PadEnd { fill_char } => {
             map_as_slice!(strings::pad_end, fill_char)
@@ -267,6 +268,14 @@ pub(super) fn from_code_point(s: &Column) -> PolarsResult<Column> {
         buf.push(c);
         PolarsResult::Ok(())
     })?;
+    Ok(out.into_column())
+}
+
+pub(super) fn to_code_point(s: &Column) -> PolarsResult<Column> {
+    let ca = s.str()?;
+    let out: UInt32Chunked = arity::unary_elementwise(ca, |opt_s| {
+        opt_s.and_then(|s| s.chars().next()).map(|c| c as u32)
+    });
     Ok(out.into_column())
 }
 

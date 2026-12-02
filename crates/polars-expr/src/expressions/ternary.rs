@@ -23,6 +23,13 @@ pub struct TernaryExpr {
     // Evaluate an arm with filter columns on only its selected rows, however
     // many rows it selects.
     always_filter: bool,
+    // Evaluate on the rows rather than per group, so that a fallible arm only
+    // sees the rows it selects.
+    flat_on_groups: bool,
+    // Whether an arm always gives a single value, so that its height is known
+    // without evaluating it.
+    truthy_is_scalar: bool,
+    falsy_is_scalar: bool,
     // The dtype of this expression, which is the supertype of the arms and thus
     // can differ from the dtype of an individual arm.
     output_dtype: Option<DataType>,
@@ -40,6 +47,9 @@ impl TernaryExpr {
         truthy_filter_columns: Vec<PlSmallStr>,
         falsy_filter_columns: Vec<PlSmallStr>,
         always_filter: bool,
+        flat_on_groups: bool,
+        truthy_is_scalar: bool,
+        falsy_is_scalar: bool,
         output_dtype: Option<DataType>,
     ) -> Self {
         Self {
@@ -52,6 +62,9 @@ impl TernaryExpr {
             truthy_filter_columns,
             falsy_filter_columns,
             always_filter,
+            flat_on_groups,
+            truthy_is_scalar,
+            falsy_is_scalar,
             output_dtype,
         }
     }
@@ -187,6 +200,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), falsy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(falsy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(falsy),
+                (1, 1) if self.truthy_is_scalar => return self.cast_arm(falsy),
                 (1, 1) if !self.truthy_filter_columns.is_empty() => {
                     let height = arm_height(&self.truthy_filter_columns)?;
                     return self.cast_arm(falsy.new_from_index(0, height));
@@ -203,6 +217,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), truthy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(truthy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(truthy),
+                (1, 1) if self.falsy_is_scalar => return self.cast_arm(truthy),
                 (1, 1) if !self.falsy_filter_columns.is_empty() => {
                     let height = arm_height(&self.falsy_filter_columns)?;
                     return self.cast_arm(truthy.new_from_index(0, height));
@@ -238,6 +253,17 @@ impl PhysicalExpr for TernaryExpr {
         groups: &'a GroupPositions,
         state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
+        if self.flat_on_groups {
+            let out = self.evaluate(df, state)?;
+            return Ok(if self.returns_scalar {
+                AggregationContext::from_agg_state(
+                    AggState::LiteralScalar(out),
+                    Cow::Borrowed(groups),
+                )
+            } else {
+                AggregationContext::new(out, Cow::Borrowed(groups), false)
+            });
+        }
         let op_mask = || self.predicate.evaluate_on_groups(df, groups, state);
         let op_truthy = || self.truthy.evaluate_on_groups(df, groups, state);
         let op_falsy = || self.falsy.evaluate_on_groups(df, groups, state);

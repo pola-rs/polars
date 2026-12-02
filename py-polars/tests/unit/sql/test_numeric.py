@@ -1202,3 +1202,60 @@ def test_random_join_condition(condition: str) -> None:
 def test_random_errors(query: str, err: str) -> None:
     with pytest.raises(SQLInterfaceError, match=err):
         pl.SQLContext(t=pl.DataFrame({"x": [1, 2]})).execute(query, eager=True)
+
+
+def test_factorial() -> None:
+    df = pl.DataFrame({"n": [0, 1, 5, 20, 33, None]}, schema={"n": pl.Int32})
+    assert_sql_matches(
+        df,
+        query="SELECT n, FACTORIAL(n) AS f FROM self",
+        compare_with="duckdb",
+        expected={
+            "n": [0, 1, 5, 20, 33, None],
+            "f": [
+                1,
+                1,
+                120,
+                2432902008176640000,
+                8683317618811886495518194401280000000,
+                None,
+            ],
+        },
+        engines=["in-memory", "streaming"],
+    )
+    assert pl.sql("SELECT FACTORIAL(5) AS f", eager=True).schema == {"f": pl.Int128}
+
+    # Rows that don't reach FACTORIAL don't raise.
+    df = pl.DataFrame({"n": [3, -1, 40]}, schema={"n": pl.Int32})
+    query = """
+      SELECT
+        CASE WHEN n BETWEEN 0 AND 33 THEN FACTORIAL(n) END AS f,
+        CASE WHEN n BETWEEN 0 AND 10 THEN FACTORIAL(n) + 1 END AS g
+      FROM self
+    """
+    assert_sql_matches(
+        df,
+        query=query,
+        compare_with="duckdb",
+        expected={"f": [6, None, None], "g": [7, None, None]},
+        engines=["in-memory", "streaming"],
+    )
+    for n, msg in [(-1, "factorial of a negative number"), (34, "above 33")]:
+        for engine in ("in-memory", "streaming"):
+            with pytest.raises(ComputeError, match=msg):
+                df.lazy().sql(f"SELECT FACTORIAL(n + {n} - n) AS f FROM self").collect(
+                    engine=engine
+                )
+
+
+def test_log_one_argument() -> None:
+    df = pl.DataFrame({"x": [1.0, 100.0, 1000]})
+    assert_sql_matches(
+        df,
+        query="SELECT LOG(x) AS a, LOG(100) AS b, LOG(x, 10) AS c FROM self",
+        compare_with=None,
+        expected={"a": [0.0, 2.0, 3.0], "b": [2.0] * 3, "c": [0.0, 2.0, 3.0]},
+    )
+    assert_sql_matches(
+        df, query="SELECT LOG(x) AS a, LOG(100) AS b FROM self", compare_with="duckdb"
+    )

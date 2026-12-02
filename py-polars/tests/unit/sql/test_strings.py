@@ -1267,3 +1267,20 @@ def test_string_repeat_null_and_empty(query: str, expected: list[str | None]) ->
 def test_string_repeat_invalid_count() -> None:
     with pytest.raises(InvalidOperationError, match="conversion"):
         pl.sql("SELECT REPEAT('x', 'bad')", eager=True)
+
+
+def test_ascii_unicode() -> None:
+    df = pl.DataFrame({"s": ["A", "é", "€uro", "", None]})
+    assert_sql_matches(
+        df,
+        query="SELECT s, ASCII(s) AS a, UNICODE(s) AS u, ASCII(NULL) AS n FROM self",
+        compare_with="duckdb",
+        expected={
+            "s": ["A", "é", "€uro", "", None],
+            "a": [65, 233, 8364, 0, None],
+            "u": [65, 233, 8364, -1, None],
+            "n": [None] * 5,
+        },
+        check_dtypes=True,
+        engines=["in-memory", "streaming"],
+    )
