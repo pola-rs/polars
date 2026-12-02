@@ -98,6 +98,20 @@ class _SharedSchemaResolver:
         raise NotImplementedError
 
 
+class _ResolveBeforeJoinOrder:
+    """
+    Opt in to being resolved before join ordering, when under a join.
+
+    Join ordering then sees the statistics of the resolved plan. The resolver is
+    called without a projection (which is only pushed down after join ordering),
+    so only a resolver that reads the same data either way should opt in.
+    """
+
+    def _should_resolve_before_join_order(self) -> bool:
+        """Check eligibility without doing any I/O."""
+        return True
+
+
 @dataclass(kw_only=True)
 class FilterExpr:
     """
