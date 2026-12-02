@@ -271,6 +271,18 @@ def test_error_function(engine: EngineType) -> None:
     assert res.rows() == [(1, 3, 2), (2, 3, 3)]
     res = run(
         """
+        SELECT g, CASE WHEN SUM(a) > 0 THEN 1 ELSE ERROR('x') END AS c, FACTORIAL(COUNT(*)) AS f
+        FROM self GROUP BY g ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 1, 2), (2, 1, 1)]
+    res = run(
+        "SELECT CASE WHEN a > 0 THEN a ELSE ERROR('x') END AS c FROM self WHERE FALSE"
+    )
+    assert res.schema == {"c": pl.Int64}
+    assert res.height == 0
+    res = run(
+        """
         SELECT
           CASE WHEN a > 5 THEN ERROR('x' || a) ELSE a END AS r1,
           CASE WHEN a > 6 THEN ERROR('x' || a) ELSE a END + 1 AS r2

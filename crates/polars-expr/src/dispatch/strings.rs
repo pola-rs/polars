@@ -272,6 +272,13 @@ pub(super) fn from_code_point(s: &Column) -> PolarsResult<Column> {
 }
 
 pub(super) fn to_code_point(s: &Column) -> PolarsResult<Column> {
+    if s.dtype().is_null() {
+        return Ok(Column::full_null(
+            s.name().clone(),
+            s.len(),
+            &DataType::UInt32,
+        ));
+    }
     let ca = s.str()?;
     let out: UInt32Chunked = arity::unary_elementwise(ca, |opt_s| {
         opt_s.and_then(|s| s.chars().next()).map(|c| c as u32)

@@ -1240,6 +1240,8 @@ def test_factorial() -> None:
         expected={"f": [6, None, None], "g": [7, None, None]},
         engines=["in-memory", "streaming"],
     )
+    with pytest.raises(SQLInterfaceError, match="FACTORIAL expects an integer"):
+        pl.sql("SELECT FACTORIAL(33.9)", eager=True)
     for n, msg in [(-1, "factorial of a negative number"), (34, "above 33")]:
         for engine in ("in-memory", "streaming"):
             with pytest.raises(ComputeError, match=msg):

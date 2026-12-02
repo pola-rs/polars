@@ -1842,7 +1842,16 @@ impl SQLFunctionVisitor<'_> {
             Erf => self.visit_unary(Expr::erf),
             Erfc => self.visit_unary(Expr::erfc),
             Exp => self.visit_unary(Expr::exp),
-            Factorial => self.visit_unary(factorial),
+            Factorial => self.try_visit_unary_typed(|n, dtype| match dtype {
+                Some(dtype)
+                    if !(dtype.is_integer()
+                        || dtype.is_null()
+                        || matches!(dtype, DataType::Unknown(UnknownKind::Int(_)))) =>
+                {
+                    polars_bail!(SQLInterface: "FACTORIAL expects an integer, got {}", dtype)
+                },
+                _ => Ok(factorial(n)),
+            }),
             Floor => self.visit_unary(Expr::floor),
             Ln => self.visit_unary(|e| log_with_base(e, std::f64::consts::E)),
             Log => match extract_args(function)?.len() {
@@ -1983,7 +1992,13 @@ impl SQLFunctionVisitor<'_> {
             },
             DateDiff => self.visit_date_diff(),
             DateTrunc => self.visit_date_trunc(),
-            LastDay => self.visit_unary(|e| e.strict_cast(DataType::Date).dt().month_end()),
+            LastDay => self.try_visit_unary_typed(|e, dtype| {
+                let date = match dtype {
+                    Some(DataType::Datetime(..)) => e.dt().date(),
+                    _ => e.strict_cast(DataType::Date),
+                };
+                Ok(date.dt().month_end())
+            }),
             Timezone => match extract_args(function)?.as_slice() {
                 [FunctionArgExpr::Expr(zone), FunctionArgExpr::Expr(timestamp)] => {
                     let at_time_zone = SQLExpr::AtTimeZone {
@@ -3190,6 +3205,20 @@ impl SQLFunctionVisitor<'_> {
         .and_then(|e| self.apply_window_spec(e))
     }
 
+    /// Like `try_visit_unary`, with the dtype of the argument if it is known.
+    fn try_visit_unary_typed(
+        &mut self,
+        f: impl Fn(Expr, Option<DataType>) -> PolarsResult<Expr>,
+    ) -> PolarsResult<Expr> {
+        let args = extract_args(self.func)?;
+        let [FunctionArgExpr::Expr(sql_expr)] = args.as_slice() else {
+            return self.not_supported_error();
+        };
+        let e = self.parse_sql_arg(sql_expr)?;
+        let dtype = self.arg_dtype(&e)?;
+        f(e, dtype).and_then(|e| self.apply_window_spec(e))
+    }
+
     /// Like `visit_unary`, for an aggregate whose value over a constant is that constant.
     fn visit_unary_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
@@ -4342,7 +4371,6 @@ pub(crate) fn random_once(expr: Expr) -> Expr {
     })
 }
 
-/// Whether a window key is a scalar that doesn't depend on the input, as `1` or `LOWER('A')`.
 /// The code point of the first character as `Int32`, or `empty` for an empty string.
 fn code_point(e: Expr, empty: i32) -> Expr {
     when(e.clone().eq(lit("")))
@@ -4375,6 +4403,7 @@ fn factorial(n: Expr) -> Expr {
         ))
 }
 
+/// Whether a window key is a scalar that doesn't depend on the input, as `1` or `LOWER('A')`.
 pub(crate) fn is_constant_key(key: &Expr) -> bool {
     matches!(key.clone().meta().is_input_independent_scalar(), Ok(true))
 }

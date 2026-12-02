@@ -2394,6 +2394,7 @@ def test_string_to_code_point() -> None:
     for engine in ("in-memory", "streaming"):
         out = s.to_frame().lazy().select(pl.col("s").str.to_code_point())
         assert_series_equal(out.collect(engine=engine).to_series(), expected)
+    assert pl.Series([None, None]).str.to_code_point().dtype == pl.UInt32
     first = ["A", "é", "€", "😀", None, None]
     assert s.str.to_code_point().str.from_code_point().to_list() == first
 

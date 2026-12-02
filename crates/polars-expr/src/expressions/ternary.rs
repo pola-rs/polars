@@ -134,6 +134,13 @@ impl PhysicalExpr for TernaryExpr {
         state.remove_cache_window_flag();
         let mask_series = self.predicate.evaluate(df, &state)?;
         let mask = mask_series.bool()?;
+        if mask.is_empty()
+            && self.always_filter
+            && let Some(dtype) = &self.output_dtype
+        {
+            let name = self.falsy.to_field(df.schema())?.name;
+            return Ok(Column::new_empty(name, dtype));
+        }
 
         // Nulls count as false.
         let true_count = mask.num_trues();
@@ -267,17 +274,54 @@ impl PhysicalExpr for TernaryExpr {
         let op_mask = || self.predicate.evaluate_on_groups(df, groups, state);
         let op_truthy = || self.truthy.evaluate_on_groups(df, groups, state);
         let op_falsy = || self.falsy.evaluate_on_groups(df, groups, state);
-        let (ac_mask, (ac_truthy, ac_falsy)) = if self.run_par {
-            RAYON.install(|| rayon::join(op_mask, || rayon::join(op_truthy, op_falsy)))
-        } else {
-            (op_mask(), (op_truthy(), op_falsy()))
-        };
-
-        let mut ac_mask = ac_mask?;
-        let mut ac_truthy = ac_truthy?;
-        let mut ac_falsy = ac_falsy?;
 
         use AggState::*;
+
+        let (mut ac_mask, mut ac_truthy, mut ac_falsy);
+        if self.always_filter {
+            // An arm that no row selects is not evaluated, as it may raise.
+            ac_mask = op_mask()?;
+            let (skip_truthy, skip_falsy) = match ac_mask.agg_state() {
+                AggregatedList(_) => (false, false),
+                _ => {
+                    let mask = ac_mask.flat_naive();
+                    let true_count = mask.bool()?.num_trues();
+                    (true_count == 0, true_count == mask.len())
+                },
+            };
+            let name = self.truthy.to_field(df.schema())?.name;
+            // A null of the output dtype, or else of the dtype of the other arm.
+            let null_arm = |other: &dyn PhysicalExpr| -> PolarsResult<_> {
+                let dtype = match &self.output_dtype {
+                    Some(dtype) => dtype.clone(),
+                    None => other
+                        .to_field(df.schema())?
+                        .dtype
+                        .materialize_unknown(true)?,
+                };
+                Ok(AggregationContext::from_agg_state(
+                    LiteralScalar(Column::full_null(name.clone(), 1, &dtype)),
+                    Cow::Borrowed(groups),
+                ))
+            };
+            ac_truthy = if skip_truthy {
+                null_arm(self.falsy.as_ref())?
+            } else {
+                op_truthy()?
+            };
+            ac_falsy = if skip_falsy {
+                null_arm(self.truthy.as_ref())?
+            } else {
+                op_falsy()?
+            };
+        } else {
+            let (mask, (truthy, falsy)) = if self.run_par {
+                RAYON.install(|| rayon::join(op_mask, || rayon::join(op_truthy, op_falsy)))
+            } else {
+                (op_mask(), (op_truthy(), op_falsy()))
+            };
+            (ac_mask, ac_truthy, ac_falsy) = (mask?, truthy?, falsy?);
+        }
 
         // Check if there are any:
         // - non-unit literals

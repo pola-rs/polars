@@ -1853,6 +1853,11 @@ def test_last_day() -> None:
         check_dtypes=True,
         engines=["in-memory", "streaming"],
     )
+    # The month is that of the local date.
+    df = pl.DataFrame({"ts": [datetime(2024, 2, 29, 23)]}).with_columns(
+        pl.col("ts").dt.replace_time_zone("America/New_York")
+    )
+    assert df.sql("SELECT LAST_DAY(ts) AS d FROM self").item() == date(2024, 2, 29)
 
 
 def test_timezone_function() -> None:

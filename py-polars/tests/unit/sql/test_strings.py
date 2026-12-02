@@ -1284,3 +1284,6 @@ def test_ascii_unicode() -> None:
         check_dtypes=True,
         engines=["in-memory", "streaming"],
     )
+    df = pl.DataFrame({"s": [None, None]})
+    res = df.sql("SELECT ASCII(s) AS a, UNICODE(s) AS u FROM self")
+    assert res.rows() == [(None, None), (None, None)]
