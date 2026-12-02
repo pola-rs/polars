@@ -265,7 +265,12 @@ one writes to it use. A snapshot id, a tag or a time is read with the schema of 
 snapshot. A time is refused when its snapshot has expired, or when it is older than the
 metadata log (``write.metadata.previous-versions-max``). Only reads can travel: a
 ``MERGE`` that reads its own table as of a version uses those rows as they were, so it
-can bring back deleted rows or overwrite newer values.
+can bring back deleted rows or overwrite newer values. On the table a write changes,
+``FOR VERSION AS OF '<branch>'`` names the branch written (see :ref:`INSERT <insert>`).
+
+On a catalog table, an alias that starts with ``@`` (``orders @audit``) needs ``AS``, and a
+name with ``@`` (``orders@audit``) needs quotes (``"orders@audit"``), as ``@`` names a branch
+in other engines.
 
 .. code-block:: sql
 
