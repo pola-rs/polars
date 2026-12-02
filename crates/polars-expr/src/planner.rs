@@ -528,11 +528,8 @@ fn create_physical_expr_inner(
             let truthy_filter_columns = filter_columns(truthy);
             let falsy_filter_columns = filter_columns(falsy);
             // The condition guards against errors in the rows it doesn't select.
-            let always_filter = [truthy, falsy].into_iter().any(|arm| {
-                expr_arena
-                    .iter(arm)
-                    .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
-            });
+            let always_filter =
+                is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
 
             // The output dtype is the supertype of the arms, which normally is
             // resolved by the zip. As the ternary may return an arm as-is we
@@ -625,9 +622,7 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            let evaluation_is_fallible = expr_arena
-                .iter(evaluation)
-                .any(|(_, ae)| ae.is_fallible_top_level(expr_arena));
+            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena);
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the

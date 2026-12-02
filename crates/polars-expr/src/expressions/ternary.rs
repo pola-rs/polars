@@ -77,6 +77,16 @@ impl TernaryExpr {
         }
     }
 
+    /// An empty output column, for when no arm is evaluated.
+    fn empty_output(&self, schema: &Schema) -> PolarsResult<Column> {
+        let field = self.to_field(schema)?;
+        let dtype = match &self.output_dtype {
+            Some(dtype) => dtype.clone(),
+            None => field.dtype.materialize_unknown(true)?,
+        };
+        Ok(Column::new_empty(field.name, &dtype))
+    }
+
     /// Casts an arm we return directly to the output dtype of this expression.
     fn cast_arm(&self, arm: Column) -> PolarsResult<Column> {
         match &self.output_dtype {
@@ -170,12 +180,7 @@ impl PhysicalExpr for TernaryExpr {
                 polars_ensure!(len <= 1, ShapeMismatch: "mismatch between condition height (0) and arm height ({}) in when/then/otherwise", len);
             }
             if truthy_len.is_some() && falsy_len.is_some() {
-                let field = self.falsy.to_field(df.schema())?;
-                let dtype = match &self.output_dtype {
-                    Some(dtype) => dtype.clone(),
-                    None => field.dtype.materialize_unknown(true)?,
-                };
-                return Ok(Column::new_empty(field.name, &dtype));
+                return self.empty_output(df.schema());
             }
             falsy_height_known = falsy_len.is_some();
         }
@@ -318,7 +323,10 @@ impl PhysicalExpr for TernaryExpr {
                 let mask = ac_mask.flat_naive();
                 (mask.bool()?.num_trues(), mask.len())
             };
-            let null_arm = |arm: &dyn PhysicalExpr| -> PolarsResult<_> {
+            let arm_ac = |arm: &dyn PhysicalExpr, height, unselected: bool| {
+                if height != ArmHeight::Constant || !unselected {
+                    return arm.evaluate_on_groups(df, groups, state);
+                }
                 let field = arm.to_field(df.schema())?;
                 let dtype = field.dtype.materialize_unknown(true)?;
                 Ok(AggregationContext::from_agg_state(
@@ -326,16 +334,8 @@ impl PhysicalExpr for TernaryExpr {
                     Cow::Borrowed(groups),
                 ))
             };
-            ac_truthy = if self.truthy_height == ArmHeight::Constant && true_count == 0 {
-                null_arm(self.truthy.as_ref())?
-            } else {
-                op_truthy()?
-            };
-            ac_falsy = if self.falsy_height == ArmHeight::Constant && true_count == len {
-                null_arm(self.falsy.as_ref())?
-            } else {
-                op_falsy()?
-            };
+            ac_truthy = arm_ac(self.truthy.as_ref(), self.truthy_height, true_count == 0)?;
+            ac_falsy = arm_ac(self.falsy.as_ref(), self.falsy_height, true_count == len)?;
         } else {
             let (mask, (truthy, falsy)) = if self.run_par {
                 RAYON.install(|| rayon::join(op_mask, || rayon::join(op_truthy, op_falsy)))
