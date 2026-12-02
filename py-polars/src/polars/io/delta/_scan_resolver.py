@@ -529,6 +529,9 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
             and not self._table_version_pinned
         ):
             # Explicit time travel must not follow mutations of a caller-owned table.
+            # Its id (in memory) is what the reopened table must have.
+            if self._resolved_table_id is None:
+                self._resolved_table_id = _table_id_of(table)
             self.table_uri()
             table = None
         if table is None:
@@ -580,6 +583,10 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
             state["_resolved_version"] = table.version()
+            state["_resolved_table_id"] = _table_id_of(table)
+        elif table is not None and self._resolved_table_id is None:
+            # An explicit version reopens the URI: the restored scan must check
+            # that it finds the supplied object's table.
             state["_resolved_table_id"] = _table_id_of(table)
         state["_pyarrow_frame"] = None
         return state

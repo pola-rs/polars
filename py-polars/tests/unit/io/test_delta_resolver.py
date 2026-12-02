@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pickle
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -76,6 +78,23 @@ def test_resolver_live_schema_change_rejected(tmp_path: Path, planner: str) -> N
         table, mode="overwrite", delta_write_options={"schema_mode": "overwrite"}
     )
     with pytest.raises(pl.exceptions.SchemaError, match="schema changed"):
+        scan.collect()
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+def test_resolver_explicit_version_rejects_replaced_table(
+    tmp_path: Path, planner: str, pickled: bool
+) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    scan = pl.scan_delta(
+        DeltaTable(tmp_path), version=0, use_pyarrow=planner == "pyarrow"
+    )
+    if pickled:
+        scan = pickle.loads(pickle.dumps(scan))
+    # The scan reopens the URI for time travel: another table there is not its table.
+    shutil.rmtree(tmp_path)
+    pl.DataFrame({"a": [2]}).write_delta(tmp_path)
+    with pytest.raises(pl.exceptions.ComputeError, match="it was replaced"):
         scan.collect()
 
 
