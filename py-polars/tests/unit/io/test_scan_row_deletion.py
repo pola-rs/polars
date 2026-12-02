@@ -806,7 +806,11 @@ def test_scan_equality_deletes_promoted_key(tmp_path: Path) -> None:
 
     expect = pl.DataFrame({"id": [1]})
     # The reader casts the key for the filter.
-    for query in [lambda q: q, lambda q: q.filter(pl.col("id") > 0)]:
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q,
+        lambda q: q.filter(pl.col("id") > 0),
+    ]
+    for query in queries:
         assert_frame_equal(query(q).collect(), expect)
         assert_frame_equal(query(_two_passes(q)).collect(), expect)
 
@@ -1086,7 +1090,7 @@ def test_scan_equality_deletes_read_path(
 
     ids = [1, 3, 4, 5, 6, 8]
     expect = pl.LazyFrame({"id": ids, "v": [str(x) for x in ids]})
-    for query, path in [
+    cases: list[tuple[Callable[[pl.LazyFrame], pl.LazyFrame], str]] = [
         (lambda q: q, "single pass"),
         (_two_passes, "two passes (slice)"),
         # The filter takes the row index into the scan.
@@ -1094,7 +1098,8 @@ def test_scan_equality_deletes_read_path(
             lambda q: q.with_row_index().filter(pl.col("v") != "x"),
             "two passes (row index)",
         ),
-    ]:
+    ]
+    for query, path in cases:
         out, log = _collect_verbose(query(scan()), plmonkeypatch, capfd)
         assert_frame_equal(out, query(expect).collect())
         assert _probe_lines(log) == {0: path, 1: path}
@@ -1339,16 +1344,13 @@ def test_scan_equality_deletes_two_groups_one_constant(tmp_path: Path) -> None:
 
     # `k` is missing from `d0` and `d1`, whose identity-partition values are 5 and null.
     sources = [
+        _iceberg_parquet(tmp_path / "d0.parquet", id=(1, [1, 2, 3])),
+        _iceberg_parquet(tmp_path / "d1.parquet", id=(1, [4, 5, 6])),
         _iceberg_parquet(
-            tmp_path / f"d{i}.parquet", id=(1, pa.array(ids, pa.int64())), **k
-        )
-        for i, (ids, k) in enumerate(
-            [
-                ([1, 2, 3], {}),
-                ([4, 5, 6], {}),
-                ([7, 8, 9], {"k": (2, pa.array([9, 10, 11], pa.int64()))}),
-            ]
-        )
+            tmp_path / "d2.parquet",
+            id=(1, [7, 8, 9]),
+            k=(2, [9, 10, 11]),
+        ),
     ]
     delete_k = _iceberg_parquet(
         tmp_path / "ek.parquet", k=(2, pa.array([5, 10], pa.int64()))

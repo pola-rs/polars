@@ -12680,13 +12680,14 @@ def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -
         (6, "f"),
     ]
     # A slice in the scan makes every file use two passes.
-    for query in [
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
         lambda q: q,
         lambda q: q.select("v", "k"),
         lambda q: q.select(pl.len()),
         lambda q: q.filter(pl.col("key") > 1).select("v"),
         lambda q: q.filter(pl.col("k").is_null()).select("v"),
-    ]:
+    ]
+    for query in queries:
         assert_frame_equal(
             query(q).collect(),
             query(q.head(10**9)).collect(),
@@ -12737,13 +12738,14 @@ def test_scan_iceberg_equality_deletes_filter_in_reader(tmp_path: Path) -> None:
 
     q = pl.scan_iceberg(tbl)
     live = pl.LazyFrame({"k": [1, 3, 4], "v": ["1", "3", "4"]})
-    for query in [
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
         lambda q: q.filter(pl.col("k") > 1).select("v"),
         lambda q: q.filter(pl.col("k").is_in([2, 3])).select(pl.len()),
         lambda q: q.filter((pl.col("v").cast(pl.Int64) > 3) | (pl.col("k") == 1)),
         lambda q: q.sort("k", descending=True).head(2),
         lambda q: q.filter(pl.col("k") >= 4).head(1),
-    ]:
+    ]
+    for query in queries:
         expect = query(live).collect()
         assert_frame_equal(query(q).collect(), expect, check_row_order=False)
         assert_frame_equal(
