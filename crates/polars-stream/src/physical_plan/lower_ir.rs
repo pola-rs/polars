@@ -1351,7 +1351,8 @@ fn lower_ir_inner(
             let input_schema = phys_input.output_schema(phys_sm);
             let are_keys_sorted = ctx
                 .sortedness
-                // The sorted path needs the real order: only stated facts.
+                // Inferred facts are trusted too, but the sorted group_by can be slower than
+                // hash: only stated facts choose it until the sorted path is fast.
                 .are_keys_sorted_any_modulo_constants(input, &keys, expr_arena, input_schema, true)
                 .is_some();
 
