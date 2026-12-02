@@ -60,21 +60,27 @@ pub(super) fn infer_file_schema_impl(
 
         if column_names_overwrite.len() < headers.len() && !ignore_extra_columns {
             let n = headers.len() - column_names_overwrite.len();
-            err_hint = format!("pass extra_columns='ignore' to ignore ({n}) extra columns.")
+            err_hint = format!("pass `extra_columns='ignore'` to ignore ({n}) extra columns.")
         }
 
         if column_names_overwrite.len() > headers.len() && !insert_missing_columns {
             let n = column_names_overwrite.len() - headers.len();
             err_hint = format!(
-                "pass missing_columns='insert' to create ({n}) missing columns with all-NULL values."
+                "pass `missing_columns='insert'` to add the ({n}) missing columns, which are NULL \
+                where a row has fewer fields."
             );
         }
 
         if !err_hint.is_empty() {
+            let counted_in = match (header_line, content_lines.len()) {
+                (Some(_), _) => "its header".to_string(),
+                (None, 1) => "its first row".to_string(),
+                (None, n) => format!("its first {n} rows"),
+            };
             polars_bail!(
                 SchemaMismatch:
-                "provided `new_columns` does not match number of columns in file ({} != {} in file). \
-                Ensure the number of names match, or {err_hint}",
+                "provided `new_columns` does not match number of columns in file ({} != {} in file, \
+                counted in {counted_in}). Ensure the number of names match, or {err_hint}",
                 column_names_overwrite.len(),
                 headers.len(),
             )
@@ -90,6 +96,7 @@ pub(super) fn infer_file_schema_impl(
                 headers.push(name)
             }
 
+            // Null, so another file's type wins in the merge; a remaining Null is read as String.
             if i >= column_types.len() {
                 column_types.push(PlIndexSet::from_iter(Some(DataType::Null)))
             }
