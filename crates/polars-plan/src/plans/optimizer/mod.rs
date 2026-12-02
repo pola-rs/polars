@@ -111,6 +111,27 @@ pub struct ExecutionHooks {
     pub hive_join: HiveJoinFn,
 }
 
+/// A resolver can return a recursive query. The passes after the resolvers then need what the
+/// earlier ones got: the streaming engine mode, and the recursive handling of caches.
+fn refresh_recursive(
+    root: Node,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+    has_recursive: &mut bool,
+    opt_flags: &mut OptFlags,
+) {
+    if *has_recursive {
+        return;
+    }
+    let mut members = MemberCollector::new();
+    members.collect(root, ir_arena, expr_arena, false);
+    if members.has_recursive {
+        *has_recursive = true;
+        *opt_flags |= OptFlags::STREAMING;
+        *opt_flags &= !OptFlags::GPU;
+    }
+}
+
 #[recursive::recursive]
 pub fn optimize(
     mut root: Node,
@@ -158,7 +179,7 @@ pub fn optimize(
 
     // A recursive query runs on the streaming engine, and some optimizations depend on the
     // engine.
-    let has_recursive = get_or_init_members!().has_recursive;
+    let mut has_recursive = get_or_init_members!().has_recursive;
     if has_recursive {
         opt_flags |= OptFlags::STREAMING;
         opt_flags &= !OptFlags::GPU;
@@ -267,6 +288,37 @@ pub fn optimize(
             expr_arena,
             expand_datasets::EarlyExpansion::ForJoinOrder,
         )?;
+    }
+
+    // The resolvers under a join that opt in are called now, so that join ordering sees the
+    // statistics of their plans. The filters and slice are already pushed into them; the
+    // projection is not, so they are resolved with all columns, and the projection pushdown
+    // that follows prunes the resolved plan.
+    if opt_flags.join_order()
+        && get_or_init_members!().has_joins
+        && !get_or_init_members!()
+            .seen_dsl_resolvers
+            .as_ref()
+            .is_some_and(|x| x.is_empty())
+    {
+        let early = call_dsl_resolvers::resolvers_before_join_order(root, ir_arena)?;
+        if !early.is_empty() {
+            call_dsl_resolvers::call_dsl_resolvers(
+                root,
+                ir_arena,
+                expr_arena,
+                opt_flags,
+                hooks,
+                Some(&early),
+            )?;
+            refresh_recursive(
+                root,
+                ir_arena,
+                expr_arena,
+                &mut has_recursive,
+                &mut opt_flags,
+            );
+        }
     }
 
     // Needs the filters that predicate pushdown places on the scans, and must come
@@ -432,19 +484,16 @@ pub fn optimize(
         hooks.apply_scan_predicate_to_scan_ir,
     )?;
 
-    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
+    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks, None)?;
 
-    // A resolver can return a recursive query. The late passes then need what the early ones
-    // got: the streaming engine mode, and the recursive handling of caches.
-    let mut has_recursive = has_recursive;
-    if has_dsl_resolvers && !has_recursive {
-        let mut members = MemberCollector::new();
-        members.collect(root, ir_arena, expr_arena, false);
-        if members.has_recursive {
-            has_recursive = true;
-            opt_flags |= OptFlags::STREAMING;
-            opt_flags &= !OptFlags::GPU;
-        }
+    if has_dsl_resolvers {
+        refresh_recursive(
+            root,
+            ir_arena,
+            expr_arena,
+            &mut has_recursive,
+            &mut opt_flags,
+        );
     }
 
     // Resolver scans are available only now. Attach filters solely to joins

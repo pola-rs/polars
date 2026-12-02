@@ -26,12 +26,57 @@ use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, 
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
+/// The unresolved resolver nodes under a join that opt in to being resolved before join ordering.
+#[expect(clippy::disallowed_types)]
+pub(super) fn resolvers_before_join_order(
+    root: Node,
+    ir_arena: &Arena<IR>,
+) -> PolarsResult<polars_utils::aliases::PlHashSet<Node>> {
+    #[expect(clippy::disallowed_types)]
+    let mut visited = polars_utils::aliases::PlHashSet::<(Node, bool)>::default();
+    let mut selected = polars_utils::aliases::PlHashSet::default();
+    let mut rejected = polars_utils::aliases::PlHashSet::<Node>::default();
+    let mut stack = vec![(root, false)];
+    let mut inputs = vec![];
+
+    while let Some((node, under_join)) = stack.pop() {
+        if !visited.insert((node, under_join)) {
+            continue;
+        }
+        let ir = ir_arena.get(node);
+        if under_join
+            && let IR::Resolver {
+                resolver,
+                resolved_ir: None,
+                ..
+            } = ir
+            && !selected.contains(&node)
+            && !rejected.contains(&node)
+        {
+            if resolver.resolve_before_join_order()? {
+                selected.insert(node);
+            } else {
+                rejected.insert(node);
+            }
+        }
+        let under_join = under_join || matches!(ir, IR::Join { .. });
+        inputs.clear();
+        ir.copy_inputs(&mut inputs);
+        stack.extend(inputs.iter().map(|&input| (input, under_join)));
+    }
+
+    Ok(selected)
+}
+
+/// Calls the resolvers. With `only`, just those nodes.
+#[expect(clippy::disallowed_types)]
 pub(super) fn call_dsl_resolvers(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: OptFlags,
     hooks: ExecutionHooks,
+    only: Option<&polars_utils::aliases::PlHashSet<Node>>,
 ) -> PolarsResult<()> {
     let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
         FuturesUnordered::new();
@@ -55,6 +100,10 @@ pub(super) fn call_dsl_resolvers(
                 let expr_arena = expr_arena_ref;
 
                 match (|| {
+                    if only.is_some_and(|only| !only.contains(&key)) {
+                        return Ok(());
+                    }
+
                     let IR::Resolver {
                         resolver,
                         resolver_schema,
@@ -68,6 +117,11 @@ pub(super) fn call_dsl_resolvers(
                     else {
                         return Ok(());
                     };
+
+                    // Resolved by the pass before join ordering.
+                    if resolved_ir.is_some() {
+                        return Ok(());
+                    }
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
 
@@ -342,6 +396,16 @@ pub(super) fn call_dsl_resolvers(
                             was not declared in the schema of the resolver \
                             (resolver_schema: {resolver_schema:?})"
                         )
+                    }
+
+                    // Parents have cached the schema of the resolver, which a plan that
+                    // orders the columns differently must not change.
+                    if !ir_node_schema.iter_names().eq(resolver_schema.iter_names()) {
+                        let columns = ir_node_schema.try_project(resolver_schema.iter_names())?;
+                        ir_node = ir_arena.add(IR::SimpleProjection {
+                            input: ir_node,
+                            columns: Arc::new(columns),
+                        });
                     }
                 }
 
