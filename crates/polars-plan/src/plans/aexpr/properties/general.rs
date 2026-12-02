@@ -201,17 +201,6 @@ pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>)
         AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
-        // Computed elsewhere, an arm would also see the rows its condition guards it from.
-        AExpr::Ternary { truthy, falsy, .. } => {
-            let fallible_arm = [truthy, falsy].into_iter().any(|arm| {
-                expr_arena
-                    .iter(*arm)
-                    .any(|(_, ae)| ae.is_fallible_top_level_ignoring_overflow(expr_arena))
-            });
-            if fallible_arm {
-                return false;
-            }
-        },
         _ => {},
     }
 

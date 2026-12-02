@@ -9,7 +9,9 @@ use polars_core::prelude::{DataType, InitHashMaps, PlIndexMap, PlIndexSet};
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
-use polars_plan::plans::{AExpr, CanonicalExprId, CanonicalExprMap, ToFieldContext, is_splittable};
+use polars_plan::plans::{
+    AExpr, ArenaExprIter, CanonicalExprId, CanonicalExprMap, ToFieldContext, is_splittable,
+};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::idx_vec::UnitVec;
 use polars_utils::pl_str::PlSmallStr;
@@ -188,7 +190,8 @@ fn collect_dag(
     let weight = expected_row_bits(&ae.to_dtype(&ToFieldContext::new(expr_arena, input_schema))?);
     let mut inputs_rev = UnitVec::new();
     ae.inputs_rev(&mut inputs_rev);
-    let splittable = is_splittable(ae, &inputs_rev, expr_arena);
+    let splittable =
+        is_splittable(ae, &inputs_rev, expr_arena) && !has_fallible_arm(ae, expr_arena);
 
     let mut inputs = Vec::new();
     if splittable {
@@ -214,6 +217,19 @@ fn collect_dag(
     });
     idx_of.insert(id, idx);
     Ok(idx)
+}
+
+/// Whether `ae` is a ternary with a fallible arm. Computed in the pre-select, the arm would
+/// also see the rows its condition guards it from.
+fn has_fallible_arm(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
+    let AExpr::Ternary { truthy, falsy, .. } = ae else {
+        return false;
+    };
+    [truthy, falsy].into_iter().any(|arm| {
+        expr_arena
+            .iter(*arm)
+            .any(|(_, ae)| ae.is_fallible_top_level_ignoring_overflow(expr_arena))
+    })
 }
 
 /// Rebuilds the post-select expressions, materializing into the pre-select wherever the
