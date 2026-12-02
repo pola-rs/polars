@@ -1890,7 +1890,7 @@ fn lower_ir_inner(
             // left the input ordered, so the sorted path is taken only on an order that is read.
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any_modulo_constants(
+                .are_keys_sorted_any_ignoring_constants(
                     input,
                     &keys,
                     expr_arena,
