@@ -695,10 +695,10 @@ class RecursiveQueryResolver(LazyFrameResolver):  # noqa: D101
         self.tables = tables
 
     def schema(self) -> SchemaDict:
-        return pl.SQLContext(**self.tables).execute(self.query).collect_schema()
+        return pl.SQLContext(self.tables).execute(self.query).collect_schema()
 
     def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:
-        return pl.SQLContext(**self.tables).execute(self.query)
+        return pl.SQLContext(self.tables).execute(self.query)
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
@@ -788,8 +788,10 @@ def test_lazyframe_resolver_resolved_before_join_order() -> None:
     early: dict[str, JoinOrderResolver] = {
         name: JoinOrderResolver(df.lazy()) for name, df in frames.items()
     }
-    for r in early.values():
-        r.resolve_lazyframe = Mock(wraps=r.resolve_lazyframe)  # type: ignore[method-assign]
+    early_calls: dict[str, Mock] = {}
+    for name, r in early.items():
+        early_calls[name] = Mock(wraps=r.resolve_lazyframe)
+        r.resolve_lazyframe = early_calls[name]  # type: ignore[method-assign]
     lf = query(lambda name: early[name].lazy())
 
     # The resolved statistics reach join ordering.
@@ -802,17 +804,19 @@ def test_lazyframe_resolver_resolved_before_join_order() -> None:
     assert fresh.resolve_lazyframe.call_count == 1
 
     # Resolved before projection pushdown: the projection is not passed.
-    assert early["a"].resolve_lazyframe.call_args.kwargs["projection"] is None
+    assert early_calls["a"].call_args.kwargs["projection"] is None
     # Pushdown still prunes the resolved plan.
     assert 'PROJECT["k", "x"] 2/3 COLUMNS' in lf.explain()
 
     # A resolver that does not opt in is resolved late, with the projection pushed.
     late = {name: InMemoryLazyFrameResolver(df.lazy()) for name, df in frames.items()}
-    for r in late.values():
-        r.resolve_lazyframe = Mock(wraps=r.resolve_lazyframe)  # type: ignore[method-assign]
+    late_calls: dict[str, Mock] = {}
+    for name, lr in late.items():
+        late_calls[name] = Mock(wraps=lr.resolve_lazyframe)
+        lr.resolve_lazyframe = late_calls[name]  # type: ignore[method-assign]
     lf = query(lambda name: late[name].lazy())
     assert join_columns(lf) != expected
-    assert sorted(late["a"].resolve_lazyframe.call_args.kwargs["projection"]) == [
+    assert sorted(late_calls["a"].call_args.kwargs["projection"]) == [
         "k",
         "x",
     ]
