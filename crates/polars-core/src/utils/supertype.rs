@@ -467,13 +467,6 @@ pub fn get_supertype_with_options(
                 Some(List(Box::new(st)))
             }
             #[cfg(feature = "dtype-struct")]
-            (Struct(inner), right @ Unknown(UnknownKind::Float | UnknownKind::Int(_))) => {
-                match inner.first() {
-                    Some(inner) => get_supertype(&inner.dtype, right),
-                    None => None
-                }
-            },
-            #[cfg(feature = "dtype-struct")]
             (Struct(fields_a), Struct(fields_b)) => {
                 super_type_structs(fields_a, fields_b)
             }

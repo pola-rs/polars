@@ -1233,7 +1233,7 @@ def test_struct_arithmetic_rejects_non_numeric_fields(
 )
 def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
     q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None]}).select(expr)
-    with pytest.raises(InvalidOperationError, match="not supported"):
+    with pytest.raises(InvalidOperationError, match=r"casting from .* to Struct"):
         q.collect_schema()
 
 
