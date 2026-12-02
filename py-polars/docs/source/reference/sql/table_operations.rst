@@ -571,10 +571,20 @@ an empty table from the schema of an existing table.
 
     CREATE TABLE new_table LIKE existing_table
 
+**Existing tables:** a table of the same name, registered or created by SQL, is an error,
+unless ``IF NOT EXISTS`` (leave it as it is) or ``OR REPLACE`` (replace it) is given. The
+query of ``OR REPLACE`` can read the table it replaces. A view of that name is never
+replaced. Postgres has no ``CREATE OR REPLACE TABLE``; there, use ``DROP TABLE IF EXISTS``
+first, which works here too.
+
+.. code-block:: sql
+
+    CREATE OR REPLACE TABLE staging AS
+    SELECT * FROM staging WHERE value > 42
+
 **Temporary tables:** ``CREATE TEMP TABLE`` (or ``TEMPORARY``) always registers the
-table in the context, also when a default catalog is attached. Unlike ``CREATE TABLE``,
-it raises an error if the table already exists, unless ``IF NOT EXISTS`` (leave it as it
-is) or ``OR REPLACE`` (replace it) is given.
+table in the context, also when a default catalog is attached, where ``CREATE TABLE``
+creates a catalog table.
 
 .. code-block:: sql
 
