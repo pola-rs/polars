@@ -147,19 +147,37 @@ impl PhysicalExpr for TernaryExpr {
         let true_count = mask.num_trues();
         let false_count = mask.len() - true_count;
 
-        // An empty mask selects no row of either arm, so a constant arm, which
-        // may raise, is not evaluated.
-        let empty_mask = mask.is_empty() && self.always_filter;
-        if empty_mask
-            && self.truthy_height == ArmHeight::Constant
-            && self.falsy_height == ArmHeight::Constant
-        {
-            let field = self.falsy.to_field(df.schema())?;
-            let dtype = match &self.output_dtype {
-                Some(dtype) => dtype.clone(),
-                None => field.dtype.materialize_unknown(true)?,
+        // An elementwise arm has the height of its input columns.
+        let arm_height =
+            |names: &[PlSmallStr]| broadcast_len(names.iter().map(|n| df.column(n).unwrap()));
+
+        // An empty mask selects no row of either arm, so an arm whose height is
+        // known without evaluating it, and which may raise, is not evaluated.
+        let mut falsy_height_known = false;
+        if mask.is_empty() && self.always_filter {
+            let known_height = |height: ArmHeight, names: &[PlSmallStr]| {
+                PolarsResult::Ok(if height != ArmHeight::Unknown {
+                    Some(1)
+                } else if !names.is_empty() {
+                    Some(arm_height(names)?)
+                } else {
+                    None
+                })
             };
-            return Ok(Column::new_empty(field.name, &dtype));
+            let truthy_len = known_height(self.truthy_height, &self.truthy_filter_columns)?;
+            let falsy_len = known_height(self.falsy_height, &self.falsy_filter_columns)?;
+            for len in [truthy_len, falsy_len].into_iter().flatten() {
+                polars_ensure!(len <= 1, ShapeMismatch: "mismatch between condition height (0) and arm height ({}) in when/then/otherwise", len);
+            }
+            if truthy_len.is_some() && falsy_len.is_some() {
+                let field = self.falsy.to_field(df.schema())?;
+                let dtype = match &self.output_dtype {
+                    Some(dtype) => dtype.clone(),
+                    None => field.dtype.materialize_unknown(true)?,
+                };
+                return Ok(Column::new_empty(field.name, &dtype));
+            }
+            falsy_height_known = falsy_len.is_some();
         }
 
         // An arm that selects some but not all rows is evaluated on only those
@@ -213,12 +231,8 @@ impl PhysicalExpr for TernaryExpr {
             }
         };
 
-        // An elementwise arm has the height of its input columns.
-        let arm_height =
-            |names: &[PlSmallStr]| broadcast_len(names.iter().map(|n| df.column(n).unwrap()));
-
         let (truthy, falsy);
-        if true_count == 0 && !(empty_mask && self.falsy_height == ArmHeight::Constant) {
+        if true_count == 0 && !falsy_height_known {
             falsy = op_falsy()?;
             match (mask.len(), falsy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(falsy.new_from_index(0, l)),

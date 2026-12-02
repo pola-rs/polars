@@ -286,6 +286,10 @@ def test_error_function(engine: EngineType) -> None:
     assert res.schema == {"c": pl.Int64}
     assert res.height == 0
     res = run(
+        "SELECT CASE WHEN a > 0 THEN a + ERROR('x') ELSE 0 END AS c FROM self WHERE FALSE"
+    )
+    assert res.height == 0
+    res = run(
         """
         SELECT
           CASE WHEN a > 5 THEN ERROR('x' || a) ELSE a END AS r1,
