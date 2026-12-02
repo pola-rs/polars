@@ -1250,7 +1250,6 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.Array(pl.Int64, 2), pl.Int64),
         (pl.Int64, pl.List(pl.Int64)),
         (pl.Date, pl.Array(pl.Date, 2)),
-        (pl.Date, pl.Struct({"a": pl.Date})),
         (pl.Int64, pl.Struct({"a": pl.Int64, "b": pl.Int64})),
         (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
@@ -1305,6 +1304,7 @@ def test_cast_impossible_struct_field_without_values() -> None:
         (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
         (pl.Int64, pl.Struct({"a": pl.Int64})),
         (pl.Int64, pl.Struct({"a": pl.Struct({"b": pl.Int64})})),
+        (pl.Date, pl.Struct({"a": pl.Date})),
         (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
         (
             pl.Struct({"a": pl.Int64, "b": pl.List(pl.Int64)}),
@@ -1364,3 +1364,25 @@ def test_cast_struct_to_non_struct_raises(strict: bool) -> None:
 def test_cast_to_null_raises() -> None:
     with pytest.raises(InvalidOperationError, match="not supported"):
         pl.Series([1, None]).cast(pl.Null, strict=False)
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        pl.Series([date(2020, 1, 1)]),
+        pl.Series([datetime(2020, 1, 1)]),
+        pl.Series([timedelta(days=1)]),
+        pl.Series([time(1)]),
+        pl.Series([Decimal("1.5")]),
+        pl.Series(["a"], dtype=pl.Categorical),
+        pl.Series(["a"], dtype=pl.Enum(["a"])),
+    ],
+)
+def test_cast_logical_to_single_field_struct(s: pl.Series) -> None:
+    dtype = pl.Struct({"f": s.dtype})
+    assert s.cast(dtype).to_list() == [{"f": s[0]}]
+
+    q = pl.LazyFrame({"a": s}).select(pl.col("a").cast(dtype))
+    out = q.collect()
+    assert out.schema == q.collect_schema() == {"a": dtype}
+    assert out["a"].to_list() == [{"f": s[0]}]

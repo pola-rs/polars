@@ -597,21 +597,14 @@ impl DataType {
                 }
                 false
             },
-            // These are cast into the single field of the struct.
+            // A non-nested value is cast into the single field of the struct.
             #[cfg(feature = "dtype-struct")]
-            (from, D::Struct(fields))
-                if from.is_primitive_numeric()
-                    || from.is_bool()
-                    || from.is_string()
-                    || matches!(from, D::Binary | D::BinaryOffset) =>
-            {
-                if fields.len() == 1 && from.can_cast_to(&fields[0].dtype) != Some(false) {
-                    return None;
-                }
-                false
+            (from, D::Struct(fields)) if !from.is_nested() => match fields.as_slice() {
+                [field] => return from.can_cast_to(&field.dtype),
+                _ => false,
             },
             #[cfg(feature = "dtype-struct")]
-            (from, D::Struct(_)) if is_flat(from) || from.is_list() || from.is_array() => false,
+            (from, D::Struct(_)) if from.is_list() || from.is_array() => false,
 
             (D::Boolean, dt) | (dt, D::Boolean) => match dt {
                 dt if dt.is_primitive_numeric() => true,

@@ -138,19 +138,6 @@ fn cast_impl(
     cast_impl_inner(name, chunks, dtype, options)
 }
 
-#[cfg(feature = "dtype-struct")]
-fn cast_single_to_struct(
-    s: &Series,
-    fields: &[Field],
-    options: CastOptions,
-) -> PolarsResult<Series> {
-    polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
-    let mut field = s.cast_with_options(&fields[0].dtype, options)?;
-    field.rename(fields[0].name.clone());
-    StructChunked::from_series(s.name().clone(), s.len(), std::iter::once(&field))
-        .map(|ca| ca.into_series())
-}
-
 impl<T> ChunkedArray<T>
 where
     T: PolarsNumericType,
@@ -177,11 +164,6 @@ where
                     Instead of `.cast({dtype:?}`, use `.cat.to({dtype:?})`.",
                     T::get_static_dtype()
                 );
-            },
-
-            #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => {
-                cast_single_to_struct(&self.clone().into_series(), fields, options)
             },
             _ => cast_impl_inner(self.name().clone(), &self.chunks, dtype, options).map(|mut s| {
                 // maintain sorted if data types
@@ -280,10 +262,6 @@ impl ChunkCast for StringChunked {
 
                 Ok(ret)
             },
-            #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => {
-                cast_single_to_struct(&self.clone().into_series(), fields, options)
-            },
             #[cfg(feature = "dtype-decimal")]
             DataType::Decimal(precision, scale) => {
                 let chunks = self.downcast_iter().map(|arr| {
@@ -376,10 +354,6 @@ impl ChunkCast for BinaryChunked {
                 let field = Arc::new(Field::new(self.name().clone(), DataType::String));
                 Ok(StringChunked::new_with_compute_len(field, chunks).into_series())
             },
-            #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => {
-                cast_single_to_struct(&self.clone().into_series(), fields, options)
-            },
             _ => cast_impl(self.name().clone(), &self.chunks, dtype, options),
         }
     }
@@ -399,10 +373,6 @@ impl ChunkCast for BinaryOffsetChunked {
                 .cast_with_options(&DataType::Binary, options)?
                 .binary()?
                 .cast_with_options(dtype, options),
-            #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => {
-                cast_single_to_struct(&self.clone().into_series(), fields, options)
-            },
             _ => cast_impl(self.name().clone(), &self.chunks, dtype, options),
         }
     }
@@ -415,10 +385,6 @@ impl ChunkCast for BinaryOffsetChunked {
 impl ChunkCast for BooleanChunked {
     fn cast_with_options(&self, dtype: &DataType, options: CastOptions) -> PolarsResult<Series> {
         match dtype {
-            #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => {
-                cast_single_to_struct(&self.clone().into_series(), fields, options)
-            },
             #[cfg(feature = "dtype-categorical")]
             DataType::Categorical(_, _) | DataType::Enum(_, _) => {
                 polars_bail!(InvalidOperation: "cannot cast Boolean to Categorical");
