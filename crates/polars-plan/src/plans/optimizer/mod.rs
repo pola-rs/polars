@@ -269,6 +269,30 @@ pub fn optimize(
         )?;
     }
 
+    // The resolvers under a join that opt in are called now, so that join ordering sees the
+    // statistics of their plans. The filters and slice are already pushed into them; the
+    // projection is not, so they are resolved with all columns, and the projection pushdown
+    // that follows prunes the resolved plan.
+    if opt_flags.join_order()
+        && get_or_init_members!().has_joins
+        && !get_or_init_members!()
+            .seen_dsl_resolvers
+            .as_ref()
+            .is_some_and(|x| x.is_empty())
+    {
+        let early = call_dsl_resolvers::resolvers_before_join_order(root, ir_arena)?;
+        if !early.is_empty() {
+            call_dsl_resolvers::call_dsl_resolvers(
+                root,
+                ir_arena,
+                expr_arena,
+                opt_flags,
+                hooks,
+                Some(&early),
+            )?;
+        }
+    }
+
     // Needs the filters that predicate pushdown places on the scans, and must come
     // before projection pushdown so projections follow the final join order.
     if opt_flags.join_order() && get_or_init_members!().has_preserving_join {
@@ -432,7 +456,7 @@ pub fn optimize(
         hooks.apply_scan_predicate_to_scan_ir,
     )?;
 
-    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
+    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks, None)?;
 
     // A resolver can return a recursive query. The late passes then need what the early ones
     // got: the streaming engine mode, and the recursive handling of caches.
