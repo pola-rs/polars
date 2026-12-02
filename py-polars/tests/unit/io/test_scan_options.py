@@ -709,7 +709,10 @@ def test_scan_cast_options_datetime_unknown_option() -> None:
 
 def test_scan_cast_options_forbid_int_downcast() -> None:
     # Test to ensure that passing `integer_cast='upcast'` does not accidentally
-    # permit casting to smaller integer types.
+    # permit casting to smaller integer types. The scan schema is the widest
+    # type over the files, so the narrower first file upcasts and both orders
+    # give the same result; only a narrower schema given explicitly still
+    # rejects the wider files.
     lv1, lv2 = pl.lit(1, dtype=pl.Int8), pl.lit(2, dtype=pl.Int32)
 
     files: list[IO[bytes]] = [io.BytesIO(), io.BytesIO()]
@@ -733,6 +736,20 @@ def test_scan_cast_options_forbid_int_downcast() -> None:
 
     q = pl.scan_parquet(
         files,
+        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
+    )
+
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"literal": [1, 2]}, schema={"literal": pl.Int32}),
+    )
+
+    for f in files:
+        f.seek(0)
+
+    q = pl.scan_parquet(
+        files,
+        schema={"a": pl.Int8},
         cast_options=pl.ScanCastOptions(integer_cast="upcast"),
     )
 
@@ -864,3 +881,77 @@ def test_scan_cast_options_integer_to_float(float_dtype: pl.DataType) -> None:
         ).collect(),
         pl.DataFrame({"a": [1.0]}, schema={"a": float_dtype}),
     )
+
+
+@pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+def test_scan_cast_options_integer_upcast_order_independent(order: list[int]) -> None:
+    # The order of the files must not change the result of the scan: the schema
+    # is taken over all files, so a narrower type upcasts to the wider type of
+    # another file whichever file comes first.
+    # https://github.com/pola-rs/polars/issues/31121
+    dfs = [
+        pl.DataFrame({"id": [1, 2], "val": pl.Series([10, 20], dtype=pl.Int32)}),
+        pl.DataFrame(
+            {"id": [3, 4], "val": pl.Series([30, 40], dtype=pl.Int64), "extra": ["x", "y"]}
+        ),
+    ]
+    files: list[IO[bytes]] = [io.BytesIO(), io.BytesIO()]
+    for df, f in zip(dfs, files, strict=True):
+        df.write_parquet(f)
+
+    # Rows come in the order of the files as listed; the schema and the rows of
+    # each file are the same for every order.
+    read = [
+        pl.DataFrame(
+            {"id": [1, 2], "val": [10, 20], "extra": [None, None]},
+            schema={"id": pl.Int64, "val": pl.Int64, "extra": pl.String},
+        ),
+        pl.DataFrame(
+            {"id": [3, 4], "val": [30, 40], "extra": ["x", "y"]},
+            schema={"id": pl.Int64, "val": pl.Int64, "extra": pl.String},
+        ),
+    ]
+    expected = pl.concat([read[i] for i in order])
+
+    for f in files:
+        f.seek(0)
+
+    q = pl.scan_parquet(
+        [files[i] for i in order],
+        missing_columns="insert",
+        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
+    )
+
+    assert q.collect_schema() == expected.schema
+
+    for f in files:
+        f.seek(0)
+
+    assert_frame_equal(q.collect(), expected)
+
+
+@pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+def test_scan_cast_options_float_upcast_order_independent(order: list[int]) -> None:
+    dfs = [
+        pl.DataFrame({"a": pl.Series([1.0], dtype=pl.Float32)}),
+        pl.DataFrame({"a": pl.Series([2.0], dtype=pl.Float64)}),
+    ]
+    files: list[IO[bytes]] = [io.BytesIO(), io.BytesIO()]
+    for df, f in zip(dfs, files, strict=True):
+        df.write_parquet(f)
+
+    # Rows come in the order of the files as listed.
+    read = [
+        pl.DataFrame({"a": [1.0]}, schema={"a": pl.Float64}),
+        pl.DataFrame({"a": [2.0]}, schema={"a": pl.Float64}),
+    ]
+
+    for f in files:
+        f.seek(0)
+
+    q = pl.scan_parquet(
+        [files[i] for i in order],
+        cast_options=pl.ScanCastOptions(float_cast="upcast"),
+    )
+
+    assert_frame_equal(q.collect(), pl.concat([read[i] for i in order]))

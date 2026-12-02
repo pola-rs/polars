@@ -5,6 +5,7 @@ use std::sync::{LazyLock, RwLock};
 use either::Either;
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
+use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_io::RowIndex;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::csv::read::streaming::read_until_start_and_infer_schema;
@@ -322,7 +323,9 @@ pub(super) async fn parquet_file_info(
     use_statistics: bool,
     // Keys the column statistics by output column.
     column_mapping: Option<&ColumnMapping>,
-    #[allow(unused)] cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    missing_columns_policy: MissingColumnsPolicy,
+    cast_columns_policy: &CastColumnsPolicy,
+    cloud_options: Option<&polars_io::cloud::CloudOptions>,
     decryption: Option<&polars_io::parquet::encryption::ParquetDecryption>,
 ) -> PolarsResult<(FileInfo, MetadataPerSource)> {
     use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
@@ -574,10 +577,24 @@ pub(super) async fn parquet_file_info(
         }
     };
 
-    let schema = prepare_output_schema(
-        Schema::from_arrow_schema(resolved.reader_schema.as_ref()),
-        row_index,
-    )?;
+    // The schema of the first file alone makes the scan depend on the order of
+    // the files: widen it over all sources when the scan is configured to
+    // accept schema differences that another first file would accept
+    // differently.
+    let reader_schema = widen_scan_schema(
+        sources,
+        resolved.reader_schema,
+        &resolved.metadata_per_source,
+        missing_columns_policy,
+        cast_columns_policy,
+        column_mapping,
+        cloud_options,
+        decryption,
+    )
+    .await?;
+
+    let schema =
+        prepare_output_schema(Schema::from_arrow_schema(reader_schema.as_ref()), row_index)?;
 
     let rows = match resolved.known_size {
         Some(known) => Card::Exact(known as u64),
@@ -585,7 +602,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let columns = if use_statistics {
-        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref());
+        let file_0_schema = Schema::from_arrow_schema(reader_schema.as_ref());
         let matching = match column_mapping {
             Some(mapping) => ColumnMatching::Mapped(mapping),
             None => ColumnMatching::ByName(&file_0_schema),
@@ -603,11 +620,209 @@ pub(super) async fn parquet_file_info(
 
     let file_info = FileInfo::new(
         schema,
-        Some(Either::Left(resolved.reader_schema)),
+        Some(Either::Left(reader_schema)),
         ScanStats::new(rows).with_columns(columns),
     );
 
     Ok((file_info, resolved.metadata_per_source))
+}
+
+/// The scan schema taken over all sources, so that the result of the scan does
+/// not depend on the order of the files.
+///
+/// By default a scan takes the schema of the first file and casts every other
+/// file's columns into it. When the files differ in ways the scan is configured
+/// to accept, that makes the outcome depend on the order of the files:
+///
+/// * with `missing_columns='insert'`, a column the first file lacks is dropped,
+///   even though the scan inserts a column as full-NULLs when another file that
+///   does have it is first;
+/// * with cast options that allow lossless widening (e.g.
+///   `ScanCastOptions(integer_cast='upcast')`), a column a file holds as a
+///   wider type cannot be cast into the first file's narrower type, while the
+///   reverse cast is allowed.
+///
+/// Instead, take the union of the columns of all files (with
+/// `missing_columns='insert'` and cast options that allow lossless widening),
+/// and per column the widest type that every file's type casts into losslessly
+/// (with widening cast options). Every file then casts into the scan schema,
+/// whichever file is first. Without widening cast options nothing changes: an
+/// extra column in a later file raises (or is ignored), as before.
+///
+/// Columns the first file lacks are appended in the order they first appear, so
+/// the *order* of the columns can still depend on the order of the files; their
+/// presence, dtypes, rows and values do not.
+///
+/// The schemas of the sources are taken from their resolved footers where
+/// available, else from a metadata read. Files whose schema cannot be read are
+/// skipped: reading them fails as it would have.
+async fn widen_scan_schema(
+    sources: &ScanSources,
+    first_schema: ArrowSchemaRef,
+    metadata_per_source: &MetadataPerSource,
+    missing_columns_policy: MissingColumnsPolicy,
+    cast_columns_policy: &CastColumnsPolicy,
+    column_mapping: Option<&ColumnMapping>,
+    cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&polars_io::parquet::encryption::ParquetDecryption>,
+) -> PolarsResult<ArrowSchemaRef> {
+    let widen_dtypes = allows_widening(cast_columns_policy);
+    let union_columns = missing_columns_policy == MissingColumnsPolicy::Insert && widen_dtypes;
+    if sources.len() <= 1
+        || (!union_columns && !widen_dtypes)
+        // A mapped scan (Iceberg) reads into the table's schema, which is
+        // pinned by the table, not by the order of the files.
+        || column_mapping.is_some()
+    {
+        return Ok(first_schema);
+    }
+
+    let schemas = source_schemas(sources, metadata_per_source, cloud_options, decryption).await;
+    let merged = merge_source_schemas(
+        &first_schema,
+        schemas,
+        missing_columns_policy,
+        cast_columns_policy,
+    );
+
+    if verbose() && merged.as_ref() != first_schema.as_ref() {
+        eprintln!(
+            "parquet scan schema widened over {} sources; \
+             scan schema no longer depends on the first file",
+            sources.len(),
+        );
+    }
+
+    Ok(merged)
+}
+
+/// The arrow schema of every source: from its resolved footer where available,
+/// else from a metadata read. `None` where it cannot be read.
+async fn source_schemas(
+    sources: &ScanSources,
+    metadata_per_source: &MetadataPerSource,
+    cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&polars_io::parquet::encryption::ParquetDecryption>,
+) -> Vec<Option<ArrowSchemaRef>> {
+    let n_sources = sources.len();
+    let resolved_footers: PlHashMap<usize, &polars_io::parquet::metadata::FileMetadataRef> =
+        metadata_per_source.iter_resolved().collect();
+
+    let mut schemas: Vec<Option<ArrowSchemaRef>> = Vec::with_capacity(n_sources);
+    let mut unresolved: Vec<usize> = Vec::new();
+    for i in 0..n_sources {
+        match resolved_footers.get(&i) {
+            Some(md) => schemas.push(polars_parquet::read::infer_schema(md).ok().map(Arc::new)),
+            None => {
+                schemas.push(None);
+                unresolved.push(i);
+            },
+        }
+    }
+
+    if !unresolved.is_empty() {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        let mut futs = unresolved
+            .into_iter()
+            .map(|i| async move {
+                read_parquet_metadata(sources.at(i), cloud_options, decryption)
+                    .await
+                    .ok()
+                    .and_then(|md| polars_parquet::read::infer_schema(&md).ok().map(Arc::new))
+                    .map(|schema| (i, schema))
+            })
+            .collect::<FuturesUnordered<_>>();
+
+        while let Some(res) = futs.next().await {
+            if let Some((i, schema)) = res {
+                schemas[i] = Some(schema);
+            }
+        }
+    }
+
+    schemas
+}
+
+/// Whether the scan's cast options accept cross-file casts that widen the
+/// scan's schema.
+///
+/// Upcasting widens the schema to the widest type over the files. With
+/// `float_cast` also allowing downcasts, the first file's dtype is kept:
+/// allowing downcasts opts into narrowing, so widening would change the dtype
+/// the scan outputs.
+fn allows_widening(cast_columns_policy: &CastColumnsPolicy) -> bool {
+    cast_columns_policy.integer_upcast
+        || (cast_columns_policy.float_upcast && !cast_columns_policy.float_downcast)
+}
+
+/// Merge the schemas of the sources into one: the columns of the first file
+/// keep their position, the other files widen the dtypes the scan's cast
+/// options allow to widen, and (with `missing_columns='insert'` and cast
+/// options that accept cross-file casts) add the columns the earlier files
+/// lack.
+fn merge_source_schemas(
+    first_schema: &ArrowSchemaRef,
+    other_schemas: impl IntoIterator<Item = Option<ArrowSchemaRef>>,
+    missing_columns_policy: MissingColumnsPolicy,
+    cast_columns_policy: &CastColumnsPolicy,
+) -> ArrowSchemaRef {
+    // Union the columns only when the scan accepts cross-file casts: without
+    // cast options an extra column in a later file is an error (or ignored),
+    // so growing the schema to keep it would change that behavior.
+    let union_columns = missing_columns_policy == MissingColumnsPolicy::Insert
+        && allows_widening(cast_columns_policy);
+    let mut merged = (**first_schema).clone();
+
+    for schema in other_schemas.into_iter().flatten() {
+        for (name, field) in schema.iter() {
+            let Some(existing) = merged.get_mut(name.as_str()) else {
+                if union_columns {
+                    merged.insert(name.clone(), field.clone());
+                }
+                continue;
+            };
+
+            let incoming_dtype = DataType::from_arrow_field(field);
+            let target_dtype = DataType::from_arrow_field(existing);
+            if let Some(wider) = widened_dtype(&target_dtype, &incoming_dtype, cast_columns_policy)
+            {
+                existing.dtype = wider.to_arrow(CompatLevel::newest());
+            }
+        }
+    }
+
+    Arc::new(merged)
+}
+
+/// The widest type that `target` and `incoming` can both be cast to losslessly,
+/// when the scan's cast options allow widening it to. `None` when the types are
+/// equal, cannot both be cast to losslessly, or the cast options forbid it.
+fn widened_dtype(
+    target: &DataType,
+    incoming: &DataType,
+    cast_columns_policy: &CastColumnsPolicy,
+) -> Option<DataType> {
+    if target == incoming {
+        return None;
+    }
+
+    let supertype = if target.is_integer() && incoming.is_integer() {
+        cast_columns_policy
+            .integer_upcast
+            .then(|| get_numeric_upcast_supertype_lossless(target, incoming))
+            .flatten()
+    } else if target.is_float() && incoming.is_float() {
+        (cast_columns_policy.float_upcast && !cast_columns_policy.float_downcast)
+            .then(|| get_numeric_upcast_supertype_lossless(target, incoming))
+            .flatten()
+    } else {
+        None
+    };
+
+    // The lossless supertype of a narrower and a wider type is the wider one,
+    // so this only widens the target: it never narrows it.
+    supertype.filter(|supertype| *supertype != *target)
 }
 
 /// The footers of a parquet scan that distributed planning reads, and the column
@@ -2125,6 +2340,8 @@ impl SourcesToFileInfo {
                             unified_scan_args.resolve_heavy_sources,
                             options.use_statistics,
                             unified_scan_args.column_mapping.as_ref(),
+                            unified_scan_args.missing_columns_policy,
+                            &unified_scan_args.cast_columns_policy,
                             cloud_options,
                             options.decryption.as_ref(),
                         )
@@ -2873,6 +3090,150 @@ mod tests {
             assert_eq!(stats[int].int_range, Some((0, 4099)));
             assert!(!stats[int].int_range_sampled && !stats[int].int_range_partial);
             assert_eq!(stats[time].int_range, None);
+        }
+    }
+
+    mod merge_source_schemas {
+        use std::sync::Arc;
+
+        use polars_arrow::datatypes::{ArrowDataType, ArrowSchemaRef};
+        use polars_core::prelude::*;
+        use polars_utils::pl_str::PlSmallStr;
+
+        use super::super::{CastColumnsPolicy, MissingColumnsPolicy, merge_source_schemas};
+
+        fn schema(dtypes: &[(&'static str, ArrowDataType)]) -> ArrowSchemaRef {
+            Arc::new(
+                dtypes
+                    .iter()
+                    .map(|(name, dtype)| {
+                        ArrowField::new(PlSmallStr::from_static(name), dtype.clone(), true)
+                    })
+                    .collect(),
+            )
+        }
+
+        fn dtype_of(schema: &ArrowSchemaRef, name: &str) -> DataType {
+            DataType::from_arrow_field(schema.get(name).unwrap())
+        }
+
+        #[test]
+        fn integer_upcast_is_order_independent() {
+            let upcast = CastColumnsPolicy {
+                integer_upcast: true,
+                ..CastColumnsPolicy::ERROR_ON_MISMATCH
+            };
+
+            let narrow = schema(&[("id", ArrowDataType::Int64), ("val", ArrowDataType::Int32)]);
+            let wide = schema(&[("id", ArrowDataType::Int64), ("val", ArrowDataType::Int64)]);
+
+            // Whichever file comes first, the scan widens `val` to the widest
+            // integer type over the files.
+            for (first, other) in [(&narrow, &wide), (&wide, &narrow)] {
+                let merged = merge_source_schemas(
+                    first,
+                    [Some(other.clone())],
+                    MissingColumnsPolicy::Raise,
+                    &upcast,
+                );
+                assert_eq!(dtype_of(&merged, "val"), DataType::Int64);
+            }
+        }
+
+        #[test]
+        fn no_widening_without_cast_option() {
+            let narrow = schema(&[("val", ArrowDataType::Int32)]);
+            let wide = schema(&[("val", ArrowDataType::Int64)]);
+
+            let merged = merge_source_schemas(
+                &narrow,
+                [Some(wide)],
+                MissingColumnsPolicy::Raise,
+                &CastColumnsPolicy::ERROR_ON_MISMATCH,
+            );
+            assert_eq!(dtype_of(&merged, "val"), DataType::Int32);
+        }
+
+        #[test]
+        fn float_upcast_widens_to_the_widest_float() {
+            let upcast = CastColumnsPolicy {
+                float_upcast: true,
+                ..CastColumnsPolicy::ERROR_ON_MISMATCH
+            };
+            let narrow = schema(&[("a", ArrowDataType::Float32)]);
+            let wide = schema(&[("a", ArrowDataType::Float64)]);
+
+            for (first, other) in [(&narrow, &wide), (&wide, &narrow)] {
+                let merged = merge_source_schemas(
+                    first,
+                    [Some(other.clone())],
+                    MissingColumnsPolicy::Raise,
+                    &upcast,
+                );
+                assert_eq!(dtype_of(&merged, "a"), DataType::Float64);
+            }
+
+            // Without the cast option the first file's type is kept.
+            let merged = merge_source_schemas(
+                &narrow,
+                [Some(wide)],
+                MissingColumnsPolicy::Raise,
+                &CastColumnsPolicy::ERROR_ON_MISMATCH,
+            );
+            assert_eq!(dtype_of(&merged, "a"), DataType::Float32);
+        }
+
+        #[test]
+        fn missing_columns_insert_unions_columns() {
+            let upcast = CastColumnsPolicy {
+                integer_upcast: true,
+                ..CastColumnsPolicy::ERROR_ON_MISMATCH
+            };
+            let first = schema(&[("a", ArrowDataType::Int64)]);
+            let other = schema(&[("a", ArrowDataType::Int64), ("b", ArrowDataType::Utf8View)]);
+
+            // With `missing_columns='insert'` and cast options that accept
+            // cross-file casts, the column the first file lacks is kept, as it
+            // would be inserted when the other file were first.
+            let merged = merge_source_schemas(
+                &first,
+                [Some(other.clone())],
+                MissingColumnsPolicy::Insert,
+                &upcast,
+            );
+            assert_eq!(merged.len(), 2);
+            assert!(merged.contains("b"));
+
+            // Without cast options that accept cross-file casts the column is
+            // dropped: an extra column in a later file raises (or is ignored),
+            // as it did before.
+            let merged = merge_source_schemas(
+                &first,
+                [Some(other)],
+                MissingColumnsPolicy::Insert,
+                &CastColumnsPolicy::ERROR_ON_MISMATCH,
+            );
+            assert_eq!(merged.len(), 1);
+            assert!(!merged.contains("b"));
+        }
+
+        #[test]
+        fn unreadable_source_schema_is_skipped() {
+            let upcast = CastColumnsPolicy {
+                integer_upcast: true,
+                ..CastColumnsPolicy::ERROR_ON_MISMATCH
+            };
+            let narrow = schema(&[("val", ArrowDataType::Int32)]);
+            let wide = schema(&[("val", ArrowDataType::Int64)]);
+
+            // `None` marks a source whose schema could not be read.
+            let merged = merge_source_schemas(
+                &narrow,
+                [Some(wide), None],
+                MissingColumnsPolicy::Raise,
+                &upcast,
+            );
+            assert_eq!(dtype_of(&merged, "val"), DataType::Int64);
         }
     }
 }
