@@ -831,6 +831,62 @@ def test_lazyframe_resolver_cse_applies_once_to_resolved_plan() -> None:
     lf = InMemoryLazyFrameResolver(InMemoryLazyFrameResolver(inner).lazy()).lazy()
 
     # CSE still applies to the resolved plan, once: one temporary
-    plan = lf.explain()
+    plan = lf.explain(engine="in-memory")
     assert len(set(re.findall(r"__POLARS_CSER_\w+", plan))) == 1
     assert lf.collect().item() == 225
+
+
+class RecursiveQueryResolver(LazyFrameResolver):  # noqa: D101
+    def __init__(self, query: str, **tables: pl.LazyFrame) -> None:
+        self.query = query
+        self.tables = tables
+
+    def schema(self) -> SchemaDict:
+        return pl.SQLContext(**self.tables).execute(self.query).collect_schema()
+
+    def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:
+        return pl.SQLContext(**self.tables).execute(self.query)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_recursive_query_cse(engine: Any) -> None:
+    # The recursive query runs on streaming, so the late CSE must use its mode, where a
+    # temporary is broadcast to every row
+    resolver = RecursiveQueryResolver(
+        """
+        WITH RECURSIVE t AS (
+          SELECT SUM(x) AS a, SUM(x) + 1 AS b FROM src
+          UNION ALL
+          SELECT a + 1, b + 1 FROM t WHERE a < 7
+        )
+        SELECT * FROM t ORDER BY a
+        """,
+        src=pl.LazyFrame({"x": [1, 2, 3]}),
+    )
+    assert resolver.lazy().collect(engine=engine).rows() == [(6, 7), (7, 8)]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_recursive_query_keeps_step_cache(engine: Any) -> None:
+    # The step reads a single-reader cache every round: the late projection pushdown
+    # must not unlink it
+    calls: list[None] = []
+
+    def stamp(_: pl.DataFrame) -> pl.DataFrame:
+        calls.append(None)
+        return pl.DataFrame({"x": [len(calls)]})
+
+    src = pl.LazyFrame({"x": [0]}).map_batches(stamp, schema={"x": pl.Int64}).cache()
+    resolver = RecursiveQueryResolver(
+        """
+        WITH RECURSIVE t AS (
+          SELECT 0 AS n, CAST(0 AS BIGINT) AS x
+          UNION ALL
+          SELECT n + 1, src.x FROM t CROSS JOIN src WHERE n < 2
+        )
+        SELECT * FROM t ORDER BY n
+        """,
+        src=src,
+    )
+    assert resolver.lazy().collect(engine=engine).rows() == [(0, 0), (1, 1), (2, 1)]
+    assert len(calls) == 1
