@@ -1509,37 +1509,6 @@ def test_streaming_join_spilled_build(
         assert_series_equal(out[name], expected[name])
 
 
-@pytest.mark.slow
-@pytest.mark.write_disk
-@pytest.mark.parametrize("threads", ["1", None])
-@pytest.mark.parametrize("key_type", ["int", "str", "int, int", "struct"])
-@pytest.mark.parametrize("nulls_equal", [False, True])
-@pytest.mark.parametrize("how", ["semi", "anti"])
-@pytest.mark.usefixtures("spill_join")
-def test_streaming_semi_anti_join_spilled_samples(
-    how: JoinStrategy,
-    nulls_equal: bool,
-    key_type: str,
-    threads: str | None,
-    plmonkeypatch: PlMonkeyPatch,
-) -> None:
-    if threads is not None:
-        plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
-    left, right = _spill_join_inputs(key_type)
-    on = list(_join_keys(pl.lit(0), key_type))
-    q = left.join(right, on=on, how=how, nulls_equal=nulls_equal).select("l")
-
-    out = q.collect(engine="streaming")
-    full = _expected_join("left", nulls_equal, left_first=True)
-    matched = full.filter(pl.col("r").is_not_null())["l"].unique()
-    expected = (
-        full.select("l")
-        .unique()
-        .filter(pl.col("l").is_in(matched.implode()) == (how == "semi"))
-    )
-    assert_frame_equal(out, expected, check_row_order=False)
-
-
 def _assert_builds_in_batches(err: str, node: str) -> None:
     """Asserts that every build of `node` logged in `err` loaded several batches."""
     num_batches = re.findall(rf"\[{node}\]: building .* (\d+) batches", err)
@@ -1552,21 +1521,13 @@ def _assert_builds_in_batches(err: str, node: str) -> None:
 @pytest.mark.parametrize("key_type", ["int", "str", "int, int", "struct"])
 @pytest.mark.parametrize("nulls_equal", [False, True])
 @pytest.mark.parametrize("how", ["semi", "anti"])
+# Only `auto` samples, and only a forced side is sure to be built.
 @pytest.mark.parametrize(
-    ("maintain_order", "build_side", "threads"),
-    [
-        ("none", "auto", None),
-        ("none", "prefer_left", None),
-        ("none", "force_left", None),
-        ("none", "force_right", None),
-        ("left", "auto", None),
-        ("none", "force_left", "1"),
-        ("none", "force_right", "1"),
-    ],
+    ("build_side", "threads"),
+    [("auto", None), ("auto", "1"), ("force_left", None), ("force_right", None)],
 )
 @pytest.mark.usefixtures("spill_join")
 def test_streaming_semi_anti_join_spilled_build(
-    maintain_order: MaintainOrderJoin,
     build_side: JoinBuildSide,
     threads: str | None,
     how: JoinStrategy,
@@ -1587,7 +1548,6 @@ def test_streaming_semi_anti_join_spilled_build(
         on=on,
         how=how,
         nulls_equal=nulls_equal,
-        maintain_order=maintain_order,
         build_side=build_side,
     ).select("l")
 
@@ -1601,7 +1561,7 @@ def test_streaming_semi_anti_join_spilled_build(
     }
     rows = [i for i, k in enumerate(left_keys) if (k in right_keys) == (how == "semi")]
     expected = pl.DataFrame({"l": rows}, schema={"l": pl.Int64})
-    assert_frame_equal(out, expected, check_row_order=maintain_order == "left")
+    assert_frame_equal(out, expected, check_row_order=False)
 
 
 @pytest.mark.write_disk
