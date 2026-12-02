@@ -174,6 +174,9 @@ def test_delta_deltalake_root_planner_tracks_native_spelling(
         def metadata(self) -> Any:
             return SimpleNamespace(id="table-id")
 
+        def version(self) -> int:
+            return 0
+
     monkeypatch.setattr(
         "polars.io.delta._utils._get_delta_lake_table", lambda **_: Table()
     )
