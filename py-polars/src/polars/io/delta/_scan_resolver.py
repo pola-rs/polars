@@ -186,32 +186,56 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
     # The Delta table's `metaData.id` at first resolution (or the supplied object's):
     # a table replaced at the same URI and version number has another one.
     _resolved_table_id: str | None = field(default=None, init=False, repr=False)
+    # The supplied table's id and loaded version, with an explicit `version`.
+    _supplied_table_id: str | None = field(default=None, init=False, repr=False)
+    _supplied_version: int | None = field(default=None, init=False, repr=False)
     # With `use_pyarrow`: the last dataset scan and its table version, so that the
     # schema and the first resolution of a version build one dataset. Not pickled.
     _pyarrow_frame: tuple[int, LazyFrame] | None = field(
         default=None, init=False, repr=False
     )
 
-    def _expected_table_id(self) -> str | None:
+    def __post_init__(self) -> None:
+        # An explicit version reopens the URI instead of reading a supplied table, so
+        # keep its identity (in memory, no I/O) from now, not from later mutations.
+        table = self.table_.get()
+        if table is not None and self.version is not None:
+            self._supplied_table_id = _table_id_of(table)
+            self._supplied_version = table.version()
+
+    def _expected_table_id(self, scanned_version: int | None = None) -> str | None:
         """The table identity a native expansion must match (None: not known yet)."""
         table = self.table_.get()
-        if table is not None and not self._table_version_pinned:
-            # A supplied object holds its loaded metadata in memory. With an explicit
-            # version it is not read: the URI is reopened (by `table()` or a native
-            # planner), and what it opens must be the supplied object's table.
-            if self.version is None:
-                return _table_id_of(table)
-            if self._resolved_table_id is None:
-                self._resolved_table_id = _table_id_of(table)
-        return self._resolved_table_id
+        if (
+            table is not None
+            and self.version is None
+            and not self._table_version_pinned
+        ):
+            # A supplied object holds its loaded metadata in memory.
+            return _table_id_of(table)
+        if self._resolved_table_id is not None:
+            return self._resolved_table_id
+        # The id changes when a table is re-created over its history, so the supplied
+        # table's id applies only to the version it holds. A supplied table at another
+        # version than the requested one is not checked (a log replaced wholesale goes
+        # unnoticed there).
+        if (
+            self._supplied_table_id is not None
+            and scanned_version is not None
+            and scanned_version == self._supplied_version
+        ):
+            return self._supplied_table_id
+        return None
 
-    def _check_table_id(self, scanned_id: str | None) -> None:
+    def _check_table_id(
+        self, scanned_id: str | None, scanned_version: int | None = None
+    ) -> None:
         """Raise if the table read is not the one this scan was created from.
 
         Records the id when it is the first one learned. An unknown (empty) id is
         nothing to compare, and never erases one learned earlier.
         """
-        expected_id = self._expected_table_id()
+        expected_id = self._expected_table_id(scanned_version)
         if (
             expected_id is not None
             and scanned_id is not None
@@ -560,7 +584,7 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
 
             # The reopen may have found another table at the URI (replaced since the
             # version was pinned, possibly before a pickle round trip).
-            self._check_table_id(_table_id_of(table))
+            self._check_table_id(_table_id_of(table), table.version())
             self.table_.set(table)
             self._table_version_pinned = True
 
@@ -581,10 +605,6 @@ class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
             state["_resolved_version"] = table.version()
-            state["_resolved_table_id"] = _table_id_of(table)
-        elif table is not None and self._resolved_table_id is None:
-            # An explicit version reopens the URI: the restored scan must check
-            # that it finds the supplied object's table.
             state["_resolved_table_id"] = _table_id_of(table)
         state["_pyarrow_frame"] = None
         return state
