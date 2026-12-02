@@ -10268,12 +10268,15 @@ fn transaction_keywords(statement: &Statement) -> String {
     }
 }
 
-/// Whether `stmt` is a query that only reads; `INSERT`/`UPDATE` bodies write to the context.
+/// Whether `stmt` is a query that only reads.
+///
+/// Any other statement is not, and neither is a query whose body writes, such as `WITH ... INSERT`.
 fn is_read_only_query(stmt: &Statement) -> bool {
     match stmt {
-        Statement::Query(query) => {
-            !matches!(query.body.as_ref(), SetExpr::Insert(_) | SetExpr::Update(_))
-        },
+        Statement::Query(query) => !matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ),
         _ => false,
     }
 }

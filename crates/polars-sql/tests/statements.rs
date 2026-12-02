@@ -722,3 +722,15 @@ fn typed_null_query_param() {
         .unwrap();
     assert_eq!(df.column("n").unwrap().i64().unwrap().get(0), Some(0));
 }
+
+#[test]
+fn with_write_not_deferred() {
+    // Only a query that reads is deferred, so `execute` rejects these at once.
+    let mut ctx = create_ctx();
+    for query in [
+        "WITH a AS (SELECT 1 AS x) DELETE FROM df",
+        "WITH a AS (SELECT 1 AS x) MERGE INTO df USING a ON df.a = a.x WHEN MATCHED THEN DELETE",
+    ] {
+        assert!(ctx.execute(query).is_err(), "{query}");
+    }
+}
