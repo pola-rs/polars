@@ -369,7 +369,9 @@ fn lower_exprs_with_ctx(
                 let first_ir = inner_exprs[0].with_alias(out_name.clone());
                 let out_dtype = first_ir.dtype(input_schema, ctx.expr_arena)?;
                 let mut value_expr_ir = inner_exprs[1].with_alias(out_name.clone());
-                let repeats_expr_ir = inner_exprs[2].clone();
+                let repeats_expr_ir = AExprBuilder::new_from_node(inner_exprs[2].node())
+                    .cast(DataType::UInt64, ctx.expr_arena)
+                    .expr_ir(unique_column_name());
 
                 // Cast the value if necessary.
                 if value_expr_ir.dtype(input_schema, ctx.expr_arena)? != out_dtype {

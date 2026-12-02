@@ -685,8 +685,14 @@ class SQLContext(Generic[FrameType]):
         for read in self._ctxt.catalog_tables(query):
             catalog_name, version = read.catalog, read.version
             identifier: list[str] = read.identifier
-            ref = self._catalog_ref(
-                catalog_name, identifier, read.ref_suffix, probes, strict=True
+            # A read of the written table takes its name as is.
+            exact = target is not None and [catalog_name, *identifier] == target[0]
+            ref = (
+                None
+                if exact
+                else self._catalog_ref(
+                    catalog_name, identifier, read.ref_suffix, probes, strict=True
+                )
             )
             if ref is not None:
                 if read.ref_spellings_differ:
@@ -765,14 +771,19 @@ class SQLContext(Generic[FrameType]):
         _check_not_metadata_table(stmt)
         config, instance, storage_options = self._catalogs[stmt["catalog"]]
         catalog = instance if instance is not None else catalog_from(config)
-        ref = self._catalog_ref(
-            stmt["catalog"],
-            stmt.get("identifier", []),
-            stmt.get("ref_suffix"),
-            probes,
-            # CREATE and IF EXISTS targets may be missing, a truncated branch not.
-            strict=stmt["kind"] != "create_table"
-            and (stmt["kind"] == "truncate" or not stmt.get("if_exists")),
+        # A write that names its branch takes the table name as is.
+        ref = (
+            None
+            if stmt.get("branch") is not None
+            else self._catalog_ref(
+                stmt["catalog"],
+                stmt.get("identifier", []),
+                stmt.get("ref_suffix"),
+                probes,
+                # CREATE and IF EXISTS targets may be missing, a truncated branch not.
+                strict=stmt["kind"] != "create_table"
+                and (stmt["kind"] == "truncate" or not stmt.get("if_exists")),
+            )
         )
         if ref is not None:
             _check_ref_statement(stmt, ref)
@@ -1443,6 +1454,8 @@ def _call_catalog_procedure(
         return _call_rewrite_data_files(catalog, stmt, predicate_of, storage_options)
     if stmt["procedure"] == "expire_snapshots":
         return _call_expire_snapshots(catalog, stmt)
+    if stmt["procedure"] == "remove_orphan_files":
+        return _call_remove_orphan_files(catalog, stmt)
     msg = f"unsupported procedure {stmt['procedure']!r}"
     raise NotImplementedError(msg)
 
@@ -1569,6 +1582,75 @@ def _call_expire_snapshots(
     counts = dataclasses.asdict(deleted)
     return DataFrame(
         {c: [n] for c, n in counts.items()}, schema=dict.fromkeys(counts, Int64)
+    )
+
+
+def _call_remove_orphan_files(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    from polars.datatypes import String
+    from polars.io.iceberg._maintenance import remove_orphan_files
+
+    args = stmt["args"]
+    # Checked before loading the table.
+    for arg, kind in (
+        ("location", str),
+        ("dry_run", bool),
+        ("max_concurrent_deletes", int),
+        ("equal_schemes", dict),
+        ("equal_authorities", dict),
+        ("prefix_mismatch_mode", str),
+        ("prefix_listing", bool),
+        ("stream_results", bool),
+    ):
+        value = args.get(arg)
+        if value is not None and (
+            not isinstance(value, kind) or (kind is int and isinstance(value, bool))
+        ):
+            msg = (
+                f"CALL remove_orphan_files: `{arg}` must be {kind.__name__}, "
+                f"found {value!r}"
+            )
+            raise SQLInterfaceError(msg)
+    if (deletes := args.get("max_concurrent_deletes")) is not None and deletes < 1:
+        msg = (
+            "CALL remove_orphan_files: `max_concurrent_deletes` must be positive, "
+            f"found {deletes}"
+        )
+        raise SQLInterfaceError(msg)
+    if "file_list_view" in args:
+        msg = "CALL remove_orphan_files: `file_list_view` is not supported"
+        raise NotImplementedError(msg)
+    mode = args.get("prefix_mismatch_mode", "ERROR").upper()
+    if mode == "DELETE":
+        msg = (
+            "CALL remove_orphan_files: `prefix_mismatch_mode => 'DELETE'` is not "
+            "supported (it may delete referenced files); use 'IGNORE' to keep them"
+        )
+        raise NotImplementedError(msg)
+    if mode not in ("ERROR", "IGNORE"):
+        msg = (
+            "CALL remove_orphan_files: `prefix_mismatch_mode` must be 'ERROR' or "
+            f"'IGNORE', found {args['prefix_mismatch_mode']!r}"
+        )
+        raise SQLInterfaceError(msg)
+    table = _load_procedure_table(catalog, stmt)
+    # `older_than` arrives as microseconds (UTC). `max_concurrent_deletes`,
+    # `prefix_listing` and `stream_results` tune other engines' execution: no effect
+    # here.
+    older_than_us = args.get("older_than")
+    orphans = remove_orphan_files(
+        table,
+        older_than_ms=None if older_than_us is None else older_than_us // 1000,
+        location=args.get("location"),
+        dry_run=args.get("dry_run", False),
+        equal_schemes=args.get("equal_schemes", {"s3a,s3n": "s3"}),
+        equal_authorities=args.get("equal_authorities", {}),
+        prefix_mismatch_mode=mode,
+        name=stmt["name"],
+    )
+    return DataFrame(
+        {"orphan_file_location": orphans}, schema={"orphan_file_location": String}
     )
 
 
@@ -1700,14 +1782,36 @@ def _write_base(
     ref: _CatalogRef | None,
     missing: str,
 ) -> tuple[_WriteBase, tuple[str, ...]]:
-    """The base a statement writes onto (`ref`, else main), and its table's name."""
+    """The base a statement writes onto (`ref`, its branch, else main) and its table."""
+    from polars.exceptions import InvalidOperationError
     from polars.io.iceberg._delete import _WriteBase
 
     if ref is not None:
         return _WriteBase.of(ref.table, ref.name), ref.parent
     identifier = tuple(stmt["identifier"])
-    table = _load_catalog_table(catalog, identifier, missing)
-    return _WriteBase.of(table, "main"), identifier
+    branch = stmt.get("branch")
+    try:
+        table = _load_catalog_table(catalog, identifier, missing)
+    except Exception as error:
+        if branch is not None and (suffix := stmt.get("ref_suffix")) is not None:
+            parent = _display_name([stmt["catalog"], *suffix[2]])
+            error.add_note(
+                f"with FOR VERSION AS OF, '{stmt['name']}' is a table name: for "
+                f"branch '{branch}' of table '{parent}', write {parent} FOR VERSION "
+                f"AS OF '{branch}'"
+            )
+        raise
+    if branch is None or branch == "main":
+        return _WriteBase.of(table, "main"), identifier
+    found = table.metadata.refs.get(branch)
+    name = _display_name([stmt["catalog"], *identifier])
+    if found is None:
+        msg = f"table '{name}' has no branch '{branch}'"
+        raise ValueError(msg)
+    if found.snapshot_ref_type.value != "branch":
+        msg = f"tag '{branch}' of table '{name}' cannot be written: a tag names one snapshot"
+        raise InvalidOperationError(msg)
+    return _WriteBase.of(table, branch), identifier
 
 
 def _on_branch(base: _WriteBase) -> str:
