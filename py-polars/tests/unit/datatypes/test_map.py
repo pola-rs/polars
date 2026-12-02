@@ -1562,7 +1562,7 @@ def test_map_json_read_extension_of_map(path: str) -> None:
     assert s.to_list() == [{"b": 1, "a": 2}, None]
 
 
-@pytest.mark.parametrize("path", ["read_ndjson", "scan_ndjson"])
+@pytest.mark.parametrize("path", JSON_READ_PATHS)
 def test_map_json_read_array_values(path: str) -> None:
     dtype = pl.Map(pl.String, pl.Array(pl.Int64, 2))
     s = read_json_column(path, ['{"a":[1,2],"b":null}', "null"], dtype)

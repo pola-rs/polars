@@ -926,12 +926,21 @@ fn any_values_to_array(
 
     let target_dtype = DataType::Array(Box::new(inner_type.clone()), width);
 
+    if strict
+        && avs
+            .iter()
+            .any(|av| matches!(av, AnyValue::List(b) | AnyValue::Array(b, _) if b.len() != width))
+    {
+        polars_bail!(ComputeError: "not all elements have the specified width {width}");
+    }
+
     // This is handled downstream. The builder will choose the first non null type.
     let mut valid = true;
     #[allow(unused_mut)]
     let mut out: ArrayChunked = if inner_type == &DataType::Null {
         avs.iter()
             .map(|av| match av {
+                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
                 AnyValue::List(b) | AnyValue::Array(b, _) => to_arr(b),
                 AnyValue::Null => None,
                 _ => {
@@ -945,6 +954,7 @@ fn any_values_to_array(
     else {
         avs.iter()
             .map(|av| match av {
+                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
                 AnyValue::List(b) | AnyValue::Array(b, _) => {
                     if b.dtype() == inner_type {
                         to_arr(b)
@@ -974,10 +984,6 @@ fn any_values_to_array(
     if strict && !valid {
         polars_bail!(SchemaMismatch: "unexpected value while building Series of type {:?}", target_dtype);
     }
-    polars_ensure!(
-        out.width() == width,
-        SchemaMismatch: "got mixed size array widths where width {} was expected", width
-    );
 
     // Ensure the logical type is correct for nested types.
     #[cfg(feature = "dtype-struct")]
