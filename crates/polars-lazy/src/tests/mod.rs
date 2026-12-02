@@ -23,7 +23,6 @@ mod queries;
 #[cfg(feature = "parquet")]
 mod scan_sortedness;
 mod schema;
-mod sortedness;
 
 fn get_arenas() -> (Arena<AExpr>, Arena<IR>) {
     let expr_arena = Arena::with_capacity(16);
