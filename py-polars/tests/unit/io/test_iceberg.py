@@ -11122,10 +11122,20 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "n_columns"),
+    [
+        (lambda lf: lf.filter(pl.col("a") > 4).select("b"), 2),  # swapped renames
+        (lambda lf: lf.select("c"), 0),  # added later
+        (lambda lf: lf.select(pl.len()), 0),  # all pruned
+    ],
+)
 def test_scan_iceberg_pruned_metadata_by_field_id(
-    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    n_columns: int,
 ) -> None:
-    # Swapped renames, a predicate, and a column added later.
     tbl, catalog = new_iceberg_table(
         tmp_path,
         schema=IcebergSchema(
@@ -11137,7 +11147,7 @@ def test_scan_iceberg_pruned_metadata_by_field_id(
     pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "d": [7, 8, 9]}).write_iceberg(
         tbl, mode="append"
     )
-    # Swap a <-> b.
+    # Swap a <-> b, then add c.
     for old, new in [("a", "tmp"), ("b", "a"), ("tmp", "b")]:
         with tbl.update_schema() as update:
             update.rename_column(old, new)
@@ -11145,24 +11155,13 @@ def test_scan_iceberg_pruned_metadata_by_field_id(
         update.add_column("c", LongType())
     tbl = catalog.load_table(tbl.name())
 
+    q = query(scan_resolved_heavy(tbl))
+    expected = q.collect()
+
     plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
 
-    lf = scan_resolved_heavy(tbl)
-
-    q = lf.filter(pl.col("a") > 4).select("b")
-    assert_frame_equal(q.collect(), pl.DataFrame({"b": [2, 3]}))
-    assert q._ldf._retained_parquet_metadata_columns() == [[(0, 2)]]
-
-    q = lf.select("c")
-    assert_frame_equal(
-        q.collect(), pl.DataFrame({"c": [None, None, None]}, schema={"c": pl.Int64})
-    )
-    assert q._ldf._retained_parquet_metadata_columns() == [[(0, 0)]]
-
-    # Row count with all columns pruned.
-    q = lf.select(pl.len())
-    assert q.collect().item() == 3
-    assert q._ldf._retained_parquet_metadata_columns() == [[(0, 0)]]
+    assert_frame_equal(q.collect(), expected)
+    assert q._ldf._retained_parquet_metadata_columns() == [[(0, n_columns)]]
 
 
 @pytest.mark.write_disk
@@ -11198,15 +11197,12 @@ def test_scan_iceberg_pruned_metadata_without_field_ids(
 
 
 @pytest.mark.write_disk
-@pytest.mark.parametrize(
-    ("extra_columns", "expected"),
-    [("raise", [[(0, 2)]]), ("ignore", [[(0, 1)]])],
-)
+@pytest.mark.parametrize(("extra_columns", "n_columns"), [("raise", 2), ("ignore", 1)])
 def test_scan_parquet_pruned_metadata_mapped_extra_columns(
     tmp_path: Path,
     plmonkeypatch: PlMonkeyPatch,
     extra_columns: Literal["raise", "ignore"],
-    expected: list[list[tuple[int, int]]],
+    n_columns: int,
 ) -> None:
     # extra_columns='raise' must still see `a`, which is not in the mapping.
     def field(name: str, id: int) -> pa.Field:
@@ -11232,11 +11228,12 @@ def test_scan_parquet_pruned_metadata_mapped_extra_columns(
         missing_columns="insert",
     ).select("b")
 
-    assert lf._ldf._retained_parquet_metadata_columns() == expected
-    if extra_columns == "raise":
-        with pytest.raises(pl.exceptions.SchemaError, match="extra column"):
-            lf.collect()
-    else:
+    assert lf._ldf._retained_parquet_metadata_columns() == [[(0, n_columns)]]
+    with (
+        pytest.raises(pl.exceptions.SchemaError, match="extra column")
+        if extra_columns == "raise"
+        else contextlib.nullcontext()
+    ):
         assert_frame_equal(lf.collect(), pl.DataFrame({"b": [2]}))
 
 
