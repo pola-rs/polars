@@ -15,7 +15,7 @@ use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule};
+use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyTypeMethods};
 use pyo3::{Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python, intern};
 
 use crate::dsl::Expr;
@@ -229,6 +229,26 @@ impl DslResolverTrait for PythonDslResolver {
         }));
 
         Ok(Box::pin(async move { fut.await.unwrap() }))
+    }
+
+    fn resolve_before_join_order(&self) -> PolarsResult<bool> {
+        static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        Python::attach(|py| {
+            let cls = CLS.get_or_try_init(py, || {
+                py.import("polars.lazyframe.resolver._resolver")?
+                    .getattr("_ResolveBeforeJoinOrder")
+                    .map(Bound::unbind)
+            })?;
+            let resolver = self.resolver.bind(py);
+            // An explicit opt-in through the mixin: no lookup of the method by name.
+            if !resolver.get_type().is_subclass(cls.bind(py))? {
+                return Ok(false);
+            }
+            Ok(resolver
+                .call_method0(intern!(py, "_should_resolve_before_join_order"))?
+                .extract::<bool>()?)
+        })
     }
 
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {

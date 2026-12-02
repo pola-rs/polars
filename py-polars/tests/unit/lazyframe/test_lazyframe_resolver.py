@@ -13,7 +13,10 @@ import polars as pl
 from polars._plr import ComputeError
 from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
-from polars.lazyframe.resolver._resolver import ResolvedLazyFrameProps
+from polars.lazyframe.resolver._resolver import (
+    ResolvedLazyFrameProps,
+    _ResolveBeforeJoinOrder,
+)
 from polars.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -740,3 +743,70 @@ def test_lazyframe_resolver_recursive_query_keeps_step_cache(engine: Any) -> Non
     )
     assert resolver.lazy().collect(engine=engine).rows() == [(0, 0), (1, 1), (2, 1)]
     assert len(calls) == 1
+
+
+class JoinOrderResolver(InMemoryLazyFrameResolver, _ResolveBeforeJoinOrder):  # noqa: D101
+    pass
+
+
+def test_lazyframe_resolver_resolved_before_join_order() -> None:
+    n = 1000
+    frames = {
+        "a": pl.DataFrame(
+            {"k": [i % 5 for i in range(n)], "x": range(n), "unused": range(n)}
+        ),
+        "b": pl.DataFrame({"k": [i % 5 for i in range(n)], "y": range(n)}),
+        "d": pl.DataFrame({"k": range(5), "flag": [True] + 4 * [False]}),
+    }
+
+    def query(scan: Callable[[str], pl.LazyFrame]) -> pl.LazyFrame:
+        return (
+            scan("a")
+            .join(scan("b"), on="k")
+            .join(scan("d").filter(pl.col("flag")), on="k")
+            .select("x", "y", "flag")
+        )
+
+    def join_columns(lf: pl.LazyFrame) -> list[str]:
+        # The columns scanned, in plan order.
+        return [
+            line.strip().split("[")[-1]
+            for line in lf.explain().splitlines()
+            if "DF " in line
+        ]
+
+    in_memory = query(lambda name: frames[name].lazy())
+    # Join ordering joins the filtered small table first.
+    expected = join_columns(in_memory)
+    assert expected != join_columns(
+        frames["a"]
+        .lazy()
+        .join(frames["b"].lazy(), on="k")
+        .join(frames["d"].lazy().filter(pl.col("flag")), on="k", maintain_order="left")
+    )
+
+    early: dict[str, JoinOrderResolver] = {
+        name: JoinOrderResolver(df.lazy()) for name, df in frames.items()
+    }
+    for r in early.values():
+        r.resolve_lazyframe = Mock(wraps=r.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = query(lambda name: early[name].lazy())
+
+    # The resolved statistics reach join ordering.
+    assert join_columns(lf) == expected
+    assert_frame_equal(lf.collect(), in_memory.collect(), check_row_order=False)
+    # Resolved before projection pushdown: the projection is not passed.
+    assert early["a"].resolve_lazyframe.call_args.kwargs["projection"] is None
+    # Pushdown still prunes the resolved plan.
+    assert 'PROJECT["k", "x"] 2/3 COLUMNS' in lf.explain()
+
+    # A resolver that does not opt in is resolved late, with the projection pushed.
+    late = {name: InMemoryLazyFrameResolver(df.lazy()) for name, df in frames.items()}
+    for r in late.values():
+        r.resolve_lazyframe = Mock(wraps=r.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = query(lambda name: late[name].lazy())
+    assert join_columns(lf) != expected
+    assert sorted(late["a"].resolve_lazyframe.call_args.kwargs["projection"]) == [
+        "k",
+        "x",
+    ]
