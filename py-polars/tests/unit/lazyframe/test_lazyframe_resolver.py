@@ -16,8 +16,8 @@ from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
 from polars.lazyframe.resolver._resolver import (
     ResolvedLazyFrameProps,
-    _SharedSchemaResolver,
     _ResolveBeforeJoinOrder,
+    _SharedSchemaResolver,
 )
 from polars.testing.asserts.frame import assert_frame_equal
 
