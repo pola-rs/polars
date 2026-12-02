@@ -269,6 +269,10 @@ def test_error_function(engine: EngineType) -> None:
         """
     )
     assert res.rows() == [(1, 3, 2), (2, 3, 3)]
+    res = lf.with_columns(msg=pl.lit("unused"), flag=pl.lit(False)).sql(
+        "SELECT g, SUM(CASE WHEN flag THEN ERROR(msg) ELSE 3 END) AS s FROM self GROUP BY g ORDER BY g"
+    )
+    assert res.collect(engine=engine).rows() == [(1, 6), (2, 3)]
     res = run(
         """
         SELECT g, CASE WHEN SUM(a) > 0 THEN 1 ELSE ERROR('x') END AS c, FACTORIAL(COUNT(*)) AS f
