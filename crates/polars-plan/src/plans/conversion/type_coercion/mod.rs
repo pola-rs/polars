@@ -791,9 +791,8 @@ impl OptimizationRule for TypeCoercionRule {
                         _ => {},
                     }
 
-                    let literal_options = supertype_literal_cast_options(&super_type);
                     for (e, dtype) in input.iter_mut().zip(dtypes) {
-                        cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
+                        cast_expr_ir(e, &dtype, &super_type, expr_arena, CastOptions::Strict)?;
                     }
                 }
 
@@ -1560,16 +1559,6 @@ fn coerce_function_inputs(
     }))
 }
 
-/// Options for folding a literal cast to a supertype.
-fn supertype_literal_cast_options(super_type: &DataType) -> CastOptions {
-    // A decimal supertype may not hold every value, raise instead of producing nulls.
-    if super_type.leaf_dtype().is_decimal() {
-        CastOptions::Strict
-    } else {
-        CastOptions::NonStrict
-    }
-}
-
 /// Cast the inputs of `concat_list`/`concat_arr` to the planned inner dtype, which the kernels
 /// require of all inputs.
 fn coerce_concat_inputs(
@@ -1587,25 +1576,19 @@ fn coerce_concat_inputs(
         return Ok(None);
     }
 
-    coerce_function_inputs(
-        node,
-        expr_arena,
-        schema,
-        supertype_literal_cast_options(&inner),
-        |_, dtype| {
-            let is_container = match (&out, dtype) {
-                (DataType::List(_), DataType::List(_)) => true,
-                #[cfg(feature = "dtype-array")]
-                (DataType::Array(..), DataType::Array(..)) => true,
-                _ => false,
-            };
-            Ok(Some(if is_container {
-                with_inner(dtype, inner.clone())
-            } else {
-                inner.clone()
-            }))
-        },
-    )
+    coerce_function_inputs(node, expr_arena, schema, CastOptions::Strict, |_, dtype| {
+        let is_container = match (&out, dtype) {
+            (DataType::List(_), DataType::List(_)) => true,
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(..), DataType::Array(..)) => true,
+            _ => false,
+        };
+        Ok(Some(if is_container {
+            with_inner(dtype, inner.clone())
+        } else {
+            inner.clone()
+        }))
+    })
 }
 
 /// `container` with its elements replaced by `inner`.
