@@ -366,13 +366,18 @@ fn same_set(a: &[PlSmallStr], b: &[PlSmallStr]) -> bool {
     a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
 }
 
-/// Does the expression keep every row where it is?
+/// Is each output row computed from the same input row only?
 ///
-/// The sortedness of a key after the first holds only among the rows of equal earlier keys, and
-/// the rows of the first key are only ordered by the row. An expression that moves values across
-/// rows (a reverse, a fill, a sort, a gather) pairs them with the other keys' values of other
-/// rows, so it can't be derived from the sortedness of the column. The expressions allowed here
-/// map each row to a value of that row, or are sorted on their own over all rows.
+/// With several sort keys, a later key is sorted only within each run of equal earlier keys:
+/// for input sorted by `a, b`, `b` ascends inside each run of `a`, not over the whole column. A
+/// key expression keeps that only if it leaves values in their rows. `b.reverse()` and
+/// `b.forward_fill()` move values between rows, so a run of `a` can end up with values from
+/// another run, and `[a, b.reverse()]` is not sorted.
+///
+/// Allowed: expressions that compute row i from row i alone (columns, literals, casts,
+/// multiplication, `clip`, `to_physical`, `concat_str`), and `int_range` and `rle_id`, which are
+/// sorted over the whole column and so within every run. Whether such a key is also sorted (a
+/// cast may not keep the order) is checked separately, by `aexpr_sortedness`.
 fn expr_is_row_aligned(node: Node, arena: &Arena<AExpr>) -> bool {
     match arena.get(node) {
         AExpr::Column(_) | AExpr::Literal(_) | AExpr::Len => true,
@@ -406,8 +411,8 @@ fn expr_is_row_aligned(node: Node, arena: &Arena<AExpr>) -> bool {
     }
 }
 
-/// Several keys need all of them to be row aligned, see `expr_is_row_aligned`. A single key may
-/// be anything `aexpr_sortedness` accepts.
+/// With several keys, every key must be row aligned (see `expr_is_row_aligned`). A single key is
+/// sorted over the whole column, so `aexpr_sortedness` alone decides.
 fn keys_are_row_aligned(keys: &[ExprIR], arena: &Arena<AExpr>) -> bool {
     keys.len() <= 1 || keys.iter().all(|k| expr_is_row_aligned(k.node(), arena))
 }
