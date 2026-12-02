@@ -2206,8 +2206,7 @@ def test_scan_delta_join_order_matches_parquet(tmp_path: Path) -> None:
 
     assert_frame_equal(delta.collect().sort("*"), parquet.collect().sort("*"))
     structure = join_structure(delta)
-    if structure != join_structure(parquet):
-        pytest.xfail("Delta resolver statistics become available after join ordering")
+    assert structure == join_structure(parquet)
 
     # The filtered dimension is joined before the other fact.
     plan = "\n".join(structure)

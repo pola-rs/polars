@@ -23,7 +23,10 @@ from polars.io.delta._utils import (
 from polars.io.parquet.functions import scan_parquet
 from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
-from polars.lazyframe.resolver._resolver import _SharedSchemaResolver
+from polars.lazyframe.resolver._resolver import (
+    _ResolveBeforeJoinOrder,
+    _SharedSchemaResolver,
+)
 from polars.schema import Schema
 
 if TYPE_CHECKING:
@@ -188,8 +191,15 @@ def _metadata_row_count(
 
 
 @dataclass(kw_only=True)
-class DeltaScanResolver(LazyFrameResolver, _SharedSchemaResolver):
-    """Resolve Delta snapshots into native or PyArrow scans."""
+class DeltaScanResolver(
+    LazyFrameResolver, _SharedSchemaResolver, _ResolveBeforeJoinOrder
+):
+    """
+    Resolve Delta snapshots into native or PyArrow scans.
+
+    Resolved before join ordering (it reads all columns either way, and the
+    consumer prunes them), so that join ordering sees the table's row count.
+    """
 
     table_: NoPickleOption[DeltaTable]
     table_uri_: str | None
