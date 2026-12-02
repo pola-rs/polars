@@ -275,3 +275,20 @@ def test_series_interval_expression_step() -> None:
     )
     assert res["a"].to_list() == res["b"].to_list()
     assert len(res["a"].item()) == 3
+
+    # Bounds of different time units take their common type.
+    df = pl.DataFrame(
+        {"a": [datetime(2024, 1, 1)], "b": [datetime(2500, 1, 1)]},
+        schema={"a": pl.Datetime("ns"), "b": pl.Datetime("us")},
+    )
+    res = pl.sql(
+        "SELECT generate_series(a, b, 1 * INTERVAL '36500 days') AS s FROM df",
+        eager=True,
+    )
+    assert res["s"].dtype == pl.List(pl.Datetime("us"))
+    assert res["s"].list.len().item() == 5
+
+    # Without a schema, a constant step still works.
+    df = pl.DataFrame({"d": [date(2024, 1, 1)]})
+    res = df.select(pl.sql_expr("generate_series(d, d, 1 * INTERVAL '1 day')"))
+    assert res["d"].to_list() == [[datetime(2024, 1, 1)]]

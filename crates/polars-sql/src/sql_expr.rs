@@ -939,8 +939,7 @@ impl SQLExprVisitor<'_> {
                 expr,
             } => {
                 let expr = self.visit_expr(expr)?;
-                let typed = self.ctx.with_typed_subqueries(&expr)?;
-                let dtype = self.expr_dtype(&typed);
+                let dtype = self.typed_expr_dtype(&expr)?;
                 parse_extract_date_part(expr, field, dtype)
             },
             SQLExpr::Floor { expr, .. } => Ok(self.visit_expr(expr)?.floor()),
@@ -1514,12 +1513,25 @@ impl SQLExprVisitor<'_> {
                 duration
             }
         };
-        if let Some((interval, negated)) = signed_interval(right) {
+        let plain = match signed_interval(right) {
+            Some(found) => Some((left, found, right)),
+            None if !subtract => signed_interval(left).map(|found| (right, found, left)),
+            None => None,
+        };
+        if let Some((base, (interval, negated), interval_expr)) = plain {
             let duration = interval_to_duration(interval, false)
-                .map_err(|e| locate(e, SqlLocationKind::Exact, right.span()))?;
+                .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))?;
             let duration = signed(duration, negated);
-            let base = self.visit_expr(left)?;
-            let base = self.offset_base(base, &duration)?;
+            let base = self.visit_expr(base)?;
+            let base_dtype = self.typed_expr_dtype(&base)?;
+            if let Some(DataType::Duration(_)) = base_dtype {
+                polars_ensure!(
+                    duration.months() == 0,
+                    SQLSyntax: "fixed-duration interval cannot contain years, quarters, or months; found {}", interval
+                );
+                return Ok(Some(base + lit(duration)));
+            }
+            let base = promote_date(base, base_dtype, &duration);
             return offset_by(base, duration.to_string()).map(Some);
         }
         let (base, factor, interval, negated, interval_expr) = match scaled_interval(right) {
@@ -1534,14 +1546,25 @@ impl SQLExprVisitor<'_> {
         let duration = interval_to_duration(interval, false)
             .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))?;
         if duration.months() == 0 {
-            return Ok(None);
+            if duration.nanoseconds() == 0 {
+                return Ok(None);
+            }
+            let base = self.visit_expr(base)?;
+            let base_dtype = self.typed_expr_dtype(&base)?;
+            let base = promote_date(base, base_dtype, &duration);
+            let product = self.visit_expr(interval_expr)?;
+            return Ok(Some(if subtract {
+                self.convert_temporal_strings(&product, &base) - product
+            } else {
+                base + product
+            }));
         }
         let duration = signed(duration, negated);
         let base = self.visit_expr(base)?;
-        let base = self.offset_base(base, &duration)?;
+        let base_dtype = self.typed_expr_dtype(&base)?;
+        let base = promote_date(base, base_dtype, &duration);
         let factor_expr = self.visit_expr(factor)?;
-        let typed = self.ctx.with_typed_subqueries(&factor_expr)?;
-        let n = match self.expr_dtype(&typed) {
+        let n = match self.typed_expr_dtype(&factor_expr)? {
             Some(dtype)
                 if dtype.is_integer()
                     || matches!(
@@ -1582,16 +1605,10 @@ impl SQLExprVisitor<'_> {
         Ok(Some(base.dt().offset_by(concat_str(offset, "", false))))
     }
 
-    /// A date moved by an interval with a time of day becomes a timestamp.
-    fn offset_base(&mut self, base: Expr, duration: &Duration) -> PolarsResult<Expr> {
-        if duration.nanoseconds() == 0 {
-            return Ok(base);
-        }
-        let typed = self.ctx.with_typed_subqueries(&base)?;
-        Ok(match self.expr_dtype(&typed) {
-            Some(DataType::Date) => base.cast(DataType::Datetime(TimeUnit::Microseconds, None)),
-            _ => base,
-        })
+    /// The dtype of `expr`, with each subquery typed by its result.
+    fn typed_expr_dtype(&mut self, expr: &Expr) -> PolarsResult<Option<DataType>> {
+        let typed = self.ctx.with_typed_subqueries(expr)?;
+        Ok(self.expr_dtype(&typed))
     }
 
     /// `date + n` / `date - n` shift the date by a whole number of days.
@@ -1696,45 +1713,43 @@ impl SQLExprVisitor<'_> {
                 }
             });
         }
+        if let (Some((v1, negated1)), Some((v2, negated2))) =
+            (signed_interval(left), signed_interval(right))
+            && !matches!(op, SQLBinaryOperator::Plus | SQLBinaryOperator::Minus)
+        {
+            // shortcut interval comparison evaluation (-> bool)
+            let signed = |d: Duration, negated: bool| if negated { -d } else { d };
+            let d1 = interval_to_duration(v1, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, left.span()))?;
+            let d2 = interval_to_duration(v2, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, right.span()))?;
+            let (d1, d2) = (signed(d1, negated1), signed(d2, negated2));
+            // Months have no fixed length: they are ordered as 28 days, but equal intervals
+            // have equal months.
+            let sign = |d: &Duration| if d.negative() { -1 } else { 1 };
+            let length = |d: &Duration| {
+                ((d.months() as i128 * 28 + d.weeks() as i128 * 7 + d.days() as i128)
+                    * NS_DAY as i128
+                    + d.nanoseconds() as i128)
+                    * sign(d)
+            };
+            let order = length(&d1).cmp(&length(&d2));
+            let equal =
+                d1.months() * sign(&d1) as i64 == d2.months() * sign(&d2) as i64 && order.is_eq();
+            return match op {
+                SQLBinaryOperator::Gt => Ok(lit(order.is_gt())),
+                SQLBinaryOperator::Lt => Ok(lit(order.is_lt())),
+                SQLBinaryOperator::GtEq => Ok(lit(order.is_ge())),
+                SQLBinaryOperator::LtEq => Ok(lit(order.is_le())),
+                SQLBinaryOperator::NotEq => Ok(lit(!equal)),
+                SQLBinaryOperator::Eq | SQLBinaryOperator::Spaceship => Ok(lit(equal)),
+                _ => polars_bail!(SQLInterface: "invalid interval comparison operator"),
+            };
+        }
         if let Some(expr) = self.visit_interval_offset(left, op, right)? {
             return Ok(expr);
         }
-        // need special handling for interval offsets and comparisons
-        let (mut lhs, mut rhs) = match (left, op, right) {
-            (SQLExpr::Interval(v1), _, SQLExpr::Interval(v2)) => {
-                // shortcut interval comparison evaluation (-> bool)
-                let d1 = interval_to_duration(v1, false)
-                    .map_err(|e| locate(e, SqlLocationKind::Exact, left.span()))?;
-                let d2 = interval_to_duration(v2, false)
-                    .map_err(|e| locate(e, SqlLocationKind::Exact, right.span()))?;
-                // Months have no fixed length: they are ordered as 28 days, but equal intervals
-                // have equal months.
-                let sign = |d: &Duration| if d.negative() { -1 } else { 1 };
-                let length = |d: &Duration| {
-                    ((d.months() as i128 * 28 + d.weeks() as i128 * 7 + d.days() as i128)
-                        * NS_DAY as i128
-                        + d.nanoseconds() as i128)
-                        * sign(d)
-                };
-                let order = length(&d1).cmp(&length(&d2));
-                let equal = d1.months() * sign(&d1) as i64 == d2.months() * sign(&d2) as i64
-                    && order.is_eq();
-                let res = match op {
-                    SQLBinaryOperator::Gt => Ok(lit(order.is_gt())),
-                    SQLBinaryOperator::Lt => Ok(lit(order.is_lt())),
-                    SQLBinaryOperator::GtEq => Ok(lit(order.is_ge())),
-                    SQLBinaryOperator::LtEq => Ok(lit(order.is_le())),
-                    SQLBinaryOperator::NotEq => Ok(lit(!equal)),
-                    SQLBinaryOperator::Eq | SQLBinaryOperator::Spaceship => Ok(lit(equal)),
-                    _ => polars_bail!(SQLInterface: "invalid interval comparison operator"),
-                };
-                if res.is_ok() {
-                    return res;
-                }
-                (self.visit_expr(left)?, self.visit_expr(right)?)
-            },
-            _ => (self.visit_expr(left)?, self.visit_expr(right)?),
-        };
+        let (mut lhs, mut rhs) = (self.visit_expr(left)?, self.visit_expr(right)?);
         rhs = self.convert_temporal_strings(&lhs, &rhs);
         if matches!(
             op,
@@ -3148,6 +3163,19 @@ pub(crate) fn interval_to_duration(interval: &Interval, fixed: bool) -> PolarsRe
         polars_bail!(SQLSyntax: "fixed-duration interval cannot contain years, quarters, or months; found {}", s)
     };
     Ok(duration)
+}
+
+/// A date moved by an interval with a time of day becomes a timestamp.
+fn promote_date(base: Expr, dtype: Option<DataType>, duration: &Duration) -> Expr {
+    if dtype != Some(DataType::Date) || duration.nanoseconds() == 0 {
+        return base;
+    }
+    let time_unit = if duration.nanoseconds() % 1_000 == 0 {
+        TimeUnit::Microseconds
+    } else {
+        TimeUnit::Nanoseconds
+    };
+    base.cast(DataType::Datetime(time_unit, None))
 }
 
 /// An INTERVAL literal under parentheses and unary signs, and whether the signs negate it.

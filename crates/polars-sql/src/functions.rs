@@ -41,6 +41,7 @@ use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
 use crate::group_context::{is_marked_aggregate, mark_aggregate};
 use crate::grouping_sets::MAX_GROUPING_ARGS;
 use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
+use crate::literal_folding::fold_scalar;
 use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
@@ -3535,8 +3536,10 @@ impl SQLFunctionVisitor<'_> {
     /// `DATE_PART('part', e)`, or a function for one part, as `HOUR(e)`.
     fn visit_date_part(&mut self, field: Option<DateTimeField>) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
+        let wildcard = SQLExpr::Wildcard(AttachedToken::empty());
         let (field, sql_expr) = match (field, args.as_slice()) {
             (Some(field), [FunctionArgExpr::Expr(sql_expr)]) => (field, sql_expr),
+            (Some(field), [FunctionArgExpr::Wildcard]) => (field, &wildcard),
             (None, [FunctionArgExpr::Expr(part), FunctionArgExpr::Expr(sql_expr)]) => {
                 let part = self.parse_sql_arg(part)?;
                 let Some(value) = (match &part {
@@ -4586,30 +4589,43 @@ pub(crate) fn series_expr(
             let Some(DataType::Duration(_)) = step_dtype else {
                 return Ok(int_series(start, stop, step));
             };
-            let is_bound = |dtype: &Option<DataType>| {
-                matches!(
-                    dtype,
-                    Some(DataType::Date | DataType::Datetime(..) | DataType::Null)
-                )
+            let (Some(start_dtype), Some(stop_dtype)) = (start_dtype, stop_dtype) else {
+                // Without a schema, a constant step is folded for `datetime_ranges`.
+                polars_ensure!(
+                    is_constant_key(&step),
+                    SQLInterface: "{} takes only a constant INTERVAL step", fname
+                );
+                let step =
+                    fold_scalar(step.strict_cast(DataType::Duration(TimeUnit::Nanoseconds)))?;
+                return match step {
+                    Expr::Literal(step) => match step.to_any_value() {
+                        Some(AnyValue::Duration(ns, _)) => {
+                            temporal_series(start, stop, Duration::from_nsecs(ns))
+                        },
+                        _ => Ok(lit(LiteralValue::untyped_null())),
+                    },
+                    _ => unreachable!(),
+                };
             };
             polars_ensure!(
-                is_bound(&start_dtype) && is_bound(&stop_dtype),
+                [&start_dtype, &stop_dtype]
+                    .iter()
+                    .all(|dtype| matches!(dtype, DataType::Date | DataType::Datetime(..) | DataType::Null)),
                 SQLInterface: "{} with an INTERVAL step expects date or timestamp bounds", fname
             );
             // A step computed from an INTERVAL is a fixed duration: step over the timestamps'
             // integer values.
-            let dtype = match (&start_dtype, &stop_dtype) {
-                (Some(dtype @ DataType::Datetime(..)), _)
-                | (_, Some(dtype @ DataType::Datetime(..))) => dtype.clone(),
+            let dtype = match try_get_supertype(&start_dtype, &stop_dtype)? {
+                dtype @ DataType::Datetime(..) => dtype,
                 _ => DataType::Datetime(TimeUnit::Microseconds, None),
             };
             let DataType::Datetime(time_unit, time_zone) = &dtype else {
                 unreachable!()
             };
             // A date is local midnight in the time zone of the other bound.
-            let physical = |e: Expr, bound_dtype: Option<DataType>| {
+            let physical = |e: Expr, bound_dtype: DataType| {
                 match (bound_dtype, time_zone) {
-                    (Some(DataType::Date), Some(time_zone)) => e
+                    (DataType::Date, Some(time_zone)) => e
                         .cast(DataType::Datetime(*time_unit, None))
                         .dt()
                         .replace_time_zone(
@@ -4617,7 +4633,7 @@ pub(crate) fn series_expr(
                             lit("raise"),
                             NonExistent::Raise,
                         ),
-                    _ => e.cast(dtype.clone()),
+                    _ => e.strict_cast(dtype.clone()),
                 }
                 .to_physical()
             };

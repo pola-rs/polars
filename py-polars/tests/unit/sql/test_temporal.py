@@ -906,6 +906,7 @@ def test_extract_time_parts_from_date() -> None:
         """
     )
     assert res.rows() == [(0, 0, 0, 0.0, 0, 0, 31), (None,) * 7]
+    assert df.select(pl.sql_expr("YEAR(*)")).rows() == [(2024,), (None,)]
 
     res = pl.sql(
         """
@@ -946,6 +947,38 @@ def test_signed_interval_keeps_calendar_days() -> None:
     )
 
 
+def test_duration_plus_interval() -> None:
+    df = pl.DataFrame({"x": [timedelta(days=2)]})
+    res = df.sql(
+        """
+        SELECT
+          x + (INTERVAL '1 hour') AS a,
+          x - INTERVAL '1 hour' AS b,
+          INTERVAL '1 day' + INTERVAL '2 hours' AS c
+        FROM self
+        """
+    )
+    assert res.row(0) == (
+        timedelta(days=2, hours=1),
+        timedelta(days=1, hours=23),
+        timedelta(days=1, hours=2),
+    )
+    with pytest.raises(SQLSyntaxError, match="fixed-duration interval"):
+        df.sql("SELECT x + INTERVAL '1 month' FROM self")
+
+
+def test_signed_interval_comparison() -> None:
+    res = pl.sql(
+        """
+        SELECT
+          -INTERVAL '1 month' = INTERVAL '-1 month' AS a,
+          (-INTERVAL '1 month') < (INTERVAL '1 day') AS b
+        """,
+        eager=True,
+    )
+    assert res.row(0) == (True, True)
+
+
 def test_date_plus_interval_with_time_gives_timestamp() -> None:
     df = pl.DataFrame({"d": [date(2024, 1, 31)], "n": [1]})
     res = df.sql(
@@ -954,7 +987,10 @@ def test_date_plus_interval_with_time_gives_timestamp() -> None:
           d + INTERVAL '2 hours' AS a,
           d - INTERVAL '2 hours' AS b,
           d + n * INTERVAL '1 month 2 hours' AS c,
-          d + INTERVAL '1 day' AS e
+          d + INTERVAL '1 day' AS e,
+          d + (n * INTERVAL '2 hours') AS f,
+          INTERVAL '2 hours' + d AS g,
+          d - 2 * INTERVAL '2 hours' AS h
         FROM self
         """
     )
@@ -963,7 +999,15 @@ def test_date_plus_interval_with_time_gives_timestamp() -> None:
         datetime(2024, 1, 30, 22),
         datetime(2024, 2, 29, 2),
         date(2024, 2, 1),
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 31, 2),
+        datetime(2024, 1, 30, 20),
     )
+    res = pl.sql(
+        "SELECT EXTRACT(NANOSECOND FROM DATE '2024-01-01' + INTERVAL '1500 nanoseconds') AS ns",
+        eager=True,
+    )
+    assert res.item() == 1500.0
 
 
 def test_typed_literal_invalid_date() -> None:
