@@ -72,7 +72,8 @@ def test_unique_on_unsorted_file_takes_the_hash_path(
 def test_unique_none_on_sorted_file_falls_back_to_the_sorted_group_by(
     tmp_path: Path, sorted_df: pl.DataFrame
 ) -> None:
-    # keep="none" has no parted unique: it lowers to a group_by, which takes inferred facts.
+    # keep="none" has no parted unique: it lowers to a group_by, which takes inferred
+    # facts.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
     q = pl.scan_parquet(path).unique("k", keep="none", maintain_order=True)
