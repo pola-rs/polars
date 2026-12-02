@@ -378,4 +378,3 @@ pub fn sorting_columns(
     }
     out
 }
-
