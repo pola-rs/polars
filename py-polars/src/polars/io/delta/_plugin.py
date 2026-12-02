@@ -318,7 +318,7 @@ def plugin_scan(
         credential_provider=dataset.credential_provider_builder,
         metadata_cache=dataset._plugin_metadata_cache,
     )
-    dataset._check_table_id(table_id or None)
+    dataset._check_table_id(table_id or None, resolved_version)
     dataset._resolved_version = resolved_version
     if ambiguous:
         dataset._root_planner = "plugin"
