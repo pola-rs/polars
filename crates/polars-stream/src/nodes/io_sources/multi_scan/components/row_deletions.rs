@@ -85,6 +85,7 @@ impl DeletionFilesProvider {
                     field_selection: None,
                     scan_schema: None,
                     prune_to_scan_schema: false,
+                    column_mapping: None,
                     options: Arc::new(polars_io::prelude::ParquetOptions {
                         schema: Some(Arc::new(Schema::from_iter([
                             (PlSmallStr::from_static("file_path"), DataType::String),
