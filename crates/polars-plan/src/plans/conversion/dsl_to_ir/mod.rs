@@ -979,28 +979,39 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 },
             });
         },
-        DslPlan::PipeWithSchema { input, callback } => {
-            // Derive the schema from the input
-            let mut inputs = Vec::with_capacity(input.len());
-            let mut input_schemas = Vec::with_capacity(input.len());
+        DslPlan::PipeWithSchema {
+            input,
+            callback,
+            cached_output,
+        } => {
+            let cached = cached_output.lock().unwrap().clone();
+            let output = match cached {
+                Some(output) => output,
+                None => {
+                    // Derive the schema from the input
+                    let mut inputs = Vec::with_capacity(input.len());
+                    let mut input_schemas = Vec::with_capacity(input.len());
 
-            for plan in input.as_ref() {
-                let ir = to_alp_impl(plan.clone(), ctxt)?;
-                let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
+                    for plan in input.as_ref() {
+                        let ir = to_alp_impl(plan.clone(), ctxt)?;
+                        let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
 
-                let dsl = DslPlan::IR {
-                    dsl: Arc::new(plan.clone()),
-                    version: ctxt.lp_arena.version(),
-                    node: Some(ir),
-                    opt_flags: Some(*ctxt.opt_flags),
-                };
-                inputs.push(dsl);
-                input_schemas.push(schema);
-            }
+                        let dsl = DslPlan::IR {
+                            dsl: Arc::new(plan.clone()),
+                            version: ctxt.lp_arena.version(),
+                            node: Some(ir),
+                            opt_flags: Some(*ctxt.opt_flags),
+                        };
+                        inputs.push(dsl);
+                        input_schemas.push(schema);
+                    }
 
-            // Adjust the input and start conversion again
-            let input_adjusted = callback.call((inputs, input_schemas))?;
-            return to_alp_impl(input_adjusted, ctxt);
+                    let output = callback.call((inputs, input_schemas))?;
+                    *cached_output.lock().unwrap() = Some(output.clone());
+                    output
+                },
+            };
+            return to_alp_impl(output, ctxt);
         },
         #[cfg(feature = "pivot")]
         DslPlan::Pivot {
@@ -1039,7 +1050,12 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             polars_ensure!(!values.is_empty(), InvalidOperation: "`pivot` called without `values` columns.");
 
             let on_titles = if on_columns.width() == 1 {
-                on_columns.columns()[0].cast(&DataType::String)?
+                let on = &on_columns.columns()[0];
+                if on.dtype() == &DataType::Binary {
+                    on.strict_cast(&DataType::String)?
+                } else {
+                    on.cast(&DataType::String)?
+                }
             } else {
                 on_columns
                     .as_ref()

@@ -4,14 +4,16 @@
 //! sqlparser's generic dialect parses none of them, so [`extract_table_versions`] takes the
 //! clause out of the tokens and [`TableVersions::attach`] puts it on the table factor it
 //! follows. A clause that no table factor claims is an error, so it is never lost.
+//! On a write's table, the clause names the branch written ([`take_write_version`]).
 //! Temporary: replace this pass once a sqlparser release parses these forms.
 use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
 use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
-    DataType as SQLDataType, Expr as SQLExpr, ObjectName, TableFactor, TableVersion, TimezoneInfo,
-    UnaryOperator, Value as SQLValue, VisitMut, VisitorMut,
+    DataType as SQLDataType, Expr as SQLExpr, FromTable, Ident, ObjectName, ObjectNamePart,
+    SetExpr, Statement, TableFactor, TableObject, TableVersion, TimezoneInfo, UnaryOperator,
+    Value as SQLValue, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS};
@@ -22,13 +24,19 @@ use crate::types::{is_iso_date, is_iso_datetime, strip_utc_offset};
 use crate::{SQLContext, dyn_visit};
 
 /// The time travel clauses taken out of a query, by the position (line, column) of the table
-/// name each follows. Each must be attached to a statement, or refused.
+/// name each follows, and whether each is `AT (...)`. Each must be attached, or refused.
 #[must_use]
-pub(crate) struct TableVersions(PlHashMap<(u64, u64), TableVersion>);
+pub(crate) struct TableVersions(PlHashMap<(u64, u64), (TableVersion, bool)>);
 
 impl TableVersions {
     /// Put each clause on the table factor whose name starts at its position.
     pub(crate) fn attach<T: VisitMut>(mut self, nodes: &mut [T]) -> PolarsResult<()> {
+        // No written table name holds a version part.
+        for node in nodes.iter_mut() {
+            if let ControlFlow::Break(err) = dyn_visit::visit_mut(node, &mut NoVersionParts) {
+                return Err(err);
+            }
+        }
         if self.0.is_empty() {
             return Ok(());
         }
@@ -45,23 +53,103 @@ impl TableVersions {
     pub(crate) fn refuse(self) -> PolarsResult<()> {
         match self.0.iter().min_by_key(|(at, _)| **at) {
             None => Ok(()),
-            Some((_, version)) => polars_bail!(
+            Some((_, (version, _))) => polars_bail!(
                 SQLInterface: "`{}` must follow the name of a table", version
             ),
         }
     }
 }
 
-struct Attach<'a>(&'a mut PlHashMap<(u64, u64), TableVersion>);
+/// An error for a written table name with a version part (see `MARKER`).
+struct NoVersionParts;
+
+impl VisitorMut for NoVersionParts {
+    type Break = PolarsError;
+
+    fn pre_visit_relation(&mut self, name: &mut ObjectName) -> ControlFlow<PolarsError> {
+        refuse_version_part(name)
+    }
+
+    // The names of a `DROP` are no relations.
+    fn pre_visit_statement(&mut self, stmt: &mut Statement) -> ControlFlow<PolarsError> {
+        if let Statement::Drop { names, .. } = stmt {
+            for name in names {
+                refuse_version_part(name)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn refuse_version_part(name: &ObjectName) -> ControlFlow<PolarsError> {
+    let versioned = name.0.iter().any(|part| {
+        part.as_ident()
+            .is_some_and(|ident| ident.value.contains(MARKER))
+    });
+    if versioned {
+        return ControlFlow::Break(polars_err!(SQLInterface: "invalid table name {}", name));
+    }
+    ControlFlow::Continue(())
+}
+
+struct Attach<'a>(&'a mut PlHashMap<(u64, u64), (TableVersion, bool)>);
 
 impl VisitorMut for Attach<'_> {
     type Break = PolarsError;
+
+    // An `INSERT` or `TRUNCATE` table is no factor: its clause becomes a version name part.
+    fn pre_visit_statement(&mut self, stmt: &mut Statement) -> ControlFlow<PolarsError> {
+        // A write names its branch with `FOR VERSION AS OF` only.
+        let target = match &*stmt {
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                from.first().map(|from| &from.relation)
+            },
+            Statement::Update(update) => Some(&update.table.relation),
+            Statement::Merge(merge) => Some(&merge.table),
+            _ => None,
+        };
+        let target = match target {
+            Some(TableFactor::Table { name, .. }) => name_start(name),
+            _ => None,
+        };
+        if let Some((version, true)) = target.and_then(|at| self.0.get(&at)) {
+            return ControlFlow::Break(at_form_error(version));
+        }
+        let names: Vec<&mut ObjectName> = match stmt {
+            Statement::Insert(insert) => match &mut insert.table {
+                TableObject::TableName(name) => vec![name],
+                _ => Vec::new(),
+            },
+            Statement::Truncate(truncate) => truncate
+                .table_names
+                .iter_mut()
+                .map(|target| &mut target.name)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for name in names {
+            if let Some((found, at_form)) = name_start(name).and_then(|at| self.0.remove(&at)) {
+                if at_form {
+                    return ControlFlow::Break(at_form_error(&found));
+                }
+                match VersionSpec::from_table_version(&found) {
+                    Ok(spec) => name
+                        .0
+                        .push(ObjectNamePart::Identifier(Ident::new(spec.marker()))),
+                    Err(err) => return ControlFlow::Break(err),
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<PolarsError> {
         let TableFactor::Table { name, version, .. } = factor else {
             return ControlFlow::Continue(());
         };
-        if let Some(found) = name_start(name).and_then(|at| self.0.remove(&at)) {
+        if let Some((found, _)) = name_start(name).and_then(|at| self.0.remove(&at)) {
             if version.is_some() {
                 return ControlFlow::Break(polars_err!(
                     SQLInterface: "table '{}' takes one time travel clause", name
@@ -71,6 +159,17 @@ impl VisitorMut for Attach<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+fn at_form_error(version: &TableVersion) -> PolarsError {
+    let written = match version {
+        TableVersion::TimestampAsOf(value) => format!("AT (TIMESTAMP => {value})"),
+        TableVersion::VersionAsOf(value) => format!("AT (VERSION => {value})"),
+        other => other.to_string(),
+    };
+    polars_err!(
+        SQLInterface: "a write names its branch with FOR VERSION AS OF '<branch>', not `{}`", written
+    )
 }
 
 fn name_start(name: &ObjectName) -> Option<(u64, u64)> {
@@ -96,13 +195,15 @@ pub(crate) fn extract_table_versions(
         if let Some((kind, at_form, value_start)) = clause_head(&input, i)
             && let Some(name) = table_name_before(tokens, &starts_item, &opened_at)
         {
-            let (value, end) = clause_value(&input, value_start, at_form)?;
+            let (value, end) = clause_value(&input, value_start, at_form, kind)?;
             let version = match kind {
                 Kind::Version => TableVersion::VersionAsOf(value),
                 Kind::Timestamp => TableVersion::TimestampAsOf(value),
             };
             let at = tokens[name].span.start;
-            found.insert((at.line, at.column), version);
+            if let Some((first, _)) = found.insert((at.line, at.column), (version, at_form)) {
+                polars_bail!(SQLInterface: "a table takes one time travel clause, not `{}` and another", first);
+            }
             i = end;
             continue;
         }
@@ -264,8 +365,42 @@ fn table_name_ending_at(
     let starts = starts_item[before]
         || [Keyword::FROM, Keyword::JOIN, Keyword::USING]
             .iter()
-            .any(|k| is_keyword(&tokens[before].token, *k));
+            .any(|k| is_keyword(&tokens[before].token, *k))
+        || starts_write_target(tokens, before);
     starts.then_some(start)
+}
+
+/// Whether the token at `i` ends the prefix of a write's table (`INSERT INTO`, `UPDATE`, ...).
+fn starts_write_target(tokens: &[TokenWithSpan], i: usize) -> bool {
+    use Keyword::*;
+    let is =
+        |j: usize, keywords: &[Keyword]| keywords.iter().any(|k| is_keyword(&tokens[j].token, *k));
+    // A statement starts after nothing, `;`, a `WITH` list's `)` or `EXPLAIN`.
+    let starts_statement = |j: usize| {
+        prev(tokens, j).is_none_or(|p| {
+            matches!(tokens[p].token, Token::SemiColon | Token::RParen)
+                || is(p, &[EXPLAIN, ANALYZE, VERBOSE])
+        })
+    };
+    // A keyword after a `.` is part of a name.
+    if prev(tokens, i).is_some_and(|j| tokens[j].token == Token::Period) {
+        return false;
+    }
+    if is(i, &[INTO]) && prev(tokens, i).is_some_and(|j| is(j, &[MERGE])) {
+        return true;
+    }
+    if is(i, &[UPDATE, DELETE]) {
+        return starts_statement(i);
+    }
+    let mut j = i;
+    while is(j, &[INTO, OVERWRITE, TABLE, IF, EXISTS, ONLY]) {
+        let Some(before) = prev(tokens, j) else {
+            return false;
+        };
+        j = before;
+    }
+    // A bare `INSERT t` or `TRUNCATE t` needs a statement start (`FROM truncate t` reads).
+    is(j, &[INSERT, TRUNCATE]) && (j != i || starts_statement(j))
 }
 
 /// The first token of the table name that a clause after the last of `tokens` follows: right
@@ -294,7 +429,18 @@ fn table_name_before(
     } else if !is_name_word(&tokens[alias].token) {
         return None;
     }
-    table_name_ending_at(tokens, starts_item, end)
+    let name = table_name_ending_at(tokens, starts_item, end)?;
+    // An `INSERT` or `TRUNCATE` table takes no alias (`t VALUES (1)`).
+    let takes_alias = prev(tokens, name).is_none_or(|before| {
+        !starts_write_target(tokens, before)
+            || [Keyword::UPDATE, Keyword::DELETE]
+                .iter()
+                .any(|k| is_keyword(&tokens[before].token, *k))
+            || (is_keyword(&tokens[before].token, Keyword::INTO)
+                && prev(tokens, before)
+                    .is_some_and(|j| is_keyword(&tokens[j].token, Keyword::MERGE)))
+    });
+    takes_alias.then_some(name)
 }
 
 /// The literal value of a clause starting at `start`, and the index after the clause.
@@ -302,6 +448,7 @@ fn clause_value(
     tokens: &[TokenWithSpan],
     start: usize,
     at_form: bool,
+    kind: Kind,
 ) -> PolarsResult<(SQLExpr, usize)> {
     // a literal is a few tokens: parse from a slice of 16 significant ones, so the work stays
     // linear, and only a prefix expression, so a following alias is not taken as an operator
@@ -320,6 +467,11 @@ fn clause_value(
             .filter(|&j| tokens[j].token == Token::RParen)
             .ok_or_else(|| polars_err!(SQLInterface: "expected `)` after the time travel value `{}`", value))?;
         end = close + 1;
+    }
+    if let (Kind::Version, SQLExpr::Identifier(ident)) = (kind, &value) {
+        polars_bail!(
+            SQLInterface: "time travel takes a literal value, not `{}`: quote a branch or tag name, '{}'", value, ident.value
+        );
     }
     polars_ensure!(
         is_literal(&value),
@@ -488,6 +640,120 @@ pub(crate) fn timestamp_micros(expr: &SQLExpr) -> PolarsResult<i64> {
         .column("ts")?
         .cast(&DataType::Datetime(TimeUnit::Microseconds, None))?;
     ts.cast(&DataType::Int64)?.i64()?.get(0).ok_or_else(invalid)
+}
+
+/// Take the clause off the table `stmt` writes: the version a catalog write is made at.
+pub(crate) fn take_write_version(stmt: &mut Statement) -> PolarsResult<Option<VersionSpec>> {
+    let version = take_own_write_version(stmt)?;
+    refuse_write_versions(stmt)?;
+    Ok(version)
+}
+
+/// An error for a time travel clause on a nested write or one in a macro.
+pub(crate) fn refuse_write_versions<T: VisitMut>(node: &mut T) -> PolarsResult<()> {
+    if let ControlFlow::Break(name) = dyn_visit::visit_mut(node, &mut NestedWriteVersion) {
+        polars_bail!(
+            SQLInterface: "a time travel clause on table '{}' is not supported here", name
+        );
+    }
+    Ok(())
+}
+
+/// A nested write whose table holds a version part, by its name.
+struct NestedWriteVersion;
+
+impl VisitorMut for NestedWriteVersion {
+    type Break = String;
+
+    fn pre_visit_statement(&mut self, stmt: &mut Statement) -> ControlFlow<String> {
+        let target = match stmt {
+            Statement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                from.first().map(|from| &from.relation)
+            },
+            Statement::Update(update) => Some(&update.table.relation),
+            Statement::Merge(merge) => Some(&merge.table),
+            _ => None,
+        };
+        if let Some(TableFactor::Table {
+            name,
+            version: Some(_),
+            ..
+        }) = target
+        {
+            return ControlFlow::Break(name.to_string());
+        }
+        let names: Vec<&ObjectName> = match stmt {
+            Statement::Insert(insert) => match &insert.table {
+                TableObject::TableName(name) => vec![name],
+                _ => Vec::new(),
+            },
+            Statement::Truncate(truncate) => truncate.table_names.iter().map(|t| &t.name).collect(),
+            _ => Vec::new(),
+        };
+        for name in names {
+            let (versioned, written): (Vec<_>, Vec<_>) = name.0.iter().partition(|part| {
+                part.as_ident()
+                    .is_some_and(|ident| is_version_part(&ident.value))
+            });
+            if !versioned.is_empty() {
+                let written: Vec<String> = written.iter().map(|part| part.to_string()).collect();
+                return ControlFlow::Break(written.join("."));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn take_own_write_version(stmt: &mut Statement) -> PolarsResult<Option<VersionSpec>> {
+    let from_slot = |factor: &mut TableFactor| match factor {
+        TableFactor::Table { version, .. } => version
+            .take()
+            .map(|version| VersionSpec::from_table_version(&version))
+            .transpose(),
+        _ => Ok(None),
+    };
+    let from_name = |name: &mut ObjectName| {
+        let spec = name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .and_then(|ident| VersionSpec::from_marker(&ident.value));
+        if spec.is_some() {
+            name.0.pop();
+        }
+        spec
+    };
+    match stmt {
+        Statement::Insert(insert) => Ok(match &mut insert.table {
+            TableObject::TableName(name) => from_name(name),
+            _ => None,
+        }),
+        Statement::Truncate(truncate) => Ok(truncate
+            .table_names
+            .iter_mut()
+            .fold(None, |found, target| from_name(&mut target.name).or(found))),
+        Statement::Delete(delete) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                &mut delete.from;
+            match from.first_mut() {
+                Some(from) => from_slot(&mut from.relation),
+                None => Ok(None),
+            }
+        },
+        Statement::Update(update) => from_slot(&mut update.table.relation),
+        Statement::Merge(merge) => from_slot(&mut merge.table),
+        Statement::Query(query) => match query.body.as_mut() {
+            SetExpr::Insert(stmt)
+            | SetExpr::Update(stmt)
+            | SetExpr::Delete(stmt)
+            | SetExpr::Merge(stmt) => take_own_write_version(stmt),
+            _ => Ok(None),
+        },
+        Statement::Explain { statement, .. } => take_own_write_version(statement),
+        _ => Ok(None),
+    }
 }
 
 /// Split a table key into the table name and its version, if versioned.

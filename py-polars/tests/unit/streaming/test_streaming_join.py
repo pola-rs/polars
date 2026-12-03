@@ -1182,6 +1182,8 @@ def _join_keys(k: pl.Expr, key_type: str) -> dict[str, pl.Expr]:
         return {"k": k.cast(pl.String)}
     if key_type == "int, int":
         return {"k": k, "k2": k % 3}
+    if key_type == "str, int":
+        return {"k": k.cast(pl.String), "k2": k % 3}
     struct = pl.when(k.is_not_null()).then(pl.struct(a=k, b=k % 3))
     if key_type == "struct":
         return {"k": struct}
@@ -1451,6 +1453,22 @@ def _expected_join_of_keys(
     return pl.DataFrame(rows, schema={"l": pl.Int64, "r": pl.Int64}, orient="row")
 
 
+def _expected_semi_anti_of_keys(
+    left: list[int | None], right: list[int | None], how: str, nulls_equal: bool
+) -> pl.DataFrame:
+    """The `l` rows of a semi or anti join of rows with the keys `left` and `right`."""
+    right_keys = {k for k in right if k is not None or nulls_equal}
+    rows = [i for i, k in enumerate(left) if (k in right_keys) == (how == "semi")]
+    return pl.DataFrame({"l": rows}, schema={"l": pl.Int64})
+
+
+def _expected_semi_anti(how: str, nulls_equal: bool) -> pl.DataFrame:
+    """The `l` rows of a semi or anti join of `_spill_join_inputs`."""
+    left = _spill_join_keys(*_SPILL_JOIN_LEFT)
+    right = _spill_join_keys(*_SPILL_JOIN_RIGHT)
+    return _expected_semi_anti_of_keys(left, right, how, nulls_equal)
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize("threads", ["1", None])
@@ -1509,35 +1527,87 @@ def test_streaming_join_spilled_build(
         assert_series_equal(out[name], expected[name])
 
 
+def _assert_builds_in_batches(err: str, node: str) -> None:
+    """Asserts that every build of `node` logged in `err` loaded several batches."""
+    num_batches = re.findall(rf"\[{node}\]: building .* (\d+) batches", err)
+    assert num_batches
+    assert all(int(n) > 1 for n in num_batches)
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
-@pytest.mark.parametrize("threads", ["1", None])
 @pytest.mark.parametrize("key_type", ["int", "str", "int, int", "struct"])
 @pytest.mark.parametrize("nulls_equal", [False, True])
 @pytest.mark.parametrize("how", ["semi", "anti"])
+# Only `auto` samples, and only a forced side is sure to be built.
+@pytest.mark.parametrize(
+    ("build_side", "threads"),
+    [("auto", None), ("auto", "1"), ("force_left", None), ("force_right", None)],
+)
 @pytest.mark.usefixtures("spill_join")
-def test_streaming_semi_anti_join_spilled_samples(
+def test_streaming_semi_anti_join_spilled_build(
+    build_side: JoinBuildSide,
+    threads: str | None,
     how: JoinStrategy,
     nulls_equal: bool,
     key_type: str,
-    threads: str | None,
     plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     if threads is not None:
         plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    # A right build stores only its keys, so it needs smaller batches to have several.
+    plmonkeypatch.setenv("POLARS_JOIN_BATCH_BYTES", "256")
     left, right = _spill_join_inputs(key_type)
     on = list(_join_keys(pl.lit(0), key_type))
-    q = left.join(right, on=on, how=how, nulls_equal=nulls_equal).select("l")
+    q = left.join(
+        right,
+        on=on,
+        how=how,
+        nulls_equal=nulls_equal,
+        build_side=build_side,
+    ).select("l")
 
+    capfd.readouterr()
     out = q.collect(engine="streaming")
-    full = _expected_join("left", nulls_equal, left_first=True)
-    matched = full.filter(pl.col("r").is_not_null())["l"].unique()
-    expected = (
-        full.select("l")
-        .unique()
-        .filter(pl.col("l").is_in(matched.implode()) == (how == "semi"))
-    )
+    _assert_builds_in_batches(capfd.readouterr().err, "semi-anti-join")
+    expected = _expected_semi_anti(how, nulls_equal)
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("key_type", ["int", "str"])
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.usefixtures("spill_join")
+def test_streaming_is_in_spilled_build(
+    nulls_equal: bool,
+    key_type: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    # The build stores only its keys, so it needs smaller batches to have several.
+    plmonkeypatch.setenv("POLARS_JOIN_BATCH_BYTES", "256")
+    needles = _spill_join_keys(*_SPILL_JOIN_LEFT)
+    haystack = _spill_join_keys(*_SPILL_JOIN_RIGHT)
+    # The haystack column is padded to the height of the needles with keys it has.
+    haystack += haystack[: len(needles) - len(haystack)]
+    dtype = pl.Int64 if key_type == "int" else pl.String
+    lf = pl.LazyFrame({"a": needles, "b": haystack}).cast(dtype)
+    is_in = pl.col("a").is_in(pl.col("b").implode(), nulls_equal=nulls_equal)
+    q = lf.select(is_in.alias("in"), (~is_in).alias("not_in"))
+
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    _assert_builds_in_batches(capfd.readouterr().err, "semi-anti-join")
+
+    found = [k in haystack if k is not None or nulls_equal else None for k in needles]
+    expected = pl.DataFrame(
+        {"in": found, "not_in": [None if f is None else not f for f in found]},
+        schema={"in": pl.Boolean, "not_in": pl.Boolean},
+    )
+    assert_frame_equal(out, expected)
 
 
 _SPILLED_MODE = pytest.param(
@@ -1646,16 +1716,14 @@ def test_streaming_join_out_of_core_full_coalesce(
     assert_frame_equal(q.collect(engine="streaming"), expected, check_row_order=False)
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize(
-    "case",
-    ["empty_left", "empty_right", "null_keys", "few_left_keys", "few_right_keys"],
-)
-@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
-def test_streaming_join_out_of_core_sides(
-    join_mode: str, how: JoinStrategy, case: str
-) -> None:
-    # With few keys on one side, most stored partitions have no rows of that side.
+def _side_case_inputs(
+    case: str,
+) -> tuple[list[int | None], list[int | None], pl.LazyFrame, pl.LazyFrame]:
+    """
+    Return the keys and inputs of a join for `case`.
+
+    With few keys on one side, most stored partitions have no rows of that side.
+    """
     left_keys: list[int | None] = [i % 40 for i in range(150)]
     right_keys: list[int | None] = [i % 50 for i in range(120)]
     if case == "empty_left":
@@ -1676,6 +1744,19 @@ def test_streaming_join_out_of_core_sides(
         {"k": right_keys, "r": range(len(right_keys))},
         schema={"k": pl.Int64, "r": pl.Int64},
     )
+    return left_keys, right_keys, left, right
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case",
+    ["empty_left", "empty_right", "null_keys", "few_left_keys", "few_right_keys"],
+)
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+def test_streaming_join_out_of_core_sides(
+    join_mode: str, how: JoinStrategy, case: str
+) -> None:
+    left_keys, right_keys, left, right = _side_case_inputs(case)
     q = left.join(right, on="k", how=how, build_side="force_right").select("l", "r")
     expected = _expected_join_of_keys(left_keys, right_keys, how, False)
     assert_frame_equal(q.collect(engine="streaming"), expected, check_row_order=False)
@@ -1744,22 +1825,18 @@ def test_streaming_join_out_of_core_into_sampling_join(
     assert_frame_equal(out, expected, check_row_order=False)
 
 
-_JOIN_BUILD_LINE = re.compile(
-    r"\[equi-join\]: building (\d+) partitions \((\d+) in memory\).* "
-    r"memory grant of (\d+) bytes \((\d+) wanted\)"
-)
-
-
-def _join_builds(err: str) -> list[tuple[int, int, int, int]]:
+def _join_builds(err: str, node: str = "equi-join") -> list[tuple[int, int, int, int]]:
     """
-    Return what each equi-join in the verbose output chose, largest grant first.
+    Return what each join of `node` in the verbose output chose, largest grant first.
 
     That is its partitions, its partitions in memory, its grant and the grant it
     wanted.
     """
-    builds = [
-        (int(p), int(r), int(g), int(w)) for p, r, g, w in _JOIN_BUILD_LINE.findall(err)
-    ]
+    line = re.compile(
+        rf"\[{node}\]: building (\d+) partitions \((\d+) in memory\).* "
+        r"memory grant of (\d+) bytes \((\d+) wanted\)"
+    )
+    builds = [(int(p), int(r), int(g), int(w)) for p, r, g, w in line.findall(err)]
     return sorted(builds, key=lambda b: -b[2])
 
 
@@ -1905,3 +1982,212 @@ def test_merge_join_row_aligned_exprs_among_several() -> None:
     dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert "merge-join" in dot
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
+@pytest.mark.slow
+@_OUT_OF_CORE_MODES
+@pytest.mark.parametrize(
+    ("how", "build_side", "nulls_equal"),
+    [
+        ("semi", "force_left", False),
+        ("semi", "force_right", True),
+        ("anti", "force_left", True),
+        ("anti", "force_right", False),
+    ],
+)
+def test_streaming_semi_anti_join_out_of_core(
+    join_mode: str, how: JoinStrategy, build_side: JoinBuildSide, nulls_equal: bool
+) -> None:
+    left, right = _spill_join_inputs("int")
+    q = left.join(
+        right, on="k", how=how, nulls_equal=nulls_equal, build_side=build_side
+    ).select("l")
+    expected = _expected_semi_anti(how, nulls_equal)
+    assert_frame_equal(q.collect(engine="streaming"), expected, check_row_order=False)
+
+
+# Partitions in memory and stored ones probe each kind of grouper. Keys with a
+# string can't be packed, so `str, int` keys use key rows.
+@_modes("hybrid")
+@pytest.mark.parametrize("key_type", ["str", "str, int", "struct"])
+@pytest.mark.parametrize(
+    ("how", "build_side", "nulls_equal"),
+    [("semi", "force_left", True), ("anti", "force_right", False)],
+)
+def test_streaming_semi_anti_join_out_of_core_key_types(
+    join_mode: str,
+    key_type: str,
+    how: JoinStrategy,
+    build_side: JoinBuildSide,
+    nulls_equal: bool,
+) -> None:
+    left, right = _spill_join_inputs(key_type)
+    on = list(_join_keys(pl.lit(0), key_type))
+    q = left.join(
+        right, on=on, how=how, nulls_equal=nulls_equal, build_side=build_side
+    ).select("l")
+    expected = _expected_semi_anti(how, nulls_equal)
+    assert_frame_equal(q.collect(engine="streaming"), expected, check_row_order=False)
+
+
+@_modes("hybrid")
+@pytest.mark.parametrize("how", ["semi", "anti"])
+@pytest.mark.parametrize("build_side", ["auto", "prefer_left"])
+def test_streaming_semi_anti_join_out_of_core_sampled(
+    join_mode: str,
+    how: JoinStrategy,
+    build_side: JoinBuildSide,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Both sides reach the sample limit, and the samples of the side that is not
+    # built are probed first.
+    plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "40")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left, right = _spill_join_inputs("int")
+    q = left.join(right, on="k", how=how, build_side=build_side).select("l")
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    if build_side == "prefer_left":
+        assert "semi/anti-join build side chosen: left" in capfd.readouterr().err
+    assert_frame_equal(out, _expected_semi_anti(how, False), check_row_order=False)
+
+
+@pytest.mark.write_disk
+def test_streaming_semi_anti_join_memory_grant(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _join_small_budget(plmonkeypatch, tmp_path)
+    n = 2000
+    i = pl.int_range(n)
+    fact = pl.select(k=_wide_key(i), f=i).lazy()
+    # The keys of the even fact rows.
+    dimension = pl.select(k=_wide_key(2 * i)).lazy()
+    q = fact.join(dimension, on="k", how="semi", build_side="force_right").select("f")
+    capfd.readouterr()
+    # The keys do not fit in the largest grant, so partitions are stored.
+    out = q.collect(engine="streaming")
+    [(num_partitions, in_memory, granted, wanted)] = _join_builds(
+        capfd.readouterr().err, "semi-anti-join"
+    )
+    assert (granted, wanted) == (500_000, 500_000)
+    assert in_memory < num_partitions
+    assert_frame_equal(
+        out, pl.select(f=2 * pl.int_range(n // 2)), check_row_order=False
+    )
+
+
+_SEMI_ANTI_SIDE_CASES = [
+    ("empty_left", "anti", "force_right"),
+    ("empty_right", "anti", "force_left"),
+    ("empty_right", "anti", "force_right"),
+    # The left rows have no key to match: they are all output by an anti join.
+    ("null_keys", "anti", "force_left"),
+    ("null_keys", "anti", "force_right"),
+    ("null_keys", "semi", "force_left"),
+    ("few_left_keys", "anti", "force_left"),
+    ("few_right_keys", "anti", "force_left"),
+    ("few_right_keys", "anti", "force_right"),
+]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("join_mode", "case", "how", "build_side"),
+    [
+        (mode, *case)
+        for mode in ["in_memory", "grace"]
+        for case in _SEMI_ANTI_SIDE_CASES
+        # Few keys on one side leave stored partitions without rows of that side.
+        if mode == "grace" or not case[0].startswith("few_")
+    ],
+    indirect=["join_mode"],
+)
+def test_streaming_semi_anti_join_out_of_core_sides(
+    join_mode: str, case: str, how: JoinStrategy, build_side: JoinBuildSide
+) -> None:
+    left_keys, right_keys, left, right = _side_case_inputs(case)
+    q = left.join(right, on="k", how=how, build_side=build_side).select("l")
+    expected = _expected_semi_anti_of_keys(left_keys, right_keys, how, False)
+    assert_frame_equal(q.collect(engine="streaming"), expected, check_row_order=False)
+
+
+@_modes("in_memory", "grace", "hybrid")
+@pytest.mark.parametrize(
+    ("how", "build_side"), [("semi", "force_right"), ("anti", "force_left")]
+)
+def test_streaming_semi_anti_join_out_of_core_into_sampling_join(
+    join_mode: str,
+    how: JoinStrategy,
+    build_side: JoinBuildSide,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # As in `test_streaming_join_out_of_core_into_sampling_join`, the first join
+    # resumes its probe or its flush in a later phase.
+    plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "10")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "1")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    left, right = _spill_join_inputs("int")
+    other = pl.LazyFrame({"l": range(150), "x": range(0, 300, 2)})
+    q = (
+        left.join(right, on="k", how=how, build_side=build_side)
+        .select("l")
+        .join(other, on="l")
+    )
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    err = capfd.readouterr().err
+    if join_mode == "grace":
+        # All rows are sent while flushing.
+        assert "[semi-anti-join]: resuming" in err
+    expected = _expected_semi_anti(how, False).with_columns(x=2 * pl.col("l"))
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+@_modes("grace", "hybrid")
+def test_streaming_semi_anti_join_out_of_core_slice(join_mode: str) -> None:
+    left, right = _spill_join_inputs("int")
+    q = left.join(right, on="k", how="anti", build_side="force_left").select("l")
+    expected = set(_expected_semi_anti("anti", False)["l"])
+    for out, height in [
+        (q.slice(10, 15).collect(engine="streaming"), 15),
+        (q.head(5).collect(engine="streaming"), 5),
+    ]:
+        assert out.schema == pl.Schema({"l": pl.Int64})
+        assert out.height == height
+        assert set(out["l"]) <= expected
+
+
+# Ordered joins and `is_in` keep all their tables in memory.
+@_modes("grace")
+@pytest.mark.parametrize("query", ["ordered_anti", "is_in"])
+def test_streaming_semi_anti_join_out_of_core_in_memory_only(
+    join_mode: str,
+    query: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    if query == "ordered_anti":
+        left, right = _spill_join_inputs("int")
+        q = left.join(right, on="k", how="anti", maintain_order="left").select("l")
+        expected = _expected_semi_anti("anti", False)
+    else:
+        needles = _spill_join_keys(*_SPILL_JOIN_LEFT)
+        haystack = _spill_join_keys(*_SPILL_JOIN_RIGHT)
+        # The haystack column is padded to the height of the needles with keys it has.
+        haystack += haystack[: len(needles) - len(haystack)]
+        lf = pl.LazyFrame(
+            {"a": needles, "b": haystack}, schema={"a": pl.Int64, "b": pl.Int64}
+        )
+        q = lf.select(pl.col("a").is_in(pl.col("b").implode()).alias("in"))
+        found = [None if k is None else k in haystack for k in needles]
+        expected = pl.DataFrame({"in": found}, schema={"in": pl.Boolean})
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    [(num_partitions, in_memory, _, _)] = _join_builds(
+        capfd.readouterr().err, "semi-anti-join"
+    )
+    assert in_memory == num_partitions
+    assert_frame_equal(out, expected)

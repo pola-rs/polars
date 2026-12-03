@@ -16,14 +16,15 @@ use polars_utils::slice_enum::Slice;
 use rayon::prelude::*;
 
 use crate::expression::StreamExpr;
-use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
+use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::nodes::ExecutionState;
-use crate::pipe::{PortReceiver, PortSender, RecvPort, port_channel};
+use crate::pipe::{PortReceiver, RecvPort, port_channel};
 
 #[cfg(feature = "asof_join")]
 pub mod asof_join;
 pub mod cross_join;
 pub mod equi_join;
+mod flush;
 pub mod in_memory;
 pub mod merge_join;
 #[cfg(feature = "iejoin")]
@@ -130,39 +131,6 @@ fn fold_sample<T: Send>(
             .try_reduce(&init, |a, b| Ok(reduce(a, b)))
     })?;
     Ok((out, total_height.min(sample_limit)))
-}
-
-/// The rows per morsel to send `total_len` rows in morsels of about the ideal
-/// size, with at least one morsel per pipeline.
-fn emit_morsel_size(total_len: usize, num_pipelines: usize) -> usize {
-    let ideal_morsel_count = (total_len / get_ideal_morsel_size()).max(1);
-    let morsel_count = ideal_morsel_count.next_multiple_of(num_pipelines);
-    total_len.div_ceil(morsel_count).max(1)
-}
-
-/// Sends the frames `next` produces one at a time, waiting for each to be
-/// consumed. Stops when the receiver is gone or asks to stop.
-async fn send_frames(
-    mut send: PortSender,
-    seq: &mut MorselSeq,
-    mut next: impl FnMut() -> Option<DataFrame>,
-) -> PolarsResult<()> {
-    let wait_group = WaitGroup::default();
-    let source_token = SourceToken::new();
-    while let Some(df) = next() {
-        let mut morsel = Morsel::new_unregistered(df, *seq, source_token.clone());
-        *seq = seq.successor();
-        morsel.set_consume_token(wait_group.token());
-        if send.send(morsel).await.is_err() {
-            return Ok(());
-        }
-
-        wait_group.wait().await;
-        if source_token.stop_requested() {
-            return Ok(());
-        }
-    }
-    Ok(())
 }
 
 // TODO: improve, generalize this, and move it away from here.

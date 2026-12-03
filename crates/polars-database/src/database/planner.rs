@@ -2227,7 +2227,7 @@ pub(crate) fn decode_sqlite_reals(
         // A connection with `text_factory=bytes` hands text over as bytes, the marker too.
         let as_text;
         let col = if let Ok(bytes) = col.binary() {
-            if let Ok(text) = col.cast(&DataType::String) {
+            if let Ok(text) = col.strict_cast(&DataType::String) {
                 as_text = text;
                 &as_text
             } else {
