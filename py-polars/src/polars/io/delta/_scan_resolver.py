@@ -566,11 +566,14 @@ class DeltaScanResolver(
     def table(self) -> DeltaTable:
         """Fetch the DeltaTable object."""
         if not self._table_ready():
-            # One lookup publishes the snapshot; concurrent callers adopt it, so a
-            # slower, older lookup cannot replace a newer snapshot already in use.
+            # The provider may run a scan that needs this table's schema, so call it
+            # before the lock (concurrent first opens may each call it). One lookup
+            # then publishes the snapshot; concurrent callers adopt it, so a slower,
+            # older lookup cannot replace a newer snapshot already in use.
+            credentials = self._provider_credentials()
             with self._open_lock:
                 if not self._table_ready():
-                    self._open_table()
+                    self._open_table(credentials)
         table = self.table_.get()
         assert table is not None
 
@@ -585,19 +588,17 @@ class DeltaScanResolver(
             self.version is None or self._table_version_pinned
         )
 
-    def _open_table(self) -> None:
-        if self.table_.get() is not None:
-            self.table_uri()
-        from polars.io.delta._utils import _get_delta_lake_table
-
-        credential_provider_creds = {}
-
+    def _provider_credentials(self) -> dict[str, str]:
         if self.credential_provider_builder and (
             provider := self.credential_provider_builder.build_credential_provider()
         ):
-            credential_provider_creds = (
-                _get_credentials_from_provider_expiry_aware(provider) or {}
-            )
+            return _get_credentials_from_provider_expiry_aware(provider) or {}
+        return {}
+
+    def _open_table(self, credential_provider_creds: dict[str, str]) -> None:
+        if self.table_.get() is not None:
+            self.table_uri()
+        from polars.io.delta._utils import _get_delta_lake_table
 
         table = _get_delta_lake_table(
             table_path=self.table_uri(),

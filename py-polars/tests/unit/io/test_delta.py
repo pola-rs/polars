@@ -2376,3 +2376,45 @@ def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
     # Back at version 0, the held scan must not return the version 1 dataset.
     dt.load_as_version(0)
     assert lf.collect()["a"].to_list() == [1]
+
+
+def test_scan_delta_credential_provider_may_open_its_own_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from unittest.mock import Mock
+
+    from polars.io.delta import _scan_resolver
+
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    builder = Mock()
+    builder.build_credential_provider.return_value = object()
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=builder,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    calls = []
+
+    def provider_that_needs_the_table(_: Any) -> dict[str, str]:
+        # Like a provider that collects a clone of the scan to learn its schema.
+        if not calls:
+            calls.append(1)
+            resolver.table()
+        return {}
+
+    monkeypatch.setattr(
+        _scan_resolver,
+        "_get_credentials_from_provider_expiry_aware",
+        provider_that_needs_the_table,
+    )
+    thread = threading.Thread(target=resolver.table, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert resolver.schema() == {"a": pl.Int64}
