@@ -159,3 +159,17 @@ def test_concat_str_numeric_input_clears_sortedness(
     )
     for lf in (frame_level, expr_level):
         assert_frame_equal(lf.collect(), pl.DataFrame({"a": expected}))
+
+
+def test_equality_filter_with_lossy_struct_cast_keeps_sort() -> None:
+    n = 2**53
+    lf = (
+        pl.LazyFrame({"s": [{"x": n + 1}, {"x": n}, {"x": n + 1}]})
+        .filter(
+            pl.col("s") == pl.lit({"x": float(n)}, dtype=pl.Struct({"x": pl.Float64}))
+        )
+        .sort("s")
+    )
+    assert lf.collect().to_dict(as_series=False) == {
+        "s": [{"x": n}, {"x": n + 1}, {"x": n + 1}]
+    }

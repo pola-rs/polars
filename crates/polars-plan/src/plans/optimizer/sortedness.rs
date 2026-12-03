@@ -1146,7 +1146,10 @@ fn filter_constants(
             if !lit.is_scalar() || lit.is_null() {
                 return;
             }
-            if schema.get(col).is_none() {
+            // The comparison must not merge distinct values of the column, as it does when
+            // the operands are supercast (such as Int64 fields against Float64 fields). Only
+            // an identical dtype is known to be exact.
+            if schema.get(col) != Some(&lit.get_datatype()) {
                 return;
             }
             if !out.contains(col) {
