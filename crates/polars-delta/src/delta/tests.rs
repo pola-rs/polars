@@ -344,6 +344,21 @@ fn timestamp_before_the_retained_commits_selects_the_checkpoint_version() {
     assert_eq!(at(i64::MAX / 2), 6);
 }
 #[test]
+fn a_missing_requested_version_is_named() {
+    let mut s = initial();
+    s.put(&version_name(1), &[add("b.parquet")]);
+    s.put(&version_name(2), &[add("c.parquet")]);
+    let error = planned(
+        &s,
+        Request {
+            version: Some(99),
+            ..Request::default()
+        },
+    )
+    .unwrap_err();
+    assert!(error.message().contains("version 99"), "{}", error.message());
+}
+#[test]
 fn request_limit_never_loses_files() {
     let mut s = initial();
     s.put("00000000000000000001.json", &[add("b.parquet")]);
