@@ -793,7 +793,7 @@ class DeltaScanResolver(
     def _user_table_uri(self) -> str:
         """The native URI spelled with the scheme the caller passed (for messages).
 
-        Without its query and fragment.
+        Without its user info, query and fragment.
         """
         uri = self._native_table_uri()
         if self.table_uri().startswith("lakefs://"):
@@ -803,6 +803,16 @@ class DeltaScanResolver(
         scheme = uri.partition("://")[0] if "://" in uri else None
         if scheme is None or scheme == "file":
             return uri
+        # So can the user info of the authority (`user:password@host`), as in the native
+        # diagnostics: everything up to the last `@` of the authority goes, an Azure
+        # `container@account` included.
+        body = len(scheme) + 3
+        authority_end = min(
+            (i for i in (uri.find(c, body) for c in "/?#") if i >= 0), default=len(uri)
+        )
+        at = uri.rfind("@", body, authority_end)
+        if at >= 0:
+            uri = uri[:body] + uri[at + 1 :]
         cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
         if cut is not None:
             uri = f"{uri[: cut + 1]}<redacted>"
