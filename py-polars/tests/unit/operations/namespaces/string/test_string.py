@@ -2387,6 +2387,18 @@ def test_string_from_code_point_unicode() -> None:
     assert pl.Series([None, None]).str.from_code_point().to_list() == [None, None]
 
 
+def test_string_to_code_point() -> None:
+    s = pl.Series("s", ["A", "é", "€uro", "😀", "", None])
+    expected = pl.Series("s", [65, 233, 8364, 128512, None, None], dtype=pl.UInt32)
+    assert_series_equal(s.str.to_code_point(), expected)
+    for engine in ("in-memory", "streaming"):
+        out = s.to_frame().lazy().select(pl.col("s").str.to_code_point())
+        assert_series_equal(out.collect(engine=engine).to_series(), expected)
+    assert pl.Series([None, None]).str.to_code_point().dtype == pl.UInt32
+    first = ["A", "é", "€", "😀", None, None]
+    assert s.str.to_code_point().str.from_code_point().to_list() == first
+
+
 @pytest.mark.parametrize("value", [-1, 0x110000, 0xD800, 0xDFFF])
 def test_string_from_code_point_invalid(value: int) -> None:
     with pytest.raises(ComputeError, match=f"invalid Unicode code point: {value}"):
@@ -2707,6 +2719,18 @@ def test_json_decode_decimal_25789() -> None:
         ComputeError, match=r"error deserializing value.*30.127.* as Decimal\(3, 2\)"
     ):
         s.str.json_decode(dtype=pl.Struct({"a": pl.Decimal(3, 2)}))
+
+
+def test_json_decode_array() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    lf = pl.LazyFrame({"json": ["[1,2]", None, "[3,null]"]})
+    assert_frame_equal(
+        lf.select(pl.col("json").str.json_decode(dtype)).collect(),
+        pl.DataFrame({"json": [[1, 2], None, [3, None]]}, schema={"json": dtype}),
+    )
+
+    with pytest.raises(ComputeError, match="width"):
+        pl.Series(["[1,2,3]"]).str.json_decode(dtype)
 
 
 def test_json_decode_i128() -> None:

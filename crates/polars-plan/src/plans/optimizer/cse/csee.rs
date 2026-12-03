@@ -187,6 +187,11 @@ fn classify(ae: &AExpr, is_group_by: bool) -> NodeRole {
             function: IRFunctionExpr::RollingExpr { .. },
             ..
         } => NodeRole::Refuse,
+        // Computed ahead, it would raise for rows that don't reach it.
+        AExpr::Function {
+            function: IRFunctionExpr::RaiseError,
+            ..
+        } => NodeRole::Refuse,
         _ => {
             // Group-by temporaries are evaluated before aggregation, so only elementwise
             // expressions have the correct length.

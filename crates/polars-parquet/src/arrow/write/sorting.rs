@@ -571,11 +571,12 @@ pub struct SortedColumn {
 
 /// What the file says about its rows, by column name.
 ///
-/// The entry is JSON: `{"version": 1, "rows": n, "sorted": [{"column", "descending",
+/// The entry is JSON: `{"version": 1, "rows": n, "created_by": s, "sorted": [{"column", "descending",
 /// "nulls_first"}, ..], "constant": [column, ..], "parted": [[column, ..], ..]}`.
-/// - `rows`: the number of rows of the file. The writer always replaces the entry of the name, but
-///   other tools copy the metadata of a file into another: a reader trusts the entry only for a
-///   file written by Polars (`created_by`) with this many rows.
+/// - `rows`, `created_by`: the number of rows of the file and its `created_by`. The writer always
+///   replaces the entry of the name, but other tools, and older Polars, copy the metadata of a
+///   file into another: a reader trusts the entry only for a file written by Polars whose
+///   `created_by` is the one the entry repeats, with this many rows.
 /// - `sorted`: the rows of the whole file (across row groups) are in this lexicographic order.
 ///   The columns after the first are only ordered within runs of equal leading columns.
 /// - `constant`: every row has the same value in the column (null is a value), so its minimum
@@ -590,6 +591,8 @@ pub struct SortedColumn {
 pub struct FileSortedness {
     /// The number of rows of the file, for a reader to check the entry is of this file's data.
     pub rows: u64,
+    /// The `created_by` of the file, which the writer repeats in the entry.
+    pub created_by: String,
     pub sorted: Vec<SortedColumn>,
     pub constant: Vec<String>,
     pub parted: Vec<Vec<String>>,
@@ -600,6 +603,16 @@ impl FileSortedness {
         self.sorted.is_empty() && self.constant.is_empty() && self.parted.is_empty()
     }
 
+    /// The names of all columns the entry says something about.
+    pub fn columns(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.sorted.iter().map(|s| s.column.clone()).collect();
+        out.extend(self.constant.iter().cloned());
+        out.extend(self.parted.iter().flatten().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// The Parquet key-value metadata entry, `None` if there is nothing to say.
     pub fn to_key_value(&self) -> Option<KeyValue> {
         if self.is_empty() {
@@ -608,6 +621,7 @@ impl FileSortedness {
         let value = serde_json::json!({
             "version": SORTEDNESS_VERSION,
             "rows": self.rows,
+            "created_by": self.created_by,
             "sorted": self.sorted.iter().map(|s| serde_json::json!({
                 "column": s.column,
                 "descending": s.descending,
@@ -656,6 +670,7 @@ impl FileSortedness {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             rows: value.get("rows")?.as_u64()?,
+            created_by: value.get("created_by")?.as_str()?.to_string(),
             sorted,
             constant,
             parted,
@@ -706,7 +721,8 @@ impl ColumnChain {
         }
     }
 
-    fn push(&mut self, order: &ColumnOrder) {
+    /// `rows` is the number of rows of the row group, `u64::MAX` if not known.
+    fn push(&mut self, rows: u64, order: &ColumnOrder) {
         let Order::Sorted {
             descending,
             nulls_first,
@@ -720,9 +736,10 @@ impl ColumnChain {
             return;
         }
         // Without boundaries nothing can be chained (not scanned for them, or of a type they
-        // are not kept for): a column with no boundary and not all null is unknown.
+        // are not kept for): a column with no boundary and not all null is unknown. All null
+        // only if the row count says so: missing boundaries alone do not.
         let has_values = order.first.is_some();
-        let all_null = !has_values && order.null_count > 0;
+        let all_null = !has_values && order.null_count > 0 && rows == order.null_count as u64;
         if (has_values && order.last.is_none()) || (!has_values && !all_null) {
             self.sorted = false;
             self.constant = Constant::No;
@@ -735,10 +752,12 @@ impl ColumnChain {
             if self.phase != NullsPhase::Head {
                 self.tail_nulls = true;
                 self.phase = NullsPhase::Tail;
+                // Nulls at the start and at the end: no placement describes the file.
+                self.head_nulls
             } else {
                 self.head_nulls = true;
+                false
             }
-            false
         } else {
             match (nulls_first, self.phase) {
                 (_, NullsPhase::Tail) => true,
@@ -748,7 +767,7 @@ impl ColumnChain {
                     self.phase = NullsPhase::Values;
                     false
                 },
-                (Some(false), NullsPhase::Head) if self.head_nulls => true,
+                (Some(false), _) if self.head_nulls => true,
                 (Some(false), _) => {
                     self.tail_nulls = true;
                     self.phase = NullsPhase::Tail;
@@ -849,14 +868,14 @@ impl SortingState {
 
     /// Takes the order of the next row group's columns (one per top-level column), and returns the
     /// `sorting_columns` to write for the row group.
-    pub fn row_group(&mut self, orders: &[ColumnOrder]) -> Vec<SortingColumn> {
+    pub fn row_group(&mut self, rows: u64, orders: &[ColumnOrder]) -> Vec<SortingColumn> {
         if orders.len() != self.chains.len() {
             self.broken = true;
             return Vec::new();
         }
         self.plan_prefix = self.plan_prefix.min(plan_prefix(orders, &self.plan));
         for (chain, order) in self.chains.iter_mut().zip(orders) {
-            chain.push(order);
+            chain.push(rows, order);
         }
         sorting_columns(orders, &self.leaf_offsets, &self.plan)
     }
@@ -864,6 +883,13 @@ impl SortingState {
     /// A row group is written without its order known: nothing can be said of the file's order.
     pub fn unknown_row_group(&mut self) {
         self.broken = true;
+    }
+
+    /// Row groups were written around this state, or the state does not cover all of the file's
+    /// rows: the file states nothing of its rows' order.
+    pub fn invalidate(&mut self) {
+        self.broken = true;
+        self.parted.clear();
     }
 
     /// What the file says of its order, once all row groups were taken.

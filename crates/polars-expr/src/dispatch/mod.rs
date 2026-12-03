@@ -141,6 +141,8 @@ mod temporal;
 mod trigonometry;
 
 pub use groups_dispatch::drop_items;
+#[cfg(feature = "range")]
+pub use range::{int_range, int_range_bounds};
 
 /// `input` and `expr_arena` let a function pick a variant based on its arguments, e.g. a
 /// constant argument that can be prepared once.
@@ -403,6 +405,7 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),
         #[cfg(feature = "round_series")]

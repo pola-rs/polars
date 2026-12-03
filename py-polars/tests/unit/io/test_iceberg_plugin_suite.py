@@ -30,7 +30,11 @@ _XFAIL_METADATA_FILE_CACHE = [
 ]
 
 
-def _xfail_copy(f: Any, reason: str, raises: type[BaseException] | None = None) -> Any:
+def _xfail_copy(
+    f: Any,
+    reason: str,
+    raises: type[BaseException] | tuple[type[BaseException], ...] | None = None,
+) -> Any:
     # Wrap so the mark does not leak onto the test in `test_iceberg.py`.
     @functools.wraps(f)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -51,6 +55,21 @@ test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
     "falls back to the PyIceberg planner",
     raises=FileNotFoundError,
 )
+
+# The plugin refuses equality deletes; the refusal test fails on its message instead.
+for _name in [
+    n
+    for n in list(globals())
+    if n.startswith("test_scan_iceberg_equality_")
+    or n == "test_dml_iceberg_equality_deletes_concurrent_delete"
+]:
+    globals()[_name] = _xfail_copy(
+        globals()[_name],
+        "the plugin refuses equality deletes",
+        raises=(AssertionError, NotImplementedError)
+        if _name == "test_scan_iceberg_equality_deletes_refused"
+        else NotImplementedError,
+    )
 
 _in_engine_call = threading.local()
 _to_dataset_scan = iceberg_dataset.IcebergScanResolver.to_dataset_scan

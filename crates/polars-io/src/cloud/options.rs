@@ -619,6 +619,27 @@ impl CloudOptions {
             }
         }
 
+        // Object store panics on an endpoint that its HTTP client or its signer cannot parse: the S3
+        // one, else the generic one, else the one it makes from the region.
+        let parses = |url: &str| {
+            http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
+                && reqwest::Url::parse(url).is_ok()
+        };
+        let endpoint = (builder.get_config_value(&AmazonS3ConfigKey::S3Endpoint))
+            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
+        match (
+            endpoint,
+            builder.get_config_value(&AmazonS3ConfigKey::Region),
+        ) {
+            (Some(endpoint), _) if !parses(&endpoint) => {
+                polars_bail!(ComputeError: "AWS endpoint '{}' is not a URL", endpoint)
+            },
+            (None, Some(region)) if !parses(&format!("https://s3.{region}.amazonaws.com")) => {
+                polars_bail!(ComputeError: "AWS region '{}' is not valid", region)
+            },
+            _ => {},
+        }
+
         if polars_core::config::verbose() {
             log_http_timeouts(|key| builder.get_config_value(&AmazonS3ConfigKey::Client(key)));
         }
