@@ -2709,6 +2709,18 @@ def test_json_decode_decimal_25789() -> None:
         s.str.json_decode(dtype=pl.Struct({"a": pl.Decimal(3, 2)}))
 
 
+def test_json_decode_array() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    lf = pl.LazyFrame({"json": ["[1,2]", None, "[3,null]"]})
+    assert_frame_equal(
+        lf.select(pl.col("json").str.json_decode(dtype)).collect(),
+        pl.DataFrame({"json": [[1, 2], None, [3, None]]}, schema={"json": dtype}),
+    )
+
+    with pytest.raises(ComputeError, match="width"):
+        pl.Series(["[1,2,3]"]).str.json_decode(dtype)
+
+
 def test_json_decode_i128() -> None:
     s = pl.Series(
         [
