@@ -1282,11 +1282,13 @@ def arrow_to_pydf(
         msg = "dimensions of columns arg must match data dimensions"
         raise ValueError(msg) from e
 
+    # Arrow keeps the row count without columns.
+    if data.num_columns == 0:
+        return PyDataFrame.empty_with_height(data.num_rows)
+
     batches: list[pa.RecordBatch]
     if isinstance(data, pa.RecordBatch):
         batches = [data]
-    elif data.num_columns == 0:
-        return PyDataFrame.empty_with_height(data.num_rows)
     else:
         batches = data.to_batches()
 

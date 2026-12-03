@@ -26,12 +26,90 @@ use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, 
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
+/// The unresolved resolver nodes reached only under joins that opt in to being resolved before join ordering.
+#[expect(clippy::disallowed_types)]
+pub(super) fn resolvers_before_join_order(
+    root: Node,
+    ir_arena: &Arena<IR>,
+) -> PolarsResult<polars_utils::aliases::PlHashSet<Node>> {
+    #[expect(clippy::disallowed_types)]
+    let mut visited = polars_utils::aliases::PlHashSet::<(Node, bool)>::default();
+    let mut selected = polars_utils::aliases::PlHashSet::default();
+    let mut rejected = polars_utils::aliases::PlHashSet::<Node>::default();
+    let mut stack = vec![(root, false)];
+    let mut inputs = vec![];
+    // Every resolver node reached, with the address of its cache of resolved plans.
+    let mut resolver_caches = vec![];
+
+    while let Some((node, under_join)) = stack.pop() {
+        if !visited.insert((node, under_join)) {
+            continue;
+        }
+        let ir = ir_arena.get(node);
+        if let IR::Resolver { resolved_dsl, .. } = ir {
+            resolver_caches.push((node, Arc::as_ptr(resolved_dsl) as *const () as usize));
+        }
+        if under_join
+            && let IR::Resolver {
+                resolver,
+                resolved_ir: None,
+                ..
+            } = ir
+            && !selected.contains(&node)
+            && !rejected.contains(&node)
+        {
+            if resolver.resolve_before_join_order()? {
+                selected.insert(node);
+            } else {
+                rejected.insert(node);
+            }
+        }
+        let under_join = under_join || matches!(ir, IR::Join { .. });
+        inputs.clear();
+        ir.copy_inputs(&mut inputs);
+        stack.extend(inputs.iter().map(|&input| (input, under_join)));
+    }
+
+    // A node also reached outside a join would be resolved (without projection) for that parent
+    // too, so resolve it late with the rest. So would one that shares its cache of resolved plans
+    // with such a node: they were not CSE'd, and the cache must not make them one call. Neither
+    // applies to a resolver that is CSE-equal to itself: it declares one result valid for all.
+    let mut shareable = polars_utils::aliases::PlHashSet::default();
+    for &node in selected.iter() {
+        if let IR::Resolver { resolver, .. } = ir_arena.get(node)
+            && resolver.cse_eq(resolver)?
+        {
+            shareable.insert(node);
+        }
+    }
+    selected.retain(|node| shareable.contains(node) || !visited.contains(&(*node, false)));
+    let shared: polars_utils::aliases::PlHashSet<usize> = resolver_caches
+        .iter()
+        .filter(|(node, _)| !selected.contains(node))
+        .map(|&(_, cache)| cache)
+        .collect();
+    selected.retain(|node| {
+        shareable.contains(node)
+            || resolver_caches
+                .iter()
+                .all(|&(n, cache)| n != *node || !shared.contains(&cache))
+    });
+    Ok(selected)
+}
+
+/// The versioned resolved plans kept per resolver cache (one per distinct set of arguments).
+/// Unversioned ones are never evicted: the resolver returned them once and is not called again.
+const MAX_CACHED_RESOLVES: usize = 64;
+
+/// Calls the resolvers. With `only`, just those nodes.
+#[expect(clippy::disallowed_types)]
 pub(super) fn call_dsl_resolvers(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: OptFlags,
     hooks: ExecutionHooks,
+    only: Option<&polars_utils::aliases::PlHashSet<Node>>,
 ) -> PolarsResult<()> {
     let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
         FuturesUnordered::new();
@@ -55,6 +133,10 @@ pub(super) fn call_dsl_resolvers(
                 let expr_arena = expr_arena_ref;
 
                 match (|| {
+                    if only.is_some_and(|only| !only.contains(&key)) {
+                        return Ok(());
+                    }
+
                     let IR::Resolver {
                         resolver,
                         resolver_schema,
@@ -68,6 +150,11 @@ pub(super) fn call_dsl_resolvers(
                     else {
                         return Ok(());
                     };
+
+                    // Resolved by the pass before join ordering.
+                    if resolved_ir.is_some() {
+                        return Ok(());
+                    }
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
 
@@ -102,6 +189,7 @@ pub(super) fn call_dsl_resolvers(
                                 key,
                                 args,
                                 Ok(prev_resolved_dsl.clone()),
+                                None,
                             ))))
                         }
 
@@ -110,6 +198,9 @@ pub(super) fn call_dsl_resolvers(
 
                     let mut existing_resolved_version_key: Option<PlSmallStr> =
                         prev_resolved_dsl.and_then(|x| x.version_key.clone());
+
+                    // Kept for the completion below: the cache may evict it meanwhile.
+                    let prior_resolved_dsl = prev_resolved_dsl.cloned();
 
                     drop(resolved_dsl_guard);
 
@@ -137,8 +228,9 @@ pub(super) fn call_dsl_resolvers(
                     )?;
 
                     let resolve_fut = AbortOnDropHandle(ASYNC.spawn(resolve_fut));
-                    let resolve_fut =
-                        Box::pin(async move { (key, args, resolve_fut.await.unwrap()) });
+                    let resolve_fut = Box::pin(async move {
+                        (key, args, resolve_fut.await.unwrap(), prior_resolved_dsl)
+                    });
 
                     resolve_tasks.push(resolve_fut);
 
@@ -176,7 +268,8 @@ pub(super) fn call_dsl_resolvers(
         let out = ASYNC.block_in_place_on(async {
             let mut optimize_scratch = ScratchVec::default();
 
-            while let Some((node, args, resolved)) = resolve_tasks.next().await {
+            while let Some((node, args, resolved, prior_resolved_dsl)) = resolve_tasks.next().await
+            {
                 let resolved = resolved?;
 
                 let IR::Resolver {
@@ -204,15 +297,32 @@ pub(super) fn call_dsl_resolvers(
                     applied_filters,
                     slice_offset_applied,
                 } = (if resolved.dsl.is_some() {
-                    resolved_dsl
-                        .lock()
-                        .unwrap()
-                        .insert(args.clone(), resolved.clone());
+                    let mut cache = resolved_dsl.lock().unwrap();
+                    // Re-insert to make it the newest, then drop the oldest versioned ones: a
+                    // scan reused for many filter values must not retain all their plans.
+                    cache.shift_remove(&args);
+                    let inserted_versioned = resolved.version_key.is_some();
+                    cache.insert(args.clone(), resolved.clone());
+                    // Eviction keeps at most `MAX_CACHED_RESOLVES` versioned entries, so only
+                    // inserting a versioned one can exceed it, by one: count only then (an
+                    // unversioned resolver inserts without scanning the cache).
+                    if inserted_versioned && cache.len() > MAX_CACHED_RESOLVES {
+                        let n_versioned =
+                            cache.values().filter(|x| x.version_key.is_some()).count();
+                        if n_versioned > MAX_CACHED_RESOLVES {
+                            let idx = cache
+                                .values()
+                                .position(|x| x.version_key.is_some())
+                                .unwrap();
+                            cache.shift_remove_index(idx);
+                        }
+                    }
+                    drop(cache);
                     resolved
                 } else {
                     let version_key = resolved.version_key.as_ref();
                     let guard = resolved_dsl.lock().unwrap();
-                    let existing_resolved_dsl = guard.get(&args);
+                    let existing_resolved_dsl = prior_resolved_dsl.as_ref().or(guard.get(&args));
                     let existing_resolved_version_keys: PlIndexSet<PlSmallStr> = {
                         guard
                             .values()
@@ -343,11 +453,28 @@ pub(super) fn call_dsl_resolvers(
                             (resolver_schema: {resolver_schema:?})"
                         )
                     }
+
+                    // Parents have cached the schema of the resolver, which a plan that
+                    // orders the columns differently must not change.
+                    if !ir_node_schema.iter_names().eq(resolver_schema.iter_names()) {
+                        let columns = ir_node_schema.try_project(resolver_schema.iter_names())?;
+                        ir_node = ir_arena.add(IR::SimpleProjection {
+                            input: ir_node,
+                            columns: Arc::new(columns),
+                        });
+                    }
                 }
+
+                // Common subexpression elimination must run once, in the outermost `optimize`,
+                // after the late projection pushdown. Run here, it would leave CSE temporaries in
+                // the resolved plan, which that pass treats as frame-height columns (`len()`
+                // pushed to the scan). The outer pass descends into `resolved_ir`. Clearing it
+                // here also covers nested resolvers and keeps the temporary names unique.
+                let nested_opt_flags = opt_flags & !OptFlags::COMM_SUBEXPR_ELIM;
 
                 ir_node = optimize(
                     ir_node,
-                    opt_flags,
+                    nested_opt_flags,
                     ir_arena,
                     expr_arena,
                     optimize_scratch.get(),

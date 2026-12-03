@@ -273,8 +273,17 @@ impl ColumnSelectorBuilder {
             };
 
             // Mirrors what `should_cast_column` does for non-streaming scans.
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
-                return mismatch_err("Map key types are not castable");
+            let cast_key = match incoming_key.matches_schema_type(target_key) {
+                Ok(cast_key) => cast_key,
+                // Delta may have widened the key type after this file was written. Only
+                // widenings that cannot merge keys.
+                Err(_)
+                    if self.cast_columns_policy.delta_type_widening
+                        && incoming_key.is_lossless_map_key_widening(target_key) =>
+                {
+                    true
+                },
+                Err(_) => return mismatch_err("Map key types are not castable"),
             };
 
             // We can transform the value child if needed, because it can not break the map invariants.
@@ -351,6 +360,12 @@ impl ColumnSelectorBuilder {
             } else {
                 mismatch_err("hint: pass cast_options=pl.ScanCastOptions(integer_cast='upcast')")
             };
+        }
+
+        if self.cast_columns_policy.delta_type_widening
+            && polars_plan::dsl::delta_cast_is_lossless(incoming_dtype, target_dtype)
+        {
+            return attach_cast(CastOptions::Strict, true);
         }
 
         // Decimal precision widening with equal scale (allowed Iceberg type promotion).
@@ -675,13 +690,30 @@ impl ColumnSelectorBuilder {
                             return mismatch_err("physical ID mismatch for map values column");
                         }
 
-                        let incoming_key_dtype = incoming_key.type_.to_polars_dtype();
-                        let target_key_dtype = target_key.type_.to_polars_dtype();
+                        // Struct keys can be renamed or reordered by column mapping; this
+                        // preserves key uniqueness, and `with_keys` revalidates it anyway.
+                        let key_selector = self.attach_iceberg_transforms(
+                            ColumnSelector::Position(0),
+                            incoming_key,
+                            target_key,
+                            iceberg_default_value_provider,
+                        )?;
 
-                        let Ok(cast_key) =
-                            incoming_key_dtype.matches_schema_type(&target_key_dtype)
-                        else {
-                            return mismatch_err("Map key types are not castable");
+                        let mut cast_key = false;
+                        let key_mapping = match key_selector {
+                            ColumnSelector::Position(0) => {
+                                let incoming_key_dtype = incoming_key.type_.to_polars_dtype();
+                                let target_key_dtype = target_key.type_.to_polars_dtype();
+
+                                let Ok(cast) =
+                                    incoming_key_dtype.matches_schema_type(&target_key_dtype)
+                                else {
+                                    return mismatch_err("Map key types are not castable");
+                                };
+                                cast_key = cast;
+                                None
+                            },
+                            key_selector => Some(key_selector),
                         };
 
                         let mut selector = match self.attach_iceberg_transforms(
@@ -694,6 +726,11 @@ impl ColumnSelectorBuilder {
                             value_selector => ColumnTransform::MapValuesMapping { value_selector }
                                 .into_selector(input_selector),
                         };
+
+                        if let Some(key_selector) = key_mapping {
+                            selector = ColumnTransform::MapKeysMapping { key_selector }
+                                .into_selector(selector);
+                        }
 
                         if cast_key {
                             selector = ColumnTransform::Cast {

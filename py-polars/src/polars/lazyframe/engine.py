@@ -8,6 +8,7 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from polars._dependencies import import_optional
 from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
+from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_df
 from polars._warnings import issue_warning
@@ -407,7 +408,8 @@ class _LocalEngine(Engine):
 
         if post_opt_callback is not None:
             callback = post_opt_callback
-        return wrap_df(ldf.collect(self.name, callback))
+        with flush_deferred_warnings_on_exit():
+            return wrap_df(ldf.collect(self.name, callback))
 
     def collect_async(
         self,
@@ -438,14 +440,15 @@ class _LocalEngine(Engine):
     ) -> _CollectBatches:
         optimizations = self._with_monitoring(optimizations)
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
-        return _CollectBatches(
-            ldf.collect_batches(
-                engine=self.name,
-                maintain_order=maintain_order,
-                chunk_size=chunk_size,
-                lazy=lazy,
+        with flush_deferred_warnings_on_exit():
+            return _CollectBatches(
+                ldf.collect_batches(
+                    engine=self.name,
+                    maintain_order=maintain_order,
+                    chunk_size=chunk_size,
+                    lazy=lazy,
+                )
             )
-        )
 
     def collect_all(
         self, lfs: Iterable[LazyFrame], *, optimizations: QueryOptFlags
@@ -453,9 +456,10 @@ class _LocalEngine(Engine):
         import polars._plr as plr
 
         optimizations = self._with_monitoring(optimizations)
-        out = plr.collect_all(
-            [lf._ldf for lf in lfs], self.name, optimizations._pyoptflags
-        )
+        with flush_deferred_warnings_on_exit():
+            out = plr.collect_all(
+                [lf._ldf for lf in lfs], self.name, optimizations._pyoptflags
+            )
         return [wrap_df(pydf) for pydf in out]
 
     def collect_all_async(
@@ -687,10 +691,12 @@ class _CollectBatches:
         return self
 
     def __next__(self) -> DataFrame:
-        return wrap_df(next(self._inner))
+        with flush_deferred_warnings_on_exit():
+            return wrap_df(next(self._inner))
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
-        return self._inner.__arrow_c_stream__(requested_schema)
+        with flush_deferred_warnings_on_exit():
+            return self._inner.__arrow_c_stream__(requested_schema)
 
 
 class _AutoEngine(_LocalEngine):

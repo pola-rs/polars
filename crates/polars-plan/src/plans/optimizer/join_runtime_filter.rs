@@ -67,6 +67,7 @@ pub(super) fn attach_join_runtime_filters(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
+    resolved_resolver_only: bool,
 ) {
     if !polars_config::config().join_runtime_filters() {
         return;
@@ -75,22 +76,43 @@ pub(super) fn attach_join_runtime_filters(
     // an outer one tries to carry a predicate through it.
     let mut joins = Vec::new();
     let mut has_pruning_scan = false;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    let mut visited = PlIndexSet::default();
+    let mut resolver_subtrees = PlIndexSet::default();
+    let mut stack = vec![(root, false)];
+    while let Some((node, exit)) = stack.pop() {
         let ir = ir_arena.get(node);
+        let mut inputs = UnitVec::new();
+        ir.copy_inputs(&mut inputs);
+        if !exit {
+            if !visited.insert(node) {
+                continue;
+            }
+            stack.push((node, true));
+            stack.extend(inputs.iter().rev().map(|&input| (input, false)));
+            continue;
+        }
+        let has_resolver = matches!(
+            ir,
+            IR::Resolver {
+                resolved_ir: Some(_),
+                ..
+            }
+        ) || inputs.iter().any(|input| resolver_subtrees.contains(input));
+        if has_resolver {
+            resolver_subtrees.insert(node);
+        }
         match ir {
-            IR::Join { .. } => joins.push(node),
+            IR::Join { .. } if !resolved_resolver_only || has_resolver => joins.push(node),
             IR::Scan { scan_type, .. } => has_pruning_scan |= skips_batches(scan_type),
             _ => {},
         }
-        ir.copy_inputs(&mut stack);
     }
     if !has_pruning_scan {
         return;
     }
     let mut scratch = UnitVec::new();
     let mut stats = StatsCache::default();
-    for node in joins.into_iter().rev() {
+    for node in joins {
         process_join(node, ir_arena, expr_arena, &mut scratch, &mut stats);
     }
 }
@@ -112,7 +134,8 @@ fn process_join(
         return;
     };
     let (input_left, input_right) = (*input_left, *input_right);
-    if !is_eligible_join(options, expr_arena)
+    if !options.runtime_filters.is_empty()
+        || !is_eligible_join(options, expr_arena)
         || matches!(
             options.args.build_side,
             Some(JoinBuildSide::ForceLeft | JoinBuildSide::ForceRight)
@@ -410,6 +433,10 @@ fn scan_origins(
                     }
                     continue 'paths;
                 },
+                IR::Resolver {
+                    resolved_ir: Some(input),
+                    ..
+                } => node = *input,
                 IR::Filter {
                     predicate: filter, ..
                 } if has_window(std::slice::from_ref(filter), expr_arena) => continue 'paths,
@@ -530,10 +557,20 @@ fn attach_to_scan(
     else {
         unreachable!()
     };
-    // Files are skipped by the scan predicate after these filters are attached.
-    debug_assert!(predicate_file_skip_applied.is_none());
+    // Late resolver attachment preserves static source pruning, but the new
+    // runtime predicate must still reach the reader even if the static predicate
+    // was completely satisfied by file pruning.
+    let mut predicate_fully_applied = false;
+    if let Some(skip) = predicate_file_skip_applied.as_mut() {
+        predicate_fully_applied = skip.no_residual_predicate;
+        skip.no_residual_predicate = false;
+    }
     *existing = Some(match existing.take() {
         None => predicate,
+        // File pruning already applied the existing predicate to every surviving file, and its
+        // columns (e.g. hive parts) may be projected out of the scan: reviving it would bind it
+        // to a schema without them. Replace it with the runtime predicate.
+        Some(_) if predicate_fully_applied => predicate,
         Some(existing) => {
             let node = expr_arena.add(AExpr::BinaryExpr {
                 left: existing.node(),
@@ -548,6 +585,83 @@ fn attach_to_scan(
 #[cfg(test)]
 mod tests {
     use super::BloomProbes;
+
+    #[cfg(feature = "csv")]
+    fn scan_with_skip(
+        no_residual_predicate: bool,
+        ir_arena: &mut polars_utils::arena::Arena<crate::plans::IR>,
+        expr_arena: &mut polars_utils::arena::Arena<crate::plans::AExpr>,
+    ) -> (polars_utils::arena::Node, polars_utils::arena::Node) {
+        use std::sync::Arc;
+
+        use polars_core::prelude::Schema;
+
+        use crate::dsl::{FileScanIR, PredicateFileSkip, ScanSources, UnifiedScanArgs};
+        use crate::plans::{AExprBuilder, ExprIR, FileInfo, IR, ScanStats};
+
+        let existing = AExprBuilder::col("part", expr_arena).node();
+        let scan = ir_arena.add(IR::Scan {
+            sources: ScanSources::default(),
+            file_info: FileInfo::new(Arc::new(Schema::default()), None, ScanStats::default()),
+            hive_parts: None,
+            predicate: Some(ExprIR::from_node(existing, expr_arena)),
+            predicate_file_skip_applied: Some(PredicateFileSkip {
+                no_residual_predicate,
+                original_len: 1,
+            }),
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Csv {
+                options: Arc::new(Default::default()),
+            }),
+            unified_scan_args: Box::new(UnifiedScanArgs::default()),
+            maintain_order: true,
+        });
+        (scan, existing)
+    }
+
+    #[cfg(feature = "csv")]
+    #[test]
+    fn attach_replaces_fully_applied_scan_predicate() {
+        use polars_utils::arena::Arena;
+
+        use super::attach_to_scan;
+        use crate::plans::{AExpr, AExprBuilder, ExprIR, IR, Operator};
+
+        for no_residual_predicate in [true, false] {
+            let mut ir_arena = Arena::new();
+            let mut expr_arena = Arena::new();
+            let (scan, existing) =
+                scan_with_skip(no_residual_predicate, &mut ir_arena, &mut expr_arena);
+            let runtime = AExprBuilder::col("k", &mut expr_arena).node();
+            attach_to_scan(
+                scan,
+                ExprIR::from_node(runtime, &expr_arena),
+                &mut ir_arena,
+                &mut expr_arena,
+            );
+            let IR::Scan {
+                predicate,
+                predicate_file_skip_applied,
+                ..
+            } = ir_arena.get(scan)
+            else {
+                unreachable!()
+            };
+            let skip = predicate_file_skip_applied.as_ref().unwrap();
+            assert!(!skip.no_residual_predicate);
+            assert_eq!(skip.original_len, 1);
+            let node = predicate.as_ref().unwrap().node();
+            if no_residual_predicate {
+                // The pruned predicate's columns may be gone from the scan: not revived.
+                assert_eq!(node, runtime);
+            } else {
+                let AExpr::BinaryExpr { left, op, right } = expr_arena.get(node) else {
+                    panic!("expected the existing predicate ANDed with the runtime one")
+                };
+                assert_eq!((*left, *op, *right), (existing, Operator::And, runtime));
+            }
+        }
+    }
 
     fn probes(scans: &[Option<f64>]) -> BloomProbes {
         let mut probes = BloomProbes::None;

@@ -33,6 +33,7 @@ from polars._typing import (
     ParquetMetadata,
 )
 from polars._utils.convert import negate_duration_string, parse_as_duration_string
+from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
 from polars._utils.expired import (
     RemovedParameter,
     RenamedParameter,
@@ -1365,10 +1366,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             optimizations = optimizations.__copy__()
             optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
             ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
-            if format == "tree":
-                return ldf.describe_optimized_plan_tree()
-            else:
-                return ldf.describe_optimized_plan()
+            with flush_deferred_warnings_on_exit():
+                if format == "tree":
+                    return ldf.describe_optimized_plan_tree()
+                else:
+                    return ldf.describe_optimized_plan()
 
         if format == "tree":
             return self._ldf.describe_plan_tree()
@@ -1510,16 +1512,17 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
         _ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
 
-        if plan_stage == "ir":
-            dot = _ldf.to_dot(optimized)
-        elif plan_stage == "physical":
-            if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
-                dot = _ldf.to_dot_streaming_phys(optimized)
-            else:
+        with flush_deferred_warnings_on_exit():
+            if plan_stage == "ir":
                 dot = _ldf.to_dot(optimized)
-        else:
-            error_msg = f"invalid plan stage '{plan_stage}'"
-            raise TypeError(error_msg)
+            elif plan_stage == "physical":
+                if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
+                    dot = _ldf.to_dot_streaming_phys(optimized)
+                else:
+                    dot = _ldf.to_dot(optimized)
+            else:
+                error_msg = f"invalid plan stage '{plan_stage}'"
+                raise TypeError(error_msg)
 
         return display_dot_graph(
             dot=dot,
@@ -2400,7 +2403,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         >>> schema.len()
         3
         """
-        return Schema(self._ldf.collect_schema(), check_dtypes=False)
+        with flush_deferred_warnings_on_exit():
+            return Schema(self._ldf.collect_schema(), check_dtypes=False)
 
     @overload
     def sink_parquet(
@@ -2968,7 +2972,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
 
         from deltalake import DeltaTable, write_deltalake
 
-        from polars.io.delta._sink import _native_sink_state, _write_native
+        from polars.io.delta._sink import (
+            _deltalake_write_options,
+            _native_sink_state,
+            _write_native,
+        )
 
         schema = self.collect_schema()
         _check_for_unsupported_types(schema.dtypes())
@@ -3047,15 +3055,12 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             return dt.merge(stream, **delta_merge_options)  # type: ignore[arg-type]
 
         else:
-            if delta_write_options is None:
-                delta_write_options = {}
-
             write_deltalake(  # pyrefly: ignore[no-matching-overload]
                 table_or_uri=target,
                 data=stream,  # type: ignore[call-overload]
                 mode=mode,
                 storage_options=storage_options,
-                **delta_write_options,
+                **_deltalake_write_options(delta_write_options),
             )
             return None
 

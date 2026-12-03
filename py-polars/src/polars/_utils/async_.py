@@ -4,6 +4,7 @@ from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from polars._dependencies import _GEVENT_AVAILABLE
+from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
 from polars._utils.wrap import wrap_df
 
 if TYPE_CHECKING:
@@ -42,7 +43,8 @@ class _GeventDataFrameResult(Generic[T]):
         block: bool = True,  # noqa: FBT001
         timeout: float | int | None = None,
     ) -> T:
-        return self.result.get(block=block, timeout=timeout)
+        with flush_deferred_warnings_on_exit():
+            return self.result.get(block=block, timeout=timeout)
 
     @property
     def result(self) -> Any:
@@ -82,7 +84,8 @@ class _AioDataFrameResult(Awaitable[T], Generic[T]):
         self.result: Future[T] = self.loop.create_future()
 
     def __await__(self) -> Generator[Any, None, T]:
-        return self.result.__await__()
+        with flush_deferred_warnings_on_exit():
+            return (yield from self.result.__await__())
 
     def _callback(
         self: _AioDataFrameResult[DataFrame], obj: PyDataFrame | Exception

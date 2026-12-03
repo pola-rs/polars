@@ -8,6 +8,7 @@ import polars.functions as F
 import polars.selectors as cs
 from polars._dependencies import _check_for_numpy
 from polars._dependencies import numpy as np
+from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
 from polars._utils.expired import (
     RemovedParameter,
     RenamedParameter,
@@ -2368,7 +2369,8 @@ def explain_all(
     Explained plan.
     """
     lfs = [lf._ldf for lf in lazy_frames]
-    return plr.explain_all(lfs, optimizations._pyoptflags)
+    with flush_deferred_warnings_on_exit():
+        return plr.explain_all(lfs, optimizations._pyoptflags)
 
 
 @overload

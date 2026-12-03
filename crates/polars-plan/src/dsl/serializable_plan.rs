@@ -185,6 +185,9 @@ struct SerializeArenas {
     dataframes_keys_table: PlIndexMap<*const DataFrame, DataFrameKey>,
     dsl_plans: SlotMap<DslPlanKey, SerializableDslPlanNode>,
     dsl_plans_keys_table: PlIndexMap<*const DslPlan, DslPlanKey>,
+    /// Resolver nodes by (schema slot, resolver). Clones of one resolver node share both, so they
+    /// get one key and deserialize to one node, which keeps their schema slot shared.
+    resolver_keys_table: PlIndexMap<(*const (), *const DslResolver), DslPlanKey>,
 }
 
 impl From<&DslPlan> for SerializableDslPlan {
@@ -459,13 +462,33 @@ fn dataframe_key(df: &Arc<DataFrame>, arenas: &mut SerializeArenas) -> DataFrame
 fn dsl_plan_key_from_ref(plan: &DslPlan, arenas: &mut SerializeArenas) -> DslPlanKey {
     let ptr = plan as *const _;
     if let Some(key) = arenas.dsl_plans_keys_table.get(&ptr) {
-        *key
-    } else {
-        let ser_plan = convert_dsl_plan_to_serializable_plan(plan, arenas);
-        let key = arenas.dsl_plans.insert(ser_plan);
-        arenas.dsl_plans_keys_table.insert(ptr, key);
-        key
+        return *key;
     }
+
+    let resolver_ptrs = match plan {
+        DslPlan::Resolver {
+            resolver,
+            resolver_schema,
+            ..
+        } => Some((
+            Arc::as_ptr(resolver_schema).cast::<()>(),
+            Arc::as_ptr(resolver),
+        )),
+        _ => None,
+    };
+    if let Some(key) = resolver_ptrs.and_then(|p| arenas.resolver_keys_table.get(&p)) {
+        let key = *key;
+        arenas.dsl_plans_keys_table.insert(ptr, key);
+        return key;
+    }
+
+    let ser_plan = convert_dsl_plan_to_serializable_plan(plan, arenas);
+    let key = arenas.dsl_plans.insert(ser_plan);
+    arenas.dsl_plans_keys_table.insert(ptr, key);
+    if let Some(p) = resolver_ptrs {
+        arenas.resolver_keys_table.insert(p, key);
+    }
+    key
 }
 
 fn dsl_plan_key(plan: &Arc<DslPlan>, arenas: &mut SerializeArenas) -> DslPlanKey {

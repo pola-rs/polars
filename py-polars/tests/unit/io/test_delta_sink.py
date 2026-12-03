@@ -13,6 +13,7 @@ import pytest
 from deltalake import DeltaTable, write_deltalake
 
 import polars as pl
+from polars._utils.various import parse_version
 from polars._utils.wrap import wrap_ldf
 from polars.exceptions import ComputeError, SchemaError
 from polars.io.delta._sink import (
@@ -25,7 +26,7 @@ from polars.io.delta._sink import (
     _relative_data_path,
     _stats_column_paths,
 )
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 pytestmark = pytest.mark.write_disk
 
@@ -86,6 +87,98 @@ def test_delta_sink_append_round_trip(tmp_path: Path) -> None:
     assert_frame_equal(_read(tmp_path, "a", "s"), pl.concat([df, df]).sort("a", "s"))
     # Readable by delta-rs, not only Polars.
     assert table.to_pyarrow_dataset().to_table().num_rows == 6
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_delta_delegated_zoned_timestamp_partition_append(
+    tmp_path: Path, lazy: bool
+) -> None:
+    import deltalake
+    from deltalake.transaction import CommitProperties
+
+    if not (1, 2) <= parse_version(deltalake.__version__) < (1, 7):
+        pytest.skip(
+            "only deltalake 1.2 to 1.6 write naive UTC timestamps and get the marker"
+        )
+
+    df = pl.DataFrame({"x": [1], "t": [datetime(2020, 1, 1, 12, tzinfo=UTC)]})
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["t"]})
+    props = CommitProperties(custom_metadata={"user-key": "kept"}, max_commit_retries=1)
+    options = {"commit_properties": props}
+    if lazy:
+        df.lazy().sink_delta(tmp_path, mode="append", delta_write_options=options)
+    else:
+        df.write_delta(tmp_path, mode="append", delta_write_options=options)
+
+    latest = next(iter(DeltaTable(tmp_path).history()))
+    assert latest["polars.partition-timestamp-zone"] == "UTC"
+    assert latest["user-key"] == "kept"
+    assert props.custom_metadata == {"user-key": "kept"}
+    assert_frame_equal(_read(tmp_path), pl.concat([df, df]))
+
+
+def test_delta_checkpoint_recovers_legacy_zoned_timestamp_partitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import deltalake
+
+    if not (1, 2) <= parse_version(deltalake.__version__) < (1, 7):
+        pytest.skip("requires a delta-rs writer that emits naive UTC timestamps")
+    pytest.importorskip("polars_delta")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "plugin")
+    df = pl.DataFrame({"x": [1], "t": [datetime(2020, 1, 1, 20, tzinfo=UTC)]})
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["t"]})
+    df.lazy().sink_delta(
+        tmp_path,
+        mode="append",
+        delta_write_options={"writer_properties": deltalake.WriterProperties()},
+    )
+    table = DeltaTable(tmp_path)
+    assert table.version() == 1
+    table.create_checkpoint()
+
+    assert_frame_equal(
+        pl.scan_delta(tmp_path, version=1).collect(), pl.concat([df, df])
+    )
+
+    # Without the contiguous original commits, the copied text cannot establish UTC.
+    (tmp_path / "_delta_log" / f"{0:020}.json").unlink()
+    with pytest.raises(
+        ComputeError, match="cannot recover checkpoint timestamp partition writer zone"
+    ):
+        pl.scan_delta(tmp_path, version=1).collect()
+
+
+@pytest.mark.skipif(
+    parse_version(deltalake.__version__) < (1, 7),
+    reason="the native sink needs deltalake >= 1.7, and the read uses its datafusion engine",
+)
+def test_delta_sink_zoned_timestamp_partition_round_trip(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {"x": [1, 2], "t": [datetime(2020, 1, 1, 12), datetime(2020, 1, 2, 12)]}
+    ).with_columns(pl.col("t").dt.replace_time_zone("Europe/Amsterdam"))
+    write_deltalake(str(tmp_path), df.head(0).to_arrow(), partition_by=["t"])
+    # Delta stores UTC instants. A zone other than UTC makes `sink_delta` delegate to
+    # delta-rs, so convert to UTC (the instants are unchanged) to use the native sink.
+    lf = df.lazy().with_columns(pl.col("t").dt.convert_time_zone("UTC"))
+    lf.sink_delta(tmp_path, mode="append")
+    assert _native_commit(tmp_path, 1)
+
+    actions = pa.table(DeltaTable(tmp_path).get_add_actions()).to_pylist()
+    values = sorted(a["partition"]["t"].isoformat() for a in actions)
+    assert values == ["2020-01-01T11:00:00+00:00", "2020-01-02T11:00:00+00:00"]
+    log = "".join(
+        p.read_text() for p in sorted((tmp_path / "_delta_log").glob("*.json"))
+    )
+    assert '"t":"2020-01-01T11:00:00.000000Z"' in log
+
+    # Delta timestamps are UTC instants: the zone of the data is not kept.
+    expected = df.get_column("t").dt.convert_time_zone("UTC")
+    result = pl.scan_delta(tmp_path).collect().sort("x")
+    assert_series_equal(result.get_column("t"), expected)
+
+    arrow = DeltaTable(tmp_path).to_pyarrow_table(engine="datafusion").sort_by("x")
+    assert_series_equal(pl.DataFrame(arrow).get_column("t"), expected)
 
 
 def test_delta_sink_append_existing_table(tmp_path: Path) -> None:
@@ -240,7 +333,7 @@ def test_delta_sink_partitioned_types(tmp_path: Path) -> None:
         (
             datetime(2026, 1, 1, 13, tzinfo=timezone(timedelta(hours=1))),
             pl.Datetime("us", "UTC"),
-            "2026-01-01 12:00:00.000000",
+            "2026-01-01T12:00:00.000000Z",
         ),
         (b"\x00\xff", pl.Binary, "\\u0000\\u00FF"),
         (None, pl.String, None),

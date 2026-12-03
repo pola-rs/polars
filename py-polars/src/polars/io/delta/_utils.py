@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +31,24 @@ def _resolve_delta_lake_uri(table_uri: str | Path, *, strict: bool = True) -> st
     )
 
     return resolved_uri
+
+
+def _native_uri_from_delta_table_uri(uri: str) -> str:
+    """Convert an escaped DeltaTable URI to a native storage path."""
+    from urllib.parse import unquote, urlsplit, urlunsplit
+
+    if uri.startswith("file://"):
+        return uri
+    parts = urlsplit(uri)
+    return urlunsplit(parts._replace(path=unquote(parts.path)))
+
+
+def _delta_cloud_root_is_ambiguous(uri: str) -> bool:
+    """Whether delta-rs may interpret a raw cloud key as an escape or URL suffix."""
+    scheme, separator, root = uri.partition("://")
+    return bool(
+        separator and scheme != "file" and re.search(r"%[0-9a-fA-F]{2}|[?#]", root)
+    )
 
 
 def _get_delta_lake_table(
@@ -247,3 +267,49 @@ def _extract_table_statistics_from_delta_add_actions(
         out.update(best_effort_column_statistics(col_name))
 
     return pl.DataFrame(out, height=height)
+
+
+_COLUMN_MAPPING_KEYS = ("delta.columnMapping.id", "delta.columnMapping.physicalName")
+
+
+def _schema_json_identity(node: Any) -> Any:
+    """The names, types and column-mapping keys of a Delta schema JSON node."""
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind == "struct":
+            return (
+                "struct",
+                [
+                    (
+                        f.get("name"),
+                        _schema_json_identity(f.get("type")),
+                        [
+                            (f.get("metadata") or {}).get(key)
+                            for key in _COLUMN_MAPPING_KEYS
+                        ],
+                    )
+                    for f in node.get("fields", [])
+                ],
+            )
+        if kind == "array":
+            return ("array", _schema_json_identity(node.get("elementType")))
+        if kind == "map":
+            return (
+                "map",
+                _schema_json_identity(node.get("keyType")),
+                _schema_json_identity(node.get("valueType")),
+            )
+    return node
+
+
+def _table_schema_json_changed(saved: str, table: DeltaTable) -> bool:
+    """
+    Whether the table's schema differs from a saved `schema().to_json()`.
+
+    Compares field names, types and column-mapping keys. Other field metadata (an
+    identity high-water mark, a comment) and nullability change without changing what
+    is read, and deltalake's own comparison of Polars schemas ignores them too.
+    """
+    return _schema_json_identity(json.loads(saved)) != _schema_json_identity(
+        json.loads(table.schema().to_json())
+    )

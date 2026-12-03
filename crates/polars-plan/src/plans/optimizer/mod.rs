@@ -111,6 +111,27 @@ pub struct ExecutionHooks {
     pub hive_join: HiveJoinFn,
 }
 
+/// A resolver can return a recursive query. The passes after the resolvers then need what the
+/// earlier ones got: the streaming engine mode, and the recursive handling of caches.
+fn refresh_recursive(
+    root: Node,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+    has_recursive: &mut bool,
+    opt_flags: &mut OptFlags,
+) {
+    if *has_recursive {
+        return;
+    }
+    let mut members = MemberCollector::new();
+    members.collect(root, ir_arena, expr_arena, false);
+    if members.has_recursive {
+        *has_recursive = true;
+        *opt_flags |= OptFlags::STREAMING;
+        *opt_flags &= !OptFlags::GPU;
+    }
+}
+
 #[recursive::recursive]
 pub fn optimize(
     mut root: Node,
@@ -158,7 +179,7 @@ pub fn optimize(
 
     // A recursive query runs on the streaming engine, and some optimizations depend on the
     // engine.
-    let has_recursive = get_or_init_members!().has_recursive;
+    let mut has_recursive = get_or_init_members!().has_recursive;
     if has_recursive {
         opt_flags |= OptFlags::STREAMING;
         opt_flags &= !OptFlags::GPU;
@@ -269,6 +290,37 @@ pub fn optimize(
         )?;
     }
 
+    // The resolvers under a join that opt in are called now, so that join ordering sees the
+    // statistics of their plans. The filters and slice are already pushed into them; the
+    // projection is not, so they are resolved with all columns, and the projection pushdown
+    // that follows prunes the resolved plan.
+    if opt_flags.join_order()
+        && get_or_init_members!().has_joins
+        && !get_or_init_members!()
+            .seen_dsl_resolvers
+            .as_ref()
+            .is_some_and(|x| x.is_empty())
+    {
+        let early = call_dsl_resolvers::resolvers_before_join_order(root, ir_arena)?;
+        if !early.is_empty() {
+            call_dsl_resolvers::call_dsl_resolvers(
+                root,
+                ir_arena,
+                expr_arena,
+                opt_flags,
+                hooks,
+                Some(&early),
+            )?;
+            refresh_recursive(
+                root,
+                ir_arena,
+                expr_arena,
+                &mut has_recursive,
+                &mut opt_flags,
+            );
+        }
+    }
+
     // Needs the filters that predicate pushdown places on the scans, and must come
     // before projection pushdown so projections follow the final join order.
     if opt_flags.join_order() && get_or_init_members!().has_preserving_join {
@@ -338,7 +390,7 @@ pub fn optimize(
     if opt_flags.contains(OptFlags::ROW_ESTIMATE) && get_or_init_members!().has_joins {
         join_build_side::set_join_build_sides(root, ir_arena, expr_arena);
         if opt_flags.streaming() {
-            join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena);
+            join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena, false);
         }
     }
 
@@ -346,18 +398,19 @@ pub fn optimize(
         cluster_with_columns::optimize(root, ir_arena, expr_arena)
     }
 
+    // A resolver's plan is only available once the resolvers are called, and the passes
+    // that follow them (late projection pushdown) must not see a plan that CSE has rewritten.
+    // So with resolvers, CSE runs after them.
+    let has_dsl_resolvers = match &get_or_init_members!().seen_dsl_resolvers {
+        Some(resolvers) => !resolvers.is_empty(),
+        // None records that equivalent resolver nodes were seen.
+        None => true,
+    };
+
     // This one should run (nearly) last as this modifies the projections
     #[cfg(feature = "cse")]
-    if comm_subexpr_elim {
-        let mut optimizer = CommonSubExprOptimizer::new(
-            opt_flags.contains(OptFlags::STREAMING) | opt_flags.contains(OptFlags::GPU),
-        );
-        let ir_node = IRNode::new_mutate(root);
-
-        root = try_with_ir_arena(ir_arena, expr_arena, |arena| {
-            let rewritten = ir_node.rewrite(&mut optimizer, arena)?;
-            Ok(rewritten.node())
-        })?;
+    if comm_subexpr_elim && !has_dsl_resolvers {
+        root = common_subexpr_elim(root, ir_arena, expr_arena, &opt_flags)?;
     }
 
     let has_windows = opt_flags.streaming()
@@ -431,7 +484,40 @@ pub fn optimize(
         hooks.apply_scan_predicate_to_scan_ir,
     )?;
 
-    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks)?;
+    call_dsl_resolvers::call_dsl_resolvers(root, ir_arena, expr_arena, opt_flags, hooks, None)?;
+
+    if has_dsl_resolvers {
+        refresh_recursive(
+            root,
+            ir_arena,
+            expr_arena,
+            &mut has_recursive,
+            &mut opt_flags,
+        );
+    }
+
+    // Resolver scans are available only now. Attach filters solely to joins
+    // containing them; existing runtime filters and cache boundaries are retained.
+    if opt_flags.contains(OptFlags::ROW_ESTIMATE)
+        && opt_flags.streaming()
+        && get_or_init_members!().has_joins
+        && has_dsl_resolvers
+    {
+        join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena, true);
+    }
+
+    // Nested field selections were opaque to the first projection pass. Resolved
+    // resolver nodes are transparent to the existing pass, including its cache
+    // coordination and schema refresh. Run after late runtime filters so their
+    // residual predicates retain every required column.
+    if has_dsl_resolvers && opt_flags.projection_pushdown() {
+        projection_pushdown(root, ir_arena, expr_arena, has_recursive, !opt_flags.gpu());
+    }
+
+    #[cfg(feature = "cse")]
+    if comm_subexpr_elim && has_dsl_resolvers {
+        root = common_subexpr_elim(root, ir_arena, expr_arena, &opt_flags)?;
+    }
 
     // Needs the final plan, with the predicates that are set while the query runs.
     if has_recursive {
@@ -462,6 +548,24 @@ pub fn optimize(
     };
 
     Ok(root)
+}
+
+#[cfg(feature = "cse")]
+fn common_subexpr_elim(
+    root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &mut Arena<AExpr>,
+    opt_flags: &OptFlags,
+) -> PolarsResult<Node> {
+    let mut optimizer = CommonSubExprOptimizer::new(
+        opt_flags.contains(OptFlags::STREAMING) | opt_flags.contains(OptFlags::GPU),
+    );
+    let ir_node = IRNode::new_mutate(root);
+
+    try_with_ir_arena(ir_arena, expr_arena, |arena| {
+        let rewritten = ir_node.rewrite(&mut optimizer, arena)?;
+        Ok(rewritten.node())
+    })
 }
 
 fn _get_or_init_members<'a>(
