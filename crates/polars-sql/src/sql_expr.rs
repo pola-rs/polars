@@ -41,12 +41,12 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::{self, Keyword};
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::context::join_idents;
 use crate::copy::with_copy_options;
 use crate::dyn_visit::visit_expressions;
-use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor};
+use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor, split_aggregate_order_by};
 use crate::group_context::{has_marked_aggregate, mark_aggregate};
 use crate::lambda::{
     check_lambda_body_expr, element_depth, lambda_element, resolve_lambda_params,
@@ -221,6 +221,35 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
                 tokens[i].token = Token::SingleQuotedString(std::mem::take(s));
             },
             _ => {},
+        }
+        // `WITH x AS [NOT] MATERIALIZED (...)` is a hint, and the parser only reads it as Postgres.
+        if is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED]) {
+            let next = tokens[i + 1..]
+                .iter()
+                .find(|t| !matches!(t.token, Token::Whitespace(_)));
+            let mut before = (0..i)
+                .rev()
+                .filter(|&j| !matches!(tokens[j].token, Token::Whitespace(_)));
+            let (b1, b2) = (before.next(), before.next());
+            // The `NOT` to drop with it, if any.
+            let hint = match (b1, b2) {
+                (Some(p), _) if is_keyword(&tokens[p].token, &[Keyword::AS]) => Some(None),
+                (Some(p), Some(q))
+                    if is_keyword(&tokens[p].token, &[Keyword::NOT])
+                        && is_keyword(&tokens[q].token, &[Keyword::AS]) =>
+                {
+                    Some(Some(p))
+                },
+                _ => None,
+            };
+            if let Some(not) = hint
+                && next.is_some_and(|t| t.token == Token::LParen)
+            {
+                for j in not.into_iter().chain([i]) {
+                    tokens[j].token = Token::Whitespace(Whitespace::Space);
+                }
+                continue;
+            }
         }
         if is_keyword(&tokens[i].token, &[Keyword::TOP]) {
             let next = tokens[i + 1..]
@@ -1393,8 +1422,23 @@ impl SQLExprVisitor<'_> {
                 let idx = adjust_one_indexed_param(self.visit_expr(index)?, true);
                 expr.list().get(idx, true)
             },
+            Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride: None,
+            } => {
+                let lower = lower_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                let upper = upper_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                list_slice_one_indexed(expr, lower, upper)
+            },
             Subscript::Slice { .. } => {
-                polars_bail!(SQLSyntax: "array slice syntax is not currently supported")
+                polars_bail!(SQLSyntax: "an array slice with a step is not supported")
             },
         })
     }
@@ -2072,6 +2116,14 @@ impl SQLExprVisitor<'_> {
         let is_window = window.is_some();
         let in_window = self.ctx.group_scope.in_window;
         self.ctx.group_scope.in_window |= is_window;
+        let stripped;
+        let (function, order_by) = match split_aggregate_order_by(function, self.ctx) {
+            Some((function, order_by)) => {
+                stripped = function;
+                (&stripped, order_by)
+            },
+            None => (function, vec![]),
+        };
         let mut visitor = SQLFunctionVisitor {
             func: function,
             ctx: self.ctx,
@@ -2080,6 +2132,8 @@ impl SQLExprVisitor<'_> {
             window,
             reads_rows: false,
             string_input: false,
+            order_by,
+            value_order: None,
         };
         let expr = visitor.visit_function();
         self.ctx.group_scope.in_window = in_window;
@@ -3545,6 +3599,41 @@ pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
 
 /// Allow an expression that represents a 1-indexed parameter to
 /// be adjusted from 1-indexed (SQL) to 0-indexed (Rust/Polars)
+/// `xs[lower:upper]`: the elements from 1-based position `lower` to `upper`, both included. A
+/// negative position counts from the end, a missing one is the start or the end.
+fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) -> Expr {
+    let int = |e: &Option<Expr>| match e {
+        None => Some(None),
+        Some(Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if *n > 0 => Some(Some(*n)),
+        _ => None,
+    };
+    if let (Some(lower), Some(upper)) = (int(&lower), int(&upper)) {
+        let offset = lower.unwrap_or(1) - 1;
+        let length = match upper {
+            Some(upper) => lit((upper - offset).max(0)),
+            None => lit(LiteralValue::untyped_null()),
+        };
+        return xs.list().slice(lit(offset), length);
+    }
+    let len = xs.clone().list().len().cast(DataType::Int64);
+    // The 0-based start, and the end that is not included.
+    let start = match lower {
+        None => lit(0i64),
+        Some(lower) => when(lower.clone().lt(lit(0)))
+            .then(len.clone() + lower.clone())
+            .otherwise(lower - lit(1))
+            .clip_min(lit(0)),
+    };
+    let end = match upper {
+        None => len,
+        Some(upper) => when(upper.clone().lt(lit(0)))
+            .then(len + upper.clone() + lit(1))
+            .otherwise(upper),
+    };
+    xs.list()
+        .slice(start.clone(), (end - start).clip_min(lit(0)))
+}
+
 pub(crate) fn adjust_one_indexed_param(idx: Expr, null_if_zero: bool) -> Expr {
     match idx {
         Expr::Literal(sc) if sc.is_null() => lit(LiteralValue::untyped_null()),

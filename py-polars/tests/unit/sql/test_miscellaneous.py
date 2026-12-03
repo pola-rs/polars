@@ -940,3 +940,21 @@ def test_show_functions() -> None:
         # a backslash escapes, as in Postgres
         res = ctx.execute(r"SHOW FUNCTIONS LIKE 'read\_csv%'", eager=True)
         assert res["name"].to_list() == ["read_csv"]
+
+
+def test_cte_materialized_hint() -> None:
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    for hint in ("MATERIALIZED", "NOT MATERIALIZED", "not   materialized"):
+        res = df.sql(
+            f"WITH x AS {hint} (SELECT a FROM self), y AS (SELECT a FROM x) SELECT * FROM y"
+        )
+        assert_frame_equal(res, df)
+
+    # Elsewhere, "materialized" is a name.
+    res = df.sql(
+        """
+        WITH materialized AS (SELECT a AS materialized FROM self)
+        SELECT materialized AS not_materialized FROM materialized
+        """
+    )
+    assert res.to_series().to_list() == [1, 2, 3]

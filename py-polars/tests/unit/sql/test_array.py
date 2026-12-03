@@ -476,3 +476,27 @@ def test_array_length_and_cardinality() -> None:
         df.sql("SELECT ARRAY_LENGTH(STRING_TO_ARRAY(s, ' '), 2) FROM self")
     with pytest.raises(SQLSyntaxError, match="expects 1-2 arguments"):
         df.sql("SELECT ARRAY_LENGTH(STRING_TO_ARRAY(s, ' '), 1, 2) FROM self")
+
+
+def test_array_slice() -> None:
+    df = pl.DataFrame(
+        {
+            "xs": [[10, 20, 30, 40], [1], [], None, [5, 6]],
+            "lo": [2, -1, 1, 1, None],
+            "hi": [-2, 1, 3, 1, 2],
+        }
+    )
+    assert_sql_matches(
+        df,
+        query="""
+        SELECT
+          xs[2:3] AS a, xs[:2] AS b, xs[2:] AS c, xs[-2:] AS d, xs[:-2] AS e,
+          xs[0:1] AS f, xs[3:2] AS g, xs[-10:2] AS h, xs[lo:hi] AS i,
+          [10, 20, 30][2:3] AS j
+        FROM self
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+    with pytest.raises(SQLSyntaxError, match="with a step is not supported"):
+        df.sql("SELECT xs[1:3:2] FROM self")

@@ -1785,3 +1785,39 @@ def test_aggregate_in_where() -> None:
         df.sql("SELECT g FROM self WHERE x > 0 AND SUM(x) > 5000 GROUP BY g")
     res = df.sql("SELECT g, x FROM self WHERE x > (SELECT AVG(x) FROM self)")
     assert res.rows() == [(1, 4000)]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_aggregate_order_by(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 1, 2, 2],
+            "a": [1, 2, 3, 5, 4],
+            "k": [3, 2, 1, 1, 2],
+            "b": [7, 7, 1, 2, 2],
+        }
+    )
+    assert_sql_matches(
+        df,
+        query="""
+        SELECT
+          g,
+          SUM(a ORDER BY k DESC) AS s,
+          MIN(a ORDER BY k) AS mn,
+          COUNT(a ORDER BY k) AS c,
+          FIRST(a ORDER BY k DESC) AS f,
+          LAST(a ORDER BY k DESC) AS l,
+          ANY_VALUE(a ORDER BY k) AS av,
+          ARG_MAX(a, b ORDER BY k DESC) AS mb,
+          ARG_MIN(a, b ORDER BY k) AS nb,
+          FIRST(a ORDER BY k) FILTER (WHERE a > 1) AS ff
+        FROM self
+        GROUP BY g
+        ORDER BY g
+        """,
+        compare_with="duckdb",
+        engines=[engine],
+    )
+    # The ORDER BY picks which of the rows tied on `b` gives the value.
+    query = "SELECT MAX_BY(a, b ORDER BY a DESC) AS m FROM self"
+    assert df.lazy().sql(query).collect(engine=engine).item() == 2
