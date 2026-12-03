@@ -19,11 +19,12 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 
-use self::build::{BuildState, PartitionBuilder};
-use self::flush::FlushState;
-use self::probe::{FusedPredicate, ProbeState, ProbeTable};
+use self::build::BuildState;
+use self::flush::EquiFlushTable;
+use self::probe::{FusedPredicate, ProbeState};
+use super::flush::FlushState;
 use super::runtime_filter::RuntimeFilters;
-use super::tuning::{BuildStats, JoinTuning};
+use super::tuning::JoinTuning;
 use super::utils::{
     JoinSampleStats, LEFT_BUILD_MARGIN, REF_KEY_RATIO, UNIQUE_BUILD_MARGIN, UNIQUE_KEY_RATIO,
 };
@@ -32,7 +33,6 @@ use super::{
     select_key_columns,
 };
 use crate::expression::StreamExpr;
-use crate::hash_shuffle::store::StoredPartition;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::in_memory_source::InMemorySourceNode;
 
@@ -125,34 +125,6 @@ impl EquiJoinParams {
         } else {
             &self.right_payload_schema
         }
-    }
-}
-
-/// One hash partition: its stored frames, build frames as input 0 and probe frames as input 1,
-/// and its table while it is in memory.
-struct JoinPartition {
-    stored: StoredPartition,
-    table: Option<ProbeTable>,
-    /// The estimated memory of its table, in bytes.
-    table_bytes: u64,
-}
-
-impl JoinPartition {
-    /// The estimated memory of its table beyond its stored build frames, in bytes.
-    fn net_table_bytes(&self) -> u64 {
-        self.table_bytes.saturating_sub(self.stored.input_size(0))
-    }
-
-    /// Starts building its table from its stored build frames.
-    fn table_builder(
-        &self,
-        table: &dyn IdxTable,
-        params: &EquiJoinParams,
-        stats: &BuildStats,
-    ) -> PartitionBuilder {
-        let schema = params.payload_schema(params.left_is_build.unwrap()).clone();
-        let keys = stats.keys_in(self.stored.num_rows(0)) as usize;
-        PartitionBuilder::new(self.stored.index(), table, schema, keys)
     }
 }
 
@@ -583,7 +555,7 @@ enum EquiJoinState {
     Sample(SampleState),
     Build(BuildState),
     Probe(ProbeState),
-    Flush(FlushState),
+    Flush(FlushState<EquiFlushTable>),
     EmitUnmatchedBuildInOrder(InMemorySourceNode),
     Done,
 }
@@ -855,7 +827,7 @@ impl ComputeNode for EquiJoinNode {
                     );
                     self.state = EquiJoinState::EmitUnmatchedBuildInOrder(src);
                 } else {
-                    let flush = FlushState::new(probe_state, &self.params, &*self.table, state)?;
+                    let flush = FlushState::new(probe_state.flush_input(), &self.params, state)?;
                     self.state = EquiJoinState::Flush(flush);
                 }
             }
