@@ -283,8 +283,15 @@ pub fn _delta_plugin_scan(
     };
     let metadata_cache = ScopedMetadataCache {
         cache: metadata_cache.0.clone(),
+        // The provider hashes by the address of a wrapper made for this call, so every plan
+        // would get a scope of its own and miss the entries of the last. The cache belongs to
+        // this resolver, whose provider does not change: leave it out.
         scope: BuildHasherDefault::<DefaultHasher>::default()
-            .hash_one(&cloud_options)
+            .hash_one(
+                cloud_options
+                    .clone()
+                    .map(|o| o.with_credential_provider(None)),
+            )
             .to_string(),
         stats: Default::default(),
     };
