@@ -79,7 +79,7 @@ def new_pl_delta_dataset(source: str | DeltaTable) -> DeltaScanResolver:
     )
 
 
-def test_delta_messages_omit_the_query_and_fragment_of_the_uri() -> None:
+def test_delta_messages_omit_the_credentials_of_the_uri() -> None:
     for uri, shown in [
         ("s3://bucket/name?sig=SECRET", "s3://bucket/name?<redacted>"),
         ("s3://bucket/name#SECRET", "s3://bucket/name#<redacted>"),
@@ -88,6 +88,19 @@ def test_delta_messages_omit_the_query_and_fragment_of_the_uri() -> None:
         ("https://host/name#frag?SECRET", "https://host/name#<redacted>"),
         ("/data/c#1/t?x", "/data/c#1/t?x"),
         ("file:///data/c#1/t", "file:///data/c#1/t"),
+        ("/data/u@c/t", "/data/u@c/t"),
+        ("s3://user:SECRET@host/name", "s3://host/name"),
+        ("s3://user:SECRET@host/name?sig=SECRET", "s3://host/name?<redacted>"),
+        ("s3://user:SECRET@host", "s3://host"),
+        ("s3://user:pa?SECRET@bucket/t", "s3://bucket/t"),
+        ("s3://AKIA:ab/SECRET%2Bef@bucket/t", "s3://bucket/t"),
+        ("s3://bucket?sig=a@b", "s3://b"),
+        ("s3://bucket/dir@x/t?a", "s3://x/t?<redacted>"),
+        # The native diagnostics drop an Azure container too.
+        (
+            "abfss://cont@acct.dfs.core.windows.net/t",
+            "abfss://acct.dfs.core.windows.net/t",
+        ),
     ]:
         assert new_pl_delta_dataset(uri)._user_table_uri() == shown
 
