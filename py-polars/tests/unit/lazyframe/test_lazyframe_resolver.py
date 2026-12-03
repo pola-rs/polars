@@ -742,6 +742,26 @@ def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
     assert set(inner.seen) == {"inner"}
 
 
+def test_lazyframe_resolver_async_query_in_a_udf_keeps_its_own_context() -> None:
+    inner = ContextResolver(pl.LazyFrame({"a": [1]}))
+    inner.seen = []
+
+    def udf(s: pl.Series) -> pl.Series:
+        asyncio.run(_collect_async_as("inner", inner))
+        return s
+
+    async def run() -> None:
+        _CALLER.set("outer")
+        await (
+            pl.LazyFrame({"a": [1]})
+            .select(pl.col("a").map_batches(udf))
+            .collect_async()
+        )
+
+    asyncio.run(run())
+    assert set(inner.seen) == {"inner"}
+
+
 def test_lazyframe_resolver_nesting() -> None:
 
     class NestedResolver(LazyFrameResolver):
