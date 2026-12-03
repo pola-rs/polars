@@ -1244,8 +1244,10 @@ fn expr_constants(
 fn equality_keeps_values_apart(col: &DataType, lit: &DataType) -> bool {
     match (col, lit) {
         // The literal is compared as the column's categories.
+        #[cfg(feature = "dtype-categorical")]
         (DataType::Categorical(..) | DataType::Enum(..), DataType::String) => true,
         // The literal widens to the column's scale; the column only gets more precision.
+        #[cfg(feature = "dtype-decimal")]
         (DataType::Decimal(_, col_scale), DataType::Decimal(_, lit_scale)) => {
             lit_scale <= col_scale
         },
