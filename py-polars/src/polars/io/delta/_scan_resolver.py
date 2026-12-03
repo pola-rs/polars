@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -242,6 +243,12 @@ class DeltaScanResolver(
     # schema and the first resolution of a version build one dataset. Not pickled.
     _pyarrow_frame: tuple[int, LazyFrame] | None = field(
         default=None, init=False, repr=False
+    )
+
+    # Serializes the first lookup of the table, so that concurrent first collections
+    # adopt one snapshot instead of the last finished lookup replacing it. Not pickled.
+    _open_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
     def _plugin_scan(self, **options: Any) -> tuple[LazyFrame | None, int] | None:
@@ -825,46 +832,14 @@ class DeltaScanResolver(
                 "path. Use the polars-delta planner to read this scan."
             )
             raise ComputeError(msg)
+        if not self._table_ready():
+            # One lookup publishes the snapshot; concurrent callers adopt it, so a
+            # slower, older lookup cannot replace a newer snapshot already in use.
+            with self._open_lock:
+                if not self._table_ready():
+                    self._open_table()
         table = self.table_.get()
-        if (
-            table is not None
-            and self.version is not None
-            and not self._table_version_pinned
-        ):
-            # Explicit time travel must not follow mutations of a caller-owned table.
-            self.table_uri()
-            table = None
-        if table is None:
-            from polars.io.delta._utils import _get_delta_lake_table
-
-            credential_provider_creds = {}
-
-            if self.credential_provider_builder and (
-                provider := self.credential_provider_builder.build_credential_provider()
-            ):
-                credential_provider_creds = (
-                    _get_credentials_from_provider_expiry_aware(provider) or {}
-                )
-
-            table = _get_delta_lake_table(
-                table_path=self.table_uri(),
-                version=self._resolved_version
-                if self._resolved_version is not None
-                else self.version,
-                storage_options=(
-                    {**(self.storage_options or {}), **credential_provider_creds}
-                    if self.storage_options is not None
-                    or self.credential_provider_builder is not None
-                    else None
-                ),
-                delta_table_options=self.delta_table_options,
-            )
-
-            # The reopen may have found another table at the URI (replaced since the
-            # version was pinned, possibly before a pickle round trip).
-            self._check_table_id(_table_id_of(table), table.version())
-            self.table_.set(table)
-            self._table_version_pinned = True
+        assert table is not None
 
         # Also checks a user-supplied DeltaTable.
         try:
@@ -889,9 +864,51 @@ class DeltaScanResolver(
             self._root_planner = "deltalake"
         return table
 
+    def _table_ready(self) -> bool:
+        table = self.table_.get()
+        # Explicit time travel must not follow mutations of a caller-owned table.
+        return table is not None and (
+            self.version is None or self._table_version_pinned
+        )
+
+    def _open_table(self) -> None:
+        if self.table_.get() is not None:
+            self.table_uri()
+        from polars.io.delta._utils import _get_delta_lake_table
+
+        credential_provider_creds = {}
+
+        if self.credential_provider_builder and (
+            provider := self.credential_provider_builder.build_credential_provider()
+        ):
+            credential_provider_creds = (
+                _get_credentials_from_provider_expiry_aware(provider) or {}
+            )
+
+        table = _get_delta_lake_table(
+            table_path=self.table_uri(),
+            version=self._resolved_version
+            if self._resolved_version is not None
+            else self.version,
+            storage_options=(
+                {**(self.storage_options or {}), **credential_provider_creds}
+                if self.storage_options is not None
+                or self.credential_provider_builder is not None
+                else None
+            ),
+            delta_table_options=self.delta_table_options,
+        )
+
+        # The reopen may have found another table at the URI (replaced since the
+        # version was pinned, possibly before a pickle round trip).
+        self._check_table_id(_table_id_of(table), table.version())
+        self.table_.set(table)
+        self._table_version_pinned = True
+
     def __getstate__(self) -> dict[str, Any]:
         self.table_uri()
         state = self.__dict__.copy()
+        state.pop("_open_lock", None)
         table = self.table_.get()
         if (
             table is not None
@@ -935,6 +952,7 @@ class DeltaScanResolver(
             ):
                 self._recover_legacy_cloud_root(uri, native_guard=native_guard)
         self._plugin_enabled = None
+        self._open_lock = threading.Lock()
 
     def _recover_legacy_cloud_root(
         self, uri: str, *, native_guard: bool | None
