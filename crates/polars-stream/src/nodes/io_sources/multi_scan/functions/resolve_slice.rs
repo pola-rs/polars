@@ -79,12 +79,8 @@ async fn resolve_negative_slice(
         });
     }
 
-    let deletion_files_provider = DeletionFilesProvider::try_new(
-        config.deletion_files.clone(),
-        config.sources.clone(),
-        execution_state,
-        io_metrics,
-    )?;
+    let deletion_files_provider =
+        DeletionFilesProvider::try_new(config, execution_state, io_metrics)?;
     let num_pipelines = config.num_pipelines();
 
     let mut initialized_readers =
