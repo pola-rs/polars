@@ -6,6 +6,7 @@ use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::prelude::{ArrowSchema, DataType};
 use polars_core::runtime::ASYNC;
+use polars_core::schema::iceberg::{IcebergColumn, IcebergColumnType};
 use polars_core::schema::{Schema, SchemaExt, SchemaRef};
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
@@ -15,7 +16,7 @@ use polars_io::predicates::ScanIOPredicate;
 use polars_io::prelude::{FileMetadata, ParquetOptions};
 use polars_io::utils::byte_source::{BufferByteSource, DynByteSource, DynByteSourceBuilder};
 use polars_parquet::read::schema::{SchemaInferenceOptions, infer_schema_with_options};
-use polars_plan::dsl::{ScanFieldSelection, ScanSource};
+use polars_plan::dsl::{ColumnMapping, ScanFieldSelection, ScanSource};
 use polars_utils::IdxSize;
 use polars_utils::aliases::{PlHashMap, PlHashSet};
 use polars_utils::mem::prefetch::get_memory_prefetch_func;
@@ -50,6 +51,8 @@ pub struct ParquetFileReader {
     scan_source: ScanSource,
     cloud_options: Option<Arc<CloudOptions>>,
     config: Arc<ParquetOptions>,
+    /// The scan's column mapping, which says what the file names its columns.
+    column_mapping: Option<Arc<ColumnMapping>>,
     /// Struct fields to read of the columns not read whole.
     field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`.
@@ -69,20 +72,98 @@ pub struct ParquetFileReader {
     init_data: Option<InitializedState>,
 }
 
-fn schema_inference_options(config: &ParquetOptions) -> SchemaInferenceOptions {
+/// The INT96 unit options of a file: the unit of the scan schema's `Datetime` columns, found by
+/// the column's name in the file.
+///
+/// A mapped table's files name columns differently from the scan schema (Delta's physical names,
+/// an Iceberg rename), so with a `column_mapping` the columns are also keyed by their field ID
+/// and by the names the mapping gives them. Delta keys by those only: its logical names don't
+/// name file columns.
+fn schema_inference_options(
+    config: &ParquetOptions,
+    column_mapping: Option<&ColumnMapping>,
+) -> SchemaInferenceOptions {
     let Some(schema) = config.schema.as_ref() else {
         return SchemaInferenceOptions::default();
     };
     let default = Arc::new(SchemaInferenceOptions::default());
 
-    SchemaInferenceOptions {
+    let mut options = SchemaInferenceOptions {
         int96_coerce_to_timeunit: default.int96_coerce_to_timeunit,
-        nested: schema
-            .iter()
-            .map(|(name, dtype)| (name.clone(), int96_options(dtype, &default)))
-            .collect(),
-        default: Some(default),
+        nested: PlHashMap::default(),
+        nested_by_id: PlHashMap::default(),
+        default: Some(default.clone()),
+    };
+    match column_mapping {
+        None => {
+            options.nested = schema
+                .iter()
+                .map(|(name, dtype)| (name.clone(), int96_options(dtype, &default)))
+                .collect();
+        },
+        Some(ColumnMapping::Delta { schema, .. }) => {
+            insert_mapped_columns(&mut options, schema.values(), &default, false)
+        },
+        Some(ColumnMapping::Iceberg { schema, .. }) => {
+            insert_mapped_columns(&mut options, schema.values(), &default, true)
+        },
     }
+    options
+}
+
+fn insert_mapped_columns<'a>(
+    options: &mut SchemaInferenceOptions,
+    columns: impl Iterator<Item = &'a IcebergColumn>,
+    default: &Arc<SchemaInferenceOptions>,
+    by_logical_name: bool,
+) {
+    for column in columns {
+        let column_options = mapped_int96_options(column, default, by_logical_name);
+        if by_logical_name {
+            options
+                .nested
+                .insert(column.name.clone(), column_options.clone());
+        }
+        for name in &column.mapped_names {
+            options.nested.insert(name.clone(), column_options.clone());
+        }
+        if let Ok(id) = i32::try_from(column.physical_id) {
+            options.nested_by_id.insert(id, column_options);
+        }
+    }
+}
+
+fn mapped_int96_options(
+    column: &IcebergColumn,
+    default: &Arc<SchemaInferenceOptions>,
+    by_logical_name: bool,
+) -> SchemaInferenceOptions {
+    let mut column = column;
+    loop {
+        match &column.type_ {
+            IcebergColumnType::List(inner) | IcebergColumnType::FixedSizeList(inner, _) => {
+                column = inner
+            },
+            _ => break,
+        }
+    }
+
+    let mut options = SchemaInferenceOptions {
+        int96_coerce_to_timeunit: default.int96_coerce_to_timeunit,
+        nested: PlHashMap::default(),
+        nested_by_id: PlHashMap::default(),
+        default: Some(default.clone()),
+    };
+    match &column.type_ {
+        IcebergColumnType::Primitive {
+            dtype: DataType::Datetime(time_unit, _),
+        } => options.int96_coerce_to_timeunit = time_unit.to_arrow(),
+        IcebergColumnType::Struct(fields) => {
+            insert_mapped_columns(&mut options, fields.values(), default, by_logical_name)
+        },
+        _ => {},
+    }
+    options
 }
 
 fn int96_options(
@@ -108,6 +189,7 @@ fn int96_options(
     SchemaInferenceOptions {
         int96_coerce_to_timeunit,
         nested,
+        nested_by_id: PlHashMap::default(),
         default: Some(default.clone()),
     }
 }
@@ -195,7 +277,7 @@ impl FileReader for ParquetFileReader {
 
         let file_schema = Arc::new(infer_schema_with_options(
             &file_metadata,
-            &schema_inference_options(&self.config),
+            &schema_inference_options(&self.config, self.column_mapping.as_deref()),
         )?);
 
         let narrowed_field_selection;
@@ -595,5 +677,86 @@ impl ParquetReadImpl {
         }
 
         self.init_morsel_distributor()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_arrow::datatypes::{ArrowDataType, TimeUnit};
+    use polars_core::prelude::TimeUnit as PlTimeUnit;
+    use polars_core::schema::iceberg::IcebergSchema;
+    use polars_parquet::parquet::metadata::SchemaDescriptor;
+    use polars_parquet::read::schema::parquet_to_arrow_schema_with_options;
+
+    use super::*;
+
+    enum Mapping {
+        None,
+        DeltaName,
+        DeltaId,
+        Iceberg,
+    }
+
+    /// The unit the INT96 column of `message` is inferred in, for a scan whose logical column
+    /// `t` is a microsecond timestamp with ID 1 and physical name `col_1`.
+    fn int96_unit(message: &str, mapping: Mapping) -> TimeUnit {
+        let dtype = DataType::Datetime(PlTimeUnit::Microseconds, None);
+        let config = ParquetOptions {
+            schema: Some(Arc::new(Schema::from_iter([("t".into(), dtype.clone())]))),
+            ..Default::default()
+        };
+        let schema = Arc::new(IcebergSchema::from_iter([(
+            1,
+            IcebergColumn {
+                name: "t".into(),
+                physical_id: 1,
+                type_: IcebergColumnType::Primitive { dtype },
+                mapped_names: vec!["col_1".into()],
+                is_delta_variant: false,
+            },
+        )]));
+        let mapping = match mapping {
+            Mapping::None => None,
+            Mapping::DeltaName => Some(ColumnMapping::Delta {
+                schema,
+                by_name: true,
+            }),
+            Mapping::DeltaId => Some(ColumnMapping::Delta {
+                schema,
+                by_name: false,
+            }),
+            Mapping::Iceberg => Some(ColumnMapping::Iceberg {
+                schema,
+                has_name_mapping: false,
+            }),
+        };
+        let options = schema_inference_options(&config, mapping.as_ref());
+        let parquet_schema = SchemaDescriptor::try_from_message(message).unwrap();
+        let fields =
+            parquet_to_arrow_schema_with_options(parquet_schema.fields(), &options, None).unwrap();
+        match fields.iter_values().next().unwrap().dtype() {
+            ArrowDataType::Timestamp(unit, _) => *unit,
+            dtype => panic!("{dtype:?}"),
+        }
+    }
+
+    #[test]
+    fn int96_unit_follows_the_file_column_not_the_logical_name() {
+        let micro = TimeUnit::Microsecond;
+        let nano = TimeUnit::Nanosecond;
+        let logical = "message m { REQUIRED INT96 t; }";
+        let physical = "message m { REQUIRED INT96 col_1; }";
+        let renamed = "message m { REQUIRED INT96 other = 1; }";
+
+        // Unmapped control: the logical name is the file's.
+        assert_eq!(int96_unit(logical, Mapping::None), micro);
+        // Delta name mode: the physical name from the table's mapping, never the logical name.
+        assert_eq!(int96_unit(physical, Mapping::DeltaName), micro);
+        assert_eq!(int96_unit(logical, Mapping::DeltaName), nano);
+        // Delta id mode: the field ID, whatever the name.
+        assert_eq!(int96_unit(renamed, Mapping::DeltaId), micro);
+        // Iceberg: a renamed column is found by its ID, and one without by its logical name.
+        assert_eq!(int96_unit(renamed, Mapping::Iceberg), micro);
+        assert_eq!(int96_unit(logical, Mapping::Iceberg), micro);
     }
 }
