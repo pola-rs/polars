@@ -324,6 +324,7 @@ impl AExpr {
                 #[cfg(feature = "dtype-decimal")]
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,
+                IRFunctionExpr::RaiseError => true,
                 #[cfg(feature = "strings")]
                 IRFunctionExpr::StringExpr(f) => match f {
                     #[cfg(feature = "temporal")]
