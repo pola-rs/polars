@@ -315,6 +315,54 @@ fn timestamp_travel_can_pass_a_later_malformed_schema() {
     assert!(planned(&store, request(2500)).is_err());
 }
 #[test]
+fn timestamp_before_the_retained_commits_selects_the_checkpoint_version() {
+    // The log was cleaned up to checkpoint 5 and commit 6.
+    let mut s = Store::default();
+    s.put(
+        "00000000000000000005.checkpoint.12345678-1234-1234-1234-123456789abc.json",
+        &[
+            protocol(),
+            metadata(),
+            json!({"checkpointMetadata":{"version":5}}),
+            add("a.parquet"),
+        ],
+    );
+    s.put(&version_name(6), &[add("b.parquet")]);
+    let at = |timestamp_ms| {
+        planned(
+            &s,
+            Request {
+                timestamp_ms: Some(timestamp_ms),
+                ..Request::default()
+            },
+        )
+        .unwrap()
+        .0
+        .resolved_version
+    };
+    assert_eq!(at(0), 5);
+    assert_eq!(at(i64::MAX / 2), 6);
+}
+#[test]
+fn a_missing_requested_version_is_named() {
+    let mut s = initial();
+    s.put(&version_name(1), &[add("b.parquet")]);
+    s.put(&version_name(2), &[add("c.parquet")]);
+    let error = planned(
+        &s,
+        Request {
+            version: Some(99),
+            ..Request::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.message().contains("version 99"),
+        "{}",
+        error.message()
+    );
+}
+#[test]
 fn request_limit_never_loses_files() {
     let mut s = initial();
     s.put("00000000000000000001.json", &[add("b.parquet")]);

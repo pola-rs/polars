@@ -1031,3 +1031,98 @@ def test_lazyframe_resolver_resolved_column_order_differs(
     out = lf.collect(engine=engine)
     assert out.columns == expected.columns
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+def test_lazyframe_resolver_shared_node_under_and_outside_join() -> None:
+    # A resolver (not CSE-equal to itself) reached both under a join and outside
+    # one must be resolved once per parent, not once for both.
+    calls = 0
+
+    class CountingResolver(JoinOrderResolver):
+        def resolve_lazyframe(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return pl.LazyFrame({"k": [1], "v": [calls]})
+
+    lf = CountingResolver(pl.LazyFrame({"k": [1], "v": [0]})).lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    out = pl.concat([lf.join(keys, on="k"), lf]).collect()
+    assert out["v"].to_list() == [1, 2]
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [pl.col("s").struct.field("a") == 1, pl.col("c") == 1],
+    ids=["struct", "plain"],
+)
+def test_lazyframe_resolver_applied_filter_not_in_projection(
+    predicate: pl.Expr,
+) -> None:
+    df = pl.DataFrame({"k": [7], "c": [1], "s": [{"a": 1}]})
+    r = InMemoryLazyFrameResolver(df.lazy(), use_filter_drop_columns_idx=True)
+    out = r.lazy().filter(predicate).select("k").collect()
+    assert out.to_dict(as_series=False) == {"k": [7]}
+
+
+def test_lazyframe_resolver_cached_resolves_are_bounded() -> None:
+    lf = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)})).lazy()
+    for i in range(100):
+        assert lf.filter(pl.col("k") == i).collect().item() == i
+    match = re.search(r"cached_resolves: (\d+)", lf.explain())
+    assert match is not None
+    assert int(match.group(1)) == 64
+
+
+def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
+    # A resolver that is CSE-equal to itself may share one result across parents,
+    # so a use outside a join does not take away its early resolution.
+    resolver = JoinOrderResolver(
+        pl.LazyFrame({"k": [1, 2], "v": [3, 4]}),
+        cse_eq=lambda a, b: a is b,
+    )
+    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = resolver.lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    q = pl.concat([lf.join(keys, on="k").select("v"), lf.select("v")])
+    # Without CSE the uses are separate nodes sharing one cache.
+    out = q.collect(optimizations=pl.QueryOptFlags(comm_subplan_elim=False))
+    assert out["v"].to_list() == [3, 3, 4]
+    calls = resolver.resolve_lazyframe.call_args_list
+    assert None in [c.kwargs["projection"] for c in calls]
+
+
+def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert() -> (
+    None
+):
+    class VersionedResolver(LazyFrameResolver):
+        def __init__(self) -> None:
+            self.version = 1
+            self.nested = False
+            self.lf: pl.LazyFrame | None = None
+
+        def schema(self) -> SchemaDict:
+            return {"a": pl.Int64}
+
+        def resolve_lazyframe(
+            self, *, existing_resolved_version_key: str | None, **kwargs: Any
+        ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+            key = str(self.version)
+            if existing_resolved_version_key == key:
+                if not self.nested:
+                    # Another collection finds a newer version meanwhile.
+                    self.nested = True
+                    self.version = 2
+                    assert self.lf is not None
+                    self.lf.collect()
+                return None, ResolvedLazyFrameProps(version_key=key)
+            return pl.LazyFrame({"a": [self.version]}), ResolvedLazyFrameProps(
+                version_key=key
+            )
+
+    resolver = VersionedResolver()
+    resolver.lf = lf = resolver.lazy()
+    assert lf.collect().item() == 1
+    # Unchanged version: this collection keeps the plan it was told to reuse.
+    assert lf.collect().item() == 1
+    assert lf.collect().item() == 2

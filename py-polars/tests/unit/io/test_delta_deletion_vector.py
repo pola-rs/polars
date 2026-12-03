@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import struct
@@ -1110,3 +1111,41 @@ def test_scan_delta_dv_falls_back_without_decoder(
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert pl.scan_delta(path).collect()["a"].to_list() == [2, 3]
+
+
+@pytest.mark.parametrize(
+    "entry", ["sink", "collect_batches", "collect_all", "collect_async", "explain"]
+)
+def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
+    entry: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+
+    async def _collect_async() -> pl.DataFrame:
+        return await lf.collect_async()
+
+    lf = pl.scan_delta(path)
+    run = {
+        "sink": lambda: lf.sink_parquet(tmp_path / "out.parquet"),
+        "collect_batches": lambda: pl.concat(lf.collect_batches()),
+        "collect_all": lambda: pl.collect_all([lf]),
+        "collect_async": lambda: asyncio.run(_collect_async()),
+        "explain": lambda: lf.explain(),
+    }[entry]
+    with pytest.warns(PerformanceWarning, match="polars-delta.*lazily") as record:
+        run()
+    # Issued on this thread, once, not queued for a later call.
+    assert len([w for w in record if "lazily" in str(w.message)]) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        from polars._utils.deferred_warnings import flush_deferred_warnings
+
+        flush_deferred_warnings()

@@ -9,6 +9,7 @@ import pytest
 from deltalake import DeltaTable
 
 import polars as pl
+from polars.io.cloud._utils import NoPickleOption
 from polars.io.delta._scan_resolver import DeltaScanResolver
 from polars.testing import assert_frame_equal
 
@@ -270,3 +271,50 @@ def test_resolver_metadata_count_completeness_and_deletions() -> None:
         _metadata_row_count(
             pl.DataFrame({"len": [7]}), 1, vectors, has_deletion_vectors=True
         )
+
+
+def test_resolver_concurrent_first_lookups_adopt_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars.io.delta._utils as delta_utils
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    original = delta_utils._get_delta_lake_table
+    calls = 0
+    inner_version: list[int] = []
+    second_opened = threading.Event()
+
+    def lookup(**kwargs: Any) -> DeltaTable:
+        nonlocal calls
+        calls += 1
+        table = original(**kwargs)
+        if calls > 1:
+            second_opened.set()
+            return table
+        # This is the older lookup: it read its snapshot, then the table was
+        # appended to and a second thread looked it up and finished first.
+        pl.DataFrame({"a": [2]}).write_delta(tmp_path, mode="append")
+        inner = threading.Thread(
+            target=lambda: inner_version.append(resolver.table().version())
+        )
+        inner.start()
+        second_opened.wait(timeout=0.2)
+        lookup.inner = inner  # type: ignore[attr-defined]
+        return table
+
+    monkeypatch.setattr(delta_utils, "_get_delta_lake_table", lookup)
+    outer_version = resolver.table().version()
+    lookup.inner.join()  # type: ignore[attr-defined]
+    assert inner_version == [outer_version] == [resolver.table().version()]

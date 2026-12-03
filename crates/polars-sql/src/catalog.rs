@@ -8,14 +8,15 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator, ColumnDef, ColumnOption, CreateTableOptions,
     DataType as SQLDataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
     FunctionArguments, HiveDistributionStyle, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, SetExpr, SqlOption, Statement, TableFactor, UnaryOperator, Value,
-    ValueWithSpan, Visitor, VisitorMut, With,
+    OrderBySort, Query, SetExpr, SqlOption, Statement, TableAlias, TableFactor, UnaryOperator,
+    Value, ValueWithSpan, Visitor, VisitorMut, With,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::dyn_visit;
+use crate::show::ShowPattern;
 use crate::sql_expr::order_by_sort_options;
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
@@ -31,6 +32,8 @@ pub struct CatalogTable {
     pub identifier: Vec<String>,
     /// The ref the name means if no table has it (`t.branch_dev`).
     pub ref_suffix: Option<CatalogRefSuffix>,
+    /// The branch a write names with `FOR VERSION AS OF`, if any.
+    pub branch: Option<String>,
 }
 
 /// A ref named by a table suffix: `<table>.branch_<name>` or `<table>.tag_<name>`.
@@ -82,12 +85,15 @@ pub enum CatalogStatement {
         /// `PURGE`: also delete the data files.
         purge: bool,
     },
-    /// `CREATE TABLE [IF NOT EXISTS] <name> (<column>, ...)`, or `... <name> AS <query>`.
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <name> (<column>, ...)`, or
+    /// `... <name> AS <query>`.
     CreateTable {
         /// The table name as the statement wrote it.
         name: String,
         /// The catalog table to create.
         table: CatalogTable,
+        /// `OR REPLACE`: an existing table is replaced.
+        or_replace: bool,
         /// `IF NOT EXISTS`.
         if_not_exists: bool,
         /// The columns; empty with a query.
@@ -122,6 +128,24 @@ pub enum CatalogStatement {
         namespace: CatalogNamespace,
         /// `IF EXISTS`.
         if_exists: bool,
+    },
+    /// `SHOW TABLES {IN|FROM} <schema> [LIKE|ILIKE '<pattern>']`: the tables of a namespace.
+    ShowTables {
+        /// The schema name as the statement wrote it.
+        name: String,
+        /// The catalog namespace to list.
+        namespace: CatalogNamespace,
+        /// The pattern the table names match.
+        pattern: Option<ShowPattern>,
+    },
+    /// `SHOW SCHEMAS [{IN|FROM} <catalog>[.<schema>]] [LIKE|ILIKE '<pattern>']`.
+    ShowSchemas {
+        /// The namespaces to list the children of: each catalog's root, or the one written.
+        parents: Vec<CatalogNamespace>,
+        /// The namespace that one-part table names resolve to, if any.
+        current: Option<CatalogNamespace>,
+        /// The pattern the namespace names match.
+        pattern: Option<ShowPattern>,
     },
     /// `INSERT INTO <name> [(<column>, ...)] <query>`, or `INSERT OVERWRITE ...`.
     Insert {
@@ -245,6 +269,22 @@ pub(crate) const CALL_PROCEDURES: &[(&str, &[&str])] = &[
             "stream_results",
             "snapshot_ids",
             "clean_expired_metadata",
+        ],
+    ),
+    (
+        "remove_orphan_files",
+        &[
+            "table",
+            "older_than",
+            "location",
+            "dry_run",
+            "max_concurrent_deletes",
+            "file_list_view",
+            "equal_schemes",
+            "equal_authorities",
+            "prefix_mismatch_mode",
+            "prefix_listing",
+            "stream_results",
         ],
     ),
     (
@@ -726,6 +766,20 @@ impl CatalogRegistry {
         self.default.as_deref()
     }
 
+    /// The attached catalogs' names, in the order they were attached.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.catalogs.iter().map(|c| c.name.as_str())
+    }
+
+    /// The default catalog's default namespace, which one-part table names resolve to.
+    pub(crate) fn current_namespace(&self) -> Option<CatalogNamespace> {
+        let catalog = &self.catalogs[self.position(self.default.as_deref()?)?];
+        Some(CatalogNamespace {
+            catalog: catalog.name.clone(),
+            namespace: catalog.default_namespace.clone()?,
+        })
+    }
+
     /// Make an attached catalog (exact name, else ignoring case) the default.
     pub(crate) fn set_default(&mut self, name: &str) -> PolarsResult<()> {
         let Some(name) = self.catalog_name(name).map(str::to_string) else {
@@ -786,6 +840,7 @@ impl CatalogRegistry {
             catalog: catalog.name.clone(),
             identifier,
             ref_suffix: self.ref_suffix(parts, rest),
+            branch: None,
         })
     }
 
@@ -1080,6 +1135,7 @@ where
             name,
             args: None,
             version,
+            alias,
             ..
         } = factor
         else {
@@ -1109,6 +1165,11 @@ where
         // A versioned read is its own relation, known by the name and the version.
         let key = with_version(parts.clone(), spec.as_ref());
         if let Some(full) = (self.resolve)(&key) {
+            if let Err(err) =
+                refuse_at_name(name).and_then(|_| refuse_at_alias(name, alias.as_ref()))
+            {
+                return ControlFlow::Break(err);
+            }
             if let Err(err) = self.record(&key, &full) {
                 return ControlFlow::Break(err);
             }
@@ -1123,6 +1184,37 @@ where
         }
         ControlFlow::Continue(())
     }
+}
+
+/// An error for an unquoted `@` in a catalog table name (`t@dev`).
+pub(crate) fn refuse_at_name(name: &ObjectName) -> PolarsResult<()> {
+    let at = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .find(|ident| ident.quote_style.is_none() && ident.value.contains('@'));
+    if let Some(ident) = at {
+        polars_bail!(
+            SQLInterface: "unquoted `@` in table name {}: for a branch, write <table> FOR VERSION AS OF '<branch>'; for a table of that name, quote it (\"{}\")",
+            name, ident.value
+        );
+    }
+    Ok(())
+}
+
+/// An error for an alias such as `@dev` without `AS` on a catalog table.
+pub(crate) fn refuse_at_alias(name: &ObjectName, alias: Option<&TableAlias>) -> PolarsResult<()> {
+    let Some(alias) = alias.filter(|alias| !alias.explicit && alias.name.quote_style.is_none())
+    else {
+        return Ok(());
+    };
+    if let Some(branch) = alias.name.value.strip_prefix('@') {
+        polars_bail!(
+            SQLInterface: "`{} {}` would name table '{}' with alias '{}': for branch '{}', write FOR VERSION AS OF '{}' (for the alias, AS \"{}\")",
+            name, alias.name, name, alias.name, branch, branch, alias.name
+        );
+    }
+    Ok(())
 }
 
 /// A table name whose parts all have `span`, so the name keeps the position it was written at.

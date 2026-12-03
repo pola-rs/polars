@@ -416,12 +416,14 @@ impl MapChunked {
         to_value: &DataType,
         options: CastOptions,
     ) -> PolarsResult<Series> {
-        let cast_key = self
-            .key_dtype()
-            .matches_schema_type(to_key)
-            .map_err(|_| {
-                polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
-            })?;
+        let cast_key = match self.key_dtype().matches_schema_type(to_key) {
+            Ok(cast_key) => cast_key,
+            // Only widenings that cannot merge keys; the rest could break key uniqueness.
+            Err(_) if self.key_dtype().is_lossless_map_key_widening(to_key) => true,
+            Err(_) => {
+                polars_bail!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
+            },
+        };
 
         let dtype = DataType::Map(Box::new(to_key.clone()), Box::new(to_value.clone()));
         dtype.ensure_valid_map_dtype()?;
@@ -1133,6 +1135,91 @@ mod test {
             .iter()
             .map(|v| v.map(str::to_owned))
             .collect()
+    }
+
+    #[test]
+    fn key_cast_allows_only_lossless_widenings() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1.5f32, 2.5, 3.0]);
+        let values = i64_values(&[Some(1), Some(2), Some(3)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2, 3], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Float32, DataType::Int64), storage)
+                .unwrap();
+        let cast = |map: &MapChunked, key: DataType| {
+            map.cast_with_options(&map_dtype(key, DataType::Int64), CastOptions::NonStrict)
+        };
+
+        let out = cast(&map, DataType::Float64).unwrap();
+        let out = out.map().unwrap();
+        assert_eq!(
+            out.keys().f64().unwrap().iter().collect::<Vec<_>>(),
+            [Some(1.5), Some(2.5), Some(3.0)]
+        );
+
+        // Narrowing, a lossy or an unrelated key cast is refused.
+        let wide = cast(&map, DataType::Float64).unwrap();
+        let wide = wide.map().unwrap();
+        for to in [DataType::Float32, DataType::Int32, DataType::String] {
+            let err = cast(wide, to).err().unwrap();
+            assert!(err.to_string().contains("cannot cast Map key"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    #[test]
+    fn integer_key_casts_to_a_wide_enough_decimal() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i32, 2]);
+        let values = i64_values(&[Some(1), Some(2)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Int32, DataType::Int64), storage)
+                .unwrap();
+        let to = |p| map_dtype(DataType::Decimal(p, 0), DataType::Int64);
+        let out = map
+            .cast_with_options(&to(12), CastOptions::NonStrict)
+            .unwrap();
+        assert_eq!(out.dtype(), &to(12));
+        let err = map
+            .cast_with_options(&to(9), CastOptions::NonStrict)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("cannot cast Map key"), "{err}");
+    }
+
+    #[test]
+    fn lossless_map_key_widenings() {
+        use DataType::*;
+        for (from, to) in [
+            (Int8, Int64),
+            (UInt8, Int16),
+            (UInt32, Int64),
+            (UInt16, UInt32),
+            (Float32, Float64),
+            (Int32, Float64),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(12, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(12, 2)),
+        ] {
+            assert!(from.is_lossless_map_key_widening(&to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            (Int64, Int32),
+            (Int32, Int32),
+            (UInt32, Int32),
+            (Int32, UInt64),
+            (Float64, Float32),
+            (Int64, Float64),
+            (UInt16, Float64),
+            (Float64, Int64),
+            (String, Binary),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(9, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(10, 1)),
+        ] {
+            assert!(!from.is_lossless_map_key_widening(&to), "{from} -> {to}");
+        }
     }
 
     #[cfg(feature = "dtype-categorical")]

@@ -242,4 +242,66 @@ mod tests {
         ]);
         assert_eq!(s.null_count_transform(), expect);
     }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
+    fn test_widened_map_key_is_cast_with_the_delta_policy() {
+        use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy};
+
+        let map = |key| DataType::Map(Box::new(key), Box::new(DataType::Int64));
+        let (incoming, target) = (map(DataType::Int32), map(DataType::Float64));
+        let build = |delta_type_widening| {
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: CastColumnsPolicy {
+                    delta_type_widening,
+                    ..CastColumnsPolicy::ERROR_ON_MISMATCH
+                },
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), &incoming, &target, "m")
+        };
+
+        build(false).expect_err("a widened key without the policy");
+        // The same decision for scans that do not use these selectors.
+        let policy = |delta_type_widening| CastColumnsPolicy {
+            delta_type_widening,
+            ..CastColumnsPolicy::ERROR_ON_MISMATCH
+        };
+        policy(false)
+            .should_cast_column("m", &target, &incoming)
+            .expect_err("a widened key without the policy");
+        assert!(
+            policy(true)
+                .should_cast_column("m", &target, &incoming)
+                .unwrap()
+        );
+        policy(true)
+            .should_cast_column("m", &incoming, &target)
+            .expect_err("a narrowed key");
+        // Lossy key casts stay refused even with the Delta policy.
+        for (from, to) in [
+            (DataType::Float64, DataType::Float32),
+            (DataType::Int64, DataType::Int32),
+        ] {
+            let (from, to) = (map(from), map(to));
+            policy(true)
+                .should_cast_column("m", &to, &from)
+                .expect_err("a narrowed key");
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: policy(true),
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), &from, &to, "m")
+            .expect_err("a narrowed key");
+        }
+        assert_eq!(
+            build(true).unwrap(),
+            ColumnTransform::Cast {
+                dtype: target.clone(),
+                options: CastOptions::NonStrict,
+                preserves_null_count: false,
+            }
+            .into_selector(ColumnSelector::Position(0))
+        );
+    }
 }

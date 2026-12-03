@@ -300,15 +300,7 @@ pub fn _delta_plugin_scan(
                 .with_ffi(|r| unsafe { (plugin.plan)(&host, r) })
                 .into_result()
                 .map_err(|e| {
-                    // What a stale hint causes: Kernel's invalid checkpoint (OTHER), a
-                    // checkpoint or commit gone (NOT_FOUND) or replaced (OBJECT_CHANGED).
-                    stale_hint_possible = request.testing_fail.is_none()
-                        && matches!(
-                            e.kind(),
-                            FfiErrorKind::OTHER
-                                | FfiErrorKind::NOT_FOUND
-                                | FfiErrorKind::OBJECT_CHANGED
-                        );
+                    stale_hint_possible = request.testing_fail.is_none() && stale_hint_error(&e);
                     let io_kind = ctx.io_error_kinds.kind_of(&e.message());
                     ffi_to_polars_err(e, PLUGIN_NAME, io_kind)
                 });
@@ -355,6 +347,27 @@ pub fn _delta_plugin_scan(
     Ok((lf.into(), version, table_id))
 }
 
+/// Whether a failed plan may be the work of a stale `_last_checkpoint` hint: a checkpoint or
+/// commit gone (NOT_FOUND) or replaced (OBJECT_CHANGED), or Kernel rejecting the checkpoint
+/// or the log segment built from it (OTHER, told by its message: the kind has no finer split).
+fn stale_hint_error(e: &FfiError) -> bool {
+    match e.kind() {
+        FfiErrorKind::NOT_FOUND | FfiErrorKind::OBJECT_CHANGED => true,
+        FfiErrorKind::OTHER => {
+            let message = e.message();
+            [
+                "Invalid Checkpoint",
+                "Invalid log segment",
+                "Invalid snapshot hint",
+            ]
+            .iter()
+            .any(|m| message.contains(m))
+                || message.contains("is missing or unavailable")
+        },
+        _ => false,
+    }
+}
+
 fn ffi_to_polars_err(
     e: FfiError,
     plugin: &str,
@@ -393,4 +406,23 @@ fn ffi_to_polars_err(
         ComputeError: "{} failed ({}): {}",
         plugin, e.kind().name(), e.message()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_checkpoint_and_log_errors_may_come_from_a_stale_hint() {
+        let error = |kind, msg: &str| stale_hint_error(&FfiError::new(kind, msg));
+        assert!(error(FfiErrorKind::NOT_FOUND, "gone"));
+        assert!(error(FfiErrorKind::OBJECT_CHANGED, "replaced"));
+        assert!(error(FfiErrorKind::OTHER, "Invalid Checkpoint: bad part"));
+        assert!(error(FfiErrorKind::OTHER, "Invalid log segment: gap"));
+        assert!(!error(
+            FfiErrorKind::OTHER,
+            "invalid Delta log: duplicate add"
+        ));
+        assert!(!error(FfiErrorKind::IO, "Invalid Checkpoint"));
+    }
 }

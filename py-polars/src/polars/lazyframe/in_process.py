@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from polars._utils.deferred_warnings import flush_deferred_warnings
 from polars._utils.wrap import wrap_df
 
 if TYPE_CHECKING:
@@ -32,11 +33,15 @@ class InProcessQuery:
         If it is ready, a materialized DataFrame is returned.
         If it is not ready it will return `None`.
         """
-        if (out := self._inner.fetch()) is not None:
-            return wrap_df(out)
-        else:
-            return None
+        try:
+            out = self._inner.fetch()
+        finally:
+            flush_deferred_warnings()
+        return None if out is None else wrap_df(out)
 
     def fetch_blocking(self) -> DataFrame:
         """Await the result synchronously."""
-        return wrap_df(self._inner.fetch_blocking())
+        try:
+            return wrap_df(self._inner.fetch_blocking())
+        finally:
+            flush_deferred_warnings()

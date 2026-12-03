@@ -8,14 +8,19 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from polars._utils.deferred_warnings import issue_deferrable_warning
 from polars._utils.logging import verbose
 from polars._utils.wrap import wrap_ldf
-from polars._warnings import issue_warning
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
-from polars.io.delta._utils import _delta_cloud_root_is_ambiguous
+from polars.io.delta._utils import (
+    _delta_cloud_root_is_ambiguous,
+    _table_schema_json_changed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from deltalake import DeltaTable
 
     from polars import LazyFrame
     from polars.io.delta._scan_resolver import DeltaScanResolver
@@ -91,7 +96,7 @@ def _choose_plugin_planner() -> tuple[bool, Callable[[], None] | None]:
         if e.name != "polars_delta":
             return False, partial(_warn_plugin_unusable, f"failed to load: {e}")
         return False, partial(
-            issue_warning,
+            issue_deferrable_warning,
             "Install polars-delta to plan Delta scans natively. Using deltalake; "
             f"set {PLANNER_ENV_VAR}=deltalake to use deltalake without this warning.",
             PerformanceWarning,
@@ -175,7 +180,7 @@ def _plugin_importable() -> bool:
 
 
 def _warn_plugin_unusable(why: str) -> None:
-    issue_warning(
+    issue_deferrable_warning(
         f"polars-delta cannot be used ({why}); upgrade polars-delta to a version "
         f"compatible with this Polars. Using deltalake; set {PLANNER_ENV_VAR}=deltalake "
         "to use deltalake without this warning.",
@@ -253,12 +258,31 @@ def plugin_scan(
         msg = "DeltaTable storage options are unavailable to the native planner"
         raise NotImplementedError(msg)
     if table is not None and dataset.version is None:
-        table_schema = table.schema().to_json()
         if dataset._plugin_table_schema is None:
-            dataset._plugin_table_schema = table_schema
-        elif dataset._plugin_table_schema != table_schema:
+            dataset._plugin_table_schema = table.schema().to_json()
+        elif _table_schema_json_changed(dataset._plugin_table_schema, table):
             msg = "DeltaTable schema changed after scan creation; create a new scan"
             raise SchemaError(msg)
+    if (
+        dataset._resolved_version is None
+        and not isinstance(dataset.version, int)
+        and (dataset.version is not None or table is None)
+    ):
+        # The first resolution of a snapshot that is not named by the caller: one
+        # lookup publishes it, and concurrent first collections adopt it instead of the
+        # last finished lookup replacing it. A caller-supplied DeltaTable (live
+        # updates) and an explicit version do not wait.
+        with dataset._open_lock:
+            return _plan_scan(dataset, plr, table, options)
+    return _plan_scan(dataset, plr, table, options)
+
+
+def _plan_scan(
+    dataset: DeltaScanResolver,
+    plr: Any,
+    table: DeltaTable | None,
+    options: dict[str, Any],
+) -> tuple[LazyFrame | None, int]:
     version: int | str | datetime | None = dataset.version
     if version is None:
         # A caller-supplied DeltaTable can advance between collections. Capture its
@@ -280,7 +304,16 @@ def plugin_scan(
         return None, version
     timestamp_ms = None
     if isinstance(version, str):
-        version = datetime.fromisoformat(version.replace("Z", "+00:00"))
+        text = version
+        version = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if version.tzinfo is None:
+            # Like deltalake: a string needs its UTC offset (a naive datetime object
+            # is UTC, but a string is not guessed at).
+            msg = (
+                f"Failed to parse datetime string {text!r}: expected an RFC 3339 "
+                "timestamp with a UTC offset, such as '2024-01-02T00:00:00Z'"
+            )
+            raise ValueError(msg)
     if isinstance(version, datetime):
         if version.tzinfo is None:
             version = version.replace(tzinfo=UTC)

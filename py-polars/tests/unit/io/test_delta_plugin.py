@@ -230,6 +230,62 @@ assert inside
     assert result.returncode == 0, result.stderr.decode()
 
 
+def test_delta_plugin_resolver_warning_hook_can_collect_another_scan(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    scans = []
+    for name in ("a", "b"):
+        pl.DataFrame({name: [1]}).write_delta(tmp_path / name)
+        scans.append(pl.scan_delta(tmp_path / name))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import deltalake
+import polars as pl
+import pyarrow
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+a, b = pickle.loads(sys.stdin.buffer.read())
+seen = []
+
+# Resolver warnings are issued on the calling thread, not on a resolver worker: on
+# CPython 3.14 a hook that collects another scan while the warnings lock is held
+# waits for a second worker that warns too.
+def hook(message, category, filename, lineno, file=None, line=None):
+    seen.append(str(message))
+    if len(seen) == 1:
+        assert b.collect_schema() == {"b": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = hook
+assert a.collect_schema() == {"a": pl.Int64}
+assert len(seen) == 2, seen
+""",
+        ],
+        input=pickle.dumps(scans),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "1",
+        },
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_delta_plugin_schema_pins_snapshot(tmp_path: Path) -> None:
     path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
     scan = pl.scan_delta(path)
@@ -1093,6 +1149,70 @@ def test_delta_plugin_mutable_table_schema_change(tmp_path: Path) -> None:
     with pytest.raises(pl.exceptions.SchemaError, match="schema changed"):
         scan.collect()
     assert_frame_equal(pl.scan_delta(table).collect(), pl.DataFrame({"b": [1]}))
+
+
+def test_delta_table_schema_json_compares_names_types_and_mapping_keys() -> None:
+    from polars.io.delta._utils import _table_schema_json_changed
+
+    def field(
+        name: str,
+        dtype: object = "long",
+        *,
+        nullable: bool = True,
+        **metadata: object,
+    ) -> dict[str, object]:
+        return {
+            "name": name,
+            "type": dtype,
+            "nullable": nullable,
+            "metadata": metadata,
+        }
+
+    def schema(*fields: dict[str, object]) -> str:
+        return json.dumps({"type": "struct", "fields": list(fields)})
+
+    class Table:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def schema(self) -> Table:
+            return self
+
+        def to_json(self) -> str:
+            return self.text
+
+    nested = {
+        "type": "array",
+        "elementType": {"type": "struct", "fields": [field("x", "integer")]},
+        "containsNull": True,
+    }
+    saved = schema(
+        field("a", **{"delta.identity.highWaterMark": 1, "delta.columnMapping.id": 1}),
+        field("n", nested),
+    )
+
+    def changed(*fields: dict[str, object]) -> bool:
+        return _table_schema_json_changed(saved, Table(schema(*fields)))  # type: ignore[arg-type]
+
+    nested_nullable = {**nested, "containsNull": False}
+    same_but = (
+        field(
+            "a",
+            nullable=False,
+            comment="c",
+            **{"delta.identity.highWaterMark": 9, "delta.columnMapping.id": 1},
+        ),
+        field("n", nested_nullable),
+    )
+    assert not changed(*same_but)
+    assert changed(
+        field("a", "integer", **{"delta.columnMapping.id": 1}), field("n", nested)
+    )
+    assert changed(field("a", **{"delta.columnMapping.id": 2}), field("n", nested))
+    assert changed(
+        field("a", **{"delta.columnMapping.id": 1}),
+        field("n", {**nested, "elementType": "long"}),
+    )
 
 
 @pytest.mark.parametrize(
@@ -2336,3 +2456,254 @@ def test_delta_plugin_lakefs_absolute_add_path(tmp_path: Path) -> None:
         assert_frame_equal(scan.collect(), expected)
     finally:
         s3.server.shutdown()
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_time_travel_before_the_only_commit_above_a_checkpoint(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "t"
+    _cleaned_log(path, trimmed=False)
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+    deltalake.write_deltalake(path, pa.table({"x": [8]}), mode="append")
+    # Only the checkpoint of 7 and commit 8 are left: 7 is the earliest to rebuild.
+    (path / "_delta_log" / f"{7:020}.json").unlink()
+
+    scan = pl.scan_delta(path, version=datetime(2000, 1, 1, tzinfo=UTC))
+    assert sorted(scan.collect()["x"].to_list()) == list(range(8))
+    assert sorted(pl.scan_delta(path).collect()["x"].to_list()) == list(range(9))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("version", ["2004-02-01", "2004-02-01T00:00:00"])
+def test_delta_plugin_refuses_naive_timestamp_strings(
+    tmp_path: Path, version: str
+) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    with pytest.raises(ValueError, match="Failed to parse datetime string"):
+        pl.scan_delta(tmp_path, version=version).collect()
+    # A naive datetime object is UTC, as before.
+    scan = pl.scan_delta(tmp_path, version=datetime.fromisoformat(version))
+    assert scan.collect().rows() == [(1,)]
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_shorter_replacement_of_a_supplied_table_is_replaced(
+    tmp_path: Path,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    path, old = tmp_path / "table", tmp_path / "old"
+    for i in range(3):
+        deltalake.write_deltalake(
+            path, pa.table({"x": [i]}), mode="append" if i else "error"
+        )
+    scan = pl.scan_delta(deltalake.DeltaTable(path))
+    path.rename(old)
+    deltalake.write_deltalake(path, pa.table({"x": [9]}))
+    with pytest.raises(pl.exceptions.ComputeError, match="replaced"):
+        scan.collect()
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_refuses_to_pickle_a_supplied_table_with_a_newer_schema(
+    tmp_path: Path,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    deltalake.write_deltalake(tmp_path, pa.table({"x": pa.array([1], pa.int32())}))
+    table = deltalake.DeltaTable(tmp_path)
+    scan = pl.scan_delta(table)
+    assert scan.collect_schema() == {"x": pl.Int32}
+    deltalake.write_deltalake(
+        tmp_path,
+        pa.table({"x": pa.array([1], pa.int64())}),
+        mode="overwrite",
+        schema_mode="overwrite",
+    )
+    table.update_incremental()
+    # The version saved would be read with the Int32 schema.
+    with pytest.raises(pl.exceptions.ComputeError, match="schema changed after"):
+        pickle.dumps(scan)
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_retries_native_planning_when_a_supplied_table_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta import _plugin
+
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    path = tmp_path / "t"
+    for i in range(4):
+        deltalake.write_deltalake(
+            path, pa.table({"x": [i]}), mode="append" if i else "error"
+        )
+    table = deltalake.DeltaTable(path)
+    scan = pl.scan_delta(table)
+    for i in range(4, 8):
+        deltalake.write_deltalake(path, pa.table({"x": [i]}), mode="append")
+    deltalake.DeltaTable(path).create_checkpoint()
+    log = path / "_delta_log"
+    for v in range(7):
+        (log / f"{v:020}.json").unlink()
+    for crc in log.glob("*.crc"):
+        crc.unlink()
+
+    native: list[bool] = []
+    plugin_scan = _plugin.plugin_scan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        try:
+            result = plugin_scan(*args, **kwargs)
+        except BaseException:
+            native.append(False)
+            raise
+        native.append(True)
+        return result
+
+    monkeypatch.setattr(_plugin, "plugin_scan", spy)
+    # Automatic planning: a native refusal falls back to deltalake.
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    # The held version 3 cannot be reopened natively: planned from the object.
+    assert sorted(scan.collect()["x"].to_list()) == [0, 1, 2, 3]
+    assert not native or native[-1] is False
+    table.update_incremental()
+    native.clear()
+    assert sorted(scan.collect()["x"].to_list()) == list(range(8))
+    assert native
+    assert native[-1] is True
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("schema_only", [False, True])
+def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schema_only: bool
+) -> None:
+    import threading
+
+    import polars._plr as plr
+    from polars.io.cloud._utils import NoPickleOption
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    original = plr._delta_plugin_scan
+    calls = 0
+    second_planned = threading.Event()
+    versions: list[int] = []
+    inner: list[threading.Thread] = []
+
+    def collect() -> None:
+        scan = resolver._plugin_scan(
+            projection=None,
+            filter_columns=None,
+            statistics_columns=None,
+            limit=None,
+            schema_only=schema_only,
+        )
+        assert scan is not None
+        versions.append(scan[1])
+
+    def plan(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        result = original(*args, **kwargs)
+        if calls > 1:
+            second_planned.set()
+            return result
+        # This is the older lookup: it read its snapshot, then the table was appended
+        # to, and a second collection started and could finish first.
+        pl.DataFrame({"a": [2]}).write_delta(tmp_path, mode="append")
+        thread = threading.Thread(target=collect)
+        inner.append(thread)
+        thread.start()
+        second_planned.wait(timeout=0.2)
+        return result
+
+    monkeypatch.setattr(plr, "_delta_plugin_scan", plan)
+    collect()
+    inner[0].join()
+    assert len(versions) == 2
+    assert versions[0] == versions[1] == resolver._resolved_version
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_supplied_table_metadata_commit_keeps_the_scan_usable(
+    tmp_path: Path,
+) -> None:
+    deltalake = pytest.importorskip("deltalake")
+
+    metadata = {f"k{i}": i for i in range(6)}
+    path = _table(
+        tmp_path / "t",
+        [_field("a", "long", **metadata), _field("b", "long", **metadata)],
+        [pl.DataFrame({"a": [1], "b": [2]})],
+    )
+    table = deltalake.DeltaTable(path)
+    scan = pl.scan_delta(table)
+    assert scan.collect_schema() == {"a": pl.Int64, "b": pl.Int64}
+    # A commit that does not touch the schema; deltalake writes the field metadata in
+    # another order each time it reads it.
+    table.alter.set_table_properties({"delta.appendOnly": "false"})
+    table.update_incremental()
+    restored = pickle.loads(pickle.dumps(scan))
+    assert restored.collect().rows() == [(1, 2)]
+    assert scan.collect().rows() == [(1, 2)]
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_delta_plugin_widened_map_key_reads_a_file_from_before(
+    tmp_path: Path, engine: Any
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    delta_type = {
+        "type": "map",
+        "keyType": "double",
+        "valueType": "string",
+        "valueContainsNull": True,
+    }
+    change = {"fromType": "float", "toType": "double", "fieldPath": "key"}
+    path = _table(
+        tmp_path / "t",
+        [_field("a", delta_type, **{"delta.typeChanges": [change]})],
+        [],
+        features=["typeWidening"],
+    )
+    # Written when the key was still a float.
+    file = path / "data.parquet"
+    dtype = pa.map_(pa.float32(), pa.string())
+    pq.write_table(pa.table({"a": pa.array([[(1.5, "k")]], type=dtype)}), file)
+    with (path / "_delta_log/00000000000000000000.json").open("a") as f:
+        f.write(
+            "\n"
+            + json.dumps(
+                {
+                    "add": {
+                        "path": file.name,
+                        "size": file.stat().st_size,
+                        "partitionValues": {},
+                        "dataChange": True,
+                    }
+                }
+            )
+        )
+    out = pl.scan_delta(path).collect(engine=engine)
+    assert out.schema == {"a": pl.Map(pl.Float64, pl.String)}
+    assert out.to_arrow()["a"].to_pylist() == [[(1.5, "k")]]

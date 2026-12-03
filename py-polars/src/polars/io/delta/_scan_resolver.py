@@ -3,14 +3,15 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
+from polars._utils.deferred_warnings import defer_warnings, issue_deferrable_warning
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
-from polars._warnings import issue_warning
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.cloud.credential_provider._providers import (
     _get_credentials_from_provider_expiry_aware,
@@ -20,6 +21,7 @@ from polars.io.delta._utils import (
     _extract_table_statistics_from_delta_add_actions,
     _native_uri_from_delta_table_uri,
     _resolve_delta_lake_uri,
+    _table_schema_json_changed,
 )
 from polars.io.parquet.functions import scan_parquet
 from polars.io.scan_options.cast_options import ScanCastOptions
@@ -231,6 +233,9 @@ class DeltaScanResolver(
     _plugin_table_schema: str | None = field(default=None, init=False, repr=False)
     # Native planning refused the table, so deltalake's refusal gets no native hint.
     _native_refused: bool = field(default=False, init=False, repr=False)
+    # The supplied table's version that native planning could not reopen: planned with
+    # deltalake until the table holds another one.
+    _expired_version: int | None = field(default=None, init=False, repr=False)
     _plugin_metadata_cache: Any = field(default=None, init=False, repr=False)
     # The supplied table's id and loaded version, with an explicit `version`.
     _supplied_table_id: str | None = field(default=None, init=False, repr=False)
@@ -239,6 +244,12 @@ class DeltaScanResolver(
     # schema and the first resolution of a version build one dataset. Not pickled.
     _pyarrow_frame: tuple[int, LazyFrame] | None = field(
         default=None, init=False, repr=False
+    )
+
+    # Serializes the first lookup of the table, so that concurrent first collections
+    # adopt one snapshot instead of the last finished lookup replacing it. Not pickled.
+    _open_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
     def _plugin_scan(self, **options: Any) -> tuple[LazyFrame | None, int] | None:
@@ -253,6 +264,11 @@ class DeltaScanResolver(
 
         if self.use_pyarrow:
             return None
+        if self._expired_version is not None:
+            table = self.table_.get()
+            if table is not None and table.version() == self._expired_version:
+                return None
+            self._expired_version = None
         if self._root_planner == "deltalake":
             if plugin_planner_required():
                 msg = "delta: this saved cloud path must be reopened with deltalake"
@@ -300,13 +316,27 @@ class DeltaScanResolver(
             self._native_refused = True
             self._plugin_enabled = False
             return None
-        except ValueError as e:
-            if plugin_planner_required() or not self._supplied_snapshot_expired(e):
+        except (ValueError, ComputeError) as e:
+            if self._supplied_table_replaced(e):
+                msg = (
+                    f"the Delta table at {self._user_table_uri()!r} is not the one this "
+                    "scan was created from: it no longer has the version the supplied "
+                    "DeltaTable holds; it was replaced. Create a new scan"
+                )
+                raise ComputeError(msg) from e
+            if (
+                not isinstance(e, ValueError)
+                or plugin_planner_required()
+                or not self._supplied_snapshot_expired(e)
+            ):
                 raise
             # The caller's DeltaTable holds its loaded snapshot, but its version's
             # log file was removed (a checkpoint replaced it): the native planner
             # reopens the log by version, so plan from the object itself instead.
-            self._plugin_enabled = False
+            # Native planning is tried again once the table holds another version.
+            table = self.table_.get()
+            assert table is not None
+            self._expired_version = table.version()
             return None
         except IncompatiblePluginError:
             if plugin_planner_required():
@@ -390,6 +420,16 @@ class DeltaScanResolver(
             self._native_table_uri()
         )
 
+    def _supplied_table_replaced(self, error: Exception) -> bool:
+        """Whether the URI holds a table without the supplied DeltaTable's version."""
+        table = self.table_.get()
+        return (
+            self.version is None
+            and table is not None
+            and "is missing or unavailable" in str(error)
+            and f"Delta version {table.version()} was requested" in str(error)
+        )
+
     def _supplied_snapshot_expired(self, error: ValueError) -> bool:
         """Whether native planning could not reopen a supplied DeltaTable's version."""
         return (
@@ -419,6 +459,11 @@ class DeltaScanResolver(
         )
 
     def _try_shared_schema(self) -> Schema | None:
+        # The Rust side calls this and `_unshared_schema` on a worker thread.
+        with defer_warnings():
+            return self._load_shared_schema()
+
+    def _load_shared_schema(self) -> Schema | None:
         if self._schema is not None:
             return self._schema
         if self.use_pyarrow:
@@ -433,6 +478,10 @@ class DeltaScanResolver(
         return self._schema
 
     def _unshared_schema(self) -> Schema:
+        with defer_warnings():
+            return self._load_unshared_schema()
+
+    def _load_unshared_schema(self) -> Schema:
         if self._schema is None:
             table = self.table()
             if self.use_pyarrow:
@@ -473,11 +522,12 @@ class DeltaScanResolver(
         if projection is not None:
             projection = list(dict.fromkeys([*projection, *filter_columns]))
         statistics_filter_columns = filter_columns or None
-        frame, version_key = self._resolve_scan(
-            existing_resolved_version_key=existing_resolved_version_key,
-            projection=projection,
-            filter_columns=statistics_filter_columns,
-        )
+        with defer_warnings():
+            frame, version_key = self._resolve_scan(
+                existing_resolved_version_key=existing_resolved_version_key,
+                projection=projection,
+                filter_columns=statistics_filter_columns,
+            )
         return frame, ResolvedLazyFrameProps(version_key=version_key)
 
     def _resolve_scan(
@@ -683,7 +733,7 @@ class DeltaScanResolver(
                 else:
                     reason = "Install or upgrade polars-delta to read Delta deletion vectors lazily"
                 if _planner() != "deltalake":
-                    issue_warning(
+                    issue_deferrable_warning(
                         f"{reason}. Loading them eagerly through "
                         "DeltaTable.deletion_vectors(); set "
                         f"{PLANNER_ENV_VAR}=deltalake to use deltalake without "
@@ -770,10 +820,21 @@ class DeltaScanResolver(
         return uri
 
     def _user_table_uri(self) -> str:
-        """The native URI spelled with the scheme the caller passed (for messages)."""
+        """The native URI spelled with the scheme the caller passed (for messages).
+
+        Without its query and fragment.
+        """
         uri = self._native_table_uri()
         if self.table_uri().startswith("lakefs://"):
             uri = "lakefs://" + uri.removeprefix("s3://")
+        # A query or fragment can hold a signed URL's token: keep it out of messages.
+        # A local path may hold `?` or `#` in a directory name.
+        scheme = uri.partition("://")[0] if "://" in uri else None
+        if scheme is None or scheme == "file":
+            return uri
+        cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
+        if cut is not None:
+            uri = f"{uri[: cut + 1]}<redacted>"
         return uri
 
     def table(self) -> DeltaTable:
@@ -784,46 +845,14 @@ class DeltaScanResolver(
                 "path. Use the polars-delta planner to read this scan."
             )
             raise ComputeError(msg)
+        if not self._table_ready():
+            # One lookup publishes the snapshot; concurrent callers adopt it, so a
+            # slower, older lookup cannot replace a newer snapshot already in use.
+            with self._open_lock:
+                if not self._table_ready():
+                    self._open_table()
         table = self.table_.get()
-        if (
-            table is not None
-            and self.version is not None
-            and not self._table_version_pinned
-        ):
-            # Explicit time travel must not follow mutations of a caller-owned table.
-            self.table_uri()
-            table = None
-        if table is None:
-            from polars.io.delta._utils import _get_delta_lake_table
-
-            credential_provider_creds = {}
-
-            if self.credential_provider_builder and (
-                provider := self.credential_provider_builder.build_credential_provider()
-            ):
-                credential_provider_creds = (
-                    _get_credentials_from_provider_expiry_aware(provider) or {}
-                )
-
-            table = _get_delta_lake_table(
-                table_path=self.table_uri(),
-                version=self._resolved_version
-                if self._resolved_version is not None
-                else self.version,
-                storage_options=(
-                    {**(self.storage_options or {}), **credential_provider_creds}
-                    if self.storage_options is not None
-                    or self.credential_provider_builder is not None
-                    else None
-                ),
-                delta_table_options=self.delta_table_options,
-            )
-
-            # The reopen may have found another table at the URI (replaced since the
-            # version was pinned, possibly before a pickle round trip).
-            self._check_table_id(_table_id_of(table), table.version())
-            self.table_.set(table)
-            self._table_version_pinned = True
+        assert table is not None
 
         # Also checks a user-supplied DeltaTable.
         try:
@@ -848,9 +877,51 @@ class DeltaScanResolver(
             self._root_planner = "deltalake"
         return table
 
+    def _table_ready(self) -> bool:
+        table = self.table_.get()
+        # Explicit time travel must not follow mutations of a caller-owned table.
+        return table is not None and (
+            self.version is None or self._table_version_pinned
+        )
+
+    def _open_table(self) -> None:
+        if self.table_.get() is not None:
+            self.table_uri()
+        from polars.io.delta._utils import _get_delta_lake_table
+
+        credential_provider_creds = {}
+
+        if self.credential_provider_builder and (
+            provider := self.credential_provider_builder.build_credential_provider()
+        ):
+            credential_provider_creds = (
+                _get_credentials_from_provider_expiry_aware(provider) or {}
+            )
+
+        table = _get_delta_lake_table(
+            table_path=self.table_uri(),
+            version=self._resolved_version
+            if self._resolved_version is not None
+            else self.version,
+            storage_options=(
+                {**(self.storage_options or {}), **credential_provider_creds}
+                if self.storage_options is not None
+                or self.credential_provider_builder is not None
+                else None
+            ),
+            delta_table_options=self.delta_table_options,
+        )
+
+        # The reopen may have found another table at the URI (replaced since the
+        # version was pinned, possibly before a pickle round trip).
+        self._check_table_id(_table_id_of(table), table.version())
+        self.table_.set(table)
+        self._table_version_pinned = True
+
     def __getstate__(self) -> dict[str, Any]:
         self.table_uri()
         state = self.__dict__.copy()
+        state.pop("_open_lock", None)
         table = self.table_.get()
         if (
             table is not None
@@ -860,12 +931,22 @@ class DeltaScanResolver(
             # The caller's loaded object is dropped from the state: save the version
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
+            if self._plugin_table_schema is not None:
+                changed = _table_schema_json_changed(self._plugin_table_schema, table)
+            else:
+                expected = self._table_schema if self.use_pyarrow else self._schema
+                changed = expected is not None and Schema(table.schema()) != expected
+            if changed:
+                # The version saved would be read with the older schema.
+                msg = "DeltaTable schema changed after scan creation; create a new scan"
+                raise SchemaError(msg)
             state["_resolved_version"] = table.version()
             state["_resolved_table_id"] = _table_id_of(table)
         state["_plugin_metadata_cache"] = None
         state["_pyarrow_frame"] = None
         state["_plugin_enabled"] = None
         state["_native_refused"] = False
+        state["_expired_version"] = None
         state["_root_planner"] = self._root_planner
         return state
 
@@ -884,6 +965,7 @@ class DeltaScanResolver(
             ):
                 self._recover_legacy_cloud_root(uri, native_guard=native_guard)
         self._plugin_enabled = None
+        self._open_lock = threading.Lock()
 
     def _recover_legacy_cloud_root(
         self, uri: str, *, native_guard: bool | None

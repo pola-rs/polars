@@ -174,7 +174,7 @@ pub(super) fn build_scan(
     let table_statistics = if header.statistics {
         let len = files
             .column("record_count")?
-            .cast(&DataType::UInt32)?
+            .cast(&IDX_DTYPE)?
             .with_name("len".into());
         let mut columns = vec![len];
         if let Ok(stats) = files.column("stats") {
