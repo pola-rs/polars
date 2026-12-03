@@ -2768,6 +2768,9 @@ def test_scan_delta_credential_provider_may_open_its_own_table(
 
     from polars.io.delta import _scan_resolver
 
+    # The deltalake route opens the table under the lock; the native planner would
+    # pass the mocked builder's attributes to Rust.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     write_deltalake(tmp_path, pa.table({"a": [1]}))
     builder = Mock()
     builder.build_credential_provider.return_value = object()
