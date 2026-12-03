@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -273,10 +274,93 @@ struct HostStorage {
     checkpoint_spool: OnceCell<Arc<CheckpointSpool>>,
 }
 
-struct ResolvedLocation {
+/// Where a URL is read. A local path is read with `std::fs` on threads of their own, not through
+/// object_store's `LocalFileSystem`, whose reads wait for a worker of the blocking pool: the
+/// schema callback this runs under holds one, and with `POLARS_MAX_BLOCKING_THREAD_COUNT=1` there
+/// is no other. (A local path also stays as written, e.g. `//server/share` of a Windows network
+/// share, which object store keys cannot name.)
+enum ResolvedLocation {
+    Local(PathBuf),
+    Remote(RemoteLocation),
+}
+
+struct RemoteLocation {
     store: PolarsObjectStore,
     path: object_store::path::Path,
-    is_local: bool,
+}
+
+/// Threads of the pool for Delta file I/O, started with its first job. Independent of the Polars
+/// blocking pool, which the schema callback may have taken entirely.
+const IO_THREADS: usize = 8;
+
+/// The least a streamed checkpoint is written in per job.
+const STAGE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
+
+type IoJob = Box<dyn FnOnce() + Send>;
+
+fn io_pool() -> &'static std::sync::mpsc::Sender<IoJob> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<IoJob>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IoJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..IO_THREADS {
+            let rx = rx.clone();
+            // A thread that cannot start leaves the others to serve the queue; with none,
+            // `on_own_thread` fails when no job is taken.
+            let _ = std::thread::Builder::new()
+                .name(format!("polars-delta-io-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        tx
+    })
+}
+
+/// Runs `f` on the pool for Delta file I/O and waits for it, for file I/O that must not wait for
+/// a worker of the blocking pool (see [`ResolvedLocation`]). Jobs must not wait for other jobs.
+async fn on_own_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let job: IoJob = Box::new(move || {
+        // A panic drops `tx` and fails the wait, and does not end the pool thread.
+        if let Ok(value) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
+            let _ = tx.send(value);
+        }
+    });
+    io_pool()
+        .send(job)
+        .map_err(|_| std::io::Error::other("Delta file I/O pool is gone"))?;
+    rx.await
+        .map_err(|_| std::io::Error::other("Delta file I/O job panicked or found no thread"))
+}
+
+fn local_io_error(e: std::io::Error, path: &Path) -> PolarsError {
+    PolarsError::IO {
+        msg: Some(format!("{e}: {}", path.display()).into()),
+        error: Arc::new(e),
+    }
+}
+
+fn thread_error(e: std::io::Error) -> PolarsError {
+    PolarsError::IO {
+        msg: None,
+        error: Arc::new(e),
+    }
+}
+
+fn store_error(e: object_store::Error) -> PolarsError {
+    PolarsError::IO {
+        msg: Some(e.to_string().into()),
+        error: Arc::new(std::io::Error::other(e)),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -333,7 +417,7 @@ struct CheckpointRead {
 
 enum CheckpointSource {
     File(CheckpointFile),
-    Ranges(ResolvedLocation, Generation),
+    Ranges(RemoteLocation, Generation),
 }
 
 #[derive(Clone)]
@@ -380,27 +464,20 @@ impl HostStorage {
 
     async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
         let url = PlRefPath::new(url);
-        let is_local = matches!(
+        if matches!(
             url.scheme(),
             None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-        );
+        ) {
+            return local_path(url).map(ResolvedLocation::Local);
+        }
         let (CloudLocation { prefix, .. }, store) =
             build_object_store(url, self.cloud_options.as_ref(), false).await?;
 
-        // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
-        // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
-        // are: `a//b` is another key than `a/b`.
-        let path = if is_local {
-            object_path_from_str(&resolve_local_path(&prefix)?)?
-        } else {
-            object_path_from_str(&prefix)?
-        };
-
-        Ok(ResolvedLocation {
+        // Object keys are kept as they are: `a//b` is another key than `a/b`.
+        Ok(ResolvedLocation::Remote(RemoteLocation {
             store,
-            path,
-            is_local,
-        })
+            path: object_path_from_str(&prefix)?,
+        }))
     }
 
     async fn open_checkpoint(&self, url: &str) -> Result<CheckpointRead, FfiError> {
@@ -408,12 +485,15 @@ impl HostStorage {
             .resolve(url)
             .await
             .map_err(|e| self.io_error_kinds.to_ffi_err(e))?;
-        if loc.is_local {
-            return self
-                .open_checkpoint_file(&loc, None)
-                .await
-                .map_err(|e| self.io_error_kinds.to_ffi_err(e));
-        }
+        let loc = match loc {
+            ResolvedLocation::Local(path) => {
+                return self
+                    .open_local_checkpoint(&path)
+                    .await
+                    .map_err(|e| self.io_error_kinds.to_ffi_err(e));
+            },
+            ResolvedLocation::Remote(loc) => loc,
+        };
 
         let listed = self.listed.lock().unwrap().get(url).cloned();
         if let Some((generation, size)) = listed {
@@ -442,27 +522,57 @@ impl HostStorage {
         })
     }
 
+    async fn open_local_checkpoint(&self, path: &Path) -> PolarsResult<CheckpointRead> {
+        let slot = self.local_file_slots.try_acquire().ok();
+        let keep_open = slot.is_some();
+        // Acquire before opening so concurrent spill reads do not accumulate open files.
+        let stage_lock = if keep_open {
+            None
+        } else {
+            Some(self.stage_lock.clone().lock_owned().await)
+        };
+        let owned = path.to_owned();
+        let (file, size) = on_own_thread(move || {
+            let file = std::fs::File::open(&owned).map_err(|e| local_io_error(e, &owned))?;
+            let size = file
+                .metadata()
+                .map_err(|e| local_io_error(e, &owned))?
+                .len();
+            Ok::<_, PolarsError>((file, size))
+        })
+        .await
+        .map_err(thread_error)??;
+        let source = if keep_open {
+            CheckpointSource::File(CheckpointFile::Local(Arc::new(file)))
+        } else {
+            let spool = self
+                .checkpoint_spool
+                .get_or_try_init(CheckpointSpool::new)
+                .await
+                .map_err(store_error)?;
+            let offset = spool
+                .stage_file(file, size, stage_lock)
+                .await
+                .map_err(store_error)?;
+            CheckpointSource::File(CheckpointFile::Staged(spool.clone(), offset))
+        };
+        if let Some(slot) = slot {
+            // The file lives in the checkpoint map for this entire storage handle.
+            slot.forget();
+        }
+        Ok(CheckpointRead { size, source })
+    }
+
     async fn open_checkpoint_file(
         &self,
-        loc: &ResolvedLocation,
+        loc: &RemoteLocation,
         expected_size: Option<u64>,
     ) -> PolarsResult<CheckpointRead> {
-        let slot = if loc.is_local {
-            self.local_file_slots.try_acquire().ok()
-        } else {
-            None
-        };
-        let keep_open = slot.is_some();
         let path = &loc.path;
-        let read = loc
-            .store
+        loc.store
             .exec_with_rebuild_retry_on_err(path, |s| async move {
                 // Acquire before GET so concurrent spill reads do not accumulate open files.
-                let stage_lock = if keep_open {
-                    None
-                } else {
-                    Some(self.stage_lock.clone().lock_owned().await)
-                };
+                let stage_lock = self.stage_lock.clone().lock_owned().await;
                 let result = s.get(path).await?;
                 let size = result.meta.size;
                 if expected_size.is_some_and(|expected| size != expected) {
@@ -471,32 +581,15 @@ impl HostStorage {
                         source: "object size differs between HEAD and GET".into(),
                     });
                 }
-                let source = match result.payload {
-                    GetResultPayload::File(file, _) if keep_open => {
-                        CheckpointSource::File(CheckpointFile::Local(Arc::new(file)))
-                    },
-                    _ => {
-                        let spool = self
-                            .checkpoint_spool
-                            .get_or_try_init(CheckpointSpool::new)
-                            .await?;
-                        let offset = spool.stage(result, stage_lock).await?;
-                        CheckpointSource::File(CheckpointFile::Staged(spool.clone(), offset))
-                    },
-                };
+                let spool = self
+                    .checkpoint_spool
+                    .get_or_try_init(CheckpointSpool::new)
+                    .await?;
+                let offset = spool.stage(result, Some(stage_lock)).await?;
+                let source = CheckpointSource::File(CheckpointFile::Staged(spool.clone(), offset));
                 Ok(CheckpointRead { size, source })
             })
-            .await?;
-        if let Some(slot) = slot
-            && matches!(
-                read.source,
-                CheckpointSource::File(CheckpointFile::Local(_))
-            )
-        {
-            // The file lives in the checkpoint map for this entire storage handle.
-            slot.forget();
-        }
-        Ok(read)
+            .await
     }
 }
 
@@ -516,8 +609,7 @@ fn spool_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> ob
 
 impl CheckpointSpool {
     async fn new() -> object_store::Result<Arc<Self>> {
-        let file = ASYNC
-            .spawn_blocking(|| tempfile::tempfile_in(&*POLARS_TEMP_DIR_BASE_PATH))
+        let file = on_own_thread(|| tempfile::tempfile_in(&*POLARS_TEMP_DIR_BASE_PATH))
             .await
             .map_err(spool_error)?
             .map_err(spool_error)?;
@@ -535,11 +627,54 @@ impl CheckpointSpool {
         std::io::copy(source, &mut file)
     }
 
+    fn write_chunks_at(&self, offset: u64, chunks: &[Bytes]) -> std::io::Result<()> {
+        let _cursor = self.cursor.lock().unwrap();
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(offset))?;
+        chunks.iter().try_for_each(|chunk| file.write_all(chunk))
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> PolarsResult<Bytes> {
         // Windows positional reads move the file cursor.
         #[cfg(windows)]
         let _cursor = self.cursor.lock().unwrap();
         read_buffered(&self.file, offset, len).map(Bytes::from_owner)
+    }
+
+    /// Reserves a disjoint interval of `size` bytes, even if copying is cancelled while a
+    /// blocking write runs.
+    fn reserve(&self, size: u64) -> object_store::Result<u64> {
+        self.end
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |end| {
+                end.checked_add(size)
+            })
+            .map_err(|_| spool_error("checkpoint spool size overflow"))
+    }
+
+    /// Copies `size` bytes of a local file in.
+    async fn stage_file(
+        self: &Arc<Self>,
+        file: std::fs::File,
+        size: u64,
+        stage_lock: Option<OwnedMutexGuard<()>>,
+    ) -> object_store::Result<u64> {
+        let offset = self.reserve(size)?;
+        let spool = self.clone();
+        let written = on_own_thread(move || {
+            // Keep the slot until the input file closes, even if the future is dropped.
+            let _stage_lock = stage_lock;
+            let mut source = file.take(size);
+            spool.copy_at(offset, &mut source)
+        })
+        .await
+        .map_err(spool_error)?
+        .map_err(spool_error)?;
+        if written != size {
+            return Err(spool_error(
+                "checkpoint response length did not match its size",
+            ));
+        }
+        Ok(offset)
     }
 
     async fn stage(
@@ -548,49 +683,45 @@ impl CheckpointSpool {
         stage_lock: Option<OwnedMutexGuard<()>>,
     ) -> object_store::Result<u64> {
         let size = result.meta.size;
-        // Reserve a disjoint interval even if copying is cancelled while a blocking write runs.
-        let offset = self
-            .end
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |end| {
-                end.checked_add(size)
-            })
-            .map_err(|_| spool_error("checkpoint spool size overflow"))?;
-        let written = match result.payload {
-            GetResultPayload::File(file, _) => {
+        if matches!(result.payload, GetResultPayload::File(..)) {
+            let GetResultPayload::File(file, _) = result.payload else {
+                unreachable!()
+            };
+            return self.stage_file(file, size, stage_lock).await;
+        }
+        let offset = self.reserve(size)?;
+        let _stage_lock = stage_lock;
+        let mut stream = result.into_stream();
+        let mut written = 0;
+        // Chunks are written in groups of at least `STAGE_WRITE_BYTES`: one job per group.
+        let mut pending: Vec<Bytes> = Vec::new();
+        let mut pending_len = 0u64;
+        loop {
+            let chunk = stream.try_next().await?;
+            let last = chunk.is_none();
+            if let Some(chunk) = chunk {
+                let len = chunk.len() as u64;
+                if len > size - written - pending_len {
+                    return Err(spool_error("checkpoint response exceeded its size"));
+                }
+                pending_len += len;
+                pending.push(chunk);
+            }
+            if pending_len >= STAGE_WRITE_BYTES || (last && !pending.is_empty()) {
+                let group = std::mem::take(&mut pending);
                 let spool = self.clone();
-                ASYNC
-                    .spawn_blocking(move || {
-                        // Keep the slot until the input file closes, even if the future is dropped.
-                        let _stage_lock = stage_lock;
-                        let mut source = file.take(size);
-                        spool.copy_at(offset, &mut source)
-                    })
+                let at = offset + written;
+                on_own_thread(move || spool.write_chunks_at(at, &group))
                     .await
                     .map_err(spool_error)?
-                    .map_err(spool_error)?
-            },
-            _ => {
-                let _stage_lock = stage_lock;
-                let mut stream = result.into_stream();
-                let mut written = 0;
-                while let Some(chunk) = stream.try_next().await? {
-                    let len = chunk.len() as u64;
-                    if len > size - written {
-                        return Err(spool_error("checkpoint response exceeded its size"));
-                    }
-                    let spool = self.clone();
-                    ASYNC
-                        .spawn_blocking(move || {
-                            spool.copy_at(offset + written, &mut chunk.as_ref())
-                        })
-                        .await
-                        .map_err(spool_error)?
-                        .map_err(spool_error)?;
-                    written += len;
-                }
-                written
-            },
-        };
+                    .map_err(spool_error)?;
+                written += pending_len;
+                pending_len = 0;
+            }
+            if last {
+                break;
+            }
+        }
         if written != size {
             return Err(spool_error(
                 "checkpoint response length did not match its size",
@@ -602,6 +733,53 @@ impl CheckpointSpool {
 
 async fn fetch_bytes(
     loc: &ResolvedLocation,
+    generation: Option<&Generation>,
+    range: Option<Range<u64>>,
+) -> PolarsResult<Bytes> {
+    match loc {
+        ResolvedLocation::Local(path) => {
+            let path = path.clone();
+            on_own_thread(move || read_local(&path, range))
+                .await
+                .map_err(thread_error)?
+        },
+        ResolvedLocation::Remote(loc) => fetch_bytes_remote(loc, generation, range).await,
+    }
+}
+
+fn read_local(path: &Path, range: Option<Range<u64>>) -> PolarsResult<Bytes> {
+    let file = std::fs::File::open(path).map_err(|e| local_io_error(e, path))?;
+    match range {
+        None => {
+            let mut bytes = Vec::new();
+            (&file)
+                .read_to_end(&mut bytes)
+                .map_err(|e| local_io_error(e, path))?;
+            Ok(Bytes::from(bytes))
+        },
+        Some(range) => {
+            // A range past the end reads what is there (and the caller finds it short), instead
+            // of allocating the range's length.
+            let file_len = file.metadata().map_err(|e| local_io_error(e, path))?.len();
+            let end = range.end.min(file_len);
+            let start = range.start.min(end);
+            let len = usize::try_from(end - start).map_err(|e| polars_err!(ComputeError: "{e}"))?;
+            let range = start..end;
+            read_buffered(&file, range.start, len)
+                .map(Bytes::from_owner)
+                .map_err(|e| match e {
+                    PolarsError::IO { error, .. } => PolarsError::IO {
+                        msg: Some(format!("{error}: {}", path.display()).into()),
+                        error,
+                    },
+                    e => e,
+                })
+        },
+    }
+}
+
+async fn fetch_bytes_remote(
+    loc: &RemoteLocation,
     generation: Option<&Generation>,
     range: Option<Range<u64>>,
 ) -> PolarsResult<Bytes> {
@@ -658,6 +836,12 @@ fn read_error(io_error_kinds: &IoErrorKinds, error: PolarsError, pinned: bool) -
     io_error_kinds.to_ffi_err(error)
 }
 
+/// The file system path of a local URL.
+fn local_path(url: PlRefPath) -> PolarsResult<PathBuf> {
+    let CloudLocation { prefix, .. } = CloudLocation::new(url, false)?;
+    resolve_local_path(&prefix).map(PathBuf::from)
+}
+
 /// `path` with its `..` segments applied as the filesystem applies them. On Unix, `link/..` is
 /// the parent of the symlink's target rather than the directory holding `link`, so a path with
 /// `..` is resolved by the filesystem. A path that does not resolve (e.g. a missing file) is an
@@ -679,15 +863,29 @@ fn resolve_local_path(path: &str) -> PolarsResult<String> {
 }
 
 /// `path` without `.` and empty segments, and with `..` segments applied lexically, as Windows
-/// applies them.
+/// applies them. A leading `//server/share` (a Windows network share) is kept: `..` does not
+/// leave the share, and its server is not an empty segment to drop. Nor does `..` leave a drive.
 fn normalize_local_path(path: &str) -> String {
+    let unc = path.starts_with("//") && !path.starts_with("///");
+    // `..` does not leave a share or a drive.
+    let drive = matches!(path.as_bytes(), [d, b':', rest @ ..]
+        if d.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/')));
+    let floor = if unc {
+        2
+    } else if drive {
+        1
+    } else {
+        0
+    };
     let mut segments: Vec<&str> = Vec::new();
 
     for segment in path.split('/') {
         match segment {
             "" | "." => {},
             ".." => {
-                segments.pop();
+                if segments.len() > floor {
+                    segments.pop();
+                }
             },
             segment => segments.push(segment),
         }
@@ -695,7 +893,9 @@ fn normalize_local_path(path: &str) -> String {
 
     let mut out = segments.join("/");
 
-    if path.starts_with('/') {
+    if unc {
+        out.insert_str(0, "//");
+    } else if path.starts_with('/') {
         out.insert(0, '/');
     }
 
@@ -874,14 +1074,13 @@ unsafe extern "C" fn storage_get_range(
                 match source {
                     Some(CheckpointSource::File(file)) => {
                         let file = file.clone();
-                        ASYNC
-                            .spawn_blocking(move || file.read_at(start, len))
+                        on_own_thread(move || file.read_at(start, len))
                             .await
                             .map_err(|e| FfiError::new(FfiErrorKind::OTHER, e.to_string()))?
                             .map_err(|e| storage.io_error_kinds.to_ffi_err(e))
                     },
                     Some(CheckpointSource::Ranges(loc, generation)) => {
-                        fetch_bytes(loc, Some(generation), Some(range.clone()))
+                        fetch_bytes_remote(loc, Some(generation), Some(range.clone()))
                             .await
                             .map_err(|e| read_error(&storage.io_error_kinds, e, true))
                     },
@@ -927,64 +1126,85 @@ unsafe extern "C" fn storage_list(
             let start_after = start_after?;
             let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
             let loc = storage.resolve(&prefix).await.map_err(to_ffi_err)?;
-            let path = &loc.path;
-            // Every key of the table's log from `start_after` on, which a store lists from an
-            // offset in one request. A local directory walk is no cheaper with one. Offset listings
-            // are recursive, so entries below `_sidecars/` and `_commits/` are dropped.
-            let listing = match &start_after {
-                Some(start) if !loc.is_local => {
-                    let offset = prefix_offset(&loc.path, &prefix, start);
-                    loc.store
-                        .exec_with_rebuild_retry_on_err(path, |s| {
-                            let offset = offset.clone();
-                            async move {
-                                s.list_with_offset(Some(path), &offset)
-                                    .try_filter(|m| {
-                                        std::future::ready(
-                                            m.location
-                                                .prefix_match(path)
-                                                .is_some_and(|mut parts| parts.nth(1).is_none()),
-                                        )
-                                    })
-                                    .try_collect::<Vec<_>>()
-                                    .await
-                            }
-                        })
+            let listing = match &loc {
+                ResolvedLocation::Local(dir) => {
+                    let dir = dir.clone();
+                    on_own_thread(move || list_local(&dir))
                         .await
+                        .map_err(|e| to_ffi_err(thread_error(e)))?
                         .map_err(to_ffi_err)?
                 },
-                _ => {
-                    loc.store
-                        .exec_with_rebuild_retry_on_err(path, |s| async move {
-                            s.list_with_delimiter(Some(path)).await
+                ResolvedLocation::Remote(loc) => {
+                    let path = &loc.path;
+                    // Every key of the table's log from `start_after` on, which a store lists
+                    // from an offset in one request. Offset listings are recursive, so entries
+                    // below `_sidecars/` and `_commits/` are dropped.
+                    let objects = match &start_after {
+                        Some(start) => {
+                            let offset = prefix_offset(path, &prefix, start);
+                            loc.store
+                                .exec_with_rebuild_retry_on_err(path, |s| {
+                                    let offset = offset.clone();
+                                    async move {
+                                        s.list_with_offset(Some(path), &offset)
+                                            .try_filter(|m| {
+                                                std::future::ready(
+                                                    m.location.prefix_match(path).is_some_and(
+                                                        |mut parts| parts.nth(1).is_none(),
+                                                    ),
+                                                )
+                                            })
+                                            .try_collect::<Vec<_>>()
+                                            .await
+                                    }
+                                })
+                                .await
+                                .map_err(to_ffi_err)?
+                        },
+                        None => {
+                            loc.store
+                                .exec_with_rebuild_retry_on_err(path, |s| async move {
+                                    s.list_with_delimiter(Some(path)).await
+                                })
+                                .await
+                                .map_err(to_ffi_err)?
+                                .objects
+                        },
+                    };
+                    objects
+                        .into_iter()
+                        .filter_map(|object| {
+                            // Prefix lists only direct children.
+                            let name = object.location.as_ref().rsplit('/').next()?.to_owned();
+                            let generation =
+                                is_cacheable(&format!("{}/{name}", prefix.trim_end_matches('/')))
+                                    .then(|| Generation::from_meta(&object))
+                                    .flatten();
+                            Some(Listed {
+                                name,
+                                size: object.size,
+                                modified_ms: object.last_modified.timestamp_millis(),
+                                generation,
+                            })
                         })
-                        .await
-                        .map_err(to_ffi_err)?
-                        .objects
+                        .collect()
                 },
             };
             let mut objects = Vec::with_capacity(listing.len());
             let mut identities = Vec::with_capacity(listing.len());
             for object in listing {
-                // Prefix lists only direct children; keep the caller's URL authority/path form.
-                let Some(name) = object.location.as_ref().rsplit('/').next() else {
-                    continue;
-                };
-                let url = format!("{}/{name}", prefix.trim_end_matches('/'));
+                // Keep the caller's URL authority/path form.
+                let url = format!("{}/{}", prefix.trim_end_matches('/'), object.name);
                 if start_after.as_ref().is_some_and(|start| url <= *start) {
                     continue;
                 }
-                let modified = object.last_modified.timestamp_millis();
-                if !loc.is_local
-                    && is_cacheable(&url)
-                    && let Some(generation) = Generation::from_meta(&object)
-                {
+                if let Some(generation) = object.generation {
                     identities.push((url.clone(), (generation, object.size)));
                 }
                 objects.push(ObjectMeta {
                     url: FfiBuf::from_string(url),
                     size: object.size,
-                    modified_ms: Some(modified).into(),
+                    modified_ms: Some(object.modified_ms).into(),
                 });
             }
             storage.listed.lock().unwrap().extend(identities);
@@ -992,6 +1212,55 @@ unsafe extern "C" fn storage_list(
             Ok(FfiVec::from_vec(objects))
         })
     })
+}
+
+struct Listed {
+    name: String,
+    size: u64,
+    modified_ms: i64,
+    /// Of a cacheable remote object.
+    generation: Option<Generation>,
+}
+
+/// The files directly in `dir`; none if it does not exist, as a store lists a missing prefix.
+fn list_local(dir: &Path) -> PolarsResult<Vec<Listed>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(local_io_error(e, dir)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| local_io_error(e, dir))?;
+        let path = entry.path();
+        // Follows symlinks; an entry removed meanwhile is not listed.
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(local_io_error(e, &path)),
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified_ms = match meta
+            .modified()
+            .map_err(|e| local_io_error(e, &path))?
+            .duration_since(std::time::UNIX_EPOCH)
+        {
+            Ok(d) => d.as_millis() as i64,
+            Err(e) => -(e.duration().as_millis() as i64),
+        };
+        out.push(Listed {
+            name,
+            size: meta.len(),
+            modified_ms,
+            generation: None,
+        });
+    }
+    Ok(out)
 }
 
 /// The object-store key `start` (a URL in the caller's form, under `prefix`) names, for an
@@ -1013,6 +1282,31 @@ mod tests {
     use polars_io::cloud::ObjectStoreErrorContext;
 
     use super::*;
+
+    #[test]
+    fn local_paths_keep_a_network_share_server() {
+        // An object-store key cannot name `//server/share`; a local path is read as written.
+        assert_eq!(
+            normalize_local_path("//server/share/./t//_delta_log/../x"),
+            "//server/share/t/x"
+        );
+        assert_eq!(
+            normalize_local_path("//server/share/../../x"),
+            "//server/share/x"
+        );
+        assert_eq!(normalize_local_path("C:/../x"), "C:/x");
+        assert_eq!(normalize_local_path("c:/a/../../x/./y"), "c:/x/y");
+        assert_eq!(normalize_local_path("/a//b/./c"), "/a/b/c");
+        assert_eq!(normalize_local_path("/../x"), "/x");
+        assert_eq!(normalize_local_path("///a/b"), "/a/b");
+        for url in [
+            "//server/share/t/_delta_log",
+            "file:////server/share/t/_delta_log",
+        ] {
+            let path = local_path(PlRefPath::new(url)).unwrap();
+            assert_eq!(path, PathBuf::from("//server/share/t/_delta_log"), "{url}");
+        }
+    }
 
     #[test]
     fn recorded_hint_drops_checkpoint_schemas() {
@@ -1158,6 +1452,52 @@ mod tests {
             FfiErrorKind::OBJECT_CHANGED
         );
         assert_eq!(read_error(&kinds, error, false).kind(), FfiErrorKind::IO);
+    }
+
+    #[test]
+    fn local_range_past_the_end_reads_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        assert_eq!(read_local(&path, Some(2..6)).unwrap().as_ref(), b"cdef");
+        assert_eq!(
+            read_local(&path, Some(6..u64::MAX / 2)).unwrap().as_ref(),
+            b"gh"
+        );
+        assert!(
+            read_local(&path, Some(100..u64::MAX / 2))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn streamed_checkpoint_is_staged_in_groups() {
+        let chunk = Bytes::from(vec![7u8; 3 * 1024 * 1024]);
+        let size = 3 * chunk.len() as u64;
+        let result = GetResult {
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                Ok(chunk.clone()),
+                Ok(chunk.clone()),
+                Ok(chunk.clone()),
+            ]))),
+            meta: object_store::ObjectMeta {
+                location: "checkpoint.parquet".into(),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        ASYNC.block_on(async {
+            let spool = CheckpointSpool::new().await.unwrap();
+            let offset = spool.stage(result, None).await.unwrap();
+            let all = spool.read_at(offset, size as usize).unwrap();
+            assert!(all.iter().all(|b| *b == 7));
+        });
     }
 
     #[test]

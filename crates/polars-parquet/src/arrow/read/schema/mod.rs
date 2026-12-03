@@ -22,6 +22,7 @@ pub use crate::parquet::schema::types::ParquetType;
 ///
 /// The structure mirrors the schema's nesting: `nested` holds the options for named child
 /// fields, and the conversion descends through it with [`enter_nested`][Self::enter_nested].
+#[derive(Clone, Debug)]
 pub struct SchemaInferenceOptions {
     /// The TimeUnit INT96 timestamps convert to (they store a Julian day plus nanoseconds-of-day
     /// and carry no unit of their own).
@@ -33,7 +34,12 @@ pub struct SchemaInferenceOptions {
     pub int96_coerce_to_timeunit: TimeUnit,
 
     /// Options for the named fields inside this one. Values are fully resolved at construction.
-    pub nested: PlHashMap<PlSmallStr, SchemaInferenceOptions>,
+    pub nested: PlHashMap<PlSmallStr, Arc<SchemaInferenceOptions>>,
+
+    /// Like `nested`, by the Parquet field ID of the child. Tried first, and only for fields
+    /// that carry an ID: a mapped table (Iceberg, Delta column mapping) names its columns in
+    /// files differently from the scan's schema.
+    pub nested_by_id: PlHashMap<i32, Arc<SchemaInferenceOptions>>,
 
     /// The root default options, applying to any field `nested` has no entry for (a field the
     /// scan's schema says nothing about). `None` means these options are the default themselves.
@@ -41,10 +47,11 @@ pub struct SchemaInferenceOptions {
 }
 
 impl SchemaInferenceOptions {
-    /// The options for the named field `name` inside the current one.
-    pub fn enter_nested(&self, name: &str) -> &SchemaInferenceOptions {
-        self.nested
-            .get(name)
+    /// The options for the field `name` with Parquet field ID `id` inside the current one.
+    pub fn enter_nested(&self, name: &str, id: Option<i32>) -> &SchemaInferenceOptions {
+        id.and_then(|id| self.nested_by_id.get(&id))
+            .or_else(|| self.nested.get(name))
+            .map(|options| &**options)
             .or(self.default.as_deref())
             .unwrap_or(self)
     }
@@ -55,6 +62,7 @@ impl Default for SchemaInferenceOptions {
         SchemaInferenceOptions {
             int96_coerce_to_timeunit: TimeUnit::Nanosecond,
             nested: PlHashMap::default(),
+            nested_by_id: PlHashMap::default(),
             default: None,
         }
     }

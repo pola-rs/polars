@@ -385,6 +385,166 @@ def test_delta_plugin_column_mapping_with_conflicting_ids(
     assert_frame_equal(pl.scan_delta(path).collect(), pl.DataFrame({"renamed": [7]}))
 
 
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_delta_plugin_schema_with_one_blocking_worker(
+    tmp_path: Path, checkpoint: bool
+) -> None:
+    import subprocess
+    import sys
+
+    # The schema callback holds the only blocking-pool worker, so local metadata
+    # reads must not wait for another one.
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1, 2]})])
+    if checkpoint:
+        # Reads the Parquet checkpoint by ranges.
+        pytest.importorskip("deltalake").DeltaTable(path).create_checkpoint()
+    code = (
+        "import polars as pl, sys;"
+        "lf = pl.scan_delta(sys.argv[1]);"
+        "print(lf.collect_schema());"
+        "print(lf.collect().to_dict(as_series=False))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(path)],
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "1",
+            "POLARS_DELTA_PLANNER": "plugin",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "{'a': [1, 2]}" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["none", "name", "id"])
+def test_delta_plugin_int96_timestamp_beyond_nanoseconds(
+    tmp_path: Path, mode: str
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # The unit of INT96 is the table's, found by the file's column name: with
+    # column mapping, the file's physical name or field ID, not the logical name.
+    mapped = mode != "none"
+    metadata = (
+        {
+            "delta.columnMapping.id": 1,
+            "delta.columnMapping.physicalName": "col-1",
+        }
+        if mapped
+        else {}
+    )
+    path = _table(tmp_path / "t", [_field("t", "timestamp", **metadata)], [], mode=mode)
+    value = datetime(2300, 1, 1, tzinfo=UTC)
+    field = pa.field(
+        "col-1" if mapped else "t",
+        pa.timestamp("us"),
+        metadata={b"PARQUET:field_id": b"1"},
+    )
+    file = path / "data.parquet"
+    pq.write_table(
+        pa.Table.from_arrays([pa.array([value])], schema=pa.schema([field])),
+        file,
+        use_deprecated_int96_timestamps=True,
+        store_schema=False,
+    )
+    with (path / "_delta_log/00000000000000000000.json").open("a") as f:
+        f.write(
+            "\n"
+            + json.dumps(
+                {
+                    "add": {
+                        "path": file.name,
+                        "size": file.stat().st_size,
+                        "partitionValues": {},
+                        "dataChange": True,
+                    }
+                }
+            )
+        )
+    expected = pl.DataFrame({"t": [value]}).cast({"t": pl.Datetime("us", "UTC")})
+    assert_frame_equal(pl.scan_delta(path).collect(), expected)
+
+
+@pytest.mark.parametrize("mode", ["none", "name", "id"])
+@pytest.mark.parametrize("in_struct", [False, True])
+def test_delta_plugin_int96_timestamp_in_map(
+    tmp_path: Path, mode: str, in_struct: bool
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # Parquet maps convert their key and value through the map's own options.
+    def meta(i: int) -> dict[str, Any]:
+        mapped = mode != "none"
+        return (
+            {
+                "delta.columnMapping.id": i,
+                "delta.columnMapping.physicalName": f"col-{i}",
+            }
+            if mapped
+            else {}
+        )
+
+    def name(logical: str, i: int) -> str:
+        return f"col-{i}" if mode != "none" else logical
+
+    def pa_field(logical: str, i: int, dtype: Any) -> Any:
+        return pa.field(
+            name(logical, i), dtype, metadata={b"PARQUET:field_id": str(i).encode()}
+        )
+
+    value_type: Any = "timestamp"
+    pa_value: Any = pa.timestamp("us")
+    value: Any = datetime(9999, 12, 31, tzinfo=UTC)
+    expected_value: Any = value
+    if in_struct:
+        value_type = {
+            "type": "struct",
+            "fields": [_field("ts", "timestamp", **meta(2))],
+        }
+        pa_value = pa.struct([pa_field("ts", 2, pa.timestamp("us"))])
+        value = {name("ts", 2): value.replace(tzinfo=None)}
+        expected_value = {"ts": expected_value}
+    else:
+        value = value.replace(tzinfo=None)
+    map_type = {
+        "type": "map",
+        "keyType": "string",
+        "valueType": value_type,
+        "valueContainsNull": True,
+    }
+    path = _table(tmp_path / "t", [_field("m", map_type, **meta(1))], [], mode=mode)
+    field = pa_field("m", 1, pa.map_(pa.string(), pa_value))
+    file = path / "data.parquet"
+    pq.write_table(
+        pa.Table.from_arrays(
+            [pa.array([[("k", value)]], type=field.type)], schema=pa.schema([field])
+        ),
+        file,
+        use_deprecated_int96_timestamps=True,
+        store_schema=False,
+    )
+    with (path / "_delta_log/00000000000000000000.json").open("a") as f:
+        f.write(
+            "\n"
+            + json.dumps(
+                {
+                    "add": {
+                        "path": file.name,
+                        "size": file.stat().st_size,
+                        "partitionValues": {},
+                        "dataChange": True,
+                    }
+                }
+            )
+        )
+    assert pl.scan_delta(path).collect()["m"].to_list() == [{"k": expected_value}]
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_delta_plugin_dropped_readded_name(tmp_path: Path, nested: bool) -> None:
     import pyarrow as pa
@@ -1283,8 +1443,6 @@ def test_delta_plugin_mutable_table_refreshes_cached_scan(tmp_path: Path) -> Non
 def test_delta_plugin_timestamp_pins_resolved_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
-    from datetime import UTC, datetime
-
     from deltalake import DeltaTable
 
     import polars._plr as plr
@@ -1557,8 +1715,6 @@ assert scan.collect().rows() == [(202,)]
     ],
 )
 def test_delta_plugin_timestamp_partition_offsets(tmp_path: Path, encoded: str) -> None:
-    from datetime import UTC, datetime
-
     path = _table(
         tmp_path / "t",
         [_field("p", "timestamp"), _field("x", "long")],
@@ -1616,8 +1772,6 @@ def test_delta_plugin_decimal_statistics_are_exact(tmp_path: Path) -> None:
 def test_delta_plugin_checkpoint_timestamp_statistics_unit(
     tmp_path: Path, unit: str
 ) -> None:
-    from datetime import UTC, datetime
-
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
 

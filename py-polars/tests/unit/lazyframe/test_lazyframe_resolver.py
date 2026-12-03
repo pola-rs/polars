@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import pickle
 import re
 import threading
+from contextvars import ContextVar
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -660,6 +662,84 @@ def test_lazyframe_resolver_applied_filters() -> None:
             .filter(pl.col("a") != 1)
             .collect()
         )
+
+
+class ContextResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    seen: list[str]
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        self.seen.append(_CALLER.get())
+        return super().resolve_lazyframe(**kwargs)
+
+
+_CALLER: ContextVar[str] = ContextVar("caller", default="none")
+
+
+def test_lazyframe_resolver_runs_in_the_callers_context() -> None:
+    r = ContextResolver(pl.LazyFrame({"a": [1]}))
+    r.seen = []
+    token = _CALLER.set("main")
+    try:
+        r.lazy().collect()
+        pl.collect_all([r.lazy()])
+        asyncio.run(_collect_async_as("async", r))
+    finally:
+        _CALLER.reset(token)
+    assert r.seen == ["main", "main", "async"]
+
+
+async def _collect_async_as(name: str, r: ContextResolver) -> None:
+    _CALLER.set(name)
+    await r.lazy().collect_async()
+
+
+class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    calls: list[int]
+
+    def _after_resolve(self) -> None:
+        self.calls.append(threading.get_ident())
+        msg = "stop before executing"
+        raise ComputeError(msg)
+
+
+def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> None:
+    path = tmp_path / "out.parquet"
+    r = AfterResolveResolver(pl.LazyFrame({"a": [1]}))
+    r.calls = []
+    with pytest.raises(ComputeError, match="stop before executing"):
+        r.lazy().sink_parquet(path)
+    assert not path.exists()
+    # A lazy `collect_batches` plans when it starts, on the thread that starts it.
+    r = AfterResolveResolver(pl.LazyFrame({"a": [1]}))
+    r.calls = []
+    batches = r.lazy().collect_batches(lazy=True)
+    assert r.calls == []
+    with pytest.raises(ComputeError, match="stop before executing"):
+        next(batches)
+    assert r.calls == [threading.get_ident()]
+    # No resolver, nothing to call.
+    pl.LazyFrame({"a": [1]}).collect()
+
+
+def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
+    inner = ContextResolver(pl.LazyFrame({"a": [1]}))
+    inner.seen = []
+
+    def udf(s: pl.Series) -> pl.Series:
+        _CALLER.set("inner")
+        inner.lazy().collect()
+        return s
+
+    async def run() -> None:
+        _CALLER.set("outer")
+        await (
+            pl.LazyFrame({"a": [1]})
+            .select(pl.col("a").map_batches(udf))
+            .collect_async()
+        )
+
+    asyncio.run(run())
+    assert set(inner.seen) == {"inner"}
 
 
 def test_lazyframe_resolver_nesting() -> None:

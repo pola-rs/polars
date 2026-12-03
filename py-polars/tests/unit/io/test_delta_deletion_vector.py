@@ -665,6 +665,10 @@ def test_scan_delta_dv_escaped_local_root_native_decoder(
     tmp_path: Path, dirname: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("polars_delta")
+    from polars.io.delta._plugin import dv_decoder_available
+
+    # Without the plugin's decoder this would pass on the deltalake callback route.
+    assert dv_decoder_available()
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     path = tmp_path / dirname / "delta_table"
     df = pl.DataFrame({"a": range(5)})
