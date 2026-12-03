@@ -71,6 +71,13 @@ impl BuildStats {
         table_bytes(self.keys_in(rows) as f64, key_width, rows as f64, row_width) as u64
     }
 
+    /// The estimated memory of a table of the distinct keys of `rows` rows, without the rows, in
+    /// bytes.
+    pub fn key_table_bytes(&self, rows: u64) -> u64 {
+        let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
+        table_bytes(self.keys_in(rows) as f64, key_width, 0.0, 0.0) as u64
+    }
+
     /// The estimated memory of all tables, in bytes. The rows with a null key are in a table only
     /// if `with_null_rows`.
     pub fn all_tables_bytes(&self, with_null_rows: bool) -> u64 {

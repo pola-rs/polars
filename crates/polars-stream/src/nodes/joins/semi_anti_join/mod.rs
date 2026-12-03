@@ -1,4 +1,5 @@
 mod build;
+mod flush;
 mod probe;
 
 use std::sync::Arc;
@@ -14,11 +15,13 @@ use polars_expr::hash_keys::{HashKeys, KeyEncoder};
 use polars_ooc::MostRecentSpillContext;
 use polars_plan::plans::options::RuntimeFilter;
 use polars_utils::IdxSize;
-use polars_utils::hashing::HashPartitioner;
+use polars_utils::itertools::Itertools;
 use polars_utils::relaxed_cell::RelaxedCell;
 
 use self::build::BuildState;
-use self::probe::{EmitBuildState, ProbeState};
+use self::flush::SemiAntiFlushTable;
+use self::probe::ProbeState;
+use super::flush::FlushState;
 use super::runtime_filter::RuntimeFilters;
 use super::tuning::JoinTuning;
 use super::utils::{JoinSampleStats, LEFT_BUILD_MARGIN, UNIQUE_BUILD_MARGIN};
@@ -59,6 +62,7 @@ struct SemiAntiJoinParams {
     nulls_equal: bool,
     is_anti: bool,
     return_bool: bool,
+    preserve_order: bool,
     build_side: Option<JoinBuildSide>,
     // Key filters for the scans below the planned probe side, set once from
     // the build of the planned build side.
@@ -92,10 +96,17 @@ impl SemiAntiJoinParams {
         self.is_anti && self.left_is_build()
     }
 
-    /// Whether null keys get a group when the given side is built. The rows
-    /// of an anti join's left side must stay, whatever their keys.
+    /// Whether the rows with a null key are kept when the given side is built:
+    /// when nulls are valid keys, and for the left side of an anti join, whose
+    /// rows without a match are all output.
     fn null_is_valid_when_built(&self, left: bool) -> bool {
         self.nulls_equal || (self.is_anti && left)
+    }
+
+    /// Whether partitions can be stored and flushed: for an unordered join
+    /// that outputs rows.
+    fn can_store_partitions(&self) -> bool {
+        !self.return_bool && !self.preserve_order
     }
 
     /// Whether the join outputs nothing when no build rows came in.
@@ -164,6 +175,7 @@ impl SemiAntiJoinNode {
             nulls_equal: args.nulls_equal,
             return_bool,
             is_anti,
+            preserve_order: args.maintain_order != MaintainOrderJoin::None,
             build_side: args.build_side,
             runtime_filters,
             sample_limit,
@@ -197,11 +209,12 @@ impl SemiAntiJoinNode {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SemiAntiJoinState {
     Sample(SampleState),
     Build(BuildState),
     Probe(ProbeState),
-    EmitBuild(EmitBuildState),
+    Flush(FlushState<SemiAntiFlushTable>),
     Done,
 }
 
@@ -595,19 +608,11 @@ impl ComputeNode for SemiAntiJoinNode {
                 if self.params.empty_build_gives_empty_output() && build_state.is_empty() {
                     self.state = SemiAntiJoinState::Done;
                 } else {
-                    let mut probe_state = build_state.finalize(
-                        &self.params,
-                        &*self.grouper,
-                        self.tuning.batch_bytes(),
-                        state,
-                    )?;
-                    // Null keys that can't match get no group, so without groups
-                    // nothing matches.
-                    let no_groups = probe_state
-                        .grouper_per_partition
-                        .iter()
-                        .all(|g| g.num_groups() == 0);
-                    if self.params.empty_build_gives_empty_output() && no_groups {
+                    let mut probe_state =
+                        build_state.finalize(&self.params, &*self.grouper, &self.tuning, state)?;
+                    // Null keys that can't match get no group, so the build side can be
+                    // empty now.
+                    if self.params.empty_build_gives_empty_output() && probe_state.is_empty() {
                         self.state = SemiAntiJoinState::Done;
                     } else {
                         if self.params.left_is_build() {
@@ -619,31 +624,27 @@ impl ComputeNode for SemiAntiJoinNode {
             }
         }
 
-        // If we are probing and the probe input is done, emit the matched (or
-        // for an anti join unmatched) build rows if we built the left side,
-        // otherwise we're done.
+        // If we are probing and the probe input is done, flush the partitions: emit the matched
+        // (or for an anti join unmatched) build rows if we built the left side, and join the
+        // stored partitions. Ordered joins and `is_in` are done.
         if let SemiAntiJoinState::Probe(probe_state) = &mut self.state {
             let samples_consumed = probe_state.sampled_probe_morsels.is_empty();
             if samples_consumed && recv[probe_idx] == PortState::Done {
-                if self.params.left_is_build() {
-                    let rows_per_partition =
-                        probe_state.output_rows(self.params.emits_unmatched_build());
-                    self.state = SemiAntiJoinState::EmitBuild(EmitBuildState {
-                        partitions: core::mem::take(&mut probe_state.payload_per_partition),
-                        rows_per_partition,
-                        active_partition_idx: 0,
-                        offset_in_active_p: 0,
-                        morsel_seq: MorselSeq::default(),
-                    });
+                if self.params.can_store_partitions() {
+                    if self.params.left_is_build() {
+                        probe_state.merge_marks();
+                    }
+                    let flush = FlushState::new(probe_state.flush_input(), &self.params, state)?;
+                    self.state = SemiAntiJoinState::Flush(flush);
                 } else {
                     self.state = SemiAntiJoinState::Done;
                 }
             }
         }
 
-        // Finally, check if we are done emitting build rows.
-        if let SemiAntiJoinState::EmitBuild(emit_state) = &mut self.state {
-            if emit_state.active_partition_idx >= emit_state.partitions.len() {
+        // Finally, check if we are done flushing.
+        if let SemiAntiJoinState::Flush(flush) = &self.state {
+            if flush.is_finished() {
                 self.state = SemiAntiJoinState::Done;
             }
         }
@@ -704,7 +705,7 @@ impl ComputeNode for SemiAntiJoinNode {
                 }
                 recv[build_idx] = PortState::Done;
             },
-            SemiAntiJoinState::EmitBuild(_) => {
+            SemiAntiJoinState::Flush(_) => {
                 send[0] = PortState::Ready;
                 recv[build_idx] = PortState::Done;
                 recv[probe_idx] = PortState::Done;
@@ -722,9 +723,8 @@ impl ComputeNode for SemiAntiJoinNode {
         match self.state {
             SemiAntiJoinState::Sample(_) => NodeMemoryUsage::WillAccumulate,
             SemiAntiJoinState::Build(_) => NodeMemoryUsage::Accumulating,
-            SemiAntiJoinState::Probe(_) | SemiAntiJoinState::EmitBuild(_) => {
-                NodeMemoryUsage::HoldingUntilDone
-            },
+            SemiAntiJoinState::Probe(_) => NodeMemoryUsage::HoldingUntilDone,
+            SemiAntiJoinState::Flush(_) => NodeMemoryUsage::Draining,
             SemiAntiJoinState::Done => NodeMemoryUsage::Bounded,
         }
     }
@@ -791,8 +791,17 @@ impl ComputeNode for SemiAntiJoinNode {
             },
             SemiAntiJoinState::Probe(probe_state) => {
                 assert!(recv_ports[build_idx].is_none());
-                let receivers = probe_state
-                    .sampled_probe_morsels
+                let ProbeState {
+                    partitions,
+                    groupers,
+                    partitioner,
+                    marks_per_pipeline,
+                    writers,
+                    max_seq_sent,
+                    sampled_probe_morsels,
+                    ..
+                } = probe_state;
+                let receivers = sampled_probe_morsels
                     .reinsert(
                         state.num_pipelines,
                         recv_ports[probe_idx].take(),
@@ -801,32 +810,60 @@ impl ComputeNode for SemiAntiJoinNode {
                     )
                     .unwrap();
 
-                let partitioner = HashPartitioner::new(state.num_pipelines, 0);
+                let (partitions, groupers, partitioner) = (&*partitions, &*groupers, &*partitioner);
+                let mut writers = writers.iter_mut();
                 if self.params.left_is_build() {
                     assert!(send_ports[0].is_none());
-                    for (marks, recv) in probe_state.marks_per_pipeline.iter_mut().zip(receivers) {
+                    for (marks, recv) in marks_per_pipeline.iter_mut().zip(receivers) {
                         join_handles.push(scope.spawn_task(
                             TaskPriority::High,
                             ProbeState::partition_and_mark(
                                 recv,
-                                &probe_state.grouper_per_partition,
+                                partitions,
                                 marks,
-                                partitioner.clone(),
+                                partitioner,
+                                writers.next(),
                                 &self.params,
                                 state,
                             ),
                         ));
                     }
+                } else if self.params.can_store_partitions() {
+                    let senders = send_ports[0].take().unwrap().parallel();
+                    let probe_tasks = receivers
+                        .into_iter()
+                        .zip(senders)
+                        .map(|(recv, send)| {
+                            scope.spawn_task(
+                                TaskPriority::High,
+                                ProbeState::partition_and_probe(
+                                    recv,
+                                    send,
+                                    partitions,
+                                    partitioner,
+                                    writers.next(),
+                                    &self.params,
+                                    state,
+                                ),
+                            )
+                        })
+                        .collect_vec();
+                    join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                        for probe_task in probe_tasks {
+                            *max_seq_sent = (*max_seq_sent).max(probe_task.await?);
+                        }
+                        Ok(())
+                    }));
                 } else {
                     let senders = send_ports[0].take().unwrap().parallel();
                     for (recv, send) in receivers.into_iter().zip(senders) {
                         join_handles.push(scope.spawn_task(
                             TaskPriority::High,
-                            ProbeState::partition_and_probe(
+                            ProbeState::partition_and_probe_in_order(
                                 recv,
                                 send,
-                                &probe_state.grouper_per_partition,
-                                partitioner.clone(),
+                                groupers,
+                                partitioner,
                                 &self.params,
                                 state,
                             ),
@@ -834,14 +871,11 @@ impl ComputeNode for SemiAntiJoinNode {
                     }
                 }
             },
-            SemiAntiJoinState::EmitBuild(emit_state) => {
+            SemiAntiJoinState::Flush(flush) => {
                 assert!(recv_ports[build_idx].is_none());
                 assert!(recv_ports[probe_idx].is_none());
-                let send = send_ports[0].take().unwrap().serial();
-                join_handles.push(scope.spawn_task(
-                    TaskPriority::Low,
-                    emit_state.emit(send, state.num_pipelines),
-                ));
+                let senders = send_ports[0].take().unwrap().parallel();
+                flush.spawn(scope, senders, &self.params, state, join_handles);
             },
             SemiAntiJoinState::Done => unreachable!(),
         }
