@@ -653,6 +653,21 @@ def test_scan_delta_dv_escaped_local_root(tmp_path: Path, dirname: str) -> None:
     assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
 
 
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dirname", ["sp ace", "hash#x", "pct%zz", "uni-\u00e9"])
+def test_scan_delta_dv_escaped_local_root_native_decoder(
+    tmp_path: Path, dirname: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("polars_delta")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    path = tmp_path / dirname / "delta_table"
+    df = pl.DataFrame({"a": range(5)})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+
+    out = pl.scan_delta(path).collect()
+    assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses posix paths")
 @pytest.mark.parametrize(
     ("table_root", "requested_path", "dv_path"),
