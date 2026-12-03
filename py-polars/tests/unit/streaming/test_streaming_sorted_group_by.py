@@ -800,9 +800,7 @@ def test_sorted_group_by_float32_sum_blocked() -> None:
 
 def test_sorted_group_by_float16_sum() -> None:
     v = [1.0] * 4096 + [65504.0, 65504.0, -65504.0]
-    df = pl.DataFrame(
-        {"k": [0] * 4096 + [1] * 3, "v": pl.Series(v, dtype=pl.Float16)}
-    )
+    df = pl.DataFrame({"k": [0] * 4096 + [1] * 3, "v": pl.Series(v, dtype=pl.Float16)})
     out = sorted_agg(df, pl.col("v").sum())
     assert out["v"].dtype == pl.Float16
     assert out["v"].to_list() == [4096.0, 65504.0]
