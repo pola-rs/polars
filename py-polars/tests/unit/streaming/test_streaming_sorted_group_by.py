@@ -821,3 +821,30 @@ def test_sorted_group_by_decimal_sum_partial_sum_is_not_overflow() -> None:
         Decimal(1 - a),
         Decimal(0),
     ]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_sorted_group_by_var_corr_two_pass(chunked: bool) -> None:
+    m = 2.0**52
+    x = [1.0, 0.0, -1.0]
+    df = pl.DataFrame(
+        {
+            "k": [0, 0, 0] + [1] * PAD,
+            "v": [m + e for e in x] + [0.0] * PAD,
+            "x": x + [0.0] * PAD,
+            "y": [m + e for e in x] + [0.0] * PAD,
+        }
+    )
+    if chunked:
+        df = pl.concat([df.slice(0, 1), df.slice(1)], rechunk=False)
+    out = sorted_agg(
+        df,
+        pl.col("v").var().alias("var"),
+        pl.col("v").std().alias("std"),
+        pl.corr("x", "y").alias("corr"),
+        pl.cov("x", "y").alias("cov"),
+    )
+    assert out["var"][0] == 1.0
+    assert out["std"][0] == 1.0
+    assert out["corr"][0] == 1.0
+    assert out["cov"][0] == 1.0
