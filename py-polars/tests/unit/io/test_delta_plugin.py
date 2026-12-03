@@ -858,6 +858,34 @@ def test_delta_plugin_deserialization_selects_receiver_planner(
         assert_frame_equal(restored.collect(), expected)
 
 
+@pytest.mark.parametrize("pruned_sibling", [False, True])
+def test_delta_plugin_schema_warning_stops_a_sink_with_a_pruned_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pruned_sibling: bool
+) -> None:
+    import sys
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path / "t")
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    serialized = pickle.dumps(pl.scan_delta(tmp_path / "t"))
+    monkeypatch.setitem(sys.modules, "polars_delta", None)
+    # The restored scan has no schema: inferring it queues the missing-plugin warning.
+    lf = pickle.loads(serialized)
+    if pruned_sibling:
+        # The scan is removed from the plan, a sibling would still write.
+        lf = pl.concat([lf.filter(pl.lit(False)), pl.LazyFrame({"a": [1]})])
+    dest = tmp_path / "out.parquet"
+    pl.DataFrame({"a": [99]}).write_parquet(dest)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(
+            pl.exceptions.PerformanceWarning, match="Install polars-delta"
+        ):
+            lf.sink_parquet(
+                dest, optimizations=pl.QueryOptFlags(predicate_pushdown=False)
+            )
+    assert_frame_equal(pl.read_parquet(dest), pl.DataFrame({"a": [99]}))
+
+
 @pytest.mark.parametrize("error", [NotImplementedError, pl.exceptions.ComputeError])
 @pytest.mark.parametrize("required", [False, True])
 def test_delta_plugin_fallback_is_only_for_unsupported(
