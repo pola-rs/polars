@@ -399,7 +399,8 @@ fn validate_changes(changes: &Value) -> Result<()> {
         if !allowed {
             return Err(unsupported(format!("type widening {from:?} -> {to:?}")));
         }
-        // fieldPath selects nested array/map elements. Cast support is recursive; unknown path syntax is refused.
+        // fieldPath selects nested array/map elements. Only its type is checked (a string): the
+        // path syntax is not interpreted, as casts are applied recursively.
         if let Some(path) = change.get("fieldPath") {
             if !path.is_string() {
                 return Err(invalid("invalid typeChanges fieldPath"));

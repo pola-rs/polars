@@ -348,6 +348,7 @@ fn commit_range(
 /// `ict_from` is `(enablement version, enablement timestamp)`. A timestamp at or after the
 /// enablement timestamp lies in the in-commit era, however the older commits' modification
 /// times were set, so those are not consulted.
+#[cfg(test)]
 pub(super) async fn version_at(
     storage: &Storage,
     commits: &BTreeMap<i64, Object>,
@@ -358,6 +359,18 @@ pub(super) async fn version_at(
         .keys()
         .next()
         .ok_or_else(|| input("not a Delta table: no commits"))?;
+    Ok(version_at_opt(storage, commits, timestamp, ict_from)
+        .await?
+        .unwrap_or(earliest))
+}
+
+/// [`version_at`], or `None` when the timestamp precedes every commit in `commits`.
+async fn version_at_opt(
+    storage: &Storage,
+    commits: &BTreeMap<i64, Object>,
+    timestamp: i64,
+    ict_from: Option<(i64, Option<i64>)>,
+) -> Result<Option<i64>> {
     let in_commit_era = ict_from.is_some_and(|(_, at)| at.is_some_and(|at| timestamp >= at));
     let ict_from = ict_from.map(|(version, _)| version);
     let mut chosen = None;
@@ -377,7 +390,7 @@ pub(super) async fn version_at(
         let time = previous.map_or(mtime, |p| mtime.max(p.saturating_add(1)));
         previous = Some(time);
         if time > timestamp {
-            return Ok(chosen.unwrap_or(earliest));
+            return Ok(chosen);
         }
         chosen = Some(*version);
     }
@@ -397,7 +410,7 @@ pub(super) async fn version_at(
     if lo > 0 {
         chosen = Some(in_commit[lo - 1].0);
     }
-    Ok(chosen.unwrap_or(earliest))
+    Ok(chosen)
 }
 
 async fn version_at_with_metadata(
@@ -405,7 +418,7 @@ async fn version_at_with_metadata(
     commits: &BTreeMap<i64, Object>,
     timestamp: i64,
     metadata: &Value,
-) -> Result<i64> {
+) -> Result<Option<i64>> {
     let config = metadata.get("configuration").and_then(Value::as_object);
     let ict_from = if config
         .and_then(|c| c.get("delta.enableInCommitTimestamps"))
@@ -427,7 +440,7 @@ async fn version_at_with_metadata(
     } else {
         None
     };
-    version_at(storage, commits, timestamp, ict_from).await
+    version_at_opt(storage, commits, timestamp, ict_from).await
 }
 
 pub(super) async fn time_travel_version(
@@ -445,7 +458,9 @@ pub(super) async fn time_travel_version(
         inventory.commits.retain(|v, _| *v <= version);
         let target =
             version_at_with_metadata(storage, &inventory.commits, timestamp, metadata).await?;
-        return Ok(target.max(floor));
+        // A timestamp before every retained commit selects the earliest version the log can
+        // rebuild, which a cleaned-up log may hold below its first commit (a checkpoint).
+        return Ok(target.unwrap_or(floor).max(floor));
     }
     let latest = inventory
         .latest()
@@ -454,7 +469,7 @@ pub(super) async fn time_travel_version(
     let metadata = latest_raw_metadata(storage, &inventory, latest, threads).await?;
     let target =
         version_at_with_metadata(storage, &inventory.commits, timestamp, &metadata).await?;
-    Ok(target.max(floor))
+    Ok(target.unwrap_or(floor).max(floor))
 }
 
 /// Recover writer provenance for a checkpoint partition from the complete commit history.
