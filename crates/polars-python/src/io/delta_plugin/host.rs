@@ -298,29 +298,53 @@ const STAGE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
 
 type IoJob = Box<dyn FnOnce() + Send>;
 
-fn io_pool() -> &'static std::sync::mpsc::Sender<IoJob> {
-    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<IoJob>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<IoJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..IO_THREADS {
-            let rx = rx.clone();
-            // A thread that cannot start leaves the others to serve the queue; with none,
-            // `on_own_thread` fails when no job is taken.
-            let _ = std::thread::Builder::new()
-                .name(format!("polars-delta-io-{i}"))
-                .spawn(move || {
-                    loop {
-                        let job = rx.lock().unwrap().recv();
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => break,
-                        }
-                    }
-                });
-        }
-        tx
+/// The sender of the pool, started on first use. A start that leaves no thread is an error and is
+/// not kept: the next call starts the pool again.
+fn io_pool() -> std::io::Result<std::sync::mpsc::Sender<IoJob>> {
+    static POOL: Mutex<Option<std::sync::mpsc::Sender<IoJob>>> = Mutex::new(None);
+    start_io_pool(&POOL, |i, work| {
+        std::thread::Builder::new()
+            .name(format!("polars-delta-io-{i}"))
+            .spawn(work)
+            .map(drop)
     })
+}
+
+fn start_io_pool(
+    pool: &Mutex<Option<std::sync::mpsc::Sender<IoJob>>>,
+    spawn: impl Fn(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> std::io::Result<std::sync::mpsc::Sender<IoJob>> {
+    let mut pool = pool.lock().unwrap();
+    if let Some(tx) = pool.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<IoJob>();
+    let rx = Arc::new(Mutex::new(rx));
+    let mut started = 0;
+    let mut last_error = None;
+    for i in 0..IO_THREADS {
+        let rx = rx.clone();
+        let work = Box::new(move || {
+            loop {
+                let job = rx.lock().unwrap().recv();
+                match job {
+                    Ok(job) => job(),
+                    Err(_) => break,
+                }
+            }
+        });
+        // A thread that cannot start leaves the others to serve the queue.
+        match spawn(i, work) {
+            Ok(()) => started += 1,
+            Err(e) => last_error = Some(e),
+        }
+    }
+    if started == 0 {
+        // No thread would ever take a job: do not keep the pool, so a later call can retry.
+        return Err(last_error.unwrap_or_else(|| std::io::Error::other("no Delta I/O threads")));
+    }
+    *pool = Some(tx.clone());
+    Ok(tx)
 }
 
 /// Runs `f` on the pool for Delta file I/O and waits for it, for file I/O that must not wait for
@@ -335,7 +359,7 @@ async fn on_own_thread<T: Send + 'static>(
             let _ = tx.send(value);
         }
     });
-    io_pool()
+    io_pool()?
         .send(job)
         .map_err(|_| std::io::Error::other("Delta file I/O pool is gone"))?;
     rx.await
@@ -1523,5 +1547,24 @@ mod tests {
             let offset = spool.stage(result, None).await.unwrap();
             assert_eq!(spool.read_at(offset + 2, 4).unwrap().as_ref(), b"cdef");
         });
+    }
+
+    #[test]
+    fn io_pool_that_could_not_start_is_not_kept() {
+        let cell = Mutex::new(None);
+        let failing = |_: usize, _: Box<dyn FnOnce() + Send>| Err(std::io::Error::other("no"));
+        assert!(start_io_pool(&cell, failing).is_err());
+        assert!(cell.lock().unwrap().is_none());
+
+        // A later call starts it again, and a job runs on it.
+        let tx = start_io_pool(&cell, |_, work| {
+            std::thread::spawn(work);
+            Ok(())
+        })
+        .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        tx.send(Box::new(move || done_tx.send(7).unwrap())).unwrap();
+        assert_eq!(done_rx.recv().unwrap(), 7);
+        assert!(cell.lock().unwrap().is_some());
     }
 }
