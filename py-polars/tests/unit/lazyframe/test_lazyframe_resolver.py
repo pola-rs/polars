@@ -1063,3 +1063,12 @@ def test_lazyframe_resolver_applied_filter_not_in_projection(
     r = InMemoryLazyFrameResolver(df.lazy(), use_filter_drop_columns_idx=True)
     out = r.lazy().filter(predicate).select("k").collect()
     assert out.to_dict(as_series=False) == {"k": [7]}
+
+
+def test_lazyframe_resolver_cached_resolves_are_bounded() -> None:
+    lf = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)})).lazy()
+    for i in range(100):
+        assert lf.filter(pl.col("k") == i).collect().item() == i
+    match = re.search(r"cached_resolves: (\d+)", lf.explain())
+    assert match is not None
+    assert int(match.group(1)) == 64
