@@ -101,7 +101,12 @@ def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
 def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
-    root = table_uri.removeprefix("file://").replace("lakefs://", "s3://", 1)
+    root = table_uri.replace("lakefs://", "s3://", 1)
+    if root.startswith("file://"):
+        # table_uri escapes local paths; file_uris() gives them decoded.
+        from urllib.parse import unquote
+
+        root = unquote(root.removeprefix("file://"))
     # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
     if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
         root = root[1:]
@@ -295,14 +300,20 @@ class DeltaScanResolver(
         return self._schema
 
     def _pyarrow_scan(self, table: DeltaTable) -> LazyFrame:
-        version = table.version()
-        if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
-            return self._pyarrow_frame[1]
-        frame = pl.scan_pyarrow_dataset(
-            table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
-        )
-        self._pyarrow_frame = (version, frame)
-        return frame
+        # A caller-owned table can advance while the dataset is built, so cache the
+        # dataset only under the version the table still has afterwards.
+        for _ in range(3):
+            version = table.version()
+            if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
+                return self._pyarrow_frame[1]
+            frame = pl.scan_pyarrow_dataset(
+                table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            )
+            if table.version() == version:
+                self._pyarrow_frame = (version, frame)
+                return frame
+        msg = "the Delta table changed while its PyArrow dataset was created"
+        raise ComputeError(msg)
 
     def cse_eq(self, other: object) -> bool:
         return self is other
@@ -376,6 +387,10 @@ class DeltaScanResolver(
 
         if self.use_pyarrow:
             frame = self._pyarrow_scan(table)
+            assert self._pyarrow_frame is not None
+            # The dataset may be of a version newer than the one first read.
+            self._resolved_version = self._pyarrow_frame[0]
+            version_key = str(self._resolved_version)
             if self._table_schema is None:
                 # Saved before the Delta schema was kept apart: `_schema` may be the
                 # Delta schema rather than the dataset's (a `schema` option changes
@@ -565,11 +580,14 @@ class DeltaScanResolver(
     def table(self) -> DeltaTable:
         """Fetch the DeltaTable object."""
         if not self._table_ready():
-            # One lookup publishes the snapshot; concurrent callers adopt it, so a
-            # slower, older lookup cannot replace a newer snapshot already in use.
+            # The provider may run a scan that needs this table's schema, so call it
+            # before the lock (concurrent first opens may each call it). One lookup
+            # then publishes the snapshot; concurrent callers adopt it, so a slower,
+            # older lookup cannot replace a newer snapshot already in use.
+            credentials = self._provider_credentials()
             with self._open_lock:
                 if not self._table_ready():
-                    self._open_table()
+                    self._open_table(credentials)
         table = self.table_.get()
         assert table is not None
 
@@ -584,19 +602,17 @@ class DeltaScanResolver(
             self.version is None or self._table_version_pinned
         )
 
-    def _open_table(self) -> None:
-        if self.table_.get() is not None:
-            self.table_uri()
-        from polars.io.delta._utils import _get_delta_lake_table
-
-        credential_provider_creds = {}
-
+    def _provider_credentials(self) -> dict[str, str]:
         if self.credential_provider_builder and (
             provider := self.credential_provider_builder.build_credential_provider()
         ):
-            credential_provider_creds = (
-                _get_credentials_from_provider_expiry_aware(provider) or {}
-            )
+            return _get_credentials_from_provider_expiry_aware(provider) or {}
+        return {}
+
+    def _open_table(self, credential_provider_creds: dict[str, str]) -> None:
+        if self.table_.get() is not None:
+            self.table_uri()
+        from polars.io.delta._utils import _get_delta_lake_table
 
         table = _get_delta_lake_table(
             table_path=self.table_uri(),

@@ -413,33 +413,38 @@ async fn version_at_opt(
     Ok(chosen)
 }
 
+/// `(enablement version, enablement timestamp)` from a table's metadata, when in-commit
+/// timestamps are enabled. Spark reads the flag case-insensitively, so `TRUE` counts.
+fn ict_from_config(metadata: &Value) -> Result<Option<(i64, Option<i64>)>> {
+    let config = metadata.get("configuration").and_then(Value::as_object);
+    if !config
+        .and_then(|c| c.get("delta.enableInCommitTimestamps"))
+        .and_then(Value::as_str)
+        .is_some_and(|flag| flag.eq_ignore_ascii_case("true"))
+    {
+        return Ok(None);
+    }
+    let property = |name: &str| {
+        config
+            .and_then(|c| c.get(name))
+            .and_then(Value::as_str)
+            .map(str::parse::<i64>)
+            .transpose()
+            .map_err(invalid)
+    };
+    Ok(Some((
+        property("delta.inCommitTimestampEnablementVersion")?.unwrap_or(0),
+        property("delta.inCommitTimestampEnablementTimestamp")?,
+    )))
+}
+
 async fn version_at_with_metadata(
     storage: &Storage,
     commits: &BTreeMap<i64, Object>,
     timestamp: i64,
     metadata: &Value,
 ) -> Result<Option<i64>> {
-    let config = metadata.get("configuration").and_then(Value::as_object);
-    let ict_from = if config
-        .and_then(|c| c.get("delta.enableInCommitTimestamps"))
-        .and_then(Value::as_str)
-        == Some("true")
-    {
-        let property = |name: &str| {
-            config
-                .and_then(|c| c.get(name))
-                .and_then(Value::as_str)
-                .map(str::parse::<i64>)
-                .transpose()
-                .map_err(invalid)
-        };
-        Some((
-            property("delta.inCommitTimestampEnablementVersion")?.unwrap_or(0),
-            property("delta.inCommitTimestampEnablementTimestamp")?,
-        ))
-    } else {
-        None
-    };
+    let ict_from = ict_from_config(metadata)?;
     version_at_opt(storage, commits, timestamp, ict_from).await
 }
 
@@ -546,6 +551,20 @@ mod tests {
         assert_eq!(earliest(&[&c5, &c6, &k7]).unwrap(), 7);
         // Nothing to start from.
         assert!(earliest(&[&c5, &c6]).is_err());
+    }
+    #[test]
+    fn in_commit_timestamp_flag_is_case_insensitive() {
+        let ict = |flag: &str| {
+            let metadata = serde_json::json!({"configuration": {
+                "delta.enableInCommitTimestamps": flag,
+                "delta.inCommitTimestampEnablementVersion": "2",
+            }});
+            ict_from_config(&metadata).unwrap()
+        };
+        for flag in ["true", "TRUE", "True"] {
+            assert_eq!(ict(flag), Some((2, None)), "{flag}");
+        }
+        assert_eq!(ict("false"), None);
     }
     #[test]
     fn checkpoint_names() {
