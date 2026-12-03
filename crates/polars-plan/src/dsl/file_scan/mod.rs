@@ -1211,13 +1211,13 @@ impl CastColumnsPolicy {
 
             let cast_key = match incoming_key.matches_schema_type(target_key) {
                 Ok(cast_key) => cast_key,
-                // Delta may have widened the key type after this file was written.
+                // Delta may have widened the key type after this file was written. Only
+                // widenings that cannot merge keys.
                 Err(_)
                     if self.delta_type_widening
-                        && !incoming_key.is_nested()
-                        && !target_key.is_nested() =>
+                        && incoming_key.is_lossless_map_key_widening(target_key) =>
                 {
-                    self.should_cast_column(column_name, target_key, incoming_key)?
+                    true
                 },
                 Err(_) => return mismatch_err("Map key types are not castable"),
             };
