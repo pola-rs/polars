@@ -222,7 +222,16 @@ def plugin_scan(
         return None, version
     timestamp_ms = None
     if isinstance(version, str):
-        version = datetime.fromisoformat(version.replace("Z", "+00:00"))
+        text = version
+        version = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if version.tzinfo is None:
+            # Like deltalake: a string needs its UTC offset (a naive datetime object
+            # is UTC, but a string is not guessed at).
+            msg = (
+                f"Failed to parse datetime string {text!r}: expected an RFC 3339 "
+                "timestamp with a UTC offset, such as '2024-01-02T00:00:00Z'"
+            )
+            raise ValueError(msg)
     if isinstance(version, datetime):
         if version.tzinfo is None:
             version = version.replace(tzinfo=UTC)

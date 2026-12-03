@@ -2253,3 +2253,126 @@ def test_delta_plugin_lakefs_absolute_add_path(tmp_path: Path) -> None:
         assert_frame_equal(scan.collect(), expected)
     finally:
         s3.server.shutdown()
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_time_travel_before_the_only_commit_above_a_checkpoint(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "t"
+    _cleaned_log(path, trimmed=False)
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+    deltalake.write_deltalake(path, pa.table({"x": [8]}), mode="append")
+    # Only the checkpoint of 7 and commit 8 are left: 7 is the earliest version to rebuild.
+    (path / "_delta_log" / f"{7:020}.json").unlink()
+
+    scan = pl.scan_delta(path, version=datetime(2000, 1, 1, tzinfo=UTC))
+    assert sorted(scan.collect()["x"].to_list()) == list(range(8))
+    assert sorted(pl.scan_delta(path).collect()["x"].to_list()) == list(range(9))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("version", ["2004-02-01", "2004-02-01T00:00:00"])
+def test_delta_plugin_refuses_naive_timestamp_strings(
+    tmp_path: Path, version: str
+) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    with pytest.raises(ValueError, match="Failed to parse datetime string"):
+        pl.scan_delta(tmp_path, version=version).collect()
+    # A naive datetime object is UTC, as before.
+    scan = pl.scan_delta(tmp_path, version=datetime.fromisoformat(version))
+    assert scan.collect().rows() == [(1,)]
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_shorter_replacement_of_a_supplied_table_is_replaced(
+    tmp_path: Path,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    path, old = tmp_path / "table", tmp_path / "old"
+    for i in range(3):
+        deltalake.write_deltalake(
+            path, pa.table({"x": [i]}), mode="append" if i else "error"
+        )
+    scan = pl.scan_delta(deltalake.DeltaTable(path))
+    path.rename(old)
+    deltalake.write_deltalake(path, pa.table({"x": [9]}))
+    with pytest.raises(pl.exceptions.ComputeError, match="replaced"):
+        scan.collect()
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_refuses_to_pickle_a_supplied_table_with_a_newer_schema(
+    tmp_path: Path,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    deltalake.write_deltalake(tmp_path, pa.table({"x": pa.array([1], pa.int32())}))
+    table = deltalake.DeltaTable(tmp_path)
+    scan = pl.scan_delta(table)
+    assert scan.collect_schema() == {"x": pl.Int32}
+    deltalake.write_deltalake(
+        tmp_path,
+        pa.table({"x": pa.array([1], pa.int64())}),
+        mode="overwrite",
+        schema_mode="overwrite",
+    )
+    table.update_incremental()
+    # The version saved would be read with the Int32 schema.
+    with pytest.raises(pl.exceptions.ComputeError, match="schema changed after"):
+        pickle.dumps(scan)
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_retries_native_planning_when_a_supplied_table_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta import _plugin
+
+    pa = pytest.importorskip("pyarrow")
+    deltalake = pytest.importorskip("deltalake")
+
+    path = tmp_path / "t"
+    for i in range(4):
+        deltalake.write_deltalake(
+            path, pa.table({"x": [i]}), mode="append" if i else "error"
+        )
+    table = deltalake.DeltaTable(path)
+    scan = pl.scan_delta(table)
+    for i in range(4, 8):
+        deltalake.write_deltalake(path, pa.table({"x": [i]}), mode="append")
+    deltalake.DeltaTable(path).create_checkpoint()
+    log = path / "_delta_log"
+    for v in range(7):
+        (log / f"{v:020}.json").unlink()
+    for crc in log.glob("*.crc"):
+        crc.unlink()
+
+    native: list[bool] = []
+    plugin_scan = _plugin.plugin_scan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        try:
+            result = plugin_scan(*args, **kwargs)
+        except BaseException:
+            native.append(False)
+            raise
+        native.append(True)
+        return result
+
+    monkeypatch.setattr(_plugin, "plugin_scan", spy)
+    # Automatic planning: a native refusal falls back to deltalake.
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    # The held version 3 cannot be reopened natively: planned from the object.
+    assert sorted(scan.collect()["x"].to_list()) == [0, 1, 2, 3]
+    assert not native or native[-1] is False
+    table.update_incremental()
+    native.clear()
+    assert sorted(scan.collect()["x"].to_list()) == list(range(8))
+    assert native
+    assert native[-1] is True
+
