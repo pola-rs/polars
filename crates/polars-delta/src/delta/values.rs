@@ -43,8 +43,8 @@ impl<'a> Sv<'a> {
             _ => &NULL,
         }
     }
-    /// The children of an object by name, the last entry winning as in [`Sv::get`]: one pass for
-    /// looking up many children, which `get` would scan for once each.
+    /// The children of an object by name, the last entry winning: one pass for
+    /// looking up many children, which a scan per child would make quadratic.
     fn children(&self) -> std::collections::BTreeMap<&str, &Sv<'a>> {
         match self {
             Sv::Obj(entries) => entries.iter().map(|(k, v)| (k.as_ref(), v)).collect(),
