@@ -7367,3 +7367,36 @@ def test_dict_strings_selected_nulls_do_not_keep_dictionary(tmp_path: Path) -> N
     assert_frame_equal(out, df.filter(pl.col("a") == 51))
     arr = out["s"].to_arrow(compat_level=pl.CompatLevel.newest())
     assert sum(b.size for b in arr.buffers()[2:] if b is not None) < 1000
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.string()])
+def test_is_in_null_needle_page_without_validity(
+    tmp_path: Path, version: str, required: bool, dtype: pa.DataType
+) -> None:
+    # A nullable column whose pages hold no nulls has no validity bitmap, where the
+    # null needle must be ignored rather than unwrapped.
+    values = [1, 2, 3, 4, 5] if dtype == pa.int64() else ["a", "b", "c", "d", "e"]
+    needles: list[int | str | None] = [1, None] if dtype == pa.int64() else ["a", None]
+    path = tmp_path / "t.parquet"
+    pq.write_table(
+        pa.table(
+            {"v": values},
+            schema=pa.schema([pa.field("v", dtype, nullable=not required)]),
+        ),
+        path,
+        data_page_version=version,
+        use_dictionary=False,
+    )
+    pred = pl.col("v").is_in(needles, nulls_equal=True)
+    expected = pl.read_parquet(path).filter(pred)
+    assert expected.height == 1
+    assert_frame_equal(
+        pl.scan_parquet(path).filter(pred).collect(engine="streaming"), expected
+    )
+    # Only null needles.
+    only_null = pl.col("v").is_in([None], nulls_equal=True)
+    assert (
+        pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
+    )
