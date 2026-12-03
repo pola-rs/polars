@@ -41,6 +41,11 @@ pub struct SchemaInferenceOptions {
     /// files differently from the scan's schema.
     pub nested_by_id: PlHashMap<i32, Arc<SchemaInferenceOptions>>,
 
+    /// The options of the key of a map: the first child of its entries group, by position.
+    /// Used when `nested` and `nested_by_id` have no entry for it, as writers name it
+    /// differently (`key`, `keys`, no field ID, ...) and `default` is the value's.
+    pub map_key: Option<Arc<SchemaInferenceOptions>>,
+
     /// The root default options, applying to any field `nested` has no entry for (a field the
     /// scan's schema says nothing about). `None` means these options are the default themselves.
     pub default: Option<Arc<SchemaInferenceOptions>>,
@@ -49,11 +54,17 @@ pub struct SchemaInferenceOptions {
 impl SchemaInferenceOptions {
     /// The options for the field `name` with Parquet field ID `id` inside the current one.
     pub fn enter_nested(&self, name: &str, id: Option<i32>) -> &SchemaInferenceOptions {
+        self.enter_nested_exact(name, id)
+            .or(self.default.as_deref())
+            .unwrap_or(self)
+    }
+
+    /// Like [`enter_nested`][Self::enter_nested], but only for a field the options name (by ID or
+    /// name), without the default.
+    pub fn enter_nested_exact(&self, name: &str, id: Option<i32>) -> Option<&SchemaInferenceOptions> {
         id.and_then(|id| self.nested_by_id.get(&id))
             .or_else(|| self.nested.get(name))
             .map(|options| &**options)
-            .or(self.default.as_deref())
-            .unwrap_or(self)
     }
 }
 
@@ -63,6 +74,7 @@ impl Default for SchemaInferenceOptions {
             int96_coerce_to_timeunit: TimeUnit::Nanosecond,
             nested: PlHashMap::default(),
             nested_by_id: PlHashMap::default(),
+            map_key: None,
             default: None,
         }
     }
