@@ -1063,3 +1063,21 @@ def test_lazyframe_resolver_applied_filter_not_in_projection(
     r = InMemoryLazyFrameResolver(df.lazy(), use_filter_drop_columns_idx=True)
     out = r.lazy().filter(predicate).select("k").collect()
     assert out.to_dict(as_series=False) == {"k": [7]}
+
+
+def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
+    # A resolver that is CSE-equal to itself may share one result across parents,
+    # so a use outside a join does not take away its early resolution.
+    resolver = JoinOrderResolver(
+        pl.LazyFrame({"k": [1, 2], "v": [3, 4]}),
+        cse_eq=lambda a, b: a is b,
+    )
+    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = resolver.lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    q = pl.concat([lf.join(keys, on="k").select("v"), lf.select("v")])
+    # Without CSE the uses are separate nodes sharing one cache.
+    out = q.collect(optimizations=pl.QueryOptFlags(comm_subplan_elim=False))
+    assert out["v"].to_list() == [3, 3, 4]
+    calls = resolver.resolve_lazyframe.call_args_list
+    assert None in [c.kwargs["projection"] for c in calls]
