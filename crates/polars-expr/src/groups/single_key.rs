@@ -368,6 +368,54 @@ where
         }
     }
 
+    /// Looks up the keys in `subset` in this grouper, in blocks as when
+    /// inserting. `f` gets the index of each key, and the group of the keys
+    /// that are found.
+    ///
+    /// # Safety
+    /// The subset indices must be in-bounds for `hash_keys`.
+    #[inline(always)]
+    unsafe fn probe_subset_impl(
+        &self,
+        hash_keys: &HashKeys,
+        subset: &[IdxSize],
+        mut f: impl FnMut(IdxSize, Option<IdxSize>),
+    ) {
+        let HashKeys::Single(hash_keys) = hash_keys else {
+            unreachable!()
+        };
+        let ca: &ChunkedArray<T> = hash_keys.keys.as_phys_any().downcast_ref().unwrap();
+        let arr = ca.downcast_as_array();
+        let validity = arr.validity().filter(|_| arr.has_nulls());
+        let null_group = if hash_keys.null_is_valid {
+            self.null_group_idx()
+        } else {
+            None
+        };
+
+        let prefetch = self.should_prefetch();
+        let mut hashes = [0; BLOCK_SIZE];
+        for block in subset.chunks(BLOCK_SIZE) {
+            for (hash, idx) in hashes.iter_mut().zip(block) {
+                *hash = self
+                    .random_state
+                    .tot_hash_one(arr.value_unchecked(*idx as usize));
+                if prefetch {
+                    self.keys.prefetch_get(*hash);
+                }
+            }
+
+            for (hash, idx) in hashes.iter().zip(block) {
+                let found = if validity.is_some_and(|v| !v.get_bit_unchecked(*idx as usize)) {
+                    null_group
+                } else {
+                    self.group_idx(*hash, &arr.value_unchecked(*idx as usize))
+                };
+                f(*idx, found);
+            }
+        }
+    }
+
     fn finalize_keys(&self, schema: &Schema, keys: Vec<K>) -> DataFrame {
         let (name, dtype) = schema.get_at_index(0).unwrap();
         let mut keys =
@@ -468,21 +516,29 @@ where
         });
     }
 
-    /// # Safety
-    /// All groupers must be a SingleKeyHashGrouper<T>.
-    unsafe fn mark_groups_partitioned_groupers(
+    unsafe fn probe_subset(
         &self,
-        groupers: &[Box<dyn Grouper>],
         hash_keys: &HashKeys,
-        partitioner: &HashPartitioner,
-        marks: &mut [MutableBitmap],
+        subset: &[IdxSize],
+        invert: bool,
+        probe_matches: &mut Vec<IdxSize>,
     ) {
-        assert!(marks.len() == groupers.len());
-        Self::probe_partitions(groupers, hash_keys, partitioner, |_idx, found| {
-            if let Some((p, group_idx)) = found {
-                marks
-                    .get_unchecked_mut(p)
-                    .set_unchecked(group_idx as usize, true);
+        self.probe_subset_impl(hash_keys, subset, |idx, found| {
+            if found.is_some() != invert {
+                probe_matches.push(idx);
+            }
+        });
+    }
+
+    unsafe fn mark_groups_subset(
+        &self,
+        hash_keys: &HashKeys,
+        subset: &[IdxSize],
+        marks: &mut MutableBitmap,
+    ) {
+        self.probe_subset_impl(hash_keys, subset, |_idx, found| {
+            if let Some(group_idx) = found {
+                marks.set_unchecked(group_idx as usize, true);
             }
         });
     }
