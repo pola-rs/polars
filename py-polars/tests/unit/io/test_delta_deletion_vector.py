@@ -1114,7 +1114,15 @@ def test_scan_delta_dv_falls_back_without_decoder(
 
 
 @pytest.mark.parametrize(
-    "entry", ["sink", "collect_batches", "collect_all", "collect_async", "explain"]
+    "entry",
+    [
+        "sink",
+        "collect_batches",
+        "collect_all",
+        "collect_async",
+        "explain",
+        "explain_all",
+    ],
 )
 def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
     entry: str,
@@ -1139,6 +1147,7 @@ def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
         "collect_all": lambda: pl.collect_all([lf]),
         "collect_async": lambda: asyncio.run(_collect_async()),
         "explain": lambda: lf.explain(),
+        "explain_all": lambda: pl.explain_all([lf]),
     }[entry]
     with pytest.warns(PerformanceWarning, match="polars-delta.*lazily") as record:
         run()
