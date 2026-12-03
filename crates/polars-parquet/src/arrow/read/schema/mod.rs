@@ -61,7 +61,11 @@ impl SchemaInferenceOptions {
 
     /// Like [`enter_nested`][Self::enter_nested], but only for a field the options name (by ID or
     /// name), without the default.
-    pub fn enter_nested_exact(&self, name: &str, id: Option<i32>) -> Option<&SchemaInferenceOptions> {
+    pub fn enter_nested_exact(
+        &self,
+        name: &str,
+        id: Option<i32>,
+    ) -> Option<&SchemaInferenceOptions> {
         id.and_then(|id| self.nested_by_id.get(&id))
             .or_else(|| self.nested.get(name))
             .map(|options| &**options)
