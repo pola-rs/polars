@@ -1527,6 +1527,40 @@ impl DataType {
         }
     }
 
+    /// Whether casting `self` to `to` maps distinct values to distinct values and loses none,
+    /// for the widenings Delta allows on a Map key (a key cast must not merge keys).
+    ///
+    /// Integers to a wider integer of the same signedness or from unsigned to a wider signed
+    /// one, `Float32` to `Float64`, signed integers of at most 32 bits to `Float64`, and
+    /// `Date` to a microsecond `Datetime` without time zone.
+    pub fn is_lossless_map_key_widening(&self, to: &DataType) -> bool {
+        use DataType::*;
+        fn bits(dtype: &DataType) -> Option<(u32, bool)> {
+            Some(match dtype {
+                Int8 => (8, true),
+                Int16 => (16, true),
+                Int32 => (32, true),
+                Int64 => (64, true),
+                UInt8 => (8, false),
+                UInt16 => (16, false),
+                UInt32 => (32, false),
+                UInt64 => (64, false),
+                _ => return None,
+            })
+        }
+        if let (Some((from_bits, from_signed)), Some((to_bits, to_signed))) = (bits(self), bits(to))
+        {
+            return to_bits > from_bits && (from_signed == to_signed || to_signed);
+        }
+        match (self, to) {
+            (Float32, Float64) => true,
+            (Int8 | Int16 | Int32, Float64) => true,
+            #[cfg(feature = "dtype-datetime")]
+            (Date, Datetime(TimeUnit::Microseconds, None)) => true,
+            _ => false,
+        }
+    }
+
     /// Answers if this type matches the given type of a schema.
     ///
     /// Allows (nested) Null types in this type to match any type in the schema,
