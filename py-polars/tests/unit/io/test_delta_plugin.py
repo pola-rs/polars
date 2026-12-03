@@ -1897,6 +1897,47 @@ def test_delta_plugin_credential_provider_keeps_metadata_cache(
         s3.server.shutdown()
 
 
+def test_delta_plugin_first_open_does_not_hold_the_lock_while_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars._plr as plr
+    from polars.io.delta import _plugin
+
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
+    real_plugin_scan = _plugin.plugin_scan
+    real_native_scan = plr._delta_plugin_scan
+    datasets: list[Any] = []
+    started: list[bool] = []
+    nested: list[Any] = []
+
+    def plugin_scan(dataset: Any, **options: Any) -> Any:
+        datasets.append(dataset)
+        return real_plugin_scan(dataset, **options)
+
+    def native_scan(*args: Any, **kwargs: Any) -> Any:
+        # What a credential provider does when it collects another frame of this scan:
+        # the native planner calls it while planning, and it opens the same scan again.
+        if not started:
+            started.append(True)
+            nested.append(real_plugin_scan(datasets[0], schema_only=True))
+        return real_native_scan(*args, **kwargs)
+
+    monkeypatch.setattr(_plugin, "plugin_scan", plugin_scan)
+    monkeypatch.setattr(plr, "_delta_plugin_scan", native_scan)
+    result: list[pl.Schema] = []
+    thread = threading.Thread(
+        target=lambda: result.append(pl.scan_delta(path).collect_schema()),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "the first open waits on itself"
+    assert result[0] == {"a": pl.Int64}
+    assert len(nested) == 1
+
+
 def _put_table(s3: Any, bucket: str, folder: Path) -> None:
     for file in folder.rglob("*"):
         if file.is_file():
