@@ -608,6 +608,15 @@ pub fn slice_broadcast_list(
     });
 
     let mut out: ListChunked = iter.collect_trusted();
+    // With only null rows, the inner dtype is not known from the rows.
+    if out.inner_dtype() != inner_dtype {
+        out = out
+            .cast(&DataType::List(Box::new(inner_dtype.clone())))
+            .unwrap()
+            .list()
+            .unwrap()
+            .clone();
+    }
     out.rename(name);
     out
 }

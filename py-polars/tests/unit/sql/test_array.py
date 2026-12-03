@@ -517,3 +517,6 @@ def test_array_slice() -> None:
     empty = pl.DataFrame({"lo": pl.Series([], dtype=pl.Int64)})
     res = empty.sql("SELECT [1, 2][lo:] AS s FROM self")
     assert res.schema == {"s": pl.List(pl.Int64)}
+    nulls = pl.DataFrame({"lo": pl.Series([None, None], dtype=pl.Int64)})
+    res = nulls.sql("SELECT [1, 2][lo:] AS s FROM self")
+    assert res.schema == {"s": pl.List(pl.Int64)}

@@ -154,23 +154,34 @@ impl TakenClauses {
 
 /// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
 /// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
-/// name, this is only done for a query that does not parse otherwise.
+/// name, this is only done for a query that does not parse otherwise, and where a query follows.
 fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
-    let is_keyword = |token: &Token, keyword: Keyword| matches!(token, Token::Word(word) if word.keyword == keyword);
+    let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let words: Vec<usize> = (0..tokens.len())
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
         .collect();
     let mut dropped = false;
     for (w, &i) in words.iter().enumerate() {
         let token = |at: Option<usize>| at.and_then(|w| words.get(w)).map(|&j| &tokens[j].token);
-        if !is_keyword(&tokens[i].token, Keyword::MATERIALIZED)
-            || token(Some(w + 1)) != Some(&Token::LParen)
-        {
+        let starts_query = token(Some(w + 1)) == Some(&Token::LParen)
+            && token(Some(w + 2)).is_some_and(|t| {
+                *t == Token::LParen
+                    || is_keyword(
+                        t,
+                        &[
+                            Keyword::SELECT,
+                            Keyword::WITH,
+                            Keyword::VALUES,
+                            Keyword::FROM,
+                        ],
+                    )
+            });
+        if !is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED]) || !starts_query {
             continue;
         }
-        let not = token(w.checked_sub(1)).is_some_and(|t| is_keyword(t, Keyword::NOT));
+        let not = token(w.checked_sub(1)).is_some_and(|t| is_keyword(t, &[Keyword::NOT]));
         let before = w.checked_sub(1 + not as usize);
-        if token(before).is_some_and(|t| is_keyword(t, Keyword::AS)) {
+        if token(before).is_some_and(|t| is_keyword(t, &[Keyword::AS])) {
             if not {
                 tokens[words[w - 1]].token = Token::Whitespace(Whitespace::Space);
             }
