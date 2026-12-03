@@ -41,11 +41,21 @@ pub enum SortedAggs {
     Reduce(Arc<Vec<SortedReduction>>),
 }
 
+/// The reductions of the rows of an open group, whose first rows have been reduced and dropped.
+/// One group each.
+type Carry = Vec<Box<dyn GroupedReduction>>;
+
 /// The state a task reuses over morsels.
 struct Local {
     /// The lengths of the groups.
     idxs: Vec<IdxSize>,
     reductions: Vec<Box<dyn GroupedReduction>>,
+    scratch: Scratch,
+}
+
+/// Buffers reused by the updates of the reductions.
+#[derive(Default)]
+struct Scratch {
     /// The row offsets at which the chunks of the columns of a reduction end.
     cuts: Vec<usize>,
     /// The runs of the groups in a chunk, and the starts (relative to the chunk) of their groups:
@@ -96,6 +106,147 @@ fn take_ascending(column: &Column, idxs: &[IdxSize]) -> Column {
     out.unwrap().into_column()
 }
 
+/// Updates `reduction` with the runs of the `num_groups` groups of `df`, which start at the rows
+/// `group_starts`. Reductions without runs need `s.group_idxs` to hold the group of every row.
+fn update_reduction(
+    reduction: &mut Box<dyn GroupedReduction>,
+    col_names: &[PlSmallStr],
+    df: &DataFrame,
+    group_starts: &[IdxSize],
+    s: &mut Scratch,
+) -> PolarsResult<()> {
+    let height = df.height();
+    let num_groups = group_starts.len();
+    let cols = col_names
+        .iter()
+        .map(|c| df.column(c))
+        .collect::<PolarsResult<Vec<_>>>()?;
+
+    // The reductions need single chunks. Feed them the ranges between the
+    // ends of the chunks of the columns one at a time: a group in several
+    // ranges keeps its state, and a first or last value is taken in order.
+    s.cuts.clear();
+    for c in &cols {
+        let mut end = 0;
+        for len in c.as_materialized_series().chunk_lengths() {
+            end += len;
+            s.cuts.push(end);
+        }
+    }
+    s.cuts.sort_unstable();
+    s.cuts.dedup();
+
+    let mut a = 0;
+    for &b in &s.cuts {
+        if b <= a {
+            continue;
+        }
+        let n = b - a;
+        let in_cols = cols
+            .iter()
+            .map(|c| {
+                let c = if n == height {
+                    (*c).clone()
+                } else {
+                    c.slice((a as i64, n))
+                };
+                if c.n_chunks() > 1 { c.rechunk() } else { c }
+            })
+            .collect::<Vec<_>>();
+        let in_cols = in_cols.iter().collect::<Vec<_>>();
+        // SAFETY: the rows and groups are in bounds, the runs are those of
+        // the groups in the rows, and no group is evicted.
+        unsafe {
+            if reduction.supports_runs() && a == 0 && b == height {
+                // The whole unit: group `g` is run `g`, which all the
+                // reductions share.
+                if !s.full_runs_ready {
+                    s.full_runs.clear();
+                    s.full_runs.extend((0..num_groups).map(|g| GroupRun {
+                        pos: g as IdxSize,
+                        len: group_starts.get(g + 1).map_or(height as IdxSize, |s| *s)
+                            - group_starts[g],
+                    }));
+                    extend_identity(&mut s.ident, num_groups);
+                    s.full_runs_ready = true;
+                }
+                reduction.update_groups_runs(
+                    &in_cols,
+                    group_starts,
+                    EvictIdx::cast_slice(&s.ident[..num_groups]),
+                    &s.full_runs,
+                    0,
+                )?;
+            } else if reduction.supports_runs() {
+                // The groups with rows in `a..b`.
+                let g0 = group_starts.partition_point(|s| *s as usize <= a) - 1;
+                let g1 = group_starts.partition_point(|s| (*s as usize) < b);
+                let group_end = |g: usize| {
+                    group_starts
+                        .get(g + 1)
+                        .map_or(height, |s| *s as usize)
+                        .min(b)
+                };
+                s.runs.clear();
+                s.runs.extend((g0..g1).map(|g| GroupRun {
+                    pos: (g - g0) as IdxSize,
+                    len: (group_end(g) - (group_starts[g] as usize).max(a)) as IdxSize,
+                }));
+                s.starts.clear();
+                s.starts.extend(
+                    group_starts[g0..g1]
+                        .iter()
+                        .map(|s| (*s as usize).max(a) as IdxSize - a as IdxSize),
+                );
+                extend_identity(&mut s.ident, g1);
+                reduction.update_groups_runs(
+                    &in_cols,
+                    &s.starts,
+                    EvictIdx::cast_slice(&s.ident[g0..g1]),
+                    &s.runs,
+                    0,
+                )?;
+            } else {
+                extend_identity(&mut s.subset, n);
+                reduction.update_groups_subset(&in_cols, &s.subset[..n], &s.group_idxs[a..b], 0)?;
+            }
+        }
+        a = b;
+    }
+    Ok(())
+}
+
+/// Reduces all rows of `buf_df`, which are one run of equal keys, but the last into `carry`, and
+/// drops them.
+fn absorb_rows(
+    reductions: &[SortedReduction],
+    carry: &mut Option<Carry>,
+    scratch: &mut Scratch,
+    buf_df: &mut DataFrame,
+) -> PolarsResult<()> {
+    let height = buf_df.height();
+    let head = buf_df.slice((0i64, height - 1));
+    let carry = carry.get_or_insert_with(|| {
+        reductions
+            .iter()
+            .map(|r| {
+                let mut r = r.reduction.new_empty();
+                r.resize(1);
+                r
+            })
+            .collect()
+    });
+    scratch.full_runs_ready = false;
+    scratch.group_idxs.clear();
+    scratch.group_idxs.resize(height - 1, 0);
+    for (spec, reduction) in reductions.iter().zip(carry.iter_mut()) {
+        update_reduction(reduction, &spec.cols, &head, &[0], scratch)?;
+    }
+    drop(head);
+    *buf_df = buf_df.slice((height as i64 - 1, 1));
+    Ok(())
+}
+
 /// Makes `v` start with `0..n`.
 fn extend_identity(v: &mut Vec<IdxSize>, n: usize) {
     if v.len() < n {
@@ -113,14 +264,7 @@ impl Local {
         Self {
             idxs: Vec::new(),
             reductions,
-            cuts: Vec::new(),
-            runs: Vec::new(),
-            starts: Vec::new(),
-            full_runs: Vec::new(),
-            full_runs_ready: false,
-            ident: Vec::new(),
-            subset: Vec::new(),
-            group_idxs: Vec::new(),
+            scratch: Scratch::default(),
         }
     }
 }
@@ -167,6 +311,10 @@ fn last_run_start(key: &Series) -> usize {
 
 pub struct SortedGroupBy {
     buf_df: DataFrame,
+    /// The reductions of the rows before the first row of `buf_df`, which are those of its first
+    /// run of equal keys, a group that is not complete. `buf_df` keeps the last of those rows, so
+    /// that it has the key.
+    carry: Option<Carry>,
 
     seq: MorselSeq,
 
@@ -188,6 +336,7 @@ impl SortedGroupBy {
         let buf_df = DataFrame::empty_with_arc_schema(input_schema.clone());
         Self {
             buf_df,
+            carry: None,
             seq: MorselSeq::default(),
             key,
             aggs,
@@ -203,6 +352,7 @@ impl SortedGroupBy {
         local: &mut Local,
         df: DataFrame,
         windows_slice: Option<Slice>,
+        carry: Option<&Carry>,
     ) -> PolarsResult<DataFrame> {
         let idxs = &mut local.idxs;
         let column = df.column(key).unwrap();
@@ -254,15 +404,12 @@ impl SortedGroupBy {
                 }
             },
             SortedAggs::Reduce(reductions) => {
-                let height = df.height();
-
                 // Reductions without runs get the group of every row.
                 if local.reductions.iter().any(|r| !r.supports_runs()) {
-                    local.group_idxs.clear();
+                    let group_idxs = &mut local.scratch.group_idxs;
+                    group_idxs.clear();
                     for (g, len) in idxs.iter().enumerate() {
-                        local
-                            .group_idxs
-                            .resize(local.group_idxs.len() + *len as usize, g as IdxSize);
+                        group_idxs.resize(group_idxs.len() + *len as usize, g as IdxSize);
                     }
                 }
 
@@ -274,120 +421,31 @@ impl SortedGroupBy {
                     offset += v;
                 });
                 let group_starts: &[IdxSize] = idxs;
-                local.full_runs_ready = false;
+                local.scratch.full_runs_ready = false;
                 let column = df.column(key).unwrap();
                 columns.push(take_ascending(column, group_starts));
 
-                for (spec, reduction) in reductions.iter().zip(local.reductions.iter_mut()) {
+                for (i, (spec, reduction)) in reductions
+                    .iter()
+                    .zip(local.reductions.iter_mut())
+                    .enumerate()
+                {
                     reduction.resize(num_groups as IdxSize);
                     if num_groups > 0 {
-                        let cols = spec
-                            .cols
-                            .iter()
-                            .map(|c| df.column(c))
-                            .collect::<PolarsResult<Vec<_>>>()?;
-
-                        // The reductions need single chunks. Feed them the ranges between the
-                        // ends of the chunks of the columns one at a time: a group in several
-                        // ranges keeps its state, and a first or last value is taken in order.
-                        local.cuts.clear();
-                        for c in &cols {
-                            let mut end = 0;
-                            for len in c.as_materialized_series().chunk_lengths() {
-                                end += len;
-                                local.cuts.push(end);
-                            }
+                        // The open group at the start of the unit continues the carried state.
+                        if let Some(carry) = carry
+                            && windows_offset == 0
+                        {
+                            // SAFETY: both have a group 0.
+                            unsafe { reduction.combine_subset(carry[i].as_ref(), &[0], &[0])? };
                         }
-                        local.cuts.sort_unstable();
-                        local.cuts.dedup();
-
-                        let mut a = 0;
-                        for &b in &local.cuts {
-                            if b <= a {
-                                continue;
-                            }
-                            let n = b - a;
-                            let in_cols = cols
-                                .iter()
-                                .map(|c| {
-                                    let c = if n == height {
-                                        (*c).clone()
-                                    } else {
-                                        c.slice((a as i64, n))
-                                    };
-                                    if c.n_chunks() > 1 { c.rechunk() } else { c }
-                                })
-                                .collect::<Vec<_>>();
-                            let in_cols = in_cols.iter().collect::<Vec<_>>();
-                            // SAFETY: the rows and groups are in bounds, the runs are those of
-                            // the groups in the rows, and no group is evicted.
-                            unsafe {
-                                if reduction.supports_runs() && a == 0 && b == height {
-                                    // The whole unit: group `g` is run `g`, which all the
-                                    // reductions share.
-                                    if !local.full_runs_ready {
-                                        local.full_runs.clear();
-                                        local.full_runs.extend((0..num_groups).map(|g| {
-                                            GroupRun {
-                                                pos: g as IdxSize,
-                                                len: group_starts
-                                                    .get(g + 1)
-                                                    .map_or(height as IdxSize, |s| *s)
-                                                    - group_starts[g],
-                                            }
-                                        }));
-                                        extend_identity(&mut local.ident, num_groups);
-                                        local.full_runs_ready = true;
-                                    }
-                                    reduction.update_groups_runs(
-                                        &in_cols,
-                                        group_starts,
-                                        EvictIdx::cast_slice(&local.ident[..num_groups]),
-                                        &local.full_runs,
-                                        0,
-                                    )?;
-                                } else if reduction.supports_runs() {
-                                    // The groups with rows in `a..b`.
-                                    let g0 = group_starts.partition_point(|s| *s as usize <= a) - 1;
-                                    let g1 = group_starts.partition_point(|s| (*s as usize) < b);
-                                    let group_end = |g: usize| {
-                                        group_starts
-                                            .get(g + 1)
-                                            .map_or(height, |s| *s as usize)
-                                            .min(b)
-                                    };
-                                    local.runs.clear();
-                                    local.runs.extend((g0..g1).map(|g| GroupRun {
-                                        pos: (g - g0) as IdxSize,
-                                        len: (group_end(g) - (group_starts[g] as usize).max(a))
-                                            as IdxSize,
-                                    }));
-                                    local.starts.clear();
-                                    local.starts.extend(
-                                        group_starts[g0..g1].iter().map(|s| {
-                                            (*s as usize).max(a) as IdxSize - a as IdxSize
-                                        }),
-                                    );
-                                    extend_identity(&mut local.ident, g1);
-                                    reduction.update_groups_runs(
-                                        &in_cols,
-                                        &local.starts,
-                                        EvictIdx::cast_slice(&local.ident[g0..g1]),
-                                        &local.runs,
-                                        0,
-                                    )?;
-                                } else {
-                                    extend_identity(&mut local.subset, n);
-                                    reduction.update_groups_subset(
-                                        &in_cols,
-                                        &local.subset[..n],
-                                        &local.group_idxs[a..b],
-                                        0,
-                                    )?;
-                                }
-                            }
-                            a = b;
-                        }
+                        update_reduction(
+                            reduction,
+                            &spec.cols,
+                            &df,
+                            group_starts,
+                            &mut local.scratch,
+                        )?;
                     }
                     columns.push(reduction.finalize()?.with_name(spec.name.clone()).into());
                 }
@@ -456,6 +514,7 @@ impl ComputeNode for SortedGroupBy {
                     &mut Local::new(&self.aggs),
                     std::mem::take(&mut self.buf_df),
                     self.slice,
+                    self.carry.as_ref(),
                 )
                 .await?;
 
@@ -475,7 +534,7 @@ impl ComputeNode for SortedGroupBy {
         let mut recv = recv.serial();
         let send = send_ports[0].take().unwrap().parallel();
 
-        let (mut distributor, rxs) = morsel_distributor(
+        let (mut distributor, rxs) = morsel_distributor::<(Option<Slice>, Option<Carry>)>(
             send.len(),
             *DEFAULT_DISTRIBUTOR_BUFFER_SIZE,
             self.seq_offset.clone(),
@@ -491,11 +550,19 @@ impl ComputeNode for SortedGroupBy {
             let state = state.in_memory_exec_state.split();
             let mut local = Local::new(&self.aggs);
             scope.spawn_task(TaskPriority::High, async move {
-                while let Ok((mut morsel, windows_slice)) = rx.recv().await {
+                while let Ok((mut morsel, (windows_slice, carry))) = rx.recv().await {
                     morsel = morsel
                         .async_try_map::<PolarsError, _, _>(async |df| {
-                            Self::evaluate_one(&key, &aggs, &state, &mut local, df, windows_slice)
-                                .await
+                            Self::evaluate_one(
+                                &key,
+                                &aggs,
+                                &state,
+                                &mut local,
+                                df,
+                                windows_slice,
+                                carry.as_ref(),
+                            )
+                            .await
                         })
                         .await?;
                     morsel.set_consume_token(wg.token());
@@ -514,6 +581,7 @@ impl ComputeNode for SortedGroupBy {
         //
         // This finds boundaries to distribute to worker threads over.
         let min_unit_rows = MIN_UNIT_MORSELS * get_ideal_morsel_size();
+        let mut scratch = Scratch::default();
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
             while let Ok(morsel) = recv.recv().await
                 && self.slice.is_none_or(|s| !s.is_empty())
@@ -534,6 +602,12 @@ impl ComputeNode for SortedGroupBy {
                 let lst = buf_key_column.get(buf_key_column.len() - 1).unwrap();
 
                 if fst == lst {
+                    // One group so far: don't hold its rows once there are many, reduce them.
+                    if let SortedAggs::Reduce(reductions) = &self.aggs
+                        && self.buf_df.height() >= min_unit_rows
+                    {
+                        absorb_rows(reductions, &mut self.carry, &mut scratch, &mut self.buf_df)?;
+                    }
                     continue;
                 }
 
@@ -541,7 +615,10 @@ impl ComputeNode for SortedGroupBy {
                 let num_flushable = last_run_start(&buf_key_column);
 
                 // Wait for more rows if the groups are few: the rest is cut once the input ends.
-                if num_flushable < min_unit_rows && mostly_long_runs(&buf_key_column, num_flushable)
+                // The rows of a last run that is long are not waited for.
+                if num_flushable < min_unit_rows
+                    && self.buf_df.height() < 2 * min_unit_rows
+                    && mostly_long_runs(&buf_key_column, num_flushable)
                 {
                     continue;
                 }
@@ -550,6 +627,8 @@ impl ComputeNode for SortedGroupBy {
                 (df, self.buf_df) = self.buf_df.split_at(num_flushable as i64);
 
                 let windows_slice = self.slice;
+                // The first run of the unit is the carried one.
+                let carry = self.carry.take();
 
                 if let Some(slice) = windows_slice {
                     let buf_key_column = buf_key_column.head(Some(num_flushable));
@@ -571,7 +650,7 @@ impl ComputeNode for SortedGroupBy {
                 if distributor
                     .send((
                         Morsel::new_unregistered(df, seq, source_token),
-                        windows_slice,
+                        (windows_slice, carry),
                     ))
                     .await
                     .is_err()

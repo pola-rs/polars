@@ -783,6 +783,69 @@ def test_sorted_group_by_counts_are_evaluated_on_groups(
     assert_frame_equal(collect_streaming(q), q.collect(engine="in-memory"))
 
 
+def _long_group_frame(lengths: Sequence[int]) -> pl.DataFrame:
+    rng = np.random.default_rng(len(lengths))
+    n = sum(lengths)
+    return pl.DataFrame(
+        {
+            "k": np.repeat(np.arange(len(lengths)), lengths),
+            "i": pl.Series(
+                [None if x % 7 == 0 else int(x) for x in rng.integers(-50, 50, n)],
+                dtype=pl.Int64,
+            ),
+            "f": pl.Series(
+                [None if x < 0.15 else x * 10 - 3 for x in rng.random(n)],
+                dtype=pl.Float64,
+            ),
+            "s": pl.Series(
+                [None if x % 5 == 0 else f"s{x}" for x in rng.integers(0, 9, n)],
+                dtype=pl.String,
+            ),
+            "b": pl.Series(
+                [None if x == 2 else bool(x) for x in rng.integers(0, 3, n)],
+                dtype=pl.Boolean,
+            ),
+            "i8": pl.Series(rng.integers(-100, 100, n), dtype=pl.Int8),
+        }
+    )
+
+
+# Groups that are far longer than the rows the node waits for (8 morsels of 50 rows) and span
+# many morsels: first, in the middle, last, and the only one.
+LONG_GROUPS = [
+    [6000, 3, 4000, 1, 7000],
+    [3, 9000, 2],
+    [500, 7000],
+    [7000, 500],
+    [9000],
+]
+
+
+@pytest.mark.parametrize("lengths", LONG_GROUPS)
+def test_sorted_group_by_long_groups(
+    lengths: list[int], plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "50")
+    df = _long_group_frame(lengths)
+    aggs = [
+        *REDUCIBLE,
+        pl.col("i").last().alias("i_last"),
+        pl.col("s").first().alias("s_first"),
+    ]
+    plain = df.lazy().group_by("k", maintain_order=True).agg(aggs)
+    q = df.lazy().set_sorted("k").group_by("k", maintain_order=True).agg(aggs)
+    assert "reductions" in sorted_node_label(q)
+    expected = plain.collect(engine="in-memory")
+    assert_frame_equal(collect_streaming(q), expected, check_exact=False)
+    assert_frame_equal(collect_streaming(plain), expected, check_exact=False)
+    for offset, length in [(0, 1), (1, 2), (len(lengths) - 1, 1), (0, 100)]:
+        assert_frame_equal(
+            collect_streaming(q.slice(offset, length)),
+            expected.slice(offset, length),
+            check_exact=False,
+        )
+
+
 def test_sorted_group_by_item_over_batches(plmonkeypatch: PlMonkeyPatch) -> None:
     # A worker reuses its reductions for the next unit of groups: counts of the first must
     # not remain.
