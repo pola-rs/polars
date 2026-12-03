@@ -958,3 +958,5 @@ def test_cte_materialized_hint() -> None:
         """
     )
     assert res.to_series().to_list() == [1, 2, 3]
+    res = df.sql("SELECT a FROM self AS materialized(a)")
+    assert_frame_equal(res, df)

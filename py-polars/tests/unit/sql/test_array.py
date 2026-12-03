@@ -500,3 +500,14 @@ def test_array_slice() -> None:
     )
     with pytest.raises(SQLSyntaxError, match="with a step is not supported"):
         df.sql("SELECT xs[1:3:2] FROM self")
+
+    # A NULL bound gives NULL, and an unsigned lower bound of 0 is the start.
+    df = pl.DataFrame(
+        {
+            "xs": [[1, 2, 3]],
+            "hi": pl.Series([None], dtype=pl.Int64),
+            "lo": pl.Series([0], dtype=pl.UInt8),
+        }
+    )
+    res = df.sql("SELECT xs[1:hi] AS a, xs[lo:2] AS b FROM self")
+    assert res.rows() == [(None, [1, 2])]

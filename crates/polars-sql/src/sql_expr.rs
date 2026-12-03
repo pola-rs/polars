@@ -224,9 +224,6 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
         }
         // `WITH x AS [NOT] MATERIALIZED (...)` is a hint, and the parser only reads it as Postgres.
         if is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED]) {
-            let next = tokens[i + 1..]
-                .iter()
-                .find(|t| !matches!(t.token, Token::Whitespace(_)));
             let mut before = (0..i)
                 .rev()
                 .filter(|&j| !matches!(tokens[j].token, Token::Whitespace(_)));
@@ -242,8 +239,25 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
                 },
                 _ => None,
             };
+            // A query follows, where a table alias would be followed by its column names.
+            let mut after = tokens[i + 1..]
+                .iter()
+                .filter(|t| !matches!(t.token, Token::Whitespace(_)));
+            let starts_query = after.next().is_some_and(|t| t.token == Token::LParen)
+                && after.next().is_some_and(|t| {
+                    t.token == Token::LParen
+                        || is_keyword(
+                            &t.token,
+                            &[
+                                Keyword::SELECT,
+                                Keyword::WITH,
+                                Keyword::VALUES,
+                                Keyword::FROM,
+                            ],
+                        )
+                });
             if let Some(not) = hint
-                && next.is_some_and(|t| t.token == Token::LParen)
+                && starts_query
             {
                 for j in not.into_iter().chain([i]) {
                     tokens[j].token = Token::Whitespace(Whitespace::Space);
@@ -3600,7 +3614,8 @@ pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
 /// Allow an expression that represents a 1-indexed parameter to
 /// be adjusted from 1-indexed (SQL) to 0-indexed (Rust/Polars)
 /// `xs[lower:upper]`: the elements from 1-based position `lower` to `upper`, both included. A
-/// negative position counts from the end, a missing one is the start or the end.
+/// negative position counts from the end, a missing one is the start or the end, and a NULL one
+/// gives NULL.
 fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) -> Expr {
     let int = |e: &Option<Expr>| match e {
         None => Some(None),
@@ -3619,19 +3634,28 @@ fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) ->
     // The 0-based start, and the end that is not included.
     let start = match lower {
         None => lit(0i64),
-        Some(lower) => when(lower.clone().lt(lit(0)))
-            .then(len.clone() + lower.clone())
-            .otherwise(lower - lit(1))
-            .clip_min(lit(0)),
+        Some(lower) => {
+            let lower = lower.cast(DataType::Int64);
+            when(lower.clone().lt(lit(0)))
+                .then(len.clone() + lower.clone())
+                .otherwise(lower - lit(1))
+                .clip_min(lit(0))
+        },
     };
-    let end = match upper {
-        None => len,
-        Some(upper) => when(upper.clone().lt(lit(0)))
-            .then(len + upper.clone() + lit(1))
-            .otherwise(upper),
+    let Some(upper) = upper else {
+        return xs.list().slice(start, lit(LiteralValue::untyped_null()));
     };
-    xs.list()
-        .slice(start.clone(), (end - start).clip_min(lit(0)))
+    let upper = upper.cast(DataType::Int64);
+    let end = when(upper.clone().lt(lit(0)))
+        .then(len + upper.clone() + lit(1))
+        .otherwise(upper.clone());
+    // A NULL length would slice to the end.
+    when(upper.is_null())
+        .then(lit(LiteralValue::untyped_null()))
+        .otherwise(
+            xs.list()
+                .slice(start.clone(), (end - start).clip_min(lit(0))),
+        )
 }
 
 pub(crate) fn adjust_one_indexed_param(idx: Expr, null_if_zero: bool) -> Expr {

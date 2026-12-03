@@ -39,7 +39,7 @@ use sqlparser::tokenizer::Span;
 
 use crate::context::is_using_left_key;
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
-use crate::group_context::{is_marked_aggregate, mark_aggregate};
+use crate::group_context::{has_marked_aggregate, is_marked_aggregate, mark_aggregate};
 use crate::grouping_sets::MAX_GROUPING_ARGS;
 use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
 use crate::literal_folding::fold_scalar;
@@ -1748,8 +1748,7 @@ impl PolarsSQLFunctions {
         })
     }
 
-    /// Whether the result of this aggregate depends on the order of its values. Others, as
-    /// SUM, read an `ORDER BY` in their arguments as a no-op.
+    /// Whether the result of this aggregate depends on the order of its values.
     fn reads_values_in_order(&self) -> bool {
         use PolarsSQLFunctions::*;
         matches!(
@@ -1825,8 +1824,10 @@ impl SQLFunctionVisitor<'_> {
         }
         self.reads_rows = function_name.is_builtin_aggregate();
         let order_by = std::mem::take(&mut self.order_by);
-        if function_name.reads_values_in_order() {
-            self.value_order = self.sort_keys(&order_by)?;
+        match self.sort_keys(&order_by)? {
+            Some(keys) if function_name.reads_values_in_order() => self.value_order = Some(keys),
+            Some((by, _)) => self.check_unused_sort_keys(&by)?,
+            None => {},
         }
         self.string_input = function_name.takes_string_input();
         self.check_window_shape(&function_name)?;
@@ -4149,6 +4150,20 @@ impl SQLFunctionVisitor<'_> {
             Some((by, options)) => expr.sort_by(by, options),
             None => expr,
         })
+    }
+
+    /// Checks the keys of an `ORDER BY` that is not applied, as it does not change the result.
+    fn check_unused_sort_keys(&mut self, by: &[Expr]) -> PolarsResult<()> {
+        polars_ensure!(
+            !by.iter().any(has_marked_aggregate),
+            SQLSyntax: "aggregate function calls cannot be nested"
+        );
+        if let Some(schema) = self.active_schema {
+            for key in by {
+                self.ctx.with_typed_subqueries(key)?.to_field(schema)?;
+            }
+        }
+        Ok(())
     }
 
     /// The sort keys of `order_by`, without the constant ones, and their options. The sort is

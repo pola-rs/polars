@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError, SQLSyntaxError
+from polars.exceptions import (
+    ColumnNotFoundError,
+    ComputeError,
+    InvalidOperationError,
+    SQLSyntaxError,
+)
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -1821,3 +1826,9 @@ def test_aggregate_order_by(engine: EngineType) -> None:
     # The ORDER BY picks which of the rows tied on `b` gives the value.
     query = "SELECT MAX_BY(a, b ORDER BY a DESC) AS m FROM self"
     assert df.lazy().sql(query).collect(engine=engine).item() == 2
+
+    # An ORDER BY that is not applied is still checked.
+    with pytest.raises(ColumnNotFoundError, match="missing"):
+        df.sql("SELECT SUM(a ORDER BY missing) FROM self")
+    with pytest.raises(SQLSyntaxError, match="cannot be nested"):
+        df.sql("SELECT SUM(a ORDER BY SUM(a)) FROM self")
