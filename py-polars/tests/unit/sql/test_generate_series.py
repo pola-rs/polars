@@ -159,6 +159,10 @@ def test_series_table_function_in_query() -> None:
             [(1, 0), (2, 0), (2, 1)],
         ),
         (
+            "SELECT t.a, RANGE.range FROM t CROSS JOIN LATERAL RANGE(t.a)",
+            [(1, 0), (2, 0), (2, 1)],
+        ),
+        (
             "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, t.a) AS g(v) "
             "ON TRUE",
             [(None, None), (1, 1), (2, 1), (2, 2)],

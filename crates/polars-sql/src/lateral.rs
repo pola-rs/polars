@@ -272,6 +272,8 @@ fn table(name: &Ident) -> TableFactor {
 /// A call of `generate_series` or `range` in FROM, which may read the relations before it.
 pub(crate) struct SeriesCall<'a> {
     function_name: String,
+    /// The name as written, which names the relation without an alias.
+    spelled: &'a Ident,
     args: &'a [FunctionArg],
     alias: Option<&'a TableAlias>,
 }
@@ -310,7 +312,8 @@ pub(crate) fn series_call(relation: &TableFactor) -> Option<SeriesCall<'_>> {
     let [function_name] = name.0.as_slice() else {
         return None;
     };
-    let function_name = function_name.as_ident()?.value.to_lowercase();
+    let spelled = function_name.as_ident()?;
+    let function_name = spelled.value.to_lowercase();
     let is_series = matches!(
         function_name.parse::<PolarsTableFunctions>(),
         Ok(PolarsTableFunctions::GenerateSeries | PolarsTableFunctions::Range)
@@ -323,6 +326,7 @@ pub(crate) fn series_call(relation: &TableFactor) -> Option<SeriesCall<'_>> {
     });
     (is_series && plain_args && plain_alias).then(|| SeriesCall {
         function_name,
+        spelled,
         args,
         alias: alias.as_ref(),
     })
@@ -357,7 +361,7 @@ impl SeriesCall<'_> {
         // The item is renamed by the alias, so that its name doesn't hide an argument.
         let query = select_values([(unnest.clone(), "__POLARS_SERIES")]).ok()?;
         let (name, column) = match self.alias {
-            None => (Ident::new(&self.function_name), None),
+            None => (self.spelled.clone(), None),
             Some(alias) => (alias.name.clone(), alias.columns.first().cloned()),
         };
         let column = column.unwrap_or_else(|| TableAliasColumnDef {
