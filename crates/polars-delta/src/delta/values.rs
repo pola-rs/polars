@@ -32,6 +32,7 @@ impl<'a> Sv<'a> {
         matches!(self, Sv::Null)
     }
     /// A child of an object; `Null` when absent or not an object.
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> &Sv<'a> {
         match self {
             Sv::Obj(entries) => entries
@@ -44,7 +45,7 @@ impl<'a> Sv<'a> {
     }
     /// The children of an object by name, the last entry winning as in [`Sv::get`]: one pass for
     /// looking up many children, which `get` would scan for once each.
-    fn children(&self) -> std::collections::HashMap<&str, &Sv<'a>> {
+    fn children(&self) -> std::collections::BTreeMap<&str, &Sv<'a>> {
         match self {
             Sv::Obj(entries) => entries.iter().map(|(k, v)| (k.as_ref(), v)).collect(),
             _ => Default::default(),
