@@ -2347,7 +2347,7 @@ def test_delta_plugin_time_travel_before_the_only_commit_above_a_checkpoint(
     pa = pytest.importorskip("pyarrow")
     deltalake = pytest.importorskip("deltalake")
     deltalake.write_deltalake(path, pa.table({"x": [8]}), mode="append")
-    # Only the checkpoint of 7 and commit 8 are left: 7 is the earliest version to rebuild.
+    # Only the checkpoint of 7 and commit 8 are left: 7 is the earliest to rebuild.
     (path / "_delta_log" / f"{7:020}.json").unlink()
 
     scan = pl.scan_delta(path, version=datetime(2000, 1, 1, tzinfo=UTC))
@@ -2460,7 +2460,6 @@ def test_delta_plugin_retries_native_planning_when_a_supplied_table_advances(
     assert native[-1] is True
 
 
-
 @pytest.mark.write_disk
 def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2516,4 +2515,3 @@ def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
     inner[0].join()
     assert len(versions) == 2
     assert versions[0] == versions[1] == resolver._resolved_version
-
