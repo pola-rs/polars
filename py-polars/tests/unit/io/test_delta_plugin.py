@@ -2461,3 +2461,46 @@ def test_delta_plugin_supplied_table_metadata_commit_keeps_the_scan_usable(
     restored = pickle.loads(pickle.dumps(scan))
     assert restored.collect().rows() == [(1, 2)]
     assert scan.collect().rows() == [(1, 2)]
+
+
+@pytest.mark.parametrize("engine", ["auto", "streaming"])
+def test_delta_plugin_widened_map_key_reads_a_file_from_before(
+    tmp_path: Path, engine: Any
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    delta_type = {
+        "type": "map",
+        "keyType": "double",
+        "valueType": "string",
+        "valueContainsNull": True,
+    }
+    change = {"fromType": "float", "toType": "double", "fieldPath": "key"}
+    path = _table(
+        tmp_path / "t",
+        [_field("a", delta_type, **{"delta.typeChanges": [change]})],
+        [],
+        features=["typeWidening"],
+    )
+    # Written when the key was still a float.
+    file = path / "data.parquet"
+    dtype = pa.map_(pa.float32(), pa.string())
+    pq.write_table(pa.table({"a": pa.array([[(1.5, "k")]], type=dtype)}), file)
+    with (path / "_delta_log/00000000000000000000.json").open("a") as f:
+        f.write(
+            "\n"
+            + json.dumps(
+                {
+                    "add": {
+                        "path": file.name,
+                        "size": file.stat().st_size,
+                        "partitionValues": {},
+                        "dataChange": True,
+                    }
+                }
+            )
+        )
+    out = pl.scan_delta(path).collect(engine=engine)
+    assert out.schema == {"a": pl.Map(pl.Float64, pl.String)}
+    assert out.to_arrow()["a"].to_pylist() == [[(1.5, "k")]]
