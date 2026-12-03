@@ -639,19 +639,8 @@ impl LazyFrame {
     /// `engine`.
     ///
     /// The query is optimized prior to execution.
-    pub fn collect_with_engine(mut self, engine: Engine) -> PolarsResult<QueryResult> {
-        let engine = match engine {
-            Engine::Streaming => Engine::Streaming,
-            _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
-            Engine::Auto => {
-                if self.opt_state.eager() || cfg!(not(feature = "streaming")) {
-                    Engine::InMemory
-                } else {
-                    Engine::Streaming
-                }
-            },
-            v => v,
-        };
+    pub fn collect_with_engine(self, engine: Engine) -> PolarsResult<QueryResult> {
+        let engine = self.resolve_engine(engine);
 
         if engine != Engine::Streaming
             && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
@@ -662,6 +651,27 @@ impl LazyFrame {
                 }
             })
         }
+        self.plan_with_engine(engine)?.run()
+    }
+
+    fn resolve_engine(&self, engine: Engine) -> Engine {
+        match engine {
+            Engine::Streaming => Engine::Streaming,
+            _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
+            Engine::Auto => {
+                if self.opt_state.eager() || cfg!(not(feature = "streaming")) {
+                    Engine::InMemory
+                } else {
+                    Engine::Streaming
+                }
+            },
+            v => v,
+        }
+    }
+
+    /// Resolve and optimize the query for `engine` (as returned by `resolve_engine`), on this
+    /// thread, without executing it.
+    fn plan_with_engine(mut self, engine: Engine) -> PolarsResult<EnginePlan> {
         match engine {
             Engine::Streaming => {
                 feature_gated!("streaming", self = self.with_streaming(true))
@@ -687,24 +697,11 @@ impl LazyFrame {
         })?;
         ir_plan.ensure_root_node_is_sink();
 
-        match engine {
-            Engine::Streaming => feature_gated!("streaming", {
-                polars_stream::run_query(
-                    ir_plan.lp_top,
-                    &mut ir_plan.lp_arena,
-                    &mut ir_plan.expr_arena,
-                    observer,
-                )
-            }),
-            Engine::InMemory | Engine::Gpu => run_in_memory_query(
-                ir_plan.lp_top,
-                &mut ir_plan.lp_arena,
-                &mut ir_plan.expr_arena,
-                engine,
-                observer,
-            ),
-            Engine::Auto => unreachable!(),
-        }
+        Ok(EnginePlan {
+            ir_plan,
+            engine,
+            observer,
+        })
     }
 
     pub fn explain_all(plans: Vec<DslPlan>, opt_state: OptFlags) -> PolarsResult<String> {
@@ -783,12 +780,29 @@ impl LazyFrame {
             chunk_size,
         )?;
         let runner = move || {
+            // The query is resolved and optimized here, on the thread that starts it (the
+            // caller's, so that Python can react to what its resolvers did before the first
+            // batch exists, and fail the start), and only executed on a worker.
+            // `POLARS_AUTO_STREAMING` plans on the worker.
+            let engine = ldf.resolve_engine(engine);
+            let planned = if engine != Engine::Streaming
+                && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
+            {
+                Err(ldf)
+            } else {
+                Ok(ldf.plan_with_engine(engine)?)
+            };
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                if let Err(e) = ldf.collect_with_engine(engine) {
+                let result = match planned {
+                    Ok(planned) => planned.run(),
+                    Err(ldf) => ldf.collect_with_engine(engine),
+                };
+                if let Err(e) = result {
                     runner_send.send(Err(e)).ok();
                 }
             });
+            Ok(())
         };
 
         let mut collect_batches = CollectBatches {
@@ -796,7 +810,7 @@ impl LazyFrame {
             runner: Some(Box::new(runner)),
         };
         if !lazy {
-            collect_batches.start();
+            collect_batches.start()?;
         }
         Ok(collect_batches)
     }
@@ -2439,16 +2453,51 @@ fn to_planned_query(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>)
     PlannedQuery::new(ir)
 }
 
+/// A query resolved and optimized for an engine, ready to execute.
+struct EnginePlan {
+    ir_plan: IRPlan,
+    engine: Engine,
+    observer: Option<Box<dyn polars_observer::QueryObserver>>,
+}
+
+impl EnginePlan {
+    fn run(mut self) -> PolarsResult<QueryResult> {
+        let ir_plan = &mut self.ir_plan;
+        match self.engine {
+            Engine::Streaming => feature_gated!("streaming", {
+                polars_stream::run_query(
+                    ir_plan.lp_top,
+                    &mut ir_plan.lp_arena,
+                    &mut ir_plan.expr_arena,
+                    self.observer,
+                )
+            }),
+            Engine::InMemory | Engine::Gpu => run_in_memory_query(
+                ir_plan.lp_top,
+                &mut ir_plan.lp_arena,
+                &mut ir_plan.expr_arena,
+                self.engine,
+                self.observer,
+            ),
+            Engine::Auto => unreachable!(),
+        }
+    }
+}
+
 pub struct CollectBatches {
     recv: Receiver<PolarsResult<DataFrame>>,
-    runner: Option<Box<dyn FnOnce() + Send + 'static>>,
+    runner: Option<Box<dyn FnOnce() -> PolarsResult<()> + Send + 'static>>,
 }
 
 impl CollectBatches {
     /// Start running the query, if not already.
-    pub fn start(&mut self) {
-        if let Some(runner) = self.runner.take() {
-            runner()
+    ///
+    /// Resolving and optimizing it happens here, on the calling thread: an error of that
+    /// is returned, and no batch will come.
+    pub fn start(&mut self) -> PolarsResult<()> {
+        match self.runner.take() {
+            Some(runner) => runner(),
+            None => Ok(()),
         }
     }
 }
@@ -2457,7 +2506,9 @@ impl Iterator for CollectBatches {
     type Item = PolarsResult<DataFrame>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.start();
+        if let Err(e) = self.start() {
+            return Some(Err(e));
+        }
         self.recv.recv().ok()
     }
 }
