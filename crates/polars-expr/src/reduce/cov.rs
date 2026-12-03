@@ -132,6 +132,50 @@ impl GroupedReduction for CovGroupedReduction {
         Ok(())
     }
 
+    fn supports_runs(&self) -> bool {
+        true
+    }
+
+    /// The moments of each run by the two-pass kernel, merged into the state of the group.
+    unsafe fn update_groups_runs(
+        &mut self,
+        values: &[&Column],
+        subset: &[IdxSize],
+        group_idxs: &[EvictIdx],
+        runs: &[GroupRun],
+        _seq_id: u64,
+    ) -> PolarsResult<()> {
+        assert!(values.len() == 2);
+        assert!(subset.len() == group_idxs.len());
+        let sx = values[0].cast(&DataType::Float64)?;
+        let sy = values[1].cast(&DataType::Float64)?;
+        let ax = sx.f64().unwrap().downcast_as_array();
+        let ay = sy.f64().unwrap().downcast_as_array();
+        for run in runs {
+            let pos = run.pos as usize;
+            let g = *group_idxs.get_unchecked(pos);
+            let start = *subset.get_unchecked(pos) as usize;
+            let len = run.len as usize;
+            let grp = self.values.get_unchecked_mut(g.idx());
+            if g.should_evict() {
+                let old = core::mem::take(grp);
+                self.evicted_values.push(old);
+            }
+            if ax.has_nulls() || ay.has_nulls() {
+                grp.combine(&polars_compute::moment::cov(
+                    &ax.clone().sliced_unchecked(start, len),
+                    &ay.clone().sliced_unchecked(start, len),
+                ));
+            } else {
+                grp.combine(&polars_compute::moment::cov_slices(
+                    ax.values().get_unchecked(start..start + len),
+                    ay.values().get_unchecked(start..start + len),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn combine_subset(
         &mut self,
         other: &dyn GroupedReduction,
@@ -271,6 +315,50 @@ impl GroupedReduction for PearsonCorrGroupedReduction {
                     self.evicted_values.push(old);
                 }
                 grp.insert_one(*x, *y);
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_runs(&self) -> bool {
+        true
+    }
+
+    /// The moments of each run by the two-pass kernel, merged into the state of the group.
+    unsafe fn update_groups_runs(
+        &mut self,
+        values: &[&Column],
+        subset: &[IdxSize],
+        group_idxs: &[EvictIdx],
+        runs: &[GroupRun],
+        _seq_id: u64,
+    ) -> PolarsResult<()> {
+        assert!(values.len() == 2);
+        assert!(subset.len() == group_idxs.len());
+        let sx = values[0].cast(&DataType::Float64)?;
+        let sy = values[1].cast(&DataType::Float64)?;
+        let ax = sx.f64().unwrap().downcast_as_array();
+        let ay = sy.f64().unwrap().downcast_as_array();
+        for run in runs {
+            let pos = run.pos as usize;
+            let g = *group_idxs.get_unchecked(pos);
+            let start = *subset.get_unchecked(pos) as usize;
+            let len = run.len as usize;
+            let grp = self.values.get_unchecked_mut(g.idx());
+            if g.should_evict() {
+                let old = core::mem::take(grp);
+                self.evicted_values.push(old);
+            }
+            if ax.has_nulls() || ay.has_nulls() {
+                grp.combine(&polars_compute::moment::pearson_corr(
+                    &ax.clone().sliced_unchecked(start, len),
+                    &ay.clone().sliced_unchecked(start, len),
+                ));
+            } else {
+                grp.combine(&polars_compute::moment::pearson_corr_slices(
+                    ax.values().get_unchecked(start..start + len),
+                    ay.values().get_unchecked(start..start + len),
+                ));
             }
         }
         Ok(())
