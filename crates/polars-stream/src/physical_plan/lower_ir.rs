@@ -1863,7 +1863,12 @@ fn lower_ir_inner(
                     input_schema.as_ref(),
                 )
                 .is_some();
+            // The parted node encodes the keys as rows, which objects do not support.
+            let keys_have_objects = key_names
+                .iter()
+                .any(|name| input_schema.get(name).unwrap().contains_objects());
             if are_keys_parted
+                && !keys_have_objects
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any

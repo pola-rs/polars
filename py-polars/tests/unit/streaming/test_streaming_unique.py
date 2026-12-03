@@ -486,3 +486,14 @@ def test_map_groups_on_a_windowed_group_by_has_no_facts(
         "t": [1, 2],
         "len": [6, 3],
     }
+
+
+def test_unique_on_object_keys_after_group_by() -> None:
+    lf = (
+        pl.LazyFrame({"k": pl.Series([1, 2, 1], dtype=pl.Object), "t": [0, 0, 0]})
+        .group_by("k", "t", maintain_order=True)
+        .agg(pl.len())
+    )
+    out = lf.unique(["k", "t"]).collect(engine="streaming")
+    assert out.height == 2
+    assert out.get_column("len").sort().to_list() == [1, 2]
