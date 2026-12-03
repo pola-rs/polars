@@ -1031,3 +1031,44 @@ def test_lazyframe_resolver_resolved_column_order_differs(
     out = lf.collect(engine=engine)
     assert out.columns == expected.columns
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+def test_lazyframe_resolver_shared_node_under_and_outside_join() -> None:
+    # A resolver (not CSE-equal to itself) reached both under a join and outside
+    # one must be resolved once per parent, not once for both.
+    calls = 0
+
+    class CountingResolver(JoinOrderResolver):
+        def resolve_lazyframe(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return pl.LazyFrame({"k": [1], "v": [calls]})
+
+    lf = CountingResolver(pl.LazyFrame({"k": [1], "v": [0]})).lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    out = pl.concat([lf.join(keys, on="k"), lf]).collect()
+    assert out["v"].to_list() == [1, 2]
+    assert calls == 2
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [pl.col("s").struct.field("a") == 1, pl.col("c") == 1],
+    ids=["struct", "plain"],
+)
+def test_lazyframe_resolver_applied_filter_not_in_projection(
+    predicate: pl.Expr,
+) -> None:
+    df = pl.DataFrame({"k": [7], "c": [1], "s": [{"a": 1}]})
+    r = InMemoryLazyFrameResolver(df.lazy(), use_filter_drop_columns_idx=True)
+    out = r.lazy().filter(predicate).select("k").collect()
+    assert out.to_dict(as_series=False) == {"k": [7]}
+
+
+def test_lazyframe_resolver_cached_resolves_are_bounded() -> None:
+    lf = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)})).lazy()
+    for i in range(100):
+        assert lf.filter(pl.col("k") == i).collect().item() == i
+    match = re.search(r"cached_resolves: (\d+)", lf.explain())
+    assert match is not None
+    assert int(match.group(1)) == 64
