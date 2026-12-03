@@ -2,10 +2,17 @@ name: Test Rust
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - crates/**
       - examples/**
       - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/test-rust.yml
   push:
     branches:
@@ -15,6 +22,8 @@ on:
       - crates/**
       - examples/**
       - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/test-rust.yml
 
 concurrency:
@@ -22,11 +31,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTFLAGS: -C debuginfo=0  # Do not produce debug symbols to keep memory usage down
+  RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
   RUST_BACKTRACE: 1
 
 jobs:
   test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -55,16 +65,19 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features --no-run
           -p polars-arrow
+          -p polars-cli
           -p polars-compute
           -p polars-core
           -p polars-defs
           -p polars-io
+          -p polars-io-ext-ffi
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
           -p polars-plan
           -p polars-row
           -p polars-sql
+          -p polars-stream
           -p polars-time
           -p polars-utils
 
@@ -73,20 +86,24 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features
           -p polars-arrow
+          -p polars-cli
           -p polars-compute
           -p polars-core
           -p polars-defs
           -p polars-io
+          -p polars-io-ext-ffi
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
           -p polars-plan
           -p polars-row
           -p polars-sql
+          -p polars-stream
           -p polars-time
           -p polars-utils
 
   integration-test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -117,6 +134,7 @@ jobs:
         run: cargo test --all-features -p polars --test it
 
   check-features:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -145,6 +163,7 @@ jobs:
         run: cargo check -p pyo3-polars --no-default-features --features pyo3-polars/derive,polars/bigidx
 
   check-dsl-schema:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

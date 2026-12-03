@@ -11,6 +11,7 @@ from polars.exceptions import (
     ComputeError,
     InvalidOperationError,
     SQLInterfaceError,
+    SQLSyntaxError,
 )
 from polars.testing import assert_frame_equal
 
@@ -222,6 +223,7 @@ def test_cast_errors(
     ("sql_type", "dtype", "value", "expected"),
     [
         ("date", pl.Date, "2000-02-01", date(2000, 2, 1)),
+        ("date", pl.Date, "2000/2/1", date(2000, 2, 1)),
         (
             "timestamp",
             pl.Datetime("us"),
@@ -254,22 +256,49 @@ def test_cast_string_to_temporal(
 
 
 @pytest.mark.parametrize(
-    ("sql_type", "dtype"),
+    ("sql_type", "dtype", "error", "match"),
     [
-        ("date", pl.Date),
-        ("timestamp", pl.Datetime("us")),
-        ("time", pl.Time),
+        ("date", pl.Date, InvalidOperationError, r"conversion .* failed|year first"),
+        (
+            "timestamp",
+            pl.Datetime("us"),
+            InvalidOperationError,
+            r"conversion .* failed|year first",
+        ),
+        ("time", pl.Time, ComputeError, "could not find an appropriate format"),
     ],
 )
-def test_try_cast_string_to_temporal_nulls(sql_type: str, dtype: pl.DataType) -> None:
+def test_try_cast_string_to_temporal_nulls(
+    sql_type: str, dtype: pl.DataType, error: type[Exception], match: str
+) -> None:
     df = pl.DataFrame({"s": ["not a temporal value"]})
 
     for operand in ("s", "'not a temporal value'"):
         res = df.sql(f"SELECT TRY_CAST({operand} AS {sql_type}) AS x FROM self")
         assert_frame_equal(res, pl.DataFrame({"x": [None]}, schema={"x": dtype}))
 
-        with pytest.raises(ComputeError, match="could not find an appropriate format"):
+        with pytest.raises(error, match=match):
             df.sql(f"SELECT CAST({operand} AS {sql_type}) AS x FROM self")
+
+
+@pytest.mark.parametrize("value", ["3/5/2024", "13/05/2024", "05.03.2024", "24-03-05"])
+def test_cast_string_to_temporal_year_first_31034(value: str) -> None:
+    # 3/5/2024 could be 3 May or 5 March, so casts do not guess
+    df = pl.DataFrame({"s": [value, "2024-01-01"]})
+    for sql_type in ("DATE", "TIMESTAMP"):
+        res = df.sql(
+            f"SELECT TRY_CAST(s AS {sql_type}) AS x, TRY_CAST('{value}' AS {sql_type}) AS y FROM self"
+        )
+        assert res["x"].dt.year().to_list() == [None, 2024]
+        assert res["y"].null_count() == 2
+        array = df.sql(f"SELECT [TRY_CAST('{value}' AS {sql_type})] AS a FROM self")
+        assert array["a"].to_list() == [[None], [None]]
+        func = "TO_DATE" if sql_type == "DATE" else "TO_TIMESTAMP"
+        for parse in (f"CAST(s AS {sql_type})", f"{sql_type}('{value}')", f"{func}(s)"):
+            with pytest.raises(InvalidOperationError, match=r"conversion .* failed"):
+                df.sql(f"SELECT {parse} AS x FROM self")
+        with pytest.raises(InvalidOperationError, match=r"year first.*STRPTIME"):
+            df.sql(f"SELECT CAST('{value}' AS {sql_type}) AS x FROM self")
 
 
 def test_cast_temporal_to_temporal_is_not_parsed() -> None:
@@ -308,6 +337,10 @@ def test_temporal_in_string_list() -> None:
     res = df.sql("SELECT * FROM self WHERE d IN ('1999-03-01', '2000-01-01')")
     assert_frame_equal(res, pl.DataFrame({"d": [date(1999, 3, 1), date(2000, 1, 1)]}))
 
+    # day-first strings are not inferred
+    with pytest.raises(ComputeError, match="could not find an appropriate format"):
+        df.sql("SELECT * FROM self WHERE d IN ('01/03/1999')")
+
 
 def test_try_cast_string_to_temporal_partial() -> None:
     df = pl.DataFrame({"s": ["2000-02-01", "nope"]})
@@ -321,31 +354,325 @@ def test_try_cast_string_to_temporal_partial() -> None:
         df.sql("SELECT CAST(s AS date) AS x FROM self")
 
 
-@pytest.mark.may_fail_cloud  # reason: eager construct to_struct
-@pytest.mark.xfail  # this is a construct we cannot deal with anymore
 def test_cast_json() -> None:
-    df = pl.DataFrame({"txt": ['{"a":[1,2,3],"b":["x","y","z"],"c":5.0}']})
-
+    df = pl.DataFrame(
+        {
+            "txt": ['{"a":[1,2,3],"c":5.0}', None],
+            "s": [{"k": 1, "v": "a"}, {"k": 2, "v": None}],
+        }
+    )
     with pl.SQLContext(df=df, eager=True) as ctx:
         for json_cast in ("txt::json", "CAST(txt AS JSON)"):
-            res = ctx.execute(f"SELECT {json_cast} AS j FROM df")
-
-            assert res.schema == {
-                "j": pl.Struct(
-                    {
-                        "a": pl.List(pl.Int64),
-                        "b": pl.List(pl.String),
-                        "c": pl.Float64,
-                    },
-                )
-            }
-            assert_frame_equal(
-                res.unnest("j"),
-                pl.DataFrame(
-                    {
-                        "a": [[1, 2, 3]],
-                        "b": [["x", "y", "z"]],
-                        "c": [5.0],
-                    }
-                ),
+            res = ctx.execute(
+                f"SELECT {json_cast} AS j, {json_cast} ->> 'c' AS c FROM df"
             )
+            assert res.rows() == [('{"a":[1,2,3],"c":5.0}', "5.0"), (None, None)]
+
+        res = ctx.execute("SELECT s::json AS j, s::json ->> 'v' AS v FROM df")
+        assert res.rows() == [('{"k":1,"v":"a"}', "a"), ('{"k":2,"v":null}', None)]
+
+        res = ctx.execute(
+            """SELECT '{"k": {"z": 2}}'::JSON -> 'k' ->> 'z' AS z, 1::JSON AS i"""
+        )
+        assert res.rows() == [("2", "1")]
+
+    res = pl.sql(
+        """
+        SELECT COUNT(s), COUNT(s::JSON), COUNT(*) FILTER (WHERE s::JSON IS NULL)
+        FROM (VALUES ({'a': 1}), (NULL)) t(s)
+        """,
+        eager=True,
+    )
+    assert res.rows() == [(1, 1, 1)]
+    with pytest.raises(SQLInterfaceError, match=r"cannot cast .* to JSON"):
+        pl.sql("SELECT {'b': X'01'}::JSON", eager=True)
+    with pytest.raises(SQLInterfaceError, match="only CAST of text to JSON"):
+        pl.sql("SELECT TRY_CAST('{}' AS JSON)", eager=True)
+
+    res = pl.DataFrame({"x": [1.5, float("inf"), float("-inf")]}).sql(
+        "SELECT x::JSON AS j, TRY_CAST(x AS JSON) AS t FROM self"
+    )
+    assert res.rows() == [
+        ("1.5", "1.5"),
+        ("Infinity", "Infinity"),
+        ("-Infinity", "-Infinity"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "expected"),
+    [
+        ("STRUCT<y VARCHAR, x BIGINT>", {"y": "a", "x": 1}),
+        ("STRUCT<x BIGINT, y VARCHAR, z DOUBLE>", {"x": 1, "y": "a", "z": None}),
+    ],
+)
+def test_cast_struct_fields_strict(sql_type: str, expected: dict[str, Any]) -> None:
+    # CAST, like a strict `Series.cast`, rejects reordered or added struct fields
+    df = pl.DataFrame({"s": [{"x": 1, "y": "a"}]})
+    with pytest.raises(InvalidOperationError, match="failed in column 's'"):
+        df.sql(f"SELECT CAST(s AS {sql_type}) AS s FROM self")
+
+    # TRY_CAST matches fields by name
+    out = df.sql(f"SELECT TRY_CAST(s AS {sql_type}) AS s FROM self")
+    assert out["s"].to_list() == [expected]
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "dtype"),
+    [
+        # reorder and add a field
+        (
+            "STRUCT<y VARCHAR, x BIGINT, z DOUBLE>",
+            pl.Struct({"y": pl.String, "x": pl.Int64, "z": pl.Float64}),
+        ),
+        # drop a field, narrow another and add one
+        ("STRUCT<x INT, z DOUBLE>", pl.Struct({"x": pl.Int32, "z": pl.Float64})),
+    ],
+)
+def test_try_cast_struct(sql_type: str, dtype: pl.DataType) -> None:
+    # TRY_CAST matches struct fields by name; an added field is null
+    df = pl.DataFrame({"s": [{"x": 1, "y": "a"}, {"x": 2, "y": None}]})
+    res = df.sql(f"SELECT TRY_CAST(s AS {sql_type}) AS s FROM self")
+    assert_frame_equal(res, df.select(pl.col("s").cast(dtype, strict=False)))
+    assert res["s"].struct.field("z").null_count() == 2
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "dtype"),
+    [
+        ("STRUCT<a INT, b VARCHAR>", pl.Struct({"a": pl.Int32, "b": pl.String})),
+        (
+            'STRUCT<a INT[], "My Field" STRUCT<c DATE>>',
+            pl.Struct({"a": pl.List(pl.Int32), "My Field": pl.Struct({"c": pl.Date})}),
+        ),
+        ("MAP(VARCHAR, INT)", pl.Map(pl.String, pl.Int32)),
+        (
+            "MAP(VARCHAR, STRUCT<x DOUBLE>)",
+            pl.Map(pl.String, pl.Struct({"x": pl.Float64})),
+        ),
+    ],
+)
+def test_struct_and_map_type_names(sql_type: str, dtype: pl.DataType) -> None:
+    res = pl.sql(f"SELECT CAST(NULL AS {sql_type}) AS c", eager=True)
+    assert res.schema == {"c": dtype}
+
+    with pl.SQLContext() as ctx:
+        ctx.execute(f"CREATE TABLE tbl (c {sql_type})")
+        assert ctx.execute("SELECT * FROM tbl", eager=True).schema == {"c": dtype}
+
+
+@pytest.mark.parametrize(
+    ("sql", "exc", "error"),
+    [
+        (
+            "SELECT CAST(NULL AS STRUCT) AS c",
+            SQLSyntaxError,
+            "STRUCT type requires at least one field",
+        ),
+        (
+            "SELECT CAST(NULL AS STRUCT<INT>) AS c",
+            SQLInterfaceError,
+            "STRUCT fields must be named",
+        ),
+        (
+            "SELECT CAST(NULL AS STRUCT<a INT, a VARCHAR>) AS c",
+            SQLSyntaxError,
+            "STRUCT field 'a' is given more than once",
+        ),
+        (
+            "SELECT CAST(NULL AS STRUCT<a NOT_A_TYPE>) AS c",
+            SQLInterfaceError,
+            "datatype `NOT_A_TYPE` is not currently supported",
+        ),
+        # only a STRUCT (MAP) value or NULL casts to STRUCT (MAP)
+        (
+            "SELECT CAST('1' AS STRUCT<x INT>) AS c",
+            SQLInterfaceError,
+            "CAST from str to STRUCT is not supported",
+        ),
+        (
+            "SELECT TRY_CAST('{}' AS MAP(VARCHAR, INT)) AS c",
+            SQLInterfaceError,
+            "TRY_CAST from str to MAP is not supported",
+        ),
+        # a literal is named by the type it becomes
+        (
+            "SELECT CAST(1 AS STRUCT<x INT>) AS c",
+            SQLInterfaceError,
+            "CAST from i32 to STRUCT is not supported",
+        ),
+        (
+            "SELECT CAST(1 AS STRUCT<x INT>[]) AS c",
+            SQLInterfaceError,
+            r"CAST from i32 to STRUCT\[\] is not supported; only STRUCT\[\] values",
+        ),
+        # a nested mismatch says where it is
+        (
+            "SELECT CAST([1] AS STRUCT<x INT>[]) AS c",
+            SQLInterfaceError,
+            r"CAST from list\[i64\] to STRUCT\[\] is not supported: list element is i64; "
+            r"only STRUCT values",
+        ),
+        (
+            "SELECT CAST(CAST(NULL AS STRUCT<x INT>) AS STRUCT<x STRUCT<y INT>>) AS c",
+            SQLInterfaceError,
+            r"CAST from struct\[1\] to STRUCT is not supported: field 'x' is i32; "
+            r"only STRUCT values",
+        ),
+        (
+            "SELECT CAST(CAST(NULL AS MAP(VARCHAR, INT)) "
+            "AS STRUCT<key STRUCT<x VARCHAR>, value INT>[]) AS c",
+            SQLInterfaceError,
+            r"CAST from map\[str, i32\] to STRUCT\[\] is not supported: "
+            r"field 'key' of map entry is str; only STRUCT values",
+        ),
+    ],
+)
+def test_struct_and_map_type_name_errors(
+    sql: str, exc: type[Exception], error: str
+) -> None:
+    with pytest.raises(exc, match=error):
+        pl.sql(sql, eager=True)
+
+
+@pytest.mark.parametrize(
+    "cast_op",
+    [
+        # string-like sources
+        "CAST(s AS STRUCT<x INT>)",
+        "CAST(c AS STRUCT<x INT>)",
+        "CAST(e AS MAP(VARCHAR, INT))",
+        # other sources, including into a 1-field struct
+        "CAST(1 AS STRUCT<x INT>)",
+        "CAST(i AS STRUCT<x INT>)",
+        "TRY_CAST(i AS STRUCT<x INT, y INT>)",
+        "CAST(1.5 AS STRUCT<x INT>)",
+        "CAST(d AS STRUCT<x DATE>)",
+        "CAST(l AS STRUCT<x INT>)",
+        "CAST(i AS MAP(VARCHAR, INT))",
+        "CAST(CAST(NULL AS INT) AS STRUCT<x INT>)",
+        # a struct is not a map, and the other way round
+        "CAST(st AS MAP(VARCHAR, INT))",
+        "CAST(m AS STRUCT<x INT>)",
+        # at any depth: a struct field, a list element, a map value or key
+        "CAST(st AS STRUCT<x STRUCT<y INT>>)",
+        "TRY_CAST(ls AS STRUCT<y INT>[])",
+        "CAST(m AS MAP(VARCHAR, STRUCT<y INT>))",
+        "CAST(m AS STRUCT<key STRUCT<x VARCHAR>, value INT>[])",
+        # a list target needs a list or map source
+        "TRY_CAST(i AS STRUCT<x INT>[])",
+        "CAST(CAST(NULL AS INT) AS STRUCT<x INT>[])",
+        "CAST(st AS STRUCT<x INT>[])",
+        "CAST(i AS MAP(VARCHAR, INT)[])",
+        "CAST(st AS STRUCT<x STRUCT<y INT>[]>)",
+        # windows
+        "CAST(FIRST_VALUE(i) OVER () AS STRUCT<x INT>)",
+        "CAST(SUM(i) OVER () + 1 AS STRUCT<x INT>)",
+        # array literals and scalar subqueries
+        "ARRAY[CAST('1' AS STRUCT<x INT>)]",
+        "ARRAY[CAST(1 AS STRUCT<x INT>), '2']",
+        "CAST((SELECT '1') AS STRUCT<x INT>)",
+    ],
+)
+def test_cast_to_nested_errors(cast_op: str) -> None:
+    df = pl.DataFrame(
+        {
+            "s": ["1"],
+            "c": pl.Series(["1"], dtype=pl.Categorical),
+            "e": pl.Series(["1"], dtype=pl.Enum(["1"])),
+            "i": [1],
+            "d": [date(2024, 1, 1)],
+            "l": [[1]],
+            "ls": [["1"]],
+            "st": [{"x": 1}],
+            "m": pl.Series(
+                [[{"key": "a", "value": 1}]], dtype=pl.Map(pl.String, pl.Int32)
+            ),
+        }
+    )
+    with pytest.raises(
+        SQLInterfaceError,
+        match=r"(TRY_)?CAST from .+ is not supported(: .+)?; only (STRUCT|MAP)(\[\])* values",
+    ):
+        df.sql(f"SELECT {cast_op} AS r FROM self")
+
+
+def test_cast_categorical_enum_time_zone() -> None:
+    df = pl.DataFrame(
+        {
+            "status": ["new", "done"],
+            "at": ["2024-01-01 12:00:00", "2024-07-01 12:00:00"],
+        }
+    )
+    res = df.sql(
+        """
+        SELECT
+          CAST(status AS CATEGORICAL) AS cat,
+          CAST(status AS CATEGORICAL('status')) AS named,
+          status::ENUM('new', 'done') AS enum,
+          CAST(at AS DATETIME64(3, 'Europe/Amsterdam')) AS at
+        FROM self
+        """
+    )
+    expected = df.select(
+        pl.col("status").cast(pl.Categorical()).alias("cat"),
+        pl.col("status").cast(pl.Categorical(pl.Categories("status"))).alias("named"),
+        pl.col("status").cast(pl.Enum(["new", "done"])).alias("enum"),
+        pl.col("at").str.to_datetime(time_unit="ms", time_zone="Europe/Amsterdam"),
+    )
+    assert_frame_equal(res, expected)
+
+    # a value outside the enum
+    with pytest.raises((InvalidOperationError, ComputeError)):
+        df.sql("SELECT CAST(status AS ENUM('new')) FROM self")
+
+
+def test_cast_map_to_map() -> None:
+    df = pl.DataFrame(
+        {
+            "m": pl.Series(
+                [[{"key": "a", "value": 1}]], dtype=pl.Map(pl.String, pl.Int32)
+            )
+        }
+    )
+    res = df.sql("SELECT CAST(m AS MAP(VARCHAR, BIGINT)) AS m FROM self")
+    assert_frame_equal(res, df.select(pl.col("m").cast(pl.Map(pl.String, pl.Int64))))
+
+
+@pytest.mark.parametrize(
+    ("cast_op", "column", "dtype"),
+    [
+        (
+            "CAST(nst AS STRUCT<x STRUCT<y BIGINT>>)",
+            "nst",
+            pl.Struct({"x": pl.Struct({"y": pl.Int64})}),
+        ),
+        ("CAST(lst AS STRUCT<y BIGINT>[])", "lst", pl.List(pl.Struct({"y": pl.Int64}))),
+        # a map is a list of key/value structs
+        (
+            "CAST(m AS STRUCT<key VARCHAR, value BIGINT>[])",
+            "m",
+            pl.List(pl.Struct({"key": pl.String, "value": pl.Int64})),
+        ),
+    ],
+)
+def test_cast_nested_structs(cast_op: str, column: str, dtype: pl.DataType) -> None:
+    df = pl.DataFrame(
+        {
+            "nst": [{"x": {"y": 1}}],
+            "lst": [[{"y": 1}]],
+            "m": pl.Series(
+                [[{"key": "a", "value": 1}]], dtype=pl.Map(pl.String, pl.Int32)
+            ),
+        }
+    )
+    res = df.sql(f"SELECT {cast_op} AS r FROM self")
+    assert_frame_equal(res, df.select(pl.col(column).cast(dtype).alias("r")))
+
+
+def test_sql_expr_cast_string_to_struct_errors() -> None:
+    # without a schema, an explicit string cast still identifies the source
+    with pytest.raises(
+        SQLInterfaceError, match="CAST from str to STRUCT is not supported"
+    ):
+        pl.sql_expr("CAST(CAST(s AS VARCHAR) AS STRUCT<x INT>)")

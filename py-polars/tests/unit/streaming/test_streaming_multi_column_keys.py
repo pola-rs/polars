@@ -12,8 +12,6 @@ if TYPE_CHECKING:
     from polars._typing import JoinBuildSide, JoinStrategy
     from tests.conftest import PlMonkeyPatch
 
-pytestmark = pytest.mark.xdist_group("streaming")
-
 LONG = "a string that is too long to be inlined"
 
 KEYS = [
@@ -94,6 +92,7 @@ def test_group_by_multi_column_keys(keys: list[str], nulls: bool) -> None:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("keys", KEYS, ids="-".join)
 @pytest.mark.parametrize("how", ["inner", "left", "full", "semi", "anti"])
 @pytest.mark.parametrize("nulls_equal", [False, True])
@@ -115,12 +114,14 @@ def many_keys_frame(n: int, offset: int = 0) -> pl.LazyFrame:
     ).lazy()
 
 
+@pytest.mark.slow
 def test_group_by_many_multi_column_keys() -> None:
     # Large tables, looked up in many blocks, the last one partly.
     lf = many_keys_frame(600_007)
     assert_engines_equal(lf.group_by("a", "b").agg(pl.len(), pl.col("v").sum()))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("how", ["inner", "left", "semi", "anti"])
 @pytest.mark.parametrize("build_side", ["force_left", "force_right"])
 @pytest.mark.parametrize("nulls_equal", [False, True])
@@ -140,6 +141,7 @@ def test_join_many_multi_column_keys(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("keys", KEYS, ids="-".join)
 def test_join_multi_column_keys_sliced_build_side(keys: list[str]) -> None:
     left = keys_frame(300, nulls=True)
@@ -147,6 +149,7 @@ def test_join_multi_column_keys_sliced_build_side(keys: list[str]) -> None:
     assert_engines_equal(left.lazy().join(right.lazy(), on=keys, how="inner"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("keys", KEYS, ids="-".join)
 def test_unique_multi_column_keys(keys: list[str]) -> None:
     lf = keys_frame(500, nulls=True).lazy()

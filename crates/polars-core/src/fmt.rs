@@ -11,8 +11,6 @@ use chrono::NaiveDateTime;
 #[cfg(feature = "timezones")]
 use chrono::TimeZone;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
-use comfy_table::modifiers::*;
-#[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::presets::*;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::*;
@@ -604,7 +602,7 @@ impl Display for DataFrame {
 
             let table_style = std::env::var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
             let is_utf8 = !table_style.starts_with("ASCII");
-            let preset = match table_style.as_str() {
+            let mut style = match table_style.as_str() {
                 "ASCII_FULL" => ASCII_FULL,
                 "ASCII_FULL_CONDENSED" => ASCII_FULL_CONDENSED,
                 "ASCII_NO_BORDERS" => ASCII_NO_BORDERS,
@@ -653,14 +651,13 @@ impl Display for DataFrame {
                 name_lengths.push(l);
             }
 
+            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
+                style = style.with_rounded_corners();
+            }
             let mut table = Table::new();
             table
-                .load_preset(preset)
+                .load_style(style)
                 .set_content_arrangement(ContentArrangement::Dynamic);
-
-            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
-                table.apply_modifier(UTF8_ROUND_CORNERS);
-            }
             let mut constraints = Vec::with_capacity(n_tbl_cols);
             let mut max_elem_lengths: Vec<usize> = vec![0; n_tbl_cols];
 
@@ -886,7 +883,7 @@ fn fmt_float_string_custom(
         num.to_string()
     } else {
         // Take existing numeric string and apply digit grouping & separator/decimal chars
-        // e.g. "1000000" → "1_000_000", "-123456.798" → "-123,456.789", etc
+        // e.g. "1000000" → "1_000_000", "-123456.789" → "-123,456.789", etc
         let (idx, has_fractional) = match num.find('.') {
             Some(i) => (i, true),
             None => (num.len(), false),
@@ -995,7 +992,10 @@ fn fmt_datetime(
     tu: TimeUnit,
     tz: Option<&self::datatypes::TimeZone>,
 ) -> fmt::Result {
-    let ndt = tu.timestamp_to_datetime(v);
+    // (timestamps beyond chrono's range have no calendar form, so show the raw value)
+    let Some(ndt) = tu.timestamp_to_datetime_opt(v) else {
+        return write!(f, "{v}{}", tu.to_ascii());
+    };
     match tz {
         None => std::fmt::Display::fmt(&ndt, f),
         Some(tz) => PlTzAware::new(ndt, tz).fmt(f),
@@ -1333,7 +1333,7 @@ impl Series {
                 result.push(']');
             },
             _ => {
-                let s = self.slice(0, max_items);
+                let s = self.slice(Slice::head(max_items));
                 for (i, item) in s.iter().enumerate() {
                     if i == max_items.saturating_sub(1) {
                         write!(result, "{ellipsis} {}", self.get(self.len() - 1).unwrap()).unwrap();

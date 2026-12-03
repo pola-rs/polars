@@ -14,6 +14,8 @@ use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_plan::dsl::{CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy};
 use polars_utils::IdxSize;
+use polars_utils::aliases::PlHashSet;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
 
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
@@ -33,6 +35,14 @@ pub trait FileReader: Send + Sync {
     /// This can be used e.g. to synchronize data fetches such that they happen in order.
     fn prepare_read(&mut self) -> PolarsResult<()> {
         Ok(())
+    }
+
+    /// Size in bytes of a local, uncompressed file that this reader splits over all pipelines.
+    /// The multi-file scan limits how many of these bytes are read at the same time.
+    ///
+    /// This FileReader must be initialized before calling this.
+    fn local_read_size(&self) -> Option<usize> {
+        None
     }
 
     /// Begin reading the file into morsels.
@@ -91,6 +101,12 @@ pub trait FileReader: Send + Sync {
         &mut self,
         pre_slice: Option<Slice>,
     ) -> PolarsResult<IdxSize> {
+        // Normalize positive slices, as some row-skipping codepaths are single-threaded (e.g. NDJSON).
+        let pre_slice = match pre_slice {
+            Some(v) if v.is_positive() => v.end_position().map(Slice::head),
+            v => v,
+        };
+
         let Some(pre_slice) = pre_slice else {
             return self.n_rows_in_file().await;
         };
@@ -98,14 +114,7 @@ pub trait FileReader: Send + Sync {
         let (tx, rx) = oneshot_channel::channel();
 
         let (mut morsel_receivers, handle) = self.begin_read(BeginReadArgs {
-            pre_slice: Some(match pre_slice {
-                // Normalize positive slices, as some row-skipping codepaths are single-threaded (e.g. NDJSON).
-                v @ Slice::Positive { .. } => Slice::Positive {
-                    offset: 0,
-                    len: v.end_position(),
-                },
-                v @ Slice::Negative { .. } => v,
-            }),
+            pre_slice: Some(pre_slice),
             callbacks: FileReaderCallbacks {
                 row_position_on_end_tx: Some(tx),
                 ..Default::default()
@@ -138,6 +147,11 @@ pub struct BeginReadArgs {
     pub row_index: Option<RowIndex>,
     pub pre_slice: Option<Slice>,
     pub predicate: Option<Predicate>,
+    /// Columns that are only in `projection` to evaluate `predicate`, which the reader fully
+    /// applies. The reader may omit them from the morsels it emits (they are not read by
+    /// anything after the predicate), and need not gather them. It may also ignore this, as
+    /// anything emitted for them is dropped in post.
+    pub drop_columns_after_predicate: PlHashSet<PlSmallStr>,
 
     /// User-configured policy for when datatypes do not match.
     ///
@@ -172,6 +186,7 @@ impl Default for BeginReadArgs {
             row_index: None,
             pre_slice: None,
             predicate: None,
+            drop_columns_after_predicate: Default::default(),
             // TODO: Use less restrictive default
             cast_columns_policy: CastColumnsPolicy::ERROR_ON_MISMATCH,
             extra_columns_policy: ExtraColumnsPolicy::Raise,
@@ -248,7 +263,7 @@ pub fn calc_row_position_after_slice(n_rows_in_file: IdxSize, pre_slice: Option<
 
     let out = match pre_slice {
         None => n_rows_in_file,
-        Some(v) => v.restrict_to_bounds(n_rows_in_file).end_position(),
+        Some(v) => v.resolve(n_rows_in_file).end,
     };
 
     IdxSize::try_from(out).unwrap_or(IdxSize::MAX)

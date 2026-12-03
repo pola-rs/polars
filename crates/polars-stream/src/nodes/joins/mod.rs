@@ -8,21 +8,23 @@ use polars_core::prelude::IntoColumn;
 use polars_core::runtime::RAYON;
 use polars_defs::join::JoinBuildSide;
 use polars_error::PolarsResult;
-use polars_ooc::{MostRecentSpillContext, SpillFrame};
+use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame, memory_manager};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
+use polars_utils::slice_enum::Slice;
 use rayon::prelude::*;
 
 use crate::expression::StreamExpr;
-use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
+use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::nodes::ExecutionState;
-use crate::pipe::{PortReceiver, PortSender, RecvPort, port_channel};
+use crate::pipe::{PortReceiver, RecvPort, port_channel};
 
 #[cfg(feature = "asof_join")]
 pub mod asof_join;
 pub mod cross_join;
 pub mod equi_join;
+mod flush;
 pub mod in_memory;
 pub mod merge_join;
 #[cfg(feature = "iejoin")]
@@ -30,11 +32,15 @@ pub mod range_join;
 mod runtime_filter;
 #[cfg(feature = "semi_anti_join")]
 pub mod semi_anti_join;
+mod tuning;
 mod utils;
 
 // If one side is this much bigger than the other side we'll always use the
 // smaller side as the build side without checking cardinalities.
 const LOPSIDED_SAMPLE_FACTOR: usize = 10;
+
+/// How many times fewer estimated rows an incomplete side needs to be built.
+const LOPSIDED_ESTIMATE_FACTOR: usize = 8;
 
 /// The side a plan's build side names, if any.
 fn build_side_left(side: Option<&JoinBuildSide>) -> Option<bool> {
@@ -57,16 +63,17 @@ async fn select_key_columns(
     unsafe { DataFrame::new_unchecked_with_broadcast(df.height(), key_columns) }
 }
 
-/// Buffers the morsels of one side of a join until its stream ends or it has
-/// `limit` rows. When its stream ends, the other side is limited to
-/// `LOPSIDED_SAMPLE_FACTOR` times its rows: if this input is done, sampling ends
-/// there, and otherwise it continues in the next phase.
+/// Buffers the morsels of one side of a join, registered in `spill_ctx`, until its
+/// stream ends or it has `limit` rows. When its stream ends, the other side is
+/// limited to `LOPSIDED_SAMPLE_FACTOR` times its rows: if this input is done,
+/// sampling ends there, and otherwise it continues in the next phase.
 async fn sample_sink(
     mut recv: PortReceiver,
     morsels: &mut Vec<Morsel>,
     len: &mut usize,
     limit: Arc<RelaxedCell<usize>>,
     other_limit: Arc<RelaxedCell<usize>>,
+    spill_ctx: &MostRecentSpillContext,
 ) -> PolarsResult<()> {
     while let Ok(mut morsel) = recv.recv().await {
         *len += morsel.height();
@@ -75,6 +82,7 @@ async fn sample_sink(
         }
 
         drop(morsel.take_consume_token());
+        spill_ctx.register(morsel.sf()).await;
         morsels.push(morsel);
     }
     let lopsided_limit = len.saturating_mul(LOPSIDED_SAMPLE_FACTOR);
@@ -109,52 +117,20 @@ fn fold_sample<T: Send>(
             .par_iter()
             .enumerate()
             .try_fold(&init, |acc, (morsel_idx, morsel)| {
-                let sliced;
-                let pin_df = morsel.df_blocking();
-                let df = if morsel_idx == last_morsel_idx {
-                    sliced = pin_df.slice(0, last_morsel_slice);
-                    &sliced
-                } else {
-                    &*pin_df
-                };
-                fold(acc, df)
+                let acc = {
+                    let df = morsel.df_blocking();
+                    if morsel_idx == last_morsel_idx {
+                        fold(acc, &df.slice(Slice::head(last_morsel_slice)))
+                    } else {
+                        fold(acc, &df)
+                    }
+                }?;
+                memory_manager().spill_blocking();
+                PolarsResult::Ok(acc)
             })
             .try_reduce(&init, |a, b| Ok(reduce(a, b)))
     })?;
     Ok((out, total_height.min(sample_limit)))
-}
-
-/// The rows per morsel to send `total_len` rows in morsels of about the ideal
-/// size, with at least one morsel per pipeline.
-fn emit_morsel_size(total_len: usize, num_pipelines: usize) -> usize {
-    let ideal_morsel_count = (total_len / get_ideal_morsel_size()).max(1);
-    let morsel_count = ideal_morsel_count.next_multiple_of(num_pipelines);
-    total_len.div_ceil(morsel_count).max(1)
-}
-
-/// Sends the frames `next` produces one at a time, waiting for each to be
-/// consumed. Stops when the receiver is gone or asks to stop.
-async fn send_frames(
-    mut send: PortSender,
-    seq: &mut MorselSeq,
-    mut next: impl FnMut() -> Option<DataFrame>,
-) -> PolarsResult<()> {
-    let wait_group = WaitGroup::default();
-    let source_token = SourceToken::new();
-    while let Some(df) = next() {
-        let mut morsel = Morsel::new_unregistered(df, *seq, source_token.clone());
-        *seq = seq.successor();
-        morsel.set_consume_token(wait_group.token());
-        if send.send(morsel).await.is_err() {
-            return Ok(());
-        }
-
-        wait_group.wait().await;
-        if source_token.stop_requested() {
-            return Ok(());
-        }
-    }
-    Ok(())
 }
 
 // TODO: improve, generalize this, and move it away from here.
@@ -176,7 +152,8 @@ impl BufferedStream {
         let ctx = MostRecentSpillContext::new(name, task_metrics);
         let queue = ArrayQueue::new(morsels.len().max(1));
         for morsel in morsels {
-            let sf = SpillFrame::new_blocking(morsel.into_df_blocking(), &ctx);
+            let sf = morsel.into_sf();
+            ctx.register_no_spill_check(&sf);
             queue.push((sf, seq)).unwrap();
             seq = seq.successor();
         }

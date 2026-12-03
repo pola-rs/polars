@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import polars as pl
-from polars.exceptions import ShapeError
+from polars.exceptions import InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
@@ -83,3 +83,12 @@ def test_extend_by_not_uint_expr() -> None:
         s.extend_constant(pl.Series([2, 3]), 3)
     with pytest.raises(ShapeError, match="'n' must be a scalar value"):
         s.extend_constant(2, pl.Series([3, 4]))
+
+
+@pytest.mark.parametrize("expr", [pl.lit(pl.Series([1, 2])), pl.col("a")])
+def test_extend_constant_negative_n(expr: pl.Expr) -> None:
+    q = pl.LazyFrame({"a": [1, 2]}).select(expr.extend_constant(0, -1))
+    with pytest.raises(
+        InvalidOperationError, match="conversion from `i32` to `u64` failed"
+    ):
+        q.collect()

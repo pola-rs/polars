@@ -63,15 +63,18 @@ impl DatetimeChunked {
                 self.physical().try_apply_into_string_amortized(|val, buf| {
                     let ndt = tu.timestamp_to_datetime(val);
                     let dt = parsed_time_zone.from_utc_datetime(&ndt);
-                    dt.format_with_items(items.iter()).write_to(buf)
+                    dt.format_with_items(items.iter())
+                        .write_to(buf)
+                        .map_err(|_| err())
                 })
             },
             _ => self.physical().try_apply_into_string_amortized(|val, buf| {
                 let ndt = tu.timestamp_to_datetime(val);
-                ndt.format_with_items(items.iter()).write_to(buf)
+                ndt.format_with_items(items.iter())
+                    .write_to(buf)
+                    .map_err(|_| err())
             }),
-        }
-        .map_err(|_| err())?;
+        }?;
         ca.rename(self.name().clone());
         Ok(ca)
     }
@@ -108,49 +111,20 @@ impl DatetimeChunked {
         Int64Chunked::from_iter_options(name, vals).into_datetime(tu, None)
     }
 
-    /// Change the underlying [`TimeUnit`]. And update the data accordingly.
+    /// Change the underlying [`TimeUnit`]. And update the data accordingly
+    /// (values that overflow the new time unit become null).
     #[must_use]
     pub fn cast_time_unit(&self, tu: TimeUnit) -> Self {
         let current_unit = self.time_unit();
         let mut out = self.clone();
         out.set_time_unit(tu);
 
-        use crate::datatypes::time_unit::TimeUnit::*;
-        match (current_unit, tu) {
-            (Nanoseconds, Microseconds) => {
-                let ca = (&self.phys).wrapping_floor_div_scalar(1_000);
-                out.phys = ca;
-                out
-            },
-            (Nanoseconds, Milliseconds) => {
-                let ca = (&self.phys).wrapping_floor_div_scalar(1_000_000);
-                out.phys = ca;
-                out
-            },
-            (Microseconds, Nanoseconds) => {
-                let ca = &self.phys * 1_000;
-                out.phys = ca;
-                out
-            },
-            (Microseconds, Milliseconds) => {
-                let ca = (&self.phys).wrapping_floor_div_scalar(1_000);
-                out.phys = ca;
-                out
-            },
-            (Milliseconds, Nanoseconds) => {
-                let ca = &self.phys * 1_000_000;
-                out.phys = ca;
-                out
-            },
-            (Milliseconds, Microseconds) => {
-                let ca = &self.phys * 1_000;
-                out.phys = ca;
-                out
-            },
-            (Nanoseconds, Nanoseconds)
-            | (Microseconds, Microseconds)
-            | (Milliseconds, Milliseconds) => out,
+        match current_unit.rescale_to(tu) {
+            TimeUnitRescale::Unchanged => {},
+            TimeUnitRescale::Multiply(k) => out.phys = (&self.phys).checked_mul_scalar(k),
+            TimeUnitRescale::Divide(k) => out.phys = self.phys.apply_values(|v| v.div_euclid(k)),
         }
+        out
     }
 
     /// Change the underlying [`TimeUnit`]. This does not modify the data.

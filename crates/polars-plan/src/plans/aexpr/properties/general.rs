@@ -35,7 +35,12 @@ impl AExpr {
 
             Eval { variant, .. } => variant.is_elementwise(),
 
-            Element | BinaryExpr { .. } | Column(_) | Ternary { .. } | Cast { .. } => true,
+            Element
+            | EvalColumn(_)
+            | BinaryExpr { .. }
+            | Column(_)
+            | Ternary { .. }
+            | Cast { .. } => true,
 
             #[cfg(feature = "dtype-struct")]
             StructEval { .. } | StructField(_) => true,
@@ -137,8 +142,8 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     }
 
     match ae {
-        // Literals that aren't being projected are allowed to be non-scalar, so we don't add them
-        // for inspection. (e.g. `is_in(<literal>)`).
+        // A single-value right-hand side of `is_in` is broadcast, so it needn't be inspected. A
+        // multi-row literal is zipped row by row.
         #[cfg(feature = "is_in")]
         Function {
             function: IRFunctionExpr::Boolean(IRBooleanFunction::IsIn { .. }),
@@ -149,7 +154,7 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
                 assert_eq!(input.len(), 2); // A.is_in(B)
                 let rhs = rhs.node();
 
-                if matches!(expr_arena.get(rhs), AExpr::Literal { .. }) {
+                if is_single_literal_ae(rhs, expr_arena) {
                     stack.extend([input[0].node()]);
                     return;
                 }
@@ -162,6 +167,13 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     }
 
     true
+}
+
+/// Whether any expression in the tree of `node` can fail on the data values.
+pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena
+        .iter(node)
+        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
 }
 
 /// Whether `ae` runs a nested evaluation that can fail.
@@ -179,7 +191,7 @@ fn evaluates_fallible(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
     roots.iter().any(|root| {
         expr_arena
             .iter(*root)
-            .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+            .any(|(_, ae)| ae.is_fallible_top_level_ignoring_overflow(expr_arena))
     })
 }
 
@@ -193,7 +205,7 @@ pub fn is_elementwise(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<
 /// separate projection. `inputs_rev` must be `ae.inputs_rev()`.
 pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>) -> bool {
     match ae {
-        AExpr::Column(_) | AExpr::Element => return false,
+        AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
         _ => {},
@@ -227,12 +239,7 @@ pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
 /// functions are excluded.
 pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, |stack, ae, _| {
-        let independent = match ae {
-            AExpr::Literal(lv) => lv.is_scalar(),
-            AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
-            AExpr::Function { options, .. } => options.is_elementwise(),
-            _ => false,
-        };
+        let independent = is_input_independent_scalar_top_level(ae);
         if independent {
             ae.inputs_rev(stack);
         }
@@ -240,24 +247,14 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
-/// Checks if the top-level expression node is row-separable. If this is the case, then `stack` will
-/// be extended further with any nested expression nodes.
-pub fn is_row_separable(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
-    is_prop(stack, ae, expr_arena, |ae| ae.is_row_separable_top_level())
-}
-
-pub fn all_row_separable<'a, N>(nodes: &'a [N], expr_arena: &Arena<AExpr>) -> bool
-where
-    Node: From<&'a N>,
-{
-    nodes
-        .iter()
-        .all(|n| is_row_separable_rec(n.into(), expr_arena))
-}
-
-/// Recursive variant of `is_row_separable`
-pub fn is_row_separable_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    property_rec(node, expr_arena, is_row_separable)
+/// Whether `ae` yields an input-independent scalar when all its inputs do.
+pub(super) fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
+    match ae {
+        AExpr::Literal(lv) => lv.is_scalar(),
+        AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
+        AExpr::Function { options, .. } => options.is_elementwise(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -294,7 +291,9 @@ impl ExprPushdownGroup {
         match self {
             ExprPushdownGroup::Pushable | ExprPushdownGroup::Fallible => {
                 // Downgrade to unpushable if fallible
-                if ae.is_fallible_top_level(expr_arena) || evaluates_fallible(ae, expr_arena) {
+                if ae.is_fallible_top_level_ignoring_overflow(expr_arena)
+                    || evaluates_fallible(ae, expr_arena)
+                {
                     *self = ExprPushdownGroup::Fallible;
                 }
 
@@ -370,7 +369,7 @@ pub fn can_pre_agg(agg: Node, expr_arena: &Arena<AExpr>, _input_schema: &Schema)
 
             // check if the aggregation type is partitionable
             // only simple aggregation like col().sum
-            // that can be divided in to the aggregation of their partitions are allowed
+            // that can be divided into the aggregation of their partitions are allowed
             let can_partition = (expr_arena).iter(agg).all(|(_, ae)| {
                 use AExpr::*;
                 match ae {
@@ -519,7 +518,7 @@ pub(crate) fn predicate_non_null_column_outputs(
 
                 match op {
                     Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | RustDivide
-                    | TrueDivide | FloorDivide | Modulus | Xor => true,
+                    | TrueDivide | FloorDivide | TruncDivide | Modulus | Xor => true,
 
                     // These can turn NULLs into true/false. E.g.:
                     // * (L & False) >= False becomes True

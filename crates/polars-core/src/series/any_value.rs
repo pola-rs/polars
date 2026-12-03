@@ -1,3 +1,5 @@
+#[cfg(feature = "dtype-struct")]
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use num_traits::AsPrimitive;
@@ -7,8 +9,33 @@ use polars_compute::cast::SerPrimitive;
 #[cfg(feature = "dtype-categorical")]
 use crate::chunked_array::builder::CategoricalChunkedBuilder;
 use crate::chunked_array::builder::{AnonymousOwnedListBuilder, get_list_builder};
+#[cfg(any(feature = "dtype-datetime", feature = "dtype-duration"))]
+use crate::datatypes::time_unit::time_unit_conversion_error;
+#[cfg(feature = "dtype-struct")]
+use crate::prelude::any_value::arr_to_any_value;
 use crate::prelude::*;
 use crate::utils::any_values_to_supertype;
+
+/// How values that do not match the target dtype are converted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    /// They raise.
+    Strict,
+    /// They convert as with `NonStrict`, but raise where they would become null.
+    Checked,
+    /// They convert, or become null.
+    NonStrict,
+}
+
+impl From<bool> for Strictness {
+    fn from(strict: bool) -> Self {
+        if strict {
+            Self::Strict
+        } else {
+            Self::NonStrict
+        }
+    }
+}
 
 impl<'a, T: AsRef<[AnyValue<'a>]>> NamedFrom<T, [AnyValue<'a>]> for Series {
     /// Construct a new [`Series`] from a collection of [`AnyValue`].
@@ -34,6 +61,7 @@ impl Series {
     ///   first non-null value. If any other non-null values do not match this
     ///   data type, an error is raised. If the first non-null value is a
     ///   decimal the slice is scanned for the maximum precision and scale possible.
+    ///   If it is a struct, fields of all struct values are merged (in first-seen order).
     /// - If `strict` is `false`, the data type is the supertype of the `values`.
     ///   An error is returned if no supertype can be determined.
     ///   **WARNING**: A full pass over the values is required to determine the supertype.
@@ -77,13 +105,32 @@ impl Series {
                     }
                     DataType::Decimal(prec, scale)
                 },
+                #[cfg(feature = "dtype-struct")]
+                DataType::Struct(_) => {
+                    return any_values_to_struct(values, None, strict.into())
+                        .with_context(|| format!("while constructing Series '{name}'"))
+                        .map(|s| s.with_name(name));
+                },
+                // Use the finest time unit(s), so that mixed-unit values can be
+                // represented without loss of precision (top-level datetimes and
+                // durations resolve this while building, avoiding a separate pass).
+                mut dt if dt.is_nested() && dt.contains_time_units() => {
+                    dt.merge_finest_time_units_from(
+                        values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
+                    );
+                    dt
+                },
                 dt => dt,
             }
         } else {
             any_values_to_supertype(values)?
         };
 
-        Self::from_any_values_and_dtype(name, values, &dtype, strict)
+        // (the strict dtype is that of the first non-null value, so finer top-level time units
+        // are found while building; the non-strict supertype already has the finest units)
+        Self::from_any_values_and_dtype_unnamed(values, &dtype, strict.into(), strict)
+            .with_context(|| format!("while constructing Series '{name}'"))
+            .map(|s| s.with_name(name))
     }
 
     /// Construct a new [`Series`] with the given `dtype` from a slice of AnyValues.
@@ -97,19 +144,44 @@ impl Series {
         dtype: &DataType,
         strict: bool,
     ) -> PolarsResult<Self> {
-        Self::from_any_values_and_dtype_unnamed(values, dtype, strict)
+        Self::from_any_values_and_dtype_with(name, values, dtype, strict.into())
+    }
+
+    /// Construct a new [`Series`] with the given `dtype` from a slice of AnyValues, converting
+    /// them as with `strict = false`, but raising where a non-null value would become null.
+    pub(crate) fn from_any_values_and_dtype_checked(
+        values: &[AnyValue],
+        dtype: &DataType,
+    ) -> PolarsResult<Self> {
+        Self::from_any_values_and_dtype_unnamed(values, dtype, Strictness::Checked, false)
+    }
+
+    fn from_any_values_and_dtype_with(
+        name: PlSmallStr,
+        values: &[AnyValue],
+        dtype: &DataType,
+        mode: Strictness,
+    ) -> PolarsResult<Self> {
+        Self::from_any_values_and_dtype_unnamed(values, dtype, mode, false)
             .with_context(|| format!("while constructing Series '{name}'"))
             .map(|s| s.with_name(name))
     }
 
+    /// If `infer_time_units`, top-level datetimes/durations use the finest time unit found.
     fn from_any_values_and_dtype_unnamed(
         values: &[AnyValue],
         dtype: &DataType,
-        strict: bool,
+        mode: Strictness,
+        infer_time_units: bool,
     ) -> PolarsResult<Self> {
         if values.is_empty() {
             return Ok(Self::new_empty(PlSmallStr::EMPTY, dtype));
         }
+        if mode == Strictness::Checked && !dtype.is_nested() {
+            let n_null = values.iter().filter(|av| av.is_null()).count();
+            return any_values_to_leaf_checked(values, dtype, n_null);
+        }
+        let strict = mode != Strictness::NonStrict;
 
         Ok(match dtype {
             #[cfg(feature = "dtype-i8")]
@@ -144,10 +216,13 @@ impl Series {
             DataType::Time => any_values_to_time(values, strict)?.into_series(),
             #[cfg(feature = "dtype-datetime")]
             DataType::Datetime(tu, tz) => {
-                any_values_to_datetime(values, *tu, (*tz).clone(), strict)?.into_series()
+                any_values_to_datetime(values, *tu, tz.clone(), strict, infer_time_units)?
+                    .into_series()
             },
             #[cfg(feature = "dtype-duration")]
-            DataType::Duration(tu) => any_values_to_duration(values, *tu, strict)?.into_series(),
+            DataType::Duration(tu) => {
+                any_values_to_duration(values, *tu, strict, infer_time_units)?.into_series()
+            },
             #[cfg(feature = "dtype-categorical")]
             dt @ (DataType::Categorical(_, _) | DataType::Enum(_, _)) => {
                 any_values_to_categorical(values, dt, strict)?
@@ -179,7 +254,7 @@ impl Series {
             },
             #[cfg(feature = "dtype-extension")]
             DataType::Extension(typ, storage) => {
-                Series::from_any_values_and_dtype_unnamed(values, storage, strict)?
+                Series::from_any_values_and_dtype_unnamed(values, storage, mode, false)?
                     .into_extension(typ.clone())
             },
             DataType::List(inner) => any_values_to_list(values, inner, strict)?.into_series(),
@@ -188,7 +263,7 @@ impl Series {
                 .into_series()
                 .cast(&DataType::Array(inner.clone(), *size))?,
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => any_values_to_struct(values, fields, strict)?,
+            DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
@@ -200,6 +275,27 @@ impl Series {
             },
         })
     }
+}
+
+/// Converts non-nested `values` (`n_null` of them null) non-strictly, raising for a non-null
+/// value that became null.
+fn any_values_to_leaf_checked(
+    values: &[AnyValue],
+    dtype: &DataType,
+    n_null: usize,
+) -> PolarsResult<Series> {
+    let out =
+        Series::from_any_values_and_dtype_unnamed(values, dtype, Strictness::NonStrict, false)?;
+    if out.null_count() != n_null {
+        let nulled = values
+            .iter()
+            .zip(out.is_null().iter())
+            .find(|(av, is_null)| *is_null == Some(true) && !av.is_null());
+        if let Some((av, _)) = nulled {
+            return Err(invalid_value_error(dtype, av));
+        }
+    }
+    Ok(out)
 }
 
 fn any_values_to_primitive_nonstrict<T: PolarsNumericType>(values: &[AnyValue]) -> ChunkedArray<T> {
@@ -536,12 +632,14 @@ fn any_values_to_time(values: &[AnyValue], strict: bool) -> PolarsResult<TimeChu
     Ok(builder.finish().into_time())
 }
 
+/// If `infer_time_units`, a finer time unit found among the values is used instead.
 #[cfg(feature = "dtype-datetime")]
 fn any_values_to_datetime(
     values: &[AnyValue],
     time_unit: TimeUnit,
     time_zone: Option<TimeZone>,
     strict: bool,
+    infer_time_units: bool,
 ) -> PolarsResult<DatetimeChunked> {
     let mut builder = PrimitiveChunkedBuilder::<Int64Type>::new(PlSmallStr::EMPTY, values.len());
     let target_dtype = DataType::Datetime(time_unit, time_zone.clone());
@@ -549,6 +647,20 @@ fn any_values_to_datetime(
         match av {
             AnyValue::Datetime(i, tu, _) if *tu == time_unit => builder.append_value(*i),
             AnyValue::DatetimeOwned(i, tu, _) if *tu == time_unit => builder.append_value(*i),
+            AnyValue::Datetime(i, tu, _) | AnyValue::DatetimeOwned(i, tu, _) => {
+                // (restarting is rare, and cheaper than a separate pass to find the finest unit)
+                if infer_time_units && *tu < time_unit {
+                    return any_values_to_datetime(values, *tu, time_zone, strict, true);
+                }
+                // Note: support mixed time units, even in 'strict' mode (only overflow is an error)
+                match tu.rescale_to(time_unit).datetime_value(*i) {
+                    Some(v) => builder.append_value(v),
+                    None if strict => {
+                        return Err(time_unit_conversion_error(av.dtype(), &target_dtype, av));
+                    },
+                    None => builder.append_null(),
+                }
+            },
             AnyValue::Null => builder.append_null(),
             av => {
                 if strict {
@@ -565,17 +677,33 @@ fn any_values_to_datetime(
     Ok(builder.finish().into_datetime(time_unit, time_zone))
 }
 
+/// If `infer_time_units`, a finer time unit found among the values is used instead.
 #[cfg(feature = "dtype-duration")]
 fn any_values_to_duration(
     values: &[AnyValue],
     time_unit: TimeUnit,
     strict: bool,
+    infer_time_units: bool,
 ) -> PolarsResult<DurationChunked> {
     let mut builder = PrimitiveChunkedBuilder::<Int64Type>::new(PlSmallStr::EMPTY, values.len());
     let target_dtype = DataType::Duration(time_unit);
     for av in values {
         match av {
             AnyValue::Duration(i, tu) if *tu == time_unit => builder.append_value(*i),
+            AnyValue::Duration(i, tu) => {
+                // (restarting is rare, and cheaper than a separate pass to find the finest unit)
+                if infer_time_units && *tu < time_unit {
+                    return any_values_to_duration(values, *tu, strict, true);
+                }
+                // Note: support mixed time units, even in 'strict' mode (only overflow is an error)
+                match tu.rescale_to(time_unit).duration_value(*i) {
+                    Some(v) => builder.append_value(v),
+                    None if strict => {
+                        return Err(time_unit_conversion_error(av.dtype(), &target_dtype, av));
+                    },
+                    None => builder.append_null(),
+                }
+            },
             AnyValue::Null => builder.append_null(),
             av => {
                 if strict {
@@ -737,19 +865,29 @@ fn any_values_to_list(
                 get_list_builder(inner_type, capacity * 5, capacity, PlSmallStr::EMPTY);
             for av in avs {
                 match av {
-                    AnyValue::List(b) => match b.cast(inner_type) {
-                        Ok(casted) => {
-                            if casted.null_count() != b.null_count() {
-                                valid = !strict;
-                            }
-                            builder.append_series(&casted)?;
-                        },
-                        Err(_) => {
-                            valid = false;
-                            for _ in 0..b.len() {
-                                builder.append_null();
-                            }
-                        },
+                    AnyValue::List(b) => {
+                        // (if strict, values that overflow a time unit raise, at any nesting level)
+                        let rescaled;
+                        let b = if strict && inner_type.contains_time_units() {
+                            rescaled = b.cast_time_units_like(inner_type, true)?;
+                            &rescaled
+                        } else {
+                            b
+                        };
+                        match b.cast(inner_type) {
+                            Ok(casted) => {
+                                if casted.null_count() != b.null_count() {
+                                    valid = !strict;
+                                }
+                                builder.append_series(&casted)?;
+                            },
+                            Err(_) => {
+                                valid = false;
+                                for _ in 0..b.len() {
+                                    builder.append_null();
+                                }
+                            },
+                        }
                     },
                     AnyValue::Null => builder.append_null(),
                     _ => {
@@ -788,12 +926,21 @@ fn any_values_to_array(
 
     let target_dtype = DataType::Array(Box::new(inner_type.clone()), width);
 
+    if strict
+        && avs
+            .iter()
+            .any(|av| matches!(av, AnyValue::List(b) | AnyValue::Array(b, _) if b.len() != width))
+    {
+        polars_bail!(ComputeError: "not all elements have the specified width {width}");
+    }
+
     // This is handled downstream. The builder will choose the first non null type.
     let mut valid = true;
     #[allow(unused_mut)]
     let mut out: ArrayChunked = if inner_type == &DataType::Null {
         avs.iter()
             .map(|av| match av {
+                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
                 AnyValue::List(b) | AnyValue::Array(b, _) => to_arr(b),
                 AnyValue::Null => None,
                 _ => {
@@ -807,13 +954,20 @@ fn any_values_to_array(
     else {
         avs.iter()
             .map(|av| match av {
+                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
                 AnyValue::List(b) | AnyValue::Array(b, _) => {
                     if b.dtype() == inner_type {
                         to_arr(b)
                     } else {
                         let s = match b.cast(inner_type) {
-                            Ok(out) => out,
-                            Err(_) => Series::full_null(b.name().clone(), b.len(), inner_type),
+                            Ok(out) => {
+                                valid &= out.null_count() == b.null_count();
+                                out
+                            },
+                            Err(_) => {
+                                valid = false;
+                                Series::full_null(b.name().clone(), b.len(), inner_type)
+                            },
                         };
                         to_arr(&s)
                     }
@@ -830,10 +984,6 @@ fn any_values_to_array(
     if strict && !valid {
         polars_bail!(SchemaMismatch: "unexpected value while building Series of type {:?}", target_dtype);
     }
-    polars_ensure!(
-        out.width() == width,
-        SchemaMismatch: "got mixed size array widths where width {} was expected", width
-    );
 
     // Ensure the logical type is correct for nested types.
     #[cfg(feature = "dtype-struct")]
@@ -846,112 +996,201 @@ fn any_values_to_array(
     Ok(out)
 }
 
+/// A Struct's Fields, compared and hashed by name.
 #[cfg(feature = "dtype-struct")]
-fn _any_values_to_struct<'a>(
-    av_fields: &[Field],
-    av_values: &[AnyValue<'a>],
-    field_index: usize,
-    field: &Field,
-    fields: &[Field],
-    field_avs: &mut Vec<AnyValue<'a>>,
-) {
-    // TODO: Optimize.
+#[derive(Clone, Copy)]
+struct FieldsByName<'a>(&'a [Field]);
 
-    let mut append_by_search = || {
-        // Search for the name.
-        if let Some(i) = av_fields
-            .iter()
-            .position(|av_fld| av_fld.name == field.name)
-        {
-            field_avs.push(av_values[i].clone());
-            return;
-        }
-        field_avs.push(AnyValue::Null)
-    };
+#[cfg(feature = "dtype-struct")]
+impl Eq for FieldsByName<'_> {}
 
-    // All fields are available in this single value.
-    // We can use the index to get value.
-    if fields.len() == av_fields.len() {
-        if fields.iter().zip(av_fields.iter()).any(|(l, r)| l != r) {
-            append_by_search()
-        } else {
-            let av_val = av_values
-                .get(field_index)
-                .cloned()
-                .unwrap_or(AnyValue::Null);
-            field_avs.push(av_val)
-        }
-    }
-    // Not all fields are available, we search the proper field.
-    else {
-        // Search for the name.
-        append_by_search()
+#[cfg(feature = "dtype-struct")]
+impl PartialEq for FieldsByName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let names_eq = |(l, r): (&Field, &Field)| l.name == r.name;
+        self.0.len() == other.0.len() && self.0.iter().zip(other.0).all(names_eq)
     }
 }
 
 #[cfg(feature = "dtype-struct")]
+impl std::hash::Hash for FieldsByName<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.iter().for_each(|fld| fld.name.hash(state));
+    }
+}
+
+/// Resolves the fields of struct values (by name) against those of the struct
+/// being built, once per distinct ordered sequence of field names.
+#[cfg(feature = "dtype-struct")]
+struct StructFieldResolver<'a> {
+    target: Option<&'a [Field]>,
+    fields: PlIndexMap<&'a str, Option<&'a DataType>>,
+    ordering_ids: PlHashMap<FieldsByName<'a>, usize>,
+    last: (FieldsByName<'a>, usize),
+    indexes: Vec<usize>,
+    offsets: Vec<usize>,
+}
+
+#[cfg(feature = "dtype-struct")]
+impl<'a> StructFieldResolver<'a> {
+    fn new(target: Option<&'a [Field]>) -> Self {
+        // Values without fields (or that aren't structs) have ordering id 0.
+        let no_fields = FieldsByName(&[]);
+        let to_entry = |fld: &'a Field| (fld.name.as_str(), Some(&fld.dtype));
+        Self {
+            target,
+            fields: target.unwrap_or_default().iter().map(to_entry).collect(),
+            ordering_ids: PlHashMap::from_iter([(no_fields, 0)]),
+            last: (no_fields, 0),
+            indexes: Vec::new(),
+            offsets: vec![0],
+        }
+    }
+
+    /// Returns the ordering id of `av_fields` (potentially merging dtypes).
+    #[inline]
+    fn resolve(&mut self, av_fields: &'a [Field]) -> usize {
+        // Values from the same struct array share (already resolved) fields.
+        if std::ptr::eq(av_fields, self.last.0.0) {
+            return self.last.1;
+        }
+        let av_fields = FieldsByName(av_fields);
+        if self.last.0 != av_fields {
+            let next_id = self.ordering_ids.len();
+            let id = *self.ordering_ids.entry(av_fields).or_insert_with(|| {
+                self.offsets.push(self.indexes.len());
+                for fld in av_fields.0 {
+                    let entry = self.fields.entry(fld.name.as_str());
+                    self.indexes.push(entry.index());
+                    entry.or_insert(Some(&fld.dtype));
+                }
+                next_id
+            });
+            self.last = (av_fields, id);
+        }
+        let id = self.last.1;
+        if self.target.is_none() {
+            let indexes = &self.indexes[self.offsets[id]..];
+            for (fld, &idx) in av_fields.0.iter().zip(indexes) {
+                let dtype = &mut self.fields[idx];
+                if !fld.dtype.is_null()
+                    && let Some(dt) = *dtype
+                    && *dt != fld.dtype
+                {
+                    // `Null` data type gives way to the first non-null one
+                    *dtype = dt.is_null().then_some(&fld.dtype);
+                }
+            }
+        }
+        id
+    }
+
+    /// Returns the struct's fields, and the position (if any) of each in each ordering.
+    fn finish(mut self) -> (Cow<'a, [Field]>, Vec<Option<usize>>) {
+        let fields = match self.target {
+            Some(fields) => Cow::Borrowed(fields),
+            None => {
+                let to_field = |(name, dtype): (&str, Option<&DataType>)| {
+                    Field::new(name.into(), dtype.cloned().unwrap_or(DataType::Null))
+                };
+                Cow::Owned(self.fields.into_iter().map(to_field).collect())
+            },
+        };
+        let n_fields = fields.len();
+        self.offsets.push(self.indexes.len());
+        let mut positions = vec![None; (self.offsets.len() - 1) * n_fields];
+        for (id, range) in self.offsets.windows(2).enumerate() {
+            for (j, &idx) in self.indexes[range[0]..range[1]].iter().enumerate() {
+                // With a `target`, `fields` also has the values' other fields (after its own).
+                if idx < n_fields {
+                    positions[id * n_fields + idx].get_or_insert(j);
+                }
+            }
+        }
+        (fields, positions)
+    }
+}
+
+/// Builds a struct Series from `values` with the given `fields` or, if `None`,
+/// with the fields of all struct `values` (see [`StructFieldResolver`]).
+#[cfg(feature = "dtype-struct")]
 fn any_values_to_struct(
     values: &[AnyValue],
-    fields: &[Field],
-    strict: bool,
+    fields: Option<&[Field]>,
+    mode: Strictness,
 ) -> PolarsResult<Series> {
-    // Fast path for structs with no fields.
-    if fields.is_empty() {
+    let strict = mode != Strictness::NonStrict;
+    let mut field_resolver = StructFieldResolver::new(fields);
+    let av_field_order_ids: Vec<usize> = values
+        .iter()
+        .map(|av| match av {
+            AnyValue::StructOwned(payload) => field_resolver.resolve(&payload.1),
+            AnyValue::Struct(_, _, av_fields) => field_resolver.resolve(av_fields),
+            _ => 0,
+        })
+        .collect();
+    let (fields, field_positions) = field_resolver.finish();
+
+    // Values other than structs here (or lists/arrays of their fields)
+    // are null (or invalid if `strict`).
+    let n_fields = fields.len();
+    let is_valid = |av: &AnyValue| match av {
+        AnyValue::StructOwned(_) | AnyValue::Struct(..) => true,
+        AnyValue::List(s) => s.len() == n_fields,
+        #[cfg(feature = "dtype-array")]
+        AnyValue::Array(s, _) => s.len() == n_fields,
+        _ => false,
+    };
+    if strict && let Some(av) = values.iter().find(|av| !av.is_null() && !is_valid(av)) {
+        return Err(invalid_value_error(&DataType::Struct(fields.to_vec()), av));
+    }
+
+    // Empty struct fast path (no fields, but outer validity still required).
+    if n_fields == 0 {
         let mut out = StructChunked::from_series(PlSmallStr::EMPTY, values.len(), [].iter())?;
-        out.set_outer_validity(Bitmap::opt_from_iter(values.iter().map(|av| !av.is_null())));
+        out.set_outer_validity(Bitmap::opt_from_iter(values.iter().map(is_valid)));
         return Ok(out.into_series());
     }
 
     // The physical series fields of the struct.
-    let mut series_fields = Vec::with_capacity(fields.len());
-    let mut has_outer_validity = false;
+    let mut series_fields = Vec::with_capacity(n_fields);
     let mut field_avs = Vec::with_capacity(values.len());
     for (i, field) in fields.iter().enumerate() {
         field_avs.clear();
+        let mut n_null = 0;
 
-        for av in values.iter() {
-            match av {
+        for (av, &field_order_id) in values.iter().zip(&av_field_order_ids) {
+            let position = field_positions[field_order_id * n_fields + i];
+            let field_av = match av {
                 AnyValue::StructOwned(payload) => {
-                    let av_fields = &payload.1;
                     let av_values = &payload.0;
-                    _any_values_to_struct(av_fields, av_values, i, field, fields, &mut field_avs);
+                    position.map_or(AnyValue::Null, |j| av_values[j].as_borrowed())
                 },
-                AnyValue::Struct(_, _, av_fields) => {
-                    let av_values: Vec<_> = av._iter_struct_av().collect();
-                    _any_values_to_struct(av_fields, &av_values, i, field, fields, &mut field_avs);
-                },
-                AnyValue::List(s) if s.len() == fields.len() => {
-                    let av = unsafe { s.get_unchecked(i) };
-                    field_avs.push(av);
-                },
+                AnyValue::Struct(idx, arr, av_fields) => position.map_or(AnyValue::Null, |j| {
+                    // SAFETY: `idx` and `j` are in bounds; `av_fields[j]` describes this child.
+                    unsafe { arr_to_any_value(&*arr.values()[j], *idx, av_fields[j].dtype()) }
+                }),
+                AnyValue::List(s) if s.len() == n_fields => unsafe { s.get_unchecked(i) },
                 #[cfg(feature = "dtype-array")]
-                AnyValue::Array(s, _) if s.len() == fields.len() => {
-                    let av = unsafe { s.get_unchecked(i) };
-                    field_avs.push(av);
-                },
-                AnyValue::Null => {
-                    has_outer_validity = true;
-                    field_avs.push(AnyValue::Null)
-                },
-                _ => {
-                    if strict {
-                        return Err(invalid_value_error(&DataType::Struct(fields.to_vec()), av));
-                    } else {
-                        has_outer_validity = true;
-                        field_avs.push(AnyValue::Null)
-                    }
-                },
-            }
+                AnyValue::Array(s, _) if s.len() == n_fields => unsafe { s.get_unchecked(i) },
+                _ => AnyValue::Null,
+            };
+            n_null += field_av.is_null() as usize;
+            field_avs.push(field_av);
         }
         // If the inferred dtype is null, we let auto inference work.
         let s = if matches!(field.dtype, DataType::Null) {
-            Series::from_any_values(field.name().clone(), &field_avs, strict)?
+            Series::from_any_values(field.name().clone(), &field_avs, mode == Strictness::Strict)?
+        } else if mode == Strictness::Checked && !field.dtype.is_nested() {
+            any_values_to_leaf_checked(&field_avs, &field.dtype, n_null)
+                .with_context(|| format!("while constructing Series '{}'", field.name()))?
+                .with_name(field.name().clone())
         } else {
-            Series::from_any_values_and_dtype(
+            Series::from_any_values_and_dtype_with(
                 field.name().clone(),
                 &field_avs,
                 &field.dtype,
-                strict,
+                mode,
             )?
         };
         series_fields.push(s)
@@ -959,8 +1198,9 @@ fn any_values_to_struct(
 
     let mut out =
         StructChunked::from_series(PlSmallStr::EMPTY, values.len(), series_fields.iter())?;
-    if has_outer_validity {
-        out.set_outer_validity(Bitmap::opt_from_iter(values.iter().map(|av| !av.is_null())));
+    let validity = Bitmap::opt_from_iter(values.iter().map(is_valid));
+    if validity.is_some() {
+        out.set_outer_validity(validity);
     }
     Ok(out.into_series())
 }

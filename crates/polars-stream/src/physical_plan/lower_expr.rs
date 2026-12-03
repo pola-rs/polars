@@ -1,12 +1,10 @@
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use polars_core::chunked_array::cast::CastOptions;
-use polars_core::chunked_array::ops::sort::_broadcast_bools;
 use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    DataType, Field, IDX_DTYPE, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, PlIndexSet,
+    DataType, Field, IDX_DTYPE, InitHashMaps, PlHashSet, PlIndexMap, PlIndexSet,
     SortMultipleOptions,
 };
 #[cfg(feature = "rolling_window")]
@@ -21,14 +19,11 @@ use polars_expr::{ExpressionConversionState, create_physical_expr};
 use polars_ops::series::{RLE_LENGTH_COLUMN_NAME, RLE_VALUE_COLUMN_NAME};
 use polars_plan::plans::AExpr;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
-use polars_plan::plans::projection_height::{ExprHeightVisitor, ExprProjectionHeight};
 use polars_plan::prelude::*;
-use polars_plan::traversal::visitor::{NodeVisitor, SubtreeVisit};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::scratch_vec::ScratchVec;
-use polars_utils::unitvec;
+use polars_utils::slice_enum::Slice;
 use slotmap::DenseSlotMap;
 
 use super::fmt::fmt_exprs;
@@ -40,36 +35,17 @@ use crate::physical_plan::lower_group_by::{
     GroupByLowerKind, build_group_by_stream, try_build_streaming_group_by,
 };
 use crate::physical_plan::lower_ir::{
-    build_filter_stream_with_ctx, build_row_idx_stream, build_slice_stream,
+    add_row_idx_sort_key, build_filter_stream_with_ctx, build_row_idx_stream, build_slice_stream,
+    build_top_k_stream,
 };
 use crate::unique_column_name;
-
-type ExprNodeKey = Node;
-
-pub(crate) struct ExprCache {
-    is_elementwise: PlHashMap<Node, bool>,
-    is_input_independent: PlHashMap<Node, bool>,
-    is_length_preserving: PlHashMap<Node, bool>,
-}
-
-impl ExprCache {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            is_elementwise: PlHashMap::with_capacity(capacity),
-            is_input_independent: PlHashMap::with_capacity(capacity),
-            is_length_preserving: PlHashMap::with_capacity(capacity),
-        }
-    }
-}
 
 pub(crate) struct LowerExprContext<'a> {
     pub(crate) prepare_visualization: bool,
     pub(crate) sortedness: &'a IRPlanSorted,
     pub(crate) expr_arena: &'a mut Arena<AExpr>,
     pub(crate) phys_sm: &'a mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    pub(crate) cache: &'a mut ExprCache,
-    pub(crate) node_scratch: &'a mut ScratchVec<Node>,
-    pub(crate) ae_height_scratch: &'a mut ScratchVec<ExprProjectionHeight>,
+    pub(crate) expr_props: &'a mut ExprProperties,
 }
 
 impl<'a> From<LowerExprContext<'a>> for StreamingLowerIRContext<'a> {
@@ -77,6 +53,7 @@ impl<'a> From<LowerExprContext<'a>> for StreamingLowerIRContext<'a> {
         Self {
             prepare_visualization: value.prepare_visualization,
             sortedness: value.sortedness,
+            recursive_inputs: None,
         }
     }
 }
@@ -85,234 +62,9 @@ impl<'a> From<&LowerExprContext<'a>> for StreamingLowerIRContext<'a> {
         Self {
             prepare_visualization: value.prepare_visualization,
             sortedness: value.sortedness,
+            recursive_inputs: None,
         }
     }
-}
-
-pub(crate) fn is_fake_elementwise_function(expr: &AExpr, arena: &Arena<AExpr>) -> bool {
-    // The in-memory engine treats ApplyList as elementwise but this is not actually
-    // the case. It doesn't cause any problems for the in-memory engine because of
-    // how it does the execution but it causes errors for new-streaming.
-
-    // Some other functions are also marked as elementwise for filter pushdown
-    // but aren't actually elementwise (e.g. arguments aren't same length).
-    match expr {
-        AExpr::Function {
-            function, input, ..
-        } => {
-            use IRFunctionExpr as F;
-            match function {
-                #[cfg(feature = "is_in")]
-                F::Boolean(IRBooleanFunction::IsIn { .. }) => {
-                    !is_single_literal_ae(input[1].node(), arena)
-                },
-                #[cfg(feature = "replace")]
-                F::Replace | F::ReplaceStrict { .. } => true,
-                _ => false,
-            }
-        },
-        _ => false,
-    }
-}
-
-pub(crate) fn is_elementwise_rec_cached(
-    expr_key: ExprNodeKey,
-    arena: &Arena<AExpr>,
-    cache: &mut ExprCache,
-) -> bool {
-    if !cache.is_elementwise.contains_key(&expr_key) {
-        cache.is_elementwise.insert(
-            expr_key,
-            (|| {
-                let mut expr_key = expr_key;
-                let mut stack = unitvec![];
-
-                loop {
-                    let ae = arena.get(expr_key);
-
-                    if is_fake_elementwise_function(ae, arena) {
-                        return false;
-                    }
-
-                    if !polars_plan::plans::is_elementwise(&mut stack, ae, arena) {
-                        return false;
-                    }
-
-                    let Some(next_key) = stack.pop() else {
-                        break;
-                    };
-
-                    expr_key = next_key;
-                }
-
-                true
-            })(),
-        );
-    }
-
-    *cache.is_elementwise.get(&expr_key).unwrap()
-}
-
-#[recursive::recursive]
-pub fn is_input_independent_rec(
-    expr_key: ExprNodeKey,
-    arena: &Arena<AExpr>,
-    cache: &mut PlHashMap<ExprNodeKey, bool>,
-) -> bool {
-    if let Some(ret) = cache.get(&expr_key) {
-        return *ret;
-    }
-
-    let ret = match arena.get(expr_key) {
-        // Handled separately in `Eval`.
-        AExpr::Element => unreachable!(),
-        AExpr::StructField(_) => false,
-        AExpr::Explode { expr: inner, .. }
-        | AExpr::Cast {
-            expr: inner,
-            dtype: _,
-            options: _,
-        }
-        | AExpr::Sort {
-            expr: inner,
-            options: _,
-        } => is_input_independent_rec(*inner, arena, cache),
-        AExpr::Column(_) => false,
-
-        AExpr::Literal(_) => true,
-        AExpr::BinaryExpr { left, op: _, right } => {
-            is_input_independent_rec(*left, arena, cache)
-                && is_input_independent_rec(*right, arena, cache)
-        },
-        AExpr::Gather {
-            expr,
-            idx,
-            returns_scalar: _,
-            null_on_oob: _,
-        } => {
-            is_input_independent_rec(*expr, arena, cache)
-                && is_input_independent_rec(*idx, arena, cache)
-        },
-        AExpr::SortBy {
-            expr,
-            by,
-            sort_options: _,
-        } => {
-            is_input_independent_rec(*expr, arena, cache)
-                && by
-                    .iter()
-                    .all(|expr| is_input_independent_rec(*expr, arena, cache))
-        },
-        AExpr::Filter { input, by } => {
-            is_input_independent_rec(*input, arena, cache)
-                && is_input_independent_rec(*by, arena, cache)
-        },
-        AExpr::Agg(agg_expr) => match agg_expr.get_input() {
-            polars_plan::plans::NodeInputs::Leaf => true,
-            polars_plan::plans::NodeInputs::Single(expr) => {
-                is_input_independent_rec(expr, arena, cache)
-            },
-            polars_plan::plans::NodeInputs::Many(exprs) => exprs
-                .iter()
-                .all(|expr| is_input_independent_rec(*expr, arena, cache)),
-        },
-        AExpr::Ternary {
-            predicate,
-            truthy,
-            falsy,
-        } => {
-            is_input_independent_rec(*predicate, arena, cache)
-                && is_input_independent_rec(*truthy, arena, cache)
-                && is_input_independent_rec(*falsy, arena, cache)
-        },
-        AExpr::AnonymousFunction {
-            input,
-            function: _,
-            options: _,
-            fmt_str: _,
-        }
-        | AExpr::AnonymousAgg {
-            input,
-            function: _,
-            fmt_str: _,
-        }
-        | AExpr::Function {
-            input,
-            function: _,
-            options: _,
-        } => input
-            .iter()
-            .all(|expr| is_input_independent_rec(expr.node(), arena, cache)),
-        AExpr::Eval {
-            expr,
-            evaluation: _,
-            variant: _,
-        } => is_input_independent_rec(*expr, arena, cache),
-        AExpr::StructEval {
-            expr,
-            evaluation,
-            variant: _,
-        } => {
-            is_input_independent_rec(*expr, arena, cache)
-                && evaluation
-                    .iter()
-                    .all(|expr| is_input_independent_rec(expr.node(), arena, cache))
-        },
-        #[cfg(feature = "dynamic_group_by")]
-        AExpr::Rolling {
-            function,
-            index_column,
-            period: _,
-            offset: _,
-            closed_window: _,
-        } => {
-            is_input_independent_rec(*function, arena, cache)
-                && is_input_independent_rec(*index_column, arena, cache)
-        },
-        AExpr::Over {
-            function,
-            partition_by,
-            order_by,
-            mapping: _,
-        } => {
-            is_input_independent_rec(*function, arena, cache)
-                && partition_by
-                    .iter()
-                    .all(|expr| is_input_independent_rec(*expr, arena, cache))
-                && order_by
-                    .iter()
-                    .all(|(expr, _options)| is_input_independent_rec(*expr, arena, cache))
-        },
-        AExpr::Slice {
-            input,
-            offset,
-            length,
-        } => {
-            is_input_independent_rec(*input, arena, cache)
-                && is_input_independent_rec(*offset, arena, cache)
-                && is_input_independent_rec(*length, arena, cache)
-        },
-        AExpr::Len => false,
-    };
-
-    cache.insert(expr_key, ret);
-    ret
-}
-
-pub fn is_input_independent(
-    expr_key: ExprNodeKey,
-    expr_arena: &Arena<AExpr>,
-    cache: &mut ExprCache,
-) -> bool {
-    is_input_independent_rec(expr_key, expr_arena, &mut cache.is_input_independent)
-}
-
-fn is_input_independent_ctx(expr_key: ExprNodeKey, ctx: &mut LowerExprContext) -> bool {
-    is_input_independent_rec(
-        expr_key,
-        ctx.expr_arena,
-        &mut ctx.cache.is_input_independent,
-    )
 }
 
 fn build_input_independent_node_with_ctx(
@@ -326,81 +78,6 @@ fn build_input_independent_node_with_ctx(
             selectors: exprs.to_vec(),
         },
     )))
-}
-
-fn is_length_preserving_ctx(expr_key: ExprNodeKey, ctx: &mut LowerExprContext) -> bool {
-    struct CachedLengthPreservingVisitor<'a> {
-        height_resolver: &'a mut ExprHeightVisitor<'a>,
-        cache: &'a mut PlHashMap<Node, bool>,
-    }
-
-    impl<'a> NodeVisitor for CachedLengthPreservingVisitor<'a> {
-        type Edge = ExprProjectionHeight;
-        type Key = Node;
-        type Storage = &'a Arena<AExpr>;
-        type BreakValue = ();
-
-        fn default_edge(
-            &mut self,
-            key: Self::Key,
-            parent_key_and_port: Option<(Self::Key, usize)>,
-        ) -> Self::Edge {
-            self.height_resolver.default_edge(key, parent_key_and_port)
-        }
-
-        fn pre_visit(
-            &mut self,
-            key: Self::Key,
-            storage: &mut Self::Storage,
-            edges: &mut dyn polars_plan::traversal::edge_provider::NodeEdgesProvider<Self::Edge>,
-        ) -> ControlFlow<Self::BreakValue, SubtreeVisit> {
-            use ControlFlow as CF;
-
-            if let Some(length_preserving) = self.cache.get(&key) {
-                edges.outputs()[0] = if *length_preserving {
-                    ExprProjectionHeight::Column
-                } else {
-                    ExprProjectionHeight::Unknown
-                };
-
-                CF::Continue(SubtreeVisit::Skip)
-            } else {
-                self.height_resolver.pre_visit(key, storage, edges)
-            }
-        }
-
-        fn post_visit(
-            &mut self,
-            key: Self::Key,
-            storage: &mut Self::Storage,
-            edges: &mut dyn polars_plan::traversal::edge_provider::NodeEdgesProvider<Self::Edge>,
-        ) -> ControlFlow<Self::BreakValue> {
-            let control_flow = self.height_resolver.post_visit(key, storage, edges);
-
-            let length_preserving = matches!(edges.outputs()[0], ExprProjectionHeight::Column);
-
-            self.cache.insert(key, length_preserving);
-
-            control_flow
-        }
-    }
-
-    let mut visitor = CachedLengthPreservingVisitor {
-        cache: &mut ctx.cache.is_length_preserving,
-        height_resolver: &mut Default::default(),
-    };
-
-    let height = aexpr_tree_traversal(
-        expr_key,
-        &mut &*ctx.expr_arena,
-        ctx.node_scratch.get(),
-        ctx.ae_height_scratch.get(),
-        &mut visitor,
-    )
-    .continue_value()
-    .unwrap();
-
-    matches!(height, ExprProjectionHeight::Column)
 }
 
 fn build_fallback_node_with_ctx(
@@ -599,21 +276,6 @@ fn lower_exprs_with_ctx(
     exprs: &[Node],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<(PhysStream, Vec<Node>)> {
-    // We have to catch this case separately, in case all the input independent expressions are elementwise.
-    // TODO: we shouldn't always do this when recursing, e.g. pl.col.a.sum() + 1 will still hit this in the recursion.
-    if exprs.iter().all(|e| is_input_independent_ctx(*e, ctx)) {
-        let expr_irs = exprs
-            .iter()
-            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
-            .collect_vec();
-        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
-        let out_exprs = expr_irs
-            .iter()
-            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
-            .collect();
-        return Ok((PhysStream::first(node), out_exprs));
-    }
-
     // Fallback expressions that can directly be applied to the original input.
     let mut fallback_subset = Vec::new();
 
@@ -625,8 +287,8 @@ fn lower_exprs_with_ctx(
     let mut transformed_exprs = Vec::with_capacity(exprs.len());
 
     for expr in exprs.iter().copied() {
-        if is_elementwise_rec_cached(expr, ctx.expr_arena, ctx.cache) {
-            if !is_input_independent_ctx(expr, ctx) {
+        if ctx.expr_props.is_elementwise(expr, ctx.expr_arena) {
+            if !ctx.expr_props.is_input_independent(expr, ctx.expr_arena) {
                 input_streams.insert(input);
             }
             transformed_exprs.push(expr);
@@ -635,7 +297,7 @@ fn lower_exprs_with_ctx(
 
         match ctx.expr_arena.get(expr).clone() {
             // Handled separately in `Eval` expressions.
-            AExpr::Element => unreachable!(),
+            AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
             // Mapped to `Column` in `StructEval`.
             AExpr::StructField(_) => unreachable!(),
 
@@ -707,7 +369,9 @@ fn lower_exprs_with_ctx(
                 let first_ir = inner_exprs[0].with_alias(out_name.clone());
                 let out_dtype = first_ir.dtype(input_schema, ctx.expr_arena)?;
                 let mut value_expr_ir = inner_exprs[1].with_alias(out_name.clone());
-                let repeats_expr_ir = inner_exprs[2].clone();
+                let repeats_expr_ir = AExprBuilder::new_from_node(inner_exprs[2].node())
+                    .cast(DataType::UInt64, ctx.expr_arena)
+                    .expr_ir(unique_column_name());
 
                 // Cast the value if necessary.
                 if value_expr_ir.dtype(input_schema, ctx.expr_arena)? != out_dtype {
@@ -836,7 +500,7 @@ fn lower_exprs_with_ctx(
                         None,
                         ctx.expr_arena,
                         ctx.phys_sm,
-                        ctx.cache,
+                        ctx.expr_props,
                         StreamingLowerIRContext::from(&*ctx),
                         false,
                     )?;
@@ -861,26 +525,27 @@ fn lower_exprs_with_ctx(
 
                 assert_eq!(inner_exprs.len(), 1);
 
-                let input_schema = input.output_schema(ctx.phys_sm);
-
                 let key_name = unique_column_name();
                 let tmp_count_name = unique_column_name();
 
-                let input_expr = &inner_exprs[0];
-                let output_dtype = input_expr.dtype(input_schema, ctx.expr_arena)?.clone();
-                let group_by_output_schema = Arc::new(Schema::from_iter([
-                    (key_name.clone(), output_dtype),
-                    (tmp_count_name.clone(), IDX_DTYPE),
-                ]));
+                let stream = build_select_stream_with_ctx(
+                    input,
+                    &[inner_exprs[0].with_alias(key_name.clone())],
+                    ctx,
+                )?;
 
-                let keys = [input_expr.with_alias(key_name)];
+                let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
+                group_by_output_schema.insert(tmp_count_name.clone(), IDX_DTYPE);
+                let group_by_output_schema = Arc::new(group_by_output_schema);
+
+                let keys = [AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name)];
                 let aggs = [ExprIR::new(
                     ctx.expr_arena.add(AExpr::Len),
                     OutputName::Alias(tmp_count_name.clone()),
                 )];
 
                 let stream = build_group_by_stream(
-                    input,
+                    stream,
                     &keys,
                     &aggs,
                     group_by_output_schema,
@@ -889,10 +554,11 @@ fn lower_exprs_with_ctx(
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext {
                         prepare_visualization: ctx.prepare_visualization,
                         sortedness: ctx.sortedness,
+                        recursive_inputs: None,
                     },
                     false,
                 )?;
@@ -903,24 +569,26 @@ fn lower_exprs_with_ctx(
                 input: ref inner_exprs,
                 function:
                     IRFunctionExpr::ValueCounts {
-                        sort: false,
+                        sort,
                         parallel: _,
                         name: count_name,
-                        normalize: false,
+                        normalize,
                     },
                 options: _,
             } => {
                 // Transform:
                 //    expr.value_counts(
-                //      sort=False,
+                //      sort=sort,
                 //      parallel=_,
                 //      name=count_name,
-                //      normalize=False
+                //      normalize=normalize
                 //    ).alias(name)
                 //      ->
                 //    .select(expr.alias(name))
                 //    .group_by(name)
                 //      .agg(count_name = pl.len())
+                //    [.sort(count_name, descending=True)]
+                //    [.with_columns(count_name / count_name.sum())]
                 //    .select(pl.struct([name, count_name]))
 
                 assert_eq!(inner_exprs.len(), 1);
@@ -937,14 +605,21 @@ fn lower_exprs_with_ctx(
                     Field::new(tmp_count_name.clone(), IDX_DTYPE),
                 ]));
 
-                let keys = [input_expr.with_alias(tmp_value_name.clone())];
+                let stream = build_select_stream_with_ctx(
+                    input,
+                    &[input_expr.with_alias(tmp_value_name.clone())],
+                    ctx,
+                )?;
+
+                let keys = [AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena)
+                    .expr_ir(tmp_value_name.clone())];
                 let aggs = [ExprIR::new(
                     ctx.expr_arena.add(AExpr::Len),
                     OutputName::Alias(tmp_count_name.clone()),
                 )];
 
                 let stream = build_group_by_stream(
-                    input,
+                    stream,
                     &keys,
                     &aggs,
                     group_by_output_schema,
@@ -953,13 +628,43 @@ fn lower_exprs_with_ctx(
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext {
                         prepare_visualization: ctx.prepare_visualization,
                         sortedness: ctx.sortedness,
+                        recursive_inputs: None,
                     },
                     false,
                 )?;
+
+                let stream = if sort {
+                    build_sort_stream_with_ctx(
+                        stream,
+                        vec![
+                            AExprBuilder::col(tmp_count_name.clone(), ctx.expr_arena)
+                                .expr_ir(tmp_count_name.clone()),
+                        ],
+                        None,
+                        SortMultipleOptions::default().with_order_descending(true),
+                        ctx,
+                    )?
+                } else {
+                    stream
+                };
+
+                let stream = if normalize {
+                    let count = AExprBuilder::col(tmp_count_name.clone(), ctx.expr_arena);
+                    let total = count.sum(ctx.expr_arena);
+                    let proportion = count
+                        .cast(DataType::Float64, ctx.expr_arena)
+                        .true_divide(total, ctx.expr_arena)
+                        .expr_ir(tmp_count_name.clone());
+                    let value = AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena)
+                        .expr_ir(tmp_value_name.clone());
+                    build_select_stream_with_ctx(stream, &[value, proportion], ctx)?
+                } else {
+                    stream
+                };
 
                 let value = ExprIR::new(
                     ctx.expr_arena.add(AExpr::Column(tmp_value_name)),
@@ -1026,7 +731,7 @@ fn lower_exprs_with_ctx(
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext::from(&*ctx),
                     false,
                 )?;
@@ -1049,6 +754,33 @@ fn lower_exprs_with_ctx(
                 transformed_exprs
                     .push(AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena).node());
                 input_streams.insert(stream);
+            },
+
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Reverse,
+                options: _,
+            } => {
+                assert_eq!(inner_exprs.len(), 1);
+                let input_schema = input.output_schema(ctx.phys_sm);
+                let value_key = unique_column_name();
+                let value_dtype = inner_exprs[0].dtype(input_schema, ctx.expr_arena)?;
+
+                // Narrow the input stream to just the column we reverse.
+                let input_stream = build_select_stream_with_ctx(
+                    input,
+                    &[inner_exprs[0].with_alias(value_key.clone())],
+                    ctx,
+                )?;
+                let node_kind = PhysNodeKind::Reverse {
+                    input: input_stream,
+                };
+                let output_schema = Schema::from_iter([(value_key.clone(), value_dtype.clone())]);
+                let node_key = ctx
+                    .phys_sm
+                    .insert(PhysNode::new(Arc::new(output_schema), node_kind));
+                input_streams.insert(PhysStream::first(node_key));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(value_key)));
             },
 
             AExpr::Function {
@@ -1096,7 +828,7 @@ fn lower_exprs_with_ctx(
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext::from(&*ctx),
                     false,
                 )?;
@@ -1177,6 +909,9 @@ fn lower_exprs_with_ctx(
                     },
                     output_bool: true,
                     runtime_filters: Vec::new(),
+                    estimated_rows: None,
+                    key_ranges: Vec::new(),
+                    pre_drop_schema: None,
                 };
 
                 // SemiAntiJoin with output_bool returns a column with the same name as the first
@@ -1509,90 +1244,65 @@ fn lower_exprs_with_ctx(
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(value_key.clone())));
             },
 
-            // pl.row_index() maps to this.
+            // pl.row_index() and pl.int_range(0, pl.len()) map to this.
             #[cfg(feature = "range")]
-            AExpr::Function {
-                input: ref inner_exprs,
-                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step: 1, dtype }),
-                options: _,
-            } if {
-                let start_is_zero = match ctx.expr_arena.get(inner_exprs[0].node()) {
-                    AExpr::Literal(lit) => lit.extract_usize().ok() == Some(0),
-                    _ => false,
-                };
-                let stop_is_len = matches!(ctx.expr_arena.get(inner_exprs[1].node()), AExpr::Len);
-
-                dtype == DataType::IDX_DTYPE && start_is_zero && stop_is_len
-            } =>
+            AExpr::Function { .. }
+                if let Some((length, dtype)) = int_range_over_length_ae(expr, ctx.expr_arena) =>
             {
+                // `count()` numbers the values of its input that it counts, not the rows.
+                let input = match ctx.expr_arena.get(length) {
+                    AExpr::Agg(IRAggExpr::Count {
+                        input: input_expr,
+                        include_nulls,
+                    }) => {
+                        let (input_expr, include_nulls) = (*input_expr, *include_nulls);
+                        let mut input_expr = AExprBuilder::new_from_node(input_expr);
+                        if !include_nulls {
+                            input_expr = input_expr.drop_nulls(ctx.expr_arena);
+                        }
+                        let input_expr = input_expr.expr_ir_retain_name(ctx.expr_arena);
+                        build_select_stream_with_ctx(input, &[input_expr], ctx)?
+                    },
+                    _ => input,
+                };
+
                 let out_name = unique_column_name();
-                let row_idx_col_aexpr = ctx.expr_arena.add(AExpr::Column(out_name.clone()));
-                let row_idx_col_expr_ir =
-                    ExprIR::new(row_idx_col_aexpr, OutputName::ColumnLhs(out_name.clone()));
+                let mut row_idx = AExprBuilder::col(out_name.clone(), ctx.expr_arena);
+                if dtype != IDX_DTYPE {
+                    row_idx = row_idx.cast(dtype, ctx.expr_arena);
+                }
                 let row_idx_stream = build_select_stream_with_ctx(
-                    build_row_idx_stream(input, out_name, None, ctx.phys_sm),
-                    &[row_idx_col_expr_ir],
+                    build_row_idx_stream(input, out_name.clone(), None, ctx.phys_sm),
+                    &[row_idx.expr_ir(out_name.clone())],
                     ctx,
                 )?;
                 input_streams.insert(row_idx_stream);
-                transformed_exprs.push(row_idx_col_aexpr);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
             #[cfg(feature = "range")]
             AExpr::Function {
                 input: ref inner_exprs,
-                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step: 1, dtype }),
+                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step, dtype }),
                 options: _,
-            } if {
-                let start_is_zero = match ctx.expr_arena.get(inner_exprs[0].node()) {
-                    AExpr::Literal(lit) => lit.extract_usize().ok() == Some(0),
-                    _ => false,
-                };
-                let stop_is_count = matches!(
-                    ctx.expr_arena.get(inner_exprs[1].node()),
-                    AExpr::Agg(IRAggExpr::Count { .. })
-                );
-
-                start_is_zero && stop_is_count
-            } =>
-            {
-                let AExpr::Agg(IRAggExpr::Count {
-                    input: input_expr,
-                    include_nulls,
-                }) = ctx.expr_arena.get(inner_exprs[1].node())
-                else {
-                    unreachable!();
-                };
-                let (input_expr, include_nulls) = (*input_expr, *include_nulls);
+            } => {
+                assert_eq!(inner_exprs.len(), 2);
+                let start = build_select_stream_with_ctx(input, &inner_exprs[0..1], ctx)?;
+                let end = build_select_stream_with_ctx(input, &inner_exprs[1..2], ctx)?;
 
                 let out_name = unique_column_name();
-                let mut row_idx_col_aexpr = ctx.expr_arena.add(AExpr::Column(out_name.clone()));
-                if dtype != IDX_DTYPE {
-                    row_idx_col_aexpr = AExprBuilder::new_from_node(row_idx_col_aexpr)
-                        .cast(dtype, ctx.expr_arena)
-                        .node();
-                }
-                let row_idx_col_expr_ir =
-                    ExprIR::new(row_idx_col_aexpr, OutputName::ColumnLhs(out_name.clone()));
-
-                let mut input_expr = AExprBuilder::new_from_node(input_expr);
-                if !include_nulls {
-                    input_expr = input_expr.drop_nulls(ctx.expr_arena);
-                }
-                let input_expr = input_expr.expr_ir_retain_name(ctx.expr_arena);
-
-                let row_idx_stream = build_select_stream_with_ctx(
-                    build_row_idx_stream(
-                        build_select_stream_with_ctx(input, &[input_expr], ctx)?,
-                        out_name,
-                        None,
-                        ctx.phys_sm,
-                    ),
-                    &[row_idx_col_expr_ir],
-                    ctx,
-                )?;
-                input_streams.insert(row_idx_stream);
-                transformed_exprs.push(row_idx_col_aexpr);
+                let output_schema = Schema::from_iter([(out_name.clone(), dtype.clone())]);
+                let kind = PhysNodeKind::IntRange {
+                    start,
+                    end,
+                    step,
+                    dtype,
+                };
+                let node_key = ctx
+                    .phys_sm
+                    .insert(PhysNode::new(Arc::new(output_schema), kind));
+                input_streams.insert(PhysStream::first(node_key));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
             #[cfg(all(feature = "strings", feature = "temporal"))]
@@ -1640,9 +1350,7 @@ fn lower_exprs_with_ctx(
                 input: ref inner_exprs,
                 options,
                 ..
-            } if options.is_elementwise()
-                && !is_fake_elementwise_function(node, ctx.expr_arena) =>
-            {
+            } if options.is_elementwise() => {
                 let inner_nodes = inner_exprs.iter().map(|expr| expr.node()).collect_vec();
                 let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &inner_nodes, ctx)?;
 
@@ -1670,9 +1378,7 @@ fn lower_exprs_with_ctx(
                 input: ref inner_exprs,
                 ref function,
                 options,
-            } if options.is_row_separable()
-                && !is_fake_elementwise_function(node, ctx.expr_arena) =>
-            {
+            } if options.is_row_separable() => {
                 // While these functions are streamable, they are not elementwise, so we
                 // have to transform them to a select node.
                 let inner_nodes = inner_exprs.iter().map(|x| x.node()).collect_vec();
@@ -1715,16 +1421,24 @@ fn lower_exprs_with_ctx(
                 expr: inner,
                 evaluation,
                 variant,
+                mut columns,
             } => match variant {
                 EvalVariant::List
                 | EvalVariant::ListAgg
                 | EvalVariant::Array { as_list: _ }
                 | EvalVariant::ArrayAgg => {
-                    let (trans_input, trans_expr) = lower_exprs_with_ctx(input, &[inner], ctx)?;
+                    let inputs: Vec<Node> = std::iter::once(inner)
+                        .chain(columns.iter().map(|c| c.node()))
+                        .collect();
+                    let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &inputs, ctx)?;
+                    for (c, node) in columns.iter_mut().zip(&trans_exprs[1..]) {
+                        c.set_node(*node);
+                    }
                     let eval_expr = AExpr::Eval {
-                        expr: trans_expr[0],
+                        expr: trans_exprs[0],
                         evaluation,
                         variant,
+                        columns,
                     };
                     input_streams.insert(trans_input);
                     transformed_exprs.push(ctx.expr_arena.add(eval_expr));
@@ -1817,7 +1531,7 @@ fn lower_exprs_with_ctx(
                     &[validity_expr_ir],
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext::from(&*ctx),
                 )?;
 
@@ -1872,7 +1586,7 @@ fn lower_exprs_with_ctx(
                     &evaluation,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext::from(&*ctx),
                 )?;
 
@@ -1978,10 +1692,9 @@ fn lower_exprs_with_ctx(
                 let select_stream =
                     build_select_stream_with_ctx(input, std::slice::from_ref(&inner_expr_ir), ctx)?;
                 let col_expr = ctx.expr_arena.add(AExpr::Column(sorted_name.clone()));
-                let sort_stream = build_sort_stream_with_ctx(
+                let sort_stream = build_limited_sort_stream_with_ctx(
                     select_stream,
                     vec![ExprIR::new(col_expr, OutputName::Alias(sorted_name))],
-                    None,
                     (&options).into(),
                     ctx,
                 )?;
@@ -2014,8 +1727,12 @@ fn lower_exprs_with_ctx(
                         )
                     })
                     .collect();
-                let sort_stream =
-                    build_sort_stream_with_ctx(select_stream, by_column, None, sort_options, ctx)?;
+                let sort_stream = build_limited_sort_stream_with_ctx(
+                    select_stream,
+                    by_column,
+                    sort_options,
+                    ctx,
+                )?;
 
                 let sorted_col_expr = ctx.expr_arena.add(AExpr::Column(sorted_name.clone()));
                 input_streams.insert(sort_stream);
@@ -2218,7 +1935,7 @@ fn lower_exprs_with_ctx(
                         None,
                         ctx.expr_arena,
                         ctx.phys_sm,
-                        ctx.cache,
+                        ctx.expr_props,
                         StreamingLowerIRContext::from(&*ctx),
                         false,
                     )?;
@@ -2287,8 +2004,8 @@ fn lower_exprs_with_ctx(
                         | IRBooleanFunction::IsEmpty { .. }
                         | IRBooleanFunction::HasNulls,
                     )
-                    | IRFunctionExpr::MinBy
-                    | IRFunctionExpr::MaxBy
+                    | IRFunctionExpr::MinBy { .. }
+                    | IRFunctionExpr::MaxBy { .. }
                     | IRFunctionExpr::NullCount,
                 ..
             } => {
@@ -2331,17 +2048,24 @@ fn lower_exprs_with_ctx(
                 //   normalize=false: -sum(x * log(x, base))
                 //   normalize=true:  -sum(x/sum(x) * log(x/sum(x), base))
                 //                  = log(sum(x), base) - sum(x * log(x, base)) / sum(x)
+                let input_schema = input.output_schema(ctx.phys_sm);
+                let to_field_ctx = ToFieldContext::new(ctx.expr_arena, input_schema);
+                let dtype = ctx.expr_arena.get(expr).to_dtype(&to_field_ctx)?;
+                let x_dtype = inner_exprs[0].dtype(input_schema, ctx.expr_arena)?.clone();
+
                 let inner = inner_exprs[0].node();
                 let (trans_input, trans_inner) = lower_exprs_with_ctx(input, &[inner], ctx)?;
-                let x = AExprBuilder::new_from_node(trans_inner[0]);
-                let base = AExprBuilder::lit_scalar(Scalar::from(base), ctx.expr_arena);
-                let log_x = AExprBuilder::function(
-                    vec![x.expr_ir_unnamed(), base.expr_ir_unnamed()],
-                    IRFunctionExpr::Log,
+                let mut x = AExprBuilder::new_from_node(trans_inner[0]);
+                // Compute in the output float dtype, so that `sum(x)` is a float too.
+                if x_dtype != dtype {
+                    x = x.cast(dtype, ctx.expr_arena);
+                }
+                let sum_x_log_x = AExprBuilder::function(
+                    vec![x.expr_ir_unnamed(), x.expr_ir_unnamed()],
+                    IRFunctionExpr::XLogY { base },
                     ctx.expr_arena,
-                );
-                let x_log_x = x.multiply(log_x, ctx.expr_arena);
-                let sum_x_log_x = x_log_x.sum(ctx.expr_arena);
+                )
+                .sum(ctx.expr_arena);
 
                 if !normalize {
                     let entropy = sum_x_log_x.negate(ctx.expr_arena);
@@ -2350,49 +2074,38 @@ fn lower_exprs_with_ctx(
                     input_streams.insert(trans_stream);
                     transformed_exprs.push(trans_expr[0]);
                 } else {
-                    // Compute sum(x) and sum(x*log(x, base)) in a single Reduce node,
-                    // then combine elementwise.
-                    let sum_x_name = unique_column_name();
-                    let sum_x_log_x_name = unique_column_name();
-                    let sum_x_expr = ExprIR::new(
-                        x.sum(ctx.expr_arena).node(),
-                        OutputName::Alias(sum_x_name.clone()),
-                    );
-                    let sum_x_log_x_expr = ExprIR::new(
-                        sum_x_log_x.node(),
-                        OutputName::Alias(sum_x_log_x_name.clone()),
-                    );
-                    let output_schema = schema_for_select(
-                        trans_input,
-                        &[sum_x_expr.clone(), sum_x_log_x_expr.clone()],
-                        ctx,
-                    )?;
+                    // Compute both sums in a single Reduce node, then combine them elementwise.
+                    let reductions = [sum_x_log_x, x.sum(ctx.expr_arena)];
+                    let names = reductions.map(|_| unique_column_name());
+                    let reduce_exprs = reductions
+                        .iter()
+                        .zip(&names)
+                        .map(|(e, name)| ExprIR::new(e.node(), OutputName::Alias(name.clone())))
+                        .collect::<Vec<_>>();
+                    let output_schema = schema_for_select(trans_input, &reduce_exprs, ctx)?;
                     let reduce_key = ctx.phys_sm.insert(PhysNode::new(
                         output_schema,
                         PhysNodeKind::Reduce {
                             input: trans_input,
-                            exprs: vec![sum_x_expr, sum_x_log_x_expr],
+                            exprs: reduce_exprs,
                         },
                     ));
-                    let reduce_stream = PhysStream::first(reduce_key);
-
-                    let sum_x = AExprBuilder::col(sum_x_name, ctx.expr_arena);
-                    let sum_x_log_x = AExprBuilder::col(sum_x_log_x_name, ctx.expr_arena);
+                    let [sum_x_log_x, sum_x] =
+                        names.map(|name| AExprBuilder::col(name, ctx.expr_arena));
+                    let base = AExprBuilder::lit_scalar(Scalar::from(base), ctx.expr_arena);
                     let log_sum_x = AExprBuilder::function(
                         vec![sum_x.expr_ir_unnamed(), base.expr_ir_unnamed()],
                         IRFunctionExpr::Log,
                         ctx.expr_arena,
                     );
-                    // log(sum(x), base) - sum(x * log(x, base)) / sum(x)
-                    let result = log_sum_x
-                        .minus(
-                            sum_x_log_x.true_divide(sum_x, ctx.expr_arena),
-                            ctx.expr_arena,
-                        )
-                        .node();
+                    // A zero sum(x) gives NaN through `0 / 0`.
+                    let result = log_sum_x.minus(
+                        sum_x_log_x.true_divide(sum_x, ctx.expr_arena),
+                        ctx.expr_arena,
+                    );
 
-                    input_streams.insert(reduce_stream);
-                    transformed_exprs.push(result);
+                    input_streams.insert(PhysStream::first(reduce_key));
+                    transformed_exprs.push(result.node());
                 }
             },
 
@@ -2509,9 +2222,13 @@ fn lower_exprs_with_ctx(
                 let idx_builder = AExprBuilder::col(idx_name.clone(), ctx.expr_arena);
                 let col_builder = AExprBuilder::col(col_name.clone(), ctx.expr_arena);
                 let min_max_by_node = if func == IRFunctionExpr::ArgMin {
-                    idx_builder.min_by(col_builder, ctx.expr_arena).node()
+                    idx_builder
+                        .min_by(col_builder, MinMaxByOrder::SkipNulls, ctx.expr_arena)
+                        .node()
                 } else {
-                    idx_builder.max_by(col_builder, ctx.expr_arena).node()
+                    idx_builder
+                        .max_by(col_builder, MinMaxByOrder::SkipNulls, ctx.expr_arena)
+                        .node()
                 };
 
                 let (trans_stream, trans_node) =
@@ -2682,7 +2399,8 @@ fn lower_exprs_with_ctx(
                     .map(|n| AExprBuilder::col(n.clone(), ctx.expr_arena).expr_ir(n))
                     .chain(std::iter::once(index_column_expr_ir.clone()))
                     .collect::<Vec<_>>();
-                let input = build_select_stream_with_ctx(input, &input_columns, ctx)?;
+                let input =
+                    build_length_preserving_select_stream_with_ctx(input, &input_columns, ctx)?;
 
                 let kind = PhysNodeKind::RollingGroupBy {
                     input,
@@ -2714,6 +2432,7 @@ fn lower_exprs_with_ctx(
                 partition_by,
                 order_by: None,
                 mapping: WindowMapping::GroupsToRows,
+                may_reorder: _,
             } => {
                 let out_name = unique_column_name();
                 let function_ir = AExprBuilder::new_from_node(function).expr_ir(out_name.clone());
@@ -2732,7 +2451,7 @@ fn lower_exprs_with_ctx(
                     GroupByLowerKind::Over,
                     ctx.expr_arena,
                     ctx.phys_sm,
-                    ctx.cache,
+                    ctx.expr_props,
                     StreamingLowerIRContext::from(&*ctx),
                 )? {
                     input_streams.insert(gb);
@@ -2807,9 +2526,32 @@ fn lower_exprs_with_ctx(
         }
     }
 
-    if !fallback_subset.is_empty() {
-        let fallback_node = build_fallback_node_with_ctx(input, &fallback_subset, ctx)?;
+    let (independent_fallback, dependent_fallback): (Vec<_>, Vec<_>) =
+        fallback_subset.into_iter().partition(|e| {
+            ctx.expr_props
+                .is_input_independent(e.node(), ctx.expr_arena)
+        });
+    if !independent_fallback.is_empty() {
+        let node = build_input_independent_node_with_ctx(&independent_fallback, ctx)?;
+        input_streams.insert(PhysStream::first(node));
+    }
+    if !dependent_fallback.is_empty() {
+        let fallback_node = build_fallback_node_with_ctx(input, &dependent_fallback, ctx)?;
         input_streams.insert(PhysStream::first(fallback_node));
+    }
+
+    // All expressions are elementwise and input-independent, as only those add no stream.
+    if input_streams.is_empty() {
+        let expr_irs = transformed_exprs
+            .iter()
+            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
+            .collect_vec();
+        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
+        let out_exprs = expr_irs
+            .iter()
+            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
+            .collect();
+        return Ok((PhysStream::first(node), out_exprs));
     }
 
     // Simplify the input nodes (also ensures the original input only occurs
@@ -2904,10 +2646,12 @@ fn build_select_stream_with_ctx(
     exprs: &[ExprIR],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
-    if exprs
-        .iter()
-        .all(|e| is_input_independent_ctx(e.node(), ctx))
-    {
+    // Skip the `Select` that would wrap the `InputIndependentSelect` of `lower_exprs_with_ctx`.
+    if exprs.iter().all(|e| {
+        ctx.expr_props
+            .is_input_independent(e.node(), ctx.expr_arena)
+            && ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena)
+    }) {
         return Ok(PhysStream::first(build_input_independent_node_with_ctx(
             exprs, ctx,
         )?));
@@ -2969,17 +2713,15 @@ pub fn lower_exprs(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<(PhysStream, Vec<ExprIR>)> {
     let mut ctx = LowerExprContext {
         expr_arena,
         phys_sm,
-        cache: expr_cache,
+        expr_props,
         prepare_visualization: ctx.prepare_visualization,
         sortedness: ctx.sortedness,
-        node_scratch: &mut Default::default(),
-        ae_height_scratch: &mut Default::default(),
     };
     let node_exprs = exprs.iter().map(|e| e.node()).collect_vec();
     let (transformed_input, transformed_exprs) =
@@ -2999,17 +2741,15 @@ pub fn build_select_stream(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<PhysStream> {
     let mut ctx = LowerExprContext {
         expr_arena,
         phys_sm,
-        cache: expr_cache,
+        expr_props,
         prepare_visualization: ctx.prepare_visualization,
         sortedness: ctx.sortedness,
-        node_scratch: &mut Default::default(),
-        ae_height_scratch: &mut Default::default(),
     };
     build_select_stream_with_ctx(input, exprs, &mut ctx)
 }
@@ -3020,17 +2760,15 @@ pub fn build_hstack_stream(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<PhysStream> {
     let mut ctx = LowerExprContext {
         expr_arena,
         phys_sm,
-        cache: expr_cache,
+        expr_props,
         prepare_visualization: ctx.prepare_visualization,
         sortedness: ctx.sortedness,
-        node_scratch: &mut Default::default(),
-        ae_height_scratch: &mut Default::default(),
     };
     build_hstack_stream_with_ctx(input, exprs, &mut ctx)
 }
@@ -3043,7 +2781,7 @@ pub(crate) fn build_hstack_stream_with_ctx(
     let input_schema = input.output_schema(ctx.phys_sm);
     if exprs
         .iter()
-        .all(|e| is_elementwise_rec_cached(e.node(), ctx.expr_arena, ctx.cache))
+        .all(|e| ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena))
     {
         let mut output_schema = input_schema.as_ref().clone();
         for expr in exprs {
@@ -3086,6 +2824,33 @@ pub(crate) fn build_hstack_stream_with_ctx(
     }
 }
 
+/// An expression with one row per row of an input with `input_schema`, which keeps the
+/// input from being replaced when the other expressions read none of its columns.
+pub(crate) fn input_height_expr(input_schema: &Schema, expr_arena: &mut Arena<AExpr>) -> Node {
+    let height_ae = if let Some(name) = input_schema.iter_names_cloned().next() {
+        AExpr::Column(name)
+    } else {
+        let function = IRFunctionExpr::Repeat;
+        let options = function.function_options();
+
+        // repeat(lit({}), len()), where len() counts all rows of the input.
+        let value = expr_arena.add(AExpr::Literal(LiteralValue::Scalar(Scalar::new(
+            DataType::Struct(vec![]),
+            AnyValue::StructOwned(Box::new((vec![], vec![]))),
+        ))));
+        let n = expr_arena.add(AExpr::Len);
+        AExpr::Function {
+            input: vec![
+                ExprIR::from_node(value, expr_arena),
+                ExprIR::from_node(n, expr_arena),
+            ],
+            function,
+            options,
+        }
+    };
+    expr_arena.add(height_ae)
+}
+
 /// Builds a new selection node given an input stream and the expressions to
 /// select for, if needed. Preserves the length of the input, like in with_columns.
 fn build_length_preserving_select_stream_with_ctx(
@@ -3093,9 +2858,10 @@ fn build_length_preserving_select_stream_with_ctx(
     exprs: &[ExprIR],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
-    let already_length_preserving = exprs
-        .iter()
-        .any(|expr| is_length_preserving_ctx(expr.node(), ctx));
+    let already_length_preserving = exprs.iter().any(|expr| {
+        ctx.expr_props
+            .is_length_preserving(expr.node(), ctx.expr_arena)
+    });
     let input_schema = input.output_schema(ctx.phys_sm);
     if exprs.is_empty() || already_length_preserving {
         return build_select_stream_with_ctx(input, exprs, ctx);
@@ -3105,31 +2871,7 @@ fn build_length_preserving_select_stream_with_ctx(
     // remove it from the final selector. This should ensure scalars gets zipped
     // back to the input to broadcast them.
     let tmp_name = unique_column_name();
-    let height_ae = if let Some(name) = input_schema.iter_names_cloned().next() {
-        AExpr::Column(name)
-    } else {
-        let function = IRFunctionExpr::Repeat;
-        let options = function.function_options();
-
-        // repeat(lit({}), len()) within each morsel.
-        let value = ctx
-            .expr_arena
-            .add(AExpr::Literal(LiteralValue::Scalar(Scalar::new(
-                DataType::Struct(vec![]),
-                AnyValue::StructOwned(Box::new((vec![], vec![]))),
-            ))));
-        let n = ctx.expr_arena.add(AExpr::Len);
-        AExpr::Function {
-            input: vec![
-                ExprIR::from_node(value, ctx.expr_arena),
-                ExprIR::from_node(n, ctx.expr_arena),
-            ],
-            function,
-            options,
-        }
-    };
-
-    let height_col = ctx.expr_arena.add(height_ae);
+    let height_col = input_height_expr(input_schema, ctx.expr_arena);
     let mut tmp_exprs = Vec::with_capacity(exprs.len() + 1);
     tmp_exprs.extend(exprs.iter().cloned());
     tmp_exprs.push(ExprIR::new(height_col, OutputName::Alias(tmp_name.clone())));
@@ -3152,21 +2894,19 @@ fn build_length_preserving_select_stream_with_ctx(
 pub(crate) fn build_sort_stream_with_ctx(
     input: PhysStream,
     by_column: Vec<ExprIR>,
-    slice: Option<(i64, usize)>,
+    slice: Option<Slice>,
     mut sort_options: SortMultipleOptions,
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
     // Any order is sorted by no keys, so the input order is kept.
     if by_column.is_empty() {
         return Ok(match slice {
-            Some((offset, len)) => build_slice_stream(input, offset, len, ctx.phys_sm),
+            Some(slice) => build_slice_stream(input, slice, ctx.phys_sm),
             None => input,
         });
     }
     let input_schema = input.output_schema(ctx.phys_sm).clone();
 
-    _broadcast_bools(by_column.len(), &mut sort_options.descending);
-    _broadcast_bools(by_column.len(), &mut sort_options.nulls_last);
     assert_eq!(sort_options.descending.len(), by_column.len());
     assert_eq!(sort_options.nulls_last.len(), by_column.len());
 
@@ -3213,8 +2953,8 @@ pub(crate) fn build_sort_stream_with_ctx(
                 RowEncodingVariant::Ordered {
                     descending: Some(std::mem::take(&mut sort_options.descending)),
                     nulls_last: Some(std::mem::take(&mut sort_options.nulls_last)),
-                    broadcast_nulls: None,
                 },
+                false,
                 ctx.expr_arena,
             );
             // The order is folded into the encoding, which has no nulls.
@@ -3242,6 +2982,7 @@ pub(crate) fn build_sort_stream_with_ctx(
         by_column: vec![key],
         slice,
         sort_options,
+        projection: None,
     };
     let mut stream = PhysStream::first(ctx.phys_sm.insert(PhysNode::new(output_schema, kind)));
 
@@ -3260,6 +3001,39 @@ pub(crate) fn build_sort_stream_with_ctx(
     Ok(stream)
 }
 
+/// As [`build_sort_stream_with_ctx`], but if the sort has a limit, a top-k node first drops the
+/// rows after the limit.
+fn build_limited_sort_stream_with_ctx(
+    mut input: PhysStream,
+    mut by_column: Vec<ExprIR>,
+    mut sort_options: SortMultipleOptions,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<PhysStream> {
+    if let Some(limit) = sort_options.limit {
+        if sort_options.maintain_order {
+            input = add_row_idx_sort_key(
+                input,
+                &mut by_column,
+                &mut sort_options,
+                ctx.expr_arena,
+                ctx.phys_sm,
+            );
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let k = limit as u64;
+        input = build_top_k_stream(
+            input,
+            by_column.clone(),
+            &sort_options,
+            k,
+            None,
+            ctx.expr_arena,
+            ctx.phys_sm,
+        );
+    }
+    build_sort_stream_with_ctx(input, by_column, None, sort_options, ctx)
+}
+
 /// Builds a sort node given an input stream and the columns to sort by.
 ///
 /// See [`build_sort_stream_with_ctx`].
@@ -3267,21 +3041,19 @@ pub(crate) fn build_sort_stream_with_ctx(
 pub fn build_sort_stream(
     input: PhysStream,
     by_column: Vec<ExprIR>,
-    slice: Option<(i64, usize)>,
+    slice: Option<Slice>,
     sort_options: SortMultipleOptions,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<PhysStream> {
     let mut ctx = LowerExprContext {
         expr_arena,
         phys_sm,
-        cache: expr_cache,
+        expr_props,
         prepare_visualization: ctx.prepare_visualization,
         sortedness: ctx.sortedness,
-        node_scratch: &mut Default::default(),
-        ae_height_scratch: &mut Default::default(),
     };
     build_sort_stream_with_ctx(input, by_column, slice, sort_options, &mut ctx)
 }

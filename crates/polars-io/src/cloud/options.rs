@@ -1,7 +1,3 @@
-#[cfg(feature = "aws")]
-use std::io::Read;
-#[cfg(feature = "aws")]
-use std::path::Path;
 use std::str::FromStr;
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
 use std::sync::Arc;
@@ -10,9 +6,9 @@ use std::sync::LazyLock;
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
 use object_store::ClientOptions;
 #[cfg(feature = "aws")]
-use object_store::aws::AmazonS3Builder;
-#[cfg(feature = "aws")]
 pub use object_store::aws::AmazonS3ConfigKey;
+#[cfg(feature = "aws")]
+use object_store::aws::{AmazonS3Builder, AwsCredential};
 #[cfg(feature = "azure")]
 pub use object_store::azure::AzureConfigKey;
 #[cfg(feature = "azure")]
@@ -255,7 +251,7 @@ pub(crate) fn try_build_http_header_map_from_items_slice<S: AsRef<str>>(
 }
 
 #[allow(dead_code)]
-/// Parse an untype configuration hashmap to a typed configuration for the given configuration key type.
+/// Parse an untyped configuration hashmap to a typed configuration for the given configuration key type.
 fn parse_untyped_config<T, I: IntoIterator<Item = (impl AsRef<str>, impl Into<String>)>>(
     config: I,
 ) -> PolarsResult<Configs<T>>
@@ -310,70 +306,104 @@ impl CloudType {
             CloudScheme::Ext(scheme) => Self::Ext(scheme),
         }
     }
+
+    /// Whether Polars writes to paths of this type.
+    ///
+    /// Hugging Face paths are read-only. An external scheme needs a registered object
+    /// store builder.
+    pub fn is_writable(&self) -> bool {
+        match self {
+            Self::Aws => cfg!(feature = "aws"),
+            Self::Azure => cfg!(feature = "azure"),
+            Self::Gcp => cfg!(feature = "gcp"),
+            Self::Http => cfg!(feature = "http"),
+            Self::File => true,
+            Self::Hf => false,
+            #[cfg(feature = "cloud")]
+            Self::Ext(scheme) => super::has_object_store_builder(scheme),
+            #[cfg(not(feature = "cloud"))]
+            Self::Ext(_) => false,
+        }
+    }
 }
 
 pub static USER_AGENT: &str = concat!("polars", "/", env!("CARGO_PKG_VERSION"),);
 
+/// HTTP client timeouts from the environment, in whole seconds. 0 disables a timeout.
+#[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
+struct HttpTimeouts {
+    /// DNS lookup, TCP connect and TLS handshake.
+    connect: Option<std::time::Duration>,
+    /// Wait for the response headers, then each gap between reads of the body. The header
+    /// timer starts when the request is created, so it also limits sending a request body.
+    read: Option<std::time::Duration>,
+    /// One request attempt up to the end of the response body, whatever its progress.
+    request: Option<std::time::Duration>,
+}
+
+#[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
+impl HttpTimeouts {
+    fn from_env() -> Self {
+        fn secs(name: &str, default: u64) -> Option<std::time::Duration> {
+            let secs = std::env::var(name).map_or(default, |x| {
+                x.parse::<u64>()
+                    .unwrap_or_else(|_| panic!("invalid value for {name}: {x}"))
+            });
+            (secs > 0).then(|| std::time::Duration::from_secs(secs))
+        }
+
+        Self {
+            connect: secs("POLARS_HTTP_CONNECT_TIMEOUT_SECONDS", 10),
+            read: secs("POLARS_HTTP_READ_TIMEOUT_SECONDS", 0),
+            request: secs("POLARS_HTTP_REQUEST_TIMEOUT_SECONDS", 0),
+        }
+    }
+}
+
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
 pub(super) fn get_client_options() -> ClientOptions {
-    use std::num::NonZeroU64;
-
     use reqwest::header::HeaderValue;
 
-    ClientOptions::new()
-        // Disables the time limit for downloading the response body.
-        .with_timeout_disabled()
-        // Set the time limit for establishing the connection.
-        .with_connect_timeout(std::time::Duration::from_secs(
-            std::env::var("POLARS_HTTP_CONNECT_TIMEOUT_SECONDS")
-                .map(|x| {
-                    x.parse::<NonZeroU64>()
-                        .ok()
-                        .unwrap_or_else(|| {
-                            panic!("invalid value for POLARS_HTTP_CONNECT_TIMEOUT_SECONDS: {x}")
-                        })
-                        .get()
-                })
-                .unwrap_or(5 * 60),
-        ))
+    let HttpTimeouts {
+        connect,
+        read,
+        request,
+    } = HttpTimeouts::from_env();
+
+    let opts = ClientOptions::new()
         .with_user_agent(HeaderValue::from_static(USER_AGENT))
         .with_allow_http(true)
         .with_dns_resolver(Arc::new(
             CachingResolver::new(DnsResolverConfig::from_env()),
-        ))
+        ));
+
+    // `ClientOptions::new()` sets a connect and a request timeout of its own.
+    let opts = match connect {
+        Some(v) => opts.with_connect_timeout(v),
+        None => opts.with_connect_timeout_disabled(),
+    };
+    let opts = match read {
+        Some(v) => opts.with_read_timeout(v),
+        None => opts.with_read_timeout_disabled(),
+    };
+    match request {
+        Some(v) => opts.with_timeout(v),
+        None => opts.with_timeout_disabled(),
+    }
 }
 
-#[cfg(feature = "aws")]
-fn read_config(
-    builder: &mut AmazonS3Builder,
-    items: &[(&Path, &[(&str, AmazonS3ConfigKey)])],
-) -> Option<()> {
-    use crate::path_utils::resolve_homedir;
+/// Logs the timeouts of a client, as set by the environment and `storage_options`.
+#[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
+fn log_http_timeouts(get_config_value: impl Fn(object_store::ClientConfigKey) -> Option<String>) {
+    use object_store::ClientConfigKey as K;
 
-    for (path, keys) in items {
-        if keys
-            .iter()
-            .all(|(_, key)| builder.get_config_value(key).is_some())
-        {
-            continue;
-        }
-
-        let mut config = std::fs::File::open(resolve_homedir(path)).ok()?;
-        let mut buf = vec![];
-        config.read_to_end(&mut buf).ok()?;
-        let content = std::str::from_utf8(buf.as_ref()).ok()?;
-
-        for (pattern, key) in keys.iter() {
-            if builder.get_config_value(key).is_none() {
-                let reg = polars_utils::regex_cache::compile_regex(pattern).unwrap();
-                let cap = reg.captures(content)?;
-                let m = cap.get(1)?;
-                let parsed = m.as_str();
-                *builder = std::mem::take(builder).with_config(*key, parsed);
-            }
-        }
-    }
-    Some(())
+    let get = |key| get_config_value(key).unwrap_or_else(|| "disabled".to_string());
+    eprintln!(
+        "object-store http timeouts: connect: {}, read: {}, request: {}",
+        get(K::ConnectTimeout),
+        get(K::ReadTimeout),
+        get(K::Timeout),
+    );
 }
 
 impl CloudOptions {
@@ -413,6 +443,7 @@ impl CloudOptions {
     pub(crate) async fn build_aws(
         &self,
         url: PlRefPath,
+        error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
@@ -423,7 +454,20 @@ impl CloudOptions {
         let opt_credential_provider =
             self.initialized_credential_provider(clear_cached_credentials)?;
 
-        let mut builder = AmazonS3Builder::from_env()
+        // As `AmazonS3Builder::from_env`, but empty values count as unset, as in botocore.
+        let mut builder = AmazonS3Builder::new();
+        for (key, value) in std::env::vars_os() {
+            if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+                if let (true, false, Ok(key)) = (
+                    key.starts_with("AWS_"),
+                    value.is_empty(),
+                    key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>(),
+                ) {
+                    builder = builder.with_config(key, value);
+                }
+            }
+        }
+        let mut builder = builder
             .with_client_options(get_client_options())
             .with_url(url.clone().to_string());
 
@@ -440,34 +484,131 @@ impl CloudOptions {
             }
         }
 
-        read_config(
-            &mut builder,
-            &[(
-                Path::new("~/.aws/config"),
-                &[("region\\s*=\\s*([^\r\n]*)", AmazonS3ConfigKey::Region)],
-            )],
-        );
+        // A Python provider may step aside.
+        let provider_signs = match &opt_credential_provider {
+            #[cfg(feature = "python")]
+            Some(PlCredentialProvider::Python(object)) => pyo3::Python::attach(|py| {
+                let Ok(func_object) = object
+                    .unwrap_as_provider_ref()
+                    .getattr(py, "_can_use_as_provider")
+                else {
+                    return PolarsResult::Ok(true);
+                };
 
-        read_config(
-            &mut builder,
-            &[(
-                Path::new("~/.aws/credentials"),
-                &[
-                    (
-                        "aws_access_key_id\\s*=\\s*([^\\r\\n]*)",
-                        AmazonS3ConfigKey::AccessKeyId,
-                    ),
-                    (
-                        "aws_secret_access_key\\s*=\\s*([^\\r\\n]*)",
-                        AmazonS3ConfigKey::SecretAccessKey,
-                    ),
-                    (
-                        "aws_session_token\\s*=\\s*([^\\r\\n]*)",
-                        AmazonS3ConfigKey::Token,
-                    ),
-                ],
-            )],
-        );
+                Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
+            })?,
+            provider => provider.is_some(),
+        };
+
+        // The selected profile's keys, region and endpoint, for what is still unset.
+        let requested_profile = match &self.credential_provider {
+            Some(PlCredentialProvider::AutoInit(
+                super::credential_provider::AutoInitConfig::Aws {
+                    profile_name: Some(name),
+                    ..
+                },
+            )) => Some(name.to_string()),
+            _ => None,
+        };
+        let profile = super::aws_profile::load_aws_profile(requested_profile.as_deref());
+        // The last value wins, as when the options are applied below.
+        let from_options = |key: AmazonS3ConfigKey| match &self.config {
+            Some(CloudConfig::Aws(options)) => options
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone()),
+            _ => None,
+        };
+        // Options win over the environment.
+        let option =
+            |key: AmazonS3ConfigKey| from_options(key).or_else(|| builder.get_config_value(&key));
+        // As object_store parses it.
+        let unsigned = option(AmazonS3ConfigKey::SkipSignature).is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes" | "y"
+            )
+        });
+        let endpoint_set = option(AmazonS3ConfigKey::Endpoint).is_some()
+            || option(AmazonS3ConfigKey::S3Endpoint).is_some();
+        if !provider_signs && !unsigned {
+            let (key_id, secret_key) = (
+                from_options(AmazonS3ConfigKey::AccessKeyId),
+                from_options(AmazonS3ConfigKey::SecretAccessKey),
+            );
+            let static_provider = |credential| -> object_store::aws::AwsCredentialProvider {
+                Arc::new(object_store::StaticCredentialProvider::new(credential))
+            };
+            let credential = if key_id.is_some() || secret_key.is_some() {
+                // No session token from the environment, which may be for another endpoint.
+                key_id
+                    .zip(secret_key)
+                    .map(|(key_id, secret_key)| AwsCredential {
+                        key_id,
+                        secret_key,
+                        token: from_options(AmazonS3ConfigKey::Token),
+                    })
+                    .map(static_provider)
+            } else if option(AmazonS3ConfigKey::AccessKeyId).is_some()
+                && (requested_profile.is_none() || profile.values.credential().is_none())
+            {
+                // Keys in the environment, unless the options name a profile with keys.
+                None
+            } else {
+                // Web identity comes before the profile, unless the options name a profile.
+                let web_identity = requested_profile.is_none()
+                    && option(AmazonS3ConfigKey::WebIdentityTokenFile).is_some()
+                    && option(AmazonS3ConfigKey::RoleArn).is_some();
+                // Read by the AWS SDK, such as SSO.
+                #[cfg(feature = "aws-config")]
+                let native = match profile.source(web_identity) {
+                    Some(source) if super::aws_native::resolves(source) => {
+                        let region = option(AmazonS3ConfigKey::Region)
+                            .or_else(|| option(AmazonS3ConfigKey::DefaultRegion))
+                            .or_else(|| profile.values.region.clone());
+                        let provider =
+                            super::aws_native::profile_provider(&profile, source, region).await?;
+                        Some(provider.into_aws_provider())
+                    },
+                    _ => None,
+                };
+                #[cfg(not(feature = "aws-config"))]
+                let native: Option<object_store::aws::AwsCredentialProvider> = None;
+                if native.is_some() {
+                    native
+                } else if let Some(err) = profile.error(web_identity) {
+                    return Err(err);
+                } else {
+                    (profile.values.credential())
+                        .filter(|_| !web_identity)
+                        .map(static_provider)
+                }
+            };
+            if let Some(provider) = credential {
+                // Replaces partial credentials in the environment, such as a session token.
+                builder = builder.with_credentials(provider);
+            }
+        }
+        // A Python provider object may use another profile; its own region and endpoint apply.
+        let same_profile = !provider_signs
+            || matches!(
+                self.credential_provider,
+                Some(PlCredentialProvider::AutoInit(_))
+            );
+        if let Some(endpoint) =
+            (profile.values.endpoint_url.as_ref()).filter(|_| !provider_signs && !endpoint_set)
+        {
+            builder = builder.with_config(AmazonS3ConfigKey::Endpoint, endpoint);
+        }
+        if let Some(region) = profile.values.region.as_ref().filter(|_| same_profile) {
+            if builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .is_none()
+            {
+                builder = builder.with_config(AmazonS3ConfigKey::Region, region);
+            }
+        }
 
         if let Some(options) = &self.config {
             let CloudConfig::Aws(options) = options else {
@@ -476,6 +617,31 @@ impl CloudOptions {
             for (key, value) in options {
                 builder = builder.with_config(*key, value);
             }
+        }
+
+        // Object store panics on an endpoint that its HTTP client or its signer cannot parse: the S3
+        // one, else the generic one, else the one it makes from the region.
+        let parses = |url: &str| {
+            http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
+                && reqwest::Url::parse(url).is_ok()
+        };
+        let endpoint = (builder.get_config_value(&AmazonS3ConfigKey::S3Endpoint))
+            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
+        match (
+            endpoint,
+            builder.get_config_value(&AmazonS3ConfigKey::Region),
+        ) {
+            (Some(endpoint), _) if !parses(&endpoint) => {
+                polars_bail!(ComputeError: "AWS endpoint '{}' is not a URL", endpoint)
+            },
+            (None, Some(region)) if !parses(&format!("https://s3.{region}.amazonaws.com")) => {
+                polars_bail!(ComputeError: "AWS region '{}' is not valid", region)
+            },
+            _ => {},
+        }
+
+        if polars_core::config::verbose() {
+            log_http_timeouts(|key| builder.get_config_value(&AmazonS3ConfigKey::Client(key)));
         }
 
         if builder
@@ -508,8 +674,14 @@ impl CloudOptions {
                             "'(default_)region' not set; polars will try to get it from bucket\n\nSet the region manually to silence this warning."
                         );
                         let result = with_concurrency_budget(1, || async {
-                            reqwest::Client::builder()
+                            // A single HEAD that is not retried.
+                            let mut client = reqwest::Client::builder()
                                 .user_agent(USER_AGENT)
+                                .timeout(std::time::Duration::from_secs(30));
+                            if let Some(v) = HttpTimeouts::from_env().connect {
+                                client = client.connect_timeout(v);
+                            }
+                            client
                                 .build()
                                 .unwrap()
                                 .head(format!("https://{bucket}.s3.amazonaws.com"))
@@ -532,27 +704,7 @@ impl CloudOptions {
 
         let builder = builder.with_retry(self.retry_config.into());
 
-        let opt_credential_provider = match opt_credential_provider {
-            #[cfg(feature = "python")]
-            Some(PlCredentialProvider::Python(object)) => {
-                if pyo3::Python::attach(|py| {
-                    let Ok(func_object) = object
-                        .unwrap_as_provider_ref()
-                        .getattr(py, "_can_use_as_provider")
-                    else {
-                        return PolarsResult::Ok(true);
-                    };
-
-                    Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
-                })? {
-                    Some(PlCredentialProvider::Python(object))
-                } else {
-                    None
-                }
-            },
-
-            v => v,
-        };
+        let opt_credential_provider = opt_credential_provider.filter(|_| provider_signs);
 
         let builder = if let Some(credential_provider) = opt_credential_provider {
             builder.with_credentials(credential_provider.into_aws_provider())
@@ -583,7 +735,7 @@ impl CloudOptions {
         let out = builder
             .with_unsigned_payload(true)
             .build()
-            .map_err(|e| ObjectStoreErrorContext::new(url).attach_err_info(e))?;
+            .map_err(|e| error_cx.attach_err_info(e))?;
 
         Ok(out)
     }
@@ -605,13 +757,13 @@ impl CloudOptions {
     pub(crate) fn build_azure(
         &self,
         url: PlRefPath,
+        error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
         use object_store::client::ReqwestConnector;
 
         use super::credential_provider::IntoCredentialProvider;
-        use crate::cloud::ObjectStoreErrorContext;
 
         let verbose = polars_core::config::verbose();
 
@@ -627,6 +779,10 @@ impl CloudOptions {
             for (key, value) in options.iter() {
                 builder = builder.with_config(*key, value);
             }
+        }
+
+        if verbose {
+            log_http_timeouts(|key| builder.get_config_value(&AzureConfigKey::Client(key)));
         }
 
         let builder = builder
@@ -656,9 +812,7 @@ impl CloudOptions {
             None => builder,
         };
 
-        let out = builder
-            .build()
-            .map_err(|e| ObjectStoreErrorContext::new(url).attach_err_info(e))?;
+        let out = builder.build().map_err(|e| error_cx.attach_err_info(e))?;
 
         Ok(out)
     }
@@ -680,6 +834,7 @@ impl CloudOptions {
     pub(crate) fn build_gcp(
         &self,
         url: PlRefPath,
+        error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
@@ -706,6 +861,10 @@ impl CloudOptions {
             }
         }
 
+        if polars_core::config::verbose() {
+            log_http_timeouts(|key| builder.get_config_value(&GoogleConfigKey::Client(key)));
+        }
+
         let builder = builder
             .with_url(url.to_string())
             .with_retry(self.retry_config.into());
@@ -726,9 +885,7 @@ impl CloudOptions {
             None => builder,
         };
 
-        let out = builder
-            .build()
-            .map_err(|e| ObjectStoreErrorContext::new(url).attach_err_info(e))?;
+        let out = builder.build().map_err(|e| error_cx.attach_err_info(e))?;
 
         Ok(out)
     }
@@ -745,6 +902,9 @@ impl CloudOptions {
             opts = opts.with_default_headers(try_build_http_header_map_from_items_slice(
                 headers.as_slice(),
             )?);
+        }
+        if polars_core::config::verbose() {
+            log_http_timeouts(|key| opts.get_config_value(&key));
         }
         Ok(opts)
     }

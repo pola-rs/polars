@@ -14,7 +14,6 @@ pub use categorical::PyCategories;
 use polars::chunked_array::object::PolarsObjectSafe;
 #[cfg(feature = "pivot")]
 use polars::frame::PivotColumnNaming;
-use polars::frame::row::Row;
 #[cfg(feature = "avro")]
 use polars::io::avro::AvroCompression;
 use polars::prelude::ColumnMapping;
@@ -34,19 +33,23 @@ use polars_lazy::prelude::*;
 use polars_parquet::write::StatisticsOptions;
 use polars_plan::dsl::ScanSources;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
-use polars_plan::dsl::deletion::IcebergDeletes;
+use polars_plan::dsl::deletion::{
+    IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityGroup, IcebergEqualityRefs,
+    IcebergFileDeletes, IcebergPositionDeletes,
+};
 use polars_plan::dsl::dsl_resolver::ResolvedDsl;
+use polars_plan::plans::RowEncodingOutputType;
 use polars_utils::compression::{BrotliLevel, GzipLevel, ZstdLevel};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::total_ord::{TotalEq, TotalHash};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{IntoPyDict, PyDict, PyList, PySequence, PyString};
+use pyo3::types::{IntoPyDict, PyDict, PyList, PyMapping, PySequence, PyString, PyTuple};
 
 use crate::error::PyPolarsErr;
 use crate::expr::PyExpr;
@@ -58,39 +61,6 @@ use crate::py_modules::{pl_series, polars};
 use crate::series::{PySeries, import_schema_pycapsule};
 use crate::utils::to_py_err;
 use crate::{PyDataFrame, PyLazyFrame, interned};
-
-/// # Safety
-/// Should only be implemented for transparent types
-pub(crate) unsafe trait Transparent {
-    type Target;
-}
-
-unsafe impl Transparent for PySeries {
-    type Target = Series;
-}
-
-unsafe impl<T> Transparent for Wrap<T> {
-    type Target = T;
-}
-
-unsafe impl<T: Transparent> Transparent for Option<T> {
-    type Target = Option<T::Target>;
-}
-
-pub(crate) fn reinterpret_vec<T: Transparent>(input: Vec<T>) -> Vec<T::Target> {
-    assert_eq!(size_of::<T>(), size_of::<T::Target>());
-    assert_eq!(align_of::<T>(), align_of::<T::Target>());
-    let len = input.len();
-    let cap = input.capacity();
-    let mut manual_drop_vec = std::mem::ManuallyDrop::new(input);
-    let vec_ptr: *mut T = manual_drop_vec.as_mut_ptr();
-    let ptr: *mut T::Target = vec_ptr as *mut T::Target;
-    unsafe { Vec::from_raw_parts(ptr, len, cap) }
-}
-
-pub(crate) fn vec_extract_wrapped<T>(buf: Vec<Wrap<T>>) -> Vec<T> {
-    reinterpret_vec(buf)
-}
 
 #[derive(PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -108,6 +78,19 @@ impl<T> From<T> for Wrap<T> {
     fn from(t: T) -> Self {
         Wrap(t)
     }
+}
+
+pub(crate) fn py_int_to_u128(ob: &Bound<'_, PyAny>) -> PyResult<u128> {
+    let py = ob.py();
+    let int = unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(ob.as_ptr()))? };
+    // On Python >= 3.14 negative values raise a ValueError instead of an OverflowError.
+    int.extract::<u128>().map_err(|err| {
+        if err.is_instance_of::<PyValueError>(py) {
+            PyOverflowError::new_err(err.value(py).to_string())
+        } else {
+            err
+        }
+    })
 }
 
 // extract a Rust DataFrame from a python DataFrame, that is DataFrame<PyDataFrame<RustDataFrame>>
@@ -655,28 +638,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<StatisticsOptions> {
     }
 }
 
-impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Row<'static>> {
-    type Error = PyErr;
-
-    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let vals = ob.extract::<Vec<Wrap<AnyValue<'static>>>>()?;
-        let vals = reinterpret_vec(vals);
-        Ok(Wrap(Row(vals)))
-    }
-}
-
 impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let dict = ob.cast::<PyDict>()?;
+        let items = ob.cast::<PyMapping>()?.items()?;
 
         Ok(Wrap(
-            dict.iter()
-                .map(|(key, val)| {
-                    let key = key.extract::<PyBackedStr>()?;
-                    let val = val.extract::<Wrap<DataType>>()?;
-
+            items
+                .iter()
+                .map(|item| {
+                    let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
                     Ok(Field::new((&*key).into(), val.0))
                 })
                 .collect::<PyResult<Schema>>()?,
@@ -1020,9 +992,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<RoundMode> {
         let parsed = match &*ob.extract::<PyBackedStr>()? {
             "half_to_even" => RoundMode::HalfToEven,
             "half_away_from_zero" => RoundMode::HalfAwayFromZero,
+            "to_zero" => RoundMode::ToZero,
             v => {
                 return Err(PyValueError::new_err(format!(
-                    "`mode` must be one of {{'half_to_even', 'half_away_from_zero'}}, got {v}",
+                    "`mode` must be one of {{'half_to_even', 'half_away_from_zero', 'to_zero'}}, got {v}",
                 )));
             },
         };
@@ -1289,6 +1262,32 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Roll> {
     }
 }
 
+impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DateDiffUnit> {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let parsed = match &*ob.extract::<PyBackedStr>()? {
+            "year" => DateDiffUnit::Year,
+            "quarter" => DateDiffUnit::Quarter,
+            "month" => DateDiffUnit::Month,
+            "week" => DateDiffUnit::Week,
+            "day" => DateDiffUnit::Day,
+            "hour" => DateDiffUnit::Hour,
+            "minute" => DateDiffUnit::Minute,
+            "second" => DateDiffUnit::Second,
+            "millisecond" => DateDiffUnit::Millisecond,
+            "microsecond" => DateDiffUnit::Microsecond,
+            "nanosecond" => DateDiffUnit::Nanosecond,
+            v => {
+                return Err(PyValueError::new_err(format!(
+                    "`unit` must be one of {{'year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second', 'millisecond', 'microsecond', 'nanosecond'}}, got {v}",
+                )));
+            },
+        };
+        Ok(Wrap(parsed))
+    }
+}
+
 impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<TimeUnit> {
     type Error = PyErr;
 
@@ -1319,6 +1318,24 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<UniqueKeepStrategy> {
             v => {
                 return Err(PyValueError::new_err(format!(
                     "`keep` must be one of {{'first', 'last', 'any', 'none'}}, got {v}",
+                )));
+            },
+        };
+        Ok(Wrap(parsed))
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<RowEncodingOutputType> {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let parsed = match &*ob.extract::<PyBackedStr>()? {
+            "binary_offset" => RowEncodingOutputType::AlwaysBinaryOffset,
+            "binary" => RowEncodingOutputType::AlwaysBinary,
+            "optimal" => RowEncodingOutputType::Optimal,
+            v => {
+                return Err(PyValueError::new_err(format!(
+                    "`output` must be one of {{'binary_offset', 'binary', 'optimal'}}, got {v}",
                 )));
             },
         };
@@ -2015,14 +2032,36 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ColumnMapping> {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let (column_mapping_type, ob): (PyBackedStr, Bound<'_, PyAny>) = ob.extract()?;
+        // `(type, value)` or `(type, value, name_mapping)`.
+        let tuple = ob.cast::<PyTuple>()?;
+        let column_mapping_type: PyBackedStr = tuple.get_item(0)?.extract()?;
+        let ob = tuple.get_item(1)?;
 
         Ok(Wrap(match &*column_mapping_type {
             "iceberg-column-mapping" => {
                 let arrow_schema: Wrap<ArrowSchema> = ob.extract()?;
-                ColumnMapping::Iceberg(Arc::new(
-                    IcebergSchema::from_arrow_schema(&arrow_schema.0).map_err(to_py_err)?,
-                ))
+                let mut schema =
+                    IcebergSchema::from_arrow_schema(&arrow_schema.0).map_err(to_py_err)?;
+                // Names by field ID.
+                let names: Option<std::collections::HashMap<u32, Vec<String>>> = if tuple.len() > 2
+                {
+                    tuple.get_item(2)?.extract()?
+                } else {
+                    None
+                };
+                let has_name_mapping = names.is_some();
+                if let Some(names) = names {
+                    schema.apply_name_mapping(
+                        &names
+                            .into_iter()
+                            .map(|(id, n)| (id, n.into_iter().map(Into::into).collect()))
+                            .collect(),
+                    );
+                }
+                ColumnMapping::Iceberg {
+                    schema: Arc::new(schema),
+                    has_name_mapping,
+                }
             },
 
             v => {
@@ -2041,9 +2080,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
         let (deletion_file_type, ob): (PyBackedStr, Bound<'_, PyAny>) = ob.extract()?;
 
         Ok(Wrap(match &*deletion_file_type {
+            // `(position deletes, deletion vectors[, equality deletes])`.
             "iceberg" => {
-                let (position_deletes, deletion_vectors): (Bound<'_, PyDict>, Bound<'_, PyDict>) =
-                    ob.extract()?;
+                let parts = ob.cast::<PyTuple>()?;
+                if !(2..=3).contains(&parts.len()) {
+                    return Err(PyValueError::new_err(format!(
+                        "iceberg deletion files: expected 2 or 3 parts, got {}",
+                        parts.len()
+                    )));
+                }
+                let position_deletes = parts.get_item(0)?.cast_into::<PyDict>()?;
+                let deletion_vectors = parts.get_item(1)?.cast_into::<PyDict>()?;
 
                 let mut out = PlIndexMap::new();
 
@@ -2065,7 +2112,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                         .collect::<PyResult<Buffer<PlRefPath>>>()?;
 
                     if !files.is_empty() {
-                        out.insert(k, IcebergDeletes::PositionDeletes(files));
+                        out.insert(
+                            k,
+                            IcebergFileDeletes {
+                                position: Some(IcebergPositionDeletes::PositionDeletes(files)),
+                                equality: None,
+                            },
+                        );
                     }
                 }
 
@@ -2074,12 +2127,82 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                     .zip(deletion_vectors.call_method0("values")?.try_iter()?)
                 {
                     let k: usize = k?.extract()?;
-                    let v: Wrap<PlRefPath> = v?.extract()?;
+                    let v = v?;
+                    // A path, or `(path, content_offset)`.
+                    let (path, content_offset): (Wrap<PlRefPath>, Option<u64>) = match v.extract() {
+                        Ok(path) => (path, None),
+                        Err(_) => v.extract()?,
+                    };
 
-                    out.insert(k, IcebergDeletes::DeletionVector(v.0));
+                    out.insert(
+                        k,
+                        IcebergFileDeletes {
+                            position: Some(IcebergPositionDeletes::DeletionVector {
+                                path: path.0,
+                                content_offset,
+                            }),
+                            equality: None,
+                        },
+                    );
                 }
 
-                DeletionFilesList::Iceberg(Arc::new(out))
+                // `(groups, files)`. A group: key schema with field IDs, key name mapping, and
+                // `(delete file, data sequence number)` pairs.
+                let mut equality_groups = vec![];
+                if parts.len() > 2 && !parts.get_item(2)?.is_none() {
+                    type Group = (
+                        Wrap<ArrowSchema>,
+                        Option<std::collections::HashMap<u32, Vec<String>>>,
+                        Vec<(Wrap<PlRefPath>, i64)>,
+                    );
+                    // Source index -> (data sequence number, group indices).
+                    type Files = std::collections::HashMap<usize, (i64, Vec<u32>)>;
+                    let (groups, files): (Vec<Group>, Files) = parts.get_item(2)?.extract()?;
+
+                    for (schema, names, delete_files) in groups {
+                        let mut key_schema =
+                            IcebergSchema::from_arrow_schema(&schema.0).map_err(to_py_err)?;
+                        if let Some(names) = names {
+                            key_schema.apply_name_mapping(
+                                &names
+                                    .into_iter()
+                                    .map(|(id, n)| (id, n.into_iter().map(Into::into).collect()))
+                                    .collect(),
+                            );
+                        }
+                        key_schema.sort_keys();
+                        equality_groups.push(IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: delete_files
+                                .into_iter()
+                                .map(|(path, data_sequence_number)| IcebergEqualityDeleteFile {
+                                    path: path.0,
+                                    data_sequence_number,
+                                })
+                                .collect(),
+                        });
+                    }
+
+                    let mut files: Vec<_> = files.into_iter().collect();
+                    files.sort_unstable_by_key(|(k, _)| *k);
+                    for (k, (data_sequence_number, groups)) in files {
+                        out.entry(k)
+                            .or_insert(IcebergFileDeletes {
+                                position: None,
+                                equality: None,
+                            })
+                            .equality = Some(IcebergEqualityRefs {
+                            data_sequence_number,
+                            groups: Buffer::from(groups),
+                        });
+                    }
+                    out.sort_keys();
+                }
+
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source: out,
+                    equality_groups: Buffer::from(equality_groups),
+                }))
             },
 
             "delta-deletion-vector" => {
@@ -2104,13 +2227,36 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DefaultFieldValues> {
 
         Ok(Wrap(match &*default_values_type {
             "iceberg" => {
-                let (identity_transformed_partition_values, initial_defaults): (
+                // `(identity values, initial defaults[, identity presence])`.
+                let (identity_transformed_partition_values, initial_defaults, identity_present): (
                     Bound<'_, PyDict>,
                     Bound<'_, PyDict>,
-                ) = ob.extract()?;
+                    Option<Bound<'_, PyDict>>,
+                ) = match ob.extract::<(Bound<'_, PyDict>, Bound<'_, PyDict>, Bound<'_, PyDict>)>()
+                {
+                    Ok((a, b, c)) => (a, b, Some(c)),
+                    Err(_) => {
+                        let (a, b) = ob.extract()?;
+                        (a, b, None)
+                    },
+                };
 
                 let mut converted_identity_transformed_partition_values = PlIndexMap::new();
+                let mut converted_identity_present = PlIndexMap::new();
                 let mut converted_initial_defaults = PlIndexMap::new();
+
+                if let Some(identity_present) = identity_present {
+                    for (k, v) in identity_present
+                        .try_iter()?
+                        .zip(identity_present.call_method0("values")?.try_iter()?)
+                    {
+                        let k: u32 = k?.extract()?;
+                        let v = get_series(&v?)?
+                            .cast(&DataType::Boolean)
+                            .map_err(to_py_err)?;
+                        converted_identity_present.insert(k, v.into_column());
+                    }
+                }
 
                 for (k, v) in identity_transformed_partition_values.try_iter()?.zip(
                     identity_transformed_partition_values
@@ -2147,6 +2293,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DefaultFieldValues> {
                     identity_transformed_partition_fields: PlIndexMapHashable(
                         converted_identity_transformed_partition_values,
                     ),
+                    identity_partition_present: PlIndexMapHashable(converted_identity_present),
                     initial_defaults: PlIndexMapHashable(converted_initial_defaults),
                 }))
             },

@@ -106,6 +106,21 @@ def sequence_to_pyseries(
     pl_temporal_types = {Date, Datetime, Duration, Time}
 
     value = get_first_non_none(values)
+    if (
+        _check_for_numpy(value)
+        and isinstance(value, (np.datetime64, np.timedelta64))
+        and dtype != Object
+    ):
+        # The values carry their own time unit, so convert them as-is (or straight to a
+        # requested time unit), and only cast afterwards if another dtype was requested.
+        dtype = None if dtype is None else parse_into_dtype(dtype)
+        pyseries = PySeries.new_from_any_values(
+            name, values, strict, time_unit=getattr(dtype, "time_unit", None)
+        )
+        if dtype is not None and pyseries.dtype() != dtype:
+            pyseries = pyseries.cast(dtype, strict=strict, wrap_numerical=False)
+        return pyseries
+
     if value is not None:
         if (
             is_dataclass_instance(value)
@@ -221,6 +236,7 @@ def sequence_to_pyseries(
         return plc.sequence_to_pydf(
             data=data,
             schema=struct_schema,
+            strict=strict,
             orient="row",
         ).to_struct(name, invalid)
 
@@ -235,7 +251,7 @@ def sequence_to_pyseries(
     # temporal branch
     if issubclass(python_dtype, tuple(py_temporal_types)):
         if dtype is None:
-            dtype = parse_into_dtype(python_dtype)  # construct from integer
+            dtype = parse_into_dtype(python_dtype).base_type()
         elif dtype in py_temporal_types:
             dtype = parse_into_dtype(dtype)
 
@@ -248,19 +264,36 @@ def sequence_to_pyseries(
                 msg
             )
 
-        # We use the AnyValue builder to create the datetime array
-        # We store the values internally as UTC and set the timezone
-        py_series = PySeries.new_from_any_values(name, values, strict)
-
         time_unit = getattr(dtype, "time_unit", None)
         time_zone = getattr(dtype, "time_zone", None)
 
+        # We use the AnyValue builder to create the datetime array
+        # We store the values internally as UTC and set the timezone
+        py_series = PySeries.new_from_any_values(
+            name=name,
+            values=values,
+            strict=strict,
+            time_unit=time_unit,
+        )
+        s = wrap_s(py_series)
         if dtype.is_temporal() and values_dtype == String and dtype != Duration:
-            s = wrap_s(py_series).str.strptime(dtype, strict=strict)  # type: ignore[arg-type]
-        elif time_unit is not None and values_dtype != Date:
-            s = wrap_s(py_series).dt.cast_time_unit(time_unit)
-        else:
-            s = wrap_s(py_series)
+            s = s.str.strptime(dtype, strict=strict)  # type: ignore[arg-type]
+        elif s.dtype == Null:
+            # (all values were null, or overflowed `time_unit` with `strict=False`)
+            if (
+                isinstance(dtype, Datetime)
+                and time_zone is None
+                and isinstance(value, datetime)
+                and value.tzinfo is not None
+            ):
+                # Infer the common zone using the widest timestamp range.
+                source = PySeries.new_from_any_values(
+                    name, values, strict=False, time_unit="ms"
+                )
+                dtype = Datetime(
+                    dtype.time_unit, getattr(source.dtype(), "time_zone", None)
+                )
+            s = s.cast(dtype)
 
         if (values_dtype == Date) & (dtype == Datetime):
             s = s.cast(Datetime(time_unit or "us"))
@@ -277,9 +310,10 @@ def sequence_to_pyseries(
         n_elems = len(value)
         if all(len(v) == n_elems for v in values):
             # can take (much) faster path if all lists are the same length
+            masked = any(isinstance(v, np.ma.MaskedArray) for v in values)
             return numpy_to_pyseries(
                 name,
-                np.vstack(values),
+                (np.ma.vstack if masked else np.vstack)(values),
                 strict=strict,
                 nan_to_null=nan_to_null,
             )
@@ -518,13 +552,17 @@ def numpy_to_pyseries(
     values = np.require(values, requirements=["A", "C"])
 
     if values.ndim == 1:
-        values, dtype = numpy_values_and_dtype(values)
+        mask = np.ma.getmask(values)
+        values, dtype = numpy_values_and_dtype(np.ma.getdata(values))
         constructor = numpy_type_to_constructor(values, dtype)
-        return constructor(
+        py_s = constructor(
             name,
             values,
             nan_to_null if dtype in (np.float16, np.float32, np.float64) else strict,
         )
+        if mask is not np.ma.nomask and mask.any():
+            py_s = wrap_s(py_s).set(pl.Series(mask), None)._s
+        return py_s
     else:
         original_shape = values.shape
         values_1d = values.reshape(-1)

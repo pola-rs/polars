@@ -1,17 +1,24 @@
+use std::cell::RefCell;
+use std::sync::Arc;
+
 #[cfg(feature = "string_to_integer")]
 use num_traits::Num;
 use polars_arrow::array::ValueSize;
-use polars_arrow::legacy::kernels::string::*;
+use polars_compute::size::binary_size_bytes;
+use polars_compute::utf8::{byte_to_char_idx, utf8view_len_chars};
 use polars_core::prelude::arity::*;
 #[cfg(feature = "string_normalize")]
 use polars_defs::expr::UnicodeForm;
+use polars_utils::cache::LruCache;
 use polars_utils::regex_cache::{compile_regex, with_regex_cache};
 use regex::{Regex, Replacer};
+use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 use super::literal_chain::LiteralChain;
 use super::*;
 #[cfg(feature = "binary_encoding")]
 use crate::chunked_array::binary::BinaryNameSpaceImpl;
+use crate::chunked_array::binary::find::find_literal_offsets;
 
 // We need this to infer the right lifetimes for the match closure.
 #[inline(always)]
@@ -69,6 +76,157 @@ pub fn regex_replacen_into<R: Replacer>(
     true
 }
 
+/// A regex that ends in `.*$`, e.g. `^https?://([^/]+)/.*$`. In a string without a newline that
+/// `.` would not match, its match runs from the match of the regex before the `.*$` (the head) to
+/// the end of the string. Finding the capture groups of the head is much cheaper than finding them
+/// over the whole match.
+struct MatchesToEnd {
+    head: Regex,
+    dot_matches_newline: bool,
+}
+
+thread_local! {
+    static LOCAL_MATCHES_TO_END_CACHE: RefCell<LruCache<String, Option<Arc<MatchesToEnd>>>> =
+        RefCell::new(LruCache::with_capacity(32));
+}
+
+impl MatchesToEnd {
+    /// Like `parse`, but cached per thread, including patterns that cannot use the fast path.
+    fn cached(pat: &str, reg: &Regex) -> Option<Arc<Self>> {
+        LOCAL_MATCHES_TO_END_CACHE.with_borrow_mut(|cache| {
+            cache
+                .get_or_insert_with(pat, |pat| Self::parse(pat, reg).map(Arc::new))
+                .clone()
+        })
+    }
+
+    fn parse(pat: &str, reg: &Regex) -> Option<Self> {
+        let hir = regex_syntax::parse(pat).ok()?;
+        let HirKind::Concat(items) = hir.kind() else {
+            return None;
+        };
+        let [head @ .., rest, end] = items.as_slice() else {
+            return None;
+        };
+        if head.is_empty() || !matches!(end.kind(), HirKind::Look(Look::End)) {
+            return None;
+        }
+        let HirKind::Repetition(rep) = rest.kind() else {
+            return None;
+        };
+        if rep.min != 0 || rep.max.is_some() {
+            return None;
+        }
+        let HirKind::Class(Class::Unicode(cls)) = rep.sub.kind() else {
+            return None;
+        };
+        let dot_matches_newline = match cls.ranges() {
+            [all] if all.start() == '\0' && all.end() == char::MAX => true,
+            [before, after]
+                if before.start() == '\0'
+                    && before.end() == '\t'
+                    && after.start() == '\x0B'
+                    && after.end() == char::MAX =>
+            {
+                false
+            },
+            _ => return None,
+        };
+        let head = Hir::concat(head.to_vec());
+        let head_pat = head.to_string();
+        // The printer does not group nested repetitions, e.g. `(?:a+)?` prints as `a+?`.
+        if regex_syntax::parse(&head_pat).ok()? != head {
+            return None;
+        }
+        let head = compile_regex(&head_pat).ok()?;
+        // Groups that cannot match, as `(a){0}`, are not printed.
+        if head.captures_len() != reg.captures_len()
+            || !head.capture_names().eq(reg.capture_names())
+        {
+            return None;
+        }
+        Some(Self {
+            head,
+            dot_matches_newline,
+        })
+    }
+
+    /// Whether the replacement `val` reads the whole match, as `$0`, which ends at the end of the
+    /// string rather than at the end of the head. See [`regex::Captures::expand`] for the syntax.
+    fn reads_whole_match(val: &str) -> bool {
+        let mut rest = val;
+        while let Some(i) = rest.find('$') {
+            rest = &rest[i + 1..];
+            let name = if let Some(after) = rest.strip_prefix('$') {
+                rest = after;
+                continue;
+            } else if let Some((name, after)) =
+                rest.strip_prefix('{').and_then(|r| r.split_once('}'))
+            {
+                rest = after;
+                name
+            } else {
+                let len = rest
+                    .bytes()
+                    .take_while(|b| *b == b'_' || b.is_ascii_alphanumeric())
+                    .count();
+                let name;
+                (name, rest) = rest.split_at(len);
+                name
+            };
+            if name.parse::<usize>() == Ok(0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The capture group that `val` consists of, if it is a single reference as `${1}`.
+    fn group_ref(&self, val: &str) -> Option<usize> {
+        let name = match val.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+            Some(name) => name,
+            None => val.strip_prefix('$').filter(|name| {
+                !name.is_empty() && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            })?,
+        };
+        let idx = match name.parse::<usize>() {
+            Ok(idx) => idx,
+            Err(_) => self
+                .head
+                .capture_names()
+                .position(|group| group == Some(name))?,
+        };
+        (idx < self.head.captures_len()).then_some(idx)
+    }
+
+    /// [`regex_replacen`] with a limit of 1, where `reg` is the whole regex.
+    fn replace<'a>(&self, ca: &'a StringChunked, reg: &Regex, val: &str) -> StringChunked {
+        let group = self.group_ref(val);
+        let mut buf = String::new();
+        ca.apply_mut(|s: &'a str| {
+            if !self.dot_matches_newline && memchr::memchr(b'\n', s.as_bytes()).is_some() {
+                if !regex_replacen_into(reg, s, 1, val, &mut buf) {
+                    return s;
+                }
+            } else {
+                let Some(caps) = self.head.captures(s) else {
+                    return s;
+                };
+                let m = caps.get(0).unwrap();
+                if let (0, Some(group)) = (m.start(), group) {
+                    return caps.get(group).map_or("", |g| g.as_str());
+                }
+                buf.clear();
+                buf.push_str(&s[..m.start()]);
+                let mut rep = val;
+                rep.replace_append(&caps, &mut buf);
+            }
+            // SAFETY: `apply_mut` copies the returned value before the next call.
+            unsafe { std::mem::transmute::<&str, &'a str>(buf.as_str()) }
+        })
+    }
+}
+
 fn regex_replacen<'a>(
     ca: &'a StringChunked,
     pat: &str,
@@ -76,6 +234,15 @@ fn regex_replacen<'a>(
     limit: usize,
 ) -> PolarsResult<StringChunked> {
     let reg = compile_regex(pat)?;
+    // Without `$` the replacement reads no capture groups, and the whole regex finds the match
+    // fastest.
+    if limit == 1
+        && val.contains('$')
+        && !MatchesToEnd::reads_whole_match(val)
+        && let Some(matches_to_end) = MatchesToEnd::cached(pat, &reg)
+    {
+        return Ok(matches_to_end.replace(ca, &reg, val));
+    }
     let mut buf = String::new();
     Ok(ca.apply_mut(|s: &'a str| {
         if regex_replacen_into(&reg, s, limit, val, &mut buf) {
@@ -126,7 +293,7 @@ where
             let all_failures = ca.filter(&failure_mask)?;
             // `.unique()` does not necessarily preserve the original order.
             let unique_failures_args = all_failures.arg_unique()?;
-            all_failures.take(&unique_failures_args.slice(0, 10))?
+            all_failures.take(&unique_failures_args.slice(Slice::head(10)))?
         };
         let some_error_msg = match base.len() {
             1 => {
@@ -264,7 +431,7 @@ pub trait StringNameSpaceImpl: AsString {
                         broadcast_try_binary_elementwise(ca, pat, |opt_src, opt_pat| {
                             match (opt_src, opt_pat) {
                                 (Some(src), Some(pat)) => {
-                                    let reg = reg_cache.compile(pat)?;
+                                    let reg = reg_cache.compile_is_match(pat)?;
                                     Ok(Some(reg.is_match(src)))
                                 },
                                 _ => Ok(None),
@@ -277,7 +444,7 @@ pub trait StringNameSpaceImpl: AsString {
                             ca,
                             pat,
                             infer_re_match(|src, pat| {
-                                let reg = reg_cache.compile(pat?).ok()?;
+                                let reg = reg_cache.compile_is_match(pat?).ok()?;
                                 Some(reg.is_match(src?))
                             }),
                         ))
@@ -287,6 +454,7 @@ pub trait StringNameSpaceImpl: AsString {
         }
     }
 
+    /// Return the character offset of the first match of each pattern in each string.
     fn find_chunked(
         &self,
         pat: &StringChunked,
@@ -294,13 +462,16 @@ pub trait StringNameSpaceImpl: AsString {
         strict: bool,
     ) -> PolarsResult<UInt32Chunked> {
         let ca = self.as_string();
+        if literal {
+            return Ok(find_literal_offsets(
+                &ca.as_binary(),
+                &pat.as_binary(),
+                byte_to_char_idx,
+            ));
+        }
         if pat.len() == 1 {
             return if let Some(pat) = pat.get(0) {
-                if literal {
-                    ca.find_literal(pat)
-                } else {
-                    ca.find(pat, strict)
-                }
+                ca.find(pat, strict)
             } else {
                 Ok(UInt32Chunked::full_null(ca.name().clone(), ca.len()))
             };
@@ -310,36 +481,31 @@ pub trait StringNameSpaceImpl: AsString {
                 ca.len().max(pat.len()),
             ));
         }
-        if literal {
-            Ok(broadcast_binary_elementwise(
-                ca,
-                pat,
-                |src: Option<&str>, pat: Option<&str>| src?.find(pat?).map(|idx| idx as u32),
-            ))
-        } else {
-            with_regex_cache(|reg_cache| {
-                let matcher = |src: Option<&str>, pat: Option<&str>| -> PolarsResult<Option<u32>> {
-                    if let (Some(src), Some(pat)) = (src, pat) {
-                        let re = reg_cache.compile(pat)?;
-                        return Ok(re.find(src).map(|m| m.start() as u32));
-                    }
-                    Ok(None)
-                };
-                broadcast_try_binary_elementwise(ca, pat, matcher)
-            })
-        }
+        with_regex_cache(|reg_cache| {
+            let matcher = |src: Option<&str>, pat: Option<&str>| -> PolarsResult<Option<u32>> {
+                if let (Some(src), Some(pat)) = (src, pat) {
+                    let re = reg_cache.compile(pat)?;
+                    return Ok(re
+                        .find(src)
+                        .map(|m| byte_to_char_idx(src.as_bytes(), m.start()) as u32));
+                }
+                Ok(None)
+            };
+            broadcast_try_binary_elementwise(ca, pat, matcher)
+        })
     }
 
     /// Get the length of the string values as number of chars.
     fn str_len_chars(&self) -> UInt32Chunked {
         let ca = self.as_string();
-        ca.apply_kernel_cast(&string_len_chars)
+        ca.apply_kernel_cast(&|arr| Box::new(utf8view_len_chars(arr)))
     }
 
     /// Get the length of the string values as number of bytes.
     fn str_len_bytes(&self) -> UInt32Chunked {
-        let ca = self.as_string();
-        ca.apply_kernel_cast(&utf8view_len_bytes)
+        self.as_string()
+            .as_binary()
+            .apply_kernel_cast(&binary_size_bytes)
     }
 
     /// Pad the start of the string until it reaches the given length.
@@ -400,7 +566,7 @@ pub trait StringNameSpaceImpl: AsString {
                 chain.is_match(s.as_bytes())
             }));
         }
-        let res_reg = polars_utils::regex_cache::compile_regex(pat);
+        let res_reg = polars_utils::regex_cache::compile_is_match_regex(pat);
         let opt_reg = if strict { Some(res_reg?) } else { res_reg.ok() };
         let out: BooleanChunked = if let Some(reg) = opt_reg {
             unary_elementwise_values(ca, |s| reg.is_match(s))
@@ -418,17 +584,24 @@ pub trait StringNameSpaceImpl: AsString {
         self.contains(regex::escape(lit).as_str(), true)
     }
 
-    /// Return the index position of a literal substring in the target string.
+    /// Return the character offset of a literal substring in the target string.
     fn find_literal(&self, lit: &str) -> PolarsResult<UInt32Chunked> {
-        self.find(regex::escape(lit).as_str(), true)
+        let pat = BinaryChunked::from_slice(PlSmallStr::EMPTY, &[lit.as_bytes()]);
+        Ok(find_literal_offsets(
+            &self.as_string().as_binary(),
+            &pat,
+            byte_to_char_idx,
+        ))
     }
 
-    /// Return the index position of a regular expression substring in the target string.
+    /// Return the character offset of a regular expression substring in the target string.
     fn find(&self, pat: &str, strict: bool) -> PolarsResult<UInt32Chunked> {
         let ca = self.as_string();
         match polars_utils::regex_cache::compile_regex(pat) {
-            Ok(rx) => Ok(unary_elementwise(ca, |opt_s| {
-                opt_s.and_then(|s| rx.find(s)).map(|m| m.start() as u32)
+            Ok(rx) => Ok(unary_elementwise(ca, |opt_s: Option<&str>| {
+                let s = opt_s?;
+                rx.find(s)
+                    .map(|m| byte_to_char_idx(s.as_bytes(), m.start()) as u32)
             })),
             Err(_) if !strict => Ok(UInt32Chunked::full_null(ca.name().clone(), ca.len())),
             Err(e) => Err(PolarsError::ComputeError(
@@ -589,31 +762,45 @@ pub trait StringNameSpaceImpl: AsString {
     fn split_exact(&self, by: &StringChunked, n: usize) -> PolarsResult<StructChunked> {
         let ca = self.as_string();
 
-        split_to_struct(ca, by, n + 1, str::split, false)
+        split_to_struct(ca, by, n + 1, str::split, str::split, false)
     }
 
     #[cfg(feature = "dtype-struct")]
     fn split_exact_inclusive(&self, by: &StringChunked, n: usize) -> PolarsResult<StructChunked> {
         let ca = self.as_string();
 
-        split_to_struct(ca, by, n + 1, str::split_inclusive, false)
+        split_to_struct(
+            ca,
+            by,
+            n + 1,
+            str::split_inclusive,
+            str::split_inclusive,
+            false,
+        )
     }
 
     #[cfg(feature = "dtype-struct")]
     fn splitn(&self, by: &StringChunked, n: usize) -> PolarsResult<StructChunked> {
         let ca = self.as_string();
 
-        split_to_struct(ca, by, n, |s, by| s.splitn(n, by), true)
+        split_to_struct(
+            ca,
+            by,
+            n,
+            |s, by| s.splitn(n, by),
+            |s, by| s.splitn(n, by),
+            true,
+        )
     }
 
     fn split(&self, by: &StringChunked) -> PolarsResult<ListChunked> {
         let ca = self.as_string();
-        split_helper(ca, by, str::split)
+        split_helper(ca, by, str::split, str::split)
     }
 
     fn split_inclusive(&self, by: &StringChunked) -> PolarsResult<ListChunked> {
         let ca = self.as_string();
-        split_helper(ca, by, str::split_inclusive)
+        split_helper(ca, by, str::split_inclusive, str::split_inclusive)
     }
 
     /// Extract each successive non-overlapping regex match in an individual string as an array.
@@ -763,7 +950,7 @@ pub trait StringNameSpaceImpl: AsString {
     /// the end of the string.
     fn str_head(&self, n: &Column) -> PolarsResult<StringChunked> {
         let ca = self.as_string();
-        let n = n.strict_cast(&DataType::Int64)?;
+        let n = crate::chunked_array::count_as_i64(n, ca.len())?;
 
         substring::head(ca, n.i64()?)
     }
@@ -774,7 +961,7 @@ pub trait StringNameSpaceImpl: AsString {
     /// negative, in which case the slice begins `n` characters from the start of the string.
     fn str_tail(&self, n: &Column) -> PolarsResult<StringChunked> {
         let ca = self.as_string();
-        let n = n.strict_cast(&DataType::Int64)?;
+        let n = crate::chunked_array::count_as_i64(n, ca.len())?;
 
         substring::tail(ca, n.i64()?)
     }

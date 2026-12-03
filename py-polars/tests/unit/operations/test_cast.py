@@ -6,6 +6,8 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+import pyarrow as pa
 import pytest
 
 import polars as pl
@@ -642,6 +644,78 @@ def test_cast_int_to_string_unsets_sorted_flag_19424() -> None:
     assert not s.cast(pl.String).flags["SORTED_ASC"]
 
 
+@pytest.mark.parametrize(
+    ("values", "from_dtype", "to_dtype", "expected"),
+    [
+        (
+            [date(1, 1, 1), date(1969, 12, 31), date(2000, 5, 5), date(9999, 12, 31)],
+            pl.Date,
+            pl.Datetime("ns"),
+            [datetime(1969, 12, 31), datetime(2000, 5, 5)],
+        ),
+        (
+            [
+                datetime(1, 1, 1),
+                datetime(1969, 12, 31),
+                datetime(2000, 5, 5),
+                datetime(9999, 12, 31),
+            ],
+            pl.Datetime("us"),
+            pl.Datetime("ns"),
+            [datetime(1969, 12, 31), datetime(2000, 5, 5)],
+        ),
+        # Datetimes outside the range of `Date` can't be printed, so build them from
+        # integer timestamps.
+        (
+            [-(2**62), -86_400_000, 0, 2**62],
+            pl.Datetime("ms"),
+            pl.Date,
+            [date(1969, 12, 31), date(1970, 1, 1)],
+        ),
+    ],
+)
+def test_cast_temporal_overflow_unsets_sorted_flag_30077(
+    values: list[Any],
+    from_dtype: PolarsDataType,
+    to_dtype: PolarsDataType,
+    expected: list[Any],
+) -> None:
+    s = pl.Series(values).cast(from_dtype).sort()
+    assert s.flags["SORTED_ASC"]
+
+    # The out-of-range values at both ends become null.
+    result = s.cast(to_dtype, strict=False)
+    assert result.to_list() == [None, *expected, None]
+    assert not result.flags["SORTED_ASC"]
+    assert result.min() == expected[0]
+    assert result.max() == expected[1]
+    assert result.n_unique() == 3
+
+
+@pytest.mark.parametrize(
+    ("values", "from_dtype", "to_dtype"),
+    [
+        ([None, date(1969, 12, 31), date(2000, 5, 5)], pl.Date, pl.Datetime("ns")),
+        (
+            [None, datetime(1969, 12, 31), datetime(2000, 5, 5)],
+            pl.Datetime("us"),
+            pl.Datetime("ns"),
+        ),
+        (
+            [None, datetime(1969, 12, 31), datetime(2000, 5, 5)],
+            pl.Datetime("ms"),
+            pl.Date,
+        ),
+    ],
+)
+def test_cast_temporal_in_range_keeps_sorted_flag_30077(
+    values: list[Any], from_dtype: PolarsDataType, to_dtype: PolarsDataType
+) -> None:
+    s = pl.Series(values, dtype=from_dtype).sort()
+    assert s.flags["SORTED_ASC"]
+    assert s.cast(to_dtype, strict=False).flags["SORTED_ASC"]
+
+
 def test_cast_integer_to_decimal() -> None:
     s = pl.Series([1, 2, 3])
     result = s.cast(pl.Decimal(10, 2))
@@ -912,6 +986,33 @@ def test_cast_temporals_overflow_16039(
         s.cast(to)
 
 
+@pytest.mark.parametrize(
+    ("s", "to"),
+    [
+        (pl.Series("x", [datetime(9999, 12, 31)]), pl.Datetime("ns")),
+        (
+            pl.Series("x", [datetime(9999, 12, 31)], dtype=pl.Datetime("us", "UTC")),
+            pl.Datetime("ns", "UTC"),
+        ),
+        (
+            pl.Series("x", [datetime(9999, 12, 31)], dtype=pl.Datetime("ms")),
+            pl.Datetime("ns"),
+        ),
+        (
+            pl.Series("x", [timedelta(days=200_000)], dtype=pl.Duration("us")),
+            pl.Duration("ns"),
+        ),
+    ],
+)
+def test_cast_time_unit_overflow_expr_22878(s: pl.Series, to: pl.DataType) -> None:
+    df = s.to_frame()
+    with pytest.raises(InvalidOperationError, match="conversion from"):
+        df.select(pl.col("x").cast(to))
+
+    expected = pl.Series("x", [None], dtype=to).to_frame()
+    assert_frame_equal(df.select(pl.col("x").cast(to, strict=False)), expected)
+
+
 @pytest.mark.parametrize("dtype", NUMERIC_DTYPES)
 def test_prune_superfluous_cast(dtype: PolarsDataType) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]}, schema={"a": dtype})
@@ -1076,3 +1177,65 @@ def test_strict_struct_cast_field_name_mismatch() -> None:
     s = pl.Series("x", [{"a": 1}])
     with pytest.raises(InvalidOperationError, match="field name mismatch"):
         s.cast(pl.Struct({"b": pl.Int64}), strict=True)
+
+
+_INT_BOUNDS = {
+    pl.Int8: (-(2**7), 2**7 - 1),
+    pl.Int16: (-(2**15), 2**15 - 1),
+    pl.Int32: (-(2**31), 2**31 - 1),
+    pl.Int64: (-(2**63), 2**63 - 1),
+    pl.UInt8: (0, 2**8 - 1),
+    pl.UInt16: (0, 2**16 - 1),
+    pl.UInt32: (0, 2**32 - 1),
+    pl.UInt64: (0, 2**64 - 1),
+}
+
+
+@pytest.mark.parametrize("from_dtype", _INT_BOUNDS)
+@pytest.mark.parametrize("to_dtype", _INT_BOUNDS)
+def test_int_cast_boundaries(from_dtype: Any, to_dtype: Any) -> None:
+    f_lo, f_hi = _INT_BOUNDS[from_dtype]
+    t_lo, t_hi = _INT_BOUNDS[to_dtype]
+    candidates = {f_lo, f_hi, 0, 1, t_lo, t_hi, t_lo - 1, t_hi + 1, -1}
+    values = sorted(v for v in candidates if f_lo <= v <= f_hi)
+    fits = [t_lo <= v <= t_hi for v in values]
+
+    s = pl.Series(values, dtype=from_dtype)
+    out = s.cast(to_dtype, strict=False)
+    assert out.dtype == to_dtype
+    assert out.to_list() == [
+        v if ok else None for v, ok in zip(values, fits, strict=True)
+    ]
+
+    with_nulls = pl.Series([None, *values, None], dtype=from_dtype)
+    out = with_nulls.cast(to_dtype, strict=False)
+    assert out.to_list() == [
+        None,
+        *[v if ok else None for v, ok in zip(values, fits, strict=True)],
+        None,
+    ]
+
+    if all(fits):
+        assert s.cast(to_dtype).to_list() == values
+        assert with_nulls.cast(to_dtype).to_list() == [None, *values, None]
+    else:
+        with pytest.raises(InvalidOperationError):
+            s.cast(to_dtype)
+
+
+def test_int_cast_hidden_out_of_range_under_null() -> None:
+    values = pa.py_buffer(np.array([1, 300, 2], dtype=np.int32).tobytes())
+    validity = pa.py_buffer(np.packbits([1, 0, 1], bitorder="little").tobytes())
+    arr = pa.Array.from_buffers(pa.int32(), 3, [validity, values], null_count=1)
+    s = pl.Series(arr)
+    assert s.cast(pl.UInt8).to_list() == [1, None, 2]
+    assert s.cast(pl.UInt8, strict=False).to_list() == [1, None, 2]
+
+
+def test_int_cast_multi_chunk_and_slice() -> None:
+    s = pl.concat(
+        [pl.Series([1, None], dtype=pl.Int64), pl.Series([255, 2], dtype=pl.Int64)],
+        rechunk=False,
+    )
+    assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
+    assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]

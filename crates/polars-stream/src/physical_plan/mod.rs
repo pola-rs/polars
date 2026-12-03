@@ -9,12 +9,11 @@ use polars_core::frame::DataFrame;
     feature = "dtype-time"
 ))]
 use polars_core::prelude::DataType;
-use polars_core::prelude::{
-    IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions, SortOptions,
-};
+use polars_core::prelude::{IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
+use polars_expr::hash_keys::KeyRange;
 use polars_io::RowIndex;
 use polars_io::cloud::CloudOptions;
 #[cfg(any(
@@ -31,7 +30,7 @@ use polars_plan::dsl::{
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
-use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR};
+use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, ExprProperties, FunctionArgMap, IR};
 
 mod fmt;
 mod io;
@@ -62,7 +61,6 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::rolling_fixed_window::RollingFixedWindow;
-use crate::physical_plan::lower_expr::ExprCache;
 
 slotmap::new_key_type! {
     /// Key used for physical nodes.
@@ -200,13 +198,17 @@ pub enum PhysNodeKind {
 
     StreamingSlice {
         input: PhysStream,
-        offset: usize,
-        length: usize,
+        /// Positive slice.
+        slice: Slice,
+    },
+
+    Reverse {
+        input: PhysStream,
     },
 
     NegativeSlice {
         input: PhysStream,
-        offset: i64,
+        offset_from_end: usize,
         length: usize,
     },
 
@@ -275,7 +277,7 @@ pub enum PhysNodeKind {
     Window {
         input: PhysStream,
         partition_by: Vec<PlSmallStr>,
-        order_by: Option<(PlSmallStr, SortOptions)>,
+        order_by: Option<(Vec<PlSmallStr>, SortMultipleOptions)>,
         exprs: Vec<ExprIR>,
         /// Evaluate the rows of a partition in input order.
         ordered_eval: bool,
@@ -336,14 +338,17 @@ pub enum PhysNodeKind {
         input: PhysStream,
         key: PlSmallStr,
         aggs: Vec<ExprIR>,
-        slice: Option<(IdxSize, IdxSize)>,
+        /// Positive slice.
+        slice: Option<Slice>,
     },
 
     Sort {
         input: PhysStream,
         by_column: Vec<ExprIR>,
-        slice: Option<(i64, usize)>,
+        slice: Option<Slice>,
         sort_options: SortMultipleOptions,
+        /// (projected columns, num_input_columns).
+        projection: Option<(Vec<PlSmallStr>, usize)>,
     },
 
     TopK {
@@ -358,6 +363,14 @@ pub enum PhysNodeKind {
     Repeat {
         value: PhysStream,
         repeats: PhysStream,
+    },
+
+    #[cfg(feature = "range")]
+    IntRange {
+        start: PhysStream,
+        end: PhysStream,
+        step: i64,
+        dtype: DataType,
     },
 
     #[cfg(feature = "cum_agg")]
@@ -430,8 +443,12 @@ pub enum PhysNodeKind {
 
         /// Columns to project from the file.
         file_projection_builder: ProjectionBuilder,
-        /// Final output schema of morsels being sent out of MultiScan.
+        /// Final output schema of morsels being sent out of MultiScan, as seen by the predicate.
         output_schema: SchemaRef,
+        /// If set, the schema of the morsels actually sent out of MultiScan: `output_schema`
+        /// without the columns that are only read to evaluate `predicate`. Set by
+        /// `fuse_drops`.
+        output_schema_after_predicate: Option<SchemaRef>,
 
         row_index: Option<RowIndex>,
         pre_slice: Option<Slice>,
@@ -470,6 +487,8 @@ pub enum PhysNodeKind {
         // Must be a 'simple' expression, a singular column (of the input or of
         // `fused_agg_inputs_per_input`) feeding into a single aggregate, or Len.
         aggs_per_input: Vec<Vec<ExprIR>>,
+        /// The value range of each key column, empty or `None` where unknown.
+        key_ranges: Vec<KeyRange>,
     },
 
     #[cfg(feature = "dynamic_group_by")]
@@ -477,7 +496,8 @@ pub enum PhysNodeKind {
         input: PhysStream,
         options: DynamicGroupOptionsIR,
         aggs: Vec<ExprIR>,
-        slice: Option<(IdxSize, IdxSize)>,
+        /// Positive slice.
+        slice: Option<Slice>,
     },
 
     #[cfg(feature = "dynamic_group_by")]
@@ -488,7 +508,8 @@ pub enum PhysNodeKind {
         offset: Duration,
         closed: ClosedWindow,
         placement: Option<RollingWindowPlacement>,
-        slice: Option<(IdxSize, IdxSize)>,
+        /// Positive slice.
+        slice: Option<Slice>,
         aggs: Vec<ExprIR>,
     },
 
@@ -510,6 +531,14 @@ pub enum PhysNodeKind {
         fused_predicate: Option<ExprIR>,
         /// See `JoinOptionsIR::runtime_filters`.
         runtime_filters: Vec<RuntimeFilter>,
+        /// See `JoinOptionsIR::estimated_rows`.
+        estimated_rows: Option<[u64; 2]>,
+        /// The value range of each key column, empty or `None` where unknown.
+        key_ranges: Vec<KeyRange>,
+        /// The output schema before a following drop of columns was fused into this join, if
+        /// one was. With a fused predicate, the columns dropped are still gathered to evaluate it
+        /// but are not output.
+        pre_drop_schema: Option<SchemaRef>,
     },
 
     MergeJoin {
@@ -534,6 +563,13 @@ pub enum PhysNodeKind {
         output_bool: bool,
         /// See `JoinOptionsIR::runtime_filters`.
         runtime_filters: Vec<RuntimeFilter>,
+        /// See `JoinOptionsIR::estimated_rows`.
+        estimated_rows: Option<[u64; 2]>,
+        /// The value range of each key column, empty or `None` where unknown.
+        key_ranges: Vec<KeyRange>,
+        /// The output schema before a following drop of columns was fused into this join, if
+        /// one was.
+        pre_drop_schema: Option<SchemaRef>,
     },
 
     CrossJoin {
@@ -583,6 +619,20 @@ pub enum PhysNodeKind {
         input_left: PhysStream,
         input_right: PhysStream,
         maintain_order: bool,
+    },
+
+    /// Frames held by a recursive query, which stay spillable while they are read.
+    SpillFrameSource {
+        frames: Arc<[polars_ooc::SpillFrame]>,
+        schema: SchemaRef,
+    },
+
+    /// Recursive query: collects the anchor and the caches the step reads, then runs the step
+    /// as its own streaming query once per round.
+    Recursive {
+        anchor: PhysStream,
+        externals: Vec<PhysStream>,
+        step: Arc<crate::nodes::recursive::RecursiveStep>,
     },
 
     Gather {
@@ -652,6 +702,7 @@ fn _visit_nodes_impl(
     while let Some(node) = to_visit.pop() {
         match &mut phys_sm[node].kind {
             PhysNodeKind::InMemorySource { .. }
+            | PhysNodeKind::SpillFrameSource { .. }
             | PhysNodeKind::MultiScan { .. }
             | PhysNodeKind::InputIndependentSelect { .. } => {},
             #[cfg(feature = "python")]
@@ -660,6 +711,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::WithRowIndex { input, .. }
             | PhysNodeKind::Reduce { input, .. }
             | PhysNodeKind::StreamingSlice { input, .. }
+            | PhysNodeKind::Reverse { input }
             | PhysNodeKind::NegativeSlice { input, .. }
             | PhysNodeKind::Filter { input, .. }
             | PhysNodeKind::SimpleProjection { input, .. }
@@ -836,6 +888,25 @@ fn _visit_nodes_impl(
                 visit_input(repeats);
             },
 
+            PhysNodeKind::Recursive {
+                anchor, externals, ..
+            } => {
+                rec!(anchor.node);
+                visit_input(anchor);
+                for input in externals {
+                    rec!(input.node);
+                    visit_input(input);
+                }
+            },
+
+            #[cfg(feature = "range")]
+            PhysNodeKind::IntRange { start, end, .. } => {
+                rec!(start.node);
+                rec!(end.node);
+                visit_input(start);
+                visit_input(end);
+            },
+
             PhysNodeKind::GroupBy { inputs, .. }
             | PhysNodeKind::OrderedUnion { inputs }
             | PhysNodeKind::UnorderedUnion { inputs }
@@ -939,13 +1010,59 @@ fn split_multiplexers(
     });
 }
 
+/// Fuses a drop of columns (without renames) into the equi or semi/anti join `node` it reads, by
+/// narrowing the join's output schema, so the join does not gather the dropped columns. A join
+/// with a fused predicate still gathers the columns the predicate reads to evaluate it, but does
+/// not output them. Returns whether it was fused.
+fn fuse_drop_into_join(node: &mut PhysNode, columns: &PlIndexMap<PlSmallStr, PlSmallStr>) -> bool {
+    if !matches!(
+        node.kind(),
+        PhysNodeKind::EquiJoin { .. }
+            | PhysNodeKind::SemiAntiJoin {
+                output_bool: false,
+                ..
+            }
+    ) {
+        return false;
+    }
+
+    // The join outputs its columns in a fixed order.
+    let schema = node.output_schema(0);
+    // Leave empty projections on their existing execution path.
+    if columns.is_empty() || columns.len() == schema.len() {
+        return false;
+    }
+    let in_order = schema
+        .iter_names()
+        .filter(|name| columns.contains_key(name.as_str()))
+        .eq(columns.keys());
+    if !in_order {
+        return false;
+    }
+
+    let schema = Arc::new(schema.try_project(columns.keys()).unwrap());
+    let pre_projection_schema = std::mem::replace(node.output_schema_mut(0), schema);
+    let (PhysNodeKind::EquiJoin {
+        pre_drop_schema, ..
+    }
+    | PhysNodeKind::SemiAntiJoin {
+        pre_drop_schema, ..
+    }) = node.kind_mut()
+    else {
+        unreachable!()
+    };
+    // Only the first drop's input schema matters: what a fused predicate reads is in it.
+    pre_drop_schema.get_or_insert(pre_projection_schema);
+    true
+}
+
 fn fuse_drops(
     roots: Vec<PhysNodeKey>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
     phys_to_ir: &mut SecondaryMap<PhysNodeKey, Node>,
 ) {
     // Collect first: fusing swaps nodes, which would stop the traversal from reaching the
-    // inputs of the fused filter.
+    // inputs of the fused node.
     let mut projection_keys = Vec::new();
     visit_nodes_mut(roots, phys_sm, |key, phys_sm| {
         if let PhysNodeKind::SimpleProjection { .. } = phys_sm[key].kind() {
@@ -953,7 +1070,8 @@ fn fuse_drops(
         }
     });
 
-    for key in projection_keys {
+    // Fuse inner projections first so stacked projections can reach the same node.
+    for key in projection_keys.into_iter().rev() {
         let PhysNodeKind::SimpleProjection { input, .. } = phys_sm[key].kind() else {
             continue;
         };
@@ -968,6 +1086,7 @@ fn fuse_drops(
             continue;
         }
 
+        let proj_has_one_output = simple_proj_node.output_schemas.len() == 1;
         let PhysNodeKind::SimpleProjection { input: _, columns } = simple_proj_node.kind_mut()
         else {
             unreachable!()
@@ -980,22 +1099,46 @@ fn fuse_drops(
             continue;
         }
 
-        let PhysNodeKind::Filter { projection, .. } = input_node.kind_mut() else {
-            continue;
-        };
-        let len_before_drop = projection.as_ref().map_or(len_before_drop, |(_, len)| *len);
-        *projection = Some((Vec::from_iter(columns.keys().cloned()), len_before_drop));
+        if fuse_drop_into_join(input_node, columns) {
+            // The join drops the columns itself.
+        } else if let PhysNodeKind::Filter { projection, .. }
+        | PhysNodeKind::Sort { projection, .. } = input_node.kind_mut()
+        {
+            let len_before_drop = projection.as_ref().map_or(len_before_drop, |(_, len)| *len);
+            *projection = Some((Vec::from_iter(columns.keys().cloned()), len_before_drop));
 
-        let input_schema = input_node.output_schema_mut(0);
-        *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
+            let input_schema = input_node.output_schema_mut(0);
+            *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
+        } else if let PhysNodeKind::MultiScan {
+            predicate: Some(_),
+            output_schema_after_predicate,
+            ..
+        } = &mut input_node.kind
+            && output_schema_after_predicate.is_none()
+            && proj_has_one_output
+            && !columns.is_empty()
+            && columns.len() < input_node.output_schemas[0].len()
+        {
+            // The scan evaluates the predicate on the columns it reads, but does not emit the
+            // columns that were only read for the predicate.
+            let input_schema = &mut input_node.output_schemas[0];
+            let Ok(narrowed) = input_schema.try_project(columns.keys()) else {
+                continue;
+            };
+            let narrowed = Arc::new(narrowed);
+            *output_schema_after_predicate = Some(narrowed.clone());
+            *input_schema = narrowed;
+        } else {
+            continue;
+        }
 
         if simple_proj_node.output_schemas.len() == 1 {
             std::mem::swap(simple_proj_node, input_node);
-            // The filter now lives in the projection's slot; move the attribution with it so
-            // the surviving node keeps the `Filter` IR node.
+            // The fused node now lives in the projection's slot; move the attribution with it so
+            // the surviving node keeps its own IR node.
             let proj_ir_node = phys_to_ir[key];
-            let filter_ir_node = phys_to_ir[input];
-            phys_to_ir.insert(key, filter_ir_node);
+            let input_ir_node = phys_to_ir[input];
+            phys_to_ir.insert(key, input_ir_node);
             phys_to_ir.insert(input, proj_ir_node);
         }
     }
@@ -1032,7 +1175,7 @@ pub fn build_physical_plan(
 ) -> PolarsResult<(PhysNodeKey, SecondaryMap<PhysNodeKey, Node>)> {
     let original_ir_len = ir_arena.len();
     let mut schema_cache = PlHashMap::with_capacity(ir_arena.len());
-    let mut expr_cache = ExprCache::with_capacity(expr_arena.len());
+    let mut expr_props = ExprProperties::with_capacity(expr_arena.len());
     let mut cache_nodes = PlHashMap::new();
     let mut phys_to_ir: SecondaryMap<PhysNodeKey, Node> =
         SecondaryMap::with_capacity(ir_arena.len());
@@ -1044,7 +1187,7 @@ pub fn build_physical_plan(
         &mut phys_to_ir,
         original_ir_len,
         &mut schema_cache,
-        &mut expr_cache,
+        &mut expr_props,
         &mut cache_nodes,
         ctx,
         None,

@@ -207,9 +207,9 @@ impl<'a> IRDotDisplay<'a> {
                 recurse!(*input);
                 write_label(f, id, |f| write!(f, "{header}\n{exprs}"))?;
             },
-            Slice { input, offset, len } => {
+            Slice { input, slice } => {
                 recurse!(*input);
-                write_label(f, id, |f| write!(f, "SLICE offset: {offset}; len: {len}"))?;
+                write_label(f, id, |f| write!(f, "SLICE {slice}"))?;
             },
             Distinct { input, options, .. } => {
                 recurse!(*input);
@@ -384,6 +384,14 @@ impl<'a> IRDotDisplay<'a> {
                         "MERGE_SORTED[maintain_order: {maintain_order}] ON [{key}]",
                     )
                 })?;
+            },
+            Recursive { anchor, step, .. } => {
+                recurse!(*anchor);
+                recurse!(*step);
+                write_label(f, id, |f| f.write_str("RECURSIVE"))?;
+            },
+            WorkingTableScan { .. } => {
+                write_label(f, id, |f| f.write_str("WORKING TABLE"))?;
             },
             UnoptimizedDispatch {
                 inputs,

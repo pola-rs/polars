@@ -8,7 +8,7 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom, PlIndexMap};
+use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
@@ -20,18 +20,24 @@ use polars_plan::dsl::deletion::DeletionFilesList;
 #[cfg(feature = "python")]
 use polars_plan::dsl::deletion::DeltaDeletionVectorProvider;
 use polars_plan::dsl::{CastColumnsPolicy, ScanSource, ScanSources};
-use polars_utils::aliases::PlHashMap;
+use polars_utils::aliases::{InitHashMaps, PlHashMap};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
 
 use crate::metrics::IOMetrics;
+#[cfg(feature = "parquet")]
+use crate::nodes::io_sources::multi_scan::components::equality_deletes::EqualityDeletes;
+#[cfg(feature = "parquet")]
+use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::{BeginReadArgs, FileReaderCallbacks};
 #[cfg(feature = "parquet")]
 use crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum DeletionFilesProvider {
     None,
@@ -39,17 +45,15 @@ pub enum DeletionFilesProvider {
     #[cfg(feature = "parquet")]
     Iceberg {
         data_paths: Buffer<PlRefPath>,
-        paths: Arc<PlIndexMap<usize, polars_plan::dsl::deletion::IcebergDeletes>>,
+        deletes: Arc<polars_plan::dsl::deletion::IcebergDeletionFiles>,
+        /// Present if a source has equality deletes.
+        equality: Option<Arc<EqualityDeletes>>,
         // Amortized allocations
-        reader_builder: ParquetReaderBuilder,
+        reader_builder: Box<ParquetReaderBuilder>,
         projected_schema: SchemaRef,
-        #[expect(clippy::type_complexity)]
         deletion_load_tasks: Arc<
             parking_lot::Mutex<
-                PlHashMap<
-                    PlRefPath,
-                    Arc<tokio::sync::OnceCell<PlHashMap<PlRefPath, ExternalFilterMask>>>,
-                >,
+                PlHashMap<PlRefPath, Arc<tokio::sync::OnceCell<PuffinDeletionVectors>>>,
             >,
         >,
     },
@@ -64,34 +68,48 @@ pub enum DeletionFilesProvider {
 
 impl DeletionFilesProvider {
     pub fn try_new(
-        deletion_files: Option<DeletionFilesList>,
-        selected_sources: ScanSources,
+        config: &MultiScanConfig,
         execution_state: &crate::execute::StreamingExecutionState,
         io_metrics: Option<Arc<IOMetrics>>,
     ) -> PolarsResult<Self> {
-        match deletion_files {
-            Some(DeletionFilesList::Iceberg(paths)) => feature_gated!("parquet", {
-                let reader_builder = ParquetReaderBuilder {
-                    bytes_per_source: None,
-                    first_metadata: None,
-                    options: Arc::new(polars_io::prelude::ParquetOptions {
-                        schema: Some(Arc::new(Schema::from_iter([
-                            (PlSmallStr::from_static("file_path"), DataType::String),
-                            (PlSmallStr::from_static("pos"), DataType::Int64),
-                        ]))),
+        let selected_sources = config.sources.clone();
+        match config.deletion_files.clone() {
+            Some(DeletionFilesList::Iceberg(deletes)) => feature_gated!("parquet", {
+                deletes.validate(Some(selected_sources.len()))?;
 
-                        parallel: polars_io::prelude::ParallelStrategy::Auto,
-                        low_memory: false,
-                        use_statistics: false,
-                    }),
-                    pipeline_budget: std::sync::OnceLock::new(),
-                    shared_prefetch_wait_group_slot: Default::default(),
-                    file_read_context: std::sync::OnceLock::new(),
-                    io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
-                    task_metrics: std::sync::OnceLock::new(),
+                let reader_builder = delete_reader_builder(
+                    Some(Arc::new(Schema::from_iter([
+                        (PlSmallStr::from_static("file_path"), DataType::String),
+                        (PlSmallStr::from_static("pos"), DataType::Int64),
+                    ]))),
+                    execution_state,
+                    io_metrics.clone(),
+                );
+
+                let equality = if deletes.has_equality_deletes() {
+                    let ProjectionBuilder::Iceberg {
+                        default_values,
+                        table_has_name_mapping,
+                        ..
+                    } = &config.file_projection_builder
+                    else {
+                        polars_bail!(
+                            ComputeError:
+                            "iceberg equality deletes require an iceberg column mapping"
+                        )
+                    };
+                    Some(Arc::new(EqualityDeletes::try_new(
+                        deletes.clone(),
+                        Box::new(delete_reader_builder(None, execution_state, io_metrics)),
+                        config.reader_capabilities()?,
+                        config.cast_columns_policy.clone(),
+                        default_values.clone(),
+                        *table_has_name_mapping,
+                        config.verbose,
+                    )?))
+                } else {
+                    None
                 };
-
-                reader_builder.set_execution_state(execution_state);
 
                 let ScanSources::Paths(data_paths) = selected_sources else {
                     polars_bail!(
@@ -102,8 +120,9 @@ impl DeletionFilesProvider {
 
                 Ok(Self::Iceberg {
                     data_paths,
-                    paths,
-                    reader_builder,
+                    deletes,
+                    equality,
+                    reader_builder: Box::new(reader_builder),
                     projected_schema: Arc::new(Schema::from_iter([
                         (PlSmallStr::from_static("file_path"), DataType::String),
                         (PlSmallStr::from_static("pos"), DataType::Int64),
@@ -141,19 +160,29 @@ impl DeletionFilesProvider {
             #[cfg(feature = "parquet")]
             Self::Iceberg {
                 data_paths,
-                paths,
+                deletes,
+                equality,
                 reader_builder,
                 projected_schema,
                 deletion_load_tasks,
             } => {
-                use std::pin::Pin;
-
-                use polars_plan::dsl::deletion::IcebergDeletes;
+                use polars_plan::dsl::deletion::IcebergPositionDeletes;
                 use polars_plan::dsl::{ExtraColumnsPolicy, MissingColumnsPolicy};
 
-                let paths = paths.get(&scan_source_idx)?;
+                let file_deletes = deletes.by_source.get(&scan_source_idx)?;
+                // `None` if all equality deletes are older than the data file.
+                let file_equality = file_deletes.equality.as_ref().filter(|refs| {
+                    equality
+                        .as_ref()
+                        .expect("built when a source has equality deletes")
+                        .applies(refs)
+                });
+                if file_deletes.position.is_none() && file_equality.is_none() {
+                    return None;
+                }
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
 
+                let position_fut = file_deletes.position.as_ref().map(|paths| {
                 if verbose {
                     let s = if paths.len() == 1 { "" } else { "s" };
                     eprintln!(
@@ -163,10 +192,8 @@ impl DeletionFilesProvider {
                     )
                 }
 
-                let deletion_files_init_fut: Pin<
-                    Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>,
-                > = match paths {
-                    IcebergDeletes::PositionDeletes(paths) => {
+                let fut: MaskFuture = match paths {
+                    IcebergPositionDeletes::PositionDeletes(paths) => {
                         let file_readers = paths
                             .iter()
                             .enumerate()
@@ -223,6 +250,7 @@ impl DeletionFilesProvider {
                                     row_index: None,
                                     pre_slice: None,
                                     predicate: None,
+                                    drop_columns_after_predicate: Default::default(),
                                     cast_columns_policy: CastColumnsPolicy::ERROR_ON_MISMATCH,
                                     extra_columns_policy: ExtraColumnsPolicy::Raise,
                                     missing_columns_policy: MissingColumnsPolicy::Raise,
@@ -236,6 +264,8 @@ impl DeletionFilesProvider {
                                         row_position_on_end_tx: None,
                                     },
                                 };
+
+                                let projected_schema = projected_schema.clone();
 
                                 handles.push(AbortOnDropHandle::new(executor::spawn(
                                     TaskPriority::Low,
@@ -251,6 +281,13 @@ impl DeletionFilesProvider {
                                         }
 
                                         handle.await?;
+
+                                        // An empty file sends no morsels.
+                                        if dfs.is_empty() {
+                                            dfs.push(DataFrame::empty_with_schema(
+                                                &projected_schema,
+                                            ));
+                                        }
 
                                         let df = accumulate_dataframes_vertical_unchecked(dfs);
 
@@ -316,13 +353,17 @@ impl DeletionFilesProvider {
                         })
                     },
 
-                    IcebergDeletes::DeletionVector(path) => {
+                    IcebergPositionDeletes::DeletionVector {
+                        path,
+                        content_offset,
+                    } => {
                         use polars_async::ASYNC;
                         use polars_utils::async_utils::tokio_handle_ext;
 
                         let deletion_load_tasks = Arc::clone(deletion_load_tasks);
                         let data_path = data_paths[scan_source_idx].clone();
                         let path = path.clone();
+                        let content_offset = *content_offset;
                         let cloud_options = cloud_options.clone();
                         let io_metrics = reader_builder.io_metrics.get().cloned();
 
@@ -331,8 +372,9 @@ impl DeletionFilesProvider {
                                 let mut tasks = deletion_load_tasks.lock();
                                 Arc::clone(tasks.entry(path.clone()).or_default())
                             };
+                            let dv_path = path.clone();
 
-                            Ok(deletions
+                            deletions
                                 .get_or_try_init(|| async move {
                                     let fetch_bytes_handle =
                                         tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn({
@@ -357,9 +399,50 @@ impl DeletionFilesProvider {
                                     load_iceberg_puffin_deletes(puffin_bytes)
                                 })
                                 .await?
-                                .get(&data_path)
-                                .cloned()
-                                .unwrap_or_default())
+                                .get(&dv_path, &data_path, content_offset)
+                        })
+                    },
+                };
+                fut
+                });
+
+                let deletion_files_init_fut: MaskFuture = match file_equality {
+                    None => position_fut?,
+                    Some(refs) => {
+                        let equality = equality
+                            .clone()
+                            .expect("built when a source has equality deletes");
+                        let refs = refs.clone();
+                        let data_path = data_paths[scan_source_idx].clone();
+                        let cloud_options = cloud_options.clone();
+
+                        // Position deletes load concurrently with the equality key read.
+                        let position = position_fut.map(|fut| {
+                            AbortOnDropHandle::new(executor::spawn(
+                                TaskPriority::Low,
+                                task_metrics,
+                                fut,
+                            ))
+                        });
+
+                        Box::pin(async move {
+                            let keep = equality
+                                .keep_mask(
+                                    data_path,
+                                    scan_source_idx,
+                                    &refs,
+                                    cloud_options,
+                                    num_pipelines,
+                                )
+                                .await?;
+                            let position = match position {
+                                Some(handle) => Some(handle.await?),
+                                None => None,
+                            };
+                            Ok(match keep {
+                                Some(keep) => combine_masks(position.as_ref(), keep),
+                                None => position.unwrap_or_default(),
+                            })
                         })
                     },
                 };
@@ -371,7 +454,7 @@ impl DeletionFilesProvider {
                         let mask = deletion_files_init_fut.await?;
 
                         if verbose {
-                            let num_deleted_rows = mask.num_deleted_rows();
+                            let num_deleted_rows = mask.num_deleted_rows(mask.len());
                             let max_index = mask.len().checked_sub(1);
 
                             eprintln!(
@@ -448,6 +531,69 @@ impl DeletionFilesProvider {
     }
 }
 
+#[cfg(feature = "parquet")]
+type MaskFuture = std::pin::Pin<Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>>;
+
+/// A builder for reading delete files and key columns, with a fixed byte window.
+#[cfg(feature = "parquet")]
+fn delete_reader_builder(
+    schema: Option<SchemaRef>,
+    execution_state: &crate::execute::StreamingExecutionState,
+    io_metrics: Option<Arc<IOMetrics>>,
+) -> ParquetReaderBuilder {
+    let mut reader_builder = ParquetReaderBuilder {
+        bytes_per_source: None,
+        first_metadata: None,
+        field_selection: None,
+        scan_schema: None,
+        prune_to_scan_schema: false,
+        options: Arc::new(polars_io::prelude::ParquetOptions {
+            schema,
+            parallel: polars_io::prelude::ParallelStrategy::Auto,
+            low_memory: false,
+            use_statistics: false,
+            decryption: None,
+        }),
+        pipeline_budget: std::sync::OnceLock::new(),
+        shared_prefetch_wait_group_slot: Default::default(),
+        file_read_context: std::sync::OnceLock::new(),
+        io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
+        task_metrics: std::sync::OnceLock::new(),
+    };
+
+    reader_builder.set_execution_state(execution_state);
+    // Deletion files keep a fixed byte window: no growth, no pool draw.
+    let pipeline_budget = reader_builder.pipeline_budget.take().unwrap();
+    reader_builder
+        .pipeline_budget
+        .set(pipeline_budget.with_fixed_kbytes())
+        .unwrap();
+    reader_builder
+}
+
+/// `keep` with the rows that `position` deletes unset. `position` may end before or past the
+/// end of the file.
+#[cfg(feature = "parquet")]
+fn combine_masks(
+    position: Option<&ExternalFilterMask>,
+    mut keep: MutableBitmap,
+) -> ExternalFilterMask {
+    if let Some(position) = position {
+        let n = keep.len();
+        for (i, kept) in position.get_mask().iter().take(n).enumerate() {
+            if !kept {
+                keep.set(i, false);
+            }
+        }
+    }
+    let bitmap = keep.freeze();
+    // Also trigger the bitcount to reduce blocking later down.
+    bitmap.unset_bits();
+    ExternalFilterMask::Iceberg {
+        mask: BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap),
+    }
+}
+
 pub enum RowDeletionsInit {
     Initializing(AbortOnDropHandle<PolarsResult<ExternalFilterMask>>),
 
@@ -499,7 +645,7 @@ impl ExternalFilterMask {
             None => PlSmallStr::from_static("None"),
             Some(mask) => {
                 let mask_variant = mask.variant_name();
-                let n = mask.num_deleted_rows();
+                let n = mask.num_deleted_rows(mask.len());
                 let s = if n == 1 { "" } else { "s" };
                 format_pl_smallstr!("{mask_variant}(<{n} deletion{s}>)")
             },
@@ -512,8 +658,8 @@ impl ExternalFilterMask {
                 if !mask.is_empty() {
                     *df = if mask.len() < df.height() {
                         accumulate_dataframes_vertical_unchecked([
-                            df.slice(0, mask.len()).filter_seq(mask)?,
-                            df.slice(i64::try_from(mask.len()).unwrap(), df.height() - mask.len()),
+                            df.slice(Slice::head(mask.len())).filter_seq(mask)?,
+                            df.slice((mask.len(), df.height() - mask.len())),
                         ])
                     } else {
                         df.filter_seq(mask)?
@@ -524,8 +670,8 @@ impl ExternalFilterMask {
                 if !mask.is_empty() {
                     *df = if mask.len() < df.height() {
                         accumulate_dataframes_vertical_unchecked([
-                            df.slice(0, mask.len()).filter_seq(mask)?,
-                            df.slice(i64::try_from(mask.len()).unwrap(), df.height() - mask.len()),
+                            df.slice(Slice::head(mask.len())).filter_seq(mask)?,
+                            df.slice((mask.len(), df.height() - mask.len())),
                         ])
                     } else {
                         df.filter_seq(mask)?
@@ -545,7 +691,7 @@ impl ExternalFilterMask {
                 let offset = offset.min(mask.len());
                 let len = len.min(mask.len() - offset);
 
-                let mask = mask.slice(i64::try_from(offset).unwrap(), len);
+                let mask = mask.slice((offset, len));
 
                 Self::Iceberg { mask }
             },
@@ -555,27 +701,24 @@ impl ExternalFilterMask {
                 let offset = offset.min(mask.len());
                 let len = len.min(mask.len() - offset);
 
-                let mask = mask.slice(i64::try_from(offset).unwrap(), len);
+                let mask = mask.slice((offset, len));
 
                 Self::DeltaDeletionVector { mask }
             },
         }
     }
 
-    pub fn num_deleted_rows(&self) -> usize {
-        match self {
-            Self::Iceberg { mask } => mask
-                .rechunk()
-                .downcast_get(0)
-                .unwrap()
-                .values()
-                .unset_bits(),
-            Self::DeltaDeletionVector { mask } => mask
-                .rechunk()
-                .downcast_get(0)
-                .unwrap()
-                .values()
-                .unset_bits(),
+    /// Number of deleted rows within the first `num_physical_rows` rows.
+    ///
+    /// Iceberg position deletes can reference positions past the end of the data file, these must
+    /// not be counted as deleted rows.
+    pub fn num_deleted_rows(&self, num_physical_rows: usize) -> usize {
+        let mask = self.get_mask();
+
+        if num_physical_rows >= mask.len() {
+            mask.unset_bits()
+        } else {
+            mask.sliced(0, num_physical_rows).unset_bits()
         }
     }
 
@@ -608,6 +751,10 @@ impl ExternalFilterMask {
                     offset: phys_offset,
                     len: phys_len,
                 }
+            },
+
+            Slice::PositiveUnbounded { offset } => {
+                Slice::skip(nth_set_bit_extend(&mask, offset.get())).unwrap()
             },
 
             // We cannot calculate the physical slice for the negative case because we don't know
@@ -655,9 +802,68 @@ fn nth_set_bit_extend(mask: &Bitmap, n: usize) -> usize {
     }
 }
 
-fn load_iceberg_puffin_deletes(
-    puffin_bytes: Buffer<u8>,
-) -> PolarsResult<PlHashMap<PlRefPath, ExternalFilterMask>> {
+/// `file://C:/x` → `file:///C:/x`, as data file paths are normalized when the scan is
+/// resolved, so that deletion vectors are found by their referenced data file.
+#[cfg(feature = "python")]
+fn normalize_windows_file_uri(path: &str) -> std::borrow::Cow<'_, str> {
+    match path.strip_prefix("file://") {
+        Some(rest) if matches!(rest.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic()) => {
+            format!("file:///{rest}").into()
+        },
+        _ => path.into(),
+    }
+}
+
+/// The deletion vectors of a Puffin file.
+pub struct PuffinDeletionVectors {
+    /// `(referenced data file, mask)` by blob offset.
+    by_offset: PlHashMap<u64, (PlRefPath, ExternalFilterMask)>,
+    /// Blob offsets by referenced data file.
+    offsets_by_data_path: PlHashMap<PlRefPath, Vec<u64>>,
+}
+
+impl PuffinDeletionVectors {
+    fn get(
+        &self,
+        dv_path: &PlRefPath,
+        data_path: &PlRefPath,
+        content_offset: Option<u64>,
+    ) -> PolarsResult<ExternalFilterMask> {
+        let offset = match content_offset {
+            Some(offset) => offset,
+            None => match self.offsets_by_data_path.get(data_path).map(Vec::as_slice) {
+                Some(&[offset]) => offset,
+                Some([]) | None => polars_bail!(
+                    ComputeError:
+                    "iceberg: deletion vector file {} has no deletion vector for data file {}",
+                    dv_path, data_path
+                ),
+                Some(_) => polars_bail!(
+                    ComputeError:
+                    "iceberg: deletion vector file {} has several deletion vectors for data \
+                    file {}, and the delete file entry has no content offset",
+                    dv_path, data_path
+                ),
+            },
+        };
+
+        match self.by_offset.get(&offset) {
+            Some((referenced, mask)) if referenced == data_path => Ok(mask.clone()),
+            Some((referenced, _)) => polars_bail!(
+                ComputeError:
+                "iceberg: deletion vector at offset {} of {} is of data file {}, expected {}",
+                offset, dv_path, referenced, data_path
+            ),
+            None => polars_bail!(
+                ComputeError:
+                "iceberg: deletion vector file {} has no deletion vector at offset {}",
+                dv_path, offset
+            ),
+        }
+    }
+}
+
+fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinDeletionVectors> {
     #[cfg(feature = "python")]
     {
         use std::sync::LazyLock;
@@ -668,64 +874,80 @@ fn load_iceberg_puffin_deletes(
         use polars_utils::index::idxsize_try_from;
         use pyo3::{Py, PyAny, Python};
 
-        let deletions: Vec<(PlRefPath, Series)> = Python::attach(|py| {
+        let deletions: Vec<(u64, PlRefPath, Series)> = Python::attach(|py| {
             use pyo3::pybacked::PyBackedStr;
-            use pyo3::types::PyAnyMethods;
+            use pyo3::types::{PyAnyMethods, PyTuple};
 
             if LazyLock::get(&LOAD_FROM_BYTES_FN).is_none() {
                 py.detach(|| LazyLock::force(&LOAD_FROM_BYTES_FN));
             }
 
-            let dict = LOAD_FROM_BYTES_FN.call1(py, (puffin_bytes.as_slice(),))?;
-            let dict = dict.bind(py);
+            // `[(offset, referenced data file, positions)]`
+            let blobs = LOAD_FROM_BYTES_FN.call1(py, (puffin_bytes.as_slice(),))?;
+            let blobs = blobs.bind(py);
 
-            dict.try_iter()?
-                .zip(dict.call_method0("values")?.try_iter()?)
-                .map(|(k, v)| {
+            blobs
+                .try_iter()?
+                .map(|blob| {
+                    let blob = blob?;
+                    let blob = blob.cast::<PyTuple>()?;
                     Ok((
-                        PlRefPath::new(&*k?.extract::<PyBackedStr>()?),
+                        blob.get_item(0)?.extract::<u64>()?,
+                        PlRefPath::new(&*normalize_windows_file_uri(
+                            &blob.get_item(1)?.extract::<PyBackedStr>()?,
+                        )),
                         *(polars_utils::python_convert_registry::get_python_convert_registry()
                             .from_py
-                            .series)(v?.getattr("_s")?.into())
+                            .series)(
+                            blob.get_item(2)?.getattr("_s")?.into()
+                        )
                         .unwrap()
                         .downcast::<Series>()
                         .unwrap(),
                     ))
                 })
-                .collect::<PolarsResult<Vec<(PlRefPath, Series)>>>()
+                .collect::<PolarsResult<Vec<(u64, PlRefPath, Series)>>>()
         })?;
 
-        return deletions
-            .into_iter()
-            .map(|(data_path, indices)| {
-                let filter_mask_len = indices.max::<u64>()?.map_or(0, |x| x.saturating_add(1));
+        let mut out = PuffinDeletionVectors {
+            by_offset: PlHashMap::with_capacity(deletions.len()),
+            offsets_by_data_path: PlHashMap::with_capacity(deletions.len()),
+        };
 
-                polars_ensure!(
-                    idxsize_try_from(filter_mask_len).is_ok(),
-                    ComputeError: LENGTH_LIMIT_MSG
-                );
+        for (offset, data_path, indices) in deletions {
+            let filter_mask_len = indices.max::<u64>()?.map_or(0, |x| x.saturating_add(1));
 
-                let indices = indices.rechunk();
-                let indices: &UInt64Array = indices.chunks()[0].as_any().downcast_ref().unwrap();
+            polars_ensure!(
+                idxsize_try_from(filter_mask_len).is_ok(),
+                ComputeError: LENGTH_LIMIT_MSG
+            );
 
-                let mut filter_mask = MutableBitmap::from_len_set(filter_mask_len as usize);
+            let indices = indices.rechunk();
+            let indices: &UInt64Array = indices.chunks()[0].as_any().downcast_ref().unwrap();
 
-                for idx in indices.non_null_values_iter() {
-                    let idx = usize::try_from(idx).unwrap();
-                    filter_mask.set(idx, false);
-                }
+            let mut filter_mask = MutableBitmap::from_len_set(filter_mask_len as usize);
 
-                let bitmap = filter_mask.freeze();
+            for idx in indices.non_null_values_iter() {
+                let idx = usize::try_from(idx).unwrap();
+                filter_mask.set(idx, false);
+            }
 
-                // Also trigger the bitcount to reduce blocking later down.
-                bitmap.unset_bits();
+            let bitmap = filter_mask.freeze();
 
-                let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap);
-                let mask = ExternalFilterMask::Iceberg { mask };
+            // Also trigger the bitcount to reduce blocking later down.
+            bitmap.unset_bits();
 
-                Ok((data_path, mask))
-            })
-            .collect();
+            let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap);
+            let mask = ExternalFilterMask::Iceberg { mask };
+
+            out.offsets_by_data_path
+                .entry(data_path.clone())
+                .or_default()
+                .push(offset);
+            out.by_offset.insert(offset, (data_path, mask));
+        }
+
+        return Ok(out);
 
         static LOAD_FROM_BYTES_FN: LazyLock<Py<PyAny>> = LazyLock::new(|| {
             Python::attach(|py| {
@@ -762,13 +984,8 @@ mod tests {
         let slice = mask.calc_physical_slice(slice);
 
         let mask = {
-            let Slice::Positive { offset, len } =
-                slice.clone().restrict_to_bounds(mask.get_mask().len())
-            else {
-                unreachable!()
-            };
-
-            mask.get_mask().sliced(offset, len)
+            let range = slice.resolve(mask.get_mask().len());
+            mask.get_mask().sliced(range.start, range.len())
         };
 
         (mask.into_iter().collect(), slice)

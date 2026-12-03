@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -553,7 +553,7 @@ def test_truncate_negative_offset(tzinfo: ZoneInfo | None) -> None:
         ]
 
 
-def test_groupy_by_dynamic_median_10695() -> None:
+def test_group_by_dynamic_median_10695() -> None:
     df = pl.DataFrame(
         {
             "timestamp": pl.datetime_range(
@@ -993,10 +993,10 @@ def test_earliest_point_included_when_offset_is_set_15241(start_by: StartBy) -> 
         data={
             "t": pl.Series(
                 [
-                    datetime(2024, 3, 22, 3, 0, tzinfo=timezone.utc),
-                    datetime(2024, 3, 22, 4, 0, tzinfo=timezone.utc),
-                    datetime(2024, 3, 22, 5, 0, tzinfo=timezone.utc),
-                    datetime(2024, 3, 22, 6, 0, tzinfo=timezone.utc),
+                    datetime(2024, 3, 22, 3, 0, tzinfo=UTC),
+                    datetime(2024, 3, 22, 4, 0, tzinfo=UTC),
+                    datetime(2024, 3, 22, 5, 0, tzinfo=UTC),
+                    datetime(2024, 3, 22, 6, 0, tzinfo=UTC),
                 ]
             ),
             "v": [1, 10, 100, 1000],
@@ -1011,8 +1011,8 @@ def test_earliest_point_included_when_offset_is_set_15241(start_by: StartBy) -> 
     expected = pl.DataFrame(
         {
             "t": [
-                datetime(2024, 3, 21, 5, 0, tzinfo=timezone.utc),
-                datetime(2024, 3, 22, 5, 0, tzinfo=timezone.utc),
+                datetime(2024, 3, 21, 5, 0, tzinfo=UTC),
+                datetime(2024, 3, 22, 5, 0, tzinfo=UTC),
             ],
             "v": [[1, 10], [100, 1000]],
         }
@@ -1391,7 +1391,7 @@ def test_group_by_dynamic_very_large_offset() -> None:
             index_column="ts",
             every="10i",
             period="10i",
-            offset="1000000000000i",  # atypcial value, used for stress test only
+            offset="1000000000000i",  # atypical value, used for stress test only
         )
         .agg(pl.col("val").sum())
         .select("val")
@@ -1610,6 +1610,7 @@ def test_group_by_dynamic_calendar_grid_matches_datetime_range(
     assert_series_equal(out["_lower_boundary"], expected)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 @pytest.mark.parametrize("closed", ["left", "right", "both", "none"])
 @pytest.mark.parametrize("every", ["1mo", "2mo"])
@@ -1678,3 +1679,51 @@ def test_group_by_dynamic_calendar_sparse_skip(engine: EngineType) -> None:
         }
     )
     assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("group_by", [None, "g"])
+def test_group_by_dynamic_overlapping_per_row_with_per_group_scalar(
+    group_by: str | None,
+) -> None:
+    df = pl.DataFrame(
+        {"t": [0, 1, 2, 3, 4, 5], "g": [1] * 6, "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}
+    )
+    x = pl.col.x
+    out = df.group_by_dynamic("t", every="2i", period="4i", group_by=group_by).agg(
+        sub=x - x.mean(), gt=(x > x.mean()).sum()
+    )
+    assert out["sub"].to_list() == [[-1.5, -0.5, 0.5, 1.5]] * 2 + [[-0.5, 0.5]]
+    assert out["gt"].to_list() == [2, 2, 1]
+
+
+@pytest.mark.parametrize(
+    ("every", "period", "expected"),
+    [
+        # Every row in one window.
+        ("2i", "2i", [[-0.5, 0.5], [-1.0, 1.0], [-1.0, 1.0]]),
+        # t = 2 is in no window.
+        ("3i", "2i", [[-0.5, 0.5], [0.0], [-1.0, 1.0]]),
+    ],
+)
+def test_group_by_dynamic_per_row_with_per_group_scalar(
+    every: str, period: str, expected: list[list[float]]
+) -> None:
+    df = pl.DataFrame({"t": [0, 1, 2, 3, 6, 7], "x": [1.0, 2.0, 3.0, 5.0, 6.0, 8.0]})
+    x = pl.col.x
+    out = df.group_by_dynamic("t", every=every, period=period).agg(sub=x - x.mean())
+    assert out["sub"].to_list() == expected
+
+
+def test_group_by_having_reuse() -> None:
+    df = pl.DataFrame({"g": [10, 10, 20], "i": [1, 1, 2]})
+
+    gb = df.group_by("g").having(pl.len() == 2).having(pl.len() > 0)
+    assert_frame_equal(gb.agg(), gb.agg())
+
+    dgb = (
+        df.group_by_dynamic("i", every="1i").having(pl.len() == 2).having(pl.len() > 0)
+    )
+    assert_frame_equal(dgb.agg(), dgb.agg())
+
+    rgb = df.rolling("i", period="1i").having(pl.len() == 2).having(pl.len() > 0)
+    assert_frame_equal(rgb.agg(), rgb.agg())

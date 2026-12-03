@@ -10,12 +10,13 @@ where
     T: PolarsNumericType,
     ChunkedArray<T>: ChunkShiftFill<T, Option<T::Native>>,
 {
-    let fill_value = fill_value.extract::<T::Native>();
+    let fill_value = fill_value.to_physical().extract::<T::Native>();
     ca.shift_and_fill(n, fill_value)
 }
 
 #[cfg(any(
     feature = "object",
+    feature = "dtype-array",
     feature = "dtype-struct",
     feature = "dtype-map",
     feature = "dtype-categorical"
@@ -28,8 +29,9 @@ fn shift_and_fill_with_mask(s: &Column, n: i64, fill_value: &Column) -> PolarsRe
     let mask: BooleanChunked = if n > 0 {
         let len = s.len();
         let mut bits = BitmapBuilder::with_capacity(s.len());
-        bits.extend_constant(n as usize, false);
-        bits.extend_constant(len.saturating_sub(n as usize), true);
+        let n = std::cmp::min(n as usize, len);
+        bits.extend_constant(n, false);
+        bits.extend_constant(len - n, true);
         let mask = BooleanArray::from_data_default(bits.freeze(), None);
         mask.into()
     } else {
@@ -38,7 +40,7 @@ fn shift_and_fill_with_mask(s: &Column, n: i64, fill_value: &Column) -> PolarsRe
         let tipping_point = std::cmp::max(length + n, 0);
         let mut bits = BitmapBuilder::with_capacity(s.len());
         bits.extend_constant(tipping_point as usize, true);
-        bits.extend_constant(-n as usize, false);
+        bits.extend_constant(std::cmp::min(-n as usize, s.len()), false);
         let mask = BooleanArray::from_data_default(bits.freeze(), None);
         mask.into()
     };
@@ -86,14 +88,12 @@ pub(super) fn shift_and_fill(args: &[Column]) -> PolarsResult<Column> {
                 AnyValue::Null => None,
                 v => polars_bail!(ComputeError: "fill value '{}' is not supported", v),
             };
-            unsafe {
-                ca.shift_and_fill(n, fill_value.as_ref())
-                    .into_column()
-                    .from_physical_unchecked(logical)
-            }
+            Ok(ca.shift_and_fill(n, fill_value.as_ref()).into_column())
         },
         #[cfg(feature = "object")]
         Object(_) => shift_and_fill_with_mask(s, n, fill_value_s),
+        #[cfg(feature = "dtype-array")]
+        Array(_, _) => shift_and_fill_with_mask(s, n, fill_value_s),
         #[cfg(feature = "dtype-struct")]
         Struct(_) => shift_and_fill_with_mask(s, n, fill_value_s),
         #[cfg(feature = "dtype-map")]

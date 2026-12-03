@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 #[cfg(feature = "pivot")]
 use polars::frame::PivotColumnNaming;
 use polars::io::RowIndex;
+use polars::prelude::delta_sink_state::DeltaSinkState;
 use polars::prelude::iceberg_sink_state::IcebergSinkState;
 use polars_arrow::ffi::export_iterator;
 #[cfg(feature = "csv")]
@@ -24,16 +25,19 @@ use polars_utils::python_function::PythonObject;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyCapsule, PyDict, PyDictMethods, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyDictMethods, PyList, PyMapping};
 
 use super::{PyLazyFrame, PyOptFlags};
 use crate::error::PyPolarsErr;
 use crate::expr::ToExprs;
 use crate::expr::datatype::PyDataTypeExpr;
 use crate::expr::selector::PySelector;
+use crate::interop::arrow::to_py::frame_to_struct_arrays;
 use crate::interop::arrow::to_rust::pyarrow_schema_to_rust;
 #[cfg(feature = "json")]
 use crate::io::cloud_options::OptPyCloudOptions;
+#[cfg(feature = "parquet")]
+use crate::io::parquet_encryption::{PyParquetDecryption, PyParquetEncryption};
 use crate::io::scan_options::PyScanOptions;
 use crate::io::sink_options::PySinkOptions;
 use crate::io::sink_output::PyFileSinkDestination;
@@ -92,7 +96,7 @@ impl PyLazyFrame {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         source, sources, infer_schema_length, schema, schema_overrides, batch_size, n_rows, low_memory, rechunk,
-        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider
+        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider, extra_columns
     ))]
     fn new_from_ndjson(
         source: Option<Py<PyAny>>,
@@ -109,6 +113,7 @@ impl PyLazyFrame {
         include_file_paths: Option<String>,
         cloud_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
+        extra_columns: Option<Wrap<ExtraColumnsPolicy>>,
     ) -> PyResult<Self> {
         let row_index = row_index.map(|(name, offset)| RowIndex {
             name: name.into(),
@@ -145,6 +150,7 @@ impl PyLazyFrame {
             .with_row_index(row_index)
             .with_ignore_errors(ignore_errors)
             .with_include_file_paths(include_file_paths.map(|x| x.into()))
+            .with_extra_columns_policy(extra_columns.map(|x| x.0))
             .finish()
             .map_err(PyPolarsErr::from)?;
 
@@ -311,7 +317,7 @@ impl PyLazyFrame {
     #[cfg(feature = "parquet")]
     #[staticmethod]
     #[pyo3(signature = (
-        sources, schema, scan_options, parallel, low_memory, use_statistics
+        sources, schema, scan_options, parallel, low_memory, use_statistics, decryption
     ))]
     fn new_from_parquet(
         sources: Wrap<ScanSources>,
@@ -320,6 +326,7 @@ impl PyLazyFrame {
         parallel: Wrap<ParallelStrategy>,
         low_memory: bool,
         use_statistics: bool,
+        decryption: Option<PyParquetDecryption>,
     ) -> PyResult<Self> {
         use crate::utils::to_py_err;
 
@@ -330,6 +337,7 @@ impl PyLazyFrame {
             parallel,
             low_memory,
             use_statistics,
+            decryption: decryption.map(|d| d.inner),
         };
 
         let sources = sources.0;
@@ -789,7 +797,7 @@ impl PyLazyFrame {
     #[cfg(feature = "parquet")]
     #[pyo3(signature = (
         target, sink_options, compression, compression_level, statistics, row_group_size, data_page_size,
-        metadata, arrow_schema
+        metadata, arrow_schema, encryption
     ))]
     fn sink_parquet(
         &self,
@@ -803,6 +811,7 @@ impl PyLazyFrame {
         data_page_size: Option<usize>,
         metadata: Wrap<Option<KeyValueMetadata>>,
         arrow_schema: Option<Wrap<ArrowSchema>>,
+        encryption: Option<PyParquetEncryption>,
     ) -> PyResult<PyLazyFrame> {
         let compression = parse_parquet_compression(compression, compression_level)?;
 
@@ -814,6 +823,7 @@ impl PyLazyFrame {
             key_value_metadata: metadata.0,
             arrow_schema: arrow_schema.map(|x| Arc::new(x.0)),
             compat_level: None,
+            encryption: encryption.map(|e| e.inner),
         };
 
         let target = target.extract_file_sink_destination()?;
@@ -1006,6 +1016,18 @@ impl PyLazyFrame {
         Ok(ldf.into())
     }
 
+    pub fn sink_delta(&self, py: Python<'_>, sink_state_obj: Py<PyAny>) -> PyResult<PyLazyFrame> {
+        let sink_state: DeltaSinkState = sink_state_obj.extract(py)?;
+        let mut ldf = { self.ldf.read().clone() };
+
+        ldf.logical_plan = DslPlan::Sink {
+            input: Arc::new(ldf.logical_plan),
+            payload: SinkType::Delta(sink_state),
+        };
+
+        Ok(ldf.into())
+    }
+
     fn filter(&self, predicate: PyExpr) -> Self {
         self.ldf.read().clone().filter(predicate.inner).into()
     }
@@ -1041,6 +1063,7 @@ impl PyLazyFrame {
 
     fn rolling(
         &self,
+        py: Python<'_>,
         index_column: PyExpr,
         period: &str,
         offset: &str,
@@ -1053,22 +1076,22 @@ impl PyLazyFrame {
             .into_iter()
             .map(|pyexpr| pyexpr.inner)
             .collect::<Vec<_>>();
-        let lazy_gb = ldf.rolling(
-            index_column.inner,
-            by,
-            RollingGroupOptions {
-                index_column: "".into(),
-                period: Duration::try_parse(period).map_err(PyPolarsErr::from)?,
-                offset: Duration::try_parse(offset).map_err(PyPolarsErr::from)?,
-                closed_window,
-            },
-        );
+        let options = RollingGroupOptions {
+            index_column: "".into(),
+            period: Duration::try_parse(period).map_err(PyPolarsErr::from)?,
+            offset: Duration::try_parse(offset).map_err(PyPolarsErr::from)?,
+            closed_window,
+        };
+        // Without the GIL: an expression index column resolves the schema, which may come
+        // from Python (an I/O plugin).
+        let lazy_gb = py.enter_polars_ok(move || ldf.rolling(index_column.inner, by, options))?;
 
         Ok(PyLazyGroupBy { lgb: Some(lazy_gb) })
     }
 
     fn group_by_dynamic(
         &self,
+        py: Python<'_>,
         index_column: PyExpr,
         every: &str,
         period: &str,
@@ -1085,20 +1108,19 @@ impl PyLazyFrame {
             .map(|pyexpr| pyexpr.inner)
             .collect::<Vec<_>>();
         let ldf = self.ldf.read().clone();
-        let lazy_gb = ldf.group_by_dynamic(
-            index_column.inner,
-            group_by,
-            DynamicGroupOptions {
-                every: Duration::try_parse(every).map_err(PyPolarsErr::from)?,
-                period: Duration::try_parse(period).map_err(PyPolarsErr::from)?,
-                offset: Duration::try_parse(offset).map_err(PyPolarsErr::from)?,
-                label: label.0,
-                include_boundaries,
-                closed_window,
-                start_by: start_by.0,
-                ..Default::default()
-            },
-        );
+        let options = DynamicGroupOptions {
+            every: Duration::try_parse(every).map_err(PyPolarsErr::from)?,
+            period: Duration::try_parse(period).map_err(PyPolarsErr::from)?,
+            offset: Duration::try_parse(offset).map_err(PyPolarsErr::from)?,
+            label: label.0,
+            include_boundaries,
+            closed_window,
+            start_by: start_by.0,
+            ..Default::default()
+        };
+        // Without the GIL, as `rolling`
+        let lazy_gb = py
+            .enter_polars_ok(move || ldf.group_by_dynamic(index_column.inner, group_by, options))?;
 
         Ok(PyLazyGroupBy { lgb: Some(lazy_gb) })
     }
@@ -1264,14 +1286,14 @@ impl PyLazyFrame {
             let mut out = Vec::with_capacity(schema.len());
             if let Ok(policy) = missing_columns.extract::<Wrap<MissingColumnsPolicyOrExpr>>() {
                 out.extend(std::iter::repeat_n(policy.0, schema.len()));
-            } else if let Ok(dict) = missing_columns.cast::<PyDict>() {
+            } else if let Ok(mapping) = missing_columns.cast::<PyMapping>() {
                 out.extend(std::iter::repeat_n(
                     MissingColumnsPolicyOrExpr::Raise,
                     schema.len(),
                 ));
-                for (key, value) in dict.iter() {
-                    let key = key.extract::<String>()?;
-                    let value = value.extract::<Wrap<MissingColumnsPolicyOrExpr>>()?;
+                for item in mapping.items()?.iter() {
+                    let (key, value) =
+                        item.extract::<(String, Wrap<MissingColumnsPolicyOrExpr>)>()?;
                     out[schema.try_index_of(&key).map_err(to_py_err)?] = value.0;
                 }
             } else {
@@ -1286,14 +1308,13 @@ impl PyLazyFrame {
             let mut out = Vec::with_capacity(schema.len());
             if let Ok(policy) = missing_struct_fields.extract::<Wrap<MissingColumnsPolicy>>() {
                 out.extend(std::iter::repeat_n(policy.0, schema.len()));
-            } else if let Ok(dict) = missing_struct_fields.cast::<PyDict>() {
+            } else if let Ok(mapping) = missing_struct_fields.cast::<PyMapping>() {
                 out.extend(std::iter::repeat_n(
                     MissingColumnsPolicy::Raise,
                     schema.len(),
                 ));
-                for (key, value) in dict.iter() {
-                    let key = key.extract::<String>()?;
-                    let value = value.extract::<Wrap<MissingColumnsPolicy>>()?;
+                for item in mapping.items()?.iter() {
+                    let (key, value) = item.extract::<(String, Wrap<MissingColumnsPolicy>)>()?;
                     out[schema.try_index_of(&key).map_err(to_py_err)?] = value.0;
                 }
             } else {
@@ -1310,11 +1331,10 @@ impl PyLazyFrame {
             let mut out = Vec::with_capacity(schema.len());
             if let Ok(policy) = extra_struct_fields.extract::<Wrap<ExtraColumnsPolicy>>() {
                 out.extend(std::iter::repeat_n(policy.0, schema.len()));
-            } else if let Ok(dict) = extra_struct_fields.cast::<PyDict>() {
+            } else if let Ok(mapping) = extra_struct_fields.cast::<PyMapping>() {
                 out.extend(std::iter::repeat_n(ExtraColumnsPolicy::Raise, schema.len()));
-                for (key, value) in dict.iter() {
-                    let key = key.extract::<String>()?;
-                    let value = value.extract::<Wrap<ExtraColumnsPolicy>>()?;
+                for item in mapping.items()?.iter() {
+                    let (key, value) = item.extract::<(String, Wrap<ExtraColumnsPolicy>)>()?;
                     out[schema.try_index_of(&key).map_err(to_py_err)?] = value.0;
                 }
             } else {
@@ -1331,11 +1351,10 @@ impl PyLazyFrame {
             let mut out = Vec::with_capacity(schema.len());
             if let Ok(policy) = cast.extract::<Wrap<UpcastOrForbid>>() {
                 out.extend(std::iter::repeat_n(policy.0, schema.len()));
-            } else if let Ok(dict) = cast.cast::<PyDict>() {
+            } else if let Ok(mapping) = cast.cast::<PyMapping>() {
                 out.extend(std::iter::repeat_n(UpcastOrForbid::Forbid, schema.len()));
-                for (key, value) in dict.iter() {
-                    let key = key.extract::<String>()?;
-                    let value = value.extract::<Wrap<UpcastOrForbid>>()?;
+                for item in mapping.items()?.iter() {
+                    let (key, value) = item.extract::<(String, Wrap<UpcastOrForbid>)>()?;
                     out[schema.try_index_of(&key).map_err(to_py_err)?] = value.0;
                 }
             } else {
@@ -1500,9 +1519,13 @@ impl PyLazyFrame {
     }
 
     #[pyo3(signature = (offset, len=None))]
-    fn slice(&self, offset: i64, len: Option<IdxSize>) -> Self {
+    fn slice(&self, offset: i64, len: Option<usize>) -> Self {
         let ldf = self.ldf.read().clone();
-        ldf.slice(offset, len.unwrap_or(IdxSize::MAX)).into()
+        match Slice::new(offset, len) {
+            Some(slice) => ldf.slice(slice),
+            None => ldf,
+        }
+        .into()
     }
 
     fn tail(&self, n: IdxSize) -> Self {
@@ -1755,13 +1778,16 @@ impl PyCollectBatches {
 pub struct ArrowStreamIterator {
     inner: Arc<Mutex<CollectBatches>>,
     dtype: ArrowDataType,
+    /// The arrays of the frame collected last.
+    arrays: Option<Box<dyn Iterator<Item = PolarsResult<ArrayRef>> + Send>>,
 }
 
 impl ArrowStreamIterator {
-    fn new(inner: Arc<Mutex<CollectBatches>>, schema: ArrowDataType) -> Self {
+    fn new(inner: Arc<Mutex<CollectBatches>>, dtype: ArrowDataType) -> Self {
         Self {
             inner,
-            dtype: schema,
+            dtype,
+            arrays: None,
         }
     }
 }
@@ -1770,20 +1796,26 @@ impl Iterator for ArrowStreamIterator {
     type Item = PolarsResult<ArrayRef>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.inner.lock().next();
-        match next {
-            None => None,
-            Some(Err(err)) => Some(Err(err)),
-            Some(Ok(df)) => {
-                let height = df.height();
-                let arrays = df.rechunk_into_arrow(CompatLevel::newest());
-                Some(Ok(Box::new(polars_arrow::array::StructArray::new(
-                    self.dtype.clone(),
-                    height,
-                    arrays,
-                    None,
-                ))))
-            },
+        loop {
+            if let Some(array) = self.arrays.as_mut().and_then(|arrays| arrays.next()) {
+                return Some(array);
+            }
+            // Release the exhausted frame before waiting on the next one.
+            self.arrays = None;
+            let next = self.inner.lock().next();
+            match next? {
+                Err(err) => return Some(Err(err)),
+                Ok(mut df) => {
+                    // Object columns need the GIL, so they can't be exported on other threads.
+                    let parallel = !df.columns().iter().any(|c| c.dtype().contains_objects());
+                    if parallel {
+                        df.rechunk_mut_par();
+                    } else {
+                        df.rechunk_mut();
+                    }
+                    self.arrays = Some(frame_to_struct_arrays(df, self.dtype.clone(), parallel));
+                },
+            }
         }
     }
 }

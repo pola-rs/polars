@@ -1,5 +1,5 @@
 use super::*;
-use crate::prelude::row_encode::{_get_rows_encoded_ca_unordered, encode_rows_unordered};
+use crate::prelude::row_encode::{encode_rows_for_hashing, encode_rows_unordered};
 use crate::prelude::*;
 
 impl private::PrivateSeries for SeriesWrap<ListChunked> {
@@ -24,8 +24,7 @@ impl private::PrivateSeries for SeriesWrap<ListChunked> {
         build_hasher: PlSeedableRandomStateQuality,
         buf: &mut Vec<u64>,
     ) -> PolarsResult<()> {
-        _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
-            .vec_hash(build_hasher, buf)
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?.vec_hash(build_hasher, buf)
     }
 
     fn vec_hash_combine(
@@ -33,7 +32,7 @@ impl private::PrivateSeries for SeriesWrap<ListChunked> {
         build_hasher: PlSeedableRandomStateQuality,
         hashes: &mut [u64],
     ) -> PolarsResult<()> {
-        _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, &[self.0.clone().into_column()])?
+        encode_rows_for_hashing(&[self.0.clone().into_column()])?
             .vec_hash_combine(build_hasher, hashes)
     }
 
@@ -45,6 +44,34 @@ impl private::PrivateSeries for SeriesWrap<ListChunked> {
     #[cfg(feature = "algorithm_group_by")]
     unsafe fn agg_list(&self, groups: &GroupsType) -> Series {
         self.0.agg_list(groups)
+    }
+
+    #[cfg(feature = "algorithm_group_by")]
+    unsafe fn agg_arg_min(&self, groups: &GroupsType) -> Series {
+        let s = self.0.clone().into_series();
+        unsafe {
+            crate::frame::group_by::aggregations::agg_arg_min_max_row_encoded(&s, groups, false)
+        }
+    }
+
+    #[cfg(feature = "algorithm_group_by")]
+    unsafe fn agg_arg_max(&self, groups: &GroupsType) -> Series {
+        let s = self.0.clone().into_series();
+        unsafe {
+            crate::frame::group_by::aggregations::agg_arg_min_max_row_encoded(&s, groups, true)
+        }
+    }
+
+    #[cfg(feature = "algorithm_group_by")]
+    unsafe fn agg_min(&self, groups: &GroupsType) -> Series {
+        let s = self.0.clone().into_series();
+        unsafe { crate::frame::group_by::aggregations::agg_min_max_row_encoded(&s, groups, false) }
+    }
+
+    #[cfg(feature = "algorithm_group_by")]
+    unsafe fn agg_max(&self, groups: &GroupsType) -> Series {
+        let s = self.0.clone().into_series();
+        unsafe { crate::frame::group_by::aggregations::agg_min_max_row_encoded(&s, groups, true) }
     }
 
     #[cfg(feature = "algorithm_group_by")]
@@ -105,6 +132,16 @@ impl SeriesTrait for SeriesWrap<ListChunked> {
         );
     }
 
+    fn min_reduce(&self) -> PolarsResult<Scalar> {
+        let s = self.0.clone().into_series();
+        Ok(crate::chunked_array::arg_min_max::min_max_reduce_row_encoded(&s, false))
+    }
+
+    fn max_reduce(&self) -> PolarsResult<Scalar> {
+        let s = self.0.clone().into_series();
+        Ok(crate::chunked_array::arg_min_max::min_max_reduce_row_encoded(&s, true))
+    }
+
     fn arg_sort(&self, options: SortOptions) -> IdxCa {
         self.0.arg_sort(options)
     }
@@ -113,8 +150,8 @@ impl SeriesTrait for SeriesWrap<ListChunked> {
         Ok(self.0.sort_with(options).into_series())
     }
 
-    fn slice(&self, offset: i64, length: usize) -> Series {
-        self.0.slice(offset, length).into_series()
+    fn slice(&self, slice: Slice) -> Series {
+        self.0.slice(slice).into_series()
     }
 
     fn split_at(&self, offset: i64) -> (Series, Series) {

@@ -5,14 +5,18 @@ use polars_arrow::bitmap::Bitmap;
 use polars_core::config;
 use polars_core::error::PolarsResult;
 use polars_core::prelude::{
-    IDX_DTYPE, IdxCa, InitHashMaps, PlHashMap, PlIndexMap, PlIndexSet, Scalar,
+    Column, DataFrame, IDX_DTYPE, IdxCa, InitHashMaps, IntoColumn, NewChunkedArray, PlHashMap,
+    PlIndexMap, PlIndexSet, Scalar, StringChunked,
 };
 use polars_core::schema::Schema;
-use polars_error::polars_warn;
+use polars_error::{polars_ensure, polars_warn};
+use polars_expr::prelude::PhysicalExpr;
 use polars_expr::{ExpressionConversionState, create_physical_expr};
-use polars_io::predicates::{DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate};
+use polars_io::predicates::{
+    ColumnIoExpr, DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate,
+};
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
-use polars_plan::dsl::deletion::DeletionFilesList;
+use polars_plan::dsl::deletion::{DeletionFilesList, IcebergDeletionFiles};
 use polars_plan::dsl::{
     Operator, PredicateFileSkip, ScanSources, TableStatistics, UnifiedScanArgs,
 };
@@ -21,7 +25,10 @@ use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::predicates::{
     aexpr_to_column_predicates, aexpr_to_skip_batch_predicate, null_count_dtype,
 };
-use polars_plan::plans::{AExpr, ExprIRDisplay, FileInfo, IR, IRFunctionExpr, MintermIter};
+use polars_plan::plans::{
+    AExpr, ExprIRDisplay, FileInfo, IR, IRFunctionExpr, MintermIter, OrderKeeping,
+    order_keeping_column,
+};
 use polars_plan::utils::aexpr_to_leaf_names_iter;
 use polars_utils::aliases::PlIndexMapHashable;
 use polars_utils::arena::{Arena, Node};
@@ -37,6 +44,7 @@ pub fn create_scan_predicate(
     expr_arena: &mut Arena<AExpr>,
     schema: &Arc<Schema>,
     hive_schema: Option<&Schema>,
+    file_path_col: Option<&str>,
     state: &mut ExpressionConversionState,
     create_skip_batch_predicate: bool,
     create_column_predicates: bool,
@@ -45,16 +53,24 @@ pub fn create_scan_predicate(
     // Every dynamic part gives a range hint to skip batches by.
     let mut predicate = predicate.clone();
     let mut filters_rows = true;
-    let runtime_ranges: Vec<RuntimeRangeHint> = MintermIter::new(predicate.node(), expr_arena)
-        .filter_map(|part| runtime_range_hint(part, expr_arena))
-        .collect();
+    let runtime_ranges = MintermIter::new(predicate.node(), expr_arena)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|part| runtime_range_hint(part, expr_arena, schema, state).transpose())
+        .collect::<PolarsResult<Vec<_>>>()?;
 
     let mut hive_predicate = None;
     let mut hive_predicate_is_full_predicate = false;
+    let mut hive_predicate_reads_file_path = false;
 
     'set_scan_predicate: {
-        let Some(hive_schema) = hive_schema else {
+        if hive_schema.is_none() && file_path_col.is_none() {
             break 'set_scan_predicate;
+        }
+
+        // Columns that are constant within a file: hive columns and the file path column.
+        let is_file_constant_col = |name: &str| {
+            hive_schema.is_some_and(|s| s.contains(name)) || file_path_col == Some(name)
         };
 
         let mut hive_predicate_parts = vec![];
@@ -62,8 +78,14 @@ pub fn create_scan_predicate(
 
         for predicate_part in MintermIter::new(predicate.node(), expr_arena) {
             if aexpr_to_leaf_names_iter(predicate_part, expr_arena)
-                .all(|name| hive_schema.contains(name))
+                .all(|name| is_file_constant_col(name))
             {
+                if let Some(file_path_col) = file_path_col
+                    && aexpr_to_leaf_names_iter(predicate_part, expr_arena)
+                        .any(|name| name == file_path_col)
+                {
+                    hive_predicate_reads_file_path = true;
+                }
                 hive_predicate_parts.push(predicate_part)
             } else {
                 non_hive_predicate_parts.push(predicate_part)
@@ -193,6 +215,7 @@ pub fn create_scan_predicate(
         runtime_ranges,
         hive_predicate,
         hive_predicate_is_full_predicate,
+        hive_predicate_reads_file_path,
     })
 }
 
@@ -210,6 +233,14 @@ fn create_staged_predicate(
             right,
         })
     });
+    let rest_columns = Arc::new(
+        rest.map(|rest| {
+            aexpr_to_leaf_names_iter(rest, expr_arena)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default(),
+    );
     if std::env::var("POLARS_OUTPUT_COLUMN_PREDS").as_deref() == Ok("1") {
         eprintln!("column_predicates: {{");
         for p in column_predicates.predicates.values() {
@@ -236,6 +267,7 @@ fn create_staged_predicate(
         }
     }
     Ok(StagedScanPredicate {
+        rest_columns,
         column_predicates: column_predicates
             .predicates
             .into_iter()
@@ -269,6 +301,7 @@ fn create_staged_predicate(
                     PhysicalColumnPredicate {
                         predicate,
                         specialized: p.specialized,
+                        fallible: p.fallible,
                         dynamic,
                     },
                 ))
@@ -287,24 +320,55 @@ fn create_staged_predicate(
     })
 }
 
-/// The range hint of a dynamic predicate over a scan column.
-fn runtime_range_hint(part: Node, expr_arena: &Arena<AExpr>) -> Option<RuntimeRangeHint> {
+/// The range hint of a dynamic predicate over a scan column, or over an order-keeping
+/// expression of one.
+fn runtime_range_hint(
+    part: Node,
+    expr_arena: &mut Arena<AExpr>,
+    schema: &Arc<Schema>,
+    state: &mut ExpressionConversionState,
+) -> PolarsResult<Option<RuntimeRangeHint>> {
     let AExpr::Function {
         input,
         function: IRFunctionExpr::DynamicPred { pred, .. },
         ..
     } = expr_arena.get(part)
     else {
-        return None;
+        return Ok(None);
     };
-    let AExpr::Column(column) = expr_arena.get(input[0].node()) else {
-        return None;
+    let input = input[0].node();
+    let source = Arc::new(pred.clone());
+    if let AExpr::Column(column) = expr_arena.get(input) {
+        return Ok(Some(RuntimeRangeHint {
+            column: column.clone(),
+            order_keeping_expr: None,
+            source,
+            constant: None,
+        }));
+    }
+    let Some(OrderKeeping { column, .. }) = order_keeping_column(input, expr_arena, schema) else {
+        return Ok(None);
     };
-    Some(RuntimeRangeHint {
-        column: column.clone(),
-        source: Arc::new(pred.clone()),
+    let expr = create_physical_expr(
+        &ExprIR::from_node(input, expr_arena),
+        expr_arena,
+        schema,
+        state,
+    )?;
+    Ok(Some(RuntimeRangeHint {
+        column,
+        order_keeping_expr: Some(Arc::new(OrderKeepingExpr(expr))),
+        source,
         constant: None,
-    })
+    }))
+}
+
+struct OrderKeepingExpr(Arc<dyn PhysicalExpr>);
+
+impl ColumnIoExpr for OrderKeepingExpr {
+    fn evaluate_io(&self, df: &DataFrame) -> PolarsResult<Column> {
+        self.0.evaluate(df, &Default::default())
+    }
 }
 
 #[derive(Default)]
@@ -313,11 +377,44 @@ pub struct InitializeScanPredicateResult {
     pub can_skip_scan_predicate: bool,
 }
 
+/// One row per source holding the file-constant columns: the hive columns, and the file path
+/// column if `file_path_col` is given. Without any such columns it has zero width, so that
+/// predicate parts without column leaves are still evaluated per file.
+fn file_constant_columns_df(
+    hive_parts: Option<&HivePartitionsDf>,
+    sources: &ScanSources,
+    file_path_col: Option<&str>,
+) -> PolarsResult<DataFrame> {
+    let mut df = match hive_parts {
+        Some(hp) => hp.df().clone(),
+        None => DataFrame::new(sources.len(), vec![])?,
+    };
+
+    if let Some(name) = file_path_col
+        && !df.schema().contains(name)
+    {
+        // Same values the multiscan materializes for the column.
+        let paths: StringChunked = StringChunked::from_iter_values(
+            name.into(),
+            sources
+                .iter()
+                .map(|source| source.to_include_path_name().to_owned()),
+        );
+        let column = paths.into_column();
+
+        df.with_column(column)?;
+    }
+
+    Ok(df)
+}
+
 /// # Returns
 /// (skip_files_mask, predicate)
 pub fn initialize_scan_predicate(
     predicate: Option<&ScanIOPredicate>,
     hive_parts: Option<&HivePartitionsDf>,
+    sources: &ScanSources,
+    file_path_col: Option<&str>,
     table_statistics: Option<&TableStatistics>,
     verbose: bool,
 ) -> PolarsResult<InitializeScanPredicateResult> {
@@ -328,10 +425,14 @@ pub fn initialize_scan_predicate(
     let mut hive_inclusion: Option<Bitmap> = None;
     let mut stats_exclusion: Option<Bitmap> = None;
 
-    // Hive partitioning pruning.
-    if let Some(hive_parts) = hive_parts
-        && let Some(hive_predicate) = &predicate.hive_predicate
-    {
+    // File-constant column pruning (hive columns and the file path column).
+    if let Some(hive_predicate) = &predicate.hive_predicate {
+        let file_df = file_constant_columns_df(
+            hive_parts,
+            sources,
+            file_path_col.filter(|_| predicate.hive_predicate_reads_file_path),
+        )?;
+
         if verbose {
             eprintln!(
                 "initialize_scan_predicate: Source filter mask initialization via hive partitions"
@@ -339,7 +440,7 @@ pub fn initialize_scan_predicate(
         }
 
         let hive_inclusion_bitmap = hive_predicate
-            .evaluate_io(hive_parts.df())?
+            .evaluate_io(&file_df)?
             .bool()?
             .rechunk()
             .into_owned()
@@ -348,10 +449,17 @@ pub fn initialize_scan_predicate(
             .unwrap()
             .true_and_valid();
 
-        let hive_len = hive_parts.df().height();
+        let hive_len = file_df.height();
         let mask_len = hive_inclusion_bitmap.len();
 
         if hive_len != mask_len {
+            // The row predicate is `true`, so the files must not be read unfiltered.
+            polars_ensure!(
+                !predicate.hive_predicate_is_full_predicate,
+                ComputeError:
+                "initialize_scan_predicate: filter mask length mismatch \
+                (mask: {mask_len}, hive: {hive_len}); this is a bug"
+            );
             polars_warn!(
                 "WARNING: \
             initialize_scan_predicate: \
@@ -394,10 +502,14 @@ pub fn initialize_scan_predicate(
             );
         }
 
-        let statistics = table_statistics.0.as_ref();
+        let statistics = super::table_statistics::fill_missing_statistics(
+            table_statistics.0.as_ref(),
+            &predicate.live_columns,
+            skip_batch_predicate.schema(),
+        )?;
         #[cfg(feature = "dtype-categorical")]
         let statistics = super::table_statistics::normalize_enum_statistics(
-            statistics,
+            &statistics,
             skip_batch_predicate.schema(),
         )?;
         let stats_exclusion_bitmap = skip_batch_predicate.evaluate_with_stat_df(&statistics)?;
@@ -500,6 +612,7 @@ pub fn apply_scan_predicate_to_scan_ir(
         expr_arena,
         &scan_ir_schema,
         hive_parts.as_ref().map(|hp| hp.df().schema().as_ref()),
+        unified_scan_args.include_file_paths.as_deref(),
         &mut ExpressionConversionState::new(true),
         true,  // create_skip_batch_predicate
         false, // create_column_predicates
@@ -513,6 +626,8 @@ pub fn apply_scan_predicate_to_scan_ir(
     } = initialize_scan_predicate(
         Some(&scan_predicate),
         hive_parts.as_ref(),
+        sources,
+        unified_scan_args.include_file_paths.as_deref(),
         unified_scan_args.table_statistics.as_ref(),
         verbose,
     )?;
@@ -594,6 +709,7 @@ where
         expand_paths: _,
         hidden_file_prefix: _,
         projection: _,
+        field_selection: _,
         column_mapping: _,
         default_values,
         row_index,
@@ -604,6 +720,7 @@ where
         include_file_paths: _,
         deletion_files,
         table_statistics,
+        hive_partitions: _,
         row_count,
         source_sizes: _,
         resolve_heavy_sources: _,
@@ -640,7 +757,7 @@ where
             let mut out = None;
 
             for (out_idx, source_idx) in selected_path_indices.clone().enumerate() {
-                if let Some(v) = deletions.get(&source_idx) {
+                if let Some(v) = deletions.by_source.get(&source_idx) {
                     out.get_or_insert_with(|| {
                         PlIndexMap::with_capacity(
                             selected_path_indices.size_hint().0.saturating_sub(out_idx),
@@ -650,7 +767,13 @@ where
                 }
             }
 
-            out.map(|x| DeletionFilesList::Iceberg(Arc::new(x)))
+            // Group indices stay valid: the groups are kept as they are.
+            out.map(|by_source| {
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source,
+                    equality_groups: deletions.equality_groups.clone(),
+                }))
+            })
         },
         // No-op - Delta takes scan paths at the execution stage.
         #[cfg(feature = "python")]
@@ -662,20 +785,17 @@ where
 
         assert!(selected_path_indices_idxsize.iter().all(|x| *x < df_height));
 
-        TableStatistics(Arc::new(unsafe {
-            x.0.take_slice_unchecked(&selected_path_indices_idxsize)
-        }))
+        TableStatistics(
+            Arc::new(unsafe { x.0.take_slice_unchecked(&selected_path_indices_idxsize) }),
+            x.1,
+        )
     });
 
     let original_sources_len = sources.len();
     *sources = sources.gather(selected_path_indices.clone()).unwrap();
-    stats.rows = stats
-        .rows
-        .map(|rows| {
-            rows.div_ceil(original_sources_len as u64)
-                .saturating_mul(sources.len() as u64)
-        })
-        .demote_default();
+    // The statistics of the dropped sources would otherwise count rows the predicate
+    // already removed.
+    stats.gather_sources(original_sources_len, selected_path_indices.clone());
 
     *hive_parts = hive_parts.as_ref().map(|hp| {
         let df = hp.df();
@@ -691,6 +811,7 @@ where
         DefaultFieldValues::Iceberg(v) => {
             let IcebergDefaultFieldValues {
                 identity_transformed_partition_fields,
+                identity_partition_present,
                 initial_defaults,
             } = v.as_ref();
 
@@ -725,12 +846,94 @@ where
                 );
             }
 
+            // Sources past the end of a mask become null (not present).
+            let new_identity_partition_present = identity_partition_present
+                .iter()
+                .map(|(k, present)| {
+                    let indices = gather_indices.entry(present.len()).or_insert_with(|| {
+                        selected_path_indices
+                            .clone()
+                            .map(|i| (i < present.len()).then(|| IdxSize::try_from(i).unwrap()))
+                            .collect::<IdxCa>()
+                    });
+                    (*k, unsafe { present.take_unchecked(indices) })
+                })
+                .collect();
+
             DefaultFieldValues::Iceberg(Arc::new(IcebergDefaultFieldValues {
                 identity_transformed_partition_fields: PlIndexMapHashable(
                     new_identity_transformed_partition_fields,
                 ),
+                identity_partition_present: PlIndexMapHashable(new_identity_partition_present),
                 initial_defaults: initial_defaults.clone(),
             }))
         },
     });
+}
+
+#[cfg(all(test, feature = "parquet"))]
+mod tests {
+    use polars_buffer::Buffer;
+    use polars_core::prelude::{DataType, Field};
+    use polars_io::prelude::ParquetOptions;
+    use polars_plan::dsl::{FileScanIR, MetadataPerSource};
+    use polars_plan::plans::{RowGroupStats, ScanColumnStats, ScanStats, ValueWidth};
+    use polars_utils::pl_path::PlRefPath;
+
+    use super::*;
+
+    /// Dropping the first of two sources drops the statistics of its row group, and those
+    /// of the second source become those of source 0.
+    #[test]
+    fn filter_scan_ir_gathers_row_groups() {
+        let row_group = |source, rows| RowGroupStats {
+            source,
+            rows,
+            null_count: Some(0),
+            distinct_count: None,
+            value_width: ValueWidth::Fixed(8),
+            uncompressed_size: 8 * rows,
+            dictionary_page_size: None,
+            dictionary_fallback: None,
+            unencoded_byte_array_size: None,
+            bounds: None,
+        };
+        let x = ScanColumnStats {
+            sampled_row_groups: Some([row_group(0, 10), row_group(1, 30)].into()),
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::from_iter([Field::new("x".into(), DataType::Int64)]));
+        let paths = ["a.parquet", "b.parquet"].map(PlRefPath::new);
+        let mut ir = IR::Scan {
+            sources: ScanSources::Paths(Buffer::from_owner(paths.to_vec())),
+            file_info: FileInfo::new(
+                schema,
+                None,
+                ScanStats::exact_rows(40).with_columns([("x".into(), x)].into_iter().collect()),
+            ),
+            hive_parts: None,
+            predicate: None,
+            predicate_file_skip_applied: None,
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Parquet {
+                options: ParquetOptions::default(),
+                metadata_per_source: MetadataPerSource::Unresolved,
+                bytes_per_source: None,
+            }),
+            unified_scan_args: Box::default(),
+            maintain_order: true,
+        };
+
+        filter_scan_ir(&mut ir, [1].into_iter(), false);
+        let IR::Scan { file_info, .. } = &ir else {
+            unreachable!()
+        };
+        let row_groups = file_info
+            .stats
+            .column("x")
+            .unwrap()
+            .sampled_row_groups
+            .as_deref();
+        assert_eq!(row_groups.unwrap(), [row_group(0, 30)]);
+    }
 }

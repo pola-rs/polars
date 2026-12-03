@@ -24,6 +24,7 @@ polars-core = { workspace = true, features = ["lazy", "zip_with", "random", "tem
 polars-defs = { workspace = true }
 polars-io = { workspace = true, features = ["lazy"] }
 polars-json = { workspace = true, optional = true }
+polars-ooc = { workspace = true }
 polars-ops = { workspace = true, features = ["chunked_ids"] }
 polars-plan = { workspace = true }
 polars-row = { workspace = true }
@@ -118,7 +119,7 @@ replace = ["polars-plan/replace", "polars-ops/replace"]
 reinterpret = ["polars-plan/reinterpret", "polars-ops/reinterpret"]
 row_hash = ["polars-plan/row_hash", "polars-ops/hash"]
 arg_where = ["polars-plan/arg_where"]
-index_of = ["polars-plan/index_of", "polars-ops/index_of"]
+index_of = ["polars-plan/index_of", "polars-ops/index_of", "polars-ops/search_sorted"]
 search_sorted = ["polars-plan/search_sorted", "polars-ops/search_sorted"]
 trigonometry = ["polars-plan/trigonometry"]
 sign = ["polars-plan/sign"]

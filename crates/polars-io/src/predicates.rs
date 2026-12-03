@@ -24,6 +24,16 @@ pub enum SpecializedColumnPredicate {
     StartsWith(Box<[u8]>),
     EndsWith(Box<[u8]>),
     RegexMatch(Arc<regex::bytes::Regex>),
+    /// A Categorical or Enum column equal to one of these strings.
+    CategoricalEqualOneOf(Box<[PlSmallStr]>),
+}
+
+/// The strings that an `==` or `is_in` predicate on a Categorical or Enum column matches.
+#[cfg(feature = "parquet")]
+#[derive(Clone)]
+enum DictionaryNeedles {
+    One(Box<str>),
+    Many(polars_utils::aliases::PlHashSet<Box<str>>),
 }
 
 #[derive(Clone)]
@@ -33,6 +43,12 @@ pub struct ColumnPredicateExpr {
     source_arrow_dtype: ArrowDataType,
     #[cfg(feature = "parquet")]
     specialized: Option<SpecializedParquetColumnExpr>,
+    /// Lets dictionary values be compared as strings, without adding them to the categories.
+    #[cfg(feature = "parquet")]
+    dictionary_needles: Option<DictionaryNeedles>,
+    /// Whether `expr` can raise on some value, e.g. a strict cast.
+    #[cfg(feature = "parquet")]
+    fallible: bool,
     expr: Arc<dyn PhysicalIoExpr>,
 }
 
@@ -43,15 +59,50 @@ impl ColumnPredicateExpr {
         source_arrow_dtype: ArrowDataType,
         expr: Arc<dyn PhysicalIoExpr>,
         specialized: Option<SpecializedColumnPredicate>,
+        fallible: bool,
     ) -> Self {
         use SpecializedColumnPredicate as S;
         #[cfg(feature = "parquet")]
         use SpecializedParquetColumnExpr as P;
+        #[cfg(feature = "parquet")]
+        let dictionary_needles = if matches!(source_arrow_dtype, ArrowDataType::Dictionary(..))
+            && (dtype.is_categorical() || dtype.is_enum())
+        {
+            let needles: Option<Vec<&str>> = match &specialized {
+                Some(S::Equal(scalar)) => scalar.value().get_str().map(|s| vec![s]),
+                Some(S::EqualOneOf(scalars)) => Some(
+                    scalars
+                        .iter()
+                        .filter_map(|scalar| scalar.value().get_str())
+                        .collect(),
+                ),
+                Some(S::CategoricalEqualOneOf(strings)) => {
+                    Some(strings.iter().map(|s| s.as_str()).collect())
+                },
+                _ => None,
+            };
+            needles.map(|mut needles| {
+                // Values that are not in an Enum are read as null.
+                #[cfg(feature = "dtype-categorical")]
+                if let DataType::Enum(_, mapping) = &dtype {
+                    needles.retain(|s| mapping.get_cat(s).is_some());
+                }
+                match needles.as_slice() {
+                    [needle] => DictionaryNeedles::One((*needle).into()),
+                    _ => DictionaryNeedles::Many(needles.into_iter().map(Box::from).collect()),
+                }
+            })
+        } else {
+            None
+        };
         // A specialized predicate compares its scalars with the values as the file
-        // stores them, which polars scales for some Arrow types.
+        // stores them, which polars scales for some Arrow types. Dictionary values can
+        // also differ from the column, e.g. an Enum turns unknown values into nulls.
         #[cfg(feature = "parquet")]
         let specialized = specialized.and_then(|s| {
-            if DataType::arrow_value_scale(&source_arrow_dtype) != 1 {
+            if DataType::arrow_value_scale(&source_arrow_dtype) != 1
+                || matches!(source_arrow_dtype, ArrowDataType::Dictionary(..))
+            {
                 return None;
             }
             Some(match s {
@@ -69,40 +120,73 @@ impl ColumnPredicateExpr {
                 S::StartsWith(s) => P::StartsWith(s),
                 S::EndsWith(s) => P::EndsWith(s),
                 S::RegexMatch(s) => P::RegexMatch(s),
+                S::CategoricalEqualOneOf(_) => return None,
             })
         });
 
-        Self {
+        #[allow(unused_mut)]
+        let mut out = Self {
             column_name,
             dtype,
             source_arrow_dtype,
             #[cfg(feature = "parquet")]
             specialized,
+            #[cfg(feature = "parquet")]
+            dictionary_needles,
+            #[cfg(feature = "parquet")]
+            fallible,
             expr,
+        };
+        // Values that are not in an Enum are read as null, which this predicate can keep.
+        #[cfg(feature = "parquet")]
+        if out.dictionary_needles.is_some()
+            && out.dtype.is_enum()
+            && out.evaluate_null().unwrap_or(true)
+        {
+            out.dictionary_needles = None;
         }
+        out
     }
 }
 
 #[cfg(feature = "parquet")]
 impl ParquetColumnExpr for ColumnPredicateExpr {
-    fn evaluate_mut(&self, values: &dyn Array, bm: &mut BitmapBuilder) {
+    fn try_evaluate_mut(&self, values: &dyn Array, bm: &mut BitmapBuilder) -> PolarsResult<()> {
         // We should never evaluate nulls with this.
         assert!(values.validity().is_none_or(|v| v.set_bits() == 0));
 
-        // @TODO: Probably these unwraps should be removed.
+        if let Some(needles) = &self.dictionary_needles
+            && let Some(values) = values
+                .as_any()
+                .downcast_ref::<polars_arrow::array::Utf8ViewArray>()
+        {
+            bm.reserve(values.len());
+            match needles {
+                DictionaryNeedles::One(needle) => {
+                    for value in values.values_iter() {
+                        bm.push(value == needle.as_ref());
+                    }
+                },
+                DictionaryNeedles::Many(needles) => {
+                    for value in values.values_iter() {
+                        bm.push(needles.contains(value));
+                    }
+                },
+            }
+            return Ok(());
+        }
+
         let series = predicate_values_to_series(
             self.column_name.clone(),
             values,
             &self.dtype,
             &self.source_arrow_dtype,
-        )
-        .unwrap();
+        )?;
         let column = series.into_column();
         let df = unsafe { DataFrame::new_unchecked(values.len(), vec![column]) };
 
-        // @TODO: Probably these unwraps should be removed.
-        let true_mask = self.expr.evaluate_io(&df).unwrap();
-        let true_mask = true_mask.bool().unwrap();
+        let true_mask = self.expr.evaluate_io(&df)?;
+        let true_mask = true_mask.bool()?;
 
         bm.reserve(true_mask.len());
         for chunk in true_mask.downcast_iter() {
@@ -111,16 +195,27 @@ impl ParquetColumnExpr for ColumnPredicateExpr {
                 Some(v) => bm.extend_from_bitmap(&(chunk.values() & v)),
             }
         }
+        Ok(())
     }
-    fn evaluate_null(&self) -> bool {
+    fn evaluate_null(&self) -> PolarsResult<bool> {
         let column = Column::full_null(self.column_name.clone(), 1, &self.dtype);
         let df = unsafe { DataFrame::new_unchecked(1, vec![column]) };
 
-        // @TODO: Probably these unwraps should be removed.
-        let true_mask = self.expr.evaluate_io(&df).unwrap();
-        let true_mask = true_mask.bool().unwrap();
+        let true_mask = self.expr.evaluate_io(&df)?;
+        let true_mask = true_mask.bool()?;
 
-        true_mask.get(0).unwrap_or(false)
+        Ok(true_mask.get(0).unwrap_or(false))
+    }
+
+    fn can_evaluate_null_slots(&self) -> bool {
+        // A placeholder under a null row is no value of the column, e.g. an empty string, so a
+        // predicate that can raise could raise on it.
+        if self.fallible {
+            return false;
+        }
+        // Evaluating dictionary values adds them to the categories.
+        self.dictionary_needles.is_some()
+            || !matches!(self.source_arrow_dtype, ArrowDataType::Dictionary(..))
     }
 
     fn as_specialized(&self) -> Option<&SpecializedParquetColumnExpr> {
@@ -144,6 +239,27 @@ fn predicate_values_to_series(
             polars_compute::cast::CastOptionsImpl::default(),
         )?;
         Series::try_from((name, values))
+    } else if matches!(source_arrow_dtype, ArrowDataType::Dictionary(..)) {
+        // Dictionary columns are evaluated on their string values. Don't insert any of them
+        // if they don't all fit, as the dictionary can hold values no row uses.
+        #[cfg(feature = "dtype-categorical")]
+        if let DataType::Categorical(_, mapping) = dtype
+            && mapping.num_cats_upper_bound() + values.len() > mapping.max_categories()
+        {
+            let values = values
+                .as_any()
+                .downcast_ref::<polars_arrow::array::Utf8ViewArray>()
+                .unwrap();
+            let new_values: polars_utils::aliases::PlHashSet<&str> = values
+                .values_iter()
+                .filter(|v| mapping.get_cat(v).is_none())
+                .collect();
+            polars_ensure!(
+                mapping.num_cats_upper_bound() + new_values.len() <= mapping.max_categories(),
+                ComputeError: "dictionary values do not fit in the categories"
+            );
+        }
+        Series::from_chunk_and_dtype(name, values.to_boxed(), &DataType::String)?.cast(dtype)
     } else {
         Series::from_chunk_and_dtype(name, values.to_boxed(), dtype)
     }
@@ -243,7 +359,7 @@ pub trait SkipBatchPredicate: Send + Sync {
                 None => (
                     Scalar::null(dtype.clone()),
                     Scalar::null(dtype.clone()),
-                    Scalar::null(IDX_DTYPE),
+                    Scalar::null(null_count_dtype(dtype)),
                 ),
                 Some(stat) => (
                     Scalar::new(dtype.clone(), stat.min),
@@ -270,12 +386,29 @@ pub trait SkipBatchPredicate: Send + Sync {
     fn evaluate_with_stat_df(&self, df: &DataFrame) -> PolarsResult<Bitmap>;
 }
 
+/// Dtype of a column's `<col>_nc` statistic: per field for structs (see
+/// `polars_plan::plans::predicates::null_count_dtype`).
+fn null_count_dtype(dtype: &DataType) -> DataType {
+    match dtype {
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Field::new(f.name().clone(), null_count_dtype(f.dtype())))
+                .collect(),
+        ),
+        _ => IDX_DTYPE,
+    }
+}
+
 /// The conjuncts of a row predicate that read one column, conjoined.
 #[derive(Clone)]
 pub struct ColumnPredicate {
     /// The static conjuncts, conjoined. `None` when the column only has dynamic ones.
     pub predicate: Option<Arc<dyn PhysicalIoExpr>>,
     pub specialized: Option<SpecializedColumnPredicate>,
+    /// Whether `predicate` can raise on some value, e.g. a strict cast.
+    pub fallible: bool,
     /// The conjuncts a producer sets at run time, each on its own.
     pub dynamic: Vec<DynamicColumnPredicate>,
 }
@@ -355,6 +488,10 @@ pub struct StagedScanIOPredicate {
     pub column_predicates: Arc<PlIndexMap<PlSmallStr, ColumnPredicate>>,
     /// The conjuncts that read no or several columns, conjoined.
     pub rest: Option<Arc<dyn PhysicalIoExpr>>,
+    /// Input columns used by `rest`. Per-file constants can remain in this set
+    /// if they were already present. Newly moved conjuncts get their columns
+    /// from the constant-column wrapper.
+    pub rest_columns: Arc<PlHashSet<PlSmallStr>>,
 }
 
 impl StagedScanIOPredicate {
@@ -373,6 +510,7 @@ impl StagedScanIOPredicate {
         }
         Self {
             column_predicates: Arc::new(column_predicates),
+            rest_columns: self.rest_columns.clone(),
             rest: rest.map(|rest| {
                 Arc::new(PhysicalExprWithConstCols {
                     constants: constants.to_vec(),
@@ -383,8 +521,8 @@ impl StagedScanIOPredicate {
     }
 }
 
-/// What a producer has published for a column, read once per file: a reader
-/// skips the batches whose statistics fall outside the range.
+/// What a producer has published for a column: a reader skips the batches whose
+/// statistics fall outside the range. It can change while a file is read.
 #[derive(Clone, Debug)]
 pub enum RuntimeRange {
     /// Not published yet. Every batch is kept; a later file may see a range.
@@ -393,13 +531,32 @@ pub enum RuntimeRange {
     Disabled,
     /// No value can match. Every batch is skipped.
     Empty,
-    /// Only values in `lo..=hi` can match.
-    Range { lo: Scalar, hi: Scalar },
+    /// Only values in `lo..=hi` can match, a missing bound does not limit that
+    /// side. Nulls match when `nulls_match`.
+    Range {
+        lo: Option<Scalar>,
+        hi: Option<Scalar>,
+        nulls_match: bool,
+    },
+}
+
+/// The order in which a reader best reads batches for a predicate that keeps
+/// fewer values as its producer sees more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOrder {
+    /// The batches with the lowest minimum first.
+    LowFirst,
+    /// The batches with the highest maximum first.
+    HighFirst,
 }
 
 /// A reader's view of a predicate that a producer sets at run time.
 pub trait DynamicPredicateSource: Send + Sync {
     fn runtime_range(&self) -> RuntimeRange;
+
+    fn read_order(&self) -> Option<ReadOrder> {
+        None
+    }
 
     /// Whether the producer has published a predicate that rejects rows.
     fn filters_rows(&self) -> bool;
@@ -410,14 +567,22 @@ pub trait DynamicPredicateSource: Send + Sync {
     fn can_bypass(&self) -> bool;
 }
 
+/// An expression a reader evaluates to a column, rather than to a predicate mask.
+pub trait ColumnIoExpr: Send + Sync {
+    fn evaluate_io(&self, df: &DataFrame) -> PolarsResult<Column>;
+}
+
 /// A column whose batches a reader may skip by a [`RuntimeRange`]. It is never
 /// evaluated per row.
 #[derive(Clone)]
 pub struct RuntimeRangeHint {
     pub column: PlSmallStr,
+    /// An order-keeping expression of `column` that the range is on. The range is on
+    /// the column itself when `None`.
+    pub order_keeping_expr: Option<Arc<dyn ColumnIoExpr>>,
     pub source: Arc<dyn DynamicPredicateSource>,
-    /// The column's value in this file when it is not stored in the file, such as
-    /// a hive column or a missing column with a default.
+    /// The value the range is compared with in this file when the column is not
+    /// stored in the file, such as a hive column or a missing column with a default.
     pub constant: Option<Scalar>,
 }
 
@@ -438,14 +603,23 @@ impl RuntimeRangeHint {
         match range {
             RuntimeRange::Pending | RuntimeRange::Disabled => None,
             RuntimeRange::Empty => Some(false),
-            RuntimeRange::Range { lo, hi } => {
+            RuntimeRange::Range {
+                lo,
+                hi,
+                nulls_match,
+            } => {
                 if value.is_null() {
-                    return Some(false);
+                    return Some(*nulls_match);
                 }
-                let lo = cast_bound(lo, value.dtype())?;
-                let hi = cast_bound(hi, value.dtype())?;
-                let value = value.value();
-                Some(value >= lo.value() && value <= hi.value())
+                let above_lo = match lo {
+                    Some(lo) => value.value() >= cast_bound(lo, value.dtype())?.value(),
+                    None => true,
+                };
+                let below_hi = match hi {
+                    Some(hi) => value.value() <= cast_bound(hi, value.dtype())?.value(),
+                    None => true,
+                };
+                Some(above_lo && below_hi)
             },
         }
     }
@@ -453,8 +627,19 @@ impl RuntimeRangeHint {
     /// Bind the hints of column `name` to its constant value in a file.
     pub fn set_constant(hints: &mut [Self], name: &str, value: &Scalar) {
         for hint in hints.iter_mut().filter(|h| h.column == name) {
-            hint.constant = Some(value.clone());
+            hint.constant = match &hint.order_keeping_expr {
+                None => Some(value.clone()),
+                Some(expr) => hint.apply_order_keeping_expr(expr.as_ref(), value),
+            };
         }
+    }
+
+    fn apply_order_keeping_expr(&self, expr: &dyn ColumnIoExpr, value: &Scalar) -> Option<Scalar> {
+        let column = Column::new_scalar(self.column.clone(), value.clone(), 1);
+        let df = DataFrame::new(1, vec![column]).ok()?;
+        let out = expr.evaluate_io(&df).ok()?;
+        let value = out.get(0).ok()?.into_static();
+        Some(Scalar::new(out.dtype().clone(), value))
     }
 }
 
@@ -478,10 +663,15 @@ pub struct ScanIOPredicate {
     /// Columns whose batches are skipped by a range published at run time.
     pub runtime_ranges: Vec<RuntimeRangeHint>,
 
-    /// Predicate parts only referring to hive columns.
+    /// Predicate parts only referring to file-constant columns (hive columns and the file path
+    /// column). It settles whole files.
     pub hive_predicate: Option<Arc<dyn PhysicalIoExpr>>,
 
+    /// Every part of the predicate is in `hive_predicate`.
     pub hive_predicate_is_full_predicate: bool,
+
+    /// `hive_predicate` reads the file path column.
+    pub hive_predicate_reads_file_path: bool,
 }
 
 impl ScanIOPredicate {
@@ -510,13 +700,15 @@ impl ScanIOPredicate {
             for (c, v) in constant_columns.iter() {
                 sbp_constant_columns.push((format_pl_smallstr!("{c}_min"), v.clone()));
                 sbp_constant_columns.push((format_pl_smallstr!("{c}_max"), v.clone()));
-                let nc = if v.is_null() {
+                let nc_dtype = null_count_dtype(v.dtype());
+                // Struct null counts are per field, and unknown here.
+                let nc = if v.is_null() || nc_dtype != IDX_DTYPE {
                     AnyValue::Null
                 } else {
                     (0 as IdxSize).into()
                 };
                 sbp_constant_columns
-                    .push((format_pl_smallstr!("{c}_nc"), Scalar::new(IDX_DTYPE, nc)));
+                    .push((format_pl_smallstr!("{c}_nc"), Scalar::new(nc_dtype, nc)));
             }
             self.skip_batch_predicate = Some(Arc::new(PhysicalExprWithConstCols {
                 constants: sbp_constant_columns,

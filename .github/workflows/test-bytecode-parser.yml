@@ -2,6 +2,11 @@ name: Test Bytecode Parser
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - py-polars/**
       - .github/workflows/test-bytecode-parser.yml
@@ -12,12 +17,13 @@ concurrency:
 
 jobs:
   ubuntu:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         # Only the versions that are not already run as part of the regular test suite
-        python-version: ['3.10', '3.11']
+        python-version: ['3.11']
 
     steps:
       - uses: actions/checkout@v7

@@ -3,37 +3,44 @@ use std::sync::{Arc, Mutex};
 use futures::future::Either;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
+use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_async::executor;
-use polars_core::frame::DataFrame;
 use polars_core::prelude::DataType;
 use polars_core::runtime::ASYNC;
 use polars_error::{PolarsResult, polars_ensure};
 use polars_io::predicates::{ColumnPredicateExpr, SpecializedColumnPredicate};
 use polars_io::prelude::ParallelStrategy;
 use polars_parquet::read::PredicateFilter;
+use polars_parquet::read::expr::{ParquetColumnExpr, ParquetScalar, SpecializedParquetColumnExpr};
 use polars_utils::IdxSize;
 use tokio::sync::Semaphore;
 
-use super::row_group_data_fetch::{ReadStats, RowGroupDataFetcher};
-use super::row_group_decode::{DynamicConjunct, PredicateColumn, RowGroupDecoder, Source};
+use super::row_group_data_fetch::{ReadStats, RowGroupDataFetcher, row_groups_to_read};
+use super::row_group_decode::{
+    DynamicConjunct, PredicateColumn, RowGroupDecoder, Source, projected_field_at_output_index,
+};
 use super::{AsyncTaskData, ParquetReadImpl};
 use crate::morsel::{Morsel, SourceToken, get_ideal_morsel_size};
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::parquet::projection::ArrowFieldProjection;
-use crate::nodes::io_sources::parquet::statistics::calculate_row_group_pred_pushdown_skip_mask;
+use crate::nodes::io_sources::parquet::statistics::{
+    RuntimeRangeSkipper, calculate_row_group_pred_pushdown_skip_mask,
+};
+use crate::nodes::io_sources::shared::morsels::split_to_morsels;
+use crate::nodes::io_sources::shared::pipeline_budget::WindowGrowth;
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext::{self, AbortOnDropHandle};
 
 /// Whether the decoder may evaluate a predicate on this column as it decodes the values.
 fn filter_while_decoding(projection: &ArrowFieldProjection) -> bool {
     use ArrowDataType as A;
-    let ArrowFieldProjection::Plain(arrow_field) = projection else {
+    let ArrowFieldProjection::Plain(arrow_field, None) = projection else {
         return false;
     };
     match arrow_field.dtype() {
-        A::Dictionary(..)
-        | A::Decimal(..)
+        A::Dictionary(..) => true,
+        A::Decimal(..)
         | A::Decimal32(..)
         | A::Decimal64(..)
         | A::Decimal256(..)
@@ -71,7 +78,20 @@ impl ParquetReadImpl {
         let predicate = self.predicate.clone();
         let memory_prefetch_func = self.memory_prefetch_func;
 
-        let row_group_decoder = self.init_row_group_decoder();
+        let runtime_range_skipper = predicate
+            .as_ref()
+            .filter(|_| use_statistics)
+            .and_then(|p| {
+                RuntimeRangeSkipper::new(
+                    &p.runtime_ranges,
+                    &self.metadata,
+                    &projected_arrow_fields,
+                    verbose,
+                )
+            })
+            .map(Arc::new);
+
+        let row_group_decoder = self.init_row_group_decoder(runtime_range_skipper.clone());
         let row_group_decoder = Arc::new(row_group_decoder);
 
         let ideal_morsel_size = get_ideal_morsel_size();
@@ -97,9 +117,8 @@ impl ParquetReadImpl {
         // Three concurrency limits bound the pipeline:
         // (a) rg_prefetch_kbytes_semaphore: bounds possibly compressed projected bytes
         //     in the pipeline. Primary memory bound, but does not account for decompression.
-        // (b) rg_prefetch_semaphore: bounds row group count in the pipeline. Secondary
-        //     bound, only binding for degenerate cases (many tiny row groups where
-        //     (a) is not exhausted).
+        // (b) rg_prefetch_semaphore: bounds row group count in the pipeline. Binds before (a)
+        //     for row groups smaller than the kbytes limit divided by the count limit.
         // (c) prefetch channel depth: sized >= (b) so it is never the binding constraint.
         //     The channel is a handoff queue between the prefetch and decode tasks, not
         //     a concurrency gate.
@@ -116,6 +135,7 @@ impl ParquetReadImpl {
         let row_index = self.row_index.clone();
 
         let pipeline_budget = self.pipeline_budget.clone();
+        let decoder = row_group_decoder.clone();
 
         let rg_prefetch_prev_all_spawned = Option::take(&mut self.rg_prefetch_prev_all_spawned);
         let rg_prefetch_current_all_spawned =
@@ -178,6 +198,7 @@ impl ParquetReadImpl {
                 }
             }
 
+            let has_row_index = row_index.is_some();
             let row_group_mask = calculate_row_group_pred_pushdown_skip_mask(
                 row_group_slice.clone(),
                 use_statistics,
@@ -187,21 +208,39 @@ impl ParquetReadImpl {
                 row_index,
                 verbose,
                 task_metrics.as_deref(),
+                runtime_range_skipper.as_deref(),
             )
             .await?;
 
+            let mut row_groups = row_groups_to_read(
+                &metadata,
+                row_group_slice,
+                row_group_mask.as_ref(),
+                row_offset,
+                slice_range,
+            );
+            // Rows can come out in any order, so read first the row groups that tighten
+            // the runtime ranges the most.
+            if !maintain_order
+                && !has_row_index
+                && normalized_pre_slice.is_none()
+                && let Some(skipper) = &runtime_range_skipper
+            {
+                skipper.sort_by_read_order(row_groups.make_contiguous(), |rg| rg.idx);
+            }
+
+            let inflight_budget = byte_source.window_inflight_budget();
+            let window_growth = WindowGrowth::for_source(&byte_source, inflight_budget.as_deref());
             let defer_cached_reads = polars_config::config().file_defer_cached_reads();
             let mut row_group_data_fetcher = RowGroupDataFetcher {
                 projection: projected_arrow_fields.clone(),
                 is_full_projection,
                 predicate,
-                slice_range,
                 memory_prefetch_func,
                 metadata,
                 byte_source,
-                row_group_slice,
-                row_group_mask,
-                row_offset,
+                row_groups,
+                runtime_range_skipper,
                 read_stats: Arc::new(ReadStats::new(verbose, defer_cached_reads)),
             };
 
@@ -213,14 +252,16 @@ impl ParquetReadImpl {
                 let fetch_length = usize::try_from(fetch_length)
                     .expect("ParquetReadImpl: fetch_length too large for usize: {fetch_length}");
 
-                let permit = pipeline_budget.acquire(fetch_length).await;
+                let decode_tasks = decoder.decode_tasks(
+                    row_group_data_fetcher.peek_next_num_rows(),
+                    row_group_data_fetcher.peek_next_sliced(),
+                );
+                let permit = pipeline_budget
+                    .acquire(fetch_length, window_growth, decode_tasks)
+                    .await;
 
                 // Budget reserved, spawn request
-                let Some(prefetch) = row_group_data_fetcher.next().await else {
-                    // Mask skipped all remaining row groups between peek and next — release permits
-                    drop(permit);
-                    break;
-                };
+                let prefetch = row_group_data_fetcher.next().await.unwrap();
 
                 if prefetch_send.send((prefetch?, permit)).await.is_err() {
                     break;
@@ -421,7 +462,10 @@ impl ParquetReadImpl {
     /// This must be called AFTER the following have been initialized:
     /// * `self.projected_arrow_fields`
     /// * `self.physical_predicate`
-    pub(super) fn init_row_group_decoder(&mut self) -> RowGroupDecoder {
+    pub(super) fn init_row_group_decoder(
+        &mut self,
+        runtime_range_skipper: Option<Arc<RuntimeRangeSkipper>>,
+    ) -> RowGroupDecoder {
         let projected_arrow_fields = self.projected_arrow_fields.clone();
         let row_index = self.row_index.clone();
         let target_values_per_thread = self.config.target_values_per_thread;
@@ -458,9 +502,57 @@ impl ParquetReadImpl {
             Default::default()
         };
 
+        let staged = predicate.as_ref().and_then(|p| p.staged.as_ref());
+        let rest_predicate = match staged {
+            Some(staged) if use_prefiltered => staged.rest.clone(),
+            _ => predicate.as_ref().map(|p| p.predicate.clone()),
+        };
+
+        // Only the decoder that evaluates the predicate may drop columns.
+        let dropped_fields: Option<Bitmap> = (filters_rows
+            && !self.drop_columns_after_predicate.is_empty())
+        .then(|| {
+            projected_arrow_fields
+                .iter()
+                .map(|f| self.drop_columns_after_predicate.contains(f.output_name()))
+                .collect()
+        })
+        .filter(|fields: &Bitmap| fields.set_bits() > 0);
+
+        let output_keep_mask = dropped_fields.as_ref().map(|dropped| {
+            row_index
+                .iter()
+                .map(|_| true)
+                .chain((0..projected_arrow_fields.len()).map(|i| {
+                    let field = projected_field_at_output_index(
+                        i,
+                        &predicate_field_indices,
+                        &non_predicate_field_indices,
+                    );
+                    !dropped.get_bit(field)
+                }))
+                .collect()
+        });
+
+        let early_dropped_fields = dropped_fields
+            .as_ref()
+            .filter(|_| use_prefiltered)
+            .and_then(|dropped| {
+                if rest_predicate.is_none() {
+                    return Some(dropped.clone());
+                }
+                let rest_columns = &staged?.rest_columns;
+                Some(
+                    projected_arrow_fields
+                        .iter()
+                        .zip(dropped.iter())
+                        .map(|(f, dropped)| dropped && !rest_columns.contains(f.output_name()))
+                        .collect::<Bitmap>(),
+                )
+            });
+
         // The predicate columns, each with its decode filter when the decoder may evaluate
         // the predicate on the values as it decodes them.
-        let staged = predicate.as_ref().and_then(|p| p.staged.as_ref());
         let predicate_columns: Arc<[PredicateColumn]> = match staged {
             Some(staged) if use_prefiltered => staged
                 .column_predicates
@@ -494,15 +586,31 @@ impl ParquetReadImpl {
                         .predicate
                         .as_ref()
                         .filter(|_| filter_while_decoding(projection))
-                        .map(|predicate| PredicateFilter {
-                            predicate: Arc::new(ColumnPredicateExpr::new(
+                        .map(|predicate| {
+                            let expr = ColumnPredicateExpr::new(
                                 name.clone(),
                                 DataType::from_arrow_field(arrow_field),
                                 arrow_field.dtype.clone(),
                                 predicate.clone(),
                                 p.specialized.clone(),
-                            )),
-                            include_values: constant.is_none(),
+                                p.fallible,
+                            );
+                            // Flat integer decoders can produce the null mask from page validity.
+                            let mask_only = matches!(
+                                arrow_field.dtype(),
+                                ArrowDataType::Int32 | ArrowDataType::Int64
+                            ) && p.dynamic.is_empty()
+                                && early_dropped_fields
+                                    .as_ref()
+                                    .is_some_and(|fields| fields.get_bit(field_idx))
+                                && matches!(
+                                    expr.as_specialized(),
+                                    Some(SpecializedParquetColumnExpr::Equal(ParquetScalar::Null))
+                                );
+                            PredicateFilter {
+                                predicate: Arc::new(expr),
+                                include_values: constant.is_none() && !mask_only,
+                            }
                         });
                     PredicateColumn {
                         source: Source::Field(field_idx),
@@ -514,10 +622,6 @@ impl ParquetReadImpl {
                 })
                 .collect(),
             _ => Default::default(),
-        };
-        let rest_predicate = match staged {
-            Some(staged) if use_prefiltered => staged.rest.clone(),
-            _ => predicate.as_ref().map(|p| p.predicate.clone()),
         };
         let rest_field_indices: Arc<[usize]> = predicate_field_indices
             .iter()
@@ -565,7 +669,11 @@ impl ParquetReadImpl {
             rest_field_indices,
             passes: Mutex::new(Arc::new(passes)),
             non_predicate_field_indices,
+            dropped_fields,
+            output_keep_mask,
+            early_dropped_fields,
             target_values_per_thread,
+            runtime_range_skipper,
         }
     }
 }
@@ -589,31 +697,7 @@ fn filtered_range(exclude: &[usize], len: usize) -> impl Iterator<Item = usize> 
     })
 }
 
-pub(crate) fn split_to_morsels(
-    df: &DataFrame,
-    ideal_morsel_size: usize,
-    last_morsel: bool,
-    last_morsel_pipelines: usize,
-) -> impl Iterator<Item = DataFrame> + '_ {
-    let mut n_morsels = if df.height() > 3 * ideal_morsel_size / 2 {
-        // num_rows > (1.5 * ideal_morsel_size)
-        (df.height() / ideal_morsel_size).max(2)
-    } else {
-        1
-    };
-
-    if last_morsel {
-        n_morsels = n_morsels.max(last_morsel_pipelines);
-    }
-
-    let rows_per_morsel = df.height().div_ceil(n_morsels).max(1);
-
-    (0..i64::try_from(df.height()).unwrap())
-        .step_by(rows_per_morsel)
-        .map(move |offset| df.slice(offset, rows_per_morsel))
-        .filter(|df| df.height() > 0)
-}
-
+#[cfg(test)]
 mod tests {
 
     #[test]

@@ -26,13 +26,8 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
 import polars.datatypes.classes as pldt
 
 if TYPE_CHECKING:
-    import sys
     from collections.abc import Callable, Iterable, Iterator, Sequence
-
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
+    from typing import Self
 
     from polars import Series
     from polars._typing import (
@@ -435,7 +430,7 @@ class Float16(FloatType):
     .. warning::
         Regular computing platforms do not natively support `Float16` operations,
         and compute operations on `Float16` will be significantly slower as a result
-        than operation on :class:`Float32` or :class:`Float64`.
+        than operations on :class:`Float32` or :class:`Float64`.
         As such, it is recommended to cast to `Float32` before doing any compute
         operations, and cast back to `Float16` afterward if needed.
     """
@@ -840,13 +835,17 @@ class Categories:
         """Returns whether this refers to the global categories."""
         return self._categories.is_global()
 
+    def _cat_to_str(self, cat: int) -> str | None:
+        # category ids are u32; anything outside that range cannot be one
+        return self._categories.cat_to_str(cat) if 0 <= cat < 2**32 else None
+
     def __getitem__(self, key: str | int) -> str | int:
         if isinstance(key, str):
             if (cat := self._categories.get_cat(key)) is None:
                 raise KeyError(key)
             return cat
         elif isinstance(key, int):
-            if (s := self._categories.cat_to_str(key)) is None:
+            if (s := self._cat_to_str(key)) is None:
                 msg = f"category index out of range: {key}"
                 raise IndexError(msg)
             return s
@@ -858,7 +857,7 @@ class Categories:
         if isinstance(item, str):
             return self._categories.get_cat(item) is not None
         elif isinstance(item, int):
-            return self._categories.cat_to_str(item) is not None
+            return self._cat_to_str(item) is not None
         else:
             return False
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -13,11 +13,14 @@ from polars.exceptions import (
     ComputeError,
     InvalidOperationError,
     OutOfBoundsError,
+    ShapeError,
 )
 from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import time_func
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import EngineType, PolarsDataType
 
 
@@ -607,6 +610,11 @@ def test_list_gather() -> None:
     ]
 
 
+def test_list_gather_column_name() -> None:
+    df = pl.DataFrame({"a": [[10, 20, 30]], "idx": [[0, 2]]})
+    assert df.select(pl.col("a").list.gather("idx")).item().to_list() == [10, 30]
+
+
 @pytest.mark.parametrize("maintain_order", [False, True])
 def test_list_function_group_awareness(maintain_order: bool) -> None:
     df = pl.DataFrame(
@@ -771,6 +779,25 @@ def test_list_count_matches_wildcard_expansion() -> None:
     }
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_list_count_matches_scalar_element(engine: EngineType) -> None:
+    # More rows than threads, so that a streaming morsel holds several rows.
+    df = pl.DataFrame({"l": [[1, 2, 1]] * 300, "x": [1] * 300})
+    out = (
+        df.lazy()
+        .select(pl.col("l").list.count_matches(pl.col("x").first()))
+        .collect(engine=engine)
+    )
+    assert out.to_series().to_list() == [2] * 300
+
+
+@pytest.mark.parametrize("height", [1, 3])
+def test_list_count_matches_element_per_row_raises(height: int) -> None:
+    df = pl.DataFrame({"l": [[1, 2, 1]] * height, "x": [1] * height})
+    with pytest.raises(ShapeError, match="'element' must be a scalar value"):
+        df.select(pl.col("l").list.count_matches(pl.col("x")))
+
+
 def test_list_gather_oob_10079() -> None:
     df = pl.DataFrame(
         {
@@ -780,6 +807,33 @@ def test_list_gather_oob_10079() -> None:
     )
     with pytest.raises(OutOfBoundsError, match="gather indices are out of bounds"):
         df.select(pl.col("a").gather(999))
+
+
+@pytest.mark.parametrize(
+    "a",
+    [
+        pl.Series("a", [], pl.List(pl.Int64)),
+        pl.Series("a", [None, None], pl.List(pl.Int64)),
+    ],
+)
+def test_list_gather_keeps_dtype(a: pl.Series) -> None:
+    idx = pl.Series("i", [[0]] * len(a), pl.List(pl.UInt32))
+    out = pl.DataFrame([a, idx]).select(pl.col("a").list.gather(pl.col("i")))
+    assert_series_equal(
+        out.to_series(), pl.Series("a", [None] * len(a), pl.List(pl.Int64))
+    )
+
+
+def test_list_gather_after_eval() -> None:
+    lf = (
+        pl.LazyFrame({"d": [1, 1, 2], "t": [3, 1, 2]})
+        .group_by("d")
+        .agg(pl.col("t").implode(maintain_order=False))
+        .with_columns(i=pl.col("t").list.eval(pl.element().arg_sort()))
+        .select("d", pl.col("t").list.gather(pl.col("i")))
+    )
+    expected = pl.DataFrame({"d": [1, 2], "t": [[1, 3], [2]]})
+    assert_frame_equal(lf.collect(), expected, check_row_order=False)
 
 
 def test_utf8_empty_series_arg_min_max_10703() -> None:
@@ -963,6 +1017,29 @@ def test_list_n_unique() -> None:
         {"n_unique": [2, 1, 1, None, 0]}, schema={"n_unique": pl.get_index_type()}
     )
     assert_frame_equal(out, expected)
+
+
+def test_list_get_null_list_broadcast() -> None:
+    df = pl.DataFrame({"i": [0, 1]})
+    out = df.select(pl.lit(None, dtype=pl.List(pl.String)).list.get(pl.col("i")))
+    assert out.to_series().to_list() == [None, None]
+
+
+@pytest.mark.parametrize("index", [-(2**63), 2**63 - 1])
+def test_list_get_extreme_index(index: int) -> None:
+    df = pl.DataFrame({"a": [[1], None, [], [1, 2]]})
+    out = df.select(
+        scalar=pl.col("a").list.get(index, null_on_oob=True),
+        column=pl.col("a").list.get(pl.repeat(index, 4), null_on_oob=True),
+    )
+    assert out.to_dict(as_series=False) == {
+        "scalar": [None] * 4,
+        "column": [None] * 4,
+    }
+    gets: list[int | pl.Expr] = [index, pl.repeat(index, 4)]
+    for get in gets:
+        with pytest.raises(ComputeError, match="out of bounds"):
+            df.select(pl.col("a").list.get(get))
 
 
 def test_list_get_with_null() -> None:
@@ -1464,6 +1541,82 @@ def test_list_slice_broadcast_27480(offset: Any, length: Any) -> None:
     assert_frame_equal(result, expected)
 
 
+def test_list_slice_null_scalar_offset_29925() -> None:
+    df = pl.DataFrame({"a": [[1, 2]], "b": [1]})
+
+    assert_frame_equal(
+        df.select(
+            pl.when(True).then(None).otherwise(pl.col("a").list.slice(pl.col("b"), 1))
+        ),
+        pl.DataFrame({"literal": [None]}, schema={"literal": pl.List(pl.Int64)}),
+    )
+
+    df = pl.DataFrame({"a": [[1, 2], [3]], "b": [1, 2]})
+    assert df.select(
+        slice=pl.col("a").list.slice(pl.lit(None, pl.Int64), 1),
+        slice_lengths=pl.col("a").list.slice(pl.lit(None, pl.Int64), pl.col("b")),
+    ).to_dict(as_series=False) == {
+        "slice": [None, None],
+        "slice_lengths": [None, None],
+    }
+
+
+@pytest.mark.parametrize(
+    ("offset", "length"),
+    [
+        (0, pl.col("n")),
+        (pl.col("n"), 1),
+        (pl.col("n"), pl.col("n")),
+    ],
+)
+def test_list_slice_all_null_dtype_29926(offset: Any, length: Any) -> None:
+    lf = pl.LazyFrame(
+        {"a": [None, None], "n": [0, 0]},
+        schema={"a": pl.List(pl.String), "n": pl.Int64},
+    ).select(pl.col("a").list.slice(offset, length))
+    expected = pl.DataFrame({"a": [None, None]}, schema={"a": pl.List(pl.String)})
+    assert lf.collect_schema() == expected.schema
+    assert_frame_equal(lf.collect(engine="in-memory"), expected)
+    assert_frame_equal(lf.collect(engine="streaming"), expected)
+
+
+@pytest.mark.parametrize(
+    ("offset", "length", "expected"),
+    [
+        (pl.lit(None), 1, [None, None, None]),
+        (pl.lit(None), pl.col("l"), [None, None, None]),
+        (pl.col("o"), 1, [None, None, [6]]),
+        (pl.col("o"), pl.lit(None), [None, None, [6]]),
+        (pl.col("o"), pl.col("l"), [None, None, [6]]),
+        (1, pl.lit(None), [None, [2, 3], [5, 6]]),
+        (1, pl.col("l"), [None, [2, 3], [5]]),
+        (pl.lit(1), pl.lit(None, pl.Int64), [None, [2, 3], [5, 6]]),
+    ],
+)
+def test_list_slice_nulls(offset: Any, length: Any, expected: list[Any]) -> None:
+    df = pl.DataFrame(
+        {"a": [None, [1, 2, 3], [4, 5, 6]], "o": [1, None, -1], "l": [1, None, 1]}
+    )
+    result = df.select(pl.col("a").list.slice(offset, length))
+    assert_series_equal(
+        result.to_series(), pl.Series("a", expected, dtype=pl.List(pl.Int64))
+    )
+
+
+def test_list_slice_broadcast_nulls() -> None:
+    df = pl.DataFrame({"o": [1, None, -1], "l": [1, None, 1]})
+    a = pl.lit(pl.Series([[1, 2, 3]]))
+    result = df.select(
+        o=a.list.slice(pl.col("o"), 1),
+        l=a.list.slice(1, pl.col("l")),
+        ol=a.list.slice(pl.col("o"), pl.col("l")),
+    )
+    expected = pl.DataFrame(
+        {"o": [[2], None, [3]], "l": [[2], [2, 3], [2]], "ol": [[2], None, [3]]}
+    )
+    assert_frame_equal(result, expected)
+
+
 def test_list_to_struct_raises_on_str_input() -> None:
     with pytest.raises(TypeError):
         pl.col("x").list.to_struct("A")
@@ -1513,3 +1666,61 @@ def test_list_to_struct_outer_nulls_28210() -> None:
             },
         ),
     )
+
+
+def _with_inner_null(s: pl.Series, dtype: PolarsDataType) -> pl.Series:
+    return pl.concat([s, pl.Series([[None, None]], dtype=pl.List(dtype))])
+
+
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.UInt8, pl.Float64, pl.Float32])
+@pytest.mark.parametrize("op", ["arg_min", "arg_max"])
+def test_list_arg_min_max_flat(dtype: PolarsDataType, op: str) -> None:
+    rows: list[list[Any] | None] = [[3, 1, 2, 1], [], None, [5], [2, 2, 9, 9], [7, 0]]
+    if dtype.is_float():
+        rows += [[float("nan"), 1.0, 2.0], [1.0, float("nan"), 0.5, float("nan")]]
+        rows += [[float("nan")], [float("nan"), float("nan")]]
+    s = pl.Series(rows, dtype=pl.List(dtype))
+    expected = getattr(_with_inner_null(s, dtype).list, op)()[: s.len()]
+    assert_series_equal(getattr(s.list, op)(), expected)
+    assert_series_equal(getattr(s.slice(1, 4).list, op)(), expected.slice(1, 4))
+    chunked = pl.concat([s.slice(0, 3), s.slice(3)], rechunk=False)
+    assert_series_equal(getattr(chunked.list, op)(), expected)
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_list_min_max_temporal_flat(op: str) -> None:
+    cases: list[tuple[PolarsDataType, Callable[[int], Any]]] = [
+        (pl.Date, lambda i: date(2020, 1, 1 + i)),
+        (pl.Datetime("ms", "UTC"), lambda i: datetime(2020, 1, 1, i, tzinfo=UTC)),
+        (pl.Duration("us"), lambda i: timedelta(seconds=i)),
+        (pl.Time, lambda i: time(i, 0)),
+    ]
+    for dtype, f in cases:
+        rows: list[list[Any] | None] = [[f(3), f(1), f(2)], [], None, [f(5)]]
+        s = pl.Series(rows, dtype=pl.List(dtype))
+        expected = [(min(r) if op == "min" else max(r)) if r else None for r in rows]
+        out = getattr(s.list, op)()
+        assert out.dtype == dtype
+        assert out.to_list() == expected
+        assert getattr(s.slice(1).list, op)().to_list() == expected[1:]
+
+
+def test_list_drop_nulls_no_inner_nulls() -> None:
+    s = pl.Series([[1, 2], [], None, [3]])
+    assert s.list.drop_nulls().to_list() == [[1, 2], [], None, [3]]
+    s = pl.Series([[1, None], [], None, [None, 3]])
+    assert s.list.drop_nulls().to_list() == [[1], [], None, [3]]
+    assert s.slice(1).list.drop_nulls().to_list() == [[], None, [3]]
+
+
+def test_concat_list_all_null_list_eval_scalar_31086() -> None:
+    df = pl.DataFrame(
+        {
+            "a": [[1], [2]],
+            "b": pl.Series([None, None], dtype=pl.List(pl.Int64)),
+        }
+    )
+    out = df.select(
+        pl.concat_list("a", pl.col("b").list.eval(pl.element()))
+    ).to_series()
+    assert_series_equal(out, pl.Series("a", [None, None], dtype=pl.List(pl.Int64)))

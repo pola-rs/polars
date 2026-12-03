@@ -45,6 +45,7 @@ class _LazyModule(ModuleType):
         "pandas": "pd.",
         "pyarrow": "pa.",
         "polars_cloud": "pc.",
+        "polars_nanook": "pc.",
     }
 
     def __init__(
@@ -151,10 +152,12 @@ def _lazy_import(module_name: str) -> tuple[ModuleType, bool]:
 
 if TYPE_CHECKING:
     import dataclasses
+    import hashlib
     import html
     import json
     import pickle
     import subprocess
+    import uuid
 
     import altair
     import boto3
@@ -165,7 +168,7 @@ if TYPE_CHECKING:
     import hypothesis
     import numpy
     import pandas
-    import polars_cloud
+    import polars_nanook as polars_cloud
     import pyarrow
     import pydantic
     import pyiceberg
@@ -176,10 +179,12 @@ if TYPE_CHECKING:
 else:
     # infrequently-used builtins
     dataclasses, _ = _lazy_import("dataclasses")
+    hashlib, _ = _lazy_import("hashlib")
     html, _ = _lazy_import("html")
     json, _ = _lazy_import("json")
     pickle, _ = _lazy_import("pickle")
     subprocess, _ = _lazy_import("subprocess")
+    uuid, _ = _lazy_import("uuid")
 
     # heavy/optional third party libs
     altair, _ALTAIR_AVAILABLE = _lazy_import("altair")
@@ -191,7 +196,13 @@ else:
     hypothesis, _HYPOTHESIS_AVAILABLE = _lazy_import("hypothesis")
     numpy, _NUMPY_AVAILABLE = _lazy_import("numpy")
     pandas, _PANDAS_AVAILABLE = _lazy_import("pandas")
-    polars_cloud, _POLARS_CLOUD_AVAILABLE = _lazy_import("polars_cloud")
+    polars_cloud, _POLARS_CLOUD_AVAILABLE = _lazy_import("polars_nanook")
+    if not _POLARS_CLOUD_AVAILABLE:
+        # `polars_cloud` is the deprecated name of `polars_nanook`; use it only if it is
+        # installed, so that the missing-package errors name `polars_nanook`
+        _legacy_cloud, _LEGACY_CLOUD_AVAILABLE = _lazy_import("polars_cloud")
+        if _LEGACY_CLOUD_AVAILABLE:
+            polars_cloud, _POLARS_CLOUD_AVAILABLE = _legacy_cloud, True
     pyarrow, _PYARROW_AVAILABLE = _lazy_import("pyarrow")
     pydantic, _PYDANTIC_AVAILABLE = _lazy_import("pydantic")
     pyiceberg, _PYICEBERG_AVAILABLE = _lazy_import("pyiceberg")
@@ -314,10 +325,12 @@ def import_optional(
 __all__ = [
     # lazy-load rarely-used/heavy builtins (for fast startup)
     "dataclasses",
+    "hashlib",
     "html",
     "json",
     "pickle",
     "subprocess",
+    "uuid",
     # lazy-load third party libs
     "altair",
     "boto3",

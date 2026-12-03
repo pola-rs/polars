@@ -23,7 +23,7 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import ParallelStrategy
+    from polars._typing import EngineType, ParallelStrategy
     from tests.conftest import PlMonkeyPatch
 
 
@@ -1212,16 +1212,24 @@ def test_scan_parquet_filter_index_panic_23849(plmonkeypatch: PlMonkeyPatch) -> 
 
     f = io.BytesIO()
 
-    pl.select(
-        pl.int_range(0, num_rows).alias(f"col_{i}") for i in range(num_cols)
-    ).write_parquet(f)
+    df = pl.select(
+        (pl.int_range(0, num_rows) + 10 * i).alias(f"col_{i}") for i in range(num_cols)
+    )
+    df.write_parquet(f)
 
-    f.seek(0)
-
+    predicates = [
+        pl.col("col_0").ge(0) & pl.col("col_0").lt(num_rows + 1),
+        pl.col("col_0") < 2,
+    ]
     for parallel in ["auto", "columns", "row_groups", "prefiltered", "none"]:
-        pl.scan_parquet(f, parallel=parallel).filter(  # type: ignore[arg-type]
-            pl.col("col_0").ge(0) & pl.col("col_0").lt(num_rows + 1)
-        ).collect()
+        for predicate in predicates:
+            f.seek(0)
+            out = (
+                pl.scan_parquet(f, parallel=parallel)  # type: ignore[arg-type]
+                .filter(predicate)
+                .collect()
+            )
+            assert_frame_equal(out, df.filter(predicate))
 
 
 @pytest.mark.write_disk
@@ -2164,3 +2172,84 @@ def test_scan_parquet_set_sorted_expr_keeps_order(tmp_path: Path) -> None:
 
     assert_frame_equal(q_group_by.collect(engine="streaming"), expected_group_by)
     assert_frame_equal(q_join.collect(engine="streaming"), expected_join)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_scan_parquet_predicate_on_truncated_statistics_29447(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    # String statistics are truncated, so `min` is not a value of the row group.
+    path = tmp_path / "t.parquet"
+    df = pl.DataFrame({"s": ["5", "5", "x" * 70 + "1", "x" * 70 + "2"]})
+    df.write_parquet(path, row_group_size=2)
+    expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
+    assert_frame_equal(
+        pl.scan_parquet(path).filter(expr).collect(engine=engine), df[2:3]
+    )
+
+
+def test_scan_parquet_reports_predicate_error_on_data() -> None:
+    source = io.BytesIO()
+    pl.DataFrame({"s": ["x" * 70 + "1", "x" * 70 + "z"]}).write_parquet(source)
+    expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
+
+    # The truncated statistics end in "x", whereas the invalid value ends in "z".
+    with pytest.raises(ComputeError, match=r'\["z"\]'):
+        pl.scan_parquet(source.getvalue()).filter(expr).collect(engine="streaming")
+
+
+def test_scan_parquet_retries_file_statistics_in_bounded_slices(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    def parquet_bytes(value: str) -> bytes:
+        f = io.BytesIO()
+        pl.DataFrame({"s": [value]}).write_parquet(f)
+        return f.getvalue()
+
+    # One file over the retry cap gives a pair followed by singletons. The
+    # failed pair keeps both files, and a failed singleton keeps only itself.
+    n = 1_281
+    matching_value = "x" * 70 + "1"
+    sources = [b"unreadable"] * n
+    sources[0] = sources[5] = parquet_bytes(matching_value)
+    sources[1] = parquet_bytes("5")
+    sources[-1] = parquet_bytes("z1")
+    lower = ["5"] * n
+    upper = lower.copy()
+    lower[0] = lower[5] = "x" * 64
+    upper[0] = upper[5] = "y"
+    lower[-1] = upper[-1] = "z1"
+    stats = pl.DataFrame(
+        {"len": [1] * n, "s_min": lower, "s_max": upper, "s_nc": [0] * n},
+        schema_overrides={"len": pl.get_index_type(), "s_nc": pl.get_index_type()},
+    )
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
+    out = (
+        pl.scan_parquet(sources, schema={"s": pl.String}, _table_statistics=stats)
+        .filter(expr)
+        .collect(engine="streaming")
+    )
+    assert_frame_equal(out, pl.DataFrame({"s": [matching_value, matching_value, "z1"]}))
+    assert f"allows skipping {n - 4} / {n} files" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_scan_parquet_is_in_imploded_series_skips_row_groups_30922(
+    tmp_path: Path,
+    engine: EngineType,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"x": range(1000)}).write_parquet(path, row_group_size=100)
+    ids = pl.Series([305, 350, 312])
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    q = pl.scan_parquet(path).filter(pl.col("x").is_in(ids.implode()))
+    out = q.collect(engine=engine)
+    assert "reading 1 / 10 row groups" in capfd.readouterr().err
+    assert out["x"].to_list() == [305, 312, 350]

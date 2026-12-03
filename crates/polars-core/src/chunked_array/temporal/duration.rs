@@ -12,49 +12,20 @@ impl DurationChunked {
         }
     }
 
-    /// Change the underlying [`TimeUnit`]. And update the data accordingly.
+    /// Change the underlying [`TimeUnit`]. And update the data accordingly
+    /// (values that overflow the new time unit become null).
     #[must_use]
     pub fn cast_time_unit(&self, tu: TimeUnit) -> Self {
         let current_unit = self.time_unit();
         let mut out = self.clone();
         out.set_time_unit(tu);
 
-        use crate::datatypes::time_unit::TimeUnit::*;
-        match (current_unit, tu) {
-            (Nanoseconds, Microseconds) => {
-                let ca = (&self.phys).wrapping_trunc_div_scalar(1_000);
-                out.phys = ca;
-                out
-            },
-            (Nanoseconds, Milliseconds) => {
-                let ca = (&self.phys).wrapping_trunc_div_scalar(1_000_000);
-                out.phys = ca;
-                out
-            },
-            (Microseconds, Nanoseconds) => {
-                let ca = &self.phys * 1_000;
-                out.phys = ca;
-                out
-            },
-            (Microseconds, Milliseconds) => {
-                let ca = (&self.phys).wrapping_trunc_div_scalar(1_000);
-                out.phys = ca;
-                out
-            },
-            (Milliseconds, Nanoseconds) => {
-                let ca = &self.phys * 1_000_000;
-                out.phys = ca;
-                out
-            },
-            (Milliseconds, Microseconds) => {
-                let ca = &self.phys * 1_000;
-                out.phys = ca;
-                out
-            },
-            (Nanoseconds, Nanoseconds)
-            | (Microseconds, Microseconds)
-            | (Milliseconds, Milliseconds) => out,
+        match current_unit.rescale_to(tu) {
+            TimeUnitRescale::Unchanged => {},
+            TimeUnitRescale::Multiply(k) => out.phys = (&self.phys).checked_mul_scalar(k),
+            TimeUnitRescale::Divide(k) => out.phys = (&self.phys).wrapping_trunc_div_scalar(k),
         }
+        out
     }
 
     /// Change the underlying [`TimeUnit`]. This does not modify the data.

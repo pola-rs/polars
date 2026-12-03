@@ -6,7 +6,7 @@ use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashSet, PlIndexSet, PlRandomState};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_ensure, polars_err};
-use polars_expr::groups::new_hash_grouper;
+use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::planner::{ExpressionConversionState, create_physical_expr, create_window_expr};
 use polars_expr::reduce::into_reduction;
 use polars_expr::state::ExecutionState;
@@ -26,6 +26,7 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
+use polars_utils::slice_enum::Slice;
 use recursive::recursive;
 use slotmap::{DenseSlotMap, SecondaryMap};
 
@@ -116,8 +117,8 @@ pub fn physical_plan_to_graph(
     phys_sm: &DenseSlotMap<PhysNodeKey, PhysNode>,
     expr_arena: &mut Arena<AExpr>,
     metrics: Option<Arc<Mutex<GraphMetrics>>>,
+    num_pipelines: usize,
 ) -> PolarsResult<(Graph, SecondaryMap<PhysNodeKey, GraphNodeKey>)> {
-    let num_pipelines = polars_config::config().max_threads();
     let mut ctx = GraphConversionContext {
         phys_sm,
         expr_arena,
@@ -170,28 +171,32 @@ fn to_graph_rec<'a>(
             return Ok(node);
         },
 
-        StreamingSlice {
-            input,
-            offset,
-            length,
-        } => {
+        StreamingSlice { input, slice } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.graph.add_node(
-                nodes::streaming_slice::StreamingSliceNode::new(*offset, *length),
+                nodes::streaming_slice::StreamingSliceNode::new(Some(*slice)),
+                [(input_key, input.port)],
+            )
+        },
+
+        Reverse { input } => {
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.add_node_with_metrics(
+                |registry| nodes::reverse::ReverseNode::new(registry.task_metrics()),
                 [(input_key, input.port)],
             )
         },
 
         NegativeSlice {
             input,
-            offset,
+            offset_from_end,
             length,
         } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.add_node_with_metrics(
                 |registry| {
                     nodes::negative_slice::NegativeSliceNode::new(
-                        *offset,
+                        Slice::tail(*offset_from_end).to_signed_offset_len().0,
                         *length,
                         registry.task_metrics(),
                     )
@@ -788,8 +793,10 @@ fn to_graph_rec<'a>(
             by_column,
             slice,
             sort_options,
+            projection,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let projection = projection.as_ref().map(|(names, _)| names.to_vec());
             let [by] = by_column.as_slice() else {
                 unreachable!()
             };
@@ -804,6 +811,7 @@ fn to_graph_rec<'a>(
                     nodes::sort::SortNode::new(
                         key,
                         input_schema,
+                        projection,
                         *slice,
                         sort_options.clone(),
                         registry.task_metrics(),
@@ -826,9 +834,17 @@ fn to_graph_rec<'a>(
 
             let k_schema = k.output_schema(ctx.phys_sm).clone();
             let input_schema = input.output_schema(ctx.phys_sm);
-            let key_schema = compute_output_schema(input_schema, by_column, ctx.expr_arena)?;
 
-            let key_selectors = by_column
+            // Keys are used by position and may have duplicate names, so give them unique names.
+            let unique_by_column = by_column
+                .iter()
+                .enumerate()
+                .map(|(i, expr)| expr.with_alias(format_pl_smallstr!("__POLARS_KEYCOL_{i}")))
+                .collect_vec();
+            let key_schema =
+                compute_output_schema(input_schema, &unique_by_column, ctx.expr_arena)?;
+
+            let key_selectors = unique_by_column
                 .iter()
                 .map(|e| create_stream_expr(e, ctx, input_schema))
                 .try_collect_vec()?;
@@ -866,11 +882,39 @@ fn to_graph_rec<'a>(
             )
         },
 
+        #[cfg(feature = "range")]
+        IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => {
+            let name = node.output_schema(0).get_at_index(0).unwrap().0.clone();
+            let start_key = to_graph_rec(start.node, ctx)?;
+            let end_key = to_graph_rec(end.node, ctx)?;
+            let start_schema = start.output_schema(ctx.phys_sm).clone();
+            let end_schema = end.output_schema(ctx.phys_sm).clone();
+            ctx.add_node_with_metrics(
+                |registry| {
+                    nodes::int_range::IntRangeNode::new(
+                        name,
+                        dtype.clone(),
+                        *step,
+                        start_schema,
+                        end_schema,
+                        registry.task_metrics(),
+                    )
+                },
+                [(start_key, start.port), (end_key, end.port)],
+            )
+        },
+
         #[cfg(feature = "cum_agg")]
         CumAgg { input, kind } => {
             let input_key = to_graph_rec(input.node, ctx)?;
+            let (_, dtype) = node.output_schema(0).get_at_index(0).unwrap();
             ctx.graph.add_node(
-                nodes::cum_agg::CumAggNode::new(*kind),
+                nodes::cum_agg::CumAggNode::new(*kind, dtype.clone()),
                 [(input_key, input.port)],
             )
         },
@@ -977,6 +1021,41 @@ fn to_graph_rec<'a>(
             )
         },
 
+        SpillFrameSource { frames, schema } => ctx.graph.add_node(
+            nodes::spill_frame_source::SpillFrameSourceNode::new(
+                vec![frames.clone()],
+                schema.clone(),
+            ),
+            [],
+        ),
+
+        Recursive {
+            anchor,
+            externals,
+            step,
+        } => {
+            let anchor_schema = anchor.output_schema(ctx.phys_sm).clone();
+            let external_schemas = externals
+                .iter()
+                .map(|i| i.output_schema(ctx.phys_sm).clone())
+                .collect();
+            let input_keys = std::iter::once(anchor)
+                .chain(externals)
+                .map(|i| PolarsResult::Ok((to_graph_rec(i.node, ctx)?, i.port)))
+                .try_collect_vec()?;
+            ctx.add_node_with_metrics(
+                |registry| {
+                    nodes::recursive::RecursiveNode::new(
+                        anchor_schema,
+                        external_schemas,
+                        step.clone(),
+                        registry.task_metrics(),
+                    )
+                },
+                input_keys,
+            )
+        },
+
         OrderedUnion { inputs } => {
             let input_keys = inputs
                 .iter()
@@ -1034,6 +1113,7 @@ fn to_graph_rec<'a>(
             cloud_options,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
@@ -1060,6 +1140,7 @@ fn to_graph_rec<'a>(
                         ctx.expr_arena,
                         output_schema,
                         hive_parts.as_ref().map(|hp| hp.df().schema().as_ref()),
+                        include_file_paths.as_deref(),
                         &mut ctx.expr_conversion_state,
                         true, // create_skip_batch_predicate
                         file_reader_builder
@@ -1122,10 +1203,11 @@ fn to_graph_rec<'a>(
             let cloud_options = cloud_options.clone();
 
             let final_output_schema = output_schema.clone();
+            let output_schema_after_predicate = output_schema_after_predicate.clone();
             let file_projection_builder = file_projection_builder.clone();
 
             let row_index = row_index.clone();
-            let pre_slice = pre_slice.clone();
+            let pre_slice = *pre_slice;
             let hive_parts = hive_parts.map(Arc::new);
             let include_file_paths = include_file_paths.clone();
             let extra_columns_policy = *extra_columns_policy;
@@ -1148,6 +1230,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,
@@ -1182,6 +1265,7 @@ fn to_graph_rec<'a>(
             key_per_input,
             fused_agg_inputs_per_input,
             aggs_per_input,
+            key_ranges,
         } => {
             let mut key_ports = Vec::new();
             let mut key_schema_per_input = Vec::new();
@@ -1302,16 +1386,20 @@ fn to_graph_rec<'a>(
             let key_schema = key_schema_per_input.swap_remove(0);
             assert!(key_schema_per_input.iter().all(|s| **s == *key_schema));
 
-            let grouper = new_hash_grouper(key_schema.clone());
+            let key_encoder = KeyEncoder::new(key_schema, true, key_ranges);
+            if config::verbose()
+                && let Some(layout) = key_encoder.describe_packed()
+            {
+                eprintln!("group-by packed keys: {layout}");
+            }
             let output_schema = node.output_schema(0).clone();
             let num_pipelines = ctx.num_pipelines;
             ctx.add_node_with_metrics(
                 |registry| {
                     nodes::group_by::GroupByNode::new(
-                        key_schema,
+                        key_encoder,
                         key_selectors_per_input,
                         reductions_per_input,
-                        grouper,
                         grouped_reduction_cols,
                         payload_per_input,
                         grouped_reductions,
@@ -1437,6 +1525,7 @@ fn to_graph_rec<'a>(
                     args: args.clone(),
                     options: options.clone(),
                     runtime_filters: Vec::new(),
+                    estimated_rows: None,
                 }),
             });
 
@@ -1476,6 +1565,9 @@ fn to_graph_rec<'a>(
             args,
             fused_predicate: _,
             runtime_filters: _,
+            estimated_rows: _,
+            key_ranges,
+            pre_drop_schema: _,
         }
         | SemiAntiJoin {
             input_left,
@@ -1485,6 +1577,9 @@ fn to_graph_rec<'a>(
             args,
             output_bool: _,
             runtime_filters: _,
+            estimated_rows: _,
+            key_ranges,
+            pre_drop_schema: _,
         } => {
             let args = args.clone();
             let output_schema = node.output_schema(0).clone();
@@ -1534,6 +1629,14 @@ fn to_graph_rec<'a>(
 
             let unique_key_schema =
                 compute_output_schema(&left_input_schema, &unique_left_on, ctx.expr_arena)?;
+            // The size estimates of an anti join hash its left keys with nulls as valid keys.
+            let nulls_in_key = args.nulls_equal || args.how.is_anti();
+            let key_encoder = KeyEncoder::new(unique_key_schema, nulls_in_key, key_ranges);
+            if config::verbose()
+                && let Some(layout) = key_encoder.describe_packed()
+            {
+                eprintln!("join packed keys: {layout}");
+            }
             let num_pipelines = ctx.num_pipelines;
 
             match node.kind {
@@ -1541,15 +1644,17 @@ fn to_graph_rec<'a>(
                 SemiAntiJoin {
                     output_bool,
                     ref runtime_filters,
+                    estimated_rows,
                     ..
                 } => ctx.try_add_node_with_metrics(
                     |registry| {
                         nodes::joins::semi_anti_join::SemiAntiJoinNode::new(
-                            unique_key_schema,
+                            key_encoder,
                             output_schema,
                             left_key_selectors,
                             right_key_selectors,
                             runtime_filters.clone(),
+                            estimated_rows,
                             args,
                             output_bool,
                             num_pipelines,
@@ -1564,8 +1669,17 @@ fn to_graph_rec<'a>(
                 EquiJoin {
                     ref fused_predicate,
                     ref runtime_filters,
+                    estimated_rows,
+                    ref pre_drop_schema,
                     ..
                 } => {
+                    // The predicate reads columns a fused drop does not output.
+                    let candidate_schema = pre_drop_schema
+                        .clone()
+                        .filter(|_| fused_predicate.is_some());
+                    let predicate_input_schema =
+                        candidate_schema.as_ref().unwrap_or(&output_schema);
+
                     // Compiled against a narrow frame of exactly the columns it reads, in
                     // the order the node gathers them.
                     let fused_predicate = fused_predicate
@@ -1579,7 +1693,7 @@ fn to_graph_rec<'a>(
                             names.dedup();
 
                             let fused_predicate_schema =
-                                Arc::new(output_schema.try_project(names.iter())?);
+                                Arc::new(predicate_input_schema.try_project(names.iter())?);
                             PolarsResult::Ok((
                                 create_stream_expr(fused_predicate, ctx, &fused_predicate_schema)?,
                                 fused_predicate_schema,
@@ -1594,12 +1708,14 @@ fn to_graph_rec<'a>(
                                 right_input_schema,
                                 left_key_schema,
                                 right_key_schema,
-                                unique_key_schema,
+                                key_encoder,
                                 output_schema,
+                                candidate_schema,
                                 left_key_selectors,
                                 right_key_selectors,
                                 fused_predicate,
                                 runtime_filters.clone(),
+                                estimated_rows,
                                 args,
                                 num_pipelines,
                                 registry.task_metrics(),
@@ -1976,7 +2092,8 @@ fn to_graph_rec<'a>(
             let sources = ScanSources::Paths(Buffer::from_iter([PlRefPath::new("python-scan-0")]));
             let cloud_options = None;
             let final_output_schema = output_schema.clone();
-            let file_projection_builder = ProjectionBuilder::new(output_schema, None, None);
+            let output_schema_after_predicate = None;
+            let file_projection_builder = ProjectionBuilder::new(output_schema, None, None, None);
             let row_index = None;
             let pre_slice = None;
             let predicate = None;
@@ -2002,6 +2119,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,
@@ -2052,7 +2170,7 @@ fn to_graph_rec<'a>(
                         let state: EwmMeanState<$T> = EwmMeanState::new(
                             AsPrimitive::<$T>::as_(options.alpha),
                             options.adjust,
-                            options.min_periods,
+                            options.min_samples,
                             options.ignore_nulls,
                         );
 
@@ -2063,7 +2181,7 @@ fn to_graph_rec<'a>(
                     with_match_physical_float_type!(dtype, |$T| {
                         let state: EwmSumState<$T> = EwmSumState::new(
                             AsPrimitive::<$T>::as_(options.alpha),
-                            options.min_periods,
+                            options.min_samples,
                             options.ignore_nulls,
                         );
 
@@ -2075,7 +2193,7 @@ fn to_graph_rec<'a>(
                         AsPrimitive::<$T>::as_(options.alpha),
                         options.adjust,
                         options.bias,
-                        options.min_periods,
+                        options.min_samples,
                         options.ignore_nulls,
                     );
 

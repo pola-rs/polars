@@ -2,6 +2,7 @@
 
 use std::hint::unreachable_unchecked;
 
+use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::BitmapBuilder;
 #[cfg(feature = "dtype-decimal")]
 use polars_compute::decimal::DecimalFmtBuffer;
@@ -10,8 +11,10 @@ use polars_utils::pl_str::PlSmallStr;
 
 use super::*;
 use crate::chunked_array::builder::NullChunkedBuilder;
+use crate::chunked_array::flags::StatisticsFlags;
 #[cfg(feature = "dtype-struct")]
 use crate::prelude::any_value::arr_to_any_value;
+use crate::series::builder::SeriesBuilder;
 
 #[derive(Clone)]
 pub enum AnyValueBuffer<'a> {
@@ -54,10 +57,7 @@ impl<'a> AnyValueBuffer<'a> {
         match (self, val) {
             (Boolean(builder), AnyValue::Null) => builder.append_null(),
             (Boolean(builder), AnyValue::Boolean(v)) => builder.append_value(v),
-            (Boolean(builder), val) => {
-                let v = val.extract::<u8>()?;
-                builder.append_value(v == 1)
-            },
+            (Boolean(builder), val) => builder.append_value(val.extract_bool()?),
             (Int32(builder), AnyValue::Null) => builder.append_null(),
             (Int32(builder), val) => builder.append_value(val.extract()?),
             (Int64(builder), AnyValue::Null) => builder.append_null(),
@@ -104,9 +104,7 @@ impl<'a> AnyValueBuffer<'a> {
                 Datetime(builder, tu_l, _),
                 AnyValue::Datetime(v, tu_r, _) | AnyValue::DatetimeOwned(v, tu_r, _),
             ) => {
-                // we convert right tu to left tu
-                // so we swap.
-                let v = crate::datatypes::time_unit::convert_time_units(v, tu_r, *tu_l);
+                let v = tu_r.rescale_to(*tu_l).datetime_value(v)?;
                 builder.append_value(v)
             },
             #[cfg(feature = "dtype-datetime")]
@@ -117,7 +115,7 @@ impl<'a> AnyValueBuffer<'a> {
             (Duration(builder, _), AnyValue::Null) => builder.append_null(),
             #[cfg(feature = "dtype-duration")]
             (Duration(builder, tu_l), AnyValue::Duration(v, tu_r)) => {
-                let v = crate::datatypes::time_unit::convert_time_units(v, tu_r, *tu_l);
+                let v = tu_r.rescale_to(*tu_l).duration_value(v)?;
                 builder.append_value(v)
             },
             #[cfg(feature = "dtype-duration")]
@@ -156,6 +154,22 @@ impl<'a> AnyValueBuffer<'a> {
 
     pub fn add_fallible(&mut self, val: &AnyValue<'a>) -> PolarsResult<()> {
         self.add(val.as_borrowed()).ok_or_else(|| {
+            // Temporal values only fail to append if they overflow the target time unit.
+            let target = match (&*self, val) {
+                #[cfg(feature = "dtype-datetime")]
+                (
+                    AnyValueBuffer::Datetime(_, tu, tz),
+                    AnyValue::Datetime(..) | AnyValue::DatetimeOwned(..),
+                ) => Some(DataType::Datetime(*tu, tz.clone())),
+                #[cfg(feature = "dtype-duration")]
+                (AnyValueBuffer::Duration(_, tu), AnyValue::Duration(..)) => {
+                    Some(DataType::Duration(*tu))
+                },
+                _ => None,
+            };
+            if let Some(target) = target {
+                return time_unit::time_unit_conversion_error(val.dtype(), &target, val);
+            }
             polars_err!(
                 ComputeError: "could not append value: {} of type: {} to the builder; make sure that all rows \
                 have the same schema or consider increasing `infer_schema_length`\n\
@@ -333,7 +347,126 @@ impl From<(&DataType, usize)> for AnyValueBuffer<'_> {
     }
 }
 
-/// An [`AnyValueBuffer`] that should be used when we trust the builder
+/// An [`AnyValueBuffer`] that converts nested values in batches (as each value retains
+/// a [`Series`] until finally converted, this can prevent excessive peak memory use).
+pub struct AnyValueBufferBatched<'a> {
+    values: AnyValueBuffer<'a>,
+    converted: Option<SeriesBuilder>,
+    fast_explode: bool,
+    strict: bool,
+}
+
+impl<'a> AnyValueBufferBatched<'a> {
+    const BATCH_SIZE: usize = 1024;
+
+    /// If `strict`, a nested value that does not fit `dtype` raises instead of becoming null.
+    pub fn new(dtype: &DataType, capacity: usize, strict: bool) -> Self {
+        let strict = strict && dtype.is_nested();
+        if dtype.is_nested() && Self::can_batch(dtype) {
+            let mut converted = SeriesBuilder::new(dtype.clone());
+            converted.reserve(capacity);
+            Self {
+                values: AnyValueBuffer::new(dtype, capacity.min(Self::BATCH_SIZE)),
+                converted: Some(converted),
+                fast_explode: dtype.is_list(),
+                strict,
+            }
+        } else {
+            Self {
+                values: AnyValueBuffer::new(dtype, capacity),
+                converted: None,
+                fast_explode: false,
+                strict,
+            }
+        }
+    }
+
+    /// Whether values can convert in batches.
+    fn can_batch(dtype: &DataType) -> bool {
+        match dtype {
+            DataType::List(inner) => Self::can_batch(inner),
+            #[cfg(feature = "dtype-array")]
+            DataType::Array(inner, _) => Self::can_batch(inner),
+            #[cfg(feature = "dtype-struct")]
+            DataType::Struct(fields) => fields.iter().all(|f| Self::can_batch(f.dtype())),
+            _ => {
+                !(dtype.is_nested()
+                    || dtype.is_extension()
+                    || dtype.is_null()
+                    || dtype.is_unknown()
+                    || dtype.is_object())
+            },
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, val: AnyValue<'_>) -> Option<()> {
+        self.values.add(val)
+    }
+
+    pub fn add_fallible(&mut self, val: &AnyValue<'a>) -> PolarsResult<()> {
+        self.values.add_fallible(val)
+    }
+
+    /// Converts the buffered values, leaving room for `capacity` new ones.
+    fn take(
+        values: &mut AnyValueBuffer<'a>,
+        strict: bool,
+        capacity: usize,
+    ) -> PolarsResult<Series> {
+        match values {
+            AnyValueBuffer::All(dtype, vals) if strict => {
+                let out = Series::from_any_values_and_dtype_checked(vals, dtype)?;
+                *vals = Vec::with_capacity(capacity);
+                Ok(out)
+            },
+            values => values.reset(capacity, false),
+        }
+    }
+
+    /// Whether a full batch of nested values is ready to [`flush`](Self::flush).
+    #[inline]
+    pub fn needs_flush(&self) -> bool {
+        self.converted.is_some()
+            && matches!(&self.values, AnyValueBuffer::All(_, vals) if vals.len() == Self::BATCH_SIZE)
+    }
+
+    /// Converts the buffered nested values, extending the converted [`SeriesBuilder`].
+    /// Frees the memory used by the buffered values.
+    pub fn flush(&mut self) -> PolarsResult<()> {
+        if let Some(converted) = &mut self.converted {
+            let batch = Self::take(&mut self.values, self.strict, Self::BATCH_SIZE)?;
+            self.fast_explode &= batch.is_empty() || batch.get_flags().can_fast_explode_list();
+            converted.extend(&batch, ShareStrategy::Never);
+        }
+        Ok(())
+    }
+
+    pub fn into_series(mut self) -> PolarsResult<Series> {
+        if self.converted.as_ref().is_none_or(SeriesBuilder::is_empty) {
+            return Self::take(&mut self.values, self.strict, 0);
+        }
+        self.flush()?;
+        let mut series = self.converted.unwrap().freeze(PlSmallStr::EMPTY);
+        if self.fast_explode {
+            // `freeze` drops the flags set by the batches' list builders; put them back
+            series.set_flags(series.get_flags() | StatisticsFlags::CAN_FAST_EXPLODE_LIST);
+        }
+        Ok(series)
+    }
+
+    /// Convert into a column of `height` rows.
+    pub fn into_column(self, name: PlSmallStr, height: usize) -> PolarsResult<Column> {
+        let series = self.into_series()?;
+        Ok(if series.is_empty() {
+            Column::full_null(name, height, series.dtype())
+        } else {
+            series.with_name(name).into_column()
+        })
+    }
+}
+
+/// An [`AnyValueBuffer`] that should be used when we trust the builder.
 #[derive(Clone)]
 pub enum AnyValueBufferTrusted<'a> {
     Boolean(BooleanChunkedBuilder),
@@ -641,11 +774,15 @@ impl<'a> AnyValueBufferTrusted<'a> {
             },
             #[cfg(feature = "dtype-struct")]
             Struct(outer_validity, b) => {
-                // @Q? Maybe we need to add a length parameter here for ZFS's. I am not very happy
-                // with just setting the length to zero for that case.
+                // Without fields, the outer validity has the length.
                 if b.is_empty() {
+                    let old_outer_validity = core::mem::take(outer_validity);
+                    outer_validity.reserve(capacity);
+                    let length = old_outer_validity.len();
                     return Ok(
-                        StructChunked::from_series(PlSmallStr::EMPTY, 0, [].iter())?.into_series()
+                        StructChunked::from_series(PlSmallStr::EMPTY, length, [].iter())?
+                            .with_outer_validity(Some(old_outer_validity.freeze()))
+                            .into_series(),
                     );
                 }
 

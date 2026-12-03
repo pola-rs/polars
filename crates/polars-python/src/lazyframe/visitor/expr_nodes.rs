@@ -15,7 +15,7 @@ use polars_plan::plans::{
     DynListLiteralValue, DynLiteralValue, FusedOperator, IRArrayFunction, IRBitwiseFunction,
     IRBooleanFunction, IRCorrelationMethod, IRFunctionExpr, IRListFunction, IRPowFunction,
     IRRandomMethod, IRRangeFunction, IRRollingFunction, IRRollingFunctionBy, IRStringFunction,
-    IRStructFunction, IRTemporalFunction,
+    IRStructFunction, IRTemporalFunction, MinMaxByOrder, RowEncodingOutputType, RowEncodingVariant,
 };
 #[cfg(feature = "cutqcut")]
 use polars_plan::plans::{FractionSpec, IRBinMethod, IntervalSpec};
@@ -28,6 +28,7 @@ use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt, PyList, PyTuple};
 
+use super::nodes::legacy_slice;
 use crate::Wrap;
 use crate::lazyframe::visit::PyExprIR;
 use crate::series::PySeries;
@@ -54,7 +55,7 @@ pub struct Literal {
     dtype: Py<PyAny>,
 }
 
-#[pyclass(name = "Operator", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "Operator", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyOperator {
     Eq,
@@ -71,6 +72,7 @@ pub enum PyOperator {
     Divide,
     TrueDivide,
     FloorDivide,
+    TruncDivide,
     Modulus,
     And,
     Or,
@@ -107,6 +109,7 @@ impl<'py> IntoPyObject<'py> for Wrap<Operator> {
             Operator::RustDivide => PyOperator::Divide,
             Operator::TrueDivide => PyOperator::TrueDivide,
             Operator::FloorDivide => PyOperator::FloorDivide,
+            Operator::TruncDivide => PyOperator::TruncDivide,
             Operator::Modulus => PyOperator::Modulus,
             Operator::And => PyOperator::And,
             Operator::Or => PyOperator::Or,
@@ -135,7 +138,7 @@ impl<'py> IntoPyObject<'py> for Wrap<InequalityOperator> {
     }
 }
 
-#[pyclass(name = "StringFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "StringFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyStringFunction {
     ConcatHorizontal,
@@ -186,6 +189,9 @@ pub enum PyStringFunction {
     Format,
     ExtractMany,
     FindMany,
+    FromCodePoint,
+    ToCodePoint,
+    FormatWithSpecs,
 }
 
 #[pymethods]
@@ -195,7 +201,7 @@ impl PyStringFunction {
     }
 }
 
-#[pyclass(name = "BooleanFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "BooleanFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyBooleanFunction {
     Any,
@@ -228,7 +234,7 @@ impl PyBooleanFunction {
     }
 }
 
-#[pyclass(name = "TemporalFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "TemporalFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyTemporalFunction {
     Millennium,
@@ -276,6 +282,7 @@ pub enum PyTemporalFunction {
     ReplaceTimeZone,
     Combine,
     DatetimeFunction,
+    DateDiff,
 }
 
 #[pymethods]
@@ -285,7 +292,7 @@ impl PyTemporalFunction {
     }
 }
 
-#[pyclass(name = "StructFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "StructFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyStructFunction {
     FieldByName,
@@ -305,7 +312,7 @@ impl PyStructFunction {
     }
 }
 
-#[pyclass(name = "ListFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "ListFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyListFunction {
     Concat,
@@ -343,7 +350,7 @@ impl PyListFunction {
     }
 }
 
-#[pyclass(name = "ArrayFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "ArrayFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyArrayFunction {
     Length,
@@ -377,7 +384,7 @@ impl PyArrayFunction {
     }
 }
 
-#[pyclass(name = "RollingFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "RollingFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyRollingFunction {
     Min,
@@ -400,7 +407,7 @@ impl PyRollingFunction {
     }
 }
 
-#[pyclass(name = "EwmFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "EwmFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyEwmFunction {
     Mean,
@@ -418,7 +425,7 @@ impl PyEwmFunction {
     }
 }
 
-#[pyclass(name = "RollingFunctionBy", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "RollingFunctionBy", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyRollingFunctionBy {
     MinBy,
@@ -438,7 +445,7 @@ impl PyRollingFunctionBy {
     }
 }
 
-#[pyclass(name = "BitwiseFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "BitwiseFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyBitwiseFunction {
     CountOnes,
@@ -459,7 +466,7 @@ impl PyBitwiseFunction {
     }
 }
 
-#[pyclass(name = "RangeFunction", eq, frozen, skip_from_py_object)]
+#[pyclass(name = "RangeFunction", eq, frozen)]
 #[derive(Copy, Clone, PartialEq)]
 pub enum PyRangeFunction {
     IntRange,
@@ -773,7 +780,7 @@ impl PyGroupbyOptions {
 impl PyGroupbyOptions {
     #[getter]
     fn slice(&self) -> Option<(i64, usize)> {
-        self.inner.slice
+        legacy_slice(self.inner.slice)
     }
 
     #[getter]
@@ -858,6 +865,7 @@ fn dyn_list_literal_into_py(py: Python<'_>, value: &DynListLiteralValue) -> PyRe
 pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
     match expr {
         AExpr::Element => Err(PyNotImplementedError::new_err("element")),
+        AExpr::EvalColumn(_) => Err(PyNotImplementedError::new_err("eval column")),
         AExpr::Explode { expr, options } => Explode {
             expr: expr.0,
             options: (options.empty_as_null, options.keep_nulls),
@@ -955,16 +963,26 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
         .into_py_any(py),
         AExpr::Agg(aggexpr) => match aggexpr {
             IRAggExpr::Min {
+                propagate_nulls: true,
+                ..
+            } => return Err(PyNotImplementedError::new_err("min with propagate_nulls")),
+            IRAggExpr::Min {
                 input,
                 propagate_nans,
+                propagate_nulls: false,
             } => Agg {
                 name: "min".into_py_any(py)?,
                 arguments: vec![input.0],
                 options: propagate_nans.into_py_any(py)?,
             },
             IRAggExpr::Max {
+                propagate_nulls: true,
+                ..
+            } => return Err(PyNotImplementedError::new_err("max with propagate_nulls")),
+            IRAggExpr::Max {
                 input,
                 propagate_nans,
+                propagate_nulls: false,
             } => Agg {
                 name: "max".into_py_any(py)?,
                 arguments: vec![input.0],
@@ -1234,10 +1252,25 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     (py_function,).into_py_any(py)
                 },
                 IRFunctionExpr::StringExpr(strfun) => match strfun {
-                    IRStringFunction::Format { format, insertions } => (
+                    IRStringFunction::Format {
+                        format,
+                        insertions,
+                        specs,
+                    } if specs.is_empty() => (
                         PyStringFunction::Format,
                         format.as_str(),
                         insertions.to_vec(),
+                    )
+                        .into_py_any(py),
+                    IRStringFunction::Format {
+                        format,
+                        insertions,
+                        specs,
+                    } => (
+                        PyStringFunction::FormatWithSpecs,
+                        format.as_str(),
+                        insertions.to_vec(),
+                        specs.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
                     )
                         .into_py_any(py),
                     IRStringFunction::ConcatHorizontal {
@@ -1286,6 +1319,12 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     },
                     IRStringFunction::LenBytes => (PyStringFunction::LenBytes,).into_py_any(py),
                     IRStringFunction::LenChars => (PyStringFunction::LenChars,).into_py_any(py),
+                    IRStringFunction::FromCodePoint => {
+                        (PyStringFunction::FromCodePoint,).into_py_any(py)
+                    },
+                    IRStringFunction::ToCodePoint => {
+                        (PyStringFunction::ToCodePoint,).into_py_any(py)
+                    },
                     IRStringFunction::Lowercase => (PyStringFunction::Lowercase,).into_py_any(py),
                     #[cfg(feature = "extract_jsonpath")]
                     IRStringFunction::JsonDecode(_) => {
@@ -1556,6 +1595,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         time_zone.as_ref().map(|s| s.as_str()),
                     )
                         .into_py_any(py),
+                    IRTemporalFunction::DateDiff(unit) => {
+                        (PyTemporalFunction::DateDiff, Into::<&str>::into(unit)).into_py_any(py)
+                    },
                 },
                 IRFunctionExpr::Boolean(boolfun) => match boolfun {
                     IRBooleanFunction::Any { ignore_nulls } => {
@@ -1625,6 +1667,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     IRPowFunction::Cbrt => ("cbrt",).into_py_any(py),
                 },
                 IRFunctionExpr::Hash(seed) => ("hash", seed).into_py_any(py),
+                IRFunctionExpr::Mm3Hash => ("mm3_hash",).into_py_any(py),
                 IRFunctionExpr::ArgWhere => ("argwhere",).into_py_any(py),
                 #[cfg(feature = "index_of")]
                 IRFunctionExpr::IndexOf => ("index_of",).into_py_any(py),
@@ -1767,11 +1810,11 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         is_corr,
                     } => {
                         // Tuple consumed by external engines (e.g., cudf-polars):
-                        // (RollingFunction, window_size, min_periods, ddof, is_corr)
+                        // (RollingFunction, window_size, min_samples, ddof, is_corr)
                         (
                             PyRollingFunction::CorrCov,
                             corr_cov_options.window_size,
-                            corr_cov_options.min_periods,
+                            corr_cov_options.min_samples,
                             corr_cov_options.ddof,
                             is_corr,
                         )
@@ -1798,11 +1841,11 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         };
                         let fn_params = rolling_fn_params_into_py(py, &options.fn_params)?;
                         // Tuple consumed by external engines (e.g., cudf-polars):
-                        // (RollingFunction, window_size, min_periods, weights, center, fn_params)
+                        // (RollingFunction, window_size, min_samples, weights, center, fn_params)
                         (
                             py_function,
                             options.window_size,
-                            options.min_periods,
+                            options.min_samples,
                             &options.weights,
                             options.center,
                             fn_params,
@@ -1826,11 +1869,11 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     };
                     let fn_params = rolling_fn_params_into_py(py, &options.fn_params)?;
                     // Tuple consumed by external engines (e.g., cudf-polars):
-                    // (RollingFunctionBy, window_size, min_periods, closed_window, fn_params)
+                    // (RollingFunctionBy, window_size, min_samples, closed_window, fn_params)
                     (
                         py_function,
                         Wrap(options.window_size),
-                        options.min_periods,
+                        options.min_samples,
                         Wrap(options.closed_window),
                         fn_params,
                     )
@@ -1866,8 +1909,15 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::ArgUnique => ("arg_unique",).into_py_any(py),
                 IRFunctionExpr::ArgMin => ("arg_min",).into_py_any(py),
                 IRFunctionExpr::ArgMax => ("arg_max",).into_py_any(py),
-                IRFunctionExpr::MinBy => ("min_by",).into_py_any(py),
-                IRFunctionExpr::MaxBy => ("max_by",).into_py_any(py),
+                IRFunctionExpr::MinBy {
+                    order: MinMaxByOrder::SkipNulls,
+                } => ("min_by",).into_py_any(py),
+                IRFunctionExpr::MaxBy {
+                    order: MinMaxByOrder::SkipNulls,
+                } => ("max_by",).into_py_any(py),
+                IRFunctionExpr::MinBy { .. } | IRFunctionExpr::MaxBy { .. } => {
+                    return Err(PyNotImplementedError::new_err("total order min_by/max_by"));
+                },
                 IRFunctionExpr::ArgSort {
                     descending,
                     nulls_last,
@@ -1929,6 +1979,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::Entropy { base, normalize } => {
                     ("entropy", base, normalize).into_py_any(py)
                 },
+                IRFunctionExpr::XLogY { base } => ("x_log_y", base).into_py_any(py),
                 IRFunctionExpr::Log => ("log",).into_py_any(py),
                 IRFunctionExpr::Log1p => ("log1p",).into_py_any(py),
                 IRFunctionExpr::Exp => ("exp",).into_py_any(py),
@@ -1942,6 +1993,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 },
                 IRFunctionExpr::DecimalArith { op, scale } => (op.name(), scale).into_py_any(py),
                 IRFunctionExpr::TruncArith(op) => (op.name(),).into_py_any(py),
+                IRFunctionExpr::RaiseError => ("raise_error",).into_py_any(py),
                 IRFunctionExpr::RoundSF { digits } => ("round_sig_figs", digits).into_py_any(py),
                 IRFunctionExpr::Truncate { decimals } => ("truncate", decimals).into_py_any(py),
                 IRFunctionExpr::Floor => ("floor",).into_py_any(py),
@@ -2110,21 +2162,21 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 },
                 IRFunctionExpr::MinHorizontal => ("min_horizontal",).into_py_any(py),
                 // Tuples consumed by external engines (e.g., cudf-polars):
-                // Mean/Std/Var: (EwmFunction, alpha, adjust, bias, min_periods, ignore_nulls)
-                // Sum: (EwmFunction, alpha, min_periods, ignore_nulls)
+                // Mean/Std/Var: (EwmFunction, alpha, adjust, bias, min_samples, ignore_nulls)
+                // Sum: (EwmFunction, alpha, min_samples, ignore_nulls)
                 IRFunctionExpr::EwmMean { options } => (
                     PyEwmFunction::Mean,
                     options.alpha,
                     options.adjust,
                     options.bias,
-                    options.min_periods,
+                    options.min_samples,
                     options.ignore_nulls,
                 )
                     .into_py_any(py),
                 IRFunctionExpr::EwmSum { options } => (
                     PyEwmFunction::Sum,
                     options.alpha,
-                    options.min_periods,
+                    options.min_samples,
                     options.ignore_nulls,
                 )
                     .into_py_any(py),
@@ -2133,7 +2185,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     options.alpha,
                     options.adjust,
                     options.bias,
-                    options.min_periods,
+                    options.min_samples,
                     options.ignore_nulls,
                 )
                     .into_py_any(py),
@@ -2142,7 +2194,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     options.alpha,
                     options.adjust,
                     options.bias,
-                    options.min_periods,
+                    options.min_samples,
                     options.ignore_nulls,
                 )
                     .into_py_any(py),
@@ -2193,10 +2245,41 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::EwmSumBy { half_life } => {
                     (PyEwmFunction::SumBy, Wrap(*half_life)).into_py_any(py)
                 },
-                IRFunctionExpr::RowEncode(..) => {
-                    return Err(PyNotImplementedError::new_err("row_encode"));
+                IRFunctionExpr::RowEncode {
+                    variant,
+                    output,
+                    encode_nulls,
+                    propagate_nulls,
+                    ..
+                } => {
+                    let output = match output {
+                        RowEncodingOutputType::AlwaysBinaryOffset => "always_binary_offset",
+                        RowEncodingOutputType::AlwaysBinary => "always_binary",
+                        RowEncodingOutputType::Optimal => "optimal",
+                    };
+                    match variant {
+                        RowEncodingVariant::Unordered => (
+                            "row_encode_unordered",
+                            output,
+                            encode_nulls,
+                            propagate_nulls,
+                        )
+                            .into_py_any(py),
+                        RowEncodingVariant::Ordered {
+                            descending,
+                            nulls_last,
+                        } => (
+                            "row_encode_ordered",
+                            descending,
+                            nulls_last,
+                            output,
+                            encode_nulls,
+                            propagate_nulls,
+                        )
+                            .into_py_any(py),
+                    }
                 },
-                IRFunctionExpr::RowDecode(..) => {
+                IRFunctionExpr::RowDecode { .. } => {
                     return Err(PyNotImplementedError::new_err("row_decode"));
                 },
                 #[cfg(feature = "approx_quantile")]
@@ -2236,6 +2319,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
             partition_by,
             order_by,
             mapping,
+            may_reorder: _,
         } => {
             let function = function.0;
             let partition_by = partition_by.iter().map(|n| n.0).collect();

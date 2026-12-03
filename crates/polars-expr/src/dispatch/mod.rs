@@ -3,7 +3,7 @@ use std::sync::Arc;
 use polars_compute::rolling::QuantileMethod;
 use polars_core::error::PolarsResult;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{Column, GroupPositions};
+use polars_core::prelude::{Column, ExplodeOptions, GroupPositions};
 use polars_plan::dsl::{ColumnsUdf, SpecialEq};
 use polars_plan::plans::{AExpr, IRBooleanFunction, IRFunctionExpr, IRPowFunction};
 use polars_plan::prelude::expr_ir::ExprIR;
@@ -141,6 +141,8 @@ mod temporal;
 mod trigonometry;
 
 pub use groups_dispatch::drop_items;
+#[cfg(feature = "range")]
+pub use range::{int_range, int_range_bounds};
 
 /// `input` and `expr_arena` let a function pick a variant based on its arguments, e.g. a
 /// constant argument that can be prepared once.
@@ -194,6 +196,7 @@ pub fn function_expr_to_udf(
         F::Hash(seed) => {
             map!(misc::row_hash, seed)
         },
+        F::Mm3Hash => map!(misc::mm3_hash),
         #[cfg(feature = "arg_where")]
         F::ArgWhere => {
             wrap!(misc::arg_where)
@@ -310,8 +313,8 @@ pub fn function_expr_to_udf(
             descending,
             nulls_last,
         } => map!(misc::arg_sort, descending, nulls_last),
-        F::MinBy => map_as_slice!(misc::min_by),
-        F::MaxBy => map_as_slice!(misc::max_by),
+        F::MinBy { order } => map_as_slice!(misc::min_by, order),
+        F::MaxBy { order } => map_as_slice!(misc::max_by, order),
         F::Product => map!(misc::product),
         F::Repeat => map_as_slice!(misc::repeat),
         #[cfg(feature = "rank")]
@@ -353,8 +356,17 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "approx_unique")]
         F::ApproxNUnique => map!(misc::approx_n_unique),
         #[cfg(feature = "approx_quantile")]
-        F::ApproxQuantileSketch { method, error } => {
-            map!(misc::approx_quantile_sketch, &method, error)
+        F::ApproxQuantileSketch {
+            method,
+            error,
+            failure_probability,
+        } => {
+            map!(
+                misc::approx_quantile_sketch,
+                &method,
+                error,
+                failure_probability
+            )
         },
         #[cfg(feature = "approx_quantile")]
         F::ApproxQuantileEstimate { values_dtype } => {
@@ -376,6 +388,8 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "log")]
         F::Entropy { base, normalize } => map!(misc::entropy, base, normalize),
         #[cfg(feature = "log")]
+        F::XLogY { base } => map_as_slice!(misc::x_log_y, base),
+        #[cfg(feature = "log")]
         F::Log => map_as_slice!(misc::log),
         #[cfg(feature = "log")]
         F::Log1p => map!(misc::log1p),
@@ -391,6 +405,7 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),
         #[cfg(feature = "round_series")]
@@ -559,12 +574,36 @@ pub fn function_expr_to_udf(
         F::Reinterpret(dtype) => map!(misc::reinterpret, &dtype),
         F::ExtendConstant => map_as_slice!(misc::extend_constant),
 
-        F::RowEncode(dts, variants) => {
-            map_as_slice!(misc::row_encode, dts.clone(), variants.clone())
+        F::RowEncode {
+            dtypes,
+            variant,
+            output,
+            encode_nulls,
+            propagate_nulls,
+        } => {
+            map_as_slice!(
+                misc::row_encode,
+                dtypes.clone(),
+                variant.clone(),
+                output.clone(),
+                encode_nulls.clone(),
+                propagate_nulls
+            )
         },
         #[cfg(feature = "dtype-struct")]
-        F::RowDecode(fs, variants) => {
-            map_as_slice!(misc::row_decode, fs.clone(), variants.clone())
+        F::RowDecode {
+            fields,
+            variant,
+            output,
+            encode_nulls,
+        } => {
+            map_as_slice!(
+                misc::row_decode,
+                fields.clone(),
+                variant.clone(),
+                output.clone(),
+                encode_nulls.clone()
+            )
         },
         F::DynamicPred { pred, .. } => {
             map_as_slice!(misc::dynamic_pred, &pred)
@@ -583,6 +622,23 @@ pub trait GroupsUdf: Send + Sync + 'static {
         groups: &'a GroupPositions,
         state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>>;
+}
+
+pub fn explode_groups_udf(options: ExplodeOptions) -> SpecialEq<Arc<dyn GroupsUdf>> {
+    struct Explode(ExplodeOptions);
+    impl GroupsUdf for Explode {
+        fn evaluate_on_groups<'a>(
+            &self,
+            inputs: &[Arc<dyn PhysicalExpr>],
+            df: &DataFrame,
+            groups: &'a GroupPositions,
+            state: &ExecutionState,
+        ) -> PolarsResult<AggregationContext<'a>> {
+            groups_dispatch::explode(inputs, df, groups, state, self.0)
+        }
+    }
+
+    SpecialEq::new(Arc::new(Explode(options)) as Arc<dyn GroupsUdf>)
 }
 
 pub fn function_expr_to_groups_udf(func: &IRFunctionExpr) -> Option<SpecialEq<Arc<dyn GroupsUdf>>> {

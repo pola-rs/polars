@@ -2,9 +2,9 @@ use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::Mutex;
 
-use deletion::DeletionFilesList;
+use deletion::{DeletionFilesList, IcebergEqualityGroup};
 use polars_buffer::Buffer;
-use polars_core::schema::iceberg::IcebergSchemaRef;
+use polars_core::schema::iceberg::{IcebergColumn, IcebergSchemaRef};
 use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_io::cloud::CloudOptions;
 #[cfg(feature = "csv")]
@@ -26,6 +26,9 @@ use super::*;
 use crate::dsl::default_values::DefaultFieldValues;
 pub mod default_values;
 pub mod deletion;
+mod field_selection;
+pub(crate) use field_selection::insert_merged;
+pub use field_selection::{FieldSelection, ScanFieldSelection};
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -245,7 +248,7 @@ impl MetadataPerSource {
                     n_surviving += 1;
                 }
                 // Note: may degrade to Unresolved if the invariant (first source index == 0)
-                // cannot be uphold.
+                // cannot be upheld.
                 Self::new(kept, n_surviving)
             },
             Self::Full(s) => {
@@ -404,6 +407,78 @@ impl FileScanIR {
         }
     }
 
+    /// Whether scans of this type can ever be read as one scan with other scans.
+    pub(crate) fn supports_concat_sources(&self) -> bool {
+        match self {
+            #[cfg(feature = "csv")]
+            Self::Csv { .. } => true,
+            #[cfg(feature = "json")]
+            Self::NDJson { .. } => true,
+            #[cfg(feature = "parquet")]
+            Self::Parquet { .. } => true,
+            #[cfg(feature = "ipc")]
+            Self::Ipc { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether scans of `self` and `other` can be read as one scan over the sources of both.
+    pub(crate) fn can_concat_sources(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(feature = "csv")]
+            (Self::Csv { options: l }, Self::Csv { options: r }) => l == r,
+            #[cfg(feature = "json")]
+            (Self::NDJson { options: l }, Self::NDJson { options: r }) => l == r,
+            #[cfg(feature = "parquet")]
+            (Self::Parquet { options: l, .. }, Self::Parquet { options: r, .. }) => l == r,
+            #[cfg(feature = "ipc")]
+            (Self::Ipc { options: l, .. }, Self::Ipc { options: r, .. }) => l == r,
+            _ => false,
+        }
+    }
+
+    /// The scan type for the sources of `parts` read one after another. Each part holds a scan
+    /// type and its number of sources. `parts` must not be empty, and all parts must pass
+    /// [`Self::can_concat_sources`].
+    pub(crate) fn concat_sources(parts: &[(&Self, usize)]) -> Self {
+        let (first, _) = parts[0];
+        match first {
+            #[cfg(feature = "parquet")]
+            Self::Parquet { options, .. } => {
+                let mut entries = Vec::new();
+                let mut bytes = Some(Vec::new());
+                let mut n_sources = 0;
+                for (scan_type, len) in parts {
+                    let Self::Parquet {
+                        metadata_per_source,
+                        bytes_per_source,
+                        ..
+                    } = scan_type
+                    else {
+                        unreachable!()
+                    };
+                    entries.extend(
+                        metadata_per_source
+                            .iter_resolved()
+                            .map(|(i, md)| (n_sources + i, md.clone())),
+                    );
+                    bytes = bytes.zip(bytes_per_source.as_ref()).map(|(mut out, b)| {
+                        out.extend_from_slice(b);
+                        out
+                    });
+                    n_sources += len;
+                }
+                Self::Parquet {
+                    options: options.clone(),
+                    metadata_per_source: MetadataPerSource::new(entries, n_sources),
+                    bytes_per_source: bytes.map(Buffer::from),
+                }
+            },
+            // Csv and NDJson have no per-source state, Ipc `metadata` belongs to source 0.
+            _ => first.clone(),
+        }
+    }
+
     /// Re-index pre-decoded per-source state after a source-list filter.
     ///
     /// `surviving_indices` yields ascending indices into the pre-filter list.
@@ -479,7 +554,8 @@ pub enum MissingColumnsPolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct CastColumnsPolicy {
-    /// Allow casting when target dtype is lossless supertype
+    /// Allow casting when target dtype is lossless supertype. This also allows widening
+    /// the precision of decimals with equal scale.
     pub integer_upcast: bool,
 
     /// Allow casting integers to floats.
@@ -515,7 +591,9 @@ pub struct CastColumnsPolicy {
     /// DataType::Categorical to string
     pub categorical_to_string: bool,
 
+    /// Target struct fields that the incoming struct lacks: raise, or insert them as null.
     pub missing_struct_fields: MissingColumnsPolicy,
+    /// Incoming struct fields that the target struct lacks: raise, or drop them.
     pub extra_struct_fields: ExtraColumnsPolicy,
 }
 
@@ -558,14 +636,33 @@ pub enum ExtraColumnsPolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum ColumnMapping {
-    Iceberg(IcebergSchemaRef),
+    Iceberg {
+        schema: IcebergSchemaRef,
+        /// Whether the table has a name mapping (`schema.name-mapping.default`), which data
+        /// files without field IDs are read with. Mapped names are only kept for the fields of
+        /// `schema`, so a mapping that only names fields the schema no longer has leaves none.
+        has_name_mapping: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-pub struct TableStatistics(pub Arc<DataFrame>);
+pub struct TableStatistics(pub Arc<DataFrame>, pub StatisticsBounds);
 
+/// How the per-file bounds of [`TableStatistics`] relate to the values of their file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum StatisticsBounds {
+    /// The values lie within the bounds. Good enough to skip files.
+    Loose,
+    /// Integer, decimal, date, time and boolean bounds are actual values of the file (Iceberg),
+    /// so they answer aggregates.
+    Tight,
+}
+
+// Compares frames by identity. A frame always comes with the same marker.
 impl PartialEq for TableStatistics {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -588,6 +685,28 @@ impl std::ops::Deref for TableStatistics {
     }
 }
 
+/// Partition values with one row per source. These feed the same machinery as hive
+/// partitions parsed from paths, but need not come from paths, e.g. Delta *must* read
+/// them from its log.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct HivePartitions(pub Arc<DataFrame>);
+
+impl PartialEq for HivePartitions {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HivePartitions {}
+
+impl Hash for HivePartitions {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(Arc::as_ptr(&self.0) as *const () as usize);
+    }
+}
+
 /// Scan arguments shared across different scan types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -607,6 +726,9 @@ pub struct UnifiedScanArgs {
     pub hidden_file_prefix: Option<Arc<[PlSmallStr]>>,
 
     pub projection: Option<Arc<[PlSmallStr]>>,
+    /// The struct fields to read of the projected columns not read whole. Set by projection
+    /// pushdown; `output_schema` then holds the pruned dtypes.
+    pub field_selection: Option<Arc<ScanFieldSelection>>,
     pub column_mapping: Option<ColumnMapping>,
     /// Default values for missing columns.
     pub default_values: Option<DefaultFieldValues>,
@@ -621,6 +743,8 @@ pub struct UnifiedScanArgs {
 
     pub deletion_files: Option<DeletionFilesList>,
     pub table_statistics: Option<TableStatistics>,
+    /// Used instead of parsing hive partitions from the source paths.
+    pub hive_partitions: Option<HivePartitions>,
     /// Stores (physical, deleted) row counts of the table if known upfront (e.g. for Iceberg).
     /// This allows for row-count queries to succeed without scanning all files.
     ///
@@ -643,8 +767,152 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
+    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
+    /// after reading.
+    pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
+        let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
+            return Ok(());
+        };
+        deletes.validate(Some(num_sources))?;
+        if !deletes.has_equality_deletes() {
+            return Ok(());
+        }
+        self.row_count = None;
+
+        // Keys take the names of the table's name mapping, for data files without field IDs.
+        if let Some(ColumnMapping::Iceberg { schema, .. }) = &self.column_mapping {
+            let unnamed = |c: &IcebergColumn| {
+                c.mapped_names.is_empty()
+                    && schema
+                        .get(&c.physical_id)
+                        .is_some_and(|s| !s.mapped_names.is_empty())
+            };
+            if deletes
+                .equality_groups
+                .iter()
+                .any(|g| g.key_schema.values().any(unnamed))
+            {
+                let mut deletes = deletes.as_ref().clone();
+                deletes.equality_groups = deletes
+                    .equality_groups
+                    .iter()
+                    .map(|group| {
+                        let mut key_schema = group.key_schema.as_ref().clone();
+                        for column in key_schema.values_mut() {
+                            if unnamed(column) {
+                                column.mapped_names =
+                                    schema[&column.physical_id].mapped_names.clone();
+                            }
+                        }
+                        IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: group.files.clone(),
+                        }
+                    })
+                    .collect();
+                self.deletion_files = Some(DeletionFilesList::Iceberg(Arc::new(deletes)));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_row_index_or_slice(&self) -> bool {
         self.row_index.is_some() || self.pre_slice.is_some()
+    }
+
+    /// Whether these arguments hold state that only applies to this scan, so the scan can never
+    /// be read as part of a scan over more sources. A row index and a slice restart for every
+    /// scan, and deletion files, table statistics, hive partitions and default values are indexed
+    /// by source.
+    pub(crate) fn has_per_scan_state(&self) -> bool {
+        self.row_index.is_some()
+            || self.pre_slice.is_some()
+            || self.deletion_files.is_some()
+            || self.table_statistics.is_some()
+            || self.hive_partitions.is_some()
+            || self.default_values.is_some()
+    }
+
+    /// Whether scans with `self` and `other` can be read as one scan over the sources of both.
+    pub(crate) fn can_concat_sources(&self, other: &Self) -> bool {
+        !self.has_per_scan_state()
+            && !other.has_per_scan_state()
+            && self.concat_key() == other.concat_key()
+    }
+
+    /// The fields that must be equal for scans to be read as one scan.
+    fn concat_key(&self) -> impl PartialEq + '_ {
+        let Self {
+            schema,
+            cloud_options,
+            hive_options,
+            rechunk: _,
+            cache,
+            glob,
+            expand_paths,
+            hidden_file_prefix,
+            projection,
+            field_selection,
+            column_mapping,
+            default_values: _,
+            row_index: _,
+            pre_slice: _,
+            cast_columns_policy,
+            missing_columns_policy,
+            extra_columns_policy,
+            include_file_paths,
+            deletion_files: _,
+            table_statistics: _,
+            hive_partitions: _,
+            row_count: _,
+            source_sizes: _,
+            resolve_heavy_sources,
+        } = self;
+        (
+            (
+                schema,
+                cloud_options,
+                hive_options,
+                cache,
+                glob,
+                expand_paths,
+            ),
+            (
+                hidden_file_prefix,
+                projection,
+                field_selection,
+                column_mapping,
+                cast_columns_policy,
+            ),
+            (
+                missing_columns_policy,
+                extra_columns_policy,
+                include_file_paths,
+                resolve_heavy_sources,
+            ),
+        )
+    }
+
+    /// The arguments for the sources of `parts` read one after another. `parts` must not be
+    /// empty, and all parts must pass [`Self::can_concat_sources`].
+    pub(crate) fn concat_sources(parts: &[&Self]) -> Self {
+        let mut out = parts[0].clone();
+        out.row_count = parts
+            .iter()
+            .map(|args| args.row_count)
+            .try_fold((0, 0), |(physical, deleted), count| {
+                count.map(|(p, d)| (physical + p, deleted + d))
+            });
+        out.source_sizes = parts
+            .iter()
+            .all(|args| args.source_sizes.is_some())
+            .then(|| {
+                parts
+                    .iter()
+                    .flat_map(|args| args.source_sizes.as_deref().unwrap().iter().copied())
+                    .collect()
+            });
+        out
     }
 }
 
@@ -661,6 +929,7 @@ impl Default for UnifiedScanArgs {
             expand_paths: true,
             hidden_file_prefix: None,
             projection: None,
+            field_selection: None,
             column_mapping: None,
             default_values: None,
             row_index: None,
@@ -671,6 +940,7 @@ impl Default for UnifiedScanArgs {
             include_file_paths: None,
             deletion_files: None,
             table_statistics: None,
+            hive_partitions: None,
             row_count: None,
             source_sizes: None,
             resolve_heavy_sources: None,
@@ -1029,6 +1299,22 @@ impl CastColumnsPolicy {
             return match get_numeric_upcast_supertype_lossless(incoming_dtype, target_dtype) {
                 Some(ref v) if v == target_dtype => Ok(true),
                 _ => mismatch_err("incoming dtype cannot safely cast to target dtype"),
+            };
+        }
+
+        // Decimal precision widening with equal scale (allowed Iceberg type promotion).
+        #[cfg(feature = "dtype-decimal")]
+        if let (
+            DataType::Decimal(target_precision, target_scale),
+            DataType::Decimal(incoming_precision, incoming_scale),
+        ) = (target_dtype, incoming_dtype)
+        {
+            return if target_scale != incoming_scale || target_precision < incoming_precision {
+                mismatch_err("incoming dtype cannot safely cast to target dtype")
+            } else if self.integer_upcast {
+                Ok(true)
+            } else {
+                mismatch_err("hint: pass cast_options=pl.ScanCastOptions(integer_cast='upcast')")
             };
         }
 

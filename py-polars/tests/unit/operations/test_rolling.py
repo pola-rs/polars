@@ -11,7 +11,7 @@ from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import ClosedInterval, PolarsIntegerType
+    from polars._typing import ClosedInterval, EngineType, PolarsIntegerType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -653,6 +653,97 @@ def test_rolling_unsupported_22065() -> None:
         pl.Series("a", [[None]], pl.List(pl.Null)).rolling_sum(10)
 
 
+@pytest.mark.parametrize(
+    ("values", "expr"),
+    [
+        (["1", "2"], pl.col("x").rolling_mean(2)),
+        (["1", "2"], pl.col("x").rolling_quantile(0.5, window_size=2)),
+        (["1", "2"], pl.col("x").rolling_std(2)),
+        (["1", "2"], pl.col("x").rolling_mean_by("t", window_size="2i")),
+        (["1", "2"], pl.col("x").rolling_sum(2, weights=[1.0, 1.0])),
+        ([[1], [2]], pl.col("x").rolling_std(2)),
+        ([[1], [2]], pl.col("x").rolling_mean(2)),
+        ([date(2020, 1, 1), date(2020, 1, 2)], pl.col("x").rolling_var(2)),
+        ([date(2020, 1, 1), date(2020, 1, 2)], pl.col("x").rolling_std(2)),
+        (
+            [datetime(2020, 1, 1), datetime(2020, 1, 2)],
+            pl.col("x").rolling_std_by("t", window_size="2i"),
+        ),
+        (
+            [date(2020, 1, 1), date(2020, 1, 2)],
+            pl.col("x").rolling_min(2, weights=[1.0, 1.0]),
+        ),
+        (
+            [timedelta(1), timedelta(2)],
+            pl.col("x").rolling_sum(2, weights=[1.0, 1.0]),
+        ),
+        (pl.Series([1, 2], dtype=pl.Decimal(10, 2)), pl.col("x").rolling_sum(2)),
+        (pl.Series([1, 2], dtype=pl.Decimal(10, 2)), pl.col("x").rolling_max(2)),
+        ([True, False], pl.col("x").rolling_skew(2)),
+    ],
+)
+def test_rolling_unsupported_dtype_raises_at_planning(
+    values: Any, expr: pl.Expr
+) -> None:
+    lf = pl.LazyFrame({"x": values, "t": [0, 1]}).select(expr)
+    with pytest.raises(InvalidOperationError, match="operation not supported"):
+        lf.collect_schema()
+    with pytest.raises(InvalidOperationError, match="operation not supported"):
+        lf.collect()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("x").rolling_mean(2),
+        pl.col("x").rolling_median(2),
+        pl.col("x").rolling_var(2),
+        pl.col("x").rolling_std(2),
+        pl.col("x").rolling_mean_by("t", window_size="2i"),
+        pl.col("x").rolling_quantile_by("t", window_size="2i", quantile=0.5),
+        pl.col("x").rolling_var_by("t", window_size="2i"),
+        pl.col("x").rolling_std_by("t", window_size="2i"),
+        pl.col("x").rolling_mean(2, weights=[1.0, 2.0]),
+        pl.col("x").rolling_std(2, weights=[1.0, 2.0]),
+        pl.col("x").rolling_sum(2, weights=[1.0, 2.0]),
+        pl.col("x").rolling_min(2, weights=[1.0, 2.0]),
+        pl.col("x").rolling_max(2, weights=[1.0, 2.0]),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype", [pl.Float16, pl.Float32, pl.Int64, pl.Boolean, pl.Decimal(10, 2)]
+)
+def test_rolling_dtype_matches_schema(expr: pl.Expr, dtype: pl.DataType) -> None:
+    values = [True, False, True] if dtype == pl.Boolean else [1, 2, 4]
+    lf = pl.LazyFrame({"x": pl.Series(values, dtype=dtype), "t": [0, 1, 2]})
+    lf = lf.select(expr)
+    out = lf.collect()
+    assert lf.collect_schema() == out.schema
+    expected = dtype if dtype in (pl.Float16, pl.Float32) else pl.Float64
+    assert out.schema["x"] == expected
+
+
+@pytest.mark.parametrize(
+    ("values", "expr", "expected"),
+    [
+        # The variance 65536 is out of Float16 range, the standard deviation isn't.
+        ([0, 512], pl.col("x").rolling_std(2, ddof=0), 256.0),
+        ([0, 512], pl.col("x").rolling_std(2, ddof=0, weights=[1.0, 1.0]), 256.0),
+        ([0, 512], pl.col("x").rolling_std_by("t", window_size="2i", ddof=0), 256.0),
+        # The sum 120000 is out of Float16 range, the mean isn't.
+        ([60000, 60000], pl.col("x").rolling_mean(2), 60000.0),
+        ([60000, 60000], pl.col("x").rolling_mean_by("t", window_size="2i"), 60000.0),
+    ],
+)
+def test_rolling_float16_intermediate_out_of_range(
+    values: list[int], expr: pl.Expr, expected: float
+) -> None:
+    lf = pl.LazyFrame({"x": pl.Series(values, dtype=pl.Float16), "t": [0, 1]})
+    out = lf.select(expr).collect().to_series()
+    assert out.dtype == pl.Float16
+    assert out[-1] == expected
+
+
 def test_rolling_mean_f32_22936() -> None:
     arr = np.array(
         [
@@ -863,6 +954,77 @@ def test_rolling_in_over_25280() -> None:
     assert_frame_equal(df, result)
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    ("method", "kwargs", "expected"),
+    [
+        ("rolling", {"period": "2i"}, [[10], [10, 30], [20, 50], [30, 70], [40, 90]]),
+        (
+            "rolling",
+            {"period": "3i"},
+            [[10], [10, 30], [10, 30, 50], [20, 50, 70], [30, 70, 90]],
+        ),
+        # Windows with gaps, overlapping windows and tiling windows.
+        ("group_by_dynamic", {"every": "2i", "period": "1i"}, [[10], [30], [50]]),
+        (
+            "group_by_dynamic",
+            {"every": "1i", "period": "3i"},
+            [[10, 30, 50], [20, 50, 70], [30, 70, 90], [40, 90], [50]],
+        ),
+        (
+            "group_by_dynamic",
+            {"every": "2i", "period": "2i"},
+            [[10, 30], [30, 70], [50]],
+        ),
+    ],
+)
+def test_rolling_nested_in_slice_groups_30328(
+    method: str, kwargs: dict[str, str], expected: list[list[int]], engine: EngineType
+) -> None:
+    lf = pl.LazyFrame({"t": range(5), "x": [10, 20, 30, 40, 50]})
+    q = getattr(lf, method)("t", **kwargs)
+    inner = pl.col("x").sum().rolling("t", period="2i")
+
+    assert q.agg(inner).collect(engine=engine)["x"].to_list() == expected
+    out = q.agg(inner.first()).collect(engine=engine)["x"].to_list()
+    assert out == [v[0] for v in expected]
+    if method == "rolling":
+        nested = lf.select(inner.rolling("t", period=kwargs["period"]))
+        assert nested.collect(engine=engine)["x"].to_list() == expected
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_rolling_nested_in_rolling_30328(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"t": range(5), "x": [10, 20, 30, 40, 50]})
+    inner = pl.col("x").sum().rolling("t", period="2i")
+
+    # Empty outer windows.
+    q = lf.rolling("t", period="1i", closed="none").agg(inner)
+    assert q.collect(engine=engine)["x"].to_list() == [[]] * 5
+
+    # Combined with an outer column.
+    q = lf.rolling("t", period="2i").agg(inner + pl.col("x"))
+    expected = [[20], [20, 50], [40, 80], [60, 110], [80, 140]]
+    assert q.collect(engine=engine)["x"].to_list() == expected
+
+    # Nested windows of overlapping outer windows are not monotonic.
+    q = lf.rolling("t", period="3i").agg(pl.col("x").min().rolling("t", period="2i"))
+    expected = [[10], [10, 10], [10, 10, 20], [20, 20, 30], [30, 30, 40]]
+    assert q.collect(engine=engine)["x"].to_list() == expected
+
+    # Empty nested windows.
+    inner = pl.col("x").min().rolling("t", period="1i", offset="1i")
+    q = lf.rolling("t", period="3i").agg(inner)
+    out = q.collect(engine=engine)["x"].to_list()
+    assert out == [
+        [None],
+        [None, None],
+        [30, None, None],
+        [40, None, None],
+        [50, None, None],
+    ]
+
+
 def test_rolling_with_slice() -> None:
     lf = (
         pl.LazyFrame({"a": [0, 5, 2, 1, 3]})
@@ -963,3 +1125,18 @@ def test_rolling_window_size_zero_23434(
         getattr(s, method)(window_size=0),
         pl.Series(expected, dtype=pl.Float64),
     )
+
+
+def test_rolling_per_row_with_per_group_scalar() -> None:
+    df = pl.DataFrame(
+        {"t": [0, 1, 2, 0, 1], "g": [1, 1, 1, 2, 2], "x": [1, 2, 4, 3, 5]}
+    )
+    x = pl.col.x
+    out = df.rolling("t", period="2i", group_by="g").agg(
+        sub=x - x.first(),
+        fill_null=x.fill_null(x.max()),
+        shifted=x.shift(1) - x.first(),
+    )
+    assert out["sub"].to_list() == [[0], [0, 1], [0, 2], [0], [0, 2]]
+    assert out["fill_null"].to_list() == [[1], [1, 2], [2, 4], [3], [3, 5]]
+    assert out["shifted"].to_list() == [[None], [None, 0], [None, 0], [None], [None, 0]]

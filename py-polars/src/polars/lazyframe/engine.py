@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         CsvQuoteStyle,
         IpcCompression,
         ParquetCompression,
+        ParquetEncryption,
         ParquetMetadata,
         PostOptCallback,
         StorageOptionsDict,
@@ -197,6 +198,7 @@ class Engine(ABC):
         sync_on_close: SyncOnCloseMethod | None,
         metadata: ParquetMetadata | None,
         arrow_schema: ArrowSchemaExportable | None,
+        encryption: ParquetEncryption | None,
         mkdir: bool,
         optimizations: QueryOptFlags,
         sinked_paths_callback: SinkedPathsCallback | None,
@@ -493,6 +495,7 @@ class _LocalEngine(Engine):
         sync_on_close: SyncOnCloseMethod | None,
         metadata: ParquetMetadata | None,
         arrow_schema: ArrowSchemaExportable | None,
+        encryption: ParquetEncryption | None,
         mkdir: bool,
         optimizations: QueryOptFlags,
         sinked_paths_callback: SinkedPathsCallback | None,
@@ -513,6 +516,7 @@ class _LocalEngine(Engine):
                 sync_on_close=sync_on_close,
                 metadata=metadata,
                 arrow_schema=arrow_schema,
+                encryption=encryption,
                 mkdir=mkdir,
                 sinked_paths_callback=sinked_paths_callback,
             ),
@@ -702,7 +706,7 @@ class InMemoryEngine(_LocalEngine):
     monitoring : bool, default None
         Whether to monitor queries run by this engine. ``None`` uses the setting from
         :meth:`Config.enable_monitoring`; ``True`` or ``False`` overrides it. Setting
-        this to ``True`` requires the ``polars-cloud`` package.
+        this to ``True`` requires the ``polars-nanook`` package.
     """
 
     _name = "in-memory"
@@ -717,7 +721,7 @@ class StreamingEngine(_LocalEngine):
     monitoring : bool, default None
         Whether to monitor queries run by this engine. ``None`` uses the setting from
         :meth:`Config.enable_monitoring`; ``True`` or ``False`` overrides it. Setting
-        this to ``True`` requires the ``polars-cloud`` package.
+        this to ``True`` requires the ``polars-nanook`` package.
 
     Examples
     --------

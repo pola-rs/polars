@@ -22,6 +22,7 @@ polars-buffer = { workspace = true }
 polars-error = { workspace = true }
 polars-utils = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 strength_reduce = { workspace = true }
@@ -30,7 +31,6 @@ zmij = { workspace = true, optional = true }
 
 [dev-dependencies]
 bigdecimal = { workspace = true }
-num-bigint = { workspace = true }
 rand = { workspace = true }
 
 polars-arrow = { workspace = true, features = ["proptest"] }
@@ -54,7 +54,7 @@ nightly = []
 simd = ["polars-arrow/simd"]
 approx_unique = []
 approx_quantile = []
-dtype-array = []
+dtype-array = ["polars-arrow/dtype-array"]
 dtype-decimal = ["polars-arrow/dtype-decimal", "dtype-i128"]
 dtype-i128 = []
 dtype-u128 = []

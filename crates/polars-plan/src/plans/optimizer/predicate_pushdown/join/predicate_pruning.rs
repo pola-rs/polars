@@ -1,7 +1,8 @@
 use polars_core::chunked_array::cast::CastOptions;
 
 use super::*;
-use crate::plans::aexpr::{ExprPushdownGroup, is_inherently_nondeterministic};
+use crate::plans::aexpr::{ExprPushdownGroup, is_elementwise_rec, is_inherently_nondeterministic};
+use crate::plans::optimizer::join_predicate_fusion::can_fuse_predicate;
 
 fn commutes_with_filter(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
     matches!(
@@ -508,6 +509,91 @@ pub(super) fn non_null_side_for_column(
     }
 }
 
+/// Whether the join condition allows the join to become stricter. With a non-equality
+/// component, `left_on`/`right_on` are not equality keys, so the coalesced key columns
+/// can't be mapped to the new join type. A stricter join lets filters reach its inputs, so
+/// the match condition must also give the same result on filtered inputs.
+pub(super) fn join_condition_allows_downgrade(
+    options: &JoinOptionsIR,
+    expr_arena: &Arena<AExpr>,
+) -> bool {
+    if options.is_pure_equi() {
+        return true;
+    }
+    if options.args.should_coalesce() || options.options.has_fused_predicate() {
+        return false;
+    }
+    match &options.options {
+        JoinTypeOptionsIR::CrossAndFilter { predicate } => {
+            commutes_with_filter(predicate, expr_arena)
+        },
+        condition => condition
+            .left_on()
+            .chain(condition.right_on())
+            .all(|e| commutes_with_filter(e, expr_arena)),
+    }
+}
+
+/// The join sides on which `acc_predicates` drop the rows that are null.
+fn non_null_side(
+    acc_predicates: &PlIndexMap<PlSmallStr, ExprIR>,
+    schema_left: &Schema,
+    schema_right: &Schema,
+    options: &JoinOptionsIR,
+    expr_arena: &Arena<AExpr>,
+) -> ExprOrigin {
+    let mut non_null_side = ExprOrigin::None;
+    for predicate in acc_predicates.values() {
+        for node in MintermIter::new(predicate.node(), expr_arena) {
+            predicate_non_null_column_outputs(node, expr_arena, &mut |non_null_column| {
+                non_null_side |=
+                    non_null_side_for_column(non_null_column, schema_left, schema_right, options);
+            });
+        }
+    }
+    non_null_side
+}
+
+/// Makes an outer join with a non-equi condition stricter when `acc_predicates` drop the rows
+/// that are null on one side. This runs before the condition is pushed down and the join
+/// algorithm is picked, so both see the new join type. The join keeps its columns, so the
+/// output schema does not change. Joins that must be validated are left to
+/// `try_rewrite_join_type`, as a cross join can't validate.
+pub(super) fn try_downgrade_non_equi_join(
+    schema_left: &Schema,
+    schema_right: &Schema,
+    options: &mut Arc<JoinOptionsIR>,
+    acc_predicates: &PlIndexMap<PlSmallStr, ExprIR>,
+    expr_arena: &Arena<AExpr>,
+) {
+    if options.is_pure_equi()
+        || options.args.validation.needs_checks()
+        || !join_condition_allows_downgrade(options, expr_arena)
+    {
+        return;
+    }
+    let side = non_null_side(
+        acc_predicates,
+        schema_left,
+        schema_right,
+        options,
+        expr_arena,
+    );
+    let Some(new_join_type) = downgraded_join_type(&options.args.how, side) else {
+        return;
+    };
+    let options = Arc::make_mut(options);
+    options.args.how = match (new_join_type, &options.options) {
+        // An inner join keeps its condition in this form.
+        (JoinType::Inner, JoinTypeOptionsIR::CrossAndFilter { .. }) => JoinType::Cross,
+        #[cfg(feature = "iejoin")]
+        (JoinType::Inner, JoinTypeOptionsIR::IEJoin { .. }) => JoinType::IEJoin,
+        #[cfg(feature = "iejoin")]
+        (JoinType::Inner, JoinTypeOptionsIR::Range { .. }) => JoinType::Range,
+        (new_join_type, _) => new_join_type,
+    };
+}
+
 /// The stricter join an outer join becomes when a filter above it drops rows that are null
 /// on `non_null_side`.
 pub(super) fn downgraded_join_type(how: &JoinType, non_null_side: ExprOrigin) -> Option<JoinType> {
@@ -576,8 +662,10 @@ pub fn try_rewrite_join_type(
     // to return any post-select (inserted inner joins will use JoinCoalesce::KeepColumns).
     (|| {
         // Outer ON conditions must be fully captured by the selected join algorithm.
-        let is_outer_non_equi =
-            matches!(options.args.how, JoinType::Left | JoinType::Right) && options.is_non_equi();
+        let is_outer_non_equi = matches!(
+            options.args.how,
+            JoinType::Left | JoinType::Right | JoinType::Full
+        ) && options.is_non_equi();
 
         if is_outer_non_equi {
             if !try_rewrite_outer_equi_join(
@@ -588,6 +676,7 @@ pub fn try_rewrite_join_type(
                 left_on,
                 right_on,
                 expr_arena,
+                streaming,
             )? {
                 #[cfg(feature = "iejoin")]
                 try_rewrite_outer_iejoin(
@@ -628,28 +717,32 @@ pub fn try_rewrite_join_type(
         // We are in a cross join + filter
         // Try converting to inner join
         assert!(matches!(options.args.how, JoinType::Cross));
-        let equality_conditions = take_equi_join_keys(
-            acc_predicates,
-            expr_arena,
-            schema_left,
-            schema_right,
-            output_schema,
-            &suffix,
-        )?;
-
-        if !equality_conditions.is_empty() {
-            let join_options = Arc::make_mut(options);
-            join_options.args.how = JoinType::Inner;
-            join_options.args.coalesce = JoinCoalesce::KeepColumns;
-            push_equi_join_keys(
-                equality_conditions,
+        for key_op in [Operator::Eq, Operator::EqValidity] {
+            let equality_conditions = take_equi_join_keys(
+                acc_predicates,
                 expr_arena,
+                schema_left,
                 schema_right,
+                output_schema,
                 &suffix,
-                left_on,
-                right_on,
-            );
-            return Ok(());
+                key_op,
+            )?;
+
+            if !equality_conditions.is_empty() {
+                let join_options = Arc::make_mut(options);
+                join_options.args.how = JoinType::Inner;
+                join_options.args.coalesce = JoinCoalesce::KeepColumns;
+                join_options.args.nulls_equal = key_op == Operator::EqValidity;
+                push_equi_join_keys(
+                    equality_conditions,
+                    expr_arena,
+                    schema_right,
+                    &suffix,
+                    left_on,
+                    right_on,
+                );
+                return Ok(());
+            }
         }
 
         // Try converting cross join to double-bounded RangeJoin.
@@ -865,35 +958,47 @@ pub fn try_rewrite_join_type(
         coalesced_to_right = lhs_input_column_keys_iter!().collect();
     }
 
-    let mut non_null_side = ExprOrigin::None;
-
-    for predicate in acc_predicates.values() {
-        for node in MintermIter::new(predicate.node(), expr_arena) {
-            predicate_non_null_column_outputs(node, expr_arena, &mut |non_null_column| {
-                non_null_side |=
-                    non_null_side_for_column(non_null_column, schema_left, schema_right, options);
-            });
-        }
-    }
-
-    let Some(new_join_type) = downgraded_join_type(&options.args.how, non_null_side) else {
+    let side = non_null_side(
+        acc_predicates,
+        schema_left,
+        schema_right,
+        options,
+        expr_arena,
+    );
+    let Some(new_join_type) = downgraded_join_type(&options.args.how, side) else {
         return Ok(None);
     };
 
-    let options = Arc::make_mut(options);
-    // Ensure JoinSpecific is materialized to a specific config option, as we change the join type.
-    options.args.coalesce = if options.args.should_coalesce() {
+    // Materialize JoinSpecific before changing the join type.
+    let coalesce = if should_coalesce {
         JoinCoalesce::CoalesceColumns
     } else {
         JoinCoalesce::KeepColumns
     };
-    let original_join_type = std::mem::replace(&mut options.args.how, new_join_type.clone());
-    let original_output_schema = match (&original_join_type, &new_join_type) {
-        (JoinType::Right, _) | (_, JoinType::Right) => std::mem::replace(
-            output_schema,
-            det_join_schema(schema_left, schema_right, options).unwrap(),
-        ),
-        _ => {
+    let original_join_type = options.args.how.clone();
+
+    // A coalescing right join keeps the right keys and drops the left keys, which can
+    // introduce a suffix collision when changing to or from that join type.
+    let new_output_schema = if matches!(original_join_type, JoinType::Right)
+        || matches!(new_join_type, JoinType::Right)
+    {
+        let mut candidate = (**options).clone();
+        candidate.args.how = new_join_type.clone();
+        candidate.args.coalesce = coalesce;
+        match det_join_schema(schema_left, schema_right, &candidate) {
+            Err(PolarsError::Duplicate(_)) => return Ok(None),
+            result => Some(result?),
+        }
+    } else {
+        None
+    };
+
+    let options = Arc::make_mut(options);
+    options.args.how = new_join_type.clone();
+    options.args.coalesce = coalesce;
+    let original_output_schema = match new_output_schema {
+        Some(schema) => std::mem::replace(output_schema, schema),
+        None => {
             debug_assert_eq!(
                 output_schema,
                 &det_join_schema(schema_left, schema_right, options).unwrap()
@@ -905,6 +1010,8 @@ pub fn try_rewrite_join_type(
     // Maps the original join output names to the new join output names (used for mapping column
     // references of the predicates).
     let mut original_to_new_names_map: PlIndexMap<PlSmallStr, PlSmallStr> = Default::default();
+    // Original join output names whose new column has another dtype.
+    let mut original_to_new_casts: PlIndexMap<PlSmallStr, DataType> = Default::default();
     // Projects the new join output table back into the original join output table.
     let mut project_to_original: Option<Vec<ExprIR>> = None;
 
@@ -969,16 +1076,30 @@ pub fn try_rewrite_join_type(
                     let new_key_output_name = lhs_input_key.clone();
                     let rhs_input_key = rhs_input_key.clone();
 
-                    let node = expr_arena.add(AExpr::Column(lhs_input_key.clone()));
+                    let mut node = expr_arena.add(AExpr::Column(new_key_output_name.clone()));
+                    // The right-join outputs the right key, which can have another dtype.
+                    let rhs_dtype = schema_right.get(&rhs_input_key).unwrap();
+                    let dtypes_differ = schema_left.get(&new_key_output_name).unwrap() != rhs_dtype;
+                    if dtypes_differ {
+                        node = expr_arena.add(AExpr::Cast {
+                            expr: node,
+                            dtype: rhs_dtype.clone(),
+                            options: CastOptions::Overflowing,
+                        });
+                        original_to_new_casts
+                            .insert(original_key_output_name.clone(), rhs_dtype.clone());
+                    }
                     let mut ae = ExprIR::from_node(node, expr_arena);
 
-                    if original_key_output_name != new_key_output_name {
-                        // E.g. left_on=col(a), right_on=col(b)
-                        // rhs_output_key = 'b', lhs_input_key = 'a', the original right-join is supposed to output 'b'.
+                    if original_key_output_name != new_key_output_name || dtypes_differ {
                         original_to_new_names_map.insert(
                             original_key_output_name.clone(),
                             new_key_output_name.clone(),
                         );
+                    }
+                    if original_key_output_name != new_key_output_name {
+                        // E.g. left_on=col(a), right_on=col(b)
+                        // rhs_output_key = 'b', lhs_input_key = 'a', the original right-join is supposed to output 'b'.
                         ae.set_alias(original_key_output_name)
                     }
 
@@ -1194,7 +1315,12 @@ pub fn try_rewrite_join_type(
         assert!(project_to_original.is_some());
 
         for (_, predicate_expr) in acc_predicates.iter_mut() {
-            map_column_references(predicate_expr, expr_arena, &original_to_new_names_map);
+            map_column_references_with_casts(
+                predicate_expr,
+                expr_arena,
+                &original_to_new_names_map,
+                &original_to_new_casts,
+            );
         }
     }
 
@@ -1224,6 +1350,7 @@ pub fn try_rewrite_join_type(
 }
 
 /// Recognize an equi join independently of inequality algorithm restrictions.
+#[expect(clippy::too_many_arguments)]
 fn try_rewrite_outer_equi_join(
     schema_left: &SchemaRef,
     schema_right: &SchemaRef,
@@ -1232,6 +1359,7 @@ fn try_rewrite_outer_equi_join(
     left_on: &mut Vec<ExprIR>,
     right_on: &mut Vec<ExprIR>,
     expr_arena: &mut Arena<AExpr>,
+    streaming: bool,
 ) -> PolarsResult<bool> {
     let JoinTypeOptionsIR::CrossAndFilter { predicate } = &options.options else {
         return Ok(false);
@@ -1243,21 +1371,90 @@ fn try_rewrite_outer_equi_join(
     let mut remaining = init_indexmap(None);
     let mut dedup = PredicateDedupState::default();
     insert_predicate_dedup(&mut remaining, predicate, expr_arena, &mut dedup);
-    let keys = take_equi_join_keys(
-        &mut remaining,
-        expr_arena,
-        schema_left,
-        schema_right,
-        output_schema,
-        &suffix,
-    )?;
-    if !remaining.is_empty() || keys.is_empty() {
+    let mut nulls_equal = false;
+    let mut keys = Vec::new();
+    for key_op in [Operator::Eq, Operator::EqValidity] {
+        keys = take_equi_join_keys(
+            &mut remaining,
+            expr_arena,
+            schema_left,
+            schema_right,
+            output_schema,
+            &suffix,
+            key_op,
+        )?;
+        if !keys.is_empty() {
+            nulls_equal = key_op == Operator::EqValidity;
+            break;
+        }
+    }
+    if keys.is_empty() {
         return Ok(false);
     }
+    let mut fused = Vec::new();
+    if !remaining.is_empty() {
+        let mut left_mask = None;
+        let mut right_mask = None;
+        // A condition on both inputs is checked by the join for each pair with equal keys. Only
+        // the streaming engine supports this for outer joins.
+        let can_fuse = streaming
+            && options.args.maintain_order == MaintainOrderJoin::None
+            && options.args.slice.is_none();
+        let conditions: Vec<Node> = remaining
+            .values()
+            .flat_map(|p| MintermIter::new(p.node(), expr_arena))
+            .collect();
+        for node in conditions {
+            if !is_elementwise_rec(node, expr_arena) {
+                return Ok(false);
+            }
+            let origin = ExprOrigin::get_expr_origin(
+                node,
+                expr_arena,
+                schema_left,
+                schema_right,
+                &suffix,
+                None,
+            )?;
+            let mask = match origin {
+                ExprOrigin::Left | ExprOrigin::None => &mut left_mask,
+                ExprOrigin::Right => &mut right_mask,
+                _ if can_fuse && can_fuse_predicate(node, expr_arena) => {
+                    fused.push(ExprIR::from_node(node, expr_arena));
+                    continue;
+                },
+                _ => return Ok(false),
+            };
+            *mask = Some(match mask.take() {
+                Some(m) => AExprBuilder::new_from_node(m).and(node, expr_arena).node(),
+                None => node,
+            });
+        }
+        // A condition on one input gives a null key to the rows where it does not hold, and a
+        // null key matches nothing.
+        if nulls_equal && (left_mask.is_some() || right_mask.is_some()) {
+            return Ok(false);
+        }
+        let key = &mut keys[0];
+        for (mask, key) in [
+            (left_mask, &mut key.input_lhs),
+            (right_mask, &mut key.input_rhs),
+        ] {
+            if let Some(mask) = mask {
+                let dtype = expr_arena
+                    .get(*key)
+                    .to_dtype(&ToFieldContext::new(expr_arena, output_schema))?;
+                let null = AExprBuilder::lit_scalar(Scalar::null(dtype), expr_arena);
+                *key = AExprBuilder::when_then_otherwise(mask, *key, null, expr_arena).node();
+            }
+        }
+    }
     let on = push_equi_join_keys(keys, expr_arena, schema_right, &suffix, left_on, right_on);
-    Arc::make_mut(options).options = JoinTypeOptionsIR::Equi {
+    let options = Arc::make_mut(options);
+    options.args.nulls_equal = nulls_equal;
+    options.options = JoinTypeOptionsIR::Equi {
         on,
-        fused_predicate: None,
+        fused_predicate: combine_predicates(fused, expr_arena),
     };
     Ok(true)
 }
@@ -1280,7 +1477,10 @@ fn try_rewrite_outer_iejoin(
 
     let suffix = options.args.suffix().clone();
 
-    if matches!(options.args.maintain_order, MaintainOrderJoin::None) {
+    // IEJoin evaluates its keys per input, which is only valid for elementwise predicates.
+    if matches!(options.args.maintain_order, MaintainOrderJoin::None)
+        && is_elementwise_rec(predicate.node(), expr_arena)
+    {
         let mut on_local: PlIndexMap<PlSmallStr, ExprIR> = init_indexmap(None);
         let mut local_dedup = PredicateDedupState::default();
         insert_predicate_dedup(&mut on_local, &predicate, expr_arena, &mut local_dedup);
@@ -1371,14 +1571,11 @@ fn take_equi_join_keys(
     schema_right: &Schema,
     output_schema: &Schema,
     suffix: &str,
+    key_op: Operator,
 ) -> PolarsResult<Vec<EquiJoinKeys>> {
     let keys = take_predicates_mut(acc_predicates, expr_arena, |ae, _ae_node, expr_arena| {
         Ok(match ae {
-            AExpr::BinaryExpr {
-                left,
-                op: Operator::Eq,
-                right,
-            } => {
+            AExpr::BinaryExpr { left, op, right } if *op == key_op => {
                 let left_origin = ExprOrigin::get_expr_origin(
                     *left,
                     expr_arena,

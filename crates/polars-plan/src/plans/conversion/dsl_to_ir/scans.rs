@@ -18,7 +18,7 @@ use super::*;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "parquet")]
 use crate::plans::parquet_footers::{
-    read_footers, read_parquet_metadata, read_parquet_num_rows, resolve_for_splitting,
+    read_footers, read_parquet_metadata, read_parquet_num_rows, resolve_for_planning,
     select_footer_indices,
 };
 
@@ -113,7 +113,7 @@ pub(super) async fn dsl_to_ir(
             );
         }
 
-        // For cloud we must deduplicate files. Serialization/deserialization leads to Arc's losing there
+        // For cloud we must deduplicate files. Serialization/deserialization leads to Arc's losing their
         // sharing.
         let (mut file_info, scan_type_ir) = {
             cache_file_info
@@ -136,7 +136,9 @@ pub(super) async fn dsl_to_ir(
             unified_scan_args.hive_options.enabled = Some(false);
         }
 
-        let hive_parts = if unified_scan_args.hive_options.enabled.unwrap()
+        let hive_parts = if let Some(hive_partitions) = unified_scan_args.hive_partitions.take() {
+            Some(HivePartitionsDf::try_new(&hive_partitions, sources.len())?)
+        } else if unified_scan_args.hive_options.enabled.unwrap()
             && let Some(file_schema) = file_info.reader_schema.as_ref()
         {
             let paths = sources
@@ -279,7 +281,37 @@ fn prepare_schemas(
     })
 }
 
+/// Whether a (decompressed) slice from progressive schema inference holds the rest of the file:
+/// everything was fetched, and when compressed, the decompressor gave less than was asked for.
+#[cfg(any(feature = "json", feature = "csv"))]
+fn slice_reaches_eof(
+    offset: usize,
+    file_size: usize,
+    compression: Option<SupportedCompression>,
+    bytes_read: usize,
+    read_size: usize,
+) -> bool {
+    offset >= file_size && (compression.is_none() || bytes_read < read_size)
+}
+
+/// Before EOF a slice from progressive schema inference may end inside a row. Keep only the
+/// complete rows, so that we neither count nor infer from an incomplete row. `complete_len`
+/// returns the length of the complete rows in the given bytes.
+#[cfg(any(feature = "json", feature = "csv"))]
+fn complete_rows(
+    slice: Buffer<u8>,
+    at_eof: bool,
+    complete_len: impl FnOnce(&[u8]) -> usize,
+) -> Buffer<u8> {
+    if at_eof {
+        return slice;
+    }
+    let complete_len = complete_len(&slice);
+    slice.sliced(..complete_len)
+}
+
 #[cfg(feature = "parquet")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn parquet_file_info(
     sources: &ScanSources,
     row_index: Option<&RowIndex>,
@@ -288,7 +320,10 @@ pub(super) async fn parquet_file_info(
     // See `UnifiedScanArgs::resolve_heavy_sources`.
     resolve_heavy_sources: Option<NonZeroU32>,
     use_statistics: bool,
+    // Keys the column statistics by output column.
+    column_mapping: Option<&ColumnMapping>,
     #[allow(unused)] cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&polars_io::parquet::encryption::ParquetDecryption>,
 ) -> PolarsResult<(FileInfo, MetadataPerSource)> {
     use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
     use polars_core::error::feature_gated;
@@ -306,7 +341,9 @@ pub(super) async fn parquet_file_info(
             let first_path = first_scan_source.as_path().unwrap();
             feature_gated!("cloud", {
                 let mut reader =
-                    ParquetObjectStore::from_uri(first_path.clone(), cloud_options, None).await?;
+                    ParquetObjectStore::from_uri(first_path.clone(), cloud_options, None)
+                        .await?
+                        .with_decryption(decryption)?;
                 PolarsResult::Ok((
                     reader.schema().await?,
                     reader.num_rows().await?,
@@ -315,7 +352,14 @@ pub(super) async fn parquet_file_info(
             })
         } else {
             let memslice = first_scan_source.to_memslice()?;
-            let mut reader = ParquetReader::new(Cursor::new(memslice));
+            let mut cursor = Cursor::new(memslice);
+            let metadata = polars_parquet::parquet::read::read_metadata_with_decryption(
+                &mut cursor,
+                polars_io::parquet::encryption::file_decryption_properties(decryption)?.as_ref(),
+                None,
+            )?;
+            let mut reader = ParquetReader::new(cursor);
+            reader.set_metadata(Arc::new(metadata));
             PolarsResult::Ok((
                 reader.schema()?,
                 reader.num_rows()?,
@@ -382,7 +426,7 @@ pub(super) async fn parquet_file_info(
                 let rest_fut = async move {
                     let mut futures = (1..n_sources)
                         .map(|i| async move {
-                            read_parquet_num_rows(sources.at(i), cloud_options).await
+                            read_parquet_num_rows(sources.at(i), cloud_options, decryption).await
                         })
                         .collect::<FuturesUnordered<_>>();
 
@@ -418,7 +462,7 @@ pub(super) async fn parquet_file_info(
                     debug_assert!(b.iter().all(|&size| size > 0));
                 });
                 let rest_fut = async move {
-                    let pairs = read_footers(sources, sample, cloud_options).await;
+                    let pairs = read_footers(sources, sample, cloud_options, decryption).await;
                     let rows = pairs
                         .iter()
                         .fold(0usize, |acc, (_, m)| acc.saturating_add(m.num_rows));
@@ -495,7 +539,7 @@ pub(super) async fn parquet_file_info(
                 // with file 0; `None` marks a file that failed to decode.
                 let rest_fut = async move {
                     let mut futures = (1..n_sources)
-                        .map(|i| read_parquet_metadata(sources.at(i), cloud_options))
+                        .map(|i| read_parquet_metadata(sources.at(i), cloud_options, decryption))
                         .collect::<FuturesOrdered<_>>();
                     let mut rest: Vec<Option<FileMetadataRef>> = Vec::with_capacity(n_sources - 1);
                     while let Some(file_result) = futures.next().await {
@@ -541,9 +585,17 @@ pub(super) async fn parquet_file_info(
     };
 
     let columns = if use_statistics {
+        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref());
+        let matching = match column_mapping {
+            Some(mapping) => ColumnMatching::Mapped(mapping),
+            None => ColumnMatching::ByName(&file_0_schema),
+        };
+        let metadata: Vec<_> = resolved.metadata_per_source.iter_resolved().collect();
         parquet_column_stats(
-            resolved.metadata_per_source.resolved_metadata(),
+            &metadata,
             resolved.metadata_per_source.is_full(),
+            matching,
+            polars_config::config().scan_chunk_statistics(),
         )
     } else {
         ScanColumnStatsMap::default()
@@ -558,6 +610,85 @@ pub(super) async fn parquet_file_info(
     Ok((file_info, resolved.metadata_per_source))
 }
 
+/// The footers of a parquet scan that distributed planning reads, and the column
+/// statistics they hold.
+///
+/// When the scan is split over partitions (`resolve_heavy_sources`) and the size of each
+/// source is known, `bytes_per_source`, this reads source 0 and the heavy sources, to split
+/// them by row group. With `statistics`, it also reads a sample of the other sources and
+/// returns the column statistics of every footer read, including those of each sampled row
+/// group. Each file's columns are matched by name to `schema`, the scan's schema, or
+/// through the scan's column mapping if it has one. It doesn't depend on the scan's
+/// `use_statistics` option, which the reader uses to skip row groups.
+#[cfg(feature = "parquet")]
+pub(crate) async fn planning_footers(
+    sources: &ScanSources,
+    bytes_per_source: Option<&[u64]>,
+    unified_scan_args: &UnifiedScanArgs,
+    schema: &Schema,
+    decryption: Option<&polars_io::parquet::encryption::ParquetDecryption>,
+    statistics: bool,
+) -> (MetadataPerSource, ScanColumnStatsMap) {
+    let (Some(n_parts), Some(bytes)) = (unified_scan_args.resolve_heavy_sources, bytes_per_source)
+    else {
+        return (Unresolved, ScanColumnStatsMap::default());
+    };
+    let metadata_per_source = resolve_for_planning(
+        sources,
+        bytes,
+        n_parts,
+        statistics,
+        unified_scan_args.cloud_options.as_ref(),
+        decryption,
+    )
+    .await;
+    if !statistics {
+        return (metadata_per_source, ScanColumnStatsMap::default());
+    }
+    let file_columns = file_column_schema(schema, unified_scan_args);
+    let matching = match &unified_scan_args.column_mapping {
+        Some(mapping) => ColumnMatching::Mapped(mapping),
+        None => ColumnMatching::ByName(&file_columns),
+    };
+    let metadata: Vec<_> = metadata_per_source.iter_resolved().collect();
+    let columns = parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    (metadata_per_source, columns)
+}
+
+/// The columns of `schema`, the scan's output schema, that come from the files: without
+/// the row index and file path columns, which a file's column of the same name must not
+/// give its statistics to.
+#[cfg(feature = "parquet")]
+fn file_column_schema<'a>(
+    schema: &'a Schema,
+    unified_scan_args: &UnifiedScanArgs,
+) -> std::borrow::Cow<'a, Schema> {
+    use std::borrow::Cow;
+
+    let row_index = unified_scan_args.row_index.as_ref().map(|r| &r.name);
+    let file_path = unified_scan_args.include_file_paths.as_ref();
+    if row_index.is_none() && file_path.is_none() {
+        return Cow::Borrowed(schema);
+    }
+    let mut schema = schema.clone();
+    for name in row_index.into_iter().chain(file_path) {
+        schema.remove(name);
+    }
+    Cow::Owned(schema)
+}
+
+/// How [`parquet_column_stats`] matches the root columns of each file to the scan's
+/// columns.
+#[cfg(feature = "parquet")]
+#[derive(Clone, Copy)]
+enum ColumnMatching<'a> {
+    /// By name, to the columns of this schema, whose types the bounds are cast to.
+    ByName(&'a Schema),
+    /// Through a column mapping, which keys the statistics by output column and gives
+    /// the types the bounds are cast to.
+    Mapped(&'a ColumnMapping),
+}
+
 /// Relative error
 #[cfg(feature = "parquet")]
 const DISTINCT_COUNT_REL_ERR: f32 = 1.0;
@@ -566,16 +697,27 @@ const DISTINCT_COUNT_REL_ERR: f32 = 1.0;
 #[cfg(feature = "parquet")]
 const CHUNK_BUDGET: usize = 8192;
 
+/// Column chunks whose bounds are read at most to get exact integer ranges of a
+/// sampled scan. A scan with more of them gets ranges from its sampled row groups.
+#[cfg(feature = "parquet")]
+const RANGE_CHUNK_BUDGET: usize = 1 << 20;
+
 /// Fold per-column statistics out of the resolved parquet footers.
 ///
 /// Row groups beyond [`CHUNK_BUDGET`] chunks are sampled, which turns the
-/// per-column counts and ranges into estimates.
+/// per-column counts into estimates. Integer ranges are still folded over all row
+/// groups up to [`RANGE_CHUNK_BUDGET`] chunks, and are estimates beyond it.
 ///
-/// `complete` says whether the footers cover every source.
+/// `complete` says whether the footers cover every source. `matching` says how each
+/// file's columns are matched to the scan's columns. A file whose columns can't be
+/// matched is left out. With `keep_row_groups`, each column's stats also hold the
+/// statistics of every sampled row group.
 #[cfg(feature = "parquet")]
 fn parquet_column_stats(
-    metadata: &[polars_io::parquet::metadata::FileMetadataRef],
+    metadata: &[(usize, &polars_io::parquet::metadata::FileMetadataRef)],
     complete: bool,
+    matching: ColumnMatching<'_>,
+    keep_row_groups: bool,
 ) -> ScanColumnStatsMap {
     /// accumulated statistics over one root column (parquet leaf columns are excluded).
     #[derive(Default)]
@@ -588,22 +730,34 @@ fn parquet_column_stats(
         distinct: Option<u64>,
         /// The column is nested, so leaf null counts are not the root's.
         nested: bool,
-        /// Inclusive integer range folded over the chunks read so far.
-        int_range: Option<(i128, i128)>,
-        /// Set once a chunk carried no range, so part of the column is missing
-        /// from the fold.
-        int_range_incomplete: bool,
+        int_range: IntRangeAcc,
+        /// The statistics of this column in each sampled row group, in the order the
+        /// row groups are visited, collected only with `keep_row_groups`.
+        row_groups: Option<Vec<RowGroupStats>>,
     }
 
-    let resolved_rows: u64 = metadata.iter().map(|m| m.num_rows as u64).sum();
+    let files: Vec<_> = metadata
+        .iter()
+        .filter_map(|&(source, m)| Some((source, m, file_columns(m, matching)?)))
+        .collect();
+    // Without the files left out, the footers no longer cover every source.
+    let complete = complete && files.len() == metadata.len();
+    // A column mapping may fill a column that a file lacks with a default value, which
+    // the other files' integer range needn't hold.
+    let partly_missing = match matching {
+        ColumnMatching::Mapped(_) => partly_missing_columns(&files),
+        ColumnMatching::ByName(_) => PlIndexSet::default(),
+    };
+
+    let resolved_rows: u64 = files.iter().map(|(_, m, _)| m.num_rows as u64).sum();
     if resolved_rows == 0 {
         return ScanColumnStatsMap::default();
     }
 
-    let n_row_groups: usize = metadata.iter().map(|m| m.row_groups.len()).sum();
-    let Some(n_columns) = metadata
+    let n_row_groups: usize = files.iter().map(|(_, m, _)| m.row_groups.len()).sum();
+    let Some(n_columns) = files
         .iter()
-        .flat_map(|m| m.row_groups.first())
+        .flat_map(|(_, m, _)| m.row_groups.first())
         .map(|rg| rg.n_columns())
         .max()
         .filter(|n| *n > 0)
@@ -613,34 +767,76 @@ fn parquet_column_stats(
 
     let stride = n_row_groups.div_ceil((CHUNK_BUDGET / n_columns).max(1));
     let sampled = stride > 1;
+    let n_chunks: usize = files
+        .iter()
+        .map(|(_, m, _)| {
+            let n_columns = m.row_groups.first().map_or(0, |rg| rg.n_columns());
+            m.row_groups.len().saturating_mul(n_columns)
+        })
+        .fold(0, usize::saturating_add);
+    let exact_int_ranges =
+        (sampled && n_chunks <= RANGE_CHUNK_BUDGET).then(|| exact_int_ranges(&files));
 
     #[allow(clippy::disallowed_types)]
     let mut acc: PlHashMap<PlSmallStr, Acc> = PlHashMap::default();
     let mut sampled_rows: u64 = 0;
     let mut sampled_groups: u64 = 0;
 
-    for (footer_buf, rg) in metadata
+    for ((source, m, columns), rg) in files
         .iter()
-        .flat_map(|m| m.row_groups.iter().map(move |rg| (&m.footer_buf, rg)))
+        .flat_map(|file| file.1.row_groups.iter().map(move |rg| (file, rg)))
         .step_by(stride)
     {
+        let footer_buf = &m.footer_buf;
         sampled_rows += rg.num_rows() as u64;
         sampled_groups += 1;
 
-        for chunk in rg.parquet_columns() {
+        for (leaf, chunk) in rg.parquet_columns().iter().enumerate() {
             let path = &chunk.descriptor().path_in_schema;
-            let Some(root) = path.first() else {
+            let Some(column) = path.first().and_then(|root| columns.get(root)) else {
                 continue;
             };
-            let a = match acc.get_mut(root) {
+            let a = match acc.get_mut(&column.name) {
                 Some(a) => a,
-                None => acc.entry(root.clone()).or_default(),
+                None => acc.entry(column.name.clone()).or_insert_with(|| Acc {
+                    row_groups: keep_row_groups.then(Vec::new),
+                    ..Default::default()
+                }),
             };
 
             a.nested |= path.len() > 1;
+            a.int_range.incomplete |= is_nested_chunk(chunk) || !column.same_values;
+
+            // Encrypted columns may be missing metadata if their key is unavailable.
+            let (Ok(uncompressed_size), Ok(num_values)) =
+                (chunk.uncompressed_size(), chunk.num_values())
+            else {
+                a.nulls_unknown = true;
+                a.int_range.incomplete = true;
+                // Without this row group, the others would no longer stand for the
+                // sample's rows.
+                a.row_groups = None;
+                continue;
+            };
+
+            // A nested column is stored as several parquet leaf columns, whose bounds
+            // don't add up to bounds of the column, so it gets no per-row-group
+            // statistics.
+            if a.nested {
+                a.row_groups = None;
+            }
+            if let Some(row_groups) = &mut a.row_groups {
+                match row_group_stats(*source, &column.field, m, rg, leaf) {
+                    Some(mut stats) => {
+                        stats.bounds = stats.bounds.and_then(|b| cast_bounds(b, &column.dtype));
+                        row_groups.push(stats)
+                    },
+                    None => a.row_groups = None,
+                }
+            }
             a.uncompressed = a
                 .uncompressed
-                .saturating_add(chunk.uncompressed_size().max(0) as u64);
+                .saturating_add(uncompressed_size.max(0) as u64);
 
             let chunk_nulls = chunk.null_count().filter(|n| *n >= 0).map(|n| n as u64);
             match chunk_nulls {
@@ -649,24 +845,15 @@ fn parquet_column_stats(
             }
 
             // A distinct count may not exceed the values actually present.
-            let non_null =
-                (chunk.num_values().max(0) as u64).saturating_sub(chunk_nulls.unwrap_or(0));
+            let non_null = (num_values.max(0) as u64).saturating_sub(chunk_nulls.unwrap_or(0));
             if let Some(d) = chunk.distinct_count().filter(|d| *d >= 0)
                 && d as u64 <= non_null
             {
                 a.distinct = Some(a.distinct.unwrap_or(0).max(d as u64));
             }
 
-            if !a.int_range_incomplete {
-                match chunk_int_range(chunk, footer_buf) {
-                    Some((min, max)) => {
-                        a.int_range = Some(match a.int_range {
-                            Some((lo, hi)) => (lo.min(min), hi.max(max)),
-                            None => (min, max),
-                        });
-                    },
-                    None => a.int_range_incomplete = true,
-                }
+            if exact_int_ranges.is_none() {
+                a.int_range.fold(chunk, footer_buf);
             }
         }
     }
@@ -677,8 +864,18 @@ fn parquet_column_stats(
     // One sampled row group says nothing about how far the others reach.
     let widen_range = sampled && sampled_groups > 1;
 
-    acc.into_iter()
+    let mut columns: ScanColumnStatsMap = acc
+        .into_iter()
         .map(|(name, a)| {
+            let int_range = match &exact_int_ranges {
+                Some(ranges) => ranges.get(&name).and_then(IntRangeAcc::range),
+                None if widen_range => a
+                    .int_range
+                    .range()
+                    .map(|r| widen_sampled_range(r, sampled_groups)),
+                None => a.int_range.range(),
+            };
+            let int_range_sampled = sampled && exact_int_ranges.is_none();
             let stats = ScanColumnStats {
                 distinct: match a.distinct {
                     Some(d) => Card::Approx {
@@ -696,18 +893,261 @@ fn parquet_column_stats(
                     Card::Exact(a.nulls)
                 },
                 avg_byte_width: Some(a.uncompressed as f32 / sampled_rows as f32),
-                int_range: if a.int_range_incomplete || a.nested {
-                    None
-                } else if widen_range {
-                    a.int_range.map(|r| widen_sampled_range(r, sampled_groups))
-                } else {
-                    a.int_range
-                },
-                int_range_partial: !complete || (sampled && !widen_range),
+                int_range: if a.nested { None } else { int_range },
+                int_range_partial: !complete
+                    || (int_range_sampled && !widen_range)
+                    || partly_missing.contains(&name),
+                sampled_row_groups: a.row_groups.map(Arc::from),
+                int_range_sampled,
             };
             (name, stats)
         })
+        .collect();
+
+    // A column missing from the sampled row groups still has its exact range.
+    for (name, range) in exact_int_ranges.into_iter().flatten() {
+        if let Some(range) = range.range()
+            && !columns.contains_key(&name)
+        {
+            let int_range_partial = !complete || partly_missing.contains(&name);
+            columns.insert(
+                name,
+                ScanColumnStats {
+                    distinct: Card::Unknown,
+                    null_count: Card::Unknown,
+                    avg_byte_width: None,
+                    int_range: Some(range),
+                    int_range_partial,
+                    sampled_row_groups: None,
+                    int_range_sampled: false,
+                },
+            );
+        }
+    }
+    columns
+}
+
+/// The scan columns that the root columns of one parquet file are read as, keyed by the
+/// root column's name in the file. Root columns the scan doesn't read are left out.
+#[cfg(feature = "parquet")]
+type FileColumns = PlIndexMap<PlSmallStr, FileColumn>;
+
+/// The scan column that a root column of a parquet file is read as.
+#[cfg(feature = "parquet")]
+struct FileColumn {
+    /// The scan column's name, which keys the statistics.
+    name: PlSmallStr,
+    /// The scan column's type, which the bounds are cast to.
+    dtype: DataType,
+    /// The root column's field in the file, whose type the bounds are decoded as.
+    field: ArrowField,
+    /// Whether the file stores the integers that the scan reads, so that their range
+    /// holds for the scan column. It doesn't where the scan reads the column as another
+    /// type, e.g. a date (days) as a timestamp (microseconds).
+    same_values: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl FileColumn {
+    /// The scan column `name` of type `dtype`, read from the root column `field`.
+    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> Self {
+        let file_dtype = DataType::from_arrow_field(field);
+        let same_values = file_dtype == dtype || (file_dtype.is_integer() && dtype.is_integer());
+        Self {
+            name,
+            dtype,
+            field: field.clone(),
+            same_values,
+        }
+    }
+}
+
+/// The scan columns that the root columns of the file with footer `metadata` are read
+/// as. Through a column mapping, they are matched by field ID, or by the table's name
+/// mapping in a file without field IDs. `None` if the file's schema can't be read, or
+/// its columns can't be matched to the table's. The reader fails on such a file if it
+/// projects the unmatched columns.
+#[cfg(feature = "parquet")]
+fn file_columns(
+    metadata: &polars_io::parquet::metadata::FileMetadata,
+    matching: ColumnMatching<'_>,
+) -> Option<FileColumns> {
+    use polars_core::schema::iceberg::IcebergSchema;
+
+    let file_schema = polars_parquet::read::infer_schema(metadata).ok()?;
+    let columns = match matching {
+        ColumnMatching::ByName(schema) => file_schema
+            .iter_values()
+            .filter_map(|field| {
+                let dtype = schema.get(&field.name)?.clone();
+                let column = FileColumn::new(field, field.name.clone(), dtype);
+                Some((field.name.clone(), column))
+            })
+            .collect(),
+        ColumnMatching::Mapped(ColumnMapping::Iceberg {
+            schema: table,
+            has_name_mapping,
+        }) => {
+            let matched = IcebergSchema::from_arrow_schema_with_name_mapping(
+                &file_schema,
+                table,
+                *has_name_mapping,
+            )
+            .ok()?;
+            matched
+                .values()
+                .filter_map(|column| {
+                    let table_column = table.get(&column.physical_id)?;
+                    let field = file_schema.get(&column.name)?;
+                    let dtype = table_column.type_.to_polars_dtype();
+                    let scan_column = FileColumn::new(field, table_column.name.clone(), dtype);
+                    Some((column.name.clone(), scan_column))
+                })
+                .collect()
+        },
+    };
+    Some(columns)
+}
+
+/// The scan columns that some of the `files` with rows lack.
+#[cfg(feature = "parquet")]
+fn partly_missing_columns(
+    files: &[(
+        usize,
+        &polars_io::parquet::metadata::FileMetadataRef,
+        FileColumns,
+    )],
+) -> PlIndexSet<PlSmallStr> {
+    let mut files_with_column: PlIndexMap<&PlSmallStr, usize> = PlIndexMap::default();
+    let mut files_with_rows = 0;
+    for (_, _, columns) in files.iter().filter(|(_, m, _)| m.num_rows > 0) {
+        files_with_rows += 1;
+        for column in columns.values() {
+            *files_with_column.entry(&column.name).or_default() += 1;
+        }
+    }
+    files_with_column
+        .into_iter()
+        .filter(|(_, n)| *n < files_with_rows)
+        .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// The statistics of one column in one sampled row group, or `None` if the footer
+/// doesn't hold the column chunk's sizes, as for an encrypted column without its key.
+/// `leaf` is the index of the column's chunk within `row_group`, `metadata` is the
+/// footer of the file that holds the row group, `source` is that file's index among the
+/// scan's sources, and `field` is the arrow field the bounds are decoded as.
+#[cfg(feature = "parquet")]
+fn row_group_stats(
+    source: usize,
+    field: &ArrowField,
+    metadata: &polars_io::parquet::metadata::FileMetadata,
+    row_group: &polars_parquet::read::RowGroupMetadata,
+    leaf: usize,
+) -> Option<RowGroupStats> {
+    use polars_parquet::parquet::schema::types::PhysicalType;
+
+    let chunk = &row_group.parquet_columns()[leaf];
+    let non_negative = |v: i64| u64::try_from(v).ok();
+    let value_width = match chunk.physical_type() {
+        PhysicalType::Int32 | PhysicalType::Float => ValueWidth::Fixed(4),
+        PhysicalType::Int64 | PhysicalType::Double => ValueWidth::Fixed(8),
+        PhysicalType::Int96 => ValueWidth::Fixed(12),
+        PhysicalType::FixedLenByteArray(width) => {
+            ValueWidth::Fixed(u32::try_from(width).unwrap_or(u32::MAX))
+        },
+        PhysicalType::Boolean => ValueWidth::Bits,
+        PhysicalType::ByteArray => ValueWidth::Variable,
+    };
+    // The dictionary page runs from its own offset up to the first data page.
+    let compressed_size = chunk.compressed_size().ok()?;
+    let dictionary_page_size = match chunk.dictionary_page_offset().ok()? {
+        Some(dict) => Some(chunk.data_page_offset().ok()? - dict),
+        None => None,
+    }
+    .filter(|&size| size > 0 && size <= compressed_size)
+    .and_then(non_negative);
+    // A categorical column is stored as its values, which its bounds are, so they are
+    // read as those.
+    let values_field;
+    let field = match field.dtype() {
+        ArrowDataType::Dictionary(_, values, _) => {
+            values_field = ArrowField::new(field.name.clone(), values.as_ref().clone(), true);
+            &values_field
+        },
+        _ => field,
+    };
+    let dtype = DataType::from_arrow_field(field);
+    let bounds = polars_parquet::read::statistics::deserialize_all(
+        field,
+        std::slice::from_ref(row_group),
+        leaf,
+        metadata.column_order(leaf),
+        &metadata.footer_buf,
+    )
+    .ok()
+    .flatten()
+    .and_then(|s| {
+        Some((
+            bound_as(s.min_value, &dtype)?,
+            bound_as(s.max_value, &dtype)?,
+        ))
+    });
+    Some(RowGroupStats {
+        source,
+        rows: row_group.num_rows() as u64,
+        null_count: chunk.null_count().and_then(non_negative),
+        distinct_count: chunk.distinct_count().and_then(non_negative),
+        value_width,
+        uncompressed_size: non_negative(chunk.uncompressed_size().ok()?).unwrap_or(0),
+        dictionary_page_size,
+        dictionary_fallback: chunk.dictionary_fallback().ok()?,
+        unencoded_byte_array_size: chunk
+            .unencoded_byte_array_data_bytes()
+            .ok()?
+            .and_then(non_negative),
+        bounds,
+    })
+}
+
+/// The minimum and maximum `bounds` cast to `dtype`, or `None` if either can't be. The
+/// bounds of a categorical column stay its values, as [`RowGroupStats::bounds`] holds
+/// them.
+#[cfg(feature = "parquet")]
+fn cast_bounds((min, max): (Scalar, Scalar), dtype: &DataType) -> Option<(Scalar, Scalar)> {
+    if dtype.is_categorical() || dtype.is_enum() {
+        return Some((min, max));
+    }
+    let cast = |v: Scalar| v.cast_with_options(dtype, CastOptions::Strict).ok();
+    Some((cast(min)?, cast(max)?))
+}
+
+/// Converts a minimum or maximum read from the footer statistics, a single-value
+/// array, to a value of `dtype`. `None` if the footer doesn't record it exactly.
+///
+/// Parquet stores a decimal as its unscaled integer, so a decimal bound is given the
+/// column's precision and scale rather than cast: a cast would read 150 as 150.00
+/// instead of 1.50.
+#[cfg(feature = "parquet")]
+fn bound_as(array: Box<dyn polars_arrow::array::Array>, dtype: &DataType) -> Option<Scalar> {
+    let raw = Series::from_arrow(PlSmallStr::EMPTY, array).ok()?;
+    let typed = match dtype {
+        #[cfg(feature = "dtype-decimal")]
+        DataType::Decimal(precision, scale) if raw.dtype().is_integer() => Some(
+            raw.cast(&DataType::Int128)
+                .ok()?
+                .i128()
+                .ok()?
+                .clone()
+                .into_decimal(*precision, *scale)
+                .ok()?
+                .into_series(),
+        ),
+        _ => raw.cast(dtype).ok(),
+    }?;
+    let value = typed.get(0).ok()?.into_static();
+    (!value.is_null()).then(|| Scalar::new(typed.dtype().clone(), value))
 }
 
 /// Widen a range folded over `groups` (at least two) evenly spaced sampled row
@@ -717,6 +1157,122 @@ fn parquet_column_stats(
 fn widen_sampled_range((min, max): (i128, i128), groups: u64) -> (i128, i128) {
     let gap = (max - min) / i128::from(groups - 1);
     (min.saturating_sub(gap), max.saturating_add(gap))
+}
+
+/// An inclusive integer range folded over column chunks.
+#[cfg(feature = "parquet")]
+#[derive(Default, Clone, Copy)]
+struct IntRangeAcc {
+    range: Option<(i128, i128)>,
+    /// Set once a chunk with values carried no range, so part of the column is
+    /// missing from the fold.
+    incomplete: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl IntRangeAcc {
+    fn fold(
+        &mut self,
+        chunk: &polars_parquet::parquet::metadata::ColumnChunkMetadata,
+        footer_buf: &[u8],
+    ) {
+        if self.incomplete {
+            return;
+        }
+        match chunk_int_range(chunk, footer_buf) {
+            Some((min, max)) => {
+                self.range = Some(match self.range {
+                    Some((lo, hi)) => (lo.min(min), hi.max(max)),
+                    None => (min, max),
+                });
+            },
+            None => self.incomplete = !chunk_has_no_values(chunk),
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.incomplete |= other.incomplete;
+        self.range = match (self.range, other.range) {
+            (Some((lo, hi)), Some((min, max))) => Some((lo.min(min), hi.max(max))),
+            (a, b) => a.or(b),
+        };
+    }
+
+    fn range(&self) -> Option<(i128, i128)> {
+        self.range.filter(|_| !self.incomplete)
+    }
+}
+
+/// The integer range of each scan column, folded over every row group of `files`.
+/// Nested columns and columns that are not integers in every file get no range.
+#[cfg(feature = "parquet")]
+#[allow(clippy::disallowed_types)]
+fn exact_int_ranges(
+    files: &[(
+        usize,
+        &polars_io::parquet::metadata::FileMetadataRef,
+        FileColumns,
+    )],
+) -> PlHashMap<PlSmallStr, IntRangeAcc> {
+    use polars_parquet::parquet::schema::types::PhysicalType;
+
+    let mut ranges: PlHashMap<PlSmallStr, IntRangeAcc> = PlHashMap::default();
+    let mut file_ranges: Vec<IntRangeAcc> = Vec::new();
+    for (_, m, file_columns) in files {
+        let Some(first) = m.row_groups.first() else {
+            continue;
+        };
+        let columns = first.parquet_columns();
+        // A column that is no integer here gets no range at all.
+        file_ranges.clear();
+        file_ranges.extend(columns.iter().map(|chunk| IntRangeAcc {
+            range: None,
+            incomplete: is_nested_chunk(chunk)
+                || !matches!(
+                    chunk.physical_type(),
+                    PhysicalType::Int32 | PhysicalType::Int64
+                ),
+        }));
+        for rg in m.row_groups.iter() {
+            for (acc, chunk) in file_ranges.iter_mut().zip(rg.parquet_columns()) {
+                acc.fold(chunk, &m.footer_buf);
+            }
+        }
+        for (acc, chunk) in file_ranges.iter().zip(columns) {
+            let path = &chunk.descriptor().path_in_schema;
+            let Some(column) = path.first().and_then(|root| file_columns.get(root)) else {
+                continue;
+            };
+            let acc = IntRangeAcc {
+                incomplete: acc.incomplete || !column.same_values,
+                ..*acc
+            };
+            match ranges.get_mut(&column.name) {
+                Some(r) => r.merge(&acc),
+                None => {
+                    ranges.insert(column.name.clone(), acc);
+                },
+            }
+        }
+    }
+    ranges
+}
+
+/// Whether the chunk is one of several leaves of its column, or holds lists.
+#[cfg(feature = "parquet")]
+fn is_nested_chunk(chunk: &polars_parquet::parquet::metadata::ColumnChunkMetadata) -> bool {
+    let descriptor = chunk.descriptor();
+    descriptor.path_in_schema.len() > 1 || descriptor.descriptor.max_rep_level > 0
+}
+
+/// Whether the footer shows the chunk holds no values, or only nulls.
+#[cfg(feature = "parquet")]
+fn chunk_has_no_values(chunk: &polars_parquet::parquet::metadata::ColumnChunkMetadata) -> bool {
+    match chunk.num_values() {
+        Ok(0) => true,
+        Ok(n) => chunk.null_count().is_some_and(|nulls| nulls >= n),
+        Err(_) => false,
+    }
 }
 
 /// Inclusive integer range of one column chunk, or `None` if it is not an integer
@@ -730,24 +1286,32 @@ fn chunk_int_range(
     footer_buf: &[u8],
 ) -> Option<(i128, i128)> {
     use polars_parquet::parquet::schema::types::PhysicalType;
-    use polars_parquet::parquet::statistics::Statistics;
 
-    if !matches!(
-        chunk.physical_type(),
-        PhysicalType::Int32 | PhysicalType::Int64
-    ) {
+    let bounds = chunk.raw_bounds(footer_buf)?;
+    if !(bounds.min_is_exact && bounds.max_is_exact) {
         return None;
     }
-    let unsigned = is_unsigned_int(&chunk.descriptor().descriptor.primitive_type);
-    match chunk.statistics(footer_buf)?.ok()? {
-        Statistics::Int32(s) if unsigned => {
-            Some((s.min_value? as u32 as i128, s.max_value? as u32 as i128))
+    let (min, max) = (bounds.min?, bounds.max?);
+    let unsigned = || is_unsigned_int(&chunk.descriptor().descriptor.primitive_type);
+    match chunk.physical_type() {
+        PhysicalType::Int32 => {
+            let min = i32::from_le_bytes(min.try_into().ok()?);
+            let max = i32::from_le_bytes(max.try_into().ok()?);
+            Some(if unsigned() {
+                (min as u32 as i128, max as u32 as i128)
+            } else {
+                (min as i128, max as i128)
+            })
         },
-        Statistics::Int32(s) => Some((s.min_value? as i128, s.max_value? as i128)),
-        Statistics::Int64(s) if unsigned => {
-            Some((s.min_value? as u64 as i128, s.max_value? as u64 as i128))
+        PhysicalType::Int64 => {
+            let min = i64::from_le_bytes(min.try_into().ok()?);
+            let max = i64::from_le_bytes(max.try_into().ok()?);
+            Some(if unsigned() {
+                (min as u64 as i128, max as u64 as i128)
+            } else {
+                (min as i128, max as i128)
+            })
         },
-        Statistics::Int64(s) => Some((s.min_value? as i128, s.max_value? as i128)),
         _ => None,
     }
 }
@@ -980,7 +1544,9 @@ pub async fn csv_file_info(
         const ASSUMED_COMPRESSION_RATIO: usize = 4;
         let source = sources.at(i);
 
-        let (mem_slice_raw, file_size, decompressed_slice_size_hint) = if run_async
+        // Whether the whole file is read, rather than a prefix for schema inference.
+        let mut read_whole_file = true;
+        let (mut reader, file_size, decompressed_slice_size_hint, compression) = if run_async
             && let Some(infer_schema_length) = infer_schema_length
         {
             // Only download what we need for schema inference.
@@ -1023,8 +1589,18 @@ pub async fn csv_file_info(
             let mut truncated_bytes: Vec<u8> = Vec::with_capacity(INITIAL_FETCH);
             let mut reached_eof = false;
 
+            // With a header and `infer_schema_length == 0` only the complete header is needed. An
+            // incomplete one gives no columns, so positional dtype overrides are only checked
+            // against the complete header, after the loop.
+            let header_only_options =
+                (infer_schema_length == 0 && csv_options.has_header).then(|| CsvReadOptions {
+                    raise_if_empty: false,
+                    dtype_overwrite: None,
+                    ..csv_options.clone()
+                });
+
             // Collect enough rows to satisfy infer_schema_length.
-            let (mem_slice_raw, decompressed_slice_size_hint) = loop {
+            let decompressed_slice = loop {
                 let range = offset..std::cmp::min(file_size, offset + fetch_size);
 
                 if range.is_empty() {
@@ -1059,26 +1635,60 @@ pub async fn csv_file_info(
                     {
                         Ok(v) => v,
                         // We assume that unexpected EOF indicates that we lack sufficient data.
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        // Once all of it is fetched, the compressed file is cut off.
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !reached_eof => {
                             fetch_size *= 2;
                             continue;
                         },
                         Err(e) => Err(e)?,
                     };
 
-                let row_count = polars_io::csv::read::count_rows_from_slice_par(
-                    slice.clone(),
-                    csv_options.parse_options.quote_char,
-                    csv_options.parse_options.comment_prefix.as_ref(),
-                    csv_options.parse_options.eol_char,
-                    csv_options.has_header,
-                    csv_options.skip_lines,
-                    csv_options.skip_rows,
-                    csv_options.skip_rows_after_header,
-                    csv_options.raise_if_empty,
-                )?;
+                let at_eof =
+                    slice_reaches_eof(offset, file_size, compression, bytes_read, read_size);
+                // Quoted fields, including in the header, may contain line breaks.
+                let parse_options = &csv_options.parse_options;
+                let slice = complete_rows(slice, at_eof, |bytes| {
+                    polars_io::csv::read::complete_rows_len(
+                        bytes,
+                        parse_options.quote_char,
+                        parse_options.comment_prefix.as_ref(),
+                        parse_options.eol_char,
+                        csv_options.skip_lines,
+                    )
+                });
 
-                if row_count < infer_schema_length && !reached_eof {
+                let enough_rows = if let Some(options) = &header_only_options {
+                    // The header is incomplete if none is found.
+                    let (header_schema, _) = read_until_start_and_infer_schema(
+                        options,
+                        None,
+                        extra_columns_policy == ExtraColumnsPolicy::Ignore,
+                        missing_columns_policy == MissingColumnsPolicy::Insert,
+                        Some(slice.len()),
+                        None,
+                        &mut ByteSourceReader::from_uncompressed_memory(slice.clone()),
+                    )?;
+                    !header_schema.is_empty()
+                } else {
+                    // Before EOF too few lines (e.g. to skip) only means we need more data, so
+                    // don't let the row counter raise on that.
+                    let row_count = polars_io::csv::read::count_rows_from_reader_par(
+                        ByteSourceReader::from_uncompressed_memory(slice.clone()),
+                        csv_options.parse_options.quote_char,
+                        csv_options.parse_options.comment_prefix.as_ref(),
+                        csv_options.parse_options.eol_char,
+                        csv_options.has_header,
+                        csv_options.skip_lines,
+                        csv_options.skip_rows,
+                        csv_options.skip_rows_after_header,
+                        csv_options.raise_if_empty && at_eof,
+                        Some(slice.len()),
+                    )?;
+                    // Without a header, the first row determines the columns.
+                    row_count >= infer_schema_length.max(1)
+                };
+
+                if !enough_rows && !at_eof {
                     if compression.is_some() && bytes_read == read_size {
                         // Decompressor had more to give — read_size too small
                         try_read_size *= 2;
@@ -1090,23 +1700,31 @@ pub async fn csv_file_info(
                     continue;
                 }
 
-                break (Buffer::from_owner(truncated_bytes), Some(bytes_read));
+                read_whole_file = at_eof;
+                break slice;
             };
-            (mem_slice_raw, file_size, decompressed_slice_size_hint)
+
+            // Infer from the already decompressed complete rows: decompressing the truncated
+            // compressed bytes again can run into their end while looking for a line ending.
+            let decompressed_slice_size_hint = Some(decompressed_slice.len());
+            (
+                ByteSourceReader::from_uncompressed_memory(decompressed_slice),
+                file_size,
+                decompressed_slice_size_hint,
+                compression,
+            )
         } else {
             let mem_slice_raw =
                 source.to_buffer_possibly_async(run_async, cache_entries.as_ref(), i)?;
             let file_size = mem_slice_raw.len();
-            let compression = SupportedCompression::check(&mem_slice_raw);
+            let reader = ByteSourceReader::from_memory(mem_slice_raw)?;
+            let compression = reader.compression();
             let decompressed_slice_size_hint = Some(match compression {
                 None => file_size,
                 Some(_) => file_size * ASSUMED_COMPRESSION_RATIO,
             });
-            (mem_slice_raw, file_size, decompressed_slice_size_hint)
+            (reader, file_size, decompressed_slice_size_hint, compression)
         };
-
-        let mut reader = ByteSourceReader::from_memory(mem_slice_raw)?;
-        let compression = reader.compression();
 
         let mut first_row_len = 0;
         let (schema, _) = read_until_start_and_infer_schema(
@@ -1128,8 +1746,17 @@ pub async fn csv_file_info(
 
         // TODO. We can do (much) better by collect statistics as part of row count and/or schema
         // inference, including observed average row_length and compression ratio.
-        let estimated_rows =
-            (decompressed_file_size_hint as f64 / first_row_len as f64).round() as usize;
+        let estimated_rows = if first_row_len > 0 {
+            (decompressed_file_size_hint as f64 / first_row_len as f64).round() as usize
+        } else if read_whole_file {
+            // The file has no data rows.
+            0
+        } else {
+            // Only the header was needed and fetched, so estimate from the length up to and
+            // including the header instead.
+            let header_len = decompressed_slice_size_hint.unwrap_or(1).max(1);
+            (decompressed_file_size_hint as f64 / header_len as f64).round() as usize
+        };
 
         Ok((schema, estimated_rows))
     };
@@ -1325,14 +1952,18 @@ pub async fn ndjson_file_info(
                 match reader.read_next_slice(&Buffer::new(), read_size, uncompressed_size_hint) {
                     Ok(v) => v,
                     // We assume that unexpected EOF indicates that we lack sufficient data.
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    // Once all of it is fetched, the compressed file is cut off.
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !reached_eof => {
                         fetch_size *= 2;
                         continue;
                     },
                     Err(e) => Err(e)?,
                 };
 
-            if polars_io::ndjson::count_rows(&slice) < infer_schema_length.get() && !reached_eof {
+            let at_eof = slice_reaches_eof(offset, file_size, compression, bytes_read, read_size);
+            let slice = complete_rows(slice, at_eof, polars_io::ndjson::complete_rows_len);
+
+            if polars_io::ndjson::count_rows(&slice) < infer_schema_length.get() && !at_eof {
                 if compression.is_some() && bytes_read == read_size {
                     // Decompressor had more to give — read_size too small
                     try_read_size *= 2;
@@ -1392,6 +2023,10 @@ enum CachedSourceKey {
         resolve_heavy_sources: Option<NonZeroU32>,
         // Heavy-source selection depends on the sizes, not just the paths.
         bytes_per_source: Option<Buffer<u64>>,
+        #[cfg(feature = "parquet")]
+        decryption: Option<polars_io::parquet::encryption::ParquetDecryption>,
+        // The column statistics are keyed by output column.
+        column_mapping: Option<ColumnMapping>,
     },
     CsvJson {
         paths: Buffer<PlRefPath>,
@@ -1430,7 +2065,7 @@ impl SourcesToFileInfo {
 
         let exact_row_count = unified_scan_args
             .row_count
-            .map(|(total, deleted)| total - deleted);
+            .map(|(total, deleted)| total.saturating_sub(deleted));
 
         let cloud_options = unified_scan_args.cloud_options.as_ref();
 
@@ -1438,17 +2073,18 @@ impl SourcesToFileInfo {
             #[cfg(feature = "parquet")]
             FileScanDsl::Parquet { options } => {
                 if let Some(schema) = &options.schema {
-                    // Skip schema and statistics inference; retain any supplied row count.
-                    // Resolve footers only for splitting, when requested.
-                    let metadata_per_source = match (
-                        unified_scan_args.resolve_heavy_sources,
+                    // Skip schema inference; retain any supplied row count. Read only the
+                    // footers that distributed planning needs, and take their statistics.
+                    let (metadata_per_source, columns) = planning_footers(
+                        sources,
                         bytes_per_source.as_deref(),
-                    ) {
-                        (Some(n_parts), Some(bytes)) => {
-                            resolve_for_splitting(sources, bytes, n_parts, cloud_options).await
-                        },
-                        _ => Unresolved,
-                    };
+                        unified_scan_args,
+                        schema,
+                        options.decryption.as_ref(),
+                        polars_config::config().scan_chunk_statistics(),
+                    )
+                    .await;
+                    let rows = exact_row_count.map_or(Card::Unknown, Card::Exact);
 
                     (
                         FileInfo {
@@ -1456,8 +2092,7 @@ impl SourcesToFileInfo {
                             reader_schema: Some(either::Either::Left(Arc::new(
                                 schema.to_arrow(CompatLevel::newest()),
                             ))),
-                            stats: exact_row_count
-                                .map_or_else(ScanStats::unknown, ScanStats::exact_rows),
+                            stats: ScanStats::new(rows).with_columns(columns),
                         },
                         FileScanIR::Parquet {
                             options,
@@ -1489,7 +2124,9 @@ impl SourcesToFileInfo {
                             bytes_per_source.as_deref(),
                             unified_scan_args.resolve_heavy_sources,
                             options.use_statistics,
+                            unified_scan_args.column_mapping.as_ref(),
                             cloud_options,
+                            options.decryption.as_ref(),
                         )
                         .await?;
 
@@ -1733,6 +2370,8 @@ impl SourcesToFileInfo {
         >,
         verbose: bool,
     ) -> PolarsResult<(FileInfo, FileScanIR)> {
+        unified_scan_args.normalize_deletes(sources.len())?;
+
         // Only cache non-empty paths. Others are directly parsed.
         let paths = match sources {
             ScanSources::Paths(paths) if !paths.is_empty() => paths.clone(),
@@ -1760,6 +2399,8 @@ impl SourcesToFileInfo {
                     schema_overwrite: options.schema.clone(),
                     resolve_heavy_sources: unified_scan_args.resolve_heavy_sources,
                     bytes_per_source: bytes_per_source.clone(),
+                    decryption: options.decryption.clone(),
+                    column_mapping: unified_scan_args.column_mapping.clone(),
                 };
 
                 let guard = self.inner.read().unwrap();
@@ -1773,6 +2414,9 @@ impl SourcesToFileInfo {
                     schema_overwrite: None,
                     resolve_heavy_sources: None,
                     bytes_per_source: None,
+                    #[cfg(feature = "parquet")]
+                    decryption: None,
+                    column_mapping: None,
                 };
 
                 let guard = self.inner.read().unwrap();
@@ -1837,6 +2481,400 @@ impl SourcesToFileInfo {
                 .await?;
             self.inner.write().unwrap().insert(k, v.clone());
             Ok(v)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "parquet"))]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use polars_core::df;
+    use polars_core::prelude::*;
+    use polars_io::prelude::ParquetWriter;
+
+    use super::ColumnMatching::{ByName, Mapped};
+    use super::{RowIndex, UnifiedScanArgs, parquet_column_stats};
+    use crate::dsl::ColumnMapping;
+    use crate::plans::{Card, ScanColumnStatsMap, ValueWidth};
+
+    /// The footer and the schema of a file of `df` in row groups of `rows_per_group`.
+    fn footer(
+        mut df: DataFrame,
+        rows_per_group: usize,
+    ) -> (polars_io::parquet::metadata::FileMetadataRef, Schema) {
+        let mut buf = Vec::new();
+        ParquetWriter::new(&mut buf)
+            .with_row_group_size(Some(rows_per_group))
+            .finish(&mut df)
+            .unwrap();
+        let metadata = polars_parquet::read::read_metadata(&mut Cursor::new(buf)).unwrap();
+        let schema = polars_parquet::read::infer_schema(&metadata).unwrap();
+        (Arc::new(metadata), Schema::from_arrow_schema(&schema))
+    }
+
+    /// The arrow field `name` of type `dtype`, with the parquet field ID `id`.
+    fn field_with_id(name: &str, dtype: ArrowDataType, id: u32) -> ArrowField {
+        let id = polars_arrow::datatypes::Metadata::from([(
+            "PARQUET:field_id".into(),
+            id.to_string().into(),
+        )]);
+        ArrowField::new(name.into(), dtype, true).with_metadata(id)
+    }
+
+    /// The footer of a file of `df` in one row group, whose columns carry the field IDs
+    /// `ids`, in order.
+    fn footer_with_ids(
+        df: DataFrame,
+        ids: &[u32],
+    ) -> polars_io::parquet::metadata::FileMetadataRef {
+        use polars_arrow::record_batch::RecordBatchT;
+        use polars_parquet::write::{
+            CompressionOptions, Encoding, FileWriter, RowGroupIterator, StatisticsOptions, Version,
+            WriteOptions,
+        };
+
+        let schema: ArrowSchema = df
+            .schema()
+            .to_arrow(CompatLevel::newest())
+            .iter_values()
+            .zip(ids)
+            .map(|(field, id)| field_with_id(&field.name, field.dtype.clone(), *id))
+            .collect();
+        let schema = Arc::new(schema);
+        let options = WriteOptions {
+            statistics: StatisticsOptions::full(),
+            compression: CompressionOptions::Uncompressed,
+            version: Version::V1,
+            data_page_size: None,
+        };
+        let height = df.height();
+        let arrays = df.rechunk_into_arrow(CompatLevel::newest());
+        let batch = RecordBatchT::try_new(height, schema.clone(), arrays);
+        let encodings = schema
+            .iter_values()
+            .map(|_| vec![Encoding::Plain])
+            .collect();
+        let row_groups =
+            RowGroupIterator::try_new([batch].into_iter(), &schema, options, encodings).unwrap();
+        let mut writer =
+            FileWriter::try_new(Cursor::new(Vec::new()), (*schema).clone(), options, None).unwrap();
+        for group in row_groups {
+            writer.write(u64::MAX, group.unwrap()).unwrap();
+        }
+        writer.end(None).unwrap();
+        let buf = writer.into_inner().into_inner();
+        Arc::new(polars_parquet::read::read_metadata(&mut Cursor::new(buf)).unwrap())
+    }
+
+    /// An Iceberg column mapping of a table with `fields`, each a name, type and field
+    /// ID. `names` maps field IDs to the names of the columns that files without field
+    /// IDs hold them in. The table has a name mapping if `names` isn't empty.
+    fn iceberg_mapping(
+        fields: &[(&str, ArrowDataType, u32)],
+        names: &[(u32, &[&str])],
+    ) -> ColumnMapping {
+        use polars_core::schema::iceberg::IcebergSchema;
+
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, dtype, id)| field_with_id(name, dtype.clone(), *id))
+            .collect();
+        let mut table = IcebergSchema::try_from_arrow_fields_iter(&fields).unwrap();
+        let names = names
+            .iter()
+            .map(|(id, names)| (*id, names.iter().map(|n| PlSmallStr::from(*n)).collect()))
+            .collect();
+        table.apply_name_mapping(&names);
+        ColumnMapping::Iceberg {
+            schema: Arc::new(table),
+            has_name_mapping: !names.is_empty(),
+        }
+    }
+
+    /// The names of the columns that `stats` holds, sorted.
+    fn sorted_names(stats: &ScanColumnStatsMap) -> Vec<&str> {
+        let mut names: Vec<_> = stats.keys().map(PlSmallStr::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn row_groups_hold_their_statistics() {
+        let df = df![
+            "a" => (0..300i64).collect::<Vec<_>>(),
+            "s" => (0..300).map(|i| format!("v{:03}", i / 100)).collect::<Vec<_>>(),
+        ]
+        .unwrap();
+        let (metadata, schema) = footer(df, 100);
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), true);
+        let a = stats["a"].sampled_row_groups.as_deref().unwrap();
+        assert!(a.iter().all(|rg| rg.value_width == ValueWidth::Fixed(8)));
+        let rows: Vec<_> = a.iter().map(|rg| rg.rows).collect();
+        assert_eq!(rows, [100, 100, 100]);
+        let nulls: Vec<_> = a.iter().map(|rg| rg.null_count).collect();
+        assert_eq!(nulls, [Some(0), Some(0), Some(0)]);
+        let bounds: Vec<_> = a.iter().map(|rg| rg.bounds.clone()).collect();
+        let int = |v: i64| Scalar::from(v);
+        assert_eq!(
+            bounds,
+            [
+                Some((int(0), int(99))),
+                Some((int(100), int(199))),
+                Some((int(200), int(299))),
+            ]
+        );
+
+        let s = stats["s"].sampled_row_groups.as_deref().unwrap();
+        assert!(s.iter().all(|rg| rg.value_width == ValueWidth::Variable));
+        let str = |v: &str| Scalar::from(PlSmallStr::from(v));
+        let bounds: Vec<_> = s.iter().map(|rg| rg.bounds.clone()).collect();
+        assert_eq!(
+            bounds,
+            [
+                Some((str("v000"), str("v000"))),
+                Some((str("v001"), str("v001"))),
+                Some((str("v002"), str("v002"))),
+            ]
+        );
+
+        let without = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), false);
+        assert!(without["a"].sampled_row_groups.is_none());
+    }
+
+    /// A file column named like the row index gives its statistics to no column.
+    #[test]
+    fn row_index_column_takes_no_file_statistics() {
+        let df = df!["a" => (0..10i64).collect::<Vec<_>>(), "b" => (0..10i64).collect::<Vec<_>>()]
+            .unwrap();
+        let (metadata, schema) = footer(df, 10);
+        let args = UnifiedScanArgs {
+            row_index: Some(RowIndex {
+                name: "a".into(),
+                offset: 0,
+            }),
+            ..Default::default()
+        };
+        let file_columns = super::file_column_schema(&schema, &args);
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&file_columns), true);
+        assert_eq!(sorted_names(&stats), ["b"]);
+    }
+
+    /// Each sampled row group records the index of its source, here 3 and 5.
+    #[test]
+    fn row_groups_know_their_source() {
+        let (a, schema) = footer(df!["x" => [1i64, 2, 3, 4]].unwrap(), 2);
+        let (b, _) = footer(df!["x" => [5i64, 6]].unwrap(), 2);
+
+        let stats = parquet_column_stats(&[(3, &a), (5, &b)], true, ByName(&schema), true);
+        let row_groups = stats["x"].sampled_row_groups.as_deref().unwrap();
+        let sources: Vec<_> = row_groups.iter().map(|rg| rg.source).collect();
+        assert_eq!(sources, [3, 3, 5]);
+    }
+
+    #[cfg(feature = "dtype-categorical")]
+    #[test]
+    fn categorical_bounds_are_their_values() {
+        let c = Series::new("c".into(), ["b", "a", "c", "b"])
+            .cast(&DataType::from_categories(Categories::global()))
+            .unwrap();
+        let (metadata, schema) = footer(DataFrame::new_infer_height(vec![c.into()]).unwrap(), 2);
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), true);
+        let row_groups = stats["c"].sampled_row_groups.as_deref().unwrap();
+        let str = |v: &str| Scalar::from(PlSmallStr::from(v));
+        let bounds: Vec<_> = row_groups.iter().map(|rg| rg.bounds.clone()).collect();
+        assert_eq!(
+            bounds,
+            [Some((str("a"), str("b"))), Some((str("b"), str("c")))]
+        );
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    #[test]
+    fn decimal_bounds_keep_their_scale() {
+        let d = Int128Chunked::from_slice("d".into(), &[150, 250, 1999, 2001])
+            .into_decimal(10, 2)
+            .unwrap()
+            .into_series();
+        let (metadata, schema) = footer(DataFrame::new_infer_height(vec![d.into()]).unwrap(), 2);
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), true);
+        let row_groups = stats["d"].sampled_row_groups.as_deref().unwrap();
+        let decimal = |v: i128| Scalar::new(DataType::Decimal(10, 2), AnyValue::Decimal(v, 10, 2));
+        let bounds: Vec<_> = row_groups.iter().map(|rg| rg.bounds.clone()).collect();
+        assert_eq!(
+            bounds,
+            [
+                Some((decimal(150), decimal(250))),
+                Some((decimal(1999), decimal(2001))),
+            ]
+        );
+    }
+
+    /// A column mapping keys the statistics by output column. The file has no field IDs,
+    /// so the table's name mapping matches its columns. The table promoted `a` from a
+    /// 32-bit to a 64-bit integer, which keeps its integer range, and `d` from a date to a
+    /// timestamp, which doesn't. The bounds of `d` are cast to timestamps. The file's `c`
+    /// isn't in the table.
+    #[cfg(feature = "dtype-date")]
+    #[test]
+    fn column_mapping_keys_output_columns() {
+        use polars_arrow::datatypes::TimeUnit as ArrowTimeUnit;
+
+        let df = df![
+            "a" => [1i32, 5],
+            "d" => Series::new("d".into(), [10i32, 20]).cast(&DataType::Date).unwrap(),
+            "c" => [0i64, 1],
+        ]
+        .unwrap();
+        let (metadata, _) = footer(df, 2);
+        let us = ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, None);
+        let mapping = iceberg_mapping(
+            &[("x", ArrowDataType::Int64, 1), ("t", us, 2)],
+            &[(1, &["a"]), (2, &["d"])],
+        );
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, Mapped(&mapping), true);
+        assert_eq!(sorted_names(&stats), ["t", "x"]);
+        assert_eq!(stats["x"].int_range, Some((1, 5)));
+        assert_eq!(stats["t"].int_range, None);
+        let t = stats["t"].sampled_row_groups.as_deref().unwrap();
+        let timestamp = |days: i64| {
+            let us = days * 86_400_000_000;
+            let dtype = DataType::Datetime(TimeUnit::Microseconds, None);
+            Scalar::new(dtype, AnyValue::Datetime(us, TimeUnit::Microseconds, None))
+        };
+        assert_eq!(t[0].bounds, Some((timestamp(10), timestamp(20))));
+    }
+
+    /// A file with field IDs is matched by them: its `a` is the table's `x`. Its `c` has
+    /// an ID the table doesn't hold, e.g. of a dropped column.
+    #[test]
+    fn column_mapping_by_field_id() {
+        let df = df!["a" => [1i64, 5], "c" => [0i64, 1]].unwrap();
+        let metadata = footer_with_ids(df, &[1, 3]);
+        let mapping = iceberg_mapping(
+            &[
+                ("x", ArrowDataType::Int64, 1),
+                ("y", ArrowDataType::Int64, 2),
+            ],
+            &[],
+        );
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, Mapped(&mapping), true);
+        assert_eq!(sorted_names(&stats), ["x"]);
+        assert_eq!(stats["x"].int_range, Some((1, 5)));
+        assert!(!stats["x"].int_range_partial);
+    }
+
+    /// The first file lacks `k`, which the reader may fill with a default value outside
+    /// the range of the second file.
+    #[test]
+    fn mapped_missing_column_range_partial() {
+        let (old, _) = footer(df!["a" => [1i64, 2]].unwrap(), 2);
+        let (new, _) = footer(df!["a" => [3i64, 4], "k" => [100i64, 200]].unwrap(), 2);
+        let mapping = iceberg_mapping(
+            &[
+                ("x", ArrowDataType::Int64, 1),
+                ("k", ArrowDataType::Int64, 2),
+            ],
+            &[(1, &["a"]), (2, &["k"])],
+        );
+
+        let stats = parquet_column_stats(&[(0, &old), (1, &new)], true, Mapped(&mapping), true);
+        assert_eq!(stats["k"].int_range, Some((100, 200)));
+        assert!(stats["k"].int_range_partial);
+        assert_eq!(stats["x"].int_range, Some((1, 4)));
+        assert!(!stats["x"].int_range_partial);
+    }
+
+    /// The name mapping gives field 1 two names, which the second file both holds, so its
+    /// columns can't be matched. The statistics then cover only the first file.
+    #[test]
+    fn unmatched_file_leaves_stats_partial() {
+        let (first, _) = footer(df!["a" => [1i64, 2]].unwrap(), 2);
+        let (second, _) = footer(df!["a" => [3i64], "a_old" => [4i64]].unwrap(), 1);
+        let mapping = iceberg_mapping(&[("x", ArrowDataType::Int64, 1)], &[(1, &["a", "a_old"])]);
+
+        let stats =
+            parquet_column_stats(&[(0, &first), (1, &second)], true, Mapped(&mapping), true);
+        assert_eq!(stats["x"].int_range, Some((1, 2)));
+        assert!(stats["x"].int_range_partial);
+        assert_eq!(stats["x"].null_count, Card::Unknown);
+    }
+
+    /// A scan that supplies its schema reads `a` as a 64-bit integer, which keeps the
+    /// range of the 32-bit file column, and `d` as a timestamp, which doesn't. The bounds
+    /// of both are cast to the scan's types.
+    #[cfg(feature = "dtype-date")]
+    #[test]
+    fn supplied_schema_casts_bounds() {
+        let df = df![
+            "a" => [1i32, 5],
+            "d" => Series::new("d".into(), [10i32, 20]).cast(&DataType::Date).unwrap(),
+        ]
+        .unwrap();
+        let (metadata, _) = footer(df, 2);
+        let datetime = DataType::Datetime(TimeUnit::Microseconds, None);
+        let schema = Schema::from_iter([
+            Field::new("a".into(), DataType::Int64),
+            Field::new("d".into(), datetime.clone()),
+        ]);
+
+        let stats = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), true);
+        assert_eq!(stats["a"].int_range, Some((1, 5)));
+        let a = stats["a"].sampled_row_groups.as_deref().unwrap();
+        assert_eq!(a[0].bounds, Some((Scalar::from(1i64), Scalar::from(5i64))));
+        assert_eq!(stats["d"].int_range, None);
+        let d = stats["d"].sampled_row_groups.as_deref().unwrap();
+        let timestamp = |days: i64| {
+            let us = days * 86_400_000_000;
+            Scalar::new(
+                datetime.clone(),
+                AnyValue::Datetime(us, TimeUnit::Microseconds, None),
+            )
+        };
+        assert_eq!(d[0].bounds, Some((timestamp(10), timestamp(20))));
+    }
+
+    /// With more than 8192 column chunks, the row groups are sampled, and the integer
+    /// ranges come from a separate pass over every row group. That pass also keys the
+    /// ranges by scan column and drops them where the scan reads another type: `a` is
+    /// read as a 64-bit integer, `d` as a timestamp.
+    #[cfg(feature = "dtype-date")]
+    #[test]
+    fn exact_ranges_follow_matching() {
+        use polars_arrow::datatypes::TimeUnit as ArrowTimeUnit;
+
+        let days = Series::new("d".into(), (0..4100i32).collect::<Vec<_>>());
+        let df = df![
+            "a" => (0..4100i32).collect::<Vec<_>>(),
+            "d" => days.cast(&DataType::Date).unwrap(),
+        ]
+        .unwrap();
+        let (metadata, _) = footer(df, 1);
+        let us = ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, None);
+        let mapping = iceberg_mapping(
+            &[("x", ArrowDataType::Int64, 1), ("t", us, 2)],
+            &[(1, &["a"]), (2, &["d"])],
+        );
+        let schema = Schema::from_iter([
+            Field::new("a".into(), DataType::Int64),
+            Field::new("d".into(), DataType::Datetime(TimeUnit::Microseconds, None)),
+        ]);
+
+        let mapped = parquet_column_stats(&[(0, &metadata)], true, Mapped(&mapping), false);
+        let by_name = parquet_column_stats(&[(0, &metadata)], true, ByName(&schema), false);
+        for (stats, [int, time]) in [(mapped, ["x", "t"]), (by_name, ["a", "d"])] {
+            let mut names = vec![int, time];
+            names.sort_unstable();
+            assert_eq!(sorted_names(&stats), names);
+            assert_eq!(stats[int].int_range, Some((0, 4099)));
+            assert!(!stats[int].int_range_sampled && !stats[int].int_range_partial);
+            assert_eq!(stats[time].int_range, None);
         }
     }
 }
