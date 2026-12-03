@@ -803,14 +803,11 @@ class DeltaScanResolver(
         scheme = uri.partition("://")[0] if "://" in uri else None
         if scheme is None or scheme == "file":
             return uri
-        # So can the user info of the authority (`user:password@host`), as in the native
-        # diagnostics: everything up to the last `@` of the authority goes, an Azure
-        # `container@account` included.
+        # So can the user info (`user:password@host`), which may hold a `/`, `?` or `#`:
+        # everything up to the last `@` goes, as in the native diagnostics (an Azure
+        # `container@account` too; an `@` in a path over-redacts, fine in a message).
         body = len(scheme) + 3
-        authority_end = min(
-            (i for i in (uri.find(c, body) for c in "/?#") if i >= 0), default=len(uri)
-        )
-        at = uri.rfind("@", body, authority_end)
+        at = uri.rfind("@", body)
         if at >= 0:
             uri = uri[:body] + uri[at + 1 :]
         cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
