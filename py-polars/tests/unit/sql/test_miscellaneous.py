@@ -962,6 +962,8 @@ def test_cte_materialized_hint() -> None:
     assert_frame_equal(res, df)
     res = df.sql("SELECT n FROM UNNEST([7, 8]) WITH ORDINALITY AS materialized(v, n)")
     assert res.to_series().to_list() == [1, 2]
+    res = df.sql("WITH time AS MATERIALIZED (SELECT a FROM self) SELECT * FROM time")
+    assert_frame_equal(res, df)
 
     res = df.sql(
         """

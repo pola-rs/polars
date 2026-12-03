@@ -593,7 +593,7 @@ pub fn slice_broadcast_list(
 ) -> ListChunked {
     debug_assert!(target_len == 0 || target_len == offsets.len().max(lengths.len()));
 
-    let Some(single_list) = single_list else {
+    let (Some(single_list), true) = (single_list, target_len > 0) else {
         return ListChunked::full_null_with_dtype(name, target_len, inner_dtype);
     };
 

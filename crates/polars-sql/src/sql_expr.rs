@@ -87,7 +87,8 @@ impl TakenClauses {
     /// The statements `parsed` from `sql`, with the taken clauses attached. A `POSITIONAL JOIN`
     /// parses as a `JOIN` after an alias `positional` (see [`attach_positional_aliases`]). Where
     /// it doesn't, as after another alias, the statements are parsed again with the word
-    /// `POSITIONAL` taken out (see [`extract_positional_joins`]).
+    /// `POSITIONAL` taken out (see [`extract_positional_joins`]), and so are CTE hints (see
+    /// [`drop_materialized_hints`]).
     pub(crate) fn attach(
         self,
         sql: &str,
@@ -130,7 +131,8 @@ impl TakenClauses {
                 let (mut tokens, taken) = tokenize(sql)?;
                 let versions = taken.versions;
                 let positional_joins = extract_positional_joins(&mut tokens);
-                if positional_joins.is_empty() {
+                let dropped_hints = drop_materialized_hints(&mut tokens);
+                if positional_joins.is_empty() && !dropped_hints {
                     return Err(err);
                 }
                 let mut nodes = parse(&mut parser_of(tokens)).map_err(|_| err)?;
@@ -148,6 +150,35 @@ impl TakenClauses {
     pub(crate) fn refuse(self) -> PolarsResult<()> {
         self.versions.refuse()
     }
+}
+
+/// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
+/// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
+/// name, this is only done for a query that does not parse otherwise.
+fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
+    let is_keyword = |token: &Token, keyword: Keyword| matches!(token, Token::Word(word) if word.keyword == keyword);
+    let words: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
+        .collect();
+    let mut dropped = false;
+    for (w, &i) in words.iter().enumerate() {
+        let token = |at: Option<usize>| at.and_then(|w| words.get(w)).map(|&j| &tokens[j].token);
+        if !is_keyword(&tokens[i].token, Keyword::MATERIALIZED)
+            || token(Some(w + 1)) != Some(&Token::LParen)
+        {
+            continue;
+        }
+        let not = token(w.checked_sub(1)).is_some_and(|t| is_keyword(t, Keyword::NOT));
+        let before = w.checked_sub(1 + not as usize);
+        if token(before).is_some_and(|t| is_keyword(t, Keyword::AS)) {
+            if not {
+                tokens[words[w - 1]].token = Token::Whitespace(Whitespace::Space);
+            }
+            tokens[i].token = Token::Whitespace(Whitespace::Space);
+            dropped = true;
+        }
+    }
+    dropped
 }
 
 /// How deeply the parser may recurse: a nested expression takes about one level, a nested query
@@ -214,9 +245,6 @@ pub(crate) fn parser_of(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
 fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
     let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let mut previous: Option<usize> = None;
-    let mut depth = 0usize;
-    // The paren depths of the WITH lists that are being read.
-    let mut with_lists: Vec<usize> = vec![];
     for i in 0..tokens.len() {
         match &mut tokens[i].token {
             Token::Whitespace(_) => continue,
@@ -224,68 +252,6 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
                 tokens[i].token = Token::SingleQuotedString(std::mem::take(s));
             },
             _ => {},
-        }
-        match &tokens[i].token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth = depth.saturating_sub(1);
-                with_lists.retain(|&d| d <= depth);
-            },
-            _ => {},
-        }
-        let next_word = |tokens: &[TokenWithSpan]| {
-            tokens[i + 1..]
-                .iter()
-                .find(|t| !matches!(t.token, Token::Whitespace(_)))
-                .map(|t| t.token.clone())
-        };
-        if is_keyword(&tokens[i].token, &[Keyword::WITH]) {
-            let next = next_word(tokens);
-            if !next.is_some_and(|t| is_keyword(&t, &[Keyword::ORDINALITY, Keyword::TIME])) {
-                with_lists.push(depth);
-            }
-        } else if with_lists.last() == Some(&depth)
-            && is_keyword(
-                &tokens[i].token,
-                &[
-                    Keyword::SELECT,
-                    Keyword::VALUES,
-                    Keyword::FROM,
-                    Keyword::INSERT,
-                    Keyword::UPDATE,
-                    Keyword::DELETE,
-                ],
-            )
-        {
-            with_lists.pop();
-        }
-        // In the definitions of a WITH, `AS [NOT] MATERIALIZED (...)` is a hint, which the parser
-        // only reads as Postgres.
-        if with_lists.last() == Some(&depth)
-            && is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED])
-            && next_word(tokens) == Some(Token::LParen)
-        {
-            let mut before = (0..i)
-                .rev()
-                .filter(|&j| !matches!(tokens[j].token, Token::Whitespace(_)));
-            let (b1, b2) = (before.next(), before.next());
-            // The `NOT` to drop with it, if any.
-            let hint = match (b1, b2) {
-                (Some(p), _) if is_keyword(&tokens[p].token, &[Keyword::AS]) => Some(None),
-                (Some(p), Some(q))
-                    if is_keyword(&tokens[p].token, &[Keyword::NOT])
-                        && is_keyword(&tokens[q].token, &[Keyword::AS]) =>
-                {
-                    Some(Some(p))
-                },
-                _ => None,
-            };
-            if let Some(not) = hint {
-                for j in not.into_iter().chain([i]) {
-                    tokens[j].token = Token::Whitespace(Whitespace::Space);
-                }
-                continue;
-            }
         }
         if is_keyword(&tokens[i].token, &[Keyword::TOP]) {
             let next = tokens[i + 1..]
