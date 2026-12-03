@@ -781,3 +781,20 @@ def test_sorted_group_by_counts_are_evaluated_on_groups(
     )
     assert "reductions" not in sorted_node_label(q)
     assert_frame_equal(collect_streaming(q), q.collect(engine="in-memory"))
+
+
+def test_sorted_group_by_item_over_batches(plmonkeypatch: PlMonkeyPatch) -> None:
+    # A worker reuses its reductions for the next unit of groups: counts of the first must
+    # not remain.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "2")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "1")
+    n = 200
+    df = pl.DataFrame({"k": range(n), "v": [[i, i + 1] for i in range(n)]})
+    q = (
+        df.lazy()
+        .set_sorted("k")
+        .group_by("k", maintain_order=True)
+        .agg(pl.col("v").item())
+    )
+    assert "reductions" in sorted_node_label(q)
+    assert_frame_equal(collect_streaming(q), df)

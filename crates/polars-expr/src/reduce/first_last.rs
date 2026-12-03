@@ -559,6 +559,8 @@ impl<P: Policy + 'static> GroupedReduction for GenericFirstLastGroupedReduction<
                 P::check_count(*count, allow_empty)?;
             }
         }
+        // The next use starts with no groups: counts must not carry over into it.
+        self.counts.clear();
         let phys_type = self.in_dtype.to_physical();
         let mut buf = AnyValueBufferTrusted::new(&phys_type, self.values.len());
         for v in core::mem::take(&mut self.values) {
