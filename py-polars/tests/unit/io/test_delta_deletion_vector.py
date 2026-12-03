@@ -648,27 +648,30 @@ def test_scan_delta_dv_single(
         assert expected_msg in capture
 
 
-@pytest.mark.slow
 @pytest.mark.write_disk
-def test_scan_delta_dv_percent_encoded_path_canary(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
-    from polars.io.delta._plugin import use_plugin_planner
-
-    if not use_plugin_planner():
-        request.node.add_marker(
-            pytest.mark.xfail(
-                strict=True,
-                reason="canary: file_uris() and deletion_vector() both url-encode paths",
-            )
-        )
-    path = tmp_path / "file#1_delta"
+@pytest.mark.parametrize("dirname", ["sp ace", "hash#x", "pct%zz", "uni-\u00e9"])
+def test_scan_delta_dv_escaped_local_root(tmp_path: Path, dirname: str) -> None:
+    path = tmp_path / dirname / "delta_table"
     df = pl.DataFrame({"a": range(5)})
     create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
 
-    out = pl.scan_delta(str(path)).collect()
-    expected = df.filter(~pl.col.a.is_in([1, 3]))
-    assert_frame_equal(out, expected)
+    out = pl.scan_delta(path).collect()
+    assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dirname", ["sp ace", "hash#x", "pct%zz", "uni-\u00e9"])
+def test_scan_delta_dv_escaped_local_root_native_decoder(
+    tmp_path: Path, dirname: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("polars_delta")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    path = tmp_path / dirname / "delta_table"
+    df = pl.DataFrame({"a": range(5)})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+
+    out = pl.scan_delta(path).collect()
+    assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses posix paths")
@@ -1114,7 +1117,15 @@ def test_scan_delta_dv_falls_back_without_decoder(
 
 
 @pytest.mark.parametrize(
-    "entry", ["sink", "collect_batches", "collect_all", "collect_async", "explain"]
+    "entry",
+    [
+        "sink",
+        "collect_batches",
+        "collect_all",
+        "collect_async",
+        "explain",
+        "explain_all",
+    ],
 )
 def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
     entry: str,
@@ -1139,6 +1150,7 @@ def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
         "collect_all": lambda: pl.collect_all([lf]),
         "collect_async": lambda: asyncio.run(_collect_async()),
         "explain": lambda: lf.explain(),
+        "explain_all": lambda: pl.explain_all([lf]),
     }[entry]
     with pytest.warns(PerformanceWarning, match="polars-delta.*lazily") as record:
         run()

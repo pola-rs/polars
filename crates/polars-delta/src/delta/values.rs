@@ -32,6 +32,7 @@ impl<'a> Sv<'a> {
         matches!(self, Sv::Null)
     }
     /// A child of an object; `Null` when absent or not an object.
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> &Sv<'a> {
         match self {
             Sv::Obj(entries) => entries
@@ -40,6 +41,14 @@ impl<'a> Sv<'a> {
                 .find(|(k, _)| k == key)
                 .map_or(&NULL, |(_, v)| v),
             _ => &NULL,
+        }
+    }
+    /// The children of an object by name, the last entry winning: one pass for
+    /// looking up many children, which a scan per child would make quadratic.
+    fn children(&self) -> std::collections::BTreeMap<&str, &Sv<'a>> {
+        match self {
+            Sv::Obj(entries) => entries.iter().map(|(k, v)| (k.as_ref(), v)).collect(),
+            _ => Default::default(),
         }
     }
     /// The value as text; numbers and booleans as written.
@@ -431,8 +440,9 @@ impl Builder {
                     unreachable!()
                 };
                 // Children of one row either all convert or the row is null.
+                let entries = value.children();
                 for (child, field) in children.iter_mut().zip(fields) {
-                    child.push_or_null(value.get(field.name.as_str()));
+                    child.push_or_null(entries.get(field.name.as_str()).copied().unwrap_or(&NULL));
                 }
                 validity.push(true);
             },
@@ -501,14 +511,16 @@ pub fn stat_dtype(column: &Column, null_count: bool) -> D {
 /// a value for [`stat_dtype`]: struct columns are rebuilt under their logical child names.
 pub fn stat_value<'a>(column: &Column, value: &Sv<'a>, null_count: bool, max: bool) -> Sv<'a> {
     if !column.children.is_empty() && matches!(column.field.dtype, D::Struct(_)) {
+        let entries = value.children();
         return Sv::Obj(
             column
                 .children
                 .iter()
                 .map(|c| {
+                    let child = entries.get(c.physical.as_str()).copied().unwrap_or(&NULL);
                     (
                         Cow::Owned(c.field.name.to_string()),
-                        stat_value(c, value.get(&c.physical), null_count, max),
+                        stat_value(c, child, null_count, max),
                     )
                 })
                 .collect(),
@@ -603,6 +615,52 @@ mod tests {
             stat_value(&column(D::Boolean), &Sv::Bool(true), false, true),
             Sv::Bool(true)
         ));
+    }
+    #[test]
+    fn struct_statistics_rename_children_and_take_the_last_duplicate() {
+        let leaf = |logical: &str, physical: &str| Column {
+            field: Field::new(logical.into(), D::Int64, true),
+            physical: physical.into(),
+            children: Vec::new(),
+        };
+        let children = vec![leaf("a", "col-a"), leaf("b", "col-b"), leaf("c", "col-c")];
+        let dtype = D::Struct(
+            children
+                .iter()
+                .map(|c| Field::new(c.field.name.clone(), D::Int64, true))
+                .collect(),
+        );
+        let column = Column {
+            field: Field::new("s".into(), dtype, true),
+            physical: "col-s".into(),
+            children,
+        };
+        // `col-b` is missing; `col-a` appears twice and the last entry wins.
+        let value = Sv::Obj(vec![
+            ("col-a".into(), Sv::Int(1)),
+            ("col-c".into(), Sv::Int(3)),
+            ("col-a".into(), Sv::Int(2)),
+        ]);
+        let stat = stat_value(&column, &value, false, false);
+        let Sv::Obj(entries) = &stat else {
+            panic!("struct statistic is an object")
+        };
+        let names: Vec<_> = entries.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert!(matches!(stat.get("a"), Sv::Int(2)));
+        assert!(matches!(stat.get("b"), Sv::Null));
+        assert!(matches!(stat.get("c"), Sv::Int(3)));
+        // The array builder looks children up by logical name, also last-wins.
+        let a = array(&stat_dtype(&column, false), [stat]).unwrap();
+        let a = a.as_any().downcast_ref::<StructArray>().unwrap();
+        let col = |i: usize| {
+            a.values()[i]
+                .as_any()
+                .downcast_ref::<PrimitiveArray<i64>>()
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!((col(0), col(1), col(2)), (Some(2), None, Some(3)));
     }
     #[test]
     fn timestamp_partition_text_requires_an_offset_for_zoned_columns() {

@@ -1789,6 +1789,40 @@ def test_delta_plugin_recreated_table_reuses_log_name_and_mtime(tmp_path: Path) 
     assert_frame_equal(collect(), pl.DataFrame({"a": [2]}))
 
 
+def test_delta_plugin_local_metadata_is_not_cached_across_plans(
+    tmp_path: Path,
+) -> None:
+    import polars._plr as plr
+    from polars.io.delta._plugin import _plugin_capsule
+
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
+    cache = plr.PyIcebergMetadataFileCache(1 << 20)
+
+    def plan() -> int:
+        plr._delta_plugin_scan(
+            _plugin_capsule(plr._IO_PLUGIN_IDS),
+            table_uri=str(path),
+            version=None,
+            timestamp_ms=None,
+            projection=None,
+            filter_columns=None,
+            statistics_columns=None,
+            limit=None,
+            use_metadata_statistics=True,
+            verbose=False,
+            testing_fail=None,
+            storage_options=None,
+            credential_provider=None,
+            metadata_cache=cache,
+        )
+        return cache.total_bytes
+
+    # Entries without a generation are keyed to their plan: later plans never hit them.
+    first = plan()
+    assert plan() == first
+    assert plan() == first
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
 def test_delta_plugin_checkpoint_replaced_between_head_and_range(
@@ -1962,6 +1996,85 @@ def test_delta_plugin_missing_last_checkpoint_does_not_rebuild_credentials(
         assert calls == 1
     finally:
         s3.server.shutdown()
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_delta_plugin_credential_provider_keeps_metadata_cache(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from uuid import uuid4
+
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    _write_versions(tmp_path, checkpoint=False)
+    bucket = f"delta-provider-cache-{uuid4().hex}"
+    s3 = CountingS3()
+    threading.Thread(target=s3.server.serve_forever, daemon=True).start()
+    creds = {
+        "aws_access_key_id": s3.storage_options["aws_access_key_id"],
+        "aws_secret_access_key": s3.storage_options["aws_secret_access_key"],
+    }
+    try:
+        s3.client.create_bucket(Bucket=bucket)
+        _put_table(s3, bucket, tmp_path)
+        options = {k: v for k, v in s3.storage_options.items() if "access" not in k}
+        scan = pl.scan_delta(
+            f"s3://{bucket}/",
+            storage_options=options,
+            credential_provider=lambda: (creds, None),
+        )
+        mark = len(s3.log)
+        scan.collect_schema()
+        assert scan.collect().sort("a")["a"].to_list() == [1, 2, 3]
+        commit = f"{bucket}/_delta_log/00000000000000000001.json"
+        # The pinned plan after the schema-only one reads the commit from the cache.
+        gets = [e for e in s3.since(mark) if e[:2] == ("GET", commit)]
+        assert len(gets) == 1
+    finally:
+        s3.server.shutdown()
+
+
+def test_delta_plugin_first_open_does_not_hold_the_lock_while_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars._plr as plr
+    from polars.io.delta import _plugin
+
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
+    real_plugin_scan = _plugin.plugin_scan
+    real_native_scan = plr._delta_plugin_scan
+    datasets: list[Any] = []
+    started: list[bool] = []
+    nested: list[Any] = []
+
+    def plugin_scan(dataset: Any, **options: Any) -> Any:
+        datasets.append(dataset)
+        return real_plugin_scan(dataset, **options)
+
+    def native_scan(*args: Any, **kwargs: Any) -> Any:
+        # What a credential provider does when it collects another frame of this scan:
+        # the native planner calls it while planning, and it opens the same scan again.
+        if not started:
+            started.append(True)
+            nested.append(real_plugin_scan(datasets[0], schema_only=True))
+        return real_native_scan(*args, **kwargs)
+
+    monkeypatch.setattr(_plugin, "plugin_scan", plugin_scan)
+    monkeypatch.setattr(plr, "_delta_plugin_scan", native_scan)
+    result: list[pl.Schema] = []
+    thread = threading.Thread(
+        target=lambda: result.append(pl.scan_delta(path).collect_schema()),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive(), "the first open waits on itself"
+    assert result[0] == {"a": pl.Int64}
+    assert len(nested) == 1
 
 
 def _put_table(s3: Any, bucket: str, folder: Path) -> None:
@@ -2418,6 +2531,13 @@ def test_delta_plugin_unopenable_scheme_falls_back(
     with pytest.raises((TableNotFoundError, DeltaError, OSError)) as e:
         pl.scan_delta(uri).collect_schema()
     assert "polars_delta" not in str(e.value)
+
+
+def test_delta_plugin_unsupported_scheme_error_leaves_out_credentials() -> None:
+    uri = "fakescheme://user:SECRET@bucket/t?sig=SECRET"
+    with pytest.raises(NotImplementedError, match="unsupported URI scheme") as e:
+        pl.scan_delta(uri).collect_schema()
+    assert "SECRET" not in str(e.value)
 
 
 @pytest.mark.slow

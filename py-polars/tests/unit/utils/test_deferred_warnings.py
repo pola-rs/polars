@@ -7,6 +7,7 @@ import pytest
 from polars._utils.deferred_warnings import (
     defer_warnings,
     flush_deferred_warnings,
+    flush_deferred_warnings_on_exit,
     issue_deferrable_warning,
 )
 from polars.exceptions import PerformanceWarning
@@ -49,12 +50,27 @@ def test_deferred_warning_error_does_not_replace_an_exception_in_flight() -> Non
         issue_deferrable_warning("one", PerformanceWarning)
 
     def fail() -> None:
-        try:
+        with flush_deferred_warnings_on_exit():
             raise KeyError
-        finally:
-            flush_deferred_warnings()
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with pytest.raises(KeyError):
             fail()
+
+
+def test_deferred_warning_error_raises_inside_an_exception_handler() -> None:
+    with defer_warnings():
+        issue_deferrable_warning("one", PerformanceWarning)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            raise KeyError  # noqa: TRY301
+        except KeyError:
+            # This operation succeeded: its warning-as-error must not be swallowed.
+            with (
+                pytest.raises(PerformanceWarning, match="one"),
+                flush_deferred_warnings_on_exit(),
+            ):
+                pass

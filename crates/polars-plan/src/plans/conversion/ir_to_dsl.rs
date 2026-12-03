@@ -562,6 +562,7 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                 IB::LenBytes => B::LenBytes,
                 IB::LenChars => B::LenChars,
                 IB::FromCodePoint => B::FromCodePoint,
+                IB::ToCodePoint => B::ToCodePoint,
                 IB::Lowercase => B::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
                 IB::JsonDecode(dtype) => B::JsonDecode(dtype.into()),
@@ -1112,6 +1113,7 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "dtype-decimal")]
         IF::DecimalArith { op, scale } => F::DecimalArith { op, scale },
         IF::TruncArith(op) => F::TruncArith(op),
+        IF::RaiseError => F::RaiseError,
         #[cfg(feature = "round_series")]
         IF::RoundSF { digits } => F::RoundSF { digits },
         #[cfg(feature = "round_series")]

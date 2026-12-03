@@ -97,7 +97,8 @@ pub(super) fn resolvers_before_join_order(
     Ok(selected)
 }
 
-/// The resolved plans kept per resolver cache (one per distinct set of arguments).
+/// The versioned resolved plans kept per resolver cache (one per distinct set of arguments).
+/// Unversioned ones are never evicted: the resolver returned them once and is not called again.
 const MAX_CACHED_RESOLVES: usize = 64;
 
 /// Calls the resolvers. With `only`, just those nodes.
@@ -297,12 +298,24 @@ pub(super) fn call_dsl_resolvers(
                     slice_offset_applied,
                 } = (if resolved.dsl.is_some() {
                     let mut cache = resolved_dsl.lock().unwrap();
-                    // Re-insert to make it the newest, then drop the oldest ones: a scan
-                    // reused for many filter values must not retain all their plans.
+                    // Re-insert to make it the newest, then drop the oldest versioned ones: a
+                    // scan reused for many filter values must not retain all their plans.
                     cache.shift_remove(&args);
+                    let inserted_versioned = resolved.version_key.is_some();
                     cache.insert(args.clone(), resolved.clone());
-                    while cache.len() > MAX_CACHED_RESOLVES {
-                        cache.shift_remove_index(0);
+                    // Eviction keeps at most `MAX_CACHED_RESOLVES` versioned entries, so only
+                    // inserting a versioned one can exceed it, by one: count only then (an
+                    // unversioned resolver inserts without scanning the cache).
+                    if inserted_versioned && cache.len() > MAX_CACHED_RESOLVES {
+                        let n_versioned =
+                            cache.values().filter(|x| x.version_key.is_some()).count();
+                        if n_versioned > MAX_CACHED_RESOLVES {
+                            let idx = cache
+                                .values()
+                                .position(|x| x.version_key.is_some())
+                                .unwrap();
+                            cache.shift_remove_index(idx);
+                        }
                     }
                     drop(cache);
                     resolved

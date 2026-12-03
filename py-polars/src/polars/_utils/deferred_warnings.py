@@ -10,7 +10,6 @@ thread, after resolution returned or failed.
 
 from __future__ import annotations
 
-import sys
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -45,21 +44,32 @@ def issue_deferrable_warning(message: str, category: type[Warning]) -> None:
         issue_warning(message, category)
 
 
-def flush_deferred_warnings() -> None:
+@contextmanager
+def flush_deferred_warnings_on_exit() -> Iterator[None]:
+    """Run a block, then flush the queued warnings, also if it failed."""
+    try:
+        yield
+    except BaseException:
+        flush_deferred_warnings(failed=True)
+        raise
+    flush_deferred_warnings()
+
+
+def flush_deferred_warnings(*, failed: bool = False) -> None:
     """
     Issue the queued warnings on this thread.
 
     Does nothing inside `defer_warnings`: a resolver that collects a schema on its
     worker must not warn there. Every queued warning is issued. A warning turned into
-    an exception is raised after the last one, unless an exception is already in
-    flight, which it must not replace.
+    an exception is raised after the last one, unless the operation `failed`, whose
+    exception it must not replace. An exception being handled by the caller does not
+    count: the operation did not fail.
     """
     if not _pending or getattr(_state, "depth", 0) > 0:
         return
     with _lock:
         queued = _pending[:]
         _pending.clear()
-    in_flight = sys.exc_info()[1] is not None
     first: Exception | None = None
     # Not under the lock: a hook may collect again.
     for message, category in queued:
@@ -67,5 +77,5 @@ def flush_deferred_warnings() -> None:
             issue_warning(message, category)
         except Exception as e:
             first = first or e
-    if first is not None and not in_flight:
+    if first is not None and not failed:
         raise first

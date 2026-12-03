@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from polars.io.delta._scan_resolver import DeltaScanResolver
 
 PLANNER_ENV_VAR = "POLARS_DELTA_PLANNER"
+
+_metadata_cache_lock = threading.Lock()
 
 # Deprecated no-op `DeltaTable` options that only tuned deltalake's own loading.
 _IGNORED_DELTA_TABLE_OPTIONS = frozenset(
@@ -268,12 +271,13 @@ def plugin_scan(
         and not isinstance(dataset.version, int)
         and (dataset.version is not None or table is None)
     ):
-        # The first resolution of a snapshot that is not named by the caller: one
-        # lookup publishes it, and concurrent first collections adopt it instead of the
-        # last finished lookup replacing it. A caller-supplied DeltaTable (live
-        # updates) and an explicit version do not wait.
-        with dataset._open_lock:
-            return _plan_scan(dataset, plr, table, options)
+        # The first resolution of a snapshot that is not named by the caller: concurrent
+        # first collections adopt the one published first instead of the last finished
+        # lookup replacing it. Planning runs outside the lock, as it can call the user's
+        # credential provider (which may collect a scan of this table); only the
+        # publication takes it. A caller-supplied DeltaTable (live updates) and an
+        # explicit version publish nothing.
+        return _plan_scan(dataset, plr, table, options, first_open=True)
     return _plan_scan(dataset, plr, table, options)
 
 
@@ -282,6 +286,8 @@ def _plan_scan(
     plr: Any,
     table: DeltaTable | None,
     options: dict[str, Any],
+    *,
+    first_open: bool = False,
 ) -> tuple[LazyFrame | None, int]:
     version: int | str | datetime | None = dataset.version
     if version is None:
@@ -324,9 +330,12 @@ def _plan_scan(
 
     uri = dataset._native_table_uri()
     if dataset._plugin_metadata_cache is None:
-        dataset._plugin_metadata_cache = plr.PyIcebergMetadataFileCache(
-            64 * 1024 * 1024
-        )
+        # Planning runs outside `_open_lock`: two first opens must share one cache.
+        with _metadata_cache_lock:
+            if dataset._plugin_metadata_cache is None:
+                dataset._plugin_metadata_cache = plr.PyIcebergMetadataFileCache(
+                    64 * 1024 * 1024
+                )
     ambiguous = _delta_cloud_root_is_ambiguous(uri)
     if ambiguous and not dataset._table_uri_escaped:
         # The native planner opens this caller's spelling as the literal object key
@@ -351,6 +360,16 @@ def _plan_scan(
         credential_provider=dataset.credential_provider_builder,
         metadata_cache=dataset._plugin_metadata_cache,
     )
+    if first_open:
+        with dataset._open_lock:
+            published = dataset._resolved_version
+            if published is None:
+                dataset._check_table_id(table_id or None, resolved_version)
+                dataset._resolved_version = resolved_version
+        if published is not None and published != resolved_version:
+            # Another first collection published a different snapshot: plan again,
+            # pinned to it.
+            return _plan_scan(dataset, plr, table, options)
     dataset._check_table_id(table_id or None, resolved_version)
     dataset._resolved_version = resolved_version
     if ambiguous:
