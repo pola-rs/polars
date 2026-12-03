@@ -256,6 +256,7 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<(FileSortedness, Vec<StatOr
     orders.truncate(n);
     let facts = FileSortedness {
         rows: md.num_rows as u64,
+        created_by: md.created_by.clone().unwrap_or_default(),
         sorted,
         constant: Vec::new(),
         parted: Vec::new(),
