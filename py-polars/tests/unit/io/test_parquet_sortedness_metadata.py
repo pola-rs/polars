@@ -143,8 +143,10 @@ def test_nulls_at_both_ends_are_not_sorted() -> None:
     f = written(df, row_group_size=2)
     assert sortedness(f) is None
     f.seek(0)
-    out = pl.scan_parquet(f).sort("a", nulls_last=True).collect()
-    assert out["a"].to_list() == [1, 2, None, None, None, None]
+    # The claim "ascending, nulls first" would let this sort be skipped.
+    lf = pl.scan_parquet(f).sort("a")
+    assert "SORT" in lf.explain()
+    assert lf.collect()["a"].to_list() == [None, None, None, None, 1, 2]
     # Values ending in a null after leading nulls.
     f = written(pl.DataFrame({"a": [None, None, 1, 2, 3, None]}), row_group_size=2)
     assert sortedness(f) is None
