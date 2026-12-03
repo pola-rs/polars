@@ -2376,3 +2376,61 @@ def test_delta_plugin_retries_native_planning_when_a_supplied_table_advances(
     assert native
     assert native[-1] is True
 
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars._plr as plr
+    from polars.io.cloud._utils import NoPickleOption
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    original = plr._delta_plugin_scan
+    calls = 0
+    second_planned = threading.Event()
+    versions: list[int] = []
+    inner: list[threading.Thread] = []
+
+    def collect() -> None:
+        scan = resolver._plugin_scan(
+            projection=None, filter_columns=None, statistics_columns=None, limit=None
+        )
+        assert scan is not None
+        versions.append(scan[1])
+
+    def plan(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        result = original(*args, **kwargs)
+        if calls > 1:
+            second_planned.set()
+            return result
+        # This is the older lookup: it read its snapshot, then the table was appended
+        # to, and a second collection started and could finish first.
+        pl.DataFrame({"a": [2]}).write_delta(tmp_path, mode="append")
+        thread = threading.Thread(target=collect)
+        inner.append(thread)
+        thread.start()
+        second_planned.wait(timeout=0.2)
+        return result
+
+    monkeypatch.setattr(plr, "_delta_plugin_scan", plan)
+    collect()
+    inner[0].join()
+    assert len(versions) == 2
+    assert versions[0] == versions[1] == resolver._resolved_version
+
