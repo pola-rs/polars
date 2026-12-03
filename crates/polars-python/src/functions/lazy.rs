@@ -175,10 +175,13 @@ pub fn collect_all_with_callback(
     lambda: Py<PyAny>,
     py: Python<'_>,
 ) -> PyResult<()> {
+    // The resolvers run on the worker, in the context of this caller.
+    let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
     py.enter_polars_ok(|| {
         // We use a tokio spawn_blocking here as it has a high blocking
         // thread pool limit.
         polars_core::runtime::ASYNC.spawn_blocking(move || {
+            let _caller_context = Python::attach(|py| caller_context.enter(py));
             let plans = lfs
                 .into_iter()
                 .map(|lf| lf.ldf.into_inner().logical_plan)

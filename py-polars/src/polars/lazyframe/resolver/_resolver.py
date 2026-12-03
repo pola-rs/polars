@@ -28,6 +28,15 @@ class LazyFrameResolver(abc.ABC):
 
         return pl.LazyFrame.from_lazyframe_resolver(self)
 
+    def _after_resolve(self) -> None:  # noqa: B027
+        """
+        Called once the resolvers of a plan have run, before it executes.
+
+        Runs on the thread that plans: the caller's for `collect`, `collect_all`, sinks
+        and the start of `collect_batches`; for an asynchronous or background query a
+        worker's. An exception stops the query before it has any effect.
+        """
+
     @abc.abstractmethod
     def schema(self) -> SchemaDict:
         """Fetch the schema of the table."""
