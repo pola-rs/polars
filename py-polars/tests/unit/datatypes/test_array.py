@@ -37,6 +37,15 @@ def test_cast_list_array() -> None:
         s.cast(pl.Array(pl.Int64, 2))
 
 
+def test_array_from_rows_wrong_width() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    rows = [{"a": [1]}, {"a": [1, 2, 3]}, {"a": [4, 5]}]
+    expected = pl.Series("a", [None, None, [4, 5]], dtype=dtype)
+    assert_series_equal(
+        pl.from_dicts(rows, schema={"a": dtype}, strict=False)["a"], expected
+    )
+
+
 def test_array_in_group_by() -> None:
     df = pl.DataFrame(
         {"a": [[1, 2], [2, 2], [1, 4]], "g": [1, 1, 2]},
