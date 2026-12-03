@@ -671,6 +671,34 @@ impl BinaryViewArray {
         }
     }
 
+    /// Convert [`BinaryViewArray`] to [`Utf8ViewArray`]. Values that are not UTF-8 become null.
+    pub fn to_utf8view_or_null(&self) -> Utf8ViewArray {
+        if self.validate_utf8().is_ok() {
+            // SAFETY: the views are UTF-8.
+            return unsafe { self.to_utf8view_unchecked() };
+        }
+        let validity: Bitmap = self
+            .iter()
+            .map(|v| v.is_some_and(|bytes| simdutf8::basic::from_utf8(bytes).is_ok()))
+            .collect();
+        let views: Buffer<View> = self
+            .views
+            .iter()
+            .zip(validity.iter())
+            .map(|(view, valid)| if valid { *view } else { View::default() })
+            .collect();
+        // SAFETY: the views of valid values are UTF-8 and the others are empty.
+        unsafe {
+            Utf8ViewArray::new_unchecked_unknown_md(
+                ArrowDataType::Utf8View,
+                views,
+                self.buffers.clone(),
+                Some(validity),
+                Some(self.total_buffer_len),
+            )
+        }
+    }
+
     /// Convert [`BinaryViewArray`] to [`Utf8ViewArray`] without checking UTF-8.
     ///
     /// # Safety
