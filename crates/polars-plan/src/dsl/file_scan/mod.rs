@@ -1209,8 +1209,17 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
-                return mismatch_err("Map key types are not castable");
+            let cast_key = match incoming_key.matches_schema_type(target_key) {
+                Ok(cast_key) => cast_key,
+                // Delta may have widened the key type after this file was written.
+                Err(_)
+                    if self.delta_type_widening
+                        && !incoming_key.is_nested()
+                        && !target_key.is_nested() =>
+                {
+                    self.should_cast_column(column_name, target_key, incoming_key)?
+                },
+                Err(_) => return mismatch_err("Map key types are not castable"),
             };
             let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;
             return Ok(cast_key || cast_value);
