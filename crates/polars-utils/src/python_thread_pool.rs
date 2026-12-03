@@ -111,8 +111,7 @@ impl CallerContext {
     pub fn capture(py: Python<'_>) -> PyResult<Self> {
         let own = py.import("contextvars")?.call_method0("copy_context")?;
         if own.len()? == 0
-            && let Some(ctx) =
-                ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py)))
+            && let Some(ctx) = ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py)))
         {
             return Ok(Self(ctx));
         }
