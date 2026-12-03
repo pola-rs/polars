@@ -356,7 +356,11 @@ fn a_missing_requested_version_is_named() {
         },
     )
     .unwrap_err();
-    assert!(error.message().contains("version 99"), "{}", error.message());
+    assert!(
+        error.message().contains("version 99"),
+        "{}",
+        error.message()
+    );
 }
 #[test]
 fn request_limit_never_loses_files() {
