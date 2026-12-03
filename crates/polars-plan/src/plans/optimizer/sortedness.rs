@@ -327,15 +327,6 @@ impl ColOrder {
             nulls_last: self.nulls_last,
         })
     }
-
-    fn reverse(&self) -> Self {
-        Self::new(
-            self.column.clone(),
-            self.kind.reverse(),
-            self.nulls_last.map(|x| !x),
-        )
-        .with_stated(self.stated)
-    }
 }
 
 /// A column that holds a single value in every row.
