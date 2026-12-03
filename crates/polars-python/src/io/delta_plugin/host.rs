@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -289,19 +289,57 @@ struct RemoteLocation {
     path: object_store::path::Path,
 }
 
-/// Runs `f` on a thread of its own and waits for it, for file I/O that must not wait for a
-/// worker of the blocking pool (see [`ResolvedLocation`]).
+/// Threads of the pool for Delta file I/O, started with its first job. Independent of the Polars
+/// blocking pool, which the schema callback may have taken entirely.
+const IO_THREADS: usize = 8;
+
+/// The least a streamed checkpoint is written in per job.
+const STAGE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
+
+type IoJob = Box<dyn FnOnce() + Send>;
+
+fn io_pool() -> &'static std::sync::mpsc::Sender<IoJob> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<IoJob>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<IoJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..IO_THREADS {
+            let rx = rx.clone();
+            // A thread that cannot start leaves the others to serve the queue; with none,
+            // `on_own_thread` fails when no job is taken.
+            let _ = std::thread::Builder::new()
+                .name(format!("polars-delta-io-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        tx
+    })
+}
+
+/// Runs `f` on the pool for Delta file I/O and waits for it, for file I/O that must not wait for
+/// a worker of the blocking pool (see [`ResolvedLocation`]). Jobs must not wait for other jobs.
 async fn on_own_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<T> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("polars-delta-io".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })?;
+    let job: IoJob = Box::new(move || {
+        // A panic drops `tx` and fails the wait, and does not end the pool thread.
+        if let Ok(value) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
+            let _ = tx.send(value);
+        }
+    });
+    io_pool()
+        .send(job)
+        .map_err(|_| std::io::Error::other("Delta file I/O pool is gone"))?;
     rx.await
-        .map_err(|_| std::io::Error::other("Delta file I/O thread panicked"))
+        .map_err(|_| std::io::Error::other("Delta file I/O job panicked or found no thread"))
 }
 
 fn local_io_error(e: std::io::Error, path: &Path) -> PolarsError {
@@ -589,6 +627,13 @@ impl CheckpointSpool {
         std::io::copy(source, &mut file)
     }
 
+    fn write_chunks_at(&self, offset: u64, chunks: &[Bytes]) -> std::io::Result<()> {
+        let _cursor = self.cursor.lock().unwrap();
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(offset))?;
+        chunks.iter().try_for_each(|chunk| file.write_all(chunk))
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> PolarsResult<Bytes> {
         // Windows positional reads move the file cursor.
         #[cfg(windows)]
@@ -648,17 +693,34 @@ impl CheckpointSpool {
         let _stage_lock = stage_lock;
         let mut stream = result.into_stream();
         let mut written = 0;
-        while let Some(chunk) = stream.try_next().await? {
-            let len = chunk.len() as u64;
-            if len > size - written {
-                return Err(spool_error("checkpoint response exceeded its size"));
+        // Chunks are written in groups of at least `STAGE_WRITE_BYTES`: one job per group.
+        let mut pending: Vec<Bytes> = Vec::new();
+        let mut pending_len = 0u64;
+        loop {
+            let chunk = stream.try_next().await?;
+            let last = chunk.is_none();
+            if let Some(chunk) = chunk {
+                let len = chunk.len() as u64;
+                if len > size - written - pending_len {
+                    return Err(spool_error("checkpoint response exceeded its size"));
+                }
+                pending_len += len;
+                pending.push(chunk);
             }
-            let spool = self.clone();
-            on_own_thread(move || spool.copy_at(offset + written, &mut chunk.as_ref()))
-                .await
-                .map_err(spool_error)?
-                .map_err(spool_error)?;
-            written += len;
+            if pending_len >= STAGE_WRITE_BYTES || (last && !pending.is_empty()) {
+                let group = std::mem::take(&mut pending);
+                let spool = self.clone();
+                let at = offset + written;
+                on_own_thread(move || spool.write_chunks_at(at, &group))
+                    .await
+                    .map_err(spool_error)?
+                    .map_err(spool_error)?;
+                written += pending_len;
+                pending_len = 0;
+            }
+            if last {
+                break;
+            }
         }
         if written != size {
             return Err(spool_error(
@@ -696,8 +758,13 @@ fn read_local(path: &Path, range: Option<Range<u64>>) -> PolarsResult<Bytes> {
             Ok(Bytes::from(bytes))
         },
         Some(range) => {
-            let len = usize::try_from(range.end - range.start)
-                .map_err(|e| polars_err!(ComputeError: "{e}"))?;
+            // A range past the end reads what is there (and the caller finds it short), instead
+            // of allocating the range's length.
+            let file_len = file.metadata().map_err(|e| local_io_error(e, path))?.len();
+            let end = range.end.min(file_len);
+            let start = range.start.min(end);
+            let len = usize::try_from(end - start).map_err(|e| polars_err!(ComputeError: "{e}"))?;
+            let range = start..end;
             read_buffered(&file, range.start, len)
                 .map(Bytes::from_owner)
                 .map_err(|e| match e {
@@ -797,10 +864,19 @@ fn resolve_local_path(path: &str) -> PolarsResult<String> {
 
 /// `path` without `.` and empty segments, and with `..` segments applied lexically, as Windows
 /// applies them. A leading `//server/share` (a Windows network share) is kept: `..` does not
-/// leave the share, and its server is not an empty segment to drop.
+/// leave the share, and its server is not an empty segment to drop. Nor does `..` leave a drive.
 fn normalize_local_path(path: &str) -> String {
     let unc = path.starts_with("//") && !path.starts_with("///");
-    let floor = if unc { 2 } else { 0 };
+    // `..` does not leave a share or a drive.
+    let drive = matches!(path.as_bytes(), [d, b':', rest @ ..]
+        if d.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/')));
+    let floor = if unc {
+        2
+    } else if drive {
+        1
+    } else {
+        0
+    };
     let mut segments: Vec<&str> = Vec::new();
 
     for segment in path.split('/') {
@@ -1218,7 +1294,10 @@ mod tests {
             normalize_local_path("//server/share/../../x"),
             "//server/share/x"
         );
+        assert_eq!(normalize_local_path("C:/../x"), "C:/x");
+        assert_eq!(normalize_local_path("c:/a/../../x/./y"), "c:/x/y");
         assert_eq!(normalize_local_path("/a//b/./c"), "/a/b/c");
+        assert_eq!(normalize_local_path("/../x"), "/x");
         assert_eq!(normalize_local_path("///a/b"), "/a/b");
         for url in [
             "//server/share/t/_delta_log",
@@ -1373,6 +1452,52 @@ mod tests {
             FfiErrorKind::OBJECT_CHANGED
         );
         assert_eq!(read_error(&kinds, error, false).kind(), FfiErrorKind::IO);
+    }
+
+    #[test]
+    fn local_range_past_the_end_reads_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        assert_eq!(read_local(&path, Some(2..6)).unwrap().as_ref(), b"cdef");
+        assert_eq!(
+            read_local(&path, Some(6..u64::MAX / 2)).unwrap().as_ref(),
+            b"gh"
+        );
+        assert!(
+            read_local(&path, Some(100..u64::MAX / 2))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn streamed_checkpoint_is_staged_in_groups() {
+        let chunk = Bytes::from(vec![7u8; 3 * 1024 * 1024]);
+        let size = 3 * chunk.len() as u64;
+        let result = GetResult {
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                Ok(chunk.clone()),
+                Ok(chunk.clone()),
+                Ok(chunk.clone()),
+            ]))),
+            meta: object_store::ObjectMeta {
+                location: "checkpoint.parquet".into(),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size,
+                e_tag: None,
+                version: None,
+            },
+            range: 0..size,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        ASYNC.block_on(async {
+            let spool = CheckpointSpool::new().await.unwrap();
+            let offset = spool.stage(result, None).await.unwrap();
+            let all = spool.read_at(offset, size as usize).unwrap();
+            assert!(all.iter().all(|b| *b == 7));
+        });
     }
 
     #[test]
