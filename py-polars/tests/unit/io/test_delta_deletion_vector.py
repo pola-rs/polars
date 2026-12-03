@@ -641,22 +641,6 @@ def test_scan_delta_dv_single(
         assert expected_msg in capture
 
 
-@pytest.mark.slow
-@pytest.mark.write_disk
-@pytest.mark.xfail(
-    strict=True,
-    reason="canary: file_uris() and deletion_vector() both url-encode paths",
-)
-def test_scan_delta_dv_percent_encoded_path_canary(tmp_path: Path) -> None:
-    path = tmp_path / "file#1_delta"
-    df = pl.DataFrame({"a": range(5)})
-    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
-
-    out = pl.scan_delta(str(path)).collect()
-    expected = df.filter(~pl.col.a.is_in([1, 3]))
-    assert_frame_equal(out, expected)
-
-
 @pytest.mark.write_disk
 @pytest.mark.parametrize("dirname", ["sp ace", "hash#x", "pct%zz", "uni-\u00e9"])
 def test_scan_delta_dv_escaped_local_root(tmp_path: Path, dirname: str) -> None:
