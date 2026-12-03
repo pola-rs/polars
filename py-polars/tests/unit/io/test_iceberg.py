@@ -12472,12 +12472,15 @@ def test_scan_iceberg_equality_deletes_void_spec(tmp_path: Path) -> None:
         properties={"format-version": "1"},
     )
     tbl.append(pa.table({"k": [1, 1], "p": ["a", "b"]}))
-    with tbl.transaction() as tx:
-        tx.upgrade_table_version(format_version=2)
+    # A v1 table keeps a removed partition field as `void`.
     with tbl.update_spec() as update:
         update.remove_field("p")
+    with tbl.transaction() as tx:
+        tx.upgrade_table_version(format_version=2)
     tbl.refresh()
-    assert all(isinstance(f.transform, VoidTransform) for f in tbl.spec().fields)
+    fields = tbl.spec().fields
+    assert fields
+    assert all(isinstance(f.transform, VoidTransform) for f in fields)
     # Deletes of an all-void spec apply to every partition.
     tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(None))
 
