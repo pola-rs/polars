@@ -8,9 +8,9 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from polars._utils.deferred_warnings import issue_deferrable_warning
 from polars._utils.logging import verbose
 from polars._utils.wrap import wrap_ldf
-from polars._warnings import issue_warning
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.delta._utils import (
     _delta_cloud_root_is_ambiguous,
@@ -96,7 +96,7 @@ def _choose_plugin_planner() -> tuple[bool, Callable[[], None] | None]:
         if e.name != "polars_delta":
             return False, partial(_warn_plugin_unusable, f"failed to load: {e}")
         return False, partial(
-            issue_warning,
+            issue_deferrable_warning,
             "Install polars-delta to plan Delta scans natively. Using deltalake; "
             f"set {PLANNER_ENV_VAR}=deltalake to use deltalake without this warning.",
             PerformanceWarning,
@@ -180,7 +180,7 @@ def _plugin_importable() -> bool:
 
 
 def _warn_plugin_unusable(why: str) -> None:
-    issue_warning(
+    issue_deferrable_warning(
         f"polars-delta cannot be used ({why}); upgrade polars-delta to a version "
         f"compatible with this Polars. Using deltalake; set {PLANNER_ENV_VAR}=deltalake "
         "to use deltalake without this warning.",

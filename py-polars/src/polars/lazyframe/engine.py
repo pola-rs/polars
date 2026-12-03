@@ -8,6 +8,7 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from polars._dependencies import import_optional
 from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
+from polars._utils.deferred_warnings import flush_deferred_warnings
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_df
 from polars._warnings import issue_warning
@@ -407,7 +408,10 @@ class _LocalEngine(Engine):
 
         if post_opt_callback is not None:
             callback = post_opt_callback
-        return wrap_df(ldf.collect(self.name, callback))
+        try:
+            return wrap_df(ldf.collect(self.name, callback))
+        finally:
+            flush_deferred_warnings()
 
     def collect_async(
         self,

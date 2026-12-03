@@ -9,9 +9,9 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
+from polars._utils.deferred_warnings import defer_warnings, issue_deferrable_warning
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
-from polars._warnings import issue_warning
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.cloud.credential_provider._providers import (
     _get_credentials_from_provider_expiry_aware,
@@ -459,6 +459,11 @@ class DeltaScanResolver(
         )
 
     def _try_shared_schema(self) -> Schema | None:
+        # The Rust side calls this and `_unshared_schema` on a worker thread.
+        with defer_warnings():
+            return self._load_shared_schema()
+
+    def _load_shared_schema(self) -> Schema | None:
         if self._schema is not None:
             return self._schema
         if self.use_pyarrow:
@@ -473,6 +478,10 @@ class DeltaScanResolver(
         return self._schema
 
     def _unshared_schema(self) -> Schema:
+        with defer_warnings():
+            return self._load_unshared_schema()
+
+    def _load_unshared_schema(self) -> Schema:
         if self._schema is None:
             table = self.table()
             if self.use_pyarrow:
@@ -513,11 +522,12 @@ class DeltaScanResolver(
         if projection is not None:
             projection = list(dict.fromkeys([*projection, *filter_columns]))
         statistics_filter_columns = filter_columns or None
-        frame, version_key = self._resolve_scan(
-            existing_resolved_version_key=existing_resolved_version_key,
-            projection=projection,
-            filter_columns=statistics_filter_columns,
-        )
+        with defer_warnings():
+            frame, version_key = self._resolve_scan(
+                existing_resolved_version_key=existing_resolved_version_key,
+                projection=projection,
+                filter_columns=statistics_filter_columns,
+            )
         return frame, ResolvedLazyFrameProps(version_key=version_key)
 
     def _resolve_scan(
@@ -723,7 +733,7 @@ class DeltaScanResolver(
                 else:
                     reason = "Install or upgrade polars-delta to read Delta deletion vectors lazily"
                 if _planner() != "deltalake":
-                    issue_warning(
+                    issue_deferrable_warning(
                         f"{reason}. Loading them eagerly through "
                         "DeltaTable.deletion_vectors(); set "
                         f"{PLANNER_ENV_VAR}=deltalake to use deltalake without "

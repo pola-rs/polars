@@ -230,6 +230,62 @@ assert inside
     assert result.returncode == 0, result.stderr.decode()
 
 
+def test_delta_plugin_resolver_warning_hook_can_collect_another_scan(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    scans = []
+    for name in ("a", "b"):
+        pl.DataFrame({name: [1]}).write_delta(tmp_path / name)
+        scans.append(pl.scan_delta(tmp_path / name))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import deltalake
+import polars as pl
+import pyarrow
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+a, b = pickle.loads(sys.stdin.buffer.read())
+seen = []
+
+# Resolver warnings are issued on the calling thread, not on a resolver worker: on
+# CPython 3.14 a hook that collects another scan while the warnings lock is held
+# waits for a second worker that warns too.
+def hook(message, category, filename, lineno, file=None, line=None):
+    seen.append(str(message))
+    if len(seen) == 1:
+        assert b.collect_schema() == {"b": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = hook
+assert a.collect_schema() == {"a": pl.Int64}
+assert len(seen) == 2, seen
+""",
+        ],
+        input=pickle.dumps(scans),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "1",
+        },
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_delta_plugin_schema_pins_snapshot(tmp_path: Path) -> None:
     path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
     scan = pl.scan_delta(path)

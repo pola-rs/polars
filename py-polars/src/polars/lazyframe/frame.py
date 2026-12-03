@@ -33,6 +33,7 @@ from polars._typing import (
     ParquetMetadata,
 )
 from polars._utils.convert import negate_duration_string, parse_as_duration_string
+from polars._utils.deferred_warnings import flush_deferred_warnings
 from polars._utils.expired import (
     RemovedParameter,
     RenamedParameter,
@@ -2400,7 +2401,10 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         >>> schema.len()
         3
         """
-        return Schema(self._ldf.collect_schema(), check_dtypes=False)
+        try:
+            return Schema(self._ldf.collect_schema(), check_dtypes=False)
+        finally:
+            flush_deferred_warnings()
 
     @overload
     def sink_parquet(
