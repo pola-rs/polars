@@ -132,13 +132,13 @@ def group_equality_deletes(
     groups_from: dict[tuple[int, Any, int], frozenset[int]] = {}
     for (index_id, scope), scope_starts in starts.items():
         deletes = indexes[index_id].deletes[scope]
-        wanted = sorted(scope_starts, reverse=True)
+        wanted = sorted(scope_starts)
         seen: set[int] = set()
-        for position in range(len(deletes) - 1, wanted[-1] - 1, -1):
+        for position in range(len(deletes) - 1, wanted[0] - 1, -1):
             seen.add(group_of(index_id, deletes[position]))
-            if position == wanted[0]:
+            if position == wanted[-1]:
                 groups_from[(index_id, scope, position)] = frozenset(seen)
-                wanted.pop(0)
+                wanted.pop()
 
     per_task: dict[int, tuple[int, list[int]]] = {}
     for i, refs in planned:
