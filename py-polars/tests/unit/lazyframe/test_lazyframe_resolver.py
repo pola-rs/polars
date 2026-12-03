@@ -1072,3 +1072,57 @@ def test_lazyframe_resolver_cached_resolves_are_bounded() -> None:
     match = re.search(r"cached_resolves: (\d+)", lf.explain())
     assert match is not None
     assert int(match.group(1)) == 64
+
+
+def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
+    # A resolver that is CSE-equal to itself may share one result across parents,
+    # so a use outside a join does not take away its early resolution.
+    resolver = JoinOrderResolver(
+        pl.LazyFrame({"k": [1, 2], "v": [3, 4]}),
+        cse_eq=lambda a, b: a is b,
+    )
+    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = resolver.lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    q = pl.concat([lf.join(keys, on="k").select("v"), lf.select("v")])
+    # Without CSE the uses are separate nodes sharing one cache.
+    out = q.collect(optimizations=pl.QueryOptFlags(comm_subplan_elim=False))
+    assert out["v"].to_list() == [3, 3, 4]
+    calls = resolver.resolve_lazyframe.call_args_list
+    assert None in [c.kwargs["projection"] for c in calls]
+
+
+def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert() -> (
+    None
+):
+    class VersionedResolver(LazyFrameResolver):
+        def __init__(self) -> None:
+            self.version = 1
+            self.nested = False
+            self.lf: pl.LazyFrame | None = None
+
+        def schema(self) -> SchemaDict:
+            return {"a": pl.Int64}
+
+        def resolve_lazyframe(
+            self, *, existing_resolved_version_key: str | None, **kwargs: Any
+        ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+            key = str(self.version)
+            if existing_resolved_version_key == key:
+                if not self.nested:
+                    # Another collection finds a newer version meanwhile.
+                    self.nested = True
+                    self.version = 2
+                    assert self.lf is not None
+                    self.lf.collect()
+                return None, ResolvedLazyFrameProps(version_key=key)
+            return pl.LazyFrame({"a": [self.version]}), ResolvedLazyFrameProps(
+                version_key=key
+            )
+
+    resolver = VersionedResolver()
+    resolver.lf = lf = resolver.lazy()
+    assert lf.collect().item() == 1
+    # Unchanged version: this collection keeps the plan it was told to reuse.
+    assert lf.collect().item() == 1
+    assert lf.collect().item() == 2
