@@ -86,6 +86,8 @@ def test_delta_messages_omit_the_query_and_fragment_of_the_uri() -> None:
         ("s3://bucket/name", "s3://bucket/name"),
         ("https://host/name?sig=SECRET#frag", "https://host/name?<redacted>"),
         ("https://host/name#frag?SECRET", "https://host/name#<redacted>"),
+        ("/data/c#1/t?x", "/data/c#1/t?x"),
+        ("file:///data/c#1/t", "file:///data/c#1/t"),
     ]:
         assert new_pl_delta_dataset(uri)._user_table_uri() == shown
 

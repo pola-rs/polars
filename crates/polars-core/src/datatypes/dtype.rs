@@ -1527,12 +1527,34 @@ impl DataType {
         }
     }
 
+    /// Whether `self` to `to` is a Delta decimal widening: a decimal to one with at least as
+    /// many integer and fractional digits, or an integer to a decimal that holds all its digits
+    /// (precision of at most 38).
+    #[cfg(feature = "dtype-decimal")]
+    pub fn is_lossless_decimal_widening(&self, to: &DataType) -> bool {
+        use DataType::*;
+        match (self, to) {
+            (Decimal(p, s), Decimal(q, t)) => t >= s && q >= p && q - p >= t - s && *q <= 38,
+            (Int8 | Int16 | Int32 | Int64, Decimal(p, s)) => {
+                let digits = match self {
+                    Int8 => 3,
+                    Int16 => 5,
+                    Int32 => 10,
+                    _ => 20,
+                };
+                *p <= 38 && *p >= *s && p - s >= digits
+            },
+            _ => false,
+        }
+    }
+
     /// Whether casting `self` to `to` maps distinct values to distinct values and loses none,
     /// for the widenings Delta allows on a Map key (a key cast must not merge keys).
     ///
     /// Integers to a wider integer of the same signedness or from unsigned to a wider signed
     /// one, `Float32` to `Float64`, signed integers of at most 32 bits to `Float64`, and
-    /// `Date` to a microsecond `Datetime` without time zone.
+    /// `Date` to a microsecond `Datetime` without time zone, and the decimal widenings
+    /// of [`Self::is_lossless_decimal_widening`].
     pub fn is_lossless_map_key_widening(&self, to: &DataType) -> bool {
         use DataType::*;
         fn bits(dtype: &DataType) -> Option<(u32, bool)> {
@@ -1557,6 +1579,9 @@ impl DataType {
             (Int8 | Int16 | Int32, Float64) => true,
             #[cfg(feature = "dtype-datetime")]
             (Date, Datetime(TimeUnit::Microseconds, None)) => true,
+            #[cfg(feature = "dtype-decimal")]
+            _ => self.is_lossless_decimal_widening(to),
+            #[cfg(not(feature = "dtype-decimal"))]
             _ => false,
         }
     }

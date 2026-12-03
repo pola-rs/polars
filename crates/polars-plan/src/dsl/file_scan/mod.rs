@@ -1405,18 +1405,8 @@ pub fn delta_cast_is_lossless(incoming: &DataType, target: &DataType) -> bool {
         #[cfg(feature = "dtype-datetime")]
         (Date, Datetime(TimeUnit::Microseconds, None)) => true,
         #[cfg(feature = "dtype-decimal")]
-        (Decimal(p, s), Decimal(q, t)) => t >= s && q >= p && q - p >= t - s && *q <= 38,
-        #[cfg(feature = "dtype-decimal")]
-        (Int8 | Int16 | Int32 | Int64, Decimal(p, s)) => {
-            let digits = match incoming {
-                Int8 => 3,
-                Int16 => 5,
-                Int32 => 10,
-                Int64 => 20,
-                _ => unreachable!(),
-            };
-            *p <= 38 && *p >= *s && p - s >= digits
-        },
+        _ => incoming.is_lossless_decimal_widening(target),
+        #[cfg(not(feature = "dtype-decimal"))]
         _ => false,
     }
 }
