@@ -125,9 +125,9 @@ pub fn plugin_lib_path(lib: &PluginLib) -> PolarsResult<String> {
                         .call1((name.as_str(),))?
                         .extract::<String>()
                 })
-                .map_err(|e| {
-                    polars_err!(ComputeError: "could not find plugin module '{}': {}", name, e)
-                })
+                .map_err(
+                    |e| polars_err!(ComputeError: "could not find plugin module '{}': {}", name, e),
+                )
             }
             #[cfg(not(feature = "python"))]
             polars_bail!(ComputeError: "could not find plugin module '{}': loading plugins by module name requires Python", name)

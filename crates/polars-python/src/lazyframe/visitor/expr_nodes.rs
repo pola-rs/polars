@@ -11,6 +11,8 @@ use polars_defs::time::group_by::{ClosedWindow, DynamicGroupOptionsIR, RollingGr
 #[cfg(feature = "search_sorted")]
 use polars_ops::series::SearchSortedSide;
 use polars_plan::dsl::{DateRangeArgs, StructEvalVariant};
+#[cfg(feature = "ffi_plugin")]
+use polars_plan::plans::plugin::{PluginLib, plugin_lib_path};
 use polars_plan::plans::{
     DynListLiteralValue, DynLiteralValue, FusedOperator, IRArrayFunction, IRBitwiseFunction,
     IRBooleanFunction, IRCorrelationMethod, IRFunctionExpr, IRListFunction, IRPowFunction,
@@ -19,8 +21,6 @@ use polars_plan::plans::{
 };
 #[cfg(feature = "cutqcut")]
 use polars_plan::plans::{FractionSpec, IRBinMethod, IntervalSpec};
-#[cfg(feature = "ffi_plugin")]
-use polars_plan::plans::plugin::{PluginLib, plugin_lib_path};
 use polars_plan::prelude::{
     AExpr, GroupbyOptionsIR, IRAggExpr, LiteralValue, Operator, PlanCallback, WindowMapping,
 };
