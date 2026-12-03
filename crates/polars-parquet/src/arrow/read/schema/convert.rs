@@ -674,7 +674,7 @@ fn to_field(
 ) -> PolarsResult<Option<Field>> {
     let field_info = type_.get_field_info();
 
-    let options = options.enter_nested(field_info.name.as_str());
+    let options = options.enter_nested(field_info.name.as_str(), field_info.id);
 
     let metadata: Option<Arc<Metadata>> = field_info.id.map(|x: i32| {
         Arc::new(
