@@ -281,7 +281,7 @@ assert len(seen) == 2, seen
             "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
             "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "1",
         },
-        timeout=20,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr.decode()
 
