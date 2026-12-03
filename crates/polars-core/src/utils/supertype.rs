@@ -9,9 +9,7 @@ use super::*;
 ///
 /// Returns a [`PolarsError::ComputeError`] if no such data type exists.
 pub fn try_get_supertype(l: &DataType, r: &DataType) -> PolarsResult<DataType> {
-    get_supertype(l, r).ok_or_else(
-        || polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", l, r),
-    )
+    get_supertype(l, r).ok_or_else(|| no_supertype_err(l, r))
 }
 
 pub fn try_get_supertype_with_options(
@@ -19,9 +17,19 @@ pub fn try_get_supertype_with_options(
     r: &DataType,
     options: SuperTypeOptions,
 ) -> PolarsResult<DataType> {
-    get_supertype_with_options(l, r, options).ok_or_else(
-        || polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", l, r),
-    )
+    get_supertype_with_options(l, r, options).ok_or_else(|| no_supertype_err(l, r))
+}
+
+/// The error for two data types without a supertype.
+pub fn no_supertype_err(l: &DataType, r: &DataType) -> PolarsError {
+    if l.is_struct() != r.is_struct() {
+        let materialize =
+            |dt: &DataType| dt.clone().materialize_unknown(true).unwrap_or(dt.clone());
+        let (l, r) = (materialize(l), materialize(r));
+        polars_err!(SchemaMismatch: "cannot combine {l:?} with {r:?}")
+    } else {
+        polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", l, r)
+    }
 }
 
 /// Returns the smallest numeric dtype that `l` and `r` can both be cast to without loss of data.
@@ -470,15 +478,6 @@ pub fn get_supertype_with_options(
             (Struct(fields_a), Struct(fields_b)) => {
                 super_type_structs(fields_a, fields_b)
             }
-            #[cfg(feature = "dtype-struct")]
-            (Struct(fields_a), rhs) if rhs.is_primitive_numeric() => {
-                let mut new_fields = Vec::with_capacity(fields_a.len());
-                for a in fields_a {
-                    let st = get_supertype(&a.dtype, rhs)?;
-                    new_fields.push(Field::new(a.name.clone(), st))
-                }
-                Some(Struct(new_fields))
-            }
             #[cfg(feature = "dtype-decimal")]
             (Decimal(p1, s1), Decimal(p2, s2)) => {
                 // Keep all integer digits and the larger scale. Beyond precision 38 values
@@ -562,6 +561,10 @@ pub fn get_supertype_with_options(
                         let DataType::Decimal(_prec, scale) = dt else { unreachable!() };
                         Some(DataType::Decimal(DEC128_MAX_PREC, *scale))
                     }
+                    #[cfg(feature = "dtype-struct")]
+                    UnknownKind::Int(_) | UnknownKind::Float | UnknownKind::Str if dt.is_struct() => {
+                        None
+                    },
                     _ => Some(Unknown(UnknownKind::Any))
                 }
             },
