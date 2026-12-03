@@ -28,9 +28,12 @@ use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use tokio::sync::{OnceCell, OwnedMutexGuard, Semaphore};
 
-use crate::io::iceberg_plugin::metadata_cache::ScopedMetadataCache;
+use crate::io::iceberg_plugin::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 
 const PINNED_LOCAL_CHECKPOINTS: usize = 32;
+
+/// The size bound of the cache for the reads of one plan that have no generation.
+const PLAN_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
 pub(super) struct HostCtx {
@@ -231,6 +234,7 @@ unsafe extern "C" fn host_get_storage(
                 hint_served: ctx.hint_served.clone(),
                 hint_read: ctx.hint_read.clone(),
                 resolution: NEXT_RESOLUTION.fetch_add(1, Ordering::Relaxed),
+                plan_cache: Arc::new(MetadataFileCache::new(PLAN_CACHE_BYTES)),
                 listed: Default::default(),
                 checkpoints: Default::default(),
                 local_file_slots: Semaphore::new(PINNED_LOCAL_CHECKPOINTS),
@@ -257,6 +261,9 @@ struct HostStorage {
     hint_served: Arc<AtomicBool>,
     hint_read: Arc<Mutex<Option<(String, Bytes)>>>,
     resolution: u64,
+    /// Reads without a generation (local files) are only valid for this plan: no later plan
+    /// hits their key, so they stay out of the shared cache.
+    plan_cache: Arc<MetadataFileCache>,
     /// Strong cloud validators and sizes from LIST, for whole-object reads and checkpoint opens.
     listed: Mutex<HashMap<String, (Generation, u64)>>,
     /// The generation to keep for each HEAD followed by range reads, including multipart passes.
@@ -345,6 +352,19 @@ impl CheckpointFile {
 }
 
 impl HostStorage {
+    /// The cache for a read: the shared one for reads pinned to a generation, else this plan's.
+    fn cache_for<'a>(
+        &'a self,
+        shared: &'a Arc<MetadataFileCache>,
+        generation: Option<&Generation>,
+    ) -> &'a MetadataFileCache {
+        if generation.is_some() {
+            shared
+        } else {
+            &self.plan_cache
+        }
+    }
+
     fn cache_key(
         &self,
         scope: &str,
@@ -742,7 +762,10 @@ unsafe extern "C" fn storage_get(
             let bytes = match &storage.metadata_cache {
                 Some(c) if is_cacheable(&url) => {
                     let key = storage.cache_key(&c.scope, &url, generation.as_ref(), None);
-                    c.cache.get_or_fetch(&key, &c.stats, fetch).await?
+                    storage
+                        .cache_for(&c.cache, generation.as_ref())
+                        .get_or_fetch(&key, &c.stats, fetch)
+                        .await?
                 },
                 Some(c) if is_last_checkpoint(&url) => {
                     let key = format!("delta-hint:{:?}:{url:?}", c.scope);
@@ -875,7 +898,10 @@ unsafe extern "C" fn storage_get_range(
                 // A range read without HEAD has no pin and must not populate its cache.
                 Some(c) if is_cacheable(&url) && source.is_some() => {
                     let key = storage.cache_key(&c.scope, &url, generation, Some(&range));
-                    c.cache.get_or_fetch(&key, &c.stats, fetch).await?
+                    storage
+                        .cache_for(&c.cache, generation)
+                        .get_or_fetch(&key, &c.stats, fetch)
+                        .await?
                 },
                 _ => fetch().await?,
             };

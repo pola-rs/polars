@@ -256,7 +256,11 @@ pub fn _delta_plugin_scan(
         // Otherwise it would be read as a local path. The Python resolver may fall back to
         // deltalake, which has more storage backends.
         return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
-            "{PLUGIN_NAME}: delta: unsupported URI scheme in {table_uri:?}"
+            "{PLUGIN_NAME}: delta: unsupported URI scheme {:?}",
+            // Only the scheme: the rest may carry credentials.
+            table_uri
+                .split_once(':')
+                .map_or(table_uri.as_str(), |(s, _)| s)
         )));
     }
     register_decoder(plugin);
@@ -279,8 +283,15 @@ pub fn _delta_plugin_scan(
     };
     let metadata_cache = ScopedMetadataCache {
         cache: metadata_cache.0.clone(),
+        // The provider hashes by the address of a wrapper made for this call, so every plan
+        // would get a scope of its own and miss the entries of the last. The cache belongs to
+        // this resolver, whose provider does not change: leave it out.
         scope: BuildHasherDefault::<DefaultHasher>::default()
-            .hash_one(&cloud_options)
+            .hash_one(
+                cloud_options
+                    .clone()
+                    .map(|o| o.with_credential_provider(None)),
+            )
             .to_string(),
         stats: Default::default(),
     };
@@ -368,11 +379,47 @@ fn stale_hint_error(e: &FfiError) -> bool {
     }
 }
 
+/// Drop the credentials a URL in `msg` can carry: its user info, query and fragment (also as
+/// percent escapes, as an object-store path names them). Storage and HTTP errors name the URL
+/// of the request, which may be signed.
+pub(super) fn redact_urls(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(at) = rest.find("://") {
+        let body = at + 3;
+        let end = rest[body..]
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .map_or(rest.len(), |i| body + i);
+        let (head, token) = (&rest[..body], &rest[body..end]);
+        out.push_str(head);
+        let authority_end = token.find('/').unwrap_or(token.len());
+        let token = match token[..authority_end].rfind('@') {
+            Some(i) => &token[i + 1..],
+            None => token,
+        };
+        let cut = ["?", "#", "%3F", "%3f", "%23"]
+            .iter()
+            .filter_map(|m| token.find(m))
+            .min();
+        match cut {
+            Some(i) => {
+                out.push_str(&token[..i]);
+                out.push_str("<redacted>");
+            },
+            None => out.push_str(token),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn ffi_to_polars_err(
     e: FfiError,
     plugin: &str,
     io_kind: Option<std::io::ErrorKind>,
 ) -> PolarsError {
+    let e = FfiError::new(e.kind(), redact_urls(&e.message()));
     if e.kind() == FfiErrorKind::INVALID_INPUT {
         // Invalid user input (e.g. an unknown snapshot ID) is reported as a `ValueError` with the
         // plugin's message.
@@ -411,6 +458,21 @@ fn ffi_to_polars_err(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_in_errors_lose_credentials() {
+        assert_eq!(
+            redact_urls(
+                "error sending request for url (https://u:p@h.io/a/b.parquet?sig=SECRET&x=1): boom"
+            ),
+            "error sending request for url (https://h.io/a/b.parquet<redacted>): boom"
+        );
+        assert_eq!(
+            redact_urls("get s3://b/k%3Fsig=SECRET failed; file:///tmp/t#frag ok; plain text"),
+            "get s3://b/k<redacted> failed; file:///tmp/t<redacted> ok; plain text"
+        );
+        assert_eq!(redact_urls("no url ? here://"), "no url ? here://");
+    }
 
     #[test]
     fn only_checkpoint_and_log_errors_may_come_from_a_stale_hint() {

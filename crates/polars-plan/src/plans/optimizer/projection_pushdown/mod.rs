@@ -1719,6 +1719,8 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     'set_keep: {
                         if input_schema_arc.is_empty() {
+                            // A zero-column input still has a height that pads the others.
+                            keep = !strict;
                             break 'set_keep;
                         }
 

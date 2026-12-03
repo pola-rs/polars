@@ -1065,13 +1065,33 @@ def test_lazyframe_resolver_applied_filter_not_in_projection(
     assert out.to_dict(as_series=False) == {"k": [7]}
 
 
-def test_lazyframe_resolver_cached_resolves_are_bounded() -> None:
-    lf = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)})).lazy()
+def test_lazyframe_resolver_cached_versioned_resolves_are_bounded() -> None:
+    class Versioned(InMemoryLazyFrameResolver):
+        def resolve_lazyframe(self, **kwargs: Any) -> Any:
+            lf = super().resolve_lazyframe(**kwargs)
+            return lf, ResolvedLazyFrameProps(version_key="1")
+
+    lf = Versioned(pl.LazyFrame({"k": range(200)})).lazy()
     for i in range(100):
         assert lf.filter(pl.col("k") == i).collect().item() == i
     match = re.search(r"cached_resolves: (\d+)", lf.explain())
     assert match is not None
     assert int(match.group(1)) == 64
+
+
+def test_lazyframe_resolver_unversioned_resolves_are_kept() -> None:
+    # An unversioned resolver is not called again for arguments it has answered, however
+    # many other filters shared it: it may return another result for a changed source.
+    resolver = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)}))
+    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = resolver.lazy()
+    held = lf.filter(pl.col("k") == 0)
+    assert held.collect().item() == 0
+    for i in range(1, 100):
+        assert lf.filter(pl.col("k") == i).collect().item() == i
+    calls = resolver.resolve_lazyframe.call_count
+    assert held.collect().item() == 0
+    assert resolver.resolve_lazyframe.call_count == calls
 
 
 def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
