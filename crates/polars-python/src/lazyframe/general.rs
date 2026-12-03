@@ -739,12 +739,15 @@ impl PyLazyFrame {
         engine: Wrap<Engine>,
         lambda: Py<PyAny>,
     ) -> PyResult<()> {
+        // The resolvers run on the worker, in the context of this caller.
+        let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
         py.enter_polars_ok(|| {
             let ldf = self.ldf.read().clone();
 
             // We use a tokio spawn_blocking here as it has a high blocking
             // thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
+                let _caller_context = Python::attach(|py| caller_context.enter(py));
                 let result = ldf
                     .collect_with_engine(engine.0)
                     .map(|r| match r {
@@ -1738,8 +1741,10 @@ struct PyCollectBatches {
 
 #[pymethods]
 impl PyCollectBatches {
-    fn start(&self) {
-        self.inner.lock().start();
+    fn start(&self, py: Python<'_>) -> PyResult<()> {
+        // Planning calls the resolvers, which may need the GIL.
+        let inner = Arc::clone(&self.inner);
+        py.enter_polars(move || inner.lock().start())
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
