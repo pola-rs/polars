@@ -2577,6 +2577,7 @@ def get_trim_decimal_zeros() -> bool | None: ...
 def dtype_str_repr(dtype: Any) -> str: ...
 def register_plugin_function(
     plugin_path: str,
+    plugin_module: str | None,
     function_name: str,
     args: Sequence[PyExpr],
     kwargs: Sequence[int],

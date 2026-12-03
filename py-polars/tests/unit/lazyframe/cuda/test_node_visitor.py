@@ -902,7 +902,9 @@ def test_row_encode_unordered_expr_visitor() -> None:
         (b"", True, True, False),
     ],
 )
+@pytest.mark.parametrize("plugin_module", [None, "polars_test_visitor_pkg._internal"])
 def test_ffi_plugin_expr_visitor(
+    plugin_module: str | None,
     kwargs: bytes,
     is_elementwise: bool,
     changes_length: bool,
@@ -914,6 +916,7 @@ def test_ffi_plugin_expr_visitor(
     expr = wrap_expr(
         register_plugin_function(
             plugin_path="plugins/libvisitor.so",
+            plugin_module=plugin_module,
             function_name="score",
             args=[pl.col("x")._pyexpr],
             kwargs=kwargs,
