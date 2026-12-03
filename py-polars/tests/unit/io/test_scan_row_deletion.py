@@ -1402,13 +1402,15 @@ def test_scan_equality_deletes_file_paths_filter_and_hidden_key(tmp_path: Path) 
         include_file_paths="path",
     )
 
-    # No file is skipped by its path, and the key is read for the probe only.
-    predicate = (pl.col("path") == sources[1]) | (pl.col("v") == "c")
-    expect = pl.DataFrame({"path": sources, "v": ["c", "e"]})
+    # No file is skipped by its path, and the key is read for the probe only. Paths
+    # are compared by file name, as the path column holds the normalized path.
+    predicate = pl.col("path").str.ends_with("d1.parquet") | (pl.col("v") == "c")
+    expect = pl.DataFrame({"path": ["d0.parquet", "d1.parquet"], "v": ["c", "e"]})
     for query in [q, _two_passes(q)]:
-        assert_frame_equal(
-            query.filter(predicate).select("path", "v").collect(), expect
+        out = query.filter(predicate).select(
+            pl.col("path").str.extract(r"([^/\\]+)$"), "v"
         )
+        assert_frame_equal(out.collect(), expect)
 
 
 @pytest.mark.write_disk
