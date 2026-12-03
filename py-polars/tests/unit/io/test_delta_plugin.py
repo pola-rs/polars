@@ -1180,13 +1180,13 @@ def test_delta_table_schema_json_compares_names_types_and_mapping_keys() -> None
         dtype: object = "long",
         *,
         nullable: bool = True,
-        **metadata: object,
+        metadata: dict[str, object] | None = None,
     ) -> dict[str, object]:
         return {
             "name": name,
             "type": dtype,
             "nullable": nullable,
-            "metadata": metadata,
+            "metadata": metadata or {},
         }
 
     def schema(*fields: dict[str, object]) -> str:
@@ -1208,7 +1208,10 @@ def test_delta_table_schema_json_compares_names_types_and_mapping_keys() -> None
         "containsNull": True,
     }
     saved = schema(
-        field("a", **{"delta.identity.highWaterMark": 1, "delta.columnMapping.id": 1}),
+        field(
+            "a",
+            metadata={"delta.identity.highWaterMark": 1, "delta.columnMapping.id": 1},
+        ),
         field("n", nested),
     )
 
@@ -1220,18 +1223,24 @@ def test_delta_table_schema_json_compares_names_types_and_mapping_keys() -> None
         field(
             "a",
             nullable=False,
-            comment="c",
-            **{"delta.identity.highWaterMark": 9, "delta.columnMapping.id": 1},
+            metadata={
+                "comment": "c",
+                "delta.identity.highWaterMark": 9,
+                "delta.columnMapping.id": 1,
+            },
         ),
         field("n", nested_nullable),
     )
     assert not changed(*same_but)
     assert changed(
-        field("a", "integer", **{"delta.columnMapping.id": 1}), field("n", nested)
+        field("a", "integer", metadata={"delta.columnMapping.id": 1}),
+        field("n", nested),
     )
-    assert changed(field("a", **{"delta.columnMapping.id": 2}), field("n", nested))
     assert changed(
-        field("a", **{"delta.columnMapping.id": 1}),
+        field("a", metadata={"delta.columnMapping.id": 2}), field("n", nested)
+    )
+    assert changed(
+        field("a", metadata={"delta.columnMapping.id": 1}),
         field("n", {**nested, "elementType": "long"}),
     )
 
