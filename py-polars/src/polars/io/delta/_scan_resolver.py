@@ -413,7 +413,7 @@ class DeltaScanResolver(
         )
 
     def _supplied_table_replaced(self, error: Exception) -> bool:
-        """Whether the URI now holds a table without the supplied DeltaTable's version."""
+        """Whether the URI holds a table without the supplied DeltaTable's version."""
         table = self.table_.get()
         return (
             self.version is None
