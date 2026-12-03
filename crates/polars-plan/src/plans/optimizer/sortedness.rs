@@ -826,10 +826,11 @@ impl FactPath {
             None => input_schema.iter_names().collect(),
         };
         // The parted node encodes the keys as rows, which objects do not support.
-        if columns
-            .iter()
-            .any(|name| input_schema.get(name).is_some_and(|dt| dt.contains_objects()))
-        {
+        if columns.iter().any(|name| {
+            input_schema
+                .get(name)
+                .is_some_and(|dt| dt.contains_objects())
+        }) {
             return None;
         }
         input_sorted?
