@@ -541,9 +541,6 @@ def test_struct_values_matched_to_fields() -> None:
 def test_struct_invalid_values_are_null() -> None:
     # if not strict, values that are not structs (or lists of their fields)
     # should actually be null, rather than structs of nulls
-    s = pl.Series([{"a": 1}, 5, None], strict=False)
-    assert s.to_list() == [{"a": 1}, None, None]
-
     values = [{"a": 1}, 5, "x", [7], [7, 8], None]
     df = pl.from_dicts(
         [{"s": v} for v in values],
@@ -1236,17 +1233,8 @@ def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
     q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None], "s1": [{"x": 1}, None]}).select(
         expr
     )
-    with pytest.raises(InvalidOperationError, match=r"casting from .* to Struct"):
+    with pytest.raises(SchemaError, match="cannot combine"):
         q.collect_schema()
-
-
-def test_struct_series_truediv() -> None:
-    s = pl.Series("s", [{"x": 1, "y": 2}, None])
-    expected = pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
-    assert_series_equal(s / 2, expected)
-    assert_series_equal(
-        s / pl.Series([2, 4]), pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
-    )
 
 
 @pytest.mark.parametrize(

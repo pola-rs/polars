@@ -1156,11 +1156,14 @@ class Series(metaclass=_Meta):
         if self.dtype.is_temporal() and not isinstance(self.dtype, Duration):
             msg = "first cast to integer before dividing datelike dtypes"
             raise TypeError(msg)
-        if isinstance(self.dtype, Struct) or (
-            isinstance(other, (int, float))
-            and (self.dtype.is_decimal() or isinstance(self.dtype, Duration))
+        if isinstance(other, (int, float)) and (
+            self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
             return self.to_frame().select(F.col(self.name) / other).to_series()
+        if isinstance(self.dtype, Struct):
+            if isinstance(other, Series) and isinstance(other.dtype, Struct):
+                return self.to_frame().select(F.col(self.name) / other).to_series()
+            return self._arithmetic(other, "div", "div_<>")
 
         self = (
             self
