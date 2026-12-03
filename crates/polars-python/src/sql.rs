@@ -50,6 +50,7 @@ fn ref_suffix_tuple(table: &CatalogTable) -> Option<(&'static str, String, Vec<S
 /// Set the catalog, identifier and ref suffix of a statement's table.
 fn set_table(dict: &Bound<'_, PyDict>, table: CatalogTable) -> PyResult<()> {
     dict.set_item("ref_suffix", ref_suffix_tuple(&table))?;
+    dict.set_item("branch", table.branch)?;
     dict.set_item("catalog", table.catalog)?;
     dict.set_item("identifier", table.identifier)
 }
@@ -239,6 +240,7 @@ impl PySQLContext {
             CatalogStatement::CreateTable {
                 name,
                 table,
+                or_replace,
                 if_not_exists,
                 schema,
                 query,
@@ -250,6 +252,7 @@ impl PySQLContext {
                 dict.set_item("kind", "create_table")?;
                 dict.set_item("name", name)?;
                 set_table(&dict, table)?;
+                dict.set_item("or_replace", or_replace)?;
                 dict.set_item("if_not_exists", if_not_exists)?;
                 dict.set_item("schema", Wrap(schema))?;
                 dict.set_item("query", query)?;
@@ -293,6 +296,34 @@ impl PySQLContext {
                 dict.set_item("catalog", namespace.catalog)?;
                 dict.set_item("namespace", namespace.namespace)?;
                 dict.set_item("if_exists", if_exists)?;
+            },
+            CatalogStatement::ShowTables {
+                name,
+                namespace,
+                pattern,
+            } => {
+                dict.set_item("kind", "show_tables")?;
+                dict.set_item("name", name)?;
+                dict.set_item("catalog", namespace.catalog)?;
+                dict.set_item("namespace", namespace.namespace)?;
+                dict.set_item("regex", pattern.map(|p| p.regex()))?;
+            },
+            CatalogStatement::ShowSchemas {
+                parents,
+                current,
+                pattern,
+            } => {
+                dict.set_item("kind", "show_schemas")?;
+                let parents: Vec<(String, Vec<String>)> = parents
+                    .into_iter()
+                    .map(|parent| (parent.catalog, parent.namespace))
+                    .collect();
+                dict.set_item("parents", parents)?;
+                dict.set_item(
+                    "current",
+                    current.map(|current| (current.catalog, current.namespace)),
+                )?;
+                dict.set_item("regex", pattern.map(|p| p.regex()))?;
             },
             CatalogStatement::Insert {
                 name,

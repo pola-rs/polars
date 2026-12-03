@@ -1509,35 +1509,93 @@ def test_streaming_join_spilled_build(
         assert_series_equal(out[name], expected[name])
 
 
+def _assert_builds_in_batches(err: str, node: str) -> None:
+    """Asserts that every build of `node` logged in `err` loaded several batches."""
+    num_batches = re.findall(rf"\[{node}\]: building .* (\d+) batches", err)
+    assert num_batches
+    assert all(int(n) > 1 for n in num_batches)
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
-@pytest.mark.parametrize("threads", ["1", None])
 @pytest.mark.parametrize("key_type", ["int", "str", "int, int", "struct"])
 @pytest.mark.parametrize("nulls_equal", [False, True])
 @pytest.mark.parametrize("how", ["semi", "anti"])
+# Only `auto` samples, and only a forced side is sure to be built.
+@pytest.mark.parametrize(
+    ("build_side", "threads"),
+    [("auto", None), ("auto", "1"), ("force_left", None), ("force_right", None)],
+)
 @pytest.mark.usefixtures("spill_join")
-def test_streaming_semi_anti_join_spilled_samples(
+def test_streaming_semi_anti_join_spilled_build(
+    build_side: JoinBuildSide,
+    threads: str | None,
     how: JoinStrategy,
     nulls_equal: bool,
     key_type: str,
-    threads: str | None,
     plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     if threads is not None:
         plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    # A right build stores only its keys, so it needs smaller batches to have several.
+    plmonkeypatch.setenv("POLARS_JOIN_BATCH_BYTES", "256")
     left, right = _spill_join_inputs(key_type)
     on = list(_join_keys(pl.lit(0), key_type))
-    q = left.join(right, on=on, how=how, nulls_equal=nulls_equal).select("l")
+    q = left.join(
+        right,
+        on=on,
+        how=how,
+        nulls_equal=nulls_equal,
+        build_side=build_side,
+    ).select("l")
 
+    capfd.readouterr()
     out = q.collect(engine="streaming")
-    full = _expected_join("left", nulls_equal, left_first=True)
-    matched = full.filter(pl.col("r").is_not_null())["l"].unique()
-    expected = (
-        full.select("l")
-        .unique()
-        .filter(pl.col("l").is_in(matched.implode()) == (how == "semi"))
-    )
+    _assert_builds_in_batches(capfd.readouterr().err, "semi-anti-join")
+
+    left_keys = _spill_join_keys(*_SPILL_JOIN_LEFT)
+    right_keys = {
+        k for k in _spill_join_keys(*_SPILL_JOIN_RIGHT) if k is not None or nulls_equal
+    }
+    rows = [i for i, k in enumerate(left_keys) if (k in right_keys) == (how == "semi")]
+    expected = pl.DataFrame({"l": rows}, schema={"l": pl.Int64})
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("key_type", ["int", "str"])
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.usefixtures("spill_join")
+def test_streaming_is_in_spilled_build(
+    nulls_equal: bool,
+    key_type: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    # The build stores only its keys, so it needs smaller batches to have several.
+    plmonkeypatch.setenv("POLARS_JOIN_BATCH_BYTES", "256")
+    needles = _spill_join_keys(*_SPILL_JOIN_LEFT)
+    haystack = _spill_join_keys(*_SPILL_JOIN_RIGHT)
+    # The haystack column is padded to the height of the needles with keys it has.
+    haystack += haystack[: len(needles) - len(haystack)]
+    dtype = pl.Int64 if key_type == "int" else pl.String
+    lf = pl.LazyFrame({"a": needles, "b": haystack}).cast(dtype)
+    is_in = pl.col("a").is_in(pl.col("b").implode(), nulls_equal=nulls_equal)
+    q = lf.select(is_in.alias("in"), (~is_in).alias("not_in"))
+
+    capfd.readouterr()
+    out = q.collect(engine="streaming")
+    _assert_builds_in_batches(capfd.readouterr().err, "semi-anti-join")
+
+    found = [k in haystack if k is not None or nulls_equal else None for k in needles]
+    expected = pl.DataFrame(
+        {"in": found, "not_in": [None if f is None else not f for f in found]},
+        schema={"in": pl.Boolean, "not_in": pl.Boolean},
+    )
+    assert_frame_equal(out, expected)
 
 
 _SPILLED_MODE = pytest.param(

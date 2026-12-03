@@ -184,16 +184,113 @@ def test_series_errors() -> None:
         pl.sql("SELECT * FROM generate_series(1, 3, 0)", eager=True)
     with pytest.raises(SQLInterfaceError, match="negative INTERVAL steps"):
         pl.sql(
-            "SELECT * FROM range(DATE '2026-01-02', DATE '2026-01-01', -INTERVAL 1 DAY)",
+            "SELECT * FROM range(DATE '2026-01-02', DATE '2026-01-01', INTERVAL '-1 day')",
             eager=True,
         )
-    with pytest.raises(SQLInterfaceError, match="negative INTERVAL steps"):
+    with pytest.raises(InvalidOperationError, match="step must not be zero"):
         pl.sql(
-            "SELECT * FROM range(DATE '2026-01-02', DATE '2026-01-01', -2 * INTERVAL '1 day')",
+            "SELECT * FROM range(DATE '2026-01-01', DATE '2026-01-02', 0 * INTERVAL '1 day')",
             eager=True,
         )
-    df = pl.DataFrame(
-        {"start": [date(2026, 1, 1)], "stop": [date(2026, 1, 2)], "a": [1]}
+    with pytest.raises(SQLInterfaceError, match="expects date or timestamp bounds"):
+        pl.sql(
+            "SELECT * FROM generate_series(1, 3, 1 * INTERVAL '1 microsecond')",
+            eager=True,
+        )
+
+
+def test_series_interval_expression_step() -> None:
+    res = pl.sql(
+        """
+        SELECT * FROM generate_series(
+          TIMESTAMP '2024-01-01 00:00:00',
+          TIMESTAMP '2024-01-05 00:00:00',
+          (SELECT 2) * INTERVAL '1 day'
+        ) AS g(v)
+        """,
+        eager=True,
     )
-    with pytest.raises(SQLInterfaceError, match="constant INTERVAL step"):
-        pl.sql("SELECT range(start, stop, a * INTERVAL '1 hour') FROM df", eager=True)
+    assert res["v"].to_list() == [
+        datetime(2024, 1, 1),
+        datetime(2024, 1, 3),
+        datetime(2024, 1, 5),
+    ]
+
+    # Negative steps count down.
+    res = pl.sql(
+        """
+        SELECT
+          range(DATE '2026-01-03', DATE '2026-01-01', -INTERVAL 1 DAY) AS r,
+          generate_series(DATE '2026-01-03', DATE '2026-01-01', -2 * INTERVAL '1 day') AS gs
+        """,
+        eager=True,
+    )
+    assert res.row(0) == (
+        [datetime(2026, 1, 3), datetime(2026, 1, 2)],
+        [datetime(2026, 1, 3), datetime(2026, 1, 1)],
+    )
+
+    # A step per row; a NULL step gives a NULL series.
+    df = pl.DataFrame(
+        {
+            "start": [date(2026, 1, 1)] * 3,
+            "stop": [date(2026, 1, 2)] * 3,
+            "a": [12, 24, None],
+        }
+    )
+    res = pl.sql(
+        "SELECT range(start, stop, a * INTERVAL '1 hour') AS r FROM df", eager=True
+    )
+    assert res["r"].to_list() == [
+        [datetime(2026, 1, 1), datetime(2026, 1, 1, 12)],
+        [datetime(2026, 1, 1)],
+        None,
+    ]
+    assert res["r"].dtype == pl.List(pl.Datetime("us"))
+
+    # The time unit and time zone of a timestamp start are kept.
+    df = pl.DataFrame(
+        {"t": [datetime(2024, 3, 9)]},
+        schema={"t": pl.Datetime("ms", "Europe/Amsterdam")},
+    )
+    res = pl.sql(
+        "SELECT generate_series(t, t + INTERVAL '2 hours', (SELECT 1) * INTERVAL '1 hour') AS s FROM df",
+        eager=True,
+    )
+    assert res["s"].dtype == pl.List(pl.Datetime("ms", "Europe/Amsterdam"))
+    assert res["s"].list.len().item() == 3
+
+    # A date bound is local midnight, as with an INTERVAL literal step.
+    df = pl.DataFrame(
+        {"d": [date(2024, 3, 10)], "t": [datetime(2024, 3, 10, 3)]}
+    ).with_columns(pl.col("t").dt.replace_time_zone("America/New_York"))
+    res = pl.sql(
+        """
+        SELECT
+          generate_series(d, t, 1 * INTERVAL '1 hour') AS a,
+          generate_series(d, t, INTERVAL '1 hour') AS b
+        FROM df
+        """,
+        eager=True,
+    )
+    assert res["a"].to_list() == res["b"].to_list()
+    assert len(res["a"].item()) == 3
+
+    # Bounds of different time units take their common type.
+    df = pl.DataFrame(
+        {"a": [datetime(2024, 1, 1)], "b": [datetime(2500, 1, 1)]},
+        schema={"a": pl.Datetime("ns"), "b": pl.Datetime("us")},
+    )
+    res = pl.sql(
+        "SELECT generate_series(a, b, 1 * INTERVAL '36500 days') AS s FROM df",
+        eager=True,
+    )
+    assert res["s"].dtype == pl.List(pl.Datetime("us"))
+    assert res["s"].list.len().item() == 5
+
+    # Without a schema, a constant step still works.
+    df = pl.DataFrame({"d": [date(2024, 1, 1)]})
+    res = df.select(pl.sql_expr("generate_series(d, d, 1 * INTERVAL '1 day')"))
+    assert res["d"].to_list() == [[datetime(2024, 1, 1)]]
+    res = df.select(pl.sql_expr("generate_series(d, d, CAST(NULL AS INTERVAL))"))
+    assert res["d"].to_list() == [None]
