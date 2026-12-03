@@ -188,27 +188,10 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
     if all(m.content != ManifestContent.DELETES for m in manifests):
         return list(scan.plan_files())  # type: ignore[arg-type]
 
-    from pyiceberg.table import FileScanTask, ManifestGroupPlanner
+    from pyiceberg.table import FileScanTask
     from pyiceberg.table.delete_file_index import DeleteFileIndex
 
-    class Planner(ManifestGroupPlanner):  # type: ignore[misc]
-        metrics_evaluator_built = False
-
-        # Keeps equality deletes: their statistics do not bound the rows they delete.
-        def _build_metrics_evaluator(self) -> Callable[[DataFile], bool]:
-            self.metrics_evaluator_built = True
-            evaluator = super()._build_metrics_evaluator()
-            return lambda file: (
-                file.content == DataFileContent.EQUALITY_DELETES or evaluator(file)
-            )
-
-    planner = Planner(
-        table_metadata=scan.table_metadata,
-        io=scan.io,
-        row_filter=scan.row_filter,
-        case_sensitive=scan.case_sensitive,
-        options=scan.options,
-    )
+    planner = _planner(scan)
     entries = list(chain.from_iterable(planner.plan_manifest_entries(manifests)))
     if not planner.metrics_evaluator_built:
         # A PyIceberg version that does not call the override.
@@ -298,6 +281,31 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
     return tasks
 
 
+def _planner(scan: pyiceberg.table.DataScan) -> Any:
+    """A `ManifestGroupPlanner` of `scan` that keeps equality deletes."""
+    from pyiceberg.manifest import DataFileContent
+    from pyiceberg.table import ManifestGroupPlanner
+
+    class Planner(ManifestGroupPlanner):  # type: ignore[misc]
+        metrics_evaluator_built = False
+
+        # Keeps equality deletes: their statistics do not bound the rows they delete.
+        def _build_metrics_evaluator(self) -> Callable[[DataFile], bool]:
+            self.metrics_evaluator_built = True
+            evaluator = super()._build_metrics_evaluator()
+            return lambda file: (
+                file.content == DataFileContent.EQUALITY_DELETES or evaluator(file)
+            )
+
+    return Planner(
+        table_metadata=scan.table_metadata,
+        io=scan.io,
+        row_filter=scan.row_filter,
+        case_sensitive=scan.case_sensitive,
+        options=scan.options,
+    )
+
+
 def _scope(spec: PartitionSpec, file: DataFile) -> Any:
     from pyiceberg.transforms import VoidTransform
 
@@ -318,7 +326,7 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
 
     Server-side planned scans are not checked: PyIceberg refuses equality deletes there.
     """
-    from pyiceberg.manifest import ManifestContent
+    from pyiceberg.manifest import DataFileContent, ManifestContent
     from pyiceberg.table import DataScan
 
     if not isinstance(scan, DataScan):
@@ -327,11 +335,20 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
     if catalog is not None and catalog.supports_server_side_planning():
         return False
     snapshot = scan.snapshot()
-    if snapshot is None or all(
-        m.content != ManifestContent.DELETES for m in snapshot.manifests(scan.io)
-    ):
+    if snapshot is None:
         return False
-    if not has_equality_deletes(scan.table_metadata, scan.io, scan.snapshot_id):
+    deletes = [
+        m for m in snapshot.manifests(scan.io) if m.content == ManifestContent.DELETES
+    ]
+    if not deletes:
+        return False
+    # The scan is planned only if a delete manifest kept by partition pruning has an
+    # equality delete.
+    planner = _planner(scan)
+    entries = chain.from_iterable(planner.plan_manifest_entries(deletes))
+    if planner.metrics_evaluator_built and all(
+        e.data_file.content != DataFileContent.EQUALITY_DELETES for e in entries
+    ):
         return False
     return any(equality_delete_count(task) > 0 for task in plan_files(scan))
 
