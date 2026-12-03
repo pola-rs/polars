@@ -275,19 +275,12 @@ impl ColumnSelectorBuilder {
             // Mirrors what `should_cast_column` does for non-streaming scans.
             let cast_key = match incoming_key.matches_schema_type(target_key) {
                 Ok(cast_key) => cast_key,
-                // Delta may have widened the key type after this file was written. Widening
-                // is injective, so it cannot merge keys.
+                // Delta may have widened the key type after this file was written. Only
+                // widenings that cannot merge keys.
                 Err(_)
                     if self.cast_columns_policy.delta_type_widening
-                        && !incoming_key.is_nested()
-                        && !target_key.is_nested() =>
+                        && incoming_key.is_lossless_map_key_widening(target_key) =>
                 {
-                    self.attach_transforms(
-                        ColumnSelector::Position(0),
-                        incoming_key,
-                        target_key,
-                        target_name,
-                    )?;
                     true
                 },
                 Err(_) => return mismatch_err("Map key types are not castable"),
