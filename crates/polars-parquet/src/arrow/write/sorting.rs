@@ -558,12 +558,6 @@ pub fn sorting_columns(
 /// The key of the Polars key-value metadata entry with the order of the file's rows.
 pub const SORTEDNESS_KEY: &str = "polars:sortedness";
 
-/// Appended to the `created_by` of a file by the writers that own the [`SORTEDNESS_KEY`] entry
-/// (write it from what they track, and replace any entry of a user's metadata). A reader trusts
-/// the entry only in a file marked so: an older writer that copied the metadata of another file
-/// writes its own `created_by`, without it.
-pub const SORTEDNESS_WRITER_MARKER: &str = "polars-sortedness/1";
-
 /// The version of the JSON in [`SORTEDNESS_KEY`].
 const SORTEDNESS_VERSION: u64 = 1;
 
@@ -577,11 +571,12 @@ pub struct SortedColumn {
 
 /// What the file says about its rows, by column name.
 ///
-/// The entry is JSON: `{"version": 1, "rows": n, "sorted": [{"column", "descending",
+/// The entry is JSON: `{"version": 1, "rows": n, "created_by": s, "sorted": [{"column", "descending",
 /// "nulls_first"}, ..], "constant": [column, ..], "parted": [[column, ..], ..]}`.
-/// - `rows`: the number of rows of the file. The writer always replaces the entry of the name, but
-///   other tools copy the metadata of a file into another: a reader trusts the entry only for a
-///   file written by Polars (`created_by`) with this many rows.
+/// - `rows`, `created_by`: the number of rows of the file and its `created_by`. The writer always
+///   replaces the entry of the name, but other tools, and older Polars, copy the metadata of a
+///   file into another: a reader trusts the entry only for a file written by Polars whose
+///   `created_by` is the one the entry repeats, with this many rows.
 /// - `sorted`: the rows of the whole file (across row groups) are in this lexicographic order.
 ///   The columns after the first are only ordered within runs of equal leading columns.
 /// - `constant`: every row has the same value in the column (null is a value), so its minimum
@@ -596,6 +591,8 @@ pub struct SortedColumn {
 pub struct FileSortedness {
     /// The number of rows of the file, for a reader to check the entry is of this file's data.
     pub rows: u64,
+    /// The `created_by` of the file, which the writer repeats in the entry.
+    pub created_by: String,
     pub sorted: Vec<SortedColumn>,
     pub constant: Vec<String>,
     pub parted: Vec<Vec<String>>,
@@ -624,6 +621,7 @@ impl FileSortedness {
         let value = serde_json::json!({
             "version": SORTEDNESS_VERSION,
             "rows": self.rows,
+            "created_by": self.created_by,
             "sorted": self.sorted.iter().map(|s| serde_json::json!({
                 "column": s.column,
                 "descending": s.descending,
@@ -672,6 +670,7 @@ impl FileSortedness {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             rows: value.get("rows")?.as_u64()?,
+            created_by: value.get("created_by")?.as_str()?.to_string(),
             sorted,
             constant,
             parted,

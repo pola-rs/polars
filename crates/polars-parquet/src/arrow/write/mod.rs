@@ -110,8 +110,8 @@ pub use polars_parquet_format::SortingColumn;
 pub use row_group::{RowGroupIterator, row_group_iter};
 pub use schema::{arrow_schema_entries_agree, schema_to_metadata_key, to_parquet_type};
 pub use sorting::{
-    Boundary, ColumnOrder, FileSortedness, Order, SORTEDNESS_KEY, SORTEDNESS_WRITER_MARKER,
-    SortedColumn, SortingKey, SortingState, leaf_offsets, sorting_columns,
+    Boundary, ColumnOrder, FileSortedness, Order, SORTEDNESS_KEY, SortedColumn, SortingKey,
+    SortingState, leaf_offsets, sorting_columns,
 };
 
 use self::pages::{FixedSizeListNested, PrimitiveNested, StructNested};
