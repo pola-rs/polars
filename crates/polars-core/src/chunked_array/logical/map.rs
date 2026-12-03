@@ -1200,6 +1200,16 @@ mod test {
             (Int32, Decimal(12, 0)),
             #[cfg(feature = "dtype-decimal")]
             (Decimal(10, 2), Decimal(12, 2)),
+            (
+                Struct(vec![
+                    Field::new("k".into(), Int32),
+                    Field::new("s".into(), String),
+                ]),
+                Struct(vec![
+                    Field::new("k".into(), Int64),
+                    Field::new("s".into(), String),
+                ]),
+            ),
         ] {
             assert!(from.is_lossless_map_key_widening(&to), "{from} -> {to}");
         }
@@ -1217,6 +1227,21 @@ mod test {
             (Int32, Decimal(9, 0)),
             #[cfg(feature = "dtype-decimal")]
             (Decimal(10, 2), Decimal(10, 1)),
+            (
+                Struct(vec![Field::new("k".into(), Int64)]),
+                Struct(vec![Field::new("k".into(), Int32)]),
+            ),
+            (
+                Struct(vec![Field::new("k".into(), Int32)]),
+                Struct(vec![Field::new("j".into(), Int64)]),
+            ),
+            (
+                Struct(vec![Field::new("k".into(), Int32)]),
+                Struct(vec![
+                    Field::new("k".into(), Int64),
+                    Field::new("j".into(), Int64),
+                ]),
+            ),
         ] {
             assert!(!from.is_lossless_map_key_widening(&to), "{from} -> {to}");
         }

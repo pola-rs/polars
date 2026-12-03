@@ -129,6 +129,13 @@ def _native_deletion_vectors(
             if not urlsplit(location).scheme and not location.startswith("/"):
                 msg = "Delta deletion vector p path must be absolute"
                 raise ComputeError(msg)
-            value = unquote(normalize_path(location))
+            parts = urlsplit(location)
+            # A signed HTTP(S) URL keeps its escaped query: decoding `%26` would
+            # turn it into a separator and break the signature.
+            value = (
+                location
+                if parts.scheme in ("http", "https") and parts.query
+                else unquote(normalize_path(location))
+            )
         out[indices[source_path]] = (value, offset or 0, size, cardinality)
     return "delta-deletion-vector-native", out
