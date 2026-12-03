@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from datetime import date
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -863,19 +866,64 @@ def test_sorted_group_by_item_over_batches(plmonkeypatch: PlMonkeyPatch) -> None
     assert_frame_equal(collect_streaming(q), df)
 
 
-PAD = 20_000  # Rows of a last group, so that the first rows are not cut into tiny morsels.
-
-
 def sorted_agg(df: pl.DataFrame, *aggs: pl.Expr) -> pl.DataFrame:
     q = df.lazy().set_sorted("k").group_by("k", maintain_order=True).agg(*aggs)
     assert "reductions" in sorted_node_label(q)
     return collect_streaming(q)
 
 
-def test_sorted_group_by_float32_sum_blocked() -> None:
-    v = [2.0**24, 1.0, -(2.0**24)] + [0.0] * 125 + [5.0] * PAD
-    df = pl.DataFrame({"k": [0] * 128 + [1] * PAD, "v": pl.Series(v, dtype=pl.Float32)})
-    assert sorted_agg(df, pl.col("v").sum())["v"].to_list() == [1.0, 5.0 * PAD]
+# Groups that cross the ends of the chunks of a unit of work must be reduced as one run,
+# not as several runs that are combined: which rows share a morsel depends on the
+# threads.
+ONE_RUN_CASES = """
+from decimal import Decimal
+import polars as pl
+
+def agg(df, *aggs):
+    q = df.lazy().set_sorted("k").group_by("k", maintain_order=True).agg(*aggs)
+    return q.collect(engine="streaming")
+
+# Float32: 2**24 + 1 rounds back to 2**24 if added one by one.
+v = [2.0**24, 1.0, -(2.0**24)] + [0.0] * 125 + [5.0]
+df = pl.DataFrame({"k": [0] * 128 + [1], "v": pl.Series(v, dtype=pl.Float32)})
+assert agg(df, pl.col("v").sum())["v"].to_list() == [1.0, 5.0]
+
+m = 2.0**52
+x = [1.0, 0.0, -1.0, 0.0]
+df = pl.DataFrame(
+    {"k": [0, 0, 0, 1], "v": [m + 1, m, m - 1, 0.0], "x": x, "y": [m + 1, m, m - 1, 0.0]}
+)
+out = agg(
+    df,
+    pl.col("v").var().alias("var"),
+    pl.col("v").std().alias("std"),
+    pl.corr("x", "y").alias("corr"),
+    pl.cov("x", "y").alias("cov"),
+)
+assert out["var"].to_list() == [1.0, None], out["var"].to_list()
+assert out["std"].to_list() == [1.0, None]
+assert out["corr"][0] == 1.0, out["corr"][0]
+assert out["cov"][0] == 1.0
+
+a = 2**126
+for vals, expected in [([-a, 1 - a, a], 1 - a), ([a, a, -a], a)]:
+    df = pl.DataFrame(
+        {
+            "k": [0, 0, 0, 1],
+            "v": pl.Series([Decimal(w) for w in vals] + [Decimal(0)], dtype=pl.Decimal(38, 0)),
+        }
+    )
+    assert agg(df, pl.col("v").sum())["v"].to_list() == [Decimal(expected), Decimal(0)]
+"""
+
+
+@pytest.mark.parametrize("threads", [4, 16])
+def test_sorted_group_by_group_across_chunks_is_one_run(threads: int) -> None:
+    env = {**os.environ, "POLARS_MAX_THREADS": str(threads)}
+    out = subprocess.run(
+        [sys.executable, "-c", ONE_RUN_CASES], env=env, capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
 
 
 def test_sorted_group_by_float16_sum() -> None:
@@ -884,23 +932,6 @@ def test_sorted_group_by_float16_sum() -> None:
     out = sorted_agg(df, pl.col("v").sum())
     assert out["v"].dtype == pl.Float16
     assert out["v"].to_list() == [4096.0, 65504.0]
-
-
-def test_sorted_group_by_decimal_sum_partial_sum_is_not_overflow() -> None:
-    a = 2**126
-    for vals, expected in [
-        ([-a, 1 - a, a], 1 - a),
-        ([a, a, -a], a),
-    ]:
-        dec = [Decimal(v) for v in vals] + [Decimal(0)] * PAD
-        df = pl.DataFrame(
-            {
-                "k": [0, 0, 0] + [1] * PAD,
-                "v": pl.Series(dec, dtype=pl.Decimal(38, 0)),
-            }
-        )
-        out = sorted_agg(df, pl.col("v").sum())
-        assert out["v"].to_list() == [Decimal(expected), Decimal(0)]
 
 
 def test_sorted_group_by_decimal_sum_true_overflow_raises() -> None:
@@ -913,33 +944,6 @@ def test_sorted_group_by_decimal_sum_true_overflow_raises() -> None:
     )
     with pytest.raises(pl.exceptions.ComputeError, match="overflow"):
         sorted_agg(df, pl.col("v").sum())
-
-
-@pytest.mark.parametrize("chunked", [False, True])
-def test_sorted_group_by_var_corr_two_pass(chunked: bool) -> None:
-    m = 2.0**52
-    x = [1.0, 0.0, -1.0]
-    df = pl.DataFrame(
-        {
-            "k": [0, 0, 0] + [1] * PAD,
-            "v": [m + e for e in x] + [0.0] * PAD,
-            "x": x + [0.0] * PAD,
-            "y": [m + e for e in x] + [0.0] * PAD,
-        }
-    )
-    if chunked:
-        df = pl.concat([df.slice(0, 1), df.slice(1)], rechunk=False)
-    out = sorted_agg(
-        df,
-        pl.col("v").var().alias("var"),
-        pl.col("v").std().alias("std"),
-        pl.corr("x", "y").alias("corr"),
-        pl.cov("x", "y").alias("cov"),
-    )
-    assert out["var"][0] == 1.0
-    assert out["std"][0] == 1.0
-    assert out["corr"][0] == 1.0
-    assert out["cov"][0] == 1.0
 
 
 def test_sorted_group_by_multi_key_int128() -> None:

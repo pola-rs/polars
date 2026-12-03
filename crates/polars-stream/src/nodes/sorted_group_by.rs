@@ -106,9 +106,137 @@ fn take_ascending(column: &Column, idxs: &[IdxSize]) -> Column {
     out.unwrap().into_column()
 }
 
-/// Updates `reduction` with the runs of the `num_groups` groups of `df`, which start at the rows
-/// `group_starts`. Reductions without runs need `s.group_idxs` to hold the group of every row.
+/// Updates `reduction` with the groups of `df`, which start at the rows `group_starts`. Reductions
+/// without runs need `s.group_idxs` to hold the group of every row.
+///
+/// With `contiguous`, each group is reduced as one run, as a group in several runs is combined
+/// from their states, which differs from the state of one run in rounding. A group that crosses
+/// the end of a chunk is copied to a chunk of its own.
 fn update_reduction(
+    reduction: &mut Box<dyn GroupedReduction>,
+    col_names: &[PlSmallStr],
+    df: &DataFrame,
+    group_starts: &[IdxSize],
+    contiguous: bool,
+    s: &mut Scratch,
+) -> PolarsResult<()> {
+    if !contiguous || !reduction.supports_runs() {
+        return update_by_chunks(reduction, col_names, df, group_starts, s);
+    }
+    let height = df.height();
+    let num_groups = group_starts.len();
+    let cols = col_names
+        .iter()
+        .map(|c| df.column(c))
+        .collect::<PolarsResult<Vec<_>>>()?;
+    s.cuts.clear();
+    for c in &cols {
+        let mut end = 0;
+        for len in c.as_materialized_series().chunk_lengths() {
+            end += len;
+            s.cuts.push(end);
+        }
+    }
+    s.cuts.sort_unstable();
+    s.cuts.dedup();
+    if s.cuts.len() <= 1 {
+        // One chunk: the whole unit, group `g` is run `g`, which all the reductions share.
+        let owned = cols
+            .iter()
+            .map(|c| {
+                if c.n_chunks() > 1 {
+                    c.rechunk()
+                } else {
+                    (*c).clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let in_cols = owned.iter().collect::<Vec<_>>();
+        if !s.full_runs_ready {
+            s.full_runs.clear();
+            s.full_runs.extend((0..num_groups).map(|g| GroupRun {
+                pos: g as IdxSize,
+                len: group_starts.get(g + 1).map_or(height as IdxSize, |s| *s) - group_starts[g],
+            }));
+            extend_identity(&mut s.ident, num_groups);
+            s.full_runs_ready = true;
+        }
+        // SAFETY: the groups and rows are in bounds and the runs are those of the groups.
+        unsafe {
+            reduction.update_groups_runs(
+                &in_cols,
+                group_starts,
+                EvictIdx::cast_slice(&s.ident[..num_groups]),
+                &s.full_runs,
+                0,
+            )?;
+        }
+        return Ok(());
+    }
+
+    extend_identity(&mut s.ident, num_groups);
+    let end_of = |g: usize| group_starts.get(g + 1).map_or(height, |x| *x as usize);
+    let (mut g, mut cut) = (0, 0);
+    while g < num_groups {
+        let start = group_starts[g] as usize;
+        while s.cuts[cut] <= start {
+            cut += 1;
+        }
+        let b = s.cuts[cut];
+        // The groups that end within this chunk.
+        let mut g1 = g;
+        while g1 < num_groups && end_of(g1) <= b {
+            g1 += 1;
+        }
+        let (first, last, rows) = if g1 > g {
+            let end = end_of(g1 - 1);
+            s.starts.clear();
+            s.starts
+                .extend(group_starts[g..g1].iter().map(|x| *x - start as IdxSize));
+            s.runs.clear();
+            s.runs.extend((g..g1).map(|i| GroupRun {
+                pos: (i - g) as IdxSize,
+                len: (end_of(i) - group_starts[i] as usize) as IdxSize,
+            }));
+            (g, g1, start..end)
+        } else {
+            // The group crosses the end of the chunk: its rows are one run.
+            let end = end_of(g);
+            s.starts.clear();
+            s.starts.push(0);
+            s.runs.clear();
+            s.runs.push(GroupRun {
+                pos: 0,
+                len: (end - start) as IdxSize,
+            });
+            (g, g + 1, start..end)
+        };
+        let in_cols = cols
+            .iter()
+            .map(|c| {
+                let c = c.slice((rows.start as i64, rows.len()));
+                if c.n_chunks() > 1 { c.rechunk() } else { c }
+            })
+            .collect::<Vec<_>>();
+        let in_cols = in_cols.iter().collect::<Vec<_>>();
+        // SAFETY: the groups are in bounds, the runs are those of the groups in the rows.
+        unsafe {
+            reduction.update_groups_runs(
+                &in_cols,
+                &s.starts,
+                EvictIdx::cast_slice(&s.ident[first..last]),
+                &s.runs,
+                0,
+            )?;
+        }
+        g = last;
+    }
+    Ok(())
+}
+
+/// Updates `reduction` with the runs of the `num_groups` groups of `df`, which start at the rows
+/// `group_starts`, in the ranges between the ends of the chunks.
+fn update_by_chunks(
     reduction: &mut Box<dyn GroupedReduction>,
     col_names: &[PlSmallStr],
     df: &DataFrame,
@@ -216,15 +344,20 @@ fn update_reduction(
     Ok(())
 }
 
-/// Reduces all rows of `buf_df`, which are one run of equal keys, but the last into `carry`, and
-/// drops them.
+/// Reduces all rows of `buf_df`, which are one run of equal keys, but the last into `carry` if
+/// `keep`, and drops them.
 fn absorb_rows(
+    keep: bool,
     reductions: &[SortedReduction],
     carry: &mut Option<Carry>,
     scratch: &mut Scratch,
     buf_df: &mut DataFrame,
 ) -> PolarsResult<()> {
     let height = buf_df.height();
+    if !keep {
+        *buf_df = buf_df.slice((height as i64 - 1, 1));
+        return Ok(());
+    }
     let head = buf_df.slice((0i64, height - 1));
     let carry = carry.get_or_insert_with(|| {
         reductions
@@ -240,7 +373,7 @@ fn absorb_rows(
     scratch.group_idxs.clear();
     scratch.group_idxs.resize(height - 1, 0);
     for (spec, reduction) in reductions.iter().zip(carry.iter_mut()) {
-        update_reduction(reduction, &spec.cols, &head, &[0], scratch)?;
+        update_reduction(reduction, &spec.cols, &head, &[0], false, scratch)?;
     }
     drop(head);
     *buf_df = buf_df.slice((height as i64 - 1, 1));
@@ -444,6 +577,7 @@ impl SortedGroupBy {
                             &spec.cols,
                             &df,
                             group_starts,
+                            true,
                             &mut local.scratch,
                         )?;
                     }
@@ -473,11 +607,13 @@ impl ComputeNode for SortedGroupBy {
             recv[0] = PortState::Done;
             send[0] = PortState::Done;
             std::mem::take(&mut self.buf_df);
+            self.carry = None;
         }
 
         if send[0] == PortState::Done {
             recv[0] = PortState::Done;
             std::mem::take(&mut self.buf_df);
+            self.carry = None;
         } else if recv[0] == PortState::Done {
             if self.buf_df.height() == 0 {
                 send[0] = PortState::Done;
@@ -606,7 +742,15 @@ impl ComputeNode for SortedGroupBy {
                     if let SortedAggs::Reduce(reductions) = &self.aggs
                         && self.buf_df.height() >= min_unit_rows
                     {
-                        absorb_rows(reductions, &mut self.carry, &mut scratch, &mut self.buf_df)?;
+                        // The group is dropped if the slice starts after it.
+                        let keep = self.slice.is_none_or(|s| !s.resolve(1).is_empty());
+                        absorb_rows(
+                            keep,
+                            reductions,
+                            &mut self.carry,
+                            &mut scratch,
+                            &mut self.buf_df,
+                        )?;
                     }
                     continue;
                 }
