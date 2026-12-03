@@ -24,6 +24,8 @@ from polars.io.delta._scan_resolver import _extract_delta_deletion_vectors
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tests.conftest import PlMonkeyPatch
 
 # Without the polars-delta plugin, deletion vectors are read eagerly through deltalake.
@@ -1148,7 +1150,7 @@ def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
         return await lf.collect_async()
 
     lf = pl.scan_delta(path)
-    run = {
+    run: Callable[[], object] = {
         "sink": lambda: lf.sink_parquet(tmp_path / "out.parquet"),
         "collect_batches": lambda: pl.concat(lf.collect_batches()),
         "collect_all": lambda: pl.collect_all([lf]),
