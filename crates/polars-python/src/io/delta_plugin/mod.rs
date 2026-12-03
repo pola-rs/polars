@@ -300,8 +300,7 @@ pub fn _delta_plugin_scan(
                 .with_ffi(|r| unsafe { (plugin.plan)(&host, r) })
                 .into_result()
                 .map_err(|e| {
-                    stale_hint_possible =
-                        request.testing_fail.is_none() && stale_hint_error(&e);
+                    stale_hint_possible = request.testing_fail.is_none() && stale_hint_error(&e);
                     let io_kind = ctx.io_error_kinds.kind_of(&e.message());
                     ffi_to_polars_err(e, PLUGIN_NAME, io_kind)
                 });
@@ -356,9 +355,13 @@ fn stale_hint_error(e: &FfiError) -> bool {
         FfiErrorKind::NOT_FOUND | FfiErrorKind::OBJECT_CHANGED => true,
         FfiErrorKind::OTHER => {
             let message = e.message();
-            ["Invalid Checkpoint", "Invalid log segment", "Invalid snapshot hint"]
-                .iter()
-                .any(|m| message.contains(m))
+            [
+                "Invalid Checkpoint",
+                "Invalid log segment",
+                "Invalid snapshot hint",
+            ]
+            .iter()
+            .any(|m| message.contains(m))
                 || message.contains("is missing or unavailable")
         },
         _ => false,
@@ -416,7 +419,10 @@ mod tests {
         assert!(error(FfiErrorKind::OBJECT_CHANGED, "replaced"));
         assert!(error(FfiErrorKind::OTHER, "Invalid Checkpoint: bad part"));
         assert!(error(FfiErrorKind::OTHER, "Invalid log segment: gap"));
-        assert!(!error(FfiErrorKind::OTHER, "invalid Delta log: duplicate add"));
+        assert!(!error(
+            FfiErrorKind::OTHER,
+            "invalid Delta log: duplicate add"
+        ));
         assert!(!error(FfiErrorKind::IO, "Invalid Checkpoint"));
     }
 }
