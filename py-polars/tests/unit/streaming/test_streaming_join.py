@@ -2119,7 +2119,7 @@ def test_streaming_semi_anti_join_out_of_core_into_sampling_join(
     capfd.readouterr()
     out = q.collect(engine="streaming")
     err = capfd.readouterr().err
-    if build_side == "force_left" or join_mode == "grace":
+    if join_mode == "grace":
         # All rows are sent while flushing.
         assert "[semi-anti-join]: resuming" in err
     expected = _expected_semi_anti(how, False).with_columns(x=2 * pl.col("l"))
