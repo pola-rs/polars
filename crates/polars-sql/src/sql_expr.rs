@@ -3651,8 +3651,6 @@ pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
     }
 }
 
-/// Allow an expression that represents a 1-indexed parameter to
-/// be adjusted from 1-indexed (SQL) to 0-indexed (Rust/Polars)
 /// `xs[lower:upper]`: the elements from 1-based position `lower` to `upper`, both included. A
 /// negative position counts from the end, a missing one is the start or the end, and a NULL one
 /// gives NULL.
@@ -3698,6 +3696,8 @@ fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) ->
         .otherwise(lit(LiteralValue::untyped_null()))
 }
 
+/// Allow an expression that represents a 1-indexed parameter to
+/// be adjusted from 1-indexed (SQL) to 0-indexed (Rust/Polars)
 pub(crate) fn adjust_one_indexed_param(idx: Expr, null_if_zero: bool) -> Expr {
     match idx {
         Expr::Literal(sc) if sc.is_null() => lit(LiteralValue::untyped_null()),
