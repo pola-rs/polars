@@ -5,19 +5,22 @@ use polars_core::config;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
 use polars_expr::groups::Grouper;
-use polars_ooc::MostRecentSpillContext;
+use polars_ooc::{MostRecentSpillContext, memory_manager};
 use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::hashing::HashPartitioner;
 
-use super::probe::{BuildPayload, ProbeState};
+use super::flush::SemiAntiFlushTable;
+use super::probe::{ProbeState, SemiAntiTable};
 use super::{SemiAntiJoinParams, hash_keys};
 use crate::hash_shuffle::batches::{BuildPartition, build_from_batches, make_batches};
 use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
 use crate::hash_shuffle::split::{NullRows, rows_or_all};
+use crate::hash_shuffle::store::StoredPartition;
 use crate::nodes::compute_node_prelude::*;
+use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
-use crate::nodes::joins::tuning::BuildStats;
+use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
 use crate::nodes::joins::{BufferedStream, select_key_columns};
 
 #[derive(Default)]
@@ -38,7 +41,7 @@ pub struct LocalBuilder {
 
 /// The groups of one partition while they are built, and for a built left side its rows and the
 /// group of each row.
-struct GroupTableBuilder {
+pub struct GroupTableBuilder {
     index: usize,
     grouper: Box<dyn Grouper>,
     rows: Option<DataFrameBuilder>,
@@ -49,7 +52,7 @@ struct GroupTableBuilder {
 impl GroupTableBuilder {
     /// Reserves room for a quarter more keys than `estimated_keys`. The rows are kept if `schema`
     /// is given.
-    fn new(
+    pub fn new(
         index: usize,
         grouper: &dyn Grouper,
         schema: Option<SchemaRef>,
@@ -67,7 +70,7 @@ impl GroupTableBuilder {
     }
 
     /// Inserts the rows `rows` of `frame`, or all its rows.
-    fn add_rows(&mut self, frame: &FrameWithKeys, rows: Option<&[IdxSize]>) {
+    pub fn add_rows(&mut self, frame: &FrameWithKeys, rows: Option<&[IdxSize]>) {
         let keys = &frame.keys;
         let rows = rows_or_all(rows, &mut self.all_rows, keys.len());
         if rows.is_empty() {
@@ -84,12 +87,18 @@ impl GroupTableBuilder {
         }
     }
 
-    fn finish(self) -> (Box<dyn Grouper>, BuildPayload) {
-        let payload = BuildPayload {
+    pub fn finish(self) -> SemiAntiTable {
+        let marks = if self.rows.is_some() {
+            MutableBitmap::from_len_zeroed(self.grouper.num_groups() as usize)
+        } else {
+            MutableBitmap::new()
+        };
+        SemiAntiTable {
+            grouper: self.grouper,
             rows: self.rows.map_or_else(DataFrame::empty, |b| b.freeze()),
             group_idxs: self.group_idxs,
-        };
-        (self.grouper, payload)
+            marks,
+        }
     }
 }
 
@@ -142,11 +151,7 @@ impl BuildState {
                     .runtime_filters
                     .extend(&keys, &mut local.key_filters)?;
             }
-            let hash_keys = hash_keys(
-                &keys,
-                params,
-                params.null_is_valid_when_built(params.left_is_build()),
-            )?;
+            let hash_keys = hash_keys(&keys, params, params.nulls_equal)?;
             let payload = if params.left_is_build() {
                 df.select(params.output_schema.iter_names())?
             } else {
@@ -188,16 +193,19 @@ impl BuildState {
         params.runtime_filters.publish_merged(locals);
     }
 
-    /// Builds the groups of every partition, and for a built left side its rows, loading the
-    /// stored frames one batch of about `batch_bytes` at a time.
+    /// Takes the memory grant and builds the groups of every partition, and for a built left side
+    /// its rows, loading the stored frames one batch at a time. Unordered joins that output rows
+    /// and whose tables do not fit in the grant store the partitions instead, and build the tables
+    /// of the smallest that fit right away.
     pub fn finalize(
         &mut self,
         params: &SemiAntiJoinParams,
         grouper: &dyn Grouper,
-        batch_bytes: usize,
+        tuning: &JoinTuning,
         state: &StreamingExecutionState,
     ) -> PolarsResult<ProbeState> {
         let left_is_build = params.left_is_build();
+        let can_store = params.can_store_partitions();
 
         let mut sketch = CardinalitySketch::new();
         let mut frames = Vec::new();
@@ -209,63 +217,143 @@ impl BuildState {
         }
         stats.estimated_keys = sketch.estimate() as u64;
 
-        let num_partitions = state.num_pipelines;
+        // Left rows without a hash (null keys when nulls aren't equal) never match, so an anti
+        // join keeps them as frames of their own to output.
+        let null_frames = params.emits_unmatched_build() && !params.nulls_equal;
+        let nulls = if null_frames {
+            NullRows::Separate
+        } else {
+            NullRows::Skip
+        };
+
+        // A table of a built left side keeps its rows, one of a built right side only its keys.
+        let table_rows = stats.table_rows(false);
+        let table_bytes = if left_is_build {
+            stats.all_tables_bytes(false)
+        } else {
+            stats.key_table_bytes(table_rows)
+        };
+        let spill_ctx = MostRecentSpillContext::new(
+            "semi-anti-join-partition".into(),
+            state.task_metrics.clone(),
+        );
+        let plan = BuildPlan::new(table_bytes, table_rows, can_store, spill_ctx, tuning, state);
+        let num_partitions = plan.num_partitions;
         let partitioner = HashPartitioner::new(num_partitions, 0);
         let partition_keys = sketch.estimate() / num_partitions;
-        let schema = left_is_build.then(|| params.output_schema.clone());
-        let mut partitions: Vec<GroupTableBuilder> = (0..num_partitions)
-            .map(|index| GroupTableBuilder::new(index, grouper, schema.clone(), partition_keys))
-            .collect();
 
         let num_frames = frames.len();
-        let batches = make_batches(frames.into_iter().map(|f| (0, f)).collect(), batch_bytes);
-        if config::verbose() {
-            eprintln!(
-                "[semi-anti-join]: building {num_partitions} partitions from {} rows ({} bytes, {} estimated keys) in {num_frames} frames, {} batches",
-                stats.rows,
-                stats.bytes,
-                stats.estimated_keys,
-                batches.len()
-            );
-        }
+        let frames = frames.into_iter().map(|f| (0, f)).collect();
+        let batches = make_batches(frames, tuning.batch_bytes());
+        let num_batches = batches.len();
 
-        let add_batch: &BuildPartition<'_, GroupTableBuilder> = &|p, batch, _| {
-            // Partitions start at different frames, so that tasks don't read the same frame at
-            // the same time.
-            let start = p.index * batch.len() / num_partitions;
-            for i in 0..batch.len() {
-                let frame = &batch[(start + i) % batch.len()];
-                p.add_rows(&frame.frame, frame.partition_rows(p.index));
+        let schema = left_is_build.then(|| params.output_schema.clone());
+        let mut targets = plan.targets(null_frames, |index| {
+            GroupTableBuilder::new(index, grouper, schema.clone(), partition_keys)
+        });
+
+        let add_batch: &BuildPartition<'_, BuildTarget<GroupTableBuilder>> = &|target, batch, _| {
+            match target {
+                BuildTarget::Stored(stored) => stored.write_batch(batch),
+                BuildTarget::Table(p) => {
+                    for frame in batch {
+                        p.add_rows(&frame.frame, frame.partition_rows(p.index));
+                    }
+                },
             }
             async { Ok(()) }.boxed()
         };
-        build_from_batches(
-            batches,
-            &partitioner,
-            &mut partitions,
-            NullRows::Skip,
-            add_batch,
-            state,
-        )?;
+        let reservation = (!plan.stores_partitions)
+            .then(|| memory_manager().reserve_blocking(table_bytes.saturating_sub(stats.bytes)));
+        build_from_batches(batches, &partitioner, &mut targets, nulls, add_batch, state)?;
+        drop(reservation);
 
-        let (grouper_per_partition, payload_per_partition): (Vec<_>, Vec<_>) =
-            partitions.into_iter().map(|p| p.finish()).unzip();
+        let null_build_rows = null_frames.then(|| match targets.pop() {
+            Some(BuildTarget::Stored(stored)) => stored,
+            _ => unreachable!(),
+        });
+        let mut partitions: Vec<JoinPartition<SemiAntiTable>> = targets
+            .into_iter()
+            .map(|target| match target {
+                BuildTarget::Table(builder) => {
+                    let stored = StoredPartition::new(builder.index, 2, plan.spill_ctx.clone());
+                    let table = builder.finish();
+                    // Only read for a built left side, whose table keeps its rows.
+                    let share = table.rows.height() as f64 / table_rows.max(1) as f64;
+                    JoinPartition {
+                        stored,
+                        table: Some(table),
+                        table_bytes: (table_bytes as f64 * share) as u64,
+                    }
+                },
+                BuildTarget::Stored(stored) => {
+                    let (rows, bytes) = (stored.num_rows(0), stored.input_size(0));
+                    let table_bytes = if left_is_build {
+                        stats.table_bytes(rows, bytes)
+                    } else {
+                        stats.key_table_bytes(rows)
+                    };
+                    JoinPartition {
+                        stored,
+                        table: None,
+                        table_bytes,
+                    }
+                },
+            })
+            .collect();
+
+        let flush_table = SemiAntiFlushTable {
+            grouper: grouper.new_empty(),
+            stats,
+        };
+        let (num_in_memory, writers) =
+            plan.build_in_memory(&mut partitions, &flush_table, params, tuning, state)?;
+        if config::verbose() {
+            eprintln!(
+                "[semi-anti-join]: building {num_partitions} partitions ({num_in_memory} in memory) from {} rows ({} bytes, {} estimated keys) in {num_frames} frames, {num_batches} batches, {table_bytes} estimated table bytes, memory grant of {} bytes ({} wanted)",
+                flush_table.stats.rows,
+                flush_table.stats.bytes,
+                flush_table.stats.estimated_keys,
+                plan.grant.bytes(),
+                plan.wanted_grant_bytes,
+            );
+        }
         let marks_per_pipeline = if left_is_build {
-            (0..self.local_builders.len())
+            (0..state.num_pipelines)
                 .map(|_| {
-                    grouper_per_partition
+                    partitions
                         .iter()
-                        .map(|g| MutableBitmap::from_len_zeroed(g.num_groups() as usize))
+                        .map(|p| match &p.table {
+                            Some(t) => {
+                                MutableBitmap::from_len_zeroed(t.grouper.num_groups() as usize)
+                            },
+                            None => MutableBitmap::new(),
+                        })
                         .collect()
                 })
                 .collect()
         } else {
             Vec::new()
         };
+        // Ordered joins and `is_in` probe the groupers of all partitions at once.
+        let groupers = if can_store {
+            Vec::new()
+        } else {
+            partitions
+                .drain(..)
+                .map(|p| p.table.unwrap().grouper)
+                .collect()
+        };
         Ok(ProbeState {
-            grouper_per_partition,
-            payload_per_partition,
+            partitions,
+            groupers,
+            partitioner,
             marks_per_pipeline,
+            writers,
+            null_build_rows,
+            flush_table: Some(flush_table),
+            grant: Some(plan.grant),
+            max_seq_sent: MorselSeq::default(),
             sampled_probe_morsels: core::mem::take(&mut self.sampled_probe_morsels),
         })
     }
