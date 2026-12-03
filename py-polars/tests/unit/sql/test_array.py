@@ -511,3 +511,6 @@ def test_array_slice() -> None:
     )
     res = df.sql("SELECT xs[1:hi] AS a, xs[lo:2] AS b FROM self")
     assert res.rows() == [(None, [1, 2])]
+    assert df.sql("SELECT xs[:hi] FROM self").columns == ["xs"]
+    res = df.sql("SELECT [1, 2, 3][1:lo] AS s FROM self WHERE FALSE")
+    assert res.schema == {"s": pl.List(pl.Int64)}

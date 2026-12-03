@@ -591,7 +591,7 @@ pub fn slice_broadcast_list(
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> ListChunked {
-    debug_assert!(target_len == offsets.len().max(lengths.len()));
+    debug_assert!(target_len == 0 || target_len == offsets.len().max(lengths.len()));
 
     let Some(single_list) = single_list else {
         return ListChunked::full_null_with_dtype(name, target_len, inner_dtype);

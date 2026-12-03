@@ -1832,3 +1832,5 @@ def test_aggregate_order_by(engine: EngineType) -> None:
         df.sql("SELECT SUM(a ORDER BY missing) FROM self")
     with pytest.raises(SQLSyntaxError, match="cannot be nested"):
         df.sql("SELECT SUM(a ORDER BY SUM(a)) FROM self")
+    with pytest.raises(ColumnNotFoundError, match="missing"):
+        df.sql("SELECT FIRST(1 ORDER BY missing) FROM self")

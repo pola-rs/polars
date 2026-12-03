@@ -960,3 +960,22 @@ def test_cte_materialized_hint() -> None:
     assert res.to_series().to_list() == [1, 2, 3]
     res = df.sql("SELECT a FROM self AS materialized(a)")
     assert_frame_equal(res, df)
+    res = df.sql("SELECT n FROM UNNEST([7, 8]) WITH ORDINALITY AS materialized(v, n)")
+    assert res.to_series().to_list() == [1, 2]
+
+    res = df.sql(
+        """
+        WITH x AS MATERIALIZED (SELECT a FROM self),
+          y AS NOT MATERIALIZED (WITH z AS MATERIALIZED (SELECT a FROM x) SELECT * FROM z)
+        SELECT * FROM y
+        """
+    )
+    assert_frame_equal(res, df)
+    res = pl.sql(
+        """
+        WITH RECURSIVE r(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+        SELECT * FROM r
+        """,
+        eager=True,
+    )
+    assert res.to_series().to_list() == [1, 2, 3]

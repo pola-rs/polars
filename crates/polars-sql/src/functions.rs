@@ -1824,10 +1824,11 @@ impl SQLFunctionVisitor<'_> {
         }
         self.reads_rows = function_name.is_builtin_aggregate();
         let order_by = std::mem::take(&mut self.order_by);
-        match self.sort_keys(&order_by)? {
-            Some(keys) if function_name.reads_values_in_order() => self.value_order = Some(keys),
-            Some((by, _)) => self.check_unused_sort_keys(&by)?,
-            None => {},
+        if let Some(keys) = self.sort_keys(&order_by)? {
+            self.check_sort_keys(&keys.0)?;
+            if function_name.reads_values_in_order() {
+                self.value_order = Some(keys);
+            }
         }
         self.string_input = function_name.takes_string_input();
         self.check_window_shape(&function_name)?;
@@ -4152,8 +4153,9 @@ impl SQLFunctionVisitor<'_> {
         })
     }
 
-    /// Checks the keys of an `ORDER BY` that is not applied, as it does not change the result.
-    fn check_unused_sort_keys(&mut self, by: &[Expr]) -> PolarsResult<()> {
+    /// Checks the keys of an `ORDER BY`, which is not applied where it does not change the
+    /// result, as for SUM or a constant value.
+    fn check_sort_keys(&mut self, by: &[Expr]) -> PolarsResult<()> {
         polars_ensure!(
             !by.iter().any(has_marked_aggregate),
             SQLSyntax: "aggregate function calls cannot be nested"

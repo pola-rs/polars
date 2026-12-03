@@ -214,6 +214,9 @@ pub(crate) fn parser_of(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
 fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
     let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let mut previous: Option<usize> = None;
+    let mut depth = 0usize;
+    // The paren depths of the WITH lists that are being read.
+    let mut with_lists: Vec<usize> = vec![];
     for i in 0..tokens.len() {
         match &mut tokens[i].token {
             Token::Whitespace(_) => continue,
@@ -222,8 +225,46 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
             },
             _ => {},
         }
-        // `WITH x AS [NOT] MATERIALIZED (...)` is a hint, and the parser only reads it as Postgres.
-        if is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED]) {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                with_lists.retain(|&d| d <= depth);
+            },
+            _ => {},
+        }
+        let next_word = |tokens: &[TokenWithSpan]| {
+            tokens[i + 1..]
+                .iter()
+                .find(|t| !matches!(t.token, Token::Whitespace(_)))
+                .map(|t| t.token.clone())
+        };
+        if is_keyword(&tokens[i].token, &[Keyword::WITH]) {
+            let next = next_word(tokens);
+            if !next.is_some_and(|t| is_keyword(&t, &[Keyword::ORDINALITY, Keyword::TIME])) {
+                with_lists.push(depth);
+            }
+        } else if with_lists.last() == Some(&depth)
+            && is_keyword(
+                &tokens[i].token,
+                &[
+                    Keyword::SELECT,
+                    Keyword::VALUES,
+                    Keyword::FROM,
+                    Keyword::INSERT,
+                    Keyword::UPDATE,
+                    Keyword::DELETE,
+                ],
+            )
+        {
+            with_lists.pop();
+        }
+        // In the definitions of a WITH, `AS [NOT] MATERIALIZED (...)` is a hint, which the parser
+        // only reads as Postgres.
+        if with_lists.last() == Some(&depth)
+            && is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED])
+            && next_word(tokens) == Some(Token::LParen)
+        {
             let mut before = (0..i)
                 .rev()
                 .filter(|&j| !matches!(tokens[j].token, Token::Whitespace(_)));
@@ -239,26 +280,7 @@ fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
                 },
                 _ => None,
             };
-            // A query follows, where a table alias would be followed by its column names.
-            let mut after = tokens[i + 1..]
-                .iter()
-                .filter(|t| !matches!(t.token, Token::Whitespace(_)));
-            let starts_query = after.next().is_some_and(|t| t.token == Token::LParen)
-                && after.next().is_some_and(|t| {
-                    t.token == Token::LParen
-                        || is_keyword(
-                            &t.token,
-                            &[
-                                Keyword::SELECT,
-                                Keyword::WITH,
-                                Keyword::VALUES,
-                                Keyword::FROM,
-                            ],
-                        )
-                });
-            if let Some(not) = hint
-                && starts_query
-            {
+            if let Some(not) = hint {
                 for j in not.into_iter().chain([i]) {
                     tokens[j].token = Token::Whitespace(Whitespace::Space);
                 }
@@ -3650,12 +3672,12 @@ fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) ->
         .then(len + upper.clone() + lit(1))
         .otherwise(upper.clone());
     // A NULL length would slice to the end.
-    when(upper.is_null())
-        .then(lit(LiteralValue::untyped_null()))
-        .otherwise(
+    when(upper.is_not_null())
+        .then(
             xs.list()
                 .slice(start.clone(), (end - start).clip_min(lit(0))),
         )
+        .otherwise(lit(LiteralValue::untyped_null()))
 }
 
 pub(crate) fn adjust_one_indexed_param(idx: Expr, null_if_zero: bool) -> Expr {
