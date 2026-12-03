@@ -177,8 +177,15 @@ fn schema_decoding_error(error: &KernelError) -> bool {
 }
 
 fn snapshot_error(error: &KernelError, requested: Option<Version>) -> FfiError {
-    if matches!(error, KernelError::MissingVersion(missing) if Some(*missing) == requested) {
-        return input(error);
+    if let (KernelError::MissingVersion(missing), Some(requested)) = (error, requested) {
+        // Kernel names the first version it could not find, which for a request past the end
+        // of the log is not the requested one.
+        let message = format!("Delta version {requested} was requested: {error}");
+        return if *missing == requested {
+            input(message)
+        } else {
+            invalid(message)
+        };
     }
     if matches!(
         error,
