@@ -407,7 +407,10 @@ class _LocalEngine(Engine):
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
         if background:
             issue_unstable_warning("background mode is considered unstable.")
-            return InProcessQuery(ldf.collect_concurrently())
+            # Planned on this thread by `collect_concurrently`: its warnings are issued
+            # (or raised) before the handle is returned, not by the next query.
+            with flush_deferred_warnings_on_exit():
+                return InProcessQuery(ldf.collect_concurrently())
 
         if post_opt_callback is not None:
             callback = post_opt_callback
@@ -691,6 +694,7 @@ class _CollectBatches:
 
     def __init__(self, inner: PyCollectBatches) -> None:
         self._inner = inner
+        self._started = False
 
     def __iter__(self) -> _CollectBatches:
         return self
@@ -700,8 +704,11 @@ class _CollectBatches:
         # starts, on this thread and before any batch exists: a batch already pulled
         # is never dropped by a warning raised as an error, and a consumer of the
         # stream (a Delta commit) does not begin on a query whose warning is an error.
+        if self._started:
+            return
         with flush_deferred_warnings_on_exit():
             self._inner.start()
+        self._started = True
 
     def __next__(self) -> DataFrame:
         self._start()

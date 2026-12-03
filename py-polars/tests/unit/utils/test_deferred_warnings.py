@@ -204,3 +204,13 @@ def test_deferred_warnings_of_collect_batches_keep_the_pulled_batch() -> None:
         batches = _WarningResolver("planning").lazy().collect_batches(lazy=True)
         assert pl.concat(batches)["a"].to_list() == [1, 2]
     assert [str(w.message) for w in record] == ["planning"]
+
+
+def test_deferred_warnings_of_a_background_collect_belong_to_it() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pl.exceptions.UnstableWarning)
+        warnings.simplefilter("error", PerformanceWarning)
+        with pytest.raises(PerformanceWarning, match="planning"):
+            _WarningResolver("planning").lazy().collect(background=True)
+        # Raised with the handle's creation, not left for the next query.
+        assert pl.LazyFrame({"a": [1]}).collect().height == 1
