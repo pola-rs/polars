@@ -848,3 +848,21 @@ def test_sorted_group_by_var_corr_two_pass(chunked: bool) -> None:
     assert out["std"][0] == 1.0
     assert out["corr"][0] == 1.0
     assert out["cov"][0] == 1.0
+
+
+def test_sorted_group_by_multi_key_int128() -> None:
+    df = pl.DataFrame(
+        {
+            "a": pl.Series([-(2**100), -(2**100), 2**100, 2**100], dtype=pl.Int128),
+            "b": [1, 1, 2, 3],
+            "v": [1, 2, 3, 4],
+        }
+    )
+    q = (
+        df.lazy()
+        .set_sorted("a")
+        .group_by("a", "b", maintain_order=True)
+        .agg(pl.col("v").sum())
+    )
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+    assert q.collect(engine="streaming")["v"].to_list() == [3, 3, 4]

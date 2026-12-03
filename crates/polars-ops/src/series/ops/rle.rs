@@ -46,6 +46,9 @@ fn row_eq(s: &Series) -> Box<dyn Fn(usize, usize) -> bool> {
                 return of(ca.clone());
             })
         },
+        // Compared directly: the bit representation of 128-bit values needs `dtype-u128`.
+        #[cfg(feature = "dtype-i128")]
+        DataType::Int128 => return of(phys.i128().unwrap().clone()),
         dt if dt.is_numeric() => {
             use BitRepr as B;
             return match phys.bit_repr().unwrap() {
@@ -198,6 +201,12 @@ fn rle_lengths_impl<const PARTED: bool>(
                 rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
                 return Ok(());
             })
+        },
+        #[cfg(feature = "dtype-i128")]
+        DataType::Int128 => {
+            let ca: &Int128Chunked = s.as_ref().as_ref().as_ref();
+            rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
+            return Ok(());
         },
         dt if dt.is_numeric() => {
             use BitRepr as B;
