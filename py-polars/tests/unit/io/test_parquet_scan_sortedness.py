@@ -14,7 +14,10 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
+
+ENGINES: tuple[EngineType, ...] = ("streaming", "in-memory")
 
 KEY = b"polars:sortedness"
 
@@ -36,8 +39,8 @@ def check_unique_matches_hash(path: Path, keys: list[str], *, parted: bool) -> N
     # rows: the reader flags a column from `sorting_columns` whether or not they are
     # true, and a wrong flag would make `sort` skip its work.
     expected = sorted(pl.read_parquet(path).select(keys).unique().rows(), key=repr)
-    for engine in ("streaming", "in-memory"):
-        got = lf.select(keys).collect(engine=engine)  # type: ignore[arg-type]
+    for engine in ENGINES:
+        got = lf.select(keys).collect(engine=engine)
         assert sorted(got.rows(), key=repr) == expected
 
 
@@ -205,8 +208,8 @@ def test_null_run_over_several_row_groups_claims_the_first_column_only(
     pq.write_table(df.to_arrow(), path, row_group_size=2, sorting_columns=sorting)
     lf = pl.scan_parquet(path)
     expected = pl.read_parquet(path).sort(["a", "b"], nulls_last=not nulls_first)
-    for engine in ("streaming", "in-memory"):
-        got = lf.sort(["a", "b"], nulls_last=not nulls_first).collect(engine=engine)  # type: ignore[arg-type]
+    for engine in ENGINES:
+        got = lf.sort(["a", "b"], nulls_last=not nulls_first).collect(engine=engine)
         assert_frame_equal(got, expected)
     unique = lf.unique(["a", "b"], keep="any", maintain_order=False)
     assert unique.collect(engine="streaming").height == df.unique().height
@@ -284,11 +287,11 @@ def test_scan_with_a_schema_has_no_facts(
     assert not uses_parted_unique(lf.unique(["a", "b"], maintain_order=False))
     assert "SORT" in lf.sort("a", "b").explain()
     expected = lf.collect().sort("a", "b")
-    for engine in ("streaming", "in-memory"):
-        got = lf.sort("a", "b").collect(engine=engine)  # type: ignore[arg-type]
+    for engine in ENGINES:
+        got = lf.sort("a", "b").collect(engine=engine)
         assert_frame_equal(got, expected)
         unique = lf.unique(["a", "b"], maintain_order=False)
-        got = unique.collect(engine=engine)  # type: ignore[arg-type]
+        got = unique.collect(engine=engine)
         assert got.height == expected.unique().height
 
     # Also when planning reads the footer despite the schema.
@@ -304,11 +307,11 @@ def test_scan_with_a_schema_has_no_facts(
         assert not uses_parted_unique(lf.unique(["a", "b"], maintain_order=False))
         assert "SORT" in lf.sort("a", "b").explain()
         expected = lf.collect().sort("a", "b")
-        for engine in ("streaming", "in-memory"):
-            got = lf.sort("a", "b").collect(engine=engine)  # type: ignore[arg-type]
+        for engine in ENGINES:
+            got = lf.sort("a", "b").collect(engine=engine)
             assert_frame_equal(got, expected)
             unique = lf.unique(["a", "b"], maintain_order=False)
-            got = unique.collect(engine=engine)  # type: ignore[arg-type]
+            got = unique.collect(engine=engine)
             assert got.height == expected.unique().height
         # A key read as the file has it keeps its facts.
         same = pl.scan_parquet(
@@ -531,9 +534,9 @@ def test_gather_with_signed_indices_keeps_no_order(tmp_path: Path) -> None:
         pl.Series("x", [10, 20, 30]),
         pl.Series("i", [-1, 0, 2], dtype=pl.Int64),
     )
-    for engine in ("streaming", "in-memory"):
+    for engine in ENGINES:
         lf = x.gather(i).sort("x", nulls_last=True)
-        out = lf.collect(engine=engine)  # type: ignore[arg-type]
+        out = lf.collect(engine=engine)
         assert out["x"].to_list() == [10, 30, 30]
 
 
@@ -545,7 +548,7 @@ def test_gather_with_descending_indices_and_nulls_keeps_no_order(
         pl.Series("x", [None, 1, 2], dtype=pl.Int64),
         pl.Series("i", [None, 2, 1, 0], dtype=pl.UInt32),
     )
-    for engine in ("streaming", "in-memory"):
+    for engine in ENGINES:
         lf = x.gather(i).sort("x", descending=True, nulls_last=True)
-        out = lf.collect(engine=engine)  # type: ignore[arg-type]
+        out = lf.collect(engine=engine)
         assert out["x"].to_list() == [2, 1, None, None]
