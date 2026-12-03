@@ -70,6 +70,7 @@ impl<T: PolarsNumericType> Reducer for VarStdReducer<T> {
     type Dtype = T;
     type Value = VarState;
     const RUN_ORDERED: bool = true;
+    const ONE_RUN: bool = true;
 
     fn init(&self) -> Self::Value {
         VarState::default()

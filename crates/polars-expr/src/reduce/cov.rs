@@ -136,6 +136,10 @@ impl GroupedReduction for CovGroupedReduction {
         true
     }
 
+    fn needs_one_run(&self) -> bool {
+        true
+    }
+
     /// The moments of each run by the two-pass kernel, merged into the state of the group.
     unsafe fn update_groups_runs(
         &mut self,
@@ -321,6 +325,10 @@ impl GroupedReduction for PearsonCorrGroupedReduction {
     }
 
     fn supports_runs(&self) -> bool {
+        true
+    }
+
+    fn needs_one_run(&self) -> bool {
         true
     }
 

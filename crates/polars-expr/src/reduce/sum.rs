@@ -91,6 +91,7 @@ where
     type Dtype = T;
     type Value = <T::Native as SumCast>::Sum;
     const ORDER_INDEPENDENT: bool = true;
+    const ONE_RUN_FOR_FLOATS: bool = true;
 
     #[inline(always)]
     fn init(&self) -> Self::Value {
@@ -196,6 +197,7 @@ where
     type Dtype = T;
     type Value = f32;
     const ORDER_INDEPENDENT: bool = true;
+    const ONE_RUN: bool = true;
 
     #[inline(always)]
     fn init(&self) -> Self::Value {

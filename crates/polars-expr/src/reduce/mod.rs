@@ -216,6 +216,13 @@ pub trait GroupedReduction: Any + Send + Sync {
         false
     }
 
+    /// Whether the result of a group depends on how its rows are split into the runs given to
+    /// [`update_groups_runs`](Self::update_groups_runs), by rounding. Such reductions get all
+    /// the rows of a group in one run where that is possible.
+    fn needs_one_run(&self) -> bool {
+        false
+    }
+
     /// Updates as [`update_groups_while_evicting`](Self::update_groups_while_evicting) does.
     /// `runs` are the runs of the subset as found by [`find_group_runs`]. Only called if
     /// [`supports_runs`](Self::supports_runs) returns true.
@@ -291,6 +298,10 @@ pub trait Reducer: Send + Sync + Clone + 'static {
     /// Whether [`reduce_range`](Self::reduce_range) is implemented, for any `seq_id`, so that
     /// runs of rows may be used although the reducer is order dependent.
     const RUN_ORDERED: bool = false;
+    /// Whether the result of a group depends, by rounding, on how its rows are split into runs.
+    const ONE_RUN: bool = false;
+    /// As [`ONE_RUN`](Self::ONE_RUN), for floating-point input only.
+    const ONE_RUN_FOR_FLOATS: bool = false;
     /// Whether reducing a value right after itself into the same state may be skipped,
     /// using [`is_repeat`](Self::is_repeat).
     const SKIP_REPEATS: bool = false;
@@ -948,6 +959,10 @@ where
         R::ORDER_INDEPENDENT || R::RUN_ORDERED
     }
 
+    fn needs_one_run(&self) -> bool {
+        R::ONE_RUN || (R::ONE_RUN_FOR_FLOATS && self.in_dtype.is_float())
+    }
+
     unsafe fn update_groups_runs(
         &mut self,
         values: &[&Column],
@@ -1301,6 +1316,10 @@ where
 
     fn supports_runs(&self) -> bool {
         R::ORDER_INDEPENDENT
+    }
+
+    fn needs_one_run(&self) -> bool {
+        R::ONE_RUN || (R::ONE_RUN_FOR_FLOATS && self.in_dtype.is_float())
     }
 
     unsafe fn update_groups_runs(

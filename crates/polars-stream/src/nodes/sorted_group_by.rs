@@ -148,7 +148,7 @@ fn update_reduction(
     contiguous: bool,
     s: &mut Scratch,
 ) -> PolarsResult<()> {
-    if !contiguous || !reduction.supports_runs() {
+    if !contiguous || !reduction.supports_runs() || !reduction.needs_one_run() {
         return update_by_chunks(reduction, col_names, df, group_starts, s);
     }
     let height = df.height();
@@ -780,7 +780,7 @@ impl ComputeNode for SortedGroupBy {
 
                 if fst == lst {
                     // One group so far: don't hold its rows once there are many, reduce them.
-                    if let SortedAggs::Reduce(reductions) = &self.aggs
+                    if matches!(self.aggs, SortedAggs::Reduce(_))
                         && self.buf_df.height() >= min_unit_rows
                     {
                         // The group is dropped if the slice starts after it.

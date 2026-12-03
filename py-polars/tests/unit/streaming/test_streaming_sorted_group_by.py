@@ -883,27 +883,35 @@ def agg(df, *aggs):
     q = df.lazy().set_sorted("k").group_by("k", maintain_order=True).agg(*aggs)
     return q.collect(engine="streaming")
 
+def layouts(df):
+    # One chunk, and chunks cut inside the first group, as the user's input may be.
+    yield df
+    for cut in (1, 2):
+        yield pl.concat([df.slice(0, cut), df.slice(cut)], rechunk=False)
+
 # Float32: 2**24 + 1 rounds back to 2**24 if added one by one.
 v = [2.0**24, 1.0, -(2.0**24)] + [0.0] * 125 + [5.0]
 df = pl.DataFrame({"k": [0] * 128 + [1], "v": pl.Series(v, dtype=pl.Float32)})
-assert agg(df, pl.col("v").sum())["v"].to_list() == [1.0, 5.0]
+for d in layouts(df):
+    assert agg(d, pl.col("v").sum())["v"].to_list() == [1.0, 5.0]
 
 m = 2.0**52
 x = [1.0, 0.0, -1.0, 0.0]
 df = pl.DataFrame(
     {"k": [0, 0, 0, 1], "v": [m + 1, m, m - 1, 0.0], "x": x, "y": [m + 1, m, m - 1, 0.0]}
 )
-out = agg(
-    df,
-    pl.col("v").var().alias("var"),
-    pl.col("v").std().alias("std"),
-    pl.corr("x", "y").alias("corr"),
-    pl.cov("x", "y").alias("cov"),
-)
-assert out["var"].to_list() == [1.0, None], out["var"].to_list()
-assert out["std"].to_list() == [1.0, None]
-assert out["corr"][0] == 1.0, out["corr"][0]
-assert out["cov"][0] == 1.0
+for d in layouts(df):
+    out = agg(
+        d,
+        pl.col("v").var().alias("var"),
+        pl.col("v").std().alias("std"),
+        pl.corr("x", "y").alias("corr"),
+        pl.cov("x", "y").alias("cov"),
+    )
+    assert out["var"].to_list() == [1.0, None], out["var"].to_list()
+    assert out["std"].to_list() == [1.0, None]
+    assert out["corr"][0] == 1.0, out["corr"][0]
+    assert out["cov"][0] == 1.0
 
 a = 2**126
 for vals, expected in [([-a, 1 - a, a], 1 - a), ([a, a, -a], a)]:
@@ -913,7 +921,8 @@ for vals, expected in [([-a, 1 - a, a], 1 - a), ([a, a, -a], a)]:
             "v": pl.Series([Decimal(w) for w in vals] + [Decimal(0)], dtype=pl.Decimal(38, 0)),
         }
     )
-    assert agg(df, pl.col("v").sum())["v"].to_list() == [Decimal(expected), Decimal(0)]
+    for d in layouts(df):
+        assert agg(d, pl.col("v").sum())["v"].to_list() == [Decimal(expected), Decimal(0)]
 """
 
 
