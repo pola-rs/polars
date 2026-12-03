@@ -2281,6 +2281,13 @@ def test_delta_plugin_unopenable_scheme_falls_back(
     assert "polars_delta" not in str(e.value)
 
 
+def test_delta_plugin_unsupported_scheme_error_leaves_out_credentials() -> None:
+    uri = "fakescheme://user:SECRET@bucket/t?sig=SECRET"
+    with pytest.raises(NotImplementedError, match="unsupported URI scheme") as e:
+        pl.scan_delta(uri).collect_schema()
+    assert "SECRET" not in str(e.value)
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
 def test_delta_plugin_lakefs_absolute_add_path(tmp_path: Path) -> None:
