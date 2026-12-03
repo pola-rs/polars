@@ -808,17 +808,31 @@ def test_sorted_group_by_float16_sum() -> None:
 
 def test_sorted_group_by_decimal_sum_partial_sum_is_not_overflow() -> None:
     a = 2**126
-    vals = [Decimal(-a), Decimal(1 - a), Decimal(a)] + [Decimal(0)] * PAD
+    for vals, expected in [
+        ([-a, 1 - a, a], 1 - a),
+        ([a, a, -a], a),
+    ]:
+        dec = [Decimal(v) for v in vals] + [Decimal(0)] * PAD
+        df = pl.DataFrame(
+            {
+                "k": [0, 0, 0] + [1] * PAD,
+                "v": pl.Series(dec, dtype=pl.Decimal(38, 0)),
+            }
+        )
+        out = sorted_agg(df, pl.col("v").sum())
+        assert out["v"].to_list() == [Decimal(expected), Decimal(0)]
+
+
+def test_sorted_group_by_decimal_sum_true_overflow_raises() -> None:
+    a = 2**126
     df = pl.DataFrame(
         {
-            "k": [0, 0, 0] + [1] * PAD,
-            "v": pl.Series(vals, dtype=pl.Decimal(38, 0)),
+            "k": [0, 0, 0, 1],
+            "v": pl.Series([Decimal(a)] * 3 + [Decimal(0)], dtype=pl.Decimal(38, 0)),
         }
     )
-    assert sorted_agg(df, pl.col("v").sum())["v"].to_list() == [
-        Decimal(1 - a),
-        Decimal(0),
-    ]
+    with pytest.raises(pl.exceptions.ComputeError, match="overflow"):
+        sorted_agg(df, pl.col("v").sum())
 
 
 @pytest.mark.parametrize("chunked", [False, True])

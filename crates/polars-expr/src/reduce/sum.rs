@@ -255,22 +255,24 @@ where
     }
 }
 
-/// A Decimal128 sum and whether it overflowed i128 on the way. Whether a sum fits 38 digits is
-/// only checked on `finish()`, which raises a `ComputeError` if it doesn't.
+/// A Decimal128 sum as a wrapping i128 and the net number of times it wrapped around. The sum is
+/// exact if the wrap count is zero, whatever the order of the additions. Whether a sum fits 38
+/// digits is only checked on `finish()`, which raises a `ComputeError` if it doesn't.
 #[cfg(feature = "dtype-decimal")]
 #[derive(Clone, Copy)]
 struct DecimalSum {
     sum: i128,
-    overflowed: bool,
+    wraps: i64,
 }
 
 #[cfg(feature = "dtype-decimal")]
 impl DecimalSum {
     #[inline(always)]
     fn add(&mut self, x: i128) {
-        match self.sum.checked_add(x) {
-            Some(sum) => self.sum = sum,
-            None => self.overflowed = true,
+        let (sum, wrapped) = self.sum.overflowing_add(x);
+        self.sum = sum;
+        if wrapped {
+            self.wraps += if x > 0 { 1 } else { -1 };
         }
     }
 }
@@ -287,10 +289,7 @@ impl Reducer for DecimalSumReducer {
 
     #[inline(always)]
     fn init(&self) -> Self::Value {
-        DecimalSum {
-            sum: 0,
-            overflowed: false,
-        }
+        DecimalSum { sum: 0, wraps: 0 }
     }
 
     fn cast_series<'a>(&self, s: &'a Series) -> Cow<'a, Series> {
@@ -299,7 +298,7 @@ impl Reducer for DecimalSumReducer {
 
     #[inline(always)]
     fn combine(&self, a: &mut Self::Value, b: &Self::Value) {
-        a.overflowed |= b.overflowed;
+        a.wraps += b.wraps;
         a.add(b.sum);
     }
 
@@ -333,7 +332,7 @@ impl Reducer for DecimalSumReducer {
     ) -> PolarsResult<Series> {
         polars_ensure!(
             v.iter()
-                .all(|x| !x.overflowed && dec128_fits(x.sum, DEC128_MAX_PREC)),
+                .all(|x| x.wraps == 0 && dec128_fits(x.sum, DEC128_MAX_PREC)),
             ComputeError: "overflow in decimal addition in sum"
         );
         let v: Vec<i128> = v.into_iter().map(|x| x.sum).collect();
