@@ -1072,14 +1072,19 @@ impl DeletionVectorFiles {
             polars_core::runtime::ASYNC.spawn(async move {
                 let source = DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
                     .try_build_from_path(source_path.clone(), cloud_options.as_ref(), io_metrics)
-                    .await?;
+                    .await
+                    .map_err(|e| redact_url_query(&source_path, e))?;
                 // A range past the end of the file is an error, whatever the store does with it
                 // (a short body or a failure).
                 let get = |r: std::ops::Range<usize>| {
                     let source = &source;
                     let state = &state;
+                    let source_path = &source_path;
                     async move {
-                        let b = source.get_range(r.clone()).await?;
+                        let b = source
+                            .get_range(r.clone())
+                            .await
+                            .map_err(|e| redact_url_query(source_path, e))?;
                         if b.len() != r.len() {
                             if r.start == 0 {
                                 state
@@ -1136,6 +1141,18 @@ impl DeletionVectorFiles {
         );
         handle.await.unwrap()
     }
+}
+
+/// The object store names the URL in its errors: drop the query and fragment of a signed one.
+fn redact_url_query(path: &PlRefPath, err: polars_error::PolarsError) -> polars_error::PolarsError {
+    let Some(at) = path.as_str().find(['?', '#']) else {
+        return err;
+    };
+    let secret = &path.as_str()[at + 1..];
+    if secret.is_empty() {
+        return err;
+    }
+    err.wrap_msg(|msg| msg.replace(secret, "<redacted>"))
 }
 
 /// The path is left out: it may be a signed URL.
@@ -1446,6 +1463,79 @@ mod tests {
             assert_eq!(mask.as_slice(), &[T, F, F, T, F]);
             assert_eq!(slice, Slice::Positive { offset: 0, len: 53 });
         }
+    }
+
+    /// A failed fetch of a signed URL does not put its query in the error (it needs
+    /// `polars-io/http`: without it the fetch fails before any request).
+    #[test]
+    fn fetch_error_omits_the_url_query() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        use polars_core::runtime::ASYNC;
+        use polars_plan::dsl::deletion::DeltaDeletionVectorDecoder;
+        use polars_utils::pl_path::PlRefPath;
+
+        use super::*;
+
+        struct Fake;
+
+        impl DeltaDeletionVectorDecoder for Fake {
+            fn decode_inline(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: u64,
+                _: usize,
+            ) -> PolarsResult<polars_arrow::bitmap::Bitmap> {
+                unreachable!()
+            }
+
+            fn decode_frame(
+                &self,
+                _: &[u8],
+                _: u64,
+                _: u32,
+                _: u64,
+                _: usize,
+            ) -> PolarsResult<polars_arrow::bitmap::Bitmap> {
+                unreachable!()
+            }
+
+            fn check_file_version(&self, _: &[u8]) -> PolarsResult<()> {
+                Ok(())
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/dv.bin?sig=SECRETSIG");
+        let path = PlRefPath::new(&url);
+        let vector = DeltaDeletionVector {
+            location: DeltaDeletionVectorLocation::File {
+                path: path.clone(),
+                offset: 0,
+            },
+            size_in_bytes: 100,
+            cardinality: 1,
+        };
+        let vectors: PlIndexMap<usize, DeltaDeletionVector> = [(0, vector)].into_iter().collect();
+        let files = Arc::new(DeletionVectorFiles::new(&vectors));
+        let err = ASYNC
+            .block_on(files.read_frame(Arc::new(Fake), path, 0, 100, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("SECRETSIG"), "{err}");
     }
 
     /// A short read names the byte counts but not the file: its path may be a signed URL.
