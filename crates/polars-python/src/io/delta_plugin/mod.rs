@@ -380,7 +380,7 @@ fn stale_hint_error(e: &FfiError) -> bool {
 }
 
 /// Drop the credentials a URL in `msg` can carry: its user info, query and fragment (also as
-/// percent escapes, as an object-store path names them). Storage and HTTP errors name the URL
+/// percent escapes in an HTTP(S) URL). Storage and HTTP errors name the URL
 /// of the request, which may be signed.
 pub(super) fn redact_urls(msg: &str) -> String {
     let mut out = String::with_capacity(msg.len());
@@ -397,10 +397,19 @@ pub(super) fn redact_urls(msg: &str) -> String {
             Some(i) => &token[i + 1..],
             None => token,
         };
-        let cut = ["?", "#", "%3F", "%3f", "%23"]
-            .iter()
-            .filter_map(|m| token.find(m))
-            .min();
+        // Only a signed HTTP(S) URL carries its query as escapes; in an object-store or
+        // local path `%23`/`%3F` are part of a legitimate key (`k=x%23y`).
+        let scheme = head[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && !"+.-".contains(c));
+        let http = scheme
+            .clone()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+        let markers: &[&str] = if http {
+            &["?", "#", "%3F", "%3f", "%23"]
+        } else {
+            &["?", "#"]
+        };
+        let cut = markers.iter().filter_map(|m| token.find(m)).min();
         match cut {
             Some(i) => {
                 out.push_str(&token[..i]);
@@ -468,9 +477,16 @@ mod tests {
             "error sending request for url (https://h.io/a/b.parquet<redacted>): boom"
         );
         assert_eq!(
-            redact_urls("get s3://b/k%3Fsig=SECRET failed; file:///tmp/t#frag ok; plain text"),
+            redact_urls("get s3://b/k?sig=SECRET failed; file:///tmp/t#frag ok; plain text"),
             "get s3://b/k<redacted> failed; file:///tmp/t<redacted> ok; plain text"
         );
+        assert_eq!(
+            redact_urls("get https://h.io/k%3Fsig=SECRET and http://h.io/k%23frag failed"),
+            "get https://h.io/k<redacted> and http://h.io/k<redacted> failed"
+        );
+        // Escaped keys of Hive and local paths are kept.
+        let kept = "no s3://b/t/k=x%23y/part-0.parquet or file:///t/hash%23x/f%3Fg.parquet here";
+        assert_eq!(redact_urls(kept), kept);
         assert_eq!(redact_urls("no url ? here://"), "no url ? here://");
     }
 

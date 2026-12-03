@@ -301,16 +301,21 @@ pub(super) fn call_dsl_resolvers(
                     // Re-insert to make it the newest, then drop the oldest versioned ones: a
                     // scan reused for many filter values must not retain all their plans.
                     cache.shift_remove(&args);
+                    let inserted_versioned = resolved.version_key.is_some();
                     cache.insert(args.clone(), resolved.clone());
-                    let mut n_versioned =
-                        cache.values().filter(|x| x.version_key.is_some()).count();
-                    while n_versioned > MAX_CACHED_RESOLVES {
-                        let idx = cache
-                            .values()
-                            .position(|x| x.version_key.is_some())
-                            .unwrap();
-                        cache.shift_remove_index(idx);
-                        n_versioned -= 1;
+                    // Eviction keeps at most `MAX_CACHED_RESOLVES` versioned entries, so only
+                    // inserting a versioned one can exceed it, by one: count only then (an
+                    // unversioned resolver inserts without scanning the cache).
+                    if inserted_versioned && cache.len() > MAX_CACHED_RESOLVES {
+                        let n_versioned =
+                            cache.values().filter(|x| x.version_key.is_some()).count();
+                        if n_versioned > MAX_CACHED_RESOLVES {
+                            let idx = cache
+                                .values()
+                                .position(|x| x.version_key.is_some())
+                                .unwrap();
+                            cache.shift_remove_index(idx);
+                        }
                     }
                     drop(cache);
                     resolved

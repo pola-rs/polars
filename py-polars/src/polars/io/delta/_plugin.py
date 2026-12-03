@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from polars.io.delta._scan_resolver import DeltaScanResolver
 
 PLANNER_ENV_VAR = "POLARS_DELTA_PLANNER"
+
+_metadata_cache_lock = threading.Lock()
 
 # Deprecated no-op `DeltaTable` options that only tuned deltalake's own loading.
 _IGNORED_DELTA_TABLE_OPTIONS = frozenset(
@@ -327,9 +330,12 @@ def _plan_scan(
 
     uri = dataset._native_table_uri()
     if dataset._plugin_metadata_cache is None:
-        dataset._plugin_metadata_cache = plr.PyIcebergMetadataFileCache(
-            64 * 1024 * 1024
-        )
+        # Planning runs outside `_open_lock`: two first opens must share one cache.
+        with _metadata_cache_lock:
+            if dataset._plugin_metadata_cache is None:
+                dataset._plugin_metadata_cache = plr.PyIcebergMetadataFileCache(
+                    64 * 1024 * 1024
+                )
     ambiguous = _delta_cloud_root_is_ambiguous(uri)
     if ambiguous and not dataset._table_uri_escaped:
         # The native planner opens this caller's spelling as the literal object key
