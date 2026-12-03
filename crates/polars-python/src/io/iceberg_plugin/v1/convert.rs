@@ -21,7 +21,9 @@ use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema};
 use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
 use polars_plan::dsl::StatisticsBounds;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
-use polars_plan::dsl::deletion::IcebergDeletes;
+use polars_plan::dsl::deletion::{
+    IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeletes,
+};
 use polars_utils::aliases::{PlHashMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
@@ -190,7 +192,7 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
                 match kind {
                     "position" => position.push(PlRefPath::new(path)),
                     "deletion_vector" => {
-                        dv = Some(IcebergDeletes::DeletionVector {
+                        dv = Some(IcebergPositionDeletes::DeletionVector {
                             path: PlRefPath::new(path),
                             content_offset: content_offsets.and_then(|c| c.get(j)),
                         })
@@ -200,13 +202,23 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
                     },
                 }
             }
-            let value =
-                dv.unwrap_or_else(|| IcebergDeletes::PositionDeletes(Buffer::from(position)));
-            deletes.insert(i, value);
+            let value = dv
+                .unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes(Buffer::from(position)));
+            deletes.insert(
+                i,
+                IcebergFileDeletes {
+                    position: Some(value),
+                    equality: None,
+                },
+            );
         }
     }
-    let deletion_files =
-        DeletionFilesList::filter_empty(Some(DeletionFilesList::Iceberg(Arc::new(deletes))));
+    let deletion_files = DeletionFilesList::filter_empty(Some(DeletionFilesList::Iceberg(
+        Arc::new(IcebergDeletionFiles {
+            by_source: deletes,
+            equality_groups: Buffer::new(),
+        }),
+    )));
 
     // Statistics: `len`, then `<col>_nc` / `_min` / `_max`.
     let table_statistics = if has_statistics {

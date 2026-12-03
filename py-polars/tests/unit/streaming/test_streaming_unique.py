@@ -404,10 +404,12 @@ def test_categorical_and_decimal_equality_constants() -> None:
             "v": [3, 2, 1, 0],
         }
     )
-    for q in (
-        lf.filter(pl.col("k") == "x"),
-        lf.filter(pl.col("d") == Decimal("1.5")),
+    for constant, q in (
+        ("k", lf.filter(pl.col("k") == "x")),
+        ("d", lf.filter(pl.col("d") == Decimal("1.5"))),
     ):
+        # The constant is kept: the sort on it is pruned.
+        assert "SORT BY" not in q.sort(constant).explain()
         _same_in_both_engines(q.select("k", "d").unique())
         _same_in_both_engines(q.sort("k", "d", "v"), check_row_order=True)
         _same_in_both_engines(q.group_by("k", "d").agg(pl.col("v").sum()))
@@ -486,3 +488,14 @@ def test_map_groups_on_a_windowed_group_by_has_no_facts(
         "t": [1, 2],
         "len": [6, 3],
     }
+
+
+def test_unique_on_object_keys_after_group_by() -> None:
+    lf = (
+        pl.LazyFrame({"k": pl.Series([1, 2, 1], dtype=pl.Object), "t": [0, 0, 0]})
+        .group_by("k", "t", maintain_order=True)
+        .agg(pl.len())
+    )
+    out = lf.unique(["k", "t"]).collect(engine="streaming")
+    assert out.height == 2
+    assert out.get_column("len").sort().to_list() == [1, 2]

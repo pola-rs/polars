@@ -8,6 +8,8 @@
 #[cfg(feature = "parquet")]
 use polars_core::prelude::DataType;
 #[cfg(feature = "parquet")]
+use polars_core::schema::{Schema, SchemaExt};
+#[cfg(feature = "parquet")]
 use polars_parquet::parquet::metadata::StatOrder;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -33,6 +35,7 @@ pub(super) fn scan_sortedness(
     {
         let FileScanIR::Parquet {
             metadata_per_source,
+            options,
             ..
         } = scan_type
         else {
@@ -54,10 +57,27 @@ pub(super) fn scan_sortedness(
         let schema = output_schema.unwrap_or(&file_info.schema);
         let present = |c: &str| schema.contains(c);
 
+        // A schema given by the user can read a column as another dtype than the file's (a
+        // downcast merges values, runs and ties). The footer's facts about order and runs hold for
+        // the file's own values: only for columns read as the file has them.
+        let file_schema = match &options.schema {
+            Some(_) => Some(Schema::from_arrow_schema(
+                &polars_parquet::read::infer_schema(md).ok()?,
+            )),
+            None => None,
+        };
+        let as_in_file = |c: &str| {
+            file_schema
+                .as_ref()
+                .is_none_or(|file| file.get(c).is_some() && file.get(c) == schema.get(c))
+        };
+
         let mut list = Vec::new();
         if maintain_order {
             for (i, s) in facts.sorted.iter().enumerate() {
-                if !present(&s.column) {
+                // The keys after the first that is not as in the file are only ordered within
+                // runs of it.
+                if !present(&s.column) || !as_in_file(&s.column) {
                     break;
                 }
                 // Statistics order the physical values: the column read must order as they do.
@@ -96,7 +116,7 @@ pub(super) fn scan_sortedness(
         // in the order of the file.
         if maintain_order {
             for set in &facts.parted {
-                if set.iter().all(|c| present(c)) {
+                if set.iter().all(|c| present(c) && as_in_file(c)) {
                     sorted = sorted.with_parted_set(
                         set.iter().map(|c| PlSmallStr::from(c.as_str())).collect(),
                         false,

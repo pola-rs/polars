@@ -11,8 +11,8 @@ use polars_parquet::read::{ParquetError, fallible_streaming_iterator};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Compressor, DynIter, DynStreamingIterator, Encoding,
     FallibleStreamingIterator, FileSortedness, FileWriter, Page, ParquetType, RowGroupIterColumns,
-    SORTEDNESS_KEY, SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
-    schema_to_metadata_key,
+    SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
+    arrow_schema_entries_agree, schema_to_metadata_key,
 };
 use rayon::prelude::*;
 
@@ -99,11 +99,12 @@ impl<W: Write> BatchedWriter<W> {
         parted: Vec<Vec<String>>,
     ) -> Self {
         self.detect_sorting = detect_sorting;
-        self.sorting = Mutex::new(Some(SortingState::new(
-            fields,
-            sorting_keys.clone(),
-            parted,
-        )));
+        let mut state = SortingState::new(fields, sorting_keys.clone(), parted);
+        // Rows written before tracking started (or before it was replaced) are not covered.
+        if self.writer.get_mut().unwrap().num_rows() > 0 {
+            state.invalidate();
+        }
+        self.sorting = Mutex::new(Some(state));
         self.sorting_keys = sorting_keys;
         self
     }
@@ -131,8 +132,20 @@ impl<W: Write> BatchedWriter<W> {
         let mut writer = self.writer.lock().unwrap();
         let mut state = self.sorting.lock().unwrap();
         for (num_rows, orders, group) in row_group_iter {
-            let sorting_columns = state.as_mut().map(|s| s.row_group(&orders));
-            writer.write_with_sorting_columns(num_rows as u64, group?, sorting_columns)?;
+            let result = group.and_then(|group| {
+                let sorting_columns = state
+                    .as_mut()
+                    .map(|s| s.row_group(num_rows as u64, &orders));
+                writer.write_with_sorting_columns(num_rows as u64, group, sorting_columns)?;
+                Ok(())
+            });
+            // A failed write leaves the tracked rows and the written ones apart.
+            if let Err(err) = result {
+                if let Some(s) = state.as_mut() {
+                    s.invalidate();
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -164,7 +177,7 @@ impl<W: Write> BatchedWriter<W> {
                 state.unknown_row_group();
                 Vec::new()
             } else {
-                state.row_group(orders)
+                state.row_group(num_rows, orders)
             }
         });
         let writer = self.writer.get_mut().unwrap();
@@ -173,11 +186,21 @@ impl<W: Write> BatchedWriter<W> {
                 fallible_streaming_iterator::convert(col_pages.iter().map(PolarsResult::Ok)),
             ))
         }));
-        writer.write_with_sorting_columns(num_rows, rg, sorting_columns)?;
+        if let Err(err) = writer.write_with_sorting_columns(num_rows, rg, sorting_columns) {
+            if let Some(state) = self.sorting.get_mut().unwrap().as_mut() {
+                state.invalidate();
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
+    /// The inner writer. Row groups written through it are not tracked: the file states nothing
+    /// of its rows' order once it was handed out.
     pub fn get_writer(&self) -> &Mutex<FileWriter<W>> {
+        if let Some(state) = self.sorting.lock().unwrap().as_mut() {
+            state.invalidate();
+        }
         &self.writer
     }
 
@@ -191,7 +214,12 @@ impl<W: Write> BatchedWriter<W> {
             state.unknown_row_group();
         }
         for group in rgs {
-            writer.write(u64::MAX, group)?;
+            if let Err(err) = writer.write(u64::MAX, group) {
+                if let Some(state) = self.sorting.lock().unwrap().as_mut() {
+                    state.invalidate();
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -225,20 +253,28 @@ impl<W: Write> BatchedWriter<W> {
             .as_ref()
             .map(|state| FileSortedness {
                 rows: writer.num_rows(),
+                created_by: writer.created_by().to_string(),
                 ..state.file_sortedness()
             })
+            .filter(|f| {
+                // A reader restores types from the Arrow schema entry of the file: if the
+                // metadata of the user gives the columns of the facts other types (an enum
+                // with other categories, say), the order is not the one it was detected in.
+                let own = schema_to_metadata_key(writer.schema());
+                let supplied = key_value_metadata
+                    .as_ref()
+                    .and_then(|out| out.iter().find(|kv| kv.key == own.key))
+                    .and_then(|kv| kv.value.as_deref());
+                match (supplied, own.value.as_deref()) {
+                    (Some(supplied), Some(own)) => {
+                        arrow_schema_entries_agree(supplied, own, &f.columns())
+                    },
+                    _ => true,
+                }
+            })
             .and_then(|f| f.to_key_value());
-        let mut key_value_metadata = key_value_metadata;
-        if let Some(out) = key_value_metadata.as_mut() {
-            out.retain(|kv| kv.key != SORTEDNESS_KEY);
-        }
-        if let Some(kv) = sortedness {
-            key_value_metadata
-                .get_or_insert_with(|| vec![schema_to_metadata_key(writer.schema())])
-                .push(kv);
-        }
-
-        let size = writer.end(key_value_metadata)?;
+        // `end` drops an entry of the name in the user's metadata.
+        let size = writer.end_with_sortedness(key_value_metadata, sortedness)?;
         Ok(size)
     }
 }
