@@ -278,6 +278,22 @@ mod tests {
         policy(true)
             .should_cast_column("m", &incoming, &target)
             .expect_err("a narrowed key");
+        // Lossy key casts stay refused even with the Delta policy.
+        for (from, to) in [
+            (DataType::Float64, DataType::Float32),
+            (DataType::Int64, DataType::Int32),
+        ] {
+            let (from, to) = (map(from), map(to));
+            policy(true)
+                .should_cast_column("m", &to, &from)
+                .expect_err("a narrowed key");
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: policy(true),
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), &from, &to, "m")
+            .expect_err("a narrowed key");
+        }
         assert_eq!(
             build(true).unwrap(),
             ColumnTransform::Cast {

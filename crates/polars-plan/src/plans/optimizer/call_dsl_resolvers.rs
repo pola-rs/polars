@@ -72,17 +72,27 @@ pub(super) fn resolvers_before_join_order(
 
     // A node also reached outside a join would be resolved (without projection) for that parent
     // too, so resolve it late with the rest. So would one that shares its cache of resolved plans
-    // with such a node: they were not CSE'd, and the cache must not make them one call.
-    selected.retain(|node| !visited.contains(&(*node, false)));
+    // with such a node: they were not CSE'd, and the cache must not make them one call. Neither
+    // applies to a resolver that is CSE-equal to itself: it declares one result valid for all.
+    let mut shareable = polars_utils::aliases::PlHashSet::default();
+    for &node in selected.iter() {
+        if let IR::Resolver { resolver, .. } = ir_arena.get(node)
+            && resolver.cse_eq(resolver)?
+        {
+            shareable.insert(node);
+        }
+    }
+    selected.retain(|node| shareable.contains(node) || !visited.contains(&(*node, false)));
     let shared: polars_utils::aliases::PlHashSet<usize> = resolver_caches
         .iter()
         .filter(|(node, _)| !selected.contains(node))
         .map(|&(_, cache)| cache)
         .collect();
     selected.retain(|node| {
-        resolver_caches
-            .iter()
-            .all(|&(n, cache)| n != *node || !shared.contains(&cache))
+        shareable.contains(node)
+            || resolver_caches
+                .iter()
+                .all(|&(n, cache)| n != *node || !shared.contains(&cache))
     });
     Ok(selected)
 }
@@ -299,7 +309,7 @@ pub(super) fn call_dsl_resolvers(
                 } else {
                     let version_key = resolved.version_key.as_ref();
                     let guard = resolved_dsl.lock().unwrap();
-                    let existing_resolved_dsl = guard.get(&args).or(prior_resolved_dsl.as_ref());
+                    let existing_resolved_dsl = prior_resolved_dsl.as_ref().or(guard.get(&args));
                     let existing_resolved_version_keys: PlIndexSet<PlSmallStr> = {
                         guard
                             .values()
