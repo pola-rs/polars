@@ -261,7 +261,9 @@ def test_enum_column_is_not_ordered_by_its_statistics(tmp_path: Path) -> None:
     assert "SORT BY" not in lf.explain()
 
 
-def test_scan_with_a_schema_has_no_facts(tmp_path: Path) -> None:
+def test_scan_with_a_schema_has_no_facts(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
     # The `polars:sortedness` entry doesn't say which dtype it was written for, so a
     # read under another one (a downcast of the first key merges its runs, and the
     # second key is then not sorted within them) must not use it. A scan given a
@@ -288,6 +290,34 @@ def test_scan_with_a_schema_has_no_facts(tmp_path: Path) -> None:
         unique = lf.unique(["a", "b"], maintain_order=False)
         got = unique.collect(engine=engine)  # type: ignore[arg-type]
         assert got.height == expected.unique().height
+
+    # Also when planning reads the footer despite the schema.
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_RESOLVE_METADATA_LEVEL", "full")
+        lf = pl.scan_parquet(
+            path,
+            schema={"a": pl.Float32, "b": pl.Int64},
+            cast_options=pl.ScanCastOptions(float_cast="downcast"),
+            _resolve_heavy_sources=2,
+            _source_sizes=[path.stat().st_size],
+        )
+        assert not uses_parted_unique(lf.unique(["a", "b"], maintain_order=False))
+        assert "SORT" in lf.sort("a", "b").explain()
+        expected = lf.collect().sort("a", "b")
+        for engine in ("streaming", "in-memory"):
+            got = lf.sort("a", "b").collect(engine=engine)  # type: ignore[arg-type]
+            assert_frame_equal(got, expected)
+            unique = lf.unique(["a", "b"], maintain_order=False)
+            got = unique.collect(engine=engine)  # type: ignore[arg-type]
+            assert got.height == expected.unique().height
+        # A key read as the file has it keeps its facts.
+        same = pl.scan_parquet(
+            path,
+            schema={"a": pl.Float64, "b": pl.Int64},
+            _resolve_heavy_sources=2,
+            _source_sizes=[path.stat().st_size],
+        )
+        assert uses_parted_unique(same.unique(["a", "b"], maintain_order=False))
 
 
 def foreign_copy(
@@ -454,3 +484,66 @@ def test_sort_of_a_sorted_scan_is_removed(
     lf = pl.scan_parquet(path).sort("k")
     assert "SORT BY" not in lf.explain()
     assert_frame_equal(lf.collect(engine="streaming"), pl.read_parquet(path).sort("k"))
+
+
+def test_polars_entry_copied_by_an_older_polars_writer_is_ignored(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src.parquet"
+    sink_lexicographic(src)
+    # An older Polars writer copied the entry into a file of its own: its `created_by`
+    # starts with `Polars` but doesn't name a writer that owns the entry. Its rows are
+    # in another order.
+    dst = tmp_path / "dst.parquet"
+    df = pl.read_parquet(src).sort("v")
+    foreign_copy(src, dst, df, row_group_size=3)
+    created_by = pq.ParquetFile(dst).metadata.created_by
+    assert len(created_by) > 6
+    raw = dst.read_bytes()
+    assert created_by.encode() in raw
+    dst.write_bytes(
+        raw.replace(created_by.encode(), b"Polars" + created_by[6:].encode())
+    )
+    assert pq.ParquetFile(dst).metadata.created_by.startswith("Polars")
+    assert KEY in pq.ParquetFile(dst).metadata.metadata
+    check_unique_matches_hash(dst, ["k"], parted=False)
+    check_unique_matches_hash(dst, ["k", "v"], parted=False)
+    lf = pl.scan_parquet(dst).sort("k", "v")
+    assert "SORT" in lf.explain()
+    assert_frame_equal(lf.collect(), df.sort("k", "v"))
+
+
+def gather_scans(
+    tmp_path: Path, x: pl.Series, i: pl.Series
+) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+    x_path, i_path = tmp_path / "x.parquet", tmp_path / "i.parquet"
+    x.to_frame().write_parquet(x_path)
+    i.to_frame().write_parquet(i_path)
+    # Both footers state the order of their only column.
+    assert KEY in pq.ParquetFile(x_path).metadata.metadata
+    assert KEY in pq.ParquetFile(i_path).metadata.metadata
+    return pl.scan_parquet(x_path), pl.scan_parquet(i_path)
+
+
+def test_gather_with_signed_indices_keeps_no_order(tmp_path: Path) -> None:
+    x, i = gather_scans(
+        tmp_path,
+        pl.Series("x", [10, 20, 30]),
+        pl.Series("i", [-1, 0, 2], dtype=pl.Int64),
+    )
+    for engine in ("streaming", "in-memory"):
+        out = x.gather(i).sort("x").collect(engine=engine)  # type: ignore[arg-type]
+        assert out["x"].to_list() == [10, 30, 30]
+
+
+def test_gather_with_descending_indices_and_nulls_keeps_no_order(
+    tmp_path: Path,
+) -> None:
+    x, i = gather_scans(
+        tmp_path,
+        pl.Series("x", [None, 1, 2], dtype=pl.Int64),
+        pl.Series("i", [None, 2, 1, 0], dtype=pl.UInt32),
+    )
+    for engine in ("streaming", "in-memory"):
+        out = x.gather(i).sort("x").collect(engine=engine)  # type: ignore[arg-type]
+        assert out["x"].to_list() == [None, None, 1, 2]

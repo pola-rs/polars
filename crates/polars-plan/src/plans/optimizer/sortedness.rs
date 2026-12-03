@@ -1163,8 +1163,19 @@ fn is_sorted_rec(
                 return None;
             }
             let idxs_sorted = &idxs_sorted.list[0];
-            // Grouped indices don't make a monotone gather.
-            if !idxs_sorted.kind.is_sorted() {
+            // Only ascending indices make a gather that keeps the order of the payload: grouped
+            // or unknown-direction ones don't, and reversing the payload for descending indices
+            // would also move the nulls of the payload but not those of the indices.
+            if idxs_sorted.kind != OrderKind::Asc {
+                return None;
+            }
+            // Signed indices count from the end when negative: not monotone positions.
+            let idx_unsigned = ir_arena
+                .get(idxs)
+                .schema(ir_arena)
+                .get(idxs_sorted.column.as_str())
+                .is_some_and(|dtype| dtype.is_unsigned_integer());
+            if !idx_unsigned {
                 return None;
             }
 
@@ -1180,33 +1191,14 @@ fn is_sorted_rec(
 
             // Furthermore, if out-of-bounds can create nulls those must match the null location,
             // that is, the larger indices must be on the side where the nulls are.
-            if null_on_oob {
-                if idxs_sorted.nulls_last.is_none()
-                    || idxs_sorted.nulls_last != idxs_sorted.kind.descending().map(|b| !b)
-                {
-                    return None;
-                }
+            if null_on_oob && idxs_sorted.nulls_last != Some(true) {
+                return None;
             }
 
             let out_sorted = input_sorted
                 .list
                 .iter()
-                .map(|s| {
-                    match idxs_sorted.kind {
-                        OrderKind::Asc => s.clone(),
-                        OrderKind::Desc => s.reverse(),
-                        OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
-                            s.column.clone(),
-                            if s.kind.is_sorted() {
-                                OrderKind::SortedUnknown
-                            } else {
-                                OrderKind::Grouped
-                            },
-                            None,
-                        ),
-                    }
-                    .with_stated(s.stated && idxs_sorted.stated)
-                })
+                .map(|s| s.clone().with_stated(s.stated && idxs_sorted.stated))
                 .collect_vec();
             Some(IRSorted::from_list(out_sorted))
         },

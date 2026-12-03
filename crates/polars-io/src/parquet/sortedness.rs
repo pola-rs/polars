@@ -1,9 +1,10 @@
 //! The row order of a single Parquet file, from its footer alone.
 //!
 //! Two sources, in order:
-//! 1. The `polars:sortedness` entry (see [`FileSortedness`]), trusted only for a file written by
-//!    Polars whose row count the entry repeats: other tools copy the key-value metadata of a file
-//!    through a read, sort and write.
+//! 1. The `polars:sortedness` entry (see [`FileSortedness`]), trusted only for a file written by a
+//!    Polars that owns it (marked in `created_by`) and whose row count the entry repeats: other
+//!    tools, and older Polars, copy the key-value metadata of a file through a read, sort and
+//!    write.
 //! 2. `sorting_columns` stated by every row group, together with row-group statistics that
 //!    ascend (or descend, as the sort does) across row groups. A row group's `sorting_columns`
 //!    only describe the rows of that row group.
@@ -41,15 +42,18 @@ pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
     })
 }
 
-/// Was the file written by Polars?
-fn written_by_polars(md: &FileMetadata) -> bool {
-    md.created_by
-        .as_deref()
-        .is_some_and(|c| c.starts_with("Polars"))
+/// Was the file written by a Polars that owns the `polars:sortedness` entry? Older Polars
+/// writers copy the entry of the user's metadata and write a `created_by` without the marker.
+fn written_by_sortedness_writer(md: &FileMetadata) -> bool {
+    md.created_by.as_deref().is_some_and(|c| {
+        c.starts_with("Polars")
+            && c.split_whitespace()
+                .any(|word| word == polars_parquet::write::SORTEDNESS_WRITER_MARKER)
+    })
 }
 
 fn from_polars_entry(md: &FileMetadata) -> Option<FileSortedness> {
-    if !written_by_polars(md) {
+    if !written_by_sortedness_writer(md) {
         return None;
     }
     let entry = md
