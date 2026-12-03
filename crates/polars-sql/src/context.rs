@@ -3913,8 +3913,21 @@ impl SQLContext {
             None => lf.clear(),
             // apply constraint as inverted filter (drops rows matching the selection)
             Some(selection) => {
-                let remaining =
+                // A subquery can become a join, which doesn't keep the row order of the table.
+                let row_index = expr_contains_subquery(selection).then(|| {
+                    format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name())
+                });
+                let lf = match &row_index {
+                    Some(name) => lf.with_row_index(name.clone(), None),
+                    None => lf,
+                };
+                let mut remaining =
                     self.process_where(lf, Some(selection), FilterMode::RemoveTrue, None)?;
+                if let Some(name) = row_index {
+                    remaining = remaining
+                        .sort([name.clone()], SortMultipleOptions::default())
+                        .drop(cols([name]));
+                }
                 // A missing column fails here, before the table changes (no data is read).
                 LazyFrame::from(remaining.logical_plan.clone()).collect_schema()?;
                 remaining
