@@ -159,10 +159,6 @@ def test_series_table_function_in_query() -> None:
             [(1, 0), (2, 0), (2, 1)],
         ),
         (
-            "SELECT t.a, RANGE.range FROM t CROSS JOIN LATERAL RANGE(t.a)",
-            [(1, 0), (2, 0), (2, 1)],
-        ),
-        (
             "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, t.a) AS g(v) "
             "ON TRUE",
             [(None, None), (1, 1), (2, 1), (2, 2)],
@@ -183,6 +179,15 @@ def test_series_table_function_reads_earlier_table(
     t = pl.DataFrame({"a": [1, 2, None]})
     res = pl.SQLContext(t=t).execute(query).collect(engine=engine)
     assert sorted(res.rows(), key=lambda r: (r[0] is not None, r)) == expected
+
+
+def test_series_table_function_named_as_written() -> None:
+    t = pl.DataFrame({"range": [1, 2]})
+    res = pl.SQLContext(t=t).execute(
+        "SELECT t.range AS n, RANGE.range AS i FROM t CROSS JOIN LATERAL RANGE(t.range)",
+        eager=True,
+    )
+    assert sorted(res.rows()) == [(1, 0), (2, 0), (2, 1)]
 
 
 def test_series_scalar_function() -> None:
