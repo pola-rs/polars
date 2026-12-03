@@ -1145,14 +1145,41 @@ impl DeletionVectorFiles {
 
 /// The object store names the URL in its errors: drop the query and fragment of a signed one.
 fn redact_url_query(path: &PlRefPath, err: polars_error::PolarsError) -> polars_error::PolarsError {
-    let Some(at) = path.as_str().find(['?', '#']) else {
-        return err;
-    };
-    let secret = &path.as_str()[at + 1..];
-    if secret.is_empty() {
+    if !path.as_str().contains(['?', '#']) {
         return err;
     }
-    err.wrap_msg(|msg| msg.replace(secret, "<redacted>"))
+    err.wrap_msg(|msg| redact_query_after_file_name(path.as_str(), msg))
+}
+
+/// Cut what follows the file name of `path` in `msg`, where a `?` or `#` (or its percent
+/// escape) starts the query or fragment, up to the next space, quote or bracket.
+fn redact_query_after_file_name(path: &str, msg: &str) -> String {
+    let base = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    let name = base
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(base);
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(at) = rest.find(name) {
+        let after = at + name.len();
+        out.push_str(&rest[..after]);
+        rest = &rest[after..];
+        let marker = ["?", "#", "%3F", "%3f", "%23"]
+            .into_iter()
+            .find(|m| rest.starts_with(m));
+        if let Some(marker) = marker {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\''))
+                .unwrap_or(rest.len());
+            out.push_str(marker);
+            out.push_str("<redacted>");
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The path is left out: it may be a signed URL.
@@ -1465,6 +1492,31 @@ mod tests {
         }
     }
 
+    /// The query is cut by the file name, not by searching for its text: a one-character
+    /// query must not mangle the rest of the message, an escaped one must not survive.
+    #[test]
+    fn redact_query_after_file_name_cuts_by_location() {
+        use super::*;
+
+        let path = "https://h/v/dv.bin?v";
+        assert_eq!(
+            redact_query_after_file_name(
+                path,
+                "very bad: path dv.bin?v GET https://h/v/dv.bin?v in 1ms (path: https://h/v/dv.bin?v)"
+            ),
+            "very bad: path dv.bin?<redacted> GET https://h/v/dv.bin?<redacted> in 1ms (path: https://h/v/dv.bin?<redacted>)"
+        );
+        let path = "https://h/dv.bin?sig=a%2Bb\u{e9}#frag";
+        assert_eq!(
+            redact_query_after_file_name(path, "GET https://h/dv.bin%3Fsig=a%252Bb%C3%A9 failed"),
+            "GET https://h/dv.bin%3F<redacted> failed"
+        );
+        assert_eq!(
+            redact_query_after_file_name("/a/b.bin", "x b.bin y"),
+            "x b.bin y"
+        );
+    }
+
     /// A failed fetch of a signed URL does not put its query in the error (it needs
     /// `polars-io/http`: without it the fetch fails before any request).
     #[test]
@@ -1519,7 +1571,7 @@ mod tests {
                 );
             }
         });
-        let url = format!("http://127.0.0.1:{port}/dv.bin?sig=SECRETSIG");
+        let url = format!("http://127.0.0.1:{port}/dv.bin?sig=SECRETSIG%2Bé");
         let path = PlRefPath::new(&url);
         let vector = DeltaDeletionVector {
             location: DeltaDeletionVectorLocation::File {
