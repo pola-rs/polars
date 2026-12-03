@@ -231,6 +231,9 @@ class DeltaScanResolver(
     _plugin_table_schema: str | None = field(default=None, init=False, repr=False)
     # Native planning refused the table, so deltalake's refusal gets no native hint.
     _native_refused: bool = field(default=False, init=False, repr=False)
+    # The supplied table's version that native planning could not reopen: planned with
+    # deltalake until the table holds another one.
+    _expired_version: int | None = field(default=None, init=False, repr=False)
     _plugin_metadata_cache: Any = field(default=None, init=False, repr=False)
     # The supplied table's id and loaded version, with an explicit `version`.
     _supplied_table_id: str | None = field(default=None, init=False, repr=False)
@@ -253,6 +256,11 @@ class DeltaScanResolver(
 
         if self.use_pyarrow:
             return None
+        if self._expired_version is not None:
+            table = self.table_.get()
+            if table is not None and table.version() == self._expired_version:
+                return None
+            self._expired_version = None
         if self._root_planner == "deltalake":
             if plugin_planner_required():
                 msg = "delta: this saved cloud path must be reopened with deltalake"
@@ -300,13 +308,27 @@ class DeltaScanResolver(
             self._native_refused = True
             self._plugin_enabled = False
             return None
-        except ValueError as e:
-            if plugin_planner_required() or not self._supplied_snapshot_expired(e):
+        except (ValueError, ComputeError) as e:
+            if self._supplied_table_replaced(e):
+                msg = (
+                    f"the Delta table at {self._user_table_uri()!r} is not the one this "
+                    "scan was created from: it no longer has the version the supplied "
+                    "DeltaTable holds; it was replaced. Create a new scan"
+                )
+                raise ComputeError(msg) from e
+            if (
+                not isinstance(e, ValueError)
+                or plugin_planner_required()
+                or not self._supplied_snapshot_expired(e)
+            ):
                 raise
             # The caller's DeltaTable holds its loaded snapshot, but its version's
             # log file was removed (a checkpoint replaced it): the native planner
             # reopens the log by version, so plan from the object itself instead.
-            self._plugin_enabled = False
+            # Native planning is tried again once the table holds another version.
+            table = self.table_.get()
+            assert table is not None
+            self._expired_version = table.version()
             return None
         except IncompatiblePluginError:
             if plugin_planner_required():
@@ -388,6 +410,16 @@ class DeltaScanResolver(
         self.table_uri()
         return not self._table_uri_escaped and _delta_cloud_root_is_ambiguous(
             self._native_table_uri()
+        )
+
+    def _supplied_table_replaced(self, error: Exception) -> bool:
+        """Whether the URI now holds a table without the supplied DeltaTable's version."""
+        table = self.table_.get()
+        return (
+            self.version is None
+            and table is not None
+            and "is missing or unavailable" in str(error)
+            and f"Delta version {table.version()} was requested" in str(error)
         )
 
     def _supplied_snapshot_expired(self, error: ValueError) -> bool:
@@ -770,10 +802,19 @@ class DeltaScanResolver(
         return uri
 
     def _user_table_uri(self) -> str:
-        """The native URI spelled with the scheme the caller passed (for messages)."""
+        """The native URI spelled with the scheme the caller passed (for messages).
+
+        Without its query and fragment.
+        """
         uri = self._native_table_uri()
         if self.table_uri().startswith("lakefs://"):
             uri = "lakefs://" + uri.removeprefix("s3://")
+        # A query or fragment can hold a signed URL's token: keep it out of messages.
+        for marker in ("#", "?"):
+            uri, found, _ = uri.partition(marker)
+            if found:
+                uri = f"{uri}{marker}<redacted>"
+                break
         return uri
 
     def table(self) -> DeltaTable:
@@ -860,12 +901,22 @@ class DeltaScanResolver(
             # The caller's loaded object is dropped from the state: save the version
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
+            if self._plugin_table_schema is not None:
+                changed = table.schema().to_json() != self._plugin_table_schema
+            else:
+                expected = self._table_schema if self.use_pyarrow else self._schema
+                changed = expected is not None and Schema(table.schema()) != expected
+            if changed:
+                # The version saved would be read with the older schema.
+                msg = "DeltaTable schema changed after scan creation; create a new scan"
+                raise SchemaError(msg)
             state["_resolved_version"] = table.version()
             state["_resolved_table_id"] = _table_id_of(table)
         state["_plugin_metadata_cache"] = None
         state["_pyarrow_frame"] = None
         state["_plugin_enabled"] = None
         state["_native_refused"] = False
+        state["_expired_version"] = None
         state["_root_planner"] = self._root_planner
         return state
 

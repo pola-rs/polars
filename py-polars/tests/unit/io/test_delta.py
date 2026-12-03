@@ -79,6 +79,15 @@ def new_pl_delta_dataset(source: str | DeltaTable) -> DeltaScanResolver:
     )
 
 
+def test_delta_messages_omit_the_query_and_fragment_of_the_uri() -> None:
+    for uri, shown in [
+        ("s3://bucket/name?sig=SECRET", "s3://bucket/name?<redacted>"),
+        ("s3://bucket/name#SECRET", "s3://bucket/name#<redacted>"),
+        ("s3://bucket/name", "s3://bucket/name"),
+    ]:
+        assert new_pl_delta_dataset(uri)._user_table_uri() == shown
+
+
 @pytest.mark.parametrize(
     ("uri", "table_schema"),
     [

@@ -443,8 +443,9 @@ impl DeletionFilesProvider {
                         DeltaDeletionVectorLocation::Inline(_) => eprintln!(
                             "[DeletionFilesProvider[Delta]]: scan_source_idx: {scan_source_idx}, inline"
                         ),
-                        DeltaDeletionVectorLocation::File { path, offset } => eprintln!(
-                            "[DeletionFilesProvider[Delta]]: scan_source_idx: {scan_source_idx}, path: {path}, offset: {offset}"
+                        // The path is left out: it may be a signed URL.
+                        DeltaDeletionVectorLocation::File { offset, .. } => eprintln!(
+                            "[DeletionFilesProvider[Delta]]: scan_source_idx: {scan_source_idx}, offset: {offset}"
                         ),
                     }
                 }
@@ -1076,7 +1077,6 @@ impl DeletionVectorFiles {
                 // (a short body or a failure).
                 let get = |r: std::ops::Range<usize>| {
                     let source = &source;
-                    let source_path = &source_path;
                     let state = &state;
                     async move {
                         let b = source.get_range(r.clone()).await?;
@@ -1086,7 +1086,7 @@ impl DeletionVectorFiles {
                                     .known_len
                                     .store(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
                             }
-                            return Err(short_read_err(source_path, b.len(), r.len()));
+                            return Err(short_read_err(b.len(), r.len()));
                         }
                         PolarsResult::Ok(b)
                     }
@@ -1122,7 +1122,6 @@ impl DeletionVectorFiles {
                 let known_len = state.known_len.load(std::sync::atomic::Ordering::Relaxed);
                 if known_len != u64::MAX && (range.end as u64) > known_len {
                     return Err(short_read_err(
-                        &source_path,
                         known_len.saturating_sub(range.start as u64) as usize,
                         range.len(),
                     ));
@@ -1139,10 +1138,11 @@ impl DeletionVectorFiles {
     }
 }
 
-fn short_read_err(path: &PlRefPath, got: usize, want: usize) -> polars_error::PolarsError {
+/// The path is left out: it may be a signed URL.
+fn short_read_err(got: usize, want: usize) -> polars_error::PolarsError {
     polars_err!(
         ComputeError:
-        "deletion vector file {path} is shorter than the vector: read {got} of {want} bytes"
+        "deletion vector file is shorter than the vector: read {got} of {want} bytes"
     )
 }
 
@@ -1446,5 +1446,63 @@ mod tests {
             assert_eq!(mask.as_slice(), &[T, F, F, T, F]);
             assert_eq!(slice, Slice::Positive { offset: 0, len: 53 });
         }
+    }
+
+    /// A short read names the byte counts but not the file: its path may be a signed URL.
+    #[test]
+    fn short_read_error_omits_the_path() {
+        use std::sync::Arc;
+
+        use polars_arrow::bitmap::Bitmap;
+        use polars_core::runtime::ASYNC;
+        use polars_error::PolarsResult;
+        use polars_plan::dsl::deletion::DeltaDeletionVectorDecoder;
+        use polars_utils::pl_path::PlRefPath;
+
+        use super::*;
+
+        struct Fake;
+
+        impl DeltaDeletionVectorDecoder for Fake {
+            fn decode_inline(&self, _: &[u8], _: u32, _: u64, _: usize) -> PolarsResult<Bitmap> {
+                unreachable!()
+            }
+
+            fn decode_frame(
+                &self,
+                _: &[u8],
+                _: u64,
+                _: u32,
+                _: u64,
+                _: usize,
+            ) -> PolarsResult<Bitmap> {
+                unreachable!()
+            }
+
+            fn check_file_version(&self, _: &[u8]) -> PolarsResult<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secret-token.bin");
+        std::fs::write(&file, [1u8; 4]).unwrap();
+        let path = PlRefPath::new(file.to_str().unwrap());
+        let vector = DeltaDeletionVector {
+            location: DeltaDeletionVectorLocation::File {
+                path: path.clone(),
+                offset: 0,
+            },
+            size_in_bytes: 100,
+            cardinality: 1,
+        };
+        let vectors: PlIndexMap<usize, DeltaDeletionVector> = [(0, vector)].into_iter().collect();
+        let files = Arc::new(DeletionVectorFiles::new(&vectors));
+        let err = ASYNC
+            .block_on(files.read_frame(Arc::new(Fake), path, 0, 100, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("read 4 of 108 bytes"), "{err}");
+        assert!(!err.contains("secret-token"), "{err}");
     }
 }
