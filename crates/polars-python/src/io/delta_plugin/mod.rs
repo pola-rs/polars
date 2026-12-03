@@ -392,10 +392,12 @@ pub(super) fn redact_urls(msg: &str) -> String {
             .map_or(rest.len(), |i| body + i);
         let (head, token) = (&rest[..body], &rest[body..end]);
         out.push_str(head);
-        let authority_end = token.find('/').unwrap_or(token.len());
-        let token = match token[..authority_end].rfind('@') {
-            Some(i) => &token[i + 1..],
-            None => token,
+        let is_file = head[..at].ends_with("file");
+        // Everything up to the last `@` goes: a secret may hold an unescaped `/`, `?` or `#`.
+        // An `@` in a path or query over-redacts, which is fine in a message.
+        let token = match token.rfind('@') {
+            Some(i) if !is_file => &token[i + 1..],
+            _ => token,
         };
         // Only a signed HTTP(S) URL carries its query as escapes; in an object-store or
         // local path `%23`/`%3F` are part of a legitimate key (`k=x%23y`).
@@ -487,6 +489,15 @@ mod tests {
         // Escaped keys of Hive and local paths are kept.
         let kept = "no s3://b/t/k=x%23y/part-0.parquet or file:///t/hash%23x/f%3Fg.parquet here";
         assert_eq!(redact_urls(kept), kept);
+        // The user info goes up to the last `@`, whatever the secret holds.
+        assert_eq!(
+            redact_urls("at s3://user:pa?SECRET@bucket/t, s3://AKIA:ab/SECRET%2Bef@bucket/t."),
+            "at s3://bucket/t, s3://bucket/t."
+        );
+        assert_eq!(
+            redact_urls("abfss://cont@acct.dfs.core.windows.net/t file:///d/u@c"),
+            "abfss://acct.dfs.core.windows.net/t file:///d/u@c"
+        );
         assert_eq!(redact_urls("no url ? here://"), "no url ? here://");
     }
 

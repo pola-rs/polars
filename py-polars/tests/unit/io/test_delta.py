@@ -92,8 +92,10 @@ def test_delta_messages_omit_the_credentials_of_the_uri() -> None:
         ("s3://user:SECRET@host/name", "s3://host/name"),
         ("s3://user:SECRET@host/name?sig=SECRET", "s3://host/name?<redacted>"),
         ("s3://user:SECRET@host", "s3://host"),
-        ("s3://bucket?sig=a@b", "s3://bucket?<redacted>"),
-        ("s3://bucket/dir@x/t?a", "s3://bucket/dir@x/t?<redacted>"),
+        ("s3://user:pa?SECRET@bucket/t", "s3://bucket/t"),
+        ("s3://AKIA:ab/SECRET%2Bef@bucket/t", "s3://bucket/t"),
+        ("s3://bucket?sig=a@b", "s3://b"),
+        ("s3://bucket/dir@x/t?a", "s3://x/t?<redacted>"),
         # The native diagnostics drop an Azure container too.
         (
             "abfss://cont@acct.dfs.core.windows.net/t",
