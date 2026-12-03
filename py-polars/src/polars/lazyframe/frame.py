@@ -1366,10 +1366,13 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             optimizations = optimizations.__copy__()
             optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
             ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
-            if format == "tree":
-                return ldf.describe_optimized_plan_tree()
-            else:
-                return ldf.describe_optimized_plan()
+            try:
+                if format == "tree":
+                    return ldf.describe_optimized_plan_tree()
+                else:
+                    return ldf.describe_optimized_plan()
+            finally:
+                flush_deferred_warnings()
 
         if format == "tree":
             return self._ldf.describe_plan_tree()
@@ -1511,16 +1514,19 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
         _ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
 
-        if plan_stage == "ir":
-            dot = _ldf.to_dot(optimized)
-        elif plan_stage == "physical":
-            if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
-                dot = _ldf.to_dot_streaming_phys(optimized)
-            else:
+        try:
+            if plan_stage == "ir":
                 dot = _ldf.to_dot(optimized)
-        else:
-            error_msg = f"invalid plan stage '{plan_stage}'"
-            raise TypeError(error_msg)
+            elif plan_stage == "physical":
+                if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
+                    dot = _ldf.to_dot_streaming_phys(optimized)
+                else:
+                    dot = _ldf.to_dot(optimized)
+            else:
+                error_msg = f"invalid plan stage '{plan_stage}'"
+                raise TypeError(error_msg)
+        finally:
+            flush_deferred_warnings()
 
         return display_dot_graph(
             dot=dot,
