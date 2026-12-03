@@ -582,7 +582,21 @@ fn to_map(
         .enumerate()
         .map(|(i, f)| {
             let arrow_hint = kv_arrow_hints.get(i);
-            let field = to_field(f, options, arrow_hint)?;
+            let info = f.get_field_info();
+            // The key may carry neither the ID nor the name the options know it by: it is the
+            // first child, so fall back to the key's options by position, not to the default
+            // (the value's).
+            let entered = if i == 0 {
+                options
+                    .enter_nested_exact(info.name.as_str(), info.id)
+                    .or(options.map_key.as_deref())
+            } else {
+                None
+            };
+            let field = match entered {
+                Some(entered) => to_field_entered(f, entered, arrow_hint)?,
+                None => to_field(f, options, arrow_hint)?,
+            };
             Ok(field.map(|field| match arrow_hint {
                 Some(arrow_hint) => Field {
                     name: arrow_hint.name.clone(),
@@ -673,8 +687,17 @@ fn to_field(
     arrow_hint: Option<&Field>,
 ) -> PolarsResult<Option<Field>> {
     let field_info = type_.get_field_info();
+    let options = options.enter_nested(field_info.name.as_str(), field_info.id);
+    to_field_entered(type_, options, arrow_hint)
+}
 
-    let options = options.enter_nested(field_info.name.as_str());
+/// [`to_field`] with the options of the field itself already chosen.
+fn to_field_entered(
+    type_: &ParquetType,
+    options: &SchemaInferenceOptions,
+    arrow_hint: Option<&Field>,
+) -> PolarsResult<Option<Field>> {
+    let field_info = type_.get_field_info();
 
     let metadata: Option<Arc<Metadata>> = field_info.id.map(|x: i32| {
         Arc::new(

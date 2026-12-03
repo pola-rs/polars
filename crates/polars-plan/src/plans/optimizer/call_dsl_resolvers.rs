@@ -123,6 +123,8 @@ pub(super) fn call_dsl_resolvers(
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
         LazyCell::new(|| Arc::new(PyThreadPool::new_scan_resolve_thread_pool()));
 
+    let mut resolvers_ran = vec![];
+
     let expr_arena_ref = &*expr_arena;
 
     match ir_graph_traversal(
@@ -157,6 +159,8 @@ pub(super) fn call_dsl_resolvers(
                     }
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
+
+                    resolvers_ran.push(Arc::clone(resolver));
 
                     let args = ResolveDslArgs {
                         projection: projection.clone(),
@@ -494,6 +498,16 @@ pub(super) fn call_dsl_resolvers(
             drain_resolve_tasks(&mut resolve_tasks);
         }
         out?;
+    }
+
+    // Let the resolvers react to what the others did (a Python one issues its queued warnings),
+    // on the planning thread and before anything executes: an error stops the query before it
+    // has any effect, such as writing a sink.
+    let mut notified = polars_utils::aliases::PlHashSet::default();
+    for resolver in resolvers_ran {
+        if notified.insert(Arc::as_ptr(&resolver)) {
+            resolver.after_resolve()?;
+        }
     }
 
     Ok(())

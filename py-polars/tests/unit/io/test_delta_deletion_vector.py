@@ -665,6 +665,10 @@ def test_scan_delta_dv_escaped_local_root_native_decoder(
     tmp_path: Path, dirname: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("polars_delta")
+    from polars.io.delta._plugin import dv_decoder_available
+
+    # Without the plugin's decoder this would pass on the deltalake callback route.
+    assert dv_decoder_available()
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     path = tmp_path / dirname / "delta_table"
     df = pl.DataFrame({"a": range(5)})
@@ -1161,3 +1165,41 @@ def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
         from polars._utils.deferred_warnings import flush_deferred_warnings
 
         flush_deferred_warnings()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_warning_error_stops_a_sink_before_it_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+
+    out = tmp_path / "out.parquet"
+    seen: list[int] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        # A retry after this failure must not find a complete output behind it.
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_parquet(out)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_batches(lambda df: seen.extend(df["a"]))
+        # The streaming `sink_delta` route commits nothing either.
+        target = tmp_path / "target"
+        pl.DataFrame({"a": [0]}).write_delta(target)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_delta(
+                target, mode="append", delta_write_options={"description": "x"}
+            )
+        assert DeltaTable(target).version() == 0
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            list(pl.scan_delta(path).collect_batches())
+        # Nothing was left queued for an unrelated query.
+        assert pl.LazyFrame({"a": [1]}).collect().height == 1
+    assert not out.exists()
+    assert seen == []
