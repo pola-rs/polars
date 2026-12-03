@@ -161,10 +161,17 @@ impl GroupedReduction for CovGroupedReduction {
                 let old = core::mem::take(grp);
                 self.evicted_values.push(old);
             }
-            grp.combine(&polars_compute::moment::cov(
-                &ax.clone().sliced_unchecked(start, len),
-                &ay.clone().sliced_unchecked(start, len),
-            ));
+            if ax.has_nulls() || ay.has_nulls() {
+                grp.combine(&polars_compute::moment::cov(
+                    &ax.clone().sliced_unchecked(start, len),
+                    &ay.clone().sliced_unchecked(start, len),
+                ));
+            } else {
+                grp.combine(&polars_compute::moment::cov_slices(
+                    ax.values().get_unchecked(start..start + len),
+                    ay.values().get_unchecked(start..start + len),
+                ));
+            }
         }
         Ok(())
     }
@@ -342,10 +349,17 @@ impl GroupedReduction for PearsonCorrGroupedReduction {
                 let old = core::mem::take(grp);
                 self.evicted_values.push(old);
             }
-            grp.combine(&polars_compute::moment::pearson_corr(
-                &ax.clone().sliced_unchecked(start, len),
-                &ay.clone().sliced_unchecked(start, len),
-            ));
+            if ax.has_nulls() || ay.has_nulls() {
+                grp.combine(&polars_compute::moment::pearson_corr(
+                    &ax.clone().sliced_unchecked(start, len),
+                    &ay.clone().sliced_unchecked(start, len),
+                ));
+            } else {
+                grp.combine(&polars_compute::moment::pearson_corr_slices(
+                    ax.values().get_unchecked(start..start + len),
+                    ay.values().get_unchecked(start..start + len),
+                ));
+            }
         }
         Ok(())
     }

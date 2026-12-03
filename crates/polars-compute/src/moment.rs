@@ -733,6 +733,26 @@ where
     out
 }
 
+/// [`cov`] on slices of equal length without missing values.
+pub fn cov_slices(x: &[f64], y: &[f64]) -> CovState {
+    assert!(x.len() == y.len());
+    let mut out = CovState::default();
+    for (l, r) in x.chunks(CHUNK_SIZE).zip(y.chunks(CHUNK_SIZE)) {
+        out.combine(&CovState::new(l, r));
+    }
+    out
+}
+
+/// [`pearson_corr`] on slices of equal length without missing values.
+pub fn pearson_corr_slices(x: &[f64], y: &[f64]) -> PearsonState {
+    assert!(x.len() == y.len());
+    let mut out = PearsonState::default();
+    for (l, r) in x.chunks(CHUNK_SIZE).zip(y.chunks(CHUNK_SIZE)) {
+        out.combine(&PearsonState::new(l, r));
+    }
+    out
+}
+
 pub fn skew<T>(arr: &PrimitiveArray<T>) -> SkewState
 where
     T: NativeType + AsPrimitive<f64>,
