@@ -113,15 +113,18 @@ class _WarningResolver(LazyFrameResolver):
 def test_warning_error_stops_a_sink_before_it_writes(tmp_path: Path) -> None:
     path = tmp_path / "out.parquet"
     seen: list[int] = []
+
+    def collect_a(df: pl.DataFrame) -> bool:
+        seen.extend(df["a"])
+        return False
+
     # A fresh resolver per call: an unversioned resolver's plan is cached.
     with warnings.catch_warnings():
         warnings.simplefilter("error", PerformanceWarning)
         with pytest.raises(PerformanceWarning, match="planning"):
             _WarningResolver("planning").lazy().sink_parquet(path)
         with pytest.raises(PerformanceWarning, match="planning"):
-            _WarningResolver("planning").lazy().sink_batches(
-                lambda df: seen.extend(df["a"]) or False
-            )
+            _WarningResolver("planning").lazy().sink_batches(collect_a)
         # The raised warning was consumed, not left for the next query.
         assert pl.LazyFrame({"a": [1]}).collect().height == 1
     assert not path.exists()
