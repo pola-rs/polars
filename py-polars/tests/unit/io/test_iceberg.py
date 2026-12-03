@@ -12254,6 +12254,48 @@ def test_scan_iceberg_equality_deletes_key_schema_evolution(tmp_path: Path) -> N
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_key_date_to_timestamp(tmp_path: Path) -> None:
+    import datetime
+
+    import pyarrow as pa
+    from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
+    from pyiceberg.types import TimestampNanoType
+
+    from polars.io.iceberg._planning import _widest_type
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()), NestedField(2, "k", DateType())
+        ),
+    )
+    # Iceberg v3 promotes `date` to `timestamp`; PyIceberg's schema update cannot.
+    timestamp_schema = IcebergSchema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "k", TimestampType()),
+        schema_id=1,
+    )
+    tbl.catalog.commit_table(
+        tbl,
+        requirements=(),
+        updates=(
+            AddSchemaUpdate(schema=timestamp_schema),
+            SetCurrentSchemaUpdate(),
+        ),
+    )
+    tbl = tbl.catalog.load_table(tbl.name())
+    k = pa.array([datetime.datetime(2025, 1, 1), datetime.datetime(2025, 1, 2)])
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64()), "k": k}))
+    tbl = _add_equality_deletes(tbl, pa.table({"k": k[:1]}), [2])
+    # The dropped key takes the widest type it had.
+    with tbl.update_schema() as update:
+        update.delete_column("k")
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2,)]
+    assert _widest_type(2, [DateType(), TimestampNanoType()]) == TimestampNanoType()
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_equality_deletes_upsert_in_one_commit(tmp_path: Path) -> None:
     import pyarrow as pa
 

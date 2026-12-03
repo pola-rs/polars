@@ -454,7 +454,15 @@ def key_fields(
 
 
 def _widest_type(field_id: int, types: list[Any]) -> Any:
-    from pyiceberg.types import DecimalType, IntegerType, LongType, UnknownType
+    from pyiceberg.types import (
+        DateType,
+        DecimalType,
+        IntegerType,
+        LongType,
+        TimestampNanoType,
+        TimestampType,
+        UnknownType,
+    )
 
     # `unknown` is promoted to any primitive type.
     known = [t for t in types if not isinstance(t, UnknownType)] or types
@@ -467,6 +475,10 @@ def _widest_type(field_id: int, types: list[Any]) -> Any:
         and len({t.scale for t in known}) == 1
     ):
         return max(known, key=lambda t: t.precision)
+    # v3: `date` is promoted to `timestamp` and `timestamp_ns`.
+    for timestamp in (TimestampType, TimestampNanoType):
+        if all(isinstance(t, (DateType, timestamp)) for t in known):
+            return timestamp()
     msg = (
         f"iceberg: equality delete key field {field_id} has types "
         f"{', '.join(map(str, types))}"
