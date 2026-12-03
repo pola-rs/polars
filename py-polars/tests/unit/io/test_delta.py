@@ -2755,7 +2755,7 @@ def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
     dt = DeltaTable(tmp_path)
     write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
     original = DeltaTable.to_pyarrow_dataset
-    advanced = []
+    advanced: list[int] = []
 
     def advancing_to_pyarrow_dataset(table: DeltaTable, **k: Any) -> Any:
         # The supplied table advances to version 1 as the first dataset is built.
@@ -2797,7 +2797,7 @@ def test_scan_delta_credential_provider_may_open_its_own_table(
         use_pyarrow=False,
         pyarrow_options=None,
     )
-    calls = []
+    calls: list[int] = []
 
     def provider_that_needs_the_table(_: Any) -> dict[str, str]:
         # Like a provider that collects a clone of the scan to learn its schema.
