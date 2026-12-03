@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import math
 from dataclasses import dataclass
 from itertools import chain
@@ -12,7 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Sequence
 
     import pyiceberg.table
-    from pyiceberg.manifest import DataFile
+    from pyiceberg.manifest import DataFile, ManifestFile
     from pyiceberg.partitioning import PartitionSpec
     from pyiceberg.table import FileScanTask
 
@@ -149,11 +150,15 @@ def group_equality_deletes(
     return groups, per_task
 
 
-def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
+def plan_files(
+    scan: pyiceberg.table.TableScan,
+    load_manifests: Callable[[], list[ManifestFile]] | None = None,
+) -> list[FileScanTask]:
     """`scan.plan_files()`, with the equality delete files of each data file attached.
 
     An equality delete applies to the data files with a smaller data sequence number in
     its partition, or in every partition if its partition spec has no non-void field.
+    `load_manifests` gives the manifests of the scan's snapshot (see `manifest_loader`).
     """
     from pyiceberg.manifest import DataFileContent, ManifestContent
     from pyiceberg.table import DataScan
@@ -184,9 +189,22 @@ def plan_files(scan: pyiceberg.table.TableScan) -> list[FileScanTask]:
     snapshot = scan.snapshot()
     if snapshot is None:
         return []
-    manifests = snapshot.manifests(scan.io)
+    manifests = (
+        snapshot.manifests(scan.io) if load_manifests is None else load_manifests()
+    )
     if all(m.content != ManifestContent.DELETES for m in manifests):
-        return list(scan.plan_files())  # type: ignore[arg-type]
+        from pyiceberg.table import ManifestGroupPlanner
+
+        # As `scan.plan_files()`, without reading the manifest list again.
+        return list(
+            ManifestGroupPlanner(
+                table_metadata=scan.table_metadata,
+                io=scan.io,
+                row_filter=scan.row_filter,
+                case_sensitive=scan.case_sensitive,
+                options=scan.options,
+            ).plan_files(manifests)
+        )
 
     from pyiceberg.table import FileScanTask
     from pyiceberg.table.delete_file_index import DeleteFileIndex
@@ -357,6 +375,7 @@ def refuse_double_partition_values(
     scan: pyiceberg.table.TableScan,
     scan_schema: pyiceberg.schema.Schema,
     columns: Sequence[str],
+    load_manifests: Callable[[], list[ManifestFile]] | None = None,
 ) -> None:
     """
     Refuse equality deletes when filters or statistics use a double identity partition.
@@ -395,7 +414,7 @@ def refuse_double_partition_values(
         None,
     )
     if column is not None and has_equality_deletes(
-        scan.table_metadata, scan.io, scan.snapshot_id
+        scan.table_metadata, scan.io, scan.snapshot_id, load_manifests
     ):
         msg = (
             "iceberg: equality deletes need pyiceberg >= 0.13 when a filter or "
@@ -486,10 +505,24 @@ def _widest_type(field_id: int, types: list[Any]) -> Any:
     raise NotImplementedError(msg)
 
 
+def manifest_loader(
+    scan: pyiceberg.table.TableScan,
+) -> Callable[[], list[ManifestFile]]:
+    """The manifests of the scan's snapshot, read on the first call only."""
+
+    @functools.cache
+    def load() -> list[ManifestFile]:
+        snapshot = scan.snapshot()
+        return [] if snapshot is None else snapshot.manifests(scan.io)
+
+    return load
+
+
 def has_equality_deletes(
     table: pyiceberg.table.Table | pyiceberg.table.metadata.TableMetadata,
     io: Any = None,
     snapshot_id: int | None = None,
+    load_manifests: Callable[[], list[ManifestFile]] | None = None,
 ) -> bool:
     """Whether the snapshot (default: current) has a live equality delete file."""
     from pyiceberg.manifest import DataFileContent, ManifestContent
@@ -507,9 +540,10 @@ def has_equality_deletes(
     )
     if snapshot is None:
         return False
+    manifests = snapshot.manifests(io) if load_manifests is None else load_manifests()
     return any(
         entry.data_file.content == DataFileContent.EQUALITY_DELETES
-        for manifest in snapshot.manifests(io)
+        for manifest in manifests
         if manifest.content == ManifestContent.DELETES
         for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
     )

@@ -23,6 +23,7 @@ from polars.io.iceberg._cache import (
 from polars.io.iceberg._catalog_resolver import catalog_from
 from polars.io.iceberg._planning import (
     group_equality_deletes,
+    manifest_loader,
     plan_files,
     refuse_double_partition_values,
 )
@@ -745,16 +746,21 @@ class IcebergScanResolver:
         total_position_delete_files = 0
         total_deletion_vectors = 0
 
+        snapshot_scan = _new_pyiceberg_scan(
+            tbl,
+            snapshot_id=snapshot_id,
+            from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
+            to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
+        )
+        # The guard and the planning share one read of the manifest list.
+        load_manifests = manifest_loader(snapshot_scan)
+
         if self.use_metadata_statistics:
             refuse_double_partition_values(
-                _new_pyiceberg_scan(
-                    tbl,
-                    snapshot_id=snapshot_id,
-                    from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
-                    to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
-                ),
+                snapshot_scan,
                 iceberg_schema,
                 [*(filter_columns or []), *(statistics_columns or [])],
+                load_manifests,
             )
 
         if reader_override != "pyiceberg" and not fallback_reason:
@@ -783,7 +789,8 @@ class IcebergScanResolver:
                             filter_with_nan_ordering(
                                 iceberg_table_filter, iceberg_schema
                             )
-                        )
+                        ),
+                        load_manifests,
                     )
                 except TypeError as e:
                     # PyIceberg's residual evaluator compares null partition values
@@ -794,9 +801,9 @@ class IcebergScanResolver:
                             "IcebergScanResolver: to_dataset_scan(): "
                             f"PyIceberg failed to plan with the filter, plan without: {e}"
                         )
-                    file_infos = plan_files(scan)
+                    file_infos = plan_files(scan, load_manifests)
             else:
-                file_infos = plan_files(scan)
+                file_infos = plan_files(scan, load_manifests)
 
             # Equality delete groups: one per (equality field IDs, scope).
             groups, equality_files = group_equality_deletes(file_infos)
