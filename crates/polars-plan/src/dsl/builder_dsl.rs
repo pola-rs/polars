@@ -269,6 +269,7 @@ impl DslBuilder {
         DslPlan::PipeWithSchema {
             input: Arc::from(input),
             callback,
+            cached_output: Default::default(),
         }
         .into()
     }

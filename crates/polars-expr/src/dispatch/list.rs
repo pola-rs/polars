@@ -150,8 +150,8 @@ pub(super) fn slice(args: &mut [Column]) -> PolarsResult<Column> {
     let offset_s = &args[1];
     let length_s = &args[2];
 
-    let target_len = offset_s.len().max(length_s.len());
-    if list_ca.len() == 1 && target_len > 1 {
+    let target_len = broadcast_len([offset_s, length_s])?;
+    if list_ca.len() == 1 && target_len != 1 {
         let single_list = list_ca.get_as_series(0);
         let length_ca = length_s.cast(&DataType::Int64)?;
         let length_ca = length_ca.i64().unwrap();

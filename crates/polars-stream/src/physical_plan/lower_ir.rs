@@ -911,6 +911,10 @@ fn lower_ir_inner(
                 && let Some((physical_rows, deleted_rows)) = unified_scan_args.row_count
                 && unified_scan_args.pre_slice.is_none()
                 && predicate.is_none()
+                && !unified_scan_args
+                    .deletion_files
+                    .as_ref()
+                    .is_some_and(DeletionFilesList::has_equality_deletes)
             {
                 // Fast-count for scan_iceberg will hit here.
                 //
@@ -1896,7 +1900,12 @@ fn lower_ir_inner(
                     true,
                 )
                 .is_some();
+            // The parted node encodes the keys as rows, which objects do not support.
+            let keys_have_objects = key_names
+                .iter()
+                .any(|name| input_schema.get(name).unwrap().contains_objects());
             if are_keys_parted
+                && !keys_have_objects
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any

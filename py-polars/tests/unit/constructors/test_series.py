@@ -372,7 +372,7 @@ def test_series_init_mixed_units_28869(
 
     # (datetimes round down to coarser units, while durations round towards zero)
     def rescaled(v: Any) -> int:
-        ns = (pd.Timestamp if dtype == pl.Datetime else pd.Timedelta)(v).value
+        ns: int = (pd.Timestamp if dtype == pl.Datetime else pd.Timedelta)(v).value
         return ns // divisor if dtype == pl.Datetime or ns >= 0 else -(-ns // divisor)
 
     # the finest (or explicitly given) unit is used, independent of value order
