@@ -300,14 +300,20 @@ class DeltaScanResolver(
         return self._schema
 
     def _pyarrow_scan(self, table: DeltaTable) -> LazyFrame:
-        version = table.version()
-        if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
-            return self._pyarrow_frame[1]
-        frame = pl.scan_pyarrow_dataset(
-            table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
-        )
-        self._pyarrow_frame = (version, frame)
-        return frame
+        # A caller-owned table can advance while the dataset is built, so cache the
+        # dataset only under the version the table still has afterwards.
+        for _ in range(3):
+            version = table.version()
+            if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
+                return self._pyarrow_frame[1]
+            frame = pl.scan_pyarrow_dataset(
+                table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            )
+            if table.version() == version:
+                self._pyarrow_frame = (version, frame)
+                return frame
+        msg = "the Delta table changed while its PyArrow dataset was created"
+        raise ComputeError(msg)
 
     def cse_eq(self, other: object) -> bool:
         return self is other
@@ -381,6 +387,10 @@ class DeltaScanResolver(
 
         if self.use_pyarrow:
             frame = self._pyarrow_scan(table)
+            assert self._pyarrow_frame is not None
+            # The dataset may be of a version newer than the one first read.
+            self._resolved_version = self._pyarrow_frame[0]
+            version_key = str(self._resolved_version)
             if self._table_schema is None:
                 # Saved before the Delta schema was kept apart: `_schema` may be the
                 # Delta schema rather than the dataset's (a `schema` option changes

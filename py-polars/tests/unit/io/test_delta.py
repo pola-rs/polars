@@ -2351,3 +2351,28 @@ def test_scan_delta_pyarrow_builds_one_dataset_per_version(
     # A newer version builds another one.
     write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
     assert sorted(pl.scan_delta(tmp_path, use_pyarrow=True).collect()["a"]) == [1, 2]
+
+
+def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
+    original = DeltaTable.to_pyarrow_dataset
+    advanced = []
+
+    def advancing_to_pyarrow_dataset(table: DeltaTable, **k: Any) -> Any:
+        # The supplied table advances to version 1 as the first dataset is built.
+        if not advanced:
+            advanced.append(1)
+            table.update_incremental()
+        return original(table, **k)
+
+    monkeypatch.setattr(DeltaTable, "to_pyarrow_dataset", advancing_to_pyarrow_dataset)
+    lf = pl.scan_delta(dt, use_pyarrow=True)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    # Back at version 0, the held scan must not return the version 1 dataset.
+    dt.load_as_version(0)
+    assert lf.collect()["a"].to_list() == [1]
