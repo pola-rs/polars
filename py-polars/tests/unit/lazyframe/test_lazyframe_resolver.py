@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import pickle
 import re
+import threading
+from contextvars import ContextVar
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -11,6 +14,7 @@ import pytest
 
 import polars as pl
 from polars._plr import ComputeError
+from polars._utils.threading import POST_RESOLVE_HOOKS
 from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
 from polars.lazyframe.resolver._resolver import (
@@ -933,3 +937,56 @@ def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None
     assert out["v"].to_list() == [3, 3, 4]
     calls = resolver.resolve_lazyframe.call_args_list
     assert None in [c.kwargs["projection"] for c in calls]
+
+
+class ContextResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    seen: list[str]
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        self.seen.append(_CALLER.get())
+        return super().resolve_lazyframe(**kwargs)
+
+
+_CALLER: ContextVar[str] = ContextVar("caller", default="none")
+
+
+def test_lazyframe_resolver_runs_in_the_callers_context() -> None:
+    r = ContextResolver(pl.LazyFrame({"a": [1]}))
+    r.seen = []
+    token = _CALLER.set("main")
+    try:
+        r.lazy().collect()
+        pl.collect_all([r.lazy()])
+        asyncio.run(_collect_async_as("async", r))
+    finally:
+        _CALLER.reset(token)
+    assert r.seen == ["main", "main", "async"]
+
+
+async def _collect_async_as(name: str, r: ContextResolver) -> None:
+    _CALLER.set(name)
+    await r.lazy().collect_async()
+
+
+def test_post_resolve_hook_runs_on_the_caller_before_execution(
+    tmp_path: Path,
+) -> None:
+    calls: list[int] = []
+
+    def hook() -> None:
+        calls.append(threading.get_ident())
+        msg = "stop before executing"
+        raise ComputeError(msg)
+
+    path = tmp_path / "out.parquet"
+    r = InMemoryLazyFrameResolver(pl.LazyFrame({"a": [1]}))
+    POST_RESOLVE_HOOKS.append(hook)
+    try:
+        with pytest.raises(ComputeError, match="stop before executing"):
+            r.lazy().sink_parquet(path)
+        # No resolver: no hook.
+        pl.LazyFrame({"a": [1]}).collect()
+    finally:
+        POST_RESOLVE_HOOKS.remove(hook)
+    assert calls == [threading.get_ident()]
+    assert not path.exists()

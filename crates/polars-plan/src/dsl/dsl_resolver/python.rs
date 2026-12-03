@@ -201,8 +201,12 @@ impl DslResolverTrait for PythonDslResolver {
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
         let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
             PolarsResult::Ok((
-                self.resolver
-                    .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                // Bound here, on the caller's thread: the worker runs it in the caller's context.
+                bind_caller_context(
+                    py,
+                    self.resolver
+                        .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                )?,
                 to_py_resolve_dsl_args(
                     py,
                     &args,

@@ -250,6 +250,9 @@ pub(super) fn call_dsl_resolvers(
         eprintln!("call_dsl_resolvers: split shared memory caches (n = {deshared_cache_count})")
     }
 
+    #[cfg(feature = "python")]
+    let resolved_any = !resolve_tasks.is_empty();
+
     if !resolve_tasks.is_empty() {
         if verbose {
             let n = resolve_tasks.len();
@@ -467,6 +470,14 @@ pub(super) fn call_dsl_resolvers(
             drain_resolve_tasks(&mut resolve_tasks);
         }
         out?;
+    }
+
+    // Planning is done. Let Python react to what the resolvers did (issue their queued warnings)
+    // here, on the caller's thread, before anything executes: an exception stops the query before
+    // it has any effect, such as writing a sink.
+    #[cfg(feature = "python")]
+    if resolved_any {
+        polars_utils::python_thread_pool::run_post_resolve_hooks()?;
     }
 
     Ok(())
