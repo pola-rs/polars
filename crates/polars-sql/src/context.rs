@@ -67,7 +67,7 @@ use crate::grouping_sets::{
 };
 use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
 use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
-use crate::lateral::is_series_function;
+use crate::lateral::series_call;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
@@ -7256,7 +7256,7 @@ impl SQLContext {
                 Err(err)
                     if tbl_expr.joins.is_empty()
                         && (matches!(tbl_expr.relation, TableFactor::Derived { .. })
-                            || is_series_function(&tbl_expr.relation)) =>
+                            || series_call(&tbl_expr.relation).is_some()) =>
                 {
                     Err(err)
                 },

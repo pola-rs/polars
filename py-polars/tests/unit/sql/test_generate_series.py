@@ -155,6 +155,10 @@ def test_series_table_function_in_query() -> None:
             [(1, 0), (2, 0), (2, 1)],
         ),
         (
+            "SELECT t.a, r.a FROM t, range(a) AS r(a)",
+            [(1, 0), (2, 0), (2, 1)],
+        ),
+        (
             "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, t.a) AS g(v) "
             "ON TRUE",
             [(None, None), (1, 1), (2, 1), (2, 2)],
@@ -223,6 +227,8 @@ def test_series_errors() -> None:
     df = pl.DataFrame({"a": [1]})
     with pytest.raises(SQLInterfaceError, match="takes only constant arguments"):
         pl.sql("SELECT * FROM generate_series(df.a, 3)", eager=True)
+    with pytest.raises(SQLSyntaxError, match="expects positional arguments"):
+        pl.sql("SELECT * FROM df, range(stop => df.a)", eager=True)
     with pytest.raises(SQLSyntaxError, match="expects 1 to 3 arguments"):
         pl.sql("SELECT * FROM range(1, 2, 3, 4)", eager=True)
     with pytest.raises(SQLSyntaxError, match="expects 1 to 3 arguments"):

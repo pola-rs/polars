@@ -3761,9 +3761,14 @@ def test_join_where_number_with_string_raises(condition: str) -> None:
             [],
         ),
         (
-            "SELECT a.x, d.v FROM a, LATERAL (SELECT UNNEST(range(a.x, a.x + 2)) AS v) d "
-            "ORDER BY a.x, d.v",
-            [(10, 10), (10, 11), (20, 20), (20, 21), (30, 30), (30, 31)],
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v OFFSET 1) d ORDER BY a.x",
+            [(10, 101)],
+        ),
+        (
+            "SELECT a.x, d.y, d.z FROM a, LATERAL (SELECT a.x + 1, a.x * 2) d(y, z) "
+            "ORDER BY a.x",
+            [(10, 11, 20), (20, 21, 40), (30, 31, 60)],
         ),
     ],
 )
