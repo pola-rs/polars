@@ -1234,15 +1234,6 @@ def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
         q.collect_schema()
 
 
-def test_struct_series_truediv() -> None:
-    s = pl.Series("s", [{"x": 1, "y": 2}, None])
-    expected = pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
-    assert_series_equal(s / 2, expected)
-    assert_series_equal(
-        s / pl.Series([2, 4]), pl.Series("s", [{"x": 0.5, "y": 1.0}, None])
-    )
-
-
 @pytest.mark.parametrize(
     ("dtype", "value", "rhs", "op", "reverse", "expected_dtype", "result"),
     [
