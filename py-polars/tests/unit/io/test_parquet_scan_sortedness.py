@@ -532,7 +532,8 @@ def test_gather_with_signed_indices_keeps_no_order(tmp_path: Path) -> None:
         pl.Series("i", [-1, 0, 2], dtype=pl.Int64),
     )
     for engine in ("streaming", "in-memory"):
-        out = x.gather(i).sort("x").collect(engine=engine)  # type: ignore[arg-type]
+        lf = x.gather(i).sort("x", nulls_last=True)
+        out = lf.collect(engine=engine)  # type: ignore[arg-type]
         assert out["x"].to_list() == [10, 30, 30]
 
 
@@ -545,5 +546,6 @@ def test_gather_with_descending_indices_and_nulls_keeps_no_order(
         pl.Series("i", [None, 2, 1, 0], dtype=pl.UInt32),
     )
     for engine in ("streaming", "in-memory"):
-        out = x.gather(i).sort("x").collect(engine=engine)  # type: ignore[arg-type]
-        assert out["x"].to_list() == [None, None, 1, 2]
+        lf = x.gather(i).sort("x", descending=True, nulls_last=True)
+        out = lf.collect(engine=engine)  # type: ignore[arg-type]
+        assert out["x"].to_list() == [2, 1, None, None]

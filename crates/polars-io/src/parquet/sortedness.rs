@@ -1,10 +1,9 @@
 //! The row order of a single Parquet file, from its footer alone.
 //!
 //! Two sources, in order:
-//! 1. The `polars:sortedness` entry (see [`FileSortedness`]), trusted only for a file written by a
-//!    Polars that owns it (marked in `created_by`) and whose row count the entry repeats: other
-//!    tools, and older Polars, copy the key-value metadata of a file through a read, sort and
-//!    write.
+//! 1. The `polars:sortedness` entry (see [`FileSortedness`]), trusted only for a file written by
+//!    Polars whose `created_by` and row count the entry repeats: other tools, and older Polars,
+//!    copy the key-value metadata of a file through a read, sort and write.
 //! 2. `sorting_columns` stated by every row group, together with row-group statistics that
 //!    ascend (or descend, as the sort does) across row groups. A row group's `sorting_columns`
 //!    only describe the rows of that row group.
@@ -42,18 +41,9 @@ pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
     })
 }
 
-/// Was the file written by a Polars that owns the `polars:sortedness` entry? Older Polars
-/// writers copy the entry of the user's metadata and write a `created_by` without the marker.
-fn written_by_sortedness_writer(md: &FileMetadata) -> bool {
-    md.created_by.as_deref().is_some_and(|c| {
-        c.starts_with("Polars")
-            && c.split_whitespace()
-                .any(|word| word == polars_parquet::write::SORTEDNESS_WRITER_MARKER)
-    })
-}
-
 fn from_polars_entry(md: &FileMetadata) -> Option<FileSortedness> {
-    if !written_by_sortedness_writer(md) {
+    let created_by = md.created_by.as_deref()?;
+    if !created_by.starts_with("Polars") {
         return None;
     }
     let entry = md
@@ -62,7 +52,10 @@ fn from_polars_entry(md: &FileMetadata) -> Option<FileSortedness> {
         .iter()
         .find(|kv| kv.key == polars_parquet::write::SORTEDNESS_KEY)?;
     let sortedness = FileSortedness::from_json(entry.value.as_deref()?)?;
-    (sortedness.rows == md.num_rows as u64).then_some(sortedness)
+    // The writer repeats its `created_by` in the entry: an older Polars that copied the entry
+    // into a file of its own wrote another one.
+    (sortedness.rows == md.num_rows as u64 && sortedness.created_by == created_by)
+        .then_some(sortedness)
 }
 
 /// A value of a column to compare across row groups.
