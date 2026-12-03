@@ -4,6 +4,7 @@ import io
 import json
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 import polars as pl
@@ -133,3 +134,56 @@ def test_user_entry_of_the_same_name_is_replaced() -> None:
     # Also when detection is off.
     f = written(sorted_df, metadata={"polars:sortedness": stale}, detect_sorting=False)
     assert KEY not in file_metadata(f)
+
+
+def test_nulls_at_both_ends_are_not_sorted() -> None:
+    df = pl.DataFrame({"a": [None, None, 1, 2, None, None]})
+    f = written(df, row_group_size=2)
+    assert sortedness(f) is None
+    f.seek(0)
+    out = pl.scan_parquet(f).sort("a", nulls_last=True).collect()
+    assert out["a"].to_list() == [1, 2, None, None, None, None]
+    # Values ending in a null after leading nulls.
+    f = written(pl.DataFrame({"a": [None, None, 1, 2, 3, None]}), row_group_size=2)
+    assert sortedness(f) is None
+
+
+def test_time_key_narrowed_on_export_does_not_state_later_keys() -> None:
+    df = pl.DataFrame(
+        {"t": [1, 2], "i": [2, 1]}, schema={"t": pl.Int64, "i": pl.Int64}
+    ).with_columns(pl.col("t").cast(pl.Time))
+    f = io.BytesIO()
+    schema = pa.schema([("t", pa.time64("us")), ("i", pa.int64())])
+    df.lazy().sort("t", "i").sink_parquet(f, arrow_schema=schema, detect_sorting=False)
+    f.seek(0)
+    # Both nanosecond times are written as the same microsecond time.
+    assert pl.read_parquet(f)["t"].dt.nanosecond().to_list() == [0, 0]
+    md = sortedness(f)
+    assert md is None or all(s["column"] not in ("t", "i") for s in md["sorted"])
+    f.seek(0)
+    out = pl.scan_parquet(f).sort("t", "i").collect()
+    assert out["i"].to_list() == [1, 2]
+
+
+def test_copied_arrow_schema_with_other_enum_order_is_not_trusted() -> None:
+    first = io.BytesIO()
+    pl.DataFrame(
+        {"s": ["z", "y", "x"]}, schema={"s": pl.Enum(["z", "y", "x"])}
+    ).write_parquet(first)
+    first.seek(0)
+    second = io.BytesIO()
+    pl.DataFrame({"s": ["x", "y", "z"]}).write_parquet(
+        second, metadata=pl.read_parquet_metadata(first)
+    )
+    assert sortedness(second) is None
+    second.seek(0)
+    out = pl.scan_parquet(second).sort("s", nulls_last=True).collect()
+    assert out["s"].to_list() == ["z", "y", "x"]
+
+
+def test_files_name_the_writer_owning_the_entry() -> None:
+    f = written(pl.DataFrame({"a": [1, 2, 3]}))
+    f.seek(0)
+    created_by = pq.ParquetFile(f).metadata.created_by
+    assert created_by.startswith("Polars")
+    assert created_by.endswith(" polars-sortedness/1")

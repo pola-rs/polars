@@ -63,10 +63,11 @@ impl<W: Write> FileWriter<W> {
         encryption_properties: Option<Arc<FileEncryptionProperties>>,
     ) -> PolarsResult<Self> {
         let created_by = Some(format!(
-            "{} version {} (build {})",
+            "{} version {} (build {}) {}",
             get_polars_lib_name(),
             get_polars_lib_version(),
-            get_polars_lib_build_commit()
+            get_polars_lib_build_commit(),
+            super::SORTEDNESS_WRITER_MARKER
         ));
 
         Ok(Self {

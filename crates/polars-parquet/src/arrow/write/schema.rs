@@ -64,6 +64,24 @@ fn convert_dtype(dtype: ArrowDataType) -> ArrowDataType {
     }
 }
 
+/// Whether the Arrow schema entries `supplied` and `own` (values of the `ARROW:schema` key)
+/// describe all of `columns` the same. A reader restores types from the entry, so the entry of
+/// a user's metadata can give a column other values than the file's own types. If either does not
+/// decode, `false`.
+pub fn arrow_schema_entries_agree(supplied: &str, own: &str, columns: &[String]) -> bool {
+    use crate::arrow::read::schema::get_arrow_schema_from_metadata as decode;
+    if supplied == own {
+        return true;
+    }
+    let (Ok(supplied), Ok(own)) = (decode(supplied), decode(own)) else {
+        return false;
+    };
+    columns.iter().all(|c| match (supplied.get(c), own.get(c)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    })
+}
+
 pub fn schema_to_metadata_key(schema: &ArrowSchema) -> KeyValue {
     let serialized_schema = if schema.iter_values().any(|field| field.dtype.is_nested()) {
         let schema = schema
