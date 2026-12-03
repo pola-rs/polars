@@ -1012,6 +1012,70 @@ def test_delta_plugin_mutable_table_schema_change(tmp_path: Path) -> None:
     assert_frame_equal(pl.scan_delta(table).collect(), pl.DataFrame({"b": [1]}))
 
 
+def test_delta_table_schema_json_compares_names_types_and_mapping_keys() -> None:
+    from polars.io.delta._utils import _table_schema_json_changed
+
+    def field(
+        name: str,
+        dtype: object = "long",
+        *,
+        nullable: bool = True,
+        **metadata: object,
+    ) -> dict[str, object]:
+        return {
+            "name": name,
+            "type": dtype,
+            "nullable": nullable,
+            "metadata": metadata,
+        }
+
+    def schema(*fields: dict[str, object]) -> str:
+        return json.dumps({"type": "struct", "fields": list(fields)})
+
+    class Table:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def schema(self) -> Table:
+            return self
+
+        def to_json(self) -> str:
+            return self.text
+
+    nested = {
+        "type": "array",
+        "elementType": {"type": "struct", "fields": [field("x", "integer")]},
+        "containsNull": True,
+    }
+    saved = schema(
+        field("a", **{"delta.identity.highWaterMark": 1, "delta.columnMapping.id": 1}),
+        field("n", nested),
+    )
+
+    def changed(*fields: dict[str, object]) -> bool:
+        return _table_schema_json_changed(saved, Table(schema(*fields)))  # type: ignore[arg-type]
+
+    nested_nullable = {**nested, "containsNull": False}
+    same_but = (
+        field(
+            "a",
+            nullable=False,
+            comment="c",
+            **{"delta.identity.highWaterMark": 9, "delta.columnMapping.id": 1},
+        ),
+        field("n", nested_nullable),
+    )
+    assert not changed(*same_but)
+    assert changed(
+        field("a", "integer", **{"delta.columnMapping.id": 1}), field("n", nested)
+    )
+    assert changed(field("a", **{"delta.columnMapping.id": 2}), field("n", nested))
+    assert changed(
+        field("a", **{"delta.columnMapping.id": 1}),
+        field("n", {**nested, "elementType": "long"}),
+    )
+
+
 @pytest.mark.parametrize(
     "change", ["projection", "filter_columns", "predicate", "limit"]
 )

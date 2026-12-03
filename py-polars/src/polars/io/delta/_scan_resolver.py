@@ -784,6 +784,10 @@ class DeltaScanResolver(
         if self.table_uri().startswith("lakefs://"):
             uri = "lakefs://" + uri.removeprefix("s3://")
         # A query or fragment can hold a signed URL's token: keep it out of messages.
+        # A local path may hold `?` or `#` in a directory name.
+        scheme = uri.partition("://")[0] if "://" in uri else None
+        if scheme is None or scheme == "file":
+            return uri
         cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
         if cut is not None:
             uri = f"{uri[: cut + 1]}<redacted>"
