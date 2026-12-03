@@ -4,7 +4,7 @@ use std::simd::{Select, SimdElement};
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::bitmap::bitmask::BitMask;
-use polars_arrow::types::NativeType;
+use polars_arrow::types::{NativeType, PrimitiveType};
 use polars_utils::min_max::MinMax;
 
 use super::MinMaxKernel;
@@ -23,8 +23,9 @@ fn scalar_reduce_max_propagate_nan<T: MinMax + Copy, const N: usize>(arr: &[T; N
 ///
 /// With a single running state every step waits for the previous one, so the loop is bound by
 /// the latency of `f` (for floats that includes the NaN handling) rather than its throughput.
-/// Four independent states let consecutive steps overlap.
-fn fold_chunks<const N: usize, T, S, F, L>(
+/// Four independent states let consecutive steps overlap. 8- to 32-bit integer min/max is a single
+/// instruction that already keeps up, so those types keep one state.
+fn fold_chunks<const N: usize, T: NativeType, S, F, L>(
     chunks: &[[T; N]],
     mut state: S,
     f: &mut F,
@@ -35,7 +36,18 @@ where
     F: FnMut(S, S) -> S,
     L: FnMut(usize, &[T; N]) -> S,
 {
-    let (quads, rest) = chunks.as_chunks::<4>();
+    let split = matches!(
+        T::PRIMITIVE,
+        PrimitiveType::Int64
+            | PrimitiveType::UInt64
+            | PrimitiveType::Float32
+            | PrimitiveType::Float64
+    );
+    let (quads, rest) = if split {
+        chunks.as_chunks::<4>()
+    } else {
+        (&[][..], chunks)
+    };
     if !quads.is_empty() {
         let mut acc = [state; 4];
         for (i, quad) in quads.iter().enumerate() {

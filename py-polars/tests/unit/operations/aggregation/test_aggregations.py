@@ -1479,8 +1479,9 @@ def test_int16_max_12904(dtype: PolarsDataType) -> None:
 
 @pytest.mark.parametrize("dtype", [pl.Int8, pl.Int64, pl.Float32, pl.Float64])
 def test_min_max_every_length_31326(dtype: PolarsDataType) -> None:
-    # The SIMD min/max kernels read groups of four chunks, then single chunks, then a
-    # padded remainder. Every length below 300 reaches all three for every lane count.
+    # The SIMD min/max kernels read groups of four chunks (floats and 64-bit integers
+    # only), then single chunks, then a padded remainder. Int8 covers the types without
+    # groups. Every length below 300 reaches each step for every lane count.
     rng = np.random.default_rng(0)
     for n in range(300):
         values = rng.integers(-100, 100, n)
