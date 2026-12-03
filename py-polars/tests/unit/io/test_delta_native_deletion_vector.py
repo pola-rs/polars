@@ -294,6 +294,24 @@ def test_native_descriptor_uses_raw_cloud_key(
     )
 
 
+def test_native_signed_http_descriptor_keeps_query() -> None:
+    root = "https://host/table/"
+    url = "https://host/table/dv%20x.bin?sig=a%26b%3Dc&x=1"
+    add_actions = actions(
+        {
+            "storageType": "p",
+            "pathOrInlineDv": url,
+            "offset": 1,
+            "sizeInBytes": 44,
+            "cardinality": 6,
+        }
+    )
+    assert _native_deletion_vectors(add_actions, [root + "a%20b.parquet"], root) == (
+        "delta-deletion-vector-native",
+        {0: (url, 1, 44, 6)},
+    )
+
+
 def _scan_dv(
     tmp_path: Path, dv_file: bytes, offset: int, size: int, n: int = 3
 ) -> pl.LazyFrame:
