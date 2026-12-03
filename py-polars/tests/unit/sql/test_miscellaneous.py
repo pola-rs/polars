@@ -980,6 +980,13 @@ def test_cte_materialized_hint() -> None:
         """
     )
     assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql(
+        """
+        WITH x AS MATERIALIZED (SELECT a FROM self)
+        SELECT x.a FROM x, self AS materialized(a) WHERE x.a = materialized.a
+        """
+    )
+    assert_frame_equal(res, df, check_row_order=False)
     # Only a CTE takes the hint.
     with pytest.raises(SQLInterfaceError, match="MATERIALIZED"):
         pl.SQLContext().execute("CREATE TABLE t AS MATERIALIZED (SELECT 1 AS a)")

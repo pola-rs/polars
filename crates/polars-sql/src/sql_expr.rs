@@ -166,8 +166,8 @@ fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
         .collect();
     let token = |w: usize| &tokens[words[w]].token;
-    // Whether the `AS` at word `w` follows `<name> [(<columns>)]` after `WITH`, `RECURSIVE` or a
-    // comma.
+    // Whether the `AS` at word `w` follows `<name> [(<columns>)]` after `WITH`, `RECURSIVE` or the
+    // comma after another CTE.
     let in_cte_definition = |w: usize| {
         let mut name = w.checked_sub(1)?;
         if *token(name) == Token::RParen {
@@ -185,12 +185,28 @@ fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
             }
             name = name.checked_sub(1)?;
         }
-        let before = token(name.checked_sub(1)?);
+        let before = name.checked_sub(1)?;
+        let after_cte = || before > 0 && *token(before - 1) == Token::RParen;
         Some(
             matches!(token(name), Token::Word(_))
-                && (*before == Token::Comma
-                    || is_keyword(before, &[Keyword::WITH, Keyword::RECURSIVE])),
+                && ((*token(before) == Token::Comma && after_cte())
+                    || is_keyword(token(before), &[Keyword::WITH, Keyword::RECURSIVE])),
         )
+    };
+    // Whether a query starts at word `w`.
+    let starts_query = |w: usize| {
+        words.get(w).is_some_and(|_| {
+            *token(w) == Token::LParen
+                || is_keyword(
+                    token(w),
+                    &[
+                        Keyword::SELECT,
+                        Keyword::WITH,
+                        Keyword::VALUES,
+                        Keyword::FROM,
+                    ],
+                )
+        })
     };
     let mut hints = vec![];
     for w in 0..words.len() {
@@ -198,6 +214,7 @@ fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
             || words
                 .get(w + 1)
                 .is_none_or(|_| *token(w + 1) != Token::LParen)
+            || !starts_query(w + 2)
         {
             continue;
         }
