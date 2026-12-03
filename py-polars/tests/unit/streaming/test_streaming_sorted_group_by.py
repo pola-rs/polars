@@ -810,8 +810,8 @@ def _long_group_frame(lengths: Sequence[int]) -> pl.DataFrame:
     )
 
 
-# Groups that are far longer than the rows the node waits for (8 morsels of 50 rows) and span
-# many morsels: first, in the middle, last, and the only one.
+# Groups that are far longer than the rows the node waits for (8 morsels of 50 rows)
+# and span many morsels: first, in the middle, last, and the only one.
 LONG_GROUPS = [
     [6000, 3, 4000, 1, 7000],
     [3, 9000, 2],
@@ -847,8 +847,8 @@ def test_sorted_group_by_long_groups(
 
 
 def test_sorted_group_by_item_over_batches(plmonkeypatch: PlMonkeyPatch) -> None:
-    # A worker reuses its reductions for the next unit of groups: counts of the first must
-    # not remain.
+    # A worker reuses its reductions for the next unit of groups: counts of the first
+    # must not remain.
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "2")
     plmonkeypatch.setenv("POLARS_MAX_THREADS", "1")
     n = 200
