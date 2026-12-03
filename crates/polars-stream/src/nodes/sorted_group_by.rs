@@ -1,12 +1,15 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
+use polars_async::primitives::distributor_channel::distributor_channel;
+use polars_async::primitives::oneshot_channel;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, GroupsType, IntoColumn};
 use polars_core::schema::Schema;
 use polars_core::series::Series;
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_expr::EvictIdx;
 use polars_expr::reduce::{GroupRun, GroupedReduction};
 use polars_expr::state::ExecutionState;
@@ -41,9 +44,34 @@ pub enum SortedAggs {
     Reduce(Arc<Vec<SortedReduction>>),
 }
 
-/// The reductions of the rows of an open group, whose first rows have been reduced and dropped.
-/// One group each.
-type Carry = Vec<Box<dyn GroupedReduction>>;
+/// The reductions of some rows of one group: one group each.
+type State = Vec<Box<dyn GroupedReduction>>;
+type PartialRx = oneshot_channel::Receiver<PolarsResult<State>>;
+
+/// The reductions of the rows of an open group, whose first rows have been reduced and dropped:
+/// the states of the first rows, combined, and the states that tasks are still computing, in
+/// order.
+#[derive(Default)]
+struct Carry {
+    done: Option<State>,
+    pending: VecDeque<PartialRx>,
+}
+
+fn lost_partial() -> PolarsError {
+    polars_err!(ComputeError: "the reduction of a group was lost")
+}
+
+impl Carry {
+    /// The states in the order of their rows.
+    async fn resolve(self) -> PolarsResult<Vec<State>> {
+        let mut states = Vec::new();
+        states.extend(self.done);
+        for rx in self.pending {
+            states.push(rx.recv().await.map_err(|_| lost_partial())??);
+        }
+        Ok(states)
+    }
+}
 
 /// The state a task reuses over morsels.
 struct Local {
@@ -344,39 +372,31 @@ fn update_by_chunks(
     Ok(())
 }
 
-/// Reduces all rows of `buf_df`, which are one run of equal keys, but the last into `carry` if
-/// `keep`, and drops them.
-fn absorb_rows(
-    keep: bool,
-    reductions: &[SortedReduction],
-    carry: &mut Option<Carry>,
-    scratch: &mut Scratch,
-    buf_df: &mut DataFrame,
-) -> PolarsResult<()> {
-    let height = buf_df.height();
-    if !keep {
-        *buf_df = buf_df.slice((height as i64 - 1, 1));
-        return Ok(());
+/// Reduces the rows of one run of equal keys into one group.
+fn reduce_run(reductions: &[SortedReduction], rows: &DataFrame) -> PolarsResult<State> {
+    let mut scratch = Scratch::default();
+    scratch.group_idxs.resize(rows.height(), 0);
+    let mut state = State::new();
+    for spec in reductions {
+        let mut reduction = spec.reduction.new_empty();
+        reduction.resize(1);
+        update_reduction(&mut reduction, &spec.cols, rows, &[0], false, &mut scratch)?;
+        state.push(reduction);
     }
-    let head = buf_df.slice((0i64, height - 1));
-    let carry = carry.get_or_insert_with(|| {
-        reductions
-            .iter()
-            .map(|r| {
-                let mut r = r.reduction.new_empty();
-                r.resize(1);
-                r
-            })
-            .collect()
-    });
-    scratch.full_runs_ready = false;
-    scratch.group_idxs.clear();
-    scratch.group_idxs.resize(height - 1, 0);
-    for (spec, reduction) in reductions.iter().zip(carry.iter_mut()) {
-        update_reduction(reduction, &spec.cols, &head, &[0], false, scratch)?;
+    Ok(state)
+}
+
+/// Combines `other`, the reductions of later rows, into `done`.
+fn merge_state(done: &mut Option<State>, other: State) -> PolarsResult<()> {
+    match done {
+        None => *done = Some(other),
+        Some(done) => {
+            for (a, b) in done.iter_mut().zip(other) {
+                // SAFETY: both have a group 0.
+                unsafe { a.combine_subset(b.as_ref(), &[0], &[0])? };
+            }
+        },
     }
-    drop(head);
-    *buf_df = buf_df.slice((height as i64 - 1, 1));
     Ok(())
 }
 
@@ -485,7 +505,7 @@ impl SortedGroupBy {
         local: &mut Local,
         df: DataFrame,
         windows_slice: Option<Slice>,
-        carry: Option<&Carry>,
+        carry: Option<Carry>,
     ) -> PolarsResult<DataFrame> {
         let idxs = &mut local.idxs;
         let column = df.column(key).unwrap();
@@ -558,6 +578,12 @@ impl SortedGroupBy {
                 let column = df.column(key).unwrap();
                 columns.push(take_ascending(column, group_starts));
 
+                // The open group at the start of the unit continues the carried states.
+                let seeds = match carry {
+                    Some(carry) if windows_offset == 0 && num_groups > 0 => carry.resolve().await?,
+                    _ => Vec::new(),
+                };
+
                 for (i, (spec, reduction)) in reductions
                     .iter()
                     .zip(local.reductions.iter_mut())
@@ -565,12 +591,9 @@ impl SortedGroupBy {
                 {
                     reduction.resize(num_groups as IdxSize);
                     if num_groups > 0 {
-                        // The open group at the start of the unit continues the carried state.
-                        if let Some(carry) = carry
-                            && windows_offset == 0
-                        {
+                        for seed in &seeds {
                             // SAFETY: both have a group 0.
-                            unsafe { reduction.combine_subset(carry[i].as_ref(), &[0], &[0])? };
+                            unsafe { reduction.combine_subset(seed[i].as_ref(), &[0], &[0])? };
                         }
                         update_reduction(
                             reduction,
@@ -650,7 +673,7 @@ impl ComputeNode for SortedGroupBy {
                     &mut Local::new(&self.aggs),
                     std::mem::take(&mut self.buf_df),
                     self.slice,
-                    self.carry.as_ref(),
+                    self.carry.take(),
                 )
                 .await?;
 
@@ -670,6 +693,7 @@ impl ComputeNode for SortedGroupBy {
         let mut recv = recv.serial();
         let send = send_ports[0].take().unwrap().parallel();
 
+        let num_workers = send.len();
         let (mut distributor, rxs) = morsel_distributor::<(Option<Slice>, Option<Carry>)>(
             send.len(),
             *DEFAULT_DISTRIBUTOR_BUFFER_SIZE,
@@ -696,7 +720,7 @@ impl ComputeNode for SortedGroupBy {
                                 &mut local,
                                 df,
                                 windows_slice,
-                                carry.as_ref(),
+                                carry,
                             )
                             .await
                         })
@@ -717,7 +741,24 @@ impl ComputeNode for SortedGroupBy {
         //
         // This finds boundaries to distribute to worker threads over.
         let min_unit_rows = MIN_UNIT_MORSELS * get_ideal_morsel_size();
-        let mut scratch = Scratch::default();
+        let max_pending = num_workers.max(2);
+
+        // Tasks that reduce the first rows of the groups that are longer than a unit of work.
+        let (mut partial_tx, partial_rxs) = distributor_channel::<(
+            DataFrame,
+            oneshot_channel::Sender<PolarsResult<State>>,
+        )>(num_workers, 1);
+        if let SortedAggs::Reduce(reductions) = &self.aggs {
+            join_handles.extend(partial_rxs.into_iter().map(|mut rx| {
+                let reductions = reductions.clone();
+                scope.spawn_task(TaskPriority::High, async move {
+                    while let Ok((rows, tx)) = rx.recv().await {
+                        _ = tx.send(reduce_run(&reductions, &rows));
+                    }
+                    Ok(())
+                })
+            }));
+        }
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
             while let Ok(morsel) = recv.recv().await
                 && self.slice.is_none_or(|s| !s.is_empty())
@@ -744,13 +785,23 @@ impl ComputeNode for SortedGroupBy {
                     {
                         // The group is dropped if the slice starts after it.
                         let keep = self.slice.is_none_or(|s| !s.resolve(1).is_empty());
-                        absorb_rows(
-                            keep,
-                            reductions,
-                            &mut self.carry,
-                            &mut scratch,
-                            &mut self.buf_df,
-                        )?;
+                        let height = self.buf_df.height();
+                        if keep {
+                            let rows = self.buf_df.slice((0i64, height - 1));
+                            let carry = self.carry.get_or_insert_with(Carry::default);
+                            let (tx, rx) = oneshot_channel::channel();
+                            if partial_tx.send((rows, tx)).await.is_err() {
+                                return Err(lost_partial());
+                            }
+                            carry.pending.push_back(rx);
+                            // Don't run ahead of the tasks that reduce the rows.
+                            while carry.pending.len() > max_pending {
+                                let rx = carry.pending.pop_front().unwrap();
+                                let state = rx.recv().await.map_err(|_| lost_partial())??;
+                                merge_state(&mut carry.done, state)?;
+                            }
+                        }
+                        self.buf_df = self.buf_df.slice((height as i64 - 1, 1));
                     }
                     continue;
                 }
