@@ -430,9 +430,7 @@ def test_delta_plugin_int96_timestamp_in_map(
                 }
             )
         )
-    assert pl.scan_delta(path).collect()["m"].to_list() == [
-        [{"key": "k", "value": expected_value}]
-    ]
+    assert pl.scan_delta(path).collect()["m"].to_list() == [{"k": expected_value}]
 
 
 @pytest.mark.parametrize("nested", [False, True])
