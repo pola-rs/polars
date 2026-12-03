@@ -34,11 +34,14 @@ use sqlparser::ast::{
     TableFunctionArgs, TableWithJoins, Value as SQLValue, ValueWithSpan, Visitor, VisitorMut,
 };
 
+use crate::catalog::CatalogSpellings;
 use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
-use crate::subquery::{literal_count, literal_row_range, row_indexed_once, strip_nested};
+use crate::subquery::{
+    declared_anywhere, literal_count, literal_row_range, row_indexed_once, strip_nested,
+};
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
 use crate::subquery_pull_up::{has_aggregate, select_values};
@@ -81,30 +84,45 @@ impl Inner<'_> {
 /// The columns the derived table reads outside its own relations, or `Break` if it reads the
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
-/// `unnest` is kept.
+/// `unnest` is kept. A nested query reads an outer column by a qualified name of a relation
+/// it doesn't declare itself; `nested` holds the relations of each nested query.
 struct OuterColumns<'a, 'b> {
     ctx: &'a SQLContext,
     inner: &'a Inner<'b>,
     unnest: Option<&'a SQLExpr>,
     query_depth: usize,
+    nested: Vec<Vec<RelationName>>,
     found: Vec<SQLExpr>,
 }
 
 impl Visitor for OuterColumns<'_, '_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.query_depth += 1;
+        if self.query_depth > 1 {
+            self.nested
+                .push(declared_anywhere(query, self.ctx.catalog_spellings()));
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        if self.query_depth > 1 {
+            self.nested.pop();
+        }
         self.query_depth -= 1;
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
         if self.query_depth > 1 {
+            if reads_outer_from_nested(expr, &self.nested)
+                && !self.inner.binds(expr)
+                && !self.found.contains(expr)
+            {
+                self.found.push(expr.clone());
+            }
             return ControlFlow::Continue(());
         }
         match expr {
@@ -146,27 +164,43 @@ impl Visitor for OuterColumns<'_, '_> {
     }
 }
 
-/// Replaces the outer columns of the derived table by the columns of the domain table.
+/// Whether `expr`, in a nested query, is a qualified name of a relation that none of the
+/// nested queries around it declares.
+fn reads_outer_from_nested(expr: &SQLExpr, nested: &[Vec<RelationName>]) -> bool {
+    matches!(expr, SQLExpr::CompoundIdentifier(parts)
+        if nested.iter().all(|names| match_qualifier(parts, names.iter()).is_none()))
+}
+
+/// Replaces the outer columns of the derived table by the columns of the domain table, as
+/// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
     columns: &'a [(SQLExpr, SQLExpr)],
+    spellings: &'a CatalogSpellings,
     query_depth: usize,
+    nested: Vec<Vec<RelationName>>,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.query_depth += 1;
+        if self.query_depth > 1 {
+            self.nested.push(declared_anywhere(query, self.spellings));
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        if self.query_depth > 1 {
+            self.nested.pop();
+        }
         self.query_depth -= 1;
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        if self.query_depth == 1
+        if (self.query_depth == 1 || reads_outer_from_nested(expr, &self.nested))
             && let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr)
         {
             *expr = column.clone();
@@ -695,6 +729,7 @@ impl SQLContext {
             inner: &inner,
             unnest,
             query_depth: 0,
+            nested: Vec::new(),
             found: Vec::new(),
         };
         if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break() {
@@ -803,7 +838,9 @@ impl SQLContext {
             &mut query,
             &mut ReadDomain {
                 columns: &columns,
+                spellings: self.catalog_spellings(),
                 query_depth: 0,
+                nested: Vec::new(),
             },
         );
         let domain = if empty_group {

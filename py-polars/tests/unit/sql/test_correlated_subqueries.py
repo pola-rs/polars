@@ -2960,3 +2960,81 @@ def test_scalar_subquery_derived_table_reads_outer_unsupported(query: str) -> No
     )
     with pytest.raises(pl.exceptions.SQLInterfaceError, match="named 'o'"):
         ctx.execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            """
+            SELECT a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a = o.a)
+                ) AS s
+            ) AS n FROM t AS o
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a <= o.a)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # The `o` of the nested query is its own relation.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS o WHERE o.a = m.a)
+            ) AS x
+            """,
+            [(1, 3), (2, 3), (3, 3)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM u WHERE u.k = m.a AND EXISTS (
+                        SELECT 1 FROM t AS z WHERE z.a = u.k AND z.a <= o.a
+                    )
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 2)],
+        ),
+        (
+            """
+            SELECT o.a, x.v FROM t AS o, LATERAL (
+                SELECT m.a AS v FROM t AS m
+                WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.x > o.a + 4)
+            ) AS x
+            """,
+            [(1, 3), (2, 1), (2, 3), (3, 1), (3, 2), (3, 3)],
+        ),
+        (
+            "SELECT a, (SELECT MAX(s.a) FROM (SELECT * FROM t AS m WHERE m.a < o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, None), (2, 1), (3, 2)],
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM (SELECT x FROM u WHERE u.k = o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, 2), (2, 1), (3, 0)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_exists_in_derived_table_reads_outer(
+    query: str, expected: list[tuple[int, int | None]], engine: EngineType
+) -> None:
+    ctx = pl.SQLContext(
+        t=pl.DataFrame({"a": [1, 2, 3]}),
+        u=pl.DataFrame({"k": [1, 1, 2, None], "x": [5, 6, 7, 8]}),
+    )
+    res = ctx.execute(query).collect(engine=engine)
+    assert sorted(res.rows(), key=str) == expected

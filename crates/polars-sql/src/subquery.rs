@@ -3574,7 +3574,7 @@ pub(crate) fn visit_foreign_qualifiers(
 }
 
 /// The relations declared anywhere in `query`, its subqueries included.
-fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
+pub(crate) fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
     struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
 
     impl Visitor for Declared<'_> {
