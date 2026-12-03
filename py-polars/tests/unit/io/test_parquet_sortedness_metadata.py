@@ -27,6 +27,8 @@ def sortedness(f: io.BytesIO) -> dict[str, Any] | None:
     # The number of rows of the file, for a reader to check the entry against it.
     f.seek(0)
     assert entry.pop("rows") == pq.ParquetFile(f).metadata.num_rows
+    # And the `created_by` of the writer of the file.
+    assert entry.pop("created_by") == pq.ParquetFile(f).metadata.created_by
     return entry  # type: ignore[no-any-return]
 
 
@@ -181,9 +183,11 @@ def test_copied_arrow_schema_with_other_enum_order_is_not_trusted() -> None:
     assert out["s"].to_list() == ["z", "y", "x"]
 
 
-def test_files_name_the_writer_owning_the_entry() -> None:
+def test_entry_repeats_the_created_by_of_the_file() -> None:
     f = written(pl.DataFrame({"a": [1, 2, 3]}))
     f.seek(0)
     created_by = pq.ParquetFile(f).metadata.created_by
+    # The string is as parquet-java parses it (`app version x (build y)`).
     assert created_by.startswith("Polars")
-    assert created_by.endswith(" polars-sortedness/1")
+    assert created_by.endswith(")")
+    assert json.loads(file_metadata(f)[KEY])["created_by"] == created_by

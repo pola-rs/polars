@@ -11,7 +11,7 @@ use polars_parquet::read::{ParquetError, fallible_streaming_iterator};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Compressor, DynIter, DynStreamingIterator, Encoding,
     FallibleStreamingIterator, FileSortedness, FileWriter, Page, ParquetType, RowGroupIterColumns,
-    SORTEDNESS_KEY, SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
+    SchemaDescriptor, SortingKey, SortingState, WriteOptions, array_to_columns,
     arrow_schema_entries_agree, schema_to_metadata_key,
 };
 use rayon::prelude::*;
@@ -253,6 +253,7 @@ impl<W: Write> BatchedWriter<W> {
             .as_ref()
             .map(|state| FileSortedness {
                 rows: writer.num_rows(),
+                created_by: writer.created_by().to_string(),
                 ..state.file_sortedness()
             })
             .filter(|f| {
@@ -272,17 +273,8 @@ impl<W: Write> BatchedWriter<W> {
                 }
             })
             .and_then(|f| f.to_key_value());
-        let mut key_value_metadata = key_value_metadata;
-        if let Some(out) = key_value_metadata.as_mut() {
-            out.retain(|kv| kv.key != SORTEDNESS_KEY);
-        }
-        if let Some(kv) = sortedness {
-            key_value_metadata
-                .get_or_insert_with(|| vec![schema_to_metadata_key(writer.schema())])
-                .push(kv);
-        }
-
-        let size = writer.end(key_value_metadata)?;
+        // `end` drops an entry of the name in the user's metadata.
+        let size = writer.end_with_sortedness(key_value_metadata, sortedness)?;
         Ok(size)
     }
 }
