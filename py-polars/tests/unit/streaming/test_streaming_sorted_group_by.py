@@ -781,3 +781,43 @@ def test_sorted_group_by_counts_are_evaluated_on_groups(
     )
     assert "reductions" not in sorted_node_label(q)
     assert_frame_equal(collect_streaming(q), q.collect(engine="in-memory"))
+
+
+PAD = 20_000  # Rows of a last group, so that the first rows are not cut into tiny morsels.
+
+
+def sorted_agg(df: pl.DataFrame, *aggs: pl.Expr) -> pl.DataFrame:
+    q = df.lazy().set_sorted("k").group_by("k", maintain_order=True).agg(*aggs)
+    assert "reductions" in sorted_node_label(q)
+    return collect_streaming(q)
+
+
+def test_sorted_group_by_float32_sum_blocked() -> None:
+    v = [2.0**24, 1.0, -(2.0**24)] + [0.0] * 125 + [5.0] * PAD
+    df = pl.DataFrame({"k": [0] * 128 + [1] * PAD, "v": pl.Series(v, dtype=pl.Float32)})
+    assert sorted_agg(df, pl.col("v").sum())["v"].to_list() == [1.0, 5.0 * PAD]
+
+
+def test_sorted_group_by_float16_sum() -> None:
+    v = [1.0] * 4096 + [65504.0, 65504.0, -65504.0]
+    df = pl.DataFrame(
+        {"k": [0] * 4096 + [1] * 3, "v": pl.Series(v, dtype=pl.Float16)}
+    )
+    out = sorted_agg(df, pl.col("v").sum())
+    assert out["v"].dtype == pl.Float16
+    assert out["v"].to_list() == [4096.0, 65504.0]
+
+
+def test_sorted_group_by_decimal_sum_partial_sum_is_not_overflow() -> None:
+    a = 2**126
+    vals = [Decimal(-a), Decimal(1 - a), Decimal(a)] + [Decimal(0)] * PAD
+    df = pl.DataFrame(
+        {
+            "k": [0, 0, 0] + [1] * PAD,
+            "v": pl.Series(vals, dtype=pl.Decimal(38, 0)),
+        }
+    )
+    assert sorted_agg(df, pl.col("v").sum())["v"].to_list() == [
+        Decimal(1 - a),
+        Decimal(0),
+    ]

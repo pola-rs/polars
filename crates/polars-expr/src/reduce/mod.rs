@@ -395,6 +395,19 @@ pub(crate) unsafe fn float_sum_range<T: NativeType + FloatSum<f64>>(
     start: usize,
     len: usize,
 ) -> (f64, usize) {
+    unsafe { float_sum_range_as::<T, f64>(arr, start, len) }
+}
+
+/// [`float_sum_range`] with the sum in the float type `F`.
+///
+/// # Safety
+/// The rows are in bounds.
+#[inline(always)]
+pub(crate) unsafe fn float_sum_range_as<T: NativeType + FloatSum<F>, F>(
+    arr: &PrimitiveArray<T>,
+    start: usize,
+    len: usize,
+) -> (F, usize) {
     unsafe {
         let values = arr.values().get_unchecked(start..start + len);
         match arr.validity().filter(|_| arr.has_nulls()) {
