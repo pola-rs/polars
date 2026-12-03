@@ -10,6 +10,7 @@ thread, after resolution returned or failed.
 
 from __future__ import annotations
 
+import sys
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -45,12 +46,26 @@ def issue_deferrable_warning(message: str, category: type[Warning]) -> None:
 
 
 def flush_deferred_warnings() -> None:
-    """Issue the queued warnings on this thread."""
-    if not _pending:
+    """
+    Issue the queued warnings on this thread.
+
+    Does nothing inside `defer_warnings`: a resolver that collects a schema on its
+    worker must not warn there. Every queued warning is issued. A warning turned into
+    an exception is raised after the last one, unless an exception is already in
+    flight, which it must not replace.
+    """
+    if not _pending or getattr(_state, "depth", 0) > 0:
         return
     with _lock:
         queued = _pending[:]
         _pending.clear()
+    in_flight = sys.exc_info()[1] is not None
+    first: Exception | None = None
     # Not under the lock: a hook may collect again.
     for message, category in queued:
-        issue_warning(message, category)
+        try:
+            issue_warning(message, category)
+        except Exception as e:
+            first = first or e
+    if first is not None and not in_flight:
+        raise first
