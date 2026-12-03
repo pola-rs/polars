@@ -1165,6 +1165,27 @@ mod test {
         }
     }
 
+    #[cfg(feature = "dtype-decimal")]
+    #[test]
+    fn integer_key_casts_to_a_wide_enough_decimal() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i32, 2]);
+        let values = i64_values(&[Some(1), Some(2)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Int32, DataType::Int64), storage)
+                .unwrap();
+        let to = |p| map_dtype(DataType::Decimal(p, 0), DataType::Int64);
+        let out = map
+            .cast_with_options(&to(12), CastOptions::NonStrict)
+            .unwrap();
+        assert_eq!(out.dtype(), &to(12));
+        let err = map
+            .cast_with_options(&to(9), CastOptions::NonStrict)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("cannot cast Map key"), "{err}");
+    }
+
     #[test]
     fn lossless_map_key_widenings() {
         use DataType::*;
@@ -1175,6 +1196,10 @@ mod test {
             (UInt16, UInt32),
             (Float32, Float64),
             (Int32, Float64),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(12, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(12, 2)),
         ] {
             assert!(from.is_lossless_map_key_widening(&to), "{from} -> {to}");
         }
@@ -1188,6 +1213,10 @@ mod test {
             (UInt16, Float64),
             (Float64, Int64),
             (String, Binary),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(9, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(10, 1)),
         ] {
             assert!(!from.is_lossless_map_key_widening(&to), "{from} -> {to}");
         }
