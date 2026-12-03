@@ -18,7 +18,7 @@ use crate::hash_shuffle::batches::{
     BuildPartition, build_from_batches, make_batches, make_ordered_batches,
 };
 use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
-use crate::hash_shuffle::split::{NullRows, rows_or_all, unhashed_validity};
+use crate::hash_shuffle::split::{NullRows, rows_or_all};
 use crate::hash_shuffle::store::StoredPartition;
 use crate::hash_shuffle::writer::PartitionedWriter;
 use crate::nodes::compute_node_prelude::*;
@@ -174,11 +174,7 @@ impl BuildState {
                 keys: hash_keys,
                 mask: None,
             };
-            local.stats.rows += frame.keys.len() as u64;
-            local.stats.null_rows +=
-                unhashed_validity(&frame.keys).map_or(0, |v| v.unset_bits()) as u64;
-            local.stats.bytes += frame.estimated_size() as u64;
-            local.stats.key_bytes += frame.keys.estimated_size() as u64;
+            local.stats.add_frame(&frame);
             let frame = SpillFrameWithKeys::new(frame, spill_ctx).await;
             local.frames.push((morsel.seq(), frame));
         }
