@@ -353,6 +353,57 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
     return any(equality_delete_count(task) > 0 for task in plan_files(scan))
 
 
+def refuse_double_partition_values(
+    scan: pyiceberg.table.TableScan,
+    scan_schema: pyiceberg.schema.Schema,
+    columns: Sequence[str],
+) -> None:
+    """
+    Refuse equality deletes when filters or statistics use a double identity partition.
+
+    PyIceberg before 0.13 reads double partition values as float32: PyIceberg's pruning
+    and Polars' file skipping compare these values.
+    """
+    import pyiceberg
+    from pyiceberg.table import DataScan
+    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.types import DoubleType
+
+    from polars._utils.various import parse_version
+
+    catalog = getattr(scan, "catalog", None)
+    if (
+        parse_version(pyiceberg.__version__) >= (0, 13)
+        or not isinstance(scan, DataScan)
+        or (catalog is not None and catalog.supports_server_side_planning())
+    ):
+        return
+    top_level = {f.name for f in scan_schema.fields}
+    selected = [c for c in columns if c in top_level]
+    if not selected:
+        return
+    field_ids = scan_schema.select(*selected).field_ids
+    column = next(
+        (
+            scan_schema.find_column_name(f.source_id)
+            for spec in scan.table_metadata.partition_specs
+            for f in spec.fields
+            if isinstance(f.transform, IdentityTransform)
+            and f.source_id in field_ids
+            and isinstance(scan_schema.find_field(f.source_id).field_type, DoubleType)
+        ),
+        None,
+    )
+    if column is not None and has_equality_deletes(
+        scan.table_metadata, scan.io, scan.snapshot_id
+    ):
+        msg = (
+            "iceberg: equality deletes need pyiceberg >= 0.13 when a filter or "
+            f"statistics use the double identity partition column '{column}'"
+        )
+        raise NotImplementedError(msg)
+
+
 def key_fields(
     table: pyiceberg.table.Table,
     scan_schema: pyiceberg.schema.Schema,

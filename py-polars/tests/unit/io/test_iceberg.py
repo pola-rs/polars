@@ -12526,6 +12526,40 @@ def test_scan_iceberg_equality_deletes_float_partitions(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_double_partition_filter(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
+        ),
+    )
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": [1, 2], "p": [0.1, 0.1]}))
+    # Spec 0 is unpartitioned: a global delete. PyIceberg's planning prunes it by
+    # its `p` statistics.
+    deletes = pa.table({"k": [1], "p": pa.array([None], pa.float64())})
+    tbl = _add_equality_deletes(tbl, deletes, [1], spec_id=0, stats=True)
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2, 0.1)]
+    native = pl.scan_iceberg(tbl).filter(pl.col("p") == 0.1)
+    reader = pl.scan_iceberg(tbl, reader_override="pyiceberg").filter(
+        pl.col("p") == 0.1
+    )
+    if parse_version(pyiceberg.__version__) < (0, 13):
+        # PyIceberg reads the double partition value 0.1 as float32.
+        for q in (native, reader):
+            with pytest.raises(NotImplementedError, match=r"pyiceberg >= 0\.13"):
+                q.collect()
+    else:
+        assert native.collect().rows() == [(2, 0.1)]
+        with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
+            reader.collect()
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("predicate", "expect"),
     [

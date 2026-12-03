@@ -21,7 +21,11 @@ from polars.io.iceberg._cache import (
     load_static_table,
 )
 from polars.io.iceberg._catalog_resolver import catalog_from
-from polars.io.iceberg._planning import group_equality_deletes, plan_files
+from polars.io.iceberg._planning import (
+    group_equality_deletes,
+    plan_files,
+    refuse_double_partition_values,
+)
 from polars.io.iceberg._planning import key_fields as equality_key_fields
 from polars.io.iceberg._plugin import (
     _data_location,
@@ -740,6 +744,18 @@ class IcebergScanResolver:
         record_counts_known = True
         total_position_delete_files = 0
         total_deletion_vectors = 0
+
+        if self.use_metadata_statistics:
+            refuse_double_partition_values(
+                _new_pyiceberg_scan(
+                    tbl,
+                    snapshot_id=snapshot_id,
+                    from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
+                    to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
+                ),
+                iceberg_schema,
+                [*(filter_columns or []), *(statistics_columns or [])],
+            )
 
         if reader_override != "pyiceberg" and not fallback_reason:
             from pyiceberg.manifest import DataFileContent, FileFormat
