@@ -183,13 +183,10 @@ fn mapped_int96_options(
     keys: MappedKeys,
 ) -> SchemaInferenceOptions {
     let mut column = column;
-    loop {
-        match &column.type_ {
-            IcebergColumnType::List(inner) | IcebergColumnType::FixedSizeList(inner, _) => {
-                column = inner
-            },
-            _ => break,
-        }
+    while let IcebergColumnType::List(inner) | IcebergColumnType::FixedSizeList(inner, _) =
+        &column.type_
+    {
+        column = inner;
     }
 
     let mut options = SchemaInferenceOptions {
