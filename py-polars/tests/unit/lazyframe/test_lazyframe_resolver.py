@@ -1090,3 +1090,39 @@ def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None
     assert out["v"].to_list() == [3, 3, 4]
     calls = resolver.resolve_lazyframe.call_args_list
     assert None in [c.kwargs["projection"] for c in calls]
+
+
+def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert() -> (
+    None
+):
+    class VersionedResolver(LazyFrameResolver):
+        def __init__(self) -> None:
+            self.version = 1
+            self.nested = False
+            self.lf: pl.LazyFrame | None = None
+
+        def schema(self) -> SchemaDict:
+            return {"a": pl.Int64}
+
+        def resolve_lazyframe(
+            self, *, existing_resolved_version_key: str | None, **kwargs: Any
+        ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+            key = str(self.version)
+            if existing_resolved_version_key == key:
+                if not self.nested:
+                    # Another collection finds a newer version meanwhile.
+                    self.nested = True
+                    self.version = 2
+                    assert self.lf is not None
+                    self.lf.collect()
+                return None, ResolvedLazyFrameProps(version_key=key)
+            return pl.LazyFrame({"a": [self.version]}), ResolvedLazyFrameProps(
+                version_key=key
+            )
+
+    resolver = VersionedResolver()
+    resolver.lf = lf = resolver.lazy()
+    assert lf.collect().item() == 1
+    # Unchanged version: this collection keeps the plan it was told to reuse.
+    assert lf.collect().item() == 1
+    assert lf.collect().item() == 2

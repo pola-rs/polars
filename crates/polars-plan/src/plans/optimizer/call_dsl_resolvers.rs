@@ -309,7 +309,7 @@ pub(super) fn call_dsl_resolvers(
                 } else {
                     let version_key = resolved.version_key.as_ref();
                     let guard = resolved_dsl.lock().unwrap();
-                    let existing_resolved_dsl = guard.get(&args).or(prior_resolved_dsl.as_ref());
+                    let existing_resolved_dsl = prior_resolved_dsl.as_ref().or(guard.get(&args));
                     let existing_resolved_version_keys: PlIndexSet<PlSmallStr> = {
                         guard
                             .values()
