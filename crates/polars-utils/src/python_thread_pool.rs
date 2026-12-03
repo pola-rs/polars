@@ -144,20 +144,3 @@ pub fn bind_caller_context(py: Python<'_>, function: Py<PyAny>) -> PyResult<Py<P
     let ctx = ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py)));
     bind.call1(py, (function, ctx))
 }
-
-/// Run the Python hooks registered for after the resolvers of a plan ran, on this thread.
-///
-/// An error stops planning, hence the query.
-pub fn run_post_resolve_hooks() -> pyo3::PyResult<()> {
-    static RUN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
-    Python::attach(|py| {
-        RUN.get_or_try_init(py, || {
-            py.import("polars._utils.threading")?
-                .getattr("run_post_resolve_hooks")
-                .map(Bound::unbind)
-        })?
-        .call0(py)
-        .map(drop)
-    })
-}

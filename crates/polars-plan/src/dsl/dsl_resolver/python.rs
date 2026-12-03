@@ -258,6 +258,15 @@ impl DslResolverTrait for PythonDslResolver {
         })
     }
 
+    fn after_resolve(&self) -> PolarsResult<()> {
+        Python::attach(|py| {
+            self.resolver
+                .call_method0(py, intern!(py, "_after_resolve"))
+                .map(drop)
+        })
+        .map_err(Into::into)
+    }
+
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
         Python::attach(|py| {
             PolarsResult::Ok(

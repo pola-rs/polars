@@ -14,7 +14,6 @@ import pytest
 
 import polars as pl
 from polars._plr import ComputeError
-from polars._utils.threading import POST_RESOLVE_HOOKS
 from polars.exceptions import ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
 from polars.lazyframe.resolver._resolver import (
@@ -547,28 +546,53 @@ async def _collect_async_as(name: str, r: ContextResolver) -> None:
     await r.lazy().collect_async()
 
 
-def test_post_resolve_hook_runs_on_the_caller_before_execution(
-    tmp_path: Path,
-) -> None:
-    calls: list[int] = []
+class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    calls: list[int]
 
-    def hook() -> None:
-        calls.append(threading.get_ident())
+    def _after_resolve(self) -> None:
+        self.calls.append(threading.get_ident())
         msg = "stop before executing"
         raise ComputeError(msg)
 
+
+def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> None:
     path = tmp_path / "out.parquet"
-    r = InMemoryLazyFrameResolver(pl.LazyFrame({"a": [1]}))
-    POST_RESOLVE_HOOKS.append(hook)
-    try:
-        with pytest.raises(ComputeError, match="stop before executing"):
-            r.lazy().sink_parquet(path)
-        # No resolver: no hook.
-        pl.LazyFrame({"a": [1]}).collect()
-    finally:
-        POST_RESOLVE_HOOKS.remove(hook)
-    assert calls == [threading.get_ident()]
+    r = AfterResolveResolver(pl.LazyFrame({"a": [1]}))
+    r.calls = []
+    with pytest.raises(ComputeError, match="stop before executing"):
+        r.lazy().sink_parquet(path)
     assert not path.exists()
+    # A lazy `collect_batches` plans when it starts, on the thread that starts it.
+    r = AfterResolveResolver(pl.LazyFrame({"a": [1]}))
+    r.calls = []
+    batches = r.lazy().collect_batches(lazy=True)
+    assert r.calls == []
+    with pytest.raises(ComputeError, match="stop before executing"):
+        next(batches)
+    assert r.calls == [threading.get_ident()]
+    # No resolver, nothing to call.
+    pl.LazyFrame({"a": [1]}).collect()
+
+
+def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
+    inner = ContextResolver(pl.LazyFrame({"a": [1]}))
+    inner.seen = []
+
+    def udf(s: pl.Series) -> pl.Series:
+        _CALLER.set("inner")
+        inner.lazy().collect()
+        return s
+
+    async def run() -> None:
+        _CALLER.set("outer")
+        await (
+            pl.LazyFrame({"a": [1]})
+            .select(pl.col("a").map_batches(udf))
+            .collect_async()
+        )
+
+    asyncio.run(run())
+    assert set(inner.seen) == {"inner"}
 
 
 def test_lazyframe_resolver_nesting() -> None:

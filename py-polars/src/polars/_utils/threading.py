@@ -48,17 +48,10 @@ def bind_context(f: Callable[P, T], ctx: Context | None = None) -> Callable[P, T
 
     Used from Rust, on the caller's thread, for the resolvers: without it a function run
     by a worker thread would not see the context variables of the query's caller.
-    `ctx` defaults to the context of the calling thread.
+    `ctx` is the context a query started on another thread was started in (an
+    asynchronous collect): it applies when the calling thread has no context of its
+    own, as a Polars worker has none. A thread that does (a UDF that started a query
+    of its own) keeps it.
     """
-    ctx = copy_context() if ctx is None else ctx.copy()
-    return partial(ctx.run, f)
-
-
-POST_RESOLVE_HOOKS: list[Callable[[], None]] = []
-"""Called, on the caller's thread, once the resolvers of a plan have run."""
-
-
-def run_post_resolve_hooks() -> None:
-    """Call `POST_RESOLVE_HOOKS` (from Rust, before the plan executes)."""
-    for hook in POST_RESOLVE_HOOKS:
-        hook()
+    own = copy_context()
+    return partial((own if ctx is None or len(own) else ctx.copy()).run, f)
