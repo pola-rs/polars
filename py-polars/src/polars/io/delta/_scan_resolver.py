@@ -101,7 +101,12 @@ def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
 def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
-    root = table_uri.removeprefix("file://").replace("lakefs://", "s3://", 1)
+    root = table_uri.replace("lakefs://", "s3://", 1)
+    if root.startswith("file://"):
+        # table_uri escapes local paths; file_uris() gives them decoded.
+        from urllib.parse import unquote
+
+        root = unquote(root.removeprefix("file://"))
     # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
     if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
         root = root[1:]

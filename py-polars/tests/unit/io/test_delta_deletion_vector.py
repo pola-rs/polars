@@ -657,6 +657,17 @@ def test_scan_delta_dv_percent_encoded_path_canary(tmp_path: Path) -> None:
     assert_frame_equal(out, expected)
 
 
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dirname", ["sp ace", "hash#x", "pct%zz", "uni-\u00e9"])
+def test_scan_delta_dv_escaped_local_root(tmp_path: Path, dirname: str) -> None:
+    path = tmp_path / dirname / "delta_table"
+    df = pl.DataFrame({"a": range(5)})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+
+    out = pl.scan_delta(path).collect()
+    assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses posix paths")
 @pytest.mark.parametrize(
     ("table_root", "requested_path", "dv_path"),

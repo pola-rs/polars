@@ -1751,6 +1751,8 @@ def test_delta_table_root_normalisation() -> None:
     assert _table_root("file:///C:/Users/t") == "C:/Users/t/"
     assert _table_root("s3://bucket/t/") == "s3://bucket/t/"
     assert _table_root("lakefs://repo/main/t") == "s3://repo/main/t/"
+    assert _table_root("file:///t/sp%20ace%23/%25") == "/t/sp ace#/%/"
+    assert _table_root("s3://bucket/sp%20ace") == "s3://bucket/sp%20ace/"
 
 
 def test_delta_source_sizes_lookup() -> None:
