@@ -514,10 +514,6 @@ pub fn stat_value<'a>(column: &Column, value: &Sv<'a>, null_count: bool, max: bo
                 .collect(),
         );
     }
-    if !null_count && matches!(column.field.dtype, D::Boolean | D::BinaryView) {
-        // Delta keeps no min/max for these: Kernel ignores them, so they stay unknown.
-        return Sv::Null;
-    }
     if max && !null_count && matches!(column.field.dtype, D::Timestamp(..)) {
         // Delta truncates timestamp maxima to milliseconds.
         let micros = match value {
@@ -580,25 +576,6 @@ fn widened_from_float(column: &Column) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn binary_and_boolean_bounds_are_unknown_but_null_counts_stay() {
-        let column = |dtype| Column {
-            field: Field::new("c".into(), dtype, true),
-            physical: "c".into(),
-            children: Vec::new(),
-        };
-        for dtype in [D::Boolean, D::BinaryView] {
-            let c = column(dtype);
-            for max in [false, true] {
-                assert!(matches!(stat_value(&c, &Sv::Bool(true), false, max), Sv::Null));
-            }
-            assert!(matches!(stat_value(&c, &Sv::Int(3), true, false), Sv::Int(3)));
-        }
-        assert!(matches!(
-            stat_value(&column(D::Int64), &Sv::Int(3), false, false),
-            Sv::Int(3)
-        ));
-    }
     #[test]
     fn timestamp_partition_text_requires_an_offset_for_zoned_columns() {
         use PartitionValue::Value;
