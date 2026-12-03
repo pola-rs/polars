@@ -13,6 +13,7 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
+use polars_utils::python_thread_pool::bind_caller_context;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyTypeMethods};
@@ -174,7 +175,9 @@ impl DslResolverTrait for PythonDslResolver {
             polars_utils::python_thread_pool::PyThreadPool,
         >,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, "schema"))?;
+        // Bound here, on the caller's thread: the worker runs it in the caller's context.
+        let schema_fn =
+            Python::attach(|py| bind_caller_context(py, self.resolver.getattr(py, "schema")?))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
             Python::attach(|py| {
