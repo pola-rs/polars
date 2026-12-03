@@ -34,12 +34,12 @@ pub struct SchemaInferenceOptions {
     pub int96_coerce_to_timeunit: TimeUnit,
 
     /// Options for the named fields inside this one. Values are fully resolved at construction.
-    pub nested: PlHashMap<PlSmallStr, SchemaInferenceOptions>,
+    pub nested: PlHashMap<PlSmallStr, Arc<SchemaInferenceOptions>>,
 
     /// Like `nested`, by the Parquet field ID of the child. Tried first, and only for fields
     /// that carry an ID: a mapped table (Iceberg, Delta column mapping) names its columns in
     /// files differently from the scan's schema.
-    pub nested_by_id: PlHashMap<i32, SchemaInferenceOptions>,
+    pub nested_by_id: PlHashMap<i32, Arc<SchemaInferenceOptions>>,
 
     /// The root default options, applying to any field `nested` has no entry for (a field the
     /// scan's schema says nothing about). `None` means these options are the default themselves.
@@ -51,6 +51,7 @@ impl SchemaInferenceOptions {
     pub fn enter_nested(&self, name: &str, id: Option<i32>) -> &SchemaInferenceOptions {
         id.and_then(|id| self.nested_by_id.get(&id))
             .or_else(|| self.nested.get(name))
+            .map(|options| &**options)
             .or(self.default.as_deref())
             .unwrap_or(self)
     }

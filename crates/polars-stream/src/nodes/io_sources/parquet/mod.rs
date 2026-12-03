@@ -98,7 +98,7 @@ fn schema_inference_options(
         None => {
             options.nested = schema
                 .iter()
-                .map(|(name, dtype)| (name.clone(), int96_options(dtype, &default)))
+                .map(|(name, dtype)| (name.clone(), Arc::new(int96_options(dtype, &default))))
                 .collect();
         },
         Some(ColumnMapping::Delta { schema, .. }) => {
@@ -118,7 +118,7 @@ fn insert_mapped_columns<'a>(
     by_logical_name: bool,
 ) {
     for column in columns {
-        let column_options = mapped_int96_options(column, default, by_logical_name);
+        let column_options = Arc::new(mapped_int96_options(column, default, by_logical_name));
         if by_logical_name {
             options
                 .nested
@@ -180,7 +180,12 @@ fn int96_options(
             default.int96_coerce_to_timeunit,
             fields
                 .iter()
-                .map(|f| (f.name().clone(), int96_options(f.dtype(), default)))
+                .map(|f| {
+                    (
+                        f.name().clone(),
+                        Arc::new(int96_options(f.dtype(), default)),
+                    )
+                })
                 .collect(),
         ),
         _ => (default.int96_coerce_to_timeunit, PlHashMap::default()),
@@ -758,5 +763,34 @@ mod tests {
         // Iceberg: a renamed column is found by its ID, and one without by its logical name.
         assert_eq!(int96_unit(renamed, Mapping::Iceberg), micro);
         assert_eq!(int96_unit(logical, Mapping::Iceberg), micro);
+    }
+
+    #[test]
+    fn mapped_int96_options_of_a_deep_struct_are_shared_not_copied() {
+        // Each level is keyed by its ID and its names: copying the options below it per key would
+        // double the work per level.
+        let dtype = DataType::Datetime(PlTimeUnit::Microseconds, None);
+        let mut column = IcebergColumn {
+            name: "t".into(),
+            physical_id: 1,
+            type_: IcebergColumnType::Primitive { dtype },
+            mapped_names: vec!["col_1".into(), "other".into()],
+            is_delta_variant: false,
+        };
+        for id in 2..=64 {
+            column = IcebergColumn {
+                name: "f".into(),
+                physical_id: id,
+                type_: IcebergColumnType::Struct(IcebergSchema::from_iter([(
+                    column.physical_id,
+                    column,
+                )])),
+                mapped_names: vec!["col_1".into(), "other".into()],
+                is_delta_variant: false,
+            };
+        }
+        let default = Arc::new(SchemaInferenceOptions::default());
+        let options = mapped_int96_options(&column, &default, true);
+        assert_eq!(options.nested_by_id.len(), 1);
     }
 }
