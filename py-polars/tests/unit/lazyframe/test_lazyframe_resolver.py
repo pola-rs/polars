@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import pickle
 import re
 import threading
+import warnings
 from contextvars import ContextVar
 from functools import reduce
 from itertools import chain, cycle
@@ -24,7 +26,7 @@ from polars.lazyframe.resolver._resolver import (
 from polars.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine, Iterator
     from pathlib import Path
 
     from polars._typing import EngineType, SchemaDict
@@ -675,6 +677,27 @@ class ContextResolver(InMemoryLazyFrameResolver):  # noqa: D101
 _CALLER: ContextVar[str] = ContextVar("caller", default="none")
 
 
+@pytest.fixture
+def no_unclosed_event_loops() -> Iterator[None]:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        yield
+        gc.collect()
+    assert [str(w.message) for w in caught if "event loop" in str(w.message)] == []
+
+
+def _run(coro: Coroutine[Any, Any, None]) -> None:
+    # Not `asyncio.run`: `nest_asyncio.apply()` (called by the database readers in
+    # the same test process) replaces it by a version that takes the thread's
+    # implicit event loop and never closes it, leaking one per Polars worker thread.
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
 def test_lazyframe_resolver_runs_in_the_callers_context() -> None:
     r = ContextResolver(pl.LazyFrame({"a": [1]}))
     r.seen = []
@@ -682,7 +705,7 @@ def test_lazyframe_resolver_runs_in_the_callers_context() -> None:
     try:
         r.lazy().collect()
         pl.collect_all([r.lazy()])
-        asyncio.run(_collect_async_as("async", r))
+        _run(_collect_async_as("async", r))
     finally:
         _CALLER.reset(token)
     assert r.seen == ["main", "main", "async"]
@@ -721,6 +744,7 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
     pl.LazyFrame({"a": [1]}).collect()
 
 
+@pytest.mark.usefixtures("no_unclosed_event_loops")
 def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
     inner = ContextResolver(pl.LazyFrame({"a": [1]}))
     inner.seen = []
@@ -738,16 +762,17 @@ def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
             .collect_async()
         )
 
-    asyncio.run(run())
+    _run(run())
     assert set(inner.seen) == {"inner"}
 
 
+@pytest.mark.usefixtures("no_unclosed_event_loops")
 def test_lazyframe_resolver_async_query_in_a_udf_keeps_its_own_context() -> None:
     inner = ContextResolver(pl.LazyFrame({"a": [1]}))
     inner.seen = []
 
     def udf(s: pl.Series) -> pl.Series:
-        asyncio.run(_collect_async_as("inner", inner))
+        _run(_collect_async_as("inner", inner))
         return s
 
     async def run() -> None:
@@ -758,7 +783,7 @@ def test_lazyframe_resolver_async_query_in_a_udf_keeps_its_own_context() -> None
             .collect_async()
         )
 
-    asyncio.run(run())
+    _run(run())
     assert set(inner.seen) == {"inner"}
 
 
