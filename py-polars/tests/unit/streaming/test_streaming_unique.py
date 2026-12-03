@@ -404,10 +404,12 @@ def test_categorical_and_decimal_equality_constants() -> None:
             "v": [3, 2, 1, 0],
         }
     )
-    for q in (
-        lf.filter(pl.col("k") == "x"),
-        lf.filter(pl.col("d") == Decimal("1.5")),
+    for constant, q in (
+        ("k", lf.filter(pl.col("k") == "x")),
+        ("d", lf.filter(pl.col("d") == Decimal("1.5"))),
     ):
+        # The constant is kept: the sort on it is pruned.
+        assert "SORT BY" not in q.sort(constant).explain()
         _same_in_both_engines(q.select("k", "d").unique())
         _same_in_both_engines(q.sort("k", "d", "v"), check_row_order=True)
         _same_in_both_engines(q.group_by("k", "d").agg(pl.col("v").sum()))
