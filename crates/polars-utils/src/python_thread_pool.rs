@@ -104,16 +104,19 @@ thread_local! {
 pub struct CallerContext(Py<PyAny>);
 
 impl CallerContext {
-    /// Capture the context of the calling thread (or the one it entered).
+    /// Capture the context of the calling thread, or, when it has none of its own (a Polars
+    /// worker), the one it entered. The same rule as `bind_context` in Python: a thread that
+    /// started a query of its own, such as a UDF running an asynchronous collect, keeps its
+    /// context.
     pub fn capture(py: Python<'_>) -> PyResult<Self> {
-        if let Some(ctx) = ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py))) {
+        let own = py.import("contextvars")?.call_method0("copy_context")?;
+        if own.len()? == 0
+            && let Some(ctx) =
+                ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py)))
+        {
             return Ok(Self(ctx));
         }
-        Ok(Self(
-            py.import("contextvars")?
-                .call_method0("copy_context")?
-                .unbind(),
-        ))
+        Ok(Self(own.unbind()))
     }
 
     /// Make [`bind_caller_context`] on this thread use this context until the guard drops.

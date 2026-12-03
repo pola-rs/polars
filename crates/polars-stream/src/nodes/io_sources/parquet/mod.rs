@@ -92,6 +92,7 @@ fn schema_inference_options(
         int96_coerce_to_timeunit: default.int96_coerce_to_timeunit,
         nested: PlHashMap::default(),
         nested_by_id: PlHashMap::default(),
+        map_key: None,
         default: Some(default.clone()),
     };
     match column_mapping {
@@ -193,6 +194,7 @@ fn mapped_int96_options(
         int96_coerce_to_timeunit: default.int96_coerce_to_timeunit,
         nested: PlHashMap::default(),
         nested_by_id: PlHashMap::default(),
+        map_key: None,
         default: Some(default.clone()),
     };
     match &column.type_ {
@@ -211,8 +213,9 @@ fn mapped_int96_options(
             }
             // Writers name the entries differently (`key`/`value`, `key_value`...): look them up
             // by those names as well, and take any other child as the value.
-            options.nested.insert("key".into(), key_options);
+            options.nested.insert("key".into(), key_options.clone());
             options.nested.insert("value".into(), value_options.clone());
+            options.map_key = Some(key_options);
             options.default = Some(value_options);
         },
         _ => {},
@@ -244,16 +247,18 @@ fn int96_options(
         ),
         #[cfg(feature = "dtype-map")]
         DataType::Map(key, value) => {
+            let key_options = Arc::new(int96_options(key, default));
             let value_options = Arc::new(int96_options(value, default));
             return SchemaInferenceOptions {
                 int96_coerce_to_timeunit: default.int96_coerce_to_timeunit,
                 nested: [
-                    ("key".into(), Arc::new(int96_options(key, default))),
+                    ("key".into(), key_options.clone()),
                     ("value".into(), value_options.clone()),
                 ]
                 .into_iter()
                 .collect(),
                 nested_by_id: PlHashMap::default(),
+                map_key: Some(key_options),
                 // Writers name the entries differently.
                 default: Some(value_options),
             };
@@ -265,6 +270,7 @@ fn int96_options(
         int96_coerce_to_timeunit,
         nested,
         nested_by_id: PlHashMap::default(),
+        map_key: None,
         default: Some(default.clone()),
     }
 }
@@ -1039,6 +1045,39 @@ mod tests {
         };
         assert_eq!(
             kv[1].dtype(),
+            &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+    }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
+    fn a_map_key_without_the_expected_name_gets_the_keys_options_not_the_values() {
+        let ts = DataType::Datetime(PlTimeUnit::Microseconds, None);
+        let config = ParquetOptions {
+            schema: Some(Arc::new(Schema::from_iter([(
+                "m".into(),
+                DataType::Map(Box::new(ts), Box::new(DataType::String)),
+            )]))),
+            ..Default::default()
+        };
+        // arrow-rs names the entries `keys` and `values` and writes no field IDs.
+        let message = "message m { OPTIONAL GROUP m (MAP) { REPEATED GROUP key_value {
+            REQUIRED INT96 keys; OPTIONAL BINARY values (STRING); } } }";
+        let parquet_schema = SchemaDescriptor::try_from_message(message).unwrap();
+        let fields = parquet_to_arrow_schema_with_options(
+            parquet_schema.fields(),
+            &schema_inference_options(&config, None),
+            None,
+        )
+        .unwrap();
+        let ArrowDataType::Map(entries, _) = fields.iter_values().next().unwrap().dtype() else {
+            panic!()
+        };
+        let ArrowDataType::Struct(kv) = entries.dtype() else {
+            panic!()
+        };
+        assert_eq!(
+            kv[0].dtype(),
             &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
         );
     }
