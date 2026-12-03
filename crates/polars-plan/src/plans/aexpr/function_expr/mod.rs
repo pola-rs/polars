@@ -315,6 +315,7 @@ pub enum IRFunctionExpr {
         scale: usize,
     },
     TruncArith(TruncArithOp),
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -723,6 +724,7 @@ impl Hash for IRFunctionExpr {
                 scale.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -1031,6 +1033,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]
@@ -1435,6 +1438,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),
             F::ConcatExpr { .. } => FunctionOptions::groupwise()

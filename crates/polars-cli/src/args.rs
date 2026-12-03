@@ -53,6 +53,7 @@ Exit codes:
   2    the command line could not be used
   101  internal error (a bug)
   130  interrupted
+  141  the reader closed the output (SIGPIPE), as head does; the run stopped
 
 This command is unstable: its options and output can change in any release.";
 

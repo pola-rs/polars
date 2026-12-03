@@ -887,6 +887,10 @@ fn lower_ir_inner(
                 && let Some((physical_rows, deleted_rows)) = unified_scan_args.row_count
                 && unified_scan_args.pre_slice.is_none()
                 && predicate.is_none()
+                && !unified_scan_args
+                    .deletion_files
+                    .as_ref()
+                    .is_some_and(DeletionFilesList::has_equality_deletes)
             {
                 // Fast-count for scan_iceberg will hit here.
                 //

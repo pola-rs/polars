@@ -2370,6 +2370,37 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         """
         return wrap_expr(self._pyexpr.str_from_code_point())
 
+    def to_code_point(self) -> Expr:
+        """
+        Get the Unicode code point of the first character of each string.
+
+        An empty string gives null.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        See Also
+        --------
+        from_code_point
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"s": ["A", "é", "€uro", "", None]})
+        >>> df.with_columns(pl.col("s").str.to_code_point().alias("code"))
+        shape: (5, 2)
+        ┌──────┬──────┐
+        │ s    ┆ code │
+        │ ---  ┆ ---  │
+        │ str  ┆ u32  │
+        ╞══════╪══════╡
+        │ A    ┆ 65   │
+        │ é    ┆ 233  │
+        │ €uro ┆ 8364 │
+        │      ┆ null │
+        │ null ┆ null │
+        └──────┴──────┘
+        """
+        return wrap_expr(self._pyexpr.str_to_code_point())
+
     def slice(
         self, offset: int | IntoExprColumn, length: int | IntoExprColumn | None = None
     ) -> Expr:

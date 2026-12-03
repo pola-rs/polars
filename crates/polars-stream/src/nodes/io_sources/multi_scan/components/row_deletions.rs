@@ -8,7 +8,7 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom, PlIndexMap};
+use polars_core::prelude::{BooleanChunked, ChunkAgg, DataType, NamedFrom};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
@@ -27,6 +27,11 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
 
 use crate::metrics::IOMetrics;
+#[cfg(feature = "parquet")]
+use crate::nodes::io_sources::multi_scan::components::equality_deletes::EqualityDeletes;
+#[cfg(feature = "parquet")]
+use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::{BeginReadArgs, FileReaderCallbacks};
 #[cfg(feature = "parquet")]
@@ -40,7 +45,9 @@ pub enum DeletionFilesProvider {
     #[cfg(feature = "parquet")]
     Iceberg {
         data_paths: Buffer<PlRefPath>,
-        paths: Arc<PlIndexMap<usize, polars_plan::dsl::deletion::IcebergDeletes>>,
+        deletes: Arc<polars_plan::dsl::deletion::IcebergDeletionFiles>,
+        /// Present if a source has equality deletes.
+        equality: Option<Arc<EqualityDeletes>>,
         // Amortized allocations
         reader_builder: Box<ParquetReaderBuilder>,
         projected_schema: SchemaRef,
@@ -61,44 +68,48 @@ pub enum DeletionFilesProvider {
 
 impl DeletionFilesProvider {
     pub fn try_new(
-        deletion_files: Option<DeletionFilesList>,
-        selected_sources: ScanSources,
+        config: &MultiScanConfig,
         execution_state: &crate::execute::StreamingExecutionState,
         io_metrics: Option<Arc<IOMetrics>>,
     ) -> PolarsResult<Self> {
-        match deletion_files {
-            Some(DeletionFilesList::Iceberg(paths)) => feature_gated!("parquet", {
-                let mut reader_builder = ParquetReaderBuilder {
-                    bytes_per_source: None,
-                    first_metadata: None,
-                    field_selection: None,
-                    scan_schema: None,
-                    prune_to_scan_schema: false,
-                    options: Arc::new(polars_io::prelude::ParquetOptions {
-                        schema: Some(Arc::new(Schema::from_iter([
-                            (PlSmallStr::from_static("file_path"), DataType::String),
-                            (PlSmallStr::from_static("pos"), DataType::Int64),
-                        ]))),
+        let selected_sources = config.sources.clone();
+        match config.deletion_files.clone() {
+            Some(DeletionFilesList::Iceberg(deletes)) => feature_gated!("parquet", {
+                deletes.validate(Some(selected_sources.len()))?;
 
-                        parallel: polars_io::prelude::ParallelStrategy::Auto,
-                        low_memory: false,
-                        use_statistics: false,
-                        decryption: None,
-                    }),
-                    pipeline_budget: std::sync::OnceLock::new(),
-                    shared_prefetch_wait_group_slot: Default::default(),
-                    file_read_context: std::sync::OnceLock::new(),
-                    io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
-                    task_metrics: std::sync::OnceLock::new(),
+                let reader_builder = delete_reader_builder(
+                    Some(Arc::new(Schema::from_iter([
+                        (PlSmallStr::from_static("file_path"), DataType::String),
+                        (PlSmallStr::from_static("pos"), DataType::Int64),
+                    ]))),
+                    execution_state,
+                    io_metrics.clone(),
+                );
+
+                let equality = if deletes.has_equality_deletes() {
+                    let ProjectionBuilder::Iceberg {
+                        default_values,
+                        table_has_name_mapping,
+                        ..
+                    } = &config.file_projection_builder
+                    else {
+                        polars_bail!(
+                            ComputeError:
+                            "iceberg equality deletes require an iceberg column mapping"
+                        )
+                    };
+                    Some(Arc::new(EqualityDeletes::try_new(
+                        deletes.clone(),
+                        Box::new(delete_reader_builder(None, execution_state, io_metrics)),
+                        config.reader_capabilities()?,
+                        config.cast_columns_policy.clone(),
+                        default_values.clone(),
+                        *table_has_name_mapping,
+                        config.verbose,
+                    )?))
+                } else {
+                    None
                 };
-
-                reader_builder.set_execution_state(execution_state);
-                // Deletion files keep a fixed byte window: no growth, no pool draw.
-                let pipeline_budget = reader_builder.pipeline_budget.take().unwrap();
-                reader_builder
-                    .pipeline_budget
-                    .set(pipeline_budget.with_fixed_kbytes())
-                    .unwrap();
 
                 let ScanSources::Paths(data_paths) = selected_sources else {
                     polars_bail!(
@@ -109,7 +120,8 @@ impl DeletionFilesProvider {
 
                 Ok(Self::Iceberg {
                     data_paths,
-                    paths,
+                    deletes,
+                    equality,
                     reader_builder: Box::new(reader_builder),
                     projected_schema: Arc::new(Schema::from_iter([
                         (PlSmallStr::from_static("file_path"), DataType::String),
@@ -148,19 +160,29 @@ impl DeletionFilesProvider {
             #[cfg(feature = "parquet")]
             Self::Iceberg {
                 data_paths,
-                paths,
+                deletes,
+                equality,
                 reader_builder,
                 projected_schema,
                 deletion_load_tasks,
             } => {
-                use std::pin::Pin;
-
-                use polars_plan::dsl::deletion::IcebergDeletes;
+                use polars_plan::dsl::deletion::IcebergPositionDeletes;
                 use polars_plan::dsl::{ExtraColumnsPolicy, MissingColumnsPolicy};
 
-                let paths = paths.get(&scan_source_idx)?;
+                let file_deletes = deletes.by_source.get(&scan_source_idx)?;
+                // `None` if all equality deletes are older than the data file.
+                let file_equality = file_deletes.equality.as_ref().filter(|refs| {
+                    equality
+                        .as_ref()
+                        .expect("built when a source has equality deletes")
+                        .applies(refs)
+                });
+                if file_deletes.position.is_none() && file_equality.is_none() {
+                    return None;
+                }
                 let task_metrics = reader_builder.task_metrics.get().map(Arc::as_ref);
 
+                let position_fut = file_deletes.position.as_ref().map(|paths| {
                 if verbose {
                     let s = if paths.len() == 1 { "" } else { "s" };
                     eprintln!(
@@ -170,10 +192,8 @@ impl DeletionFilesProvider {
                     )
                 }
 
-                let deletion_files_init_fut: Pin<
-                    Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>,
-                > = match paths {
-                    IcebergDeletes::PositionDeletes(paths) => {
+                let fut: MaskFuture = match paths {
+                    IcebergPositionDeletes::PositionDeletes(paths) => {
                         let file_readers = paths
                             .iter()
                             .enumerate()
@@ -333,7 +353,7 @@ impl DeletionFilesProvider {
                         })
                     },
 
-                    IcebergDeletes::DeletionVector {
+                    IcebergPositionDeletes::DeletionVector {
                         path,
                         content_offset,
                     } => {
@@ -380,6 +400,49 @@ impl DeletionFilesProvider {
                                 })
                                 .await?
                                 .get(&dv_path, &data_path, content_offset)
+                        })
+                    },
+                };
+                fut
+                });
+
+                let deletion_files_init_fut: MaskFuture = match file_equality {
+                    None => position_fut?,
+                    Some(refs) => {
+                        let equality = equality
+                            .clone()
+                            .expect("built when a source has equality deletes");
+                        let refs = refs.clone();
+                        let data_path = data_paths[scan_source_idx].clone();
+                        let cloud_options = cloud_options.clone();
+
+                        // Position deletes load concurrently with the equality key read.
+                        let position = position_fut.map(|fut| {
+                            AbortOnDropHandle::new(executor::spawn(
+                                TaskPriority::Low,
+                                task_metrics,
+                                fut,
+                            ))
+                        });
+
+                        Box::pin(async move {
+                            let keep = equality
+                                .keep_mask(
+                                    data_path,
+                                    scan_source_idx,
+                                    &refs,
+                                    cloud_options,
+                                    num_pipelines,
+                                )
+                                .await?;
+                            let position = match position {
+                                Some(handle) => Some(handle.await?),
+                                None => None,
+                            };
+                            Ok(match keep {
+                                Some(keep) => combine_masks(position.as_ref(), keep),
+                                None => position.unwrap_or_default(),
+                            })
                         })
                     },
                 };
@@ -465,6 +528,69 @@ impl DeletionFilesProvider {
                 Some(RowDeletionsInit::Initializing(handle))
             },
         }
+    }
+}
+
+#[cfg(feature = "parquet")]
+type MaskFuture = std::pin::Pin<Box<dyn Future<Output = PolarsResult<ExternalFilterMask>> + Send>>;
+
+/// A builder for reading delete files and key columns, with a fixed byte window.
+#[cfg(feature = "parquet")]
+fn delete_reader_builder(
+    schema: Option<SchemaRef>,
+    execution_state: &crate::execute::StreamingExecutionState,
+    io_metrics: Option<Arc<IOMetrics>>,
+) -> ParquetReaderBuilder {
+    let mut reader_builder = ParquetReaderBuilder {
+        bytes_per_source: None,
+        first_metadata: None,
+        field_selection: None,
+        scan_schema: None,
+        prune_to_scan_schema: false,
+        options: Arc::new(polars_io::prelude::ParquetOptions {
+            schema,
+            parallel: polars_io::prelude::ParallelStrategy::Auto,
+            low_memory: false,
+            use_statistics: false,
+            decryption: None,
+        }),
+        pipeline_budget: std::sync::OnceLock::new(),
+        shared_prefetch_wait_group_slot: Default::default(),
+        file_read_context: std::sync::OnceLock::new(),
+        io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
+        task_metrics: std::sync::OnceLock::new(),
+    };
+
+    reader_builder.set_execution_state(execution_state);
+    // Deletion files keep a fixed byte window: no growth, no pool draw.
+    let pipeline_budget = reader_builder.pipeline_budget.take().unwrap();
+    reader_builder
+        .pipeline_budget
+        .set(pipeline_budget.with_fixed_kbytes())
+        .unwrap();
+    reader_builder
+}
+
+/// `keep` with the rows that `position` deletes unset. `position` may end before or past the
+/// end of the file.
+#[cfg(feature = "parquet")]
+fn combine_masks(
+    position: Option<&ExternalFilterMask>,
+    mut keep: MutableBitmap,
+) -> ExternalFilterMask {
+    if let Some(position) = position {
+        let n = keep.len();
+        for (i, kept) in position.get_mask().iter().take(n).enumerate() {
+            if !kept {
+                keep.set(i, false);
+            }
+        }
+    }
+    let bitmap = keep.freeze();
+    // Also trigger the bitcount to reduce blocking later down.
+    bitmap.unset_bits();
+    ExternalFilterMask::Iceberg {
+        mask: BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap),
     }
 }
 

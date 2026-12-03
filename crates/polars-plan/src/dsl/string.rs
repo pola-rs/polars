@@ -427,6 +427,12 @@ impl StringNameSpace {
         self.0.map_unary(StringFunction::FromCodePoint)
     }
 
+    /// The Unicode code point of the first character of each string, or null for an empty
+    /// string.
+    pub fn to_code_point(self) -> Expr {
+        self.0.map_unary(StringFunction::ToCodePoint)
+    }
+
     /// Remove leading and trailing characters, or whitespace if matches is None.
     pub fn strip_chars(self, matches: Expr) -> Expr {
         self.0.map_binary(StringFunction::StripChars, matches)
