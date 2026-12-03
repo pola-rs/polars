@@ -970,6 +970,19 @@ def test_cte_materialized_hint() -> None:
     assert_frame_equal(res, df)
     res = df.sql("SELECT * FROM self AS materialized(a) POSITIONAL JOIN self")
     assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql("SELECT * FROM self AS materialized(values) POSITIONAL JOIN self")
+    assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql(
+        """
+        WITH x(b) AS NOT MATERIALIZED (SELECT a FROM self),
+          y AS MATERIALIZED ((SELECT b FROM x))
+        SELECT * FROM y POSITIONAL JOIN self
+        """
+    )
+    assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    # Only a CTE takes the hint.
+    with pytest.raises(SQLInterfaceError, match="MATERIALIZED"):
+        pl.SQLContext().execute("CREATE TABLE t AS MATERIALIZED (SELECT 1 AS a)")
 
     res = df.sql(
         """

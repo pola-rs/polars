@@ -119,7 +119,7 @@ impl TakenClauses {
         self,
         sql: &str,
         parsed: PolarsResult<Vec<T>>,
-        parse: impl FnOnce(&mut Parser<'static>) -> PolarsResult<Vec<T>>,
+        parse: impl Fn(&mut Parser<'static>) -> PolarsResult<Vec<T>>,
     ) -> PolarsResult<Vec<T>> {
         let has_lambdas = self.has_lambdas;
         let (mut nodes, versions) = match parsed {
@@ -131,11 +131,16 @@ impl TakenClauses {
                 let (mut tokens, taken) = tokenize(sql)?;
                 let versions = taken.versions;
                 let positional_joins = extract_positional_joins(&mut tokens);
-                let dropped_hints = drop_materialized_hints(&mut tokens);
-                if positional_joins.is_empty() && !dropped_hints {
-                    return Err(err);
+                let mut nodes = None;
+                if !positional_joins.is_empty() {
+                    nodes = parse(&mut parser_of(tokens.clone())).ok();
                 }
-                let mut nodes = parse(&mut parser_of(tokens)).map_err(|_| err)?;
+                if nodes.is_none() && drop_materialized_hints(&mut tokens) {
+                    nodes = parse(&mut parser_of(tokens)).ok();
+                }
+                let Some(mut nodes) = nodes else {
+                    return Err(err);
+                };
                 positional_joins.attach(&mut nodes)?;
                 (nodes, versions)
             },
@@ -154,42 +159,61 @@ impl TakenClauses {
 
 /// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
 /// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
-/// name, this is only done for a query that does not parse otherwise, and where a query follows.
+/// name, this is only done for a query that does not parse otherwise, in a CTE definition.
 fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
     let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let words: Vec<usize> = (0..tokens.len())
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
         .collect();
-    let mut dropped = false;
-    for (w, &i) in words.iter().enumerate() {
-        let token = |at: Option<usize>| at.and_then(|w| words.get(w)).map(|&j| &tokens[j].token);
-        let starts_query = token(Some(w + 1)) == Some(&Token::LParen)
-            && token(Some(w + 2)).is_some_and(|t| {
-                *t == Token::LParen
-                    || is_keyword(
-                        t,
-                        &[
-                            Keyword::SELECT,
-                            Keyword::WITH,
-                            Keyword::VALUES,
-                            Keyword::FROM,
-                        ],
-                    )
-            });
-        if !is_keyword(&tokens[i].token, &[Keyword::MATERIALIZED]) || !starts_query {
+    let token = |w: usize| &tokens[words[w]].token;
+    // Whether the `AS` at word `w` follows `<name> [(<columns>)]` after `WITH`, `RECURSIVE` or a
+    // comma.
+    let in_cte_definition = |w: usize| {
+        let mut name = w.checked_sub(1)?;
+        if *token(name) == Token::RParen {
+            let mut depth = 0;
+            loop {
+                match token(name) {
+                    Token::RParen => depth += 1,
+                    Token::LParen => depth -= 1,
+                    _ => {},
+                }
+                if depth == 0 {
+                    break;
+                }
+                name = name.checked_sub(1)?;
+            }
+            name = name.checked_sub(1)?;
+        }
+        let before = token(name.checked_sub(1)?);
+        Some(
+            matches!(token(name), Token::Word(_))
+                && (*before == Token::Comma
+                    || is_keyword(before, &[Keyword::WITH, Keyword::RECURSIVE])),
+        )
+    };
+    let mut hints = vec![];
+    for w in 0..words.len() {
+        if !is_keyword(token(w), &[Keyword::MATERIALIZED])
+            || words
+                .get(w + 1)
+                .is_none_or(|_| *token(w + 1) != Token::LParen)
+        {
             continue;
         }
-        let not = token(w.checked_sub(1)).is_some_and(|t| is_keyword(t, &[Keyword::NOT]));
-        let before = w.checked_sub(1 + not as usize);
-        if token(before).is_some_and(|t| is_keyword(t, &[Keyword::AS])) {
-            if not {
-                tokens[words[w - 1]].token = Token::Whitespace(Whitespace::Space);
-            }
-            tokens[i].token = Token::Whitespace(Whitespace::Space);
-            dropped = true;
+        let not = w > 0 && is_keyword(token(w - 1), &[Keyword::NOT]);
+        let Some(as_at) = w.checked_sub(1 + not as usize) else {
+            continue;
+        };
+        if is_keyword(token(as_at), &[Keyword::AS]) && in_cte_definition(as_at) == Some(true) {
+            hints.extend(not.then(|| words[w - 1]));
+            hints.push(words[w]);
         }
     }
-    dropped
+    for &i in &hints {
+        tokens[i].token = Token::Whitespace(Whitespace::Space);
+    }
+    !hints.is_empty()
 }
 
 /// How deeply the parser may recurse: a nested expression takes about one level, a nested query
