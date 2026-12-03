@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import warnings
 from datetime import datetime
@@ -266,3 +267,13 @@ def _extract_table_statistics_from_delta_add_actions(
         out.update(best_effort_column_statistics(col_name))
 
     return pl.DataFrame(out, height=height)
+
+
+def _table_schema_json_changed(saved: str, table: DeltaTable) -> bool:
+    """
+    Whether the table's schema differs from a saved `schema().to_json()`.
+
+    Compared as parsed JSON: deltalake serializes the metadata of a field in an order
+    that differs between loads of the same schema.
+    """
+    return json.loads(saved) != json.loads(table.schema().to_json())

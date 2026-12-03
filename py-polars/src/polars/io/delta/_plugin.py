@@ -12,7 +12,10 @@ from polars._utils.logging import verbose
 from polars._utils.wrap import wrap_ldf
 from polars._warnings import issue_warning
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
-from polars.io.delta._utils import _delta_cloud_root_is_ambiguous
+from polars.io.delta._utils import (
+    _delta_cloud_root_is_ambiguous,
+    _table_schema_json_changed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -255,10 +258,9 @@ def plugin_scan(
         msg = "DeltaTable storage options are unavailable to the native planner"
         raise NotImplementedError(msg)
     if table is not None and dataset.version is None:
-        table_schema = table.schema().to_json()
         if dataset._plugin_table_schema is None:
-            dataset._plugin_table_schema = table_schema
-        elif dataset._plugin_table_schema != table_schema:
+            dataset._plugin_table_schema = table.schema().to_json()
+        elif _table_schema_json_changed(dataset._plugin_table_schema, table):
             msg = "DeltaTable schema changed after scan creation; create a new scan"
             raise SchemaError(msg)
     if (
