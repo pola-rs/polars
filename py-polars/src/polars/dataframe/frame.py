@@ -4358,7 +4358,8 @@ class DataFrame:
             it as the row group's `sorting_columns`: a column is listed if it is sorted
             (ascending or descending, nulls all first or all last). The scan of a
             column stops at the first row that breaks the order, so only sorted
-            columns are scanned in full. Never done for encrypted files.
+            columns are scanned in full. Never done for encrypted files. Only the native
+            writer detects sorting: this is ignored with `use_pyarrow=True`.
         mkdir: bool
             Recursively create all the directories in the path.
 

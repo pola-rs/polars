@@ -745,6 +745,13 @@ impl FactPath {
             Some(subset) => subset.iter().collect(),
             None => input_schema.iter_names().collect(),
         };
+        // The parted node encodes the keys as rows, which objects do not support.
+        if columns
+            .iter()
+            .any(|name| input_schema.get(name).is_some_and(|dt| dt.contains_objects()))
+        {
+            return None;
+        }
         input_sorted?
             .are_columns_parted(&columns)
             .then_some(Self::PartedUnique)
@@ -1349,6 +1356,20 @@ fn expr_constants(
         .collect()
 }
 
+/// Whether `col == lit` compares the column's values exactly, so equal rows are equal in the
+/// column too. The column must not be cast to a lossy supertype.
+fn equality_keeps_values_apart(col: &DataType, lit: &DataType) -> bool {
+    match (col, lit) {
+        // The literal is compared as the column's categories.
+        (DataType::Categorical(..) | DataType::Enum(..), DataType::String) => true,
+        // The literal widens to the column's scale; the column only gets more precision.
+        (DataType::Decimal(_, col_scale), DataType::Decimal(_, lit_scale)) => {
+            lit_scale <= col_scale
+        },
+        _ => col == lit,
+    }
+}
+
 /// Collect the columns that a predicate pins to a single value: the conjuncts `col == literal`
 /// where the literal is not null. Floats qualify: the rows that pass are equal under Polars' total
 /// equality, which group_by, unique and the sorted checks all use.
@@ -1376,7 +1397,13 @@ fn filter_constants(
             if !lit.is_scalar() || lit.is_null() {
                 return;
             }
-            if schema.get(col).is_none() {
+            // The comparison must not merge distinct values of the column, as it does when
+            // the operands are supercast (such as Int64 fields against Float64 fields). Only
+            // an identical dtype is known to be exact.
+            let Some(col_dtype) = schema.get(col) else {
+                return;
+            };
+            if !equality_keeps_values_apart(col_dtype, &lit.get_datatype()) {
                 return;
             }
             if !out.contains(col) {
