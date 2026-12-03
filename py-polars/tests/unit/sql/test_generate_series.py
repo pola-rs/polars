@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal
 
 import pytest
 
@@ -130,6 +131,52 @@ def test_series_table_function_in_query() -> None:
     assert res["generate_series"].to_list() == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT * FROM t, generate_series(t.a, 2)",
+            [(1, 1), (1, 2), (2, 2)],
+        ),
+        (
+            "SELECT t.a, g.v FROM t, generate_series(1, t.a) AS g(v)",
+            [(1, 1), (2, 1), (2, 2)],
+        ),
+        (
+            "SELECT a, v FROM t CROSS JOIN LATERAL generate_series(1, a) AS g(v)",
+            [(1, 1), (2, 1), (2, 2)],
+        ),
+        (
+            "SELECT t.a, g.generate_series FROM t, generate_series(1, t.a) AS g",
+            [(1, 1), (2, 1), (2, 2)],
+        ),
+        (
+            "SELECT t.a, r.v FROM t, range(0, t.a) AS r(v)",
+            [(1, 0), (2, 0), (2, 1)],
+        ),
+        (
+            "SELECT t.a, g.v FROM t LEFT JOIN LATERAL generate_series(1, t.a) AS g(v) "
+            "ON TRUE",
+            [(None, None), (1, 1), (2, 1), (2, 2)],
+        ),
+        (
+            "SELECT t.a, g.v FROM t JOIN LATERAL generate_series(1, t.a) AS g(v) "
+            "ON g.v > 1",
+            [(2, 2)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_series_table_function_reads_earlier_table(
+    query: str,
+    expected: list[tuple[int | None, int | None]],
+    engine: Literal["in-memory", "streaming"],
+) -> None:
+    t = pl.DataFrame({"a": [1, 2, None]})
+    res = pl.SQLContext(t=t).execute(query).collect(engine=engine)
+    assert sorted(res.rows(), key=lambda r: (r[0] is not None, r)) == expected
+
+
 def test_series_scalar_function() -> None:
     df = pl.DataFrame({"a": [1, 5, 3], "b": [3, 6, 1], "s": [1, 1, -1]})
     res = pl.sql(
@@ -175,7 +222,7 @@ def test_series_unnest_calendar() -> None:
 def test_series_errors() -> None:
     df = pl.DataFrame({"a": [1]})
     with pytest.raises(SQLInterfaceError, match="takes only constant arguments"):
-        pl.sql("SELECT * FROM df, generate_series(df.a, 3)", eager=True)
+        pl.sql("SELECT * FROM generate_series(df.a, 3)", eager=True)
     with pytest.raises(SQLSyntaxError, match="expects 1 to 3 arguments"):
         pl.sql("SELECT * FROM range(1, 2, 3, 4)", eager=True)
     with pytest.raises(SQLSyntaxError, match="expects 1 to 3 arguments"):

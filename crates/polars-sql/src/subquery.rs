@@ -3276,7 +3276,7 @@ pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
 
 // The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
 // count: `Some(None)` without a limit, `None` for one that isn't literal counts.
-fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
+pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
     let count = |e: &SQLExpr| match strip_nested(e) {
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Number(n, _),

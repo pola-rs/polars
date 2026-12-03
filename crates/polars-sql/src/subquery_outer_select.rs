@@ -363,8 +363,8 @@ impl SQLContext {
             return None;
         }
 
-        // Only a derived table that reads a relation it does not declare, rather than a
-        // field of one of its struct columns, could not be planned on its own.
+        // Only a derived table that reads a column or relation it does not declare, rather
+        // than a field of one of its struct columns, could not be planned on its own.
         if derived_select
             .selection
             .as_ref()
@@ -383,6 +383,9 @@ impl SQLContext {
         };
         let reads_outer = |expr: &SQLExpr| {
             visit_expressions(expr, |e| match e {
+                SQLExpr::Identifier(ident) if !schema.contains(&ident.value) => {
+                    ControlFlow::Break(())
+                },
                 SQLExpr::CompoundIdentifier(parts)
                     if match_qualifier(parts, names.iter()).is_none()
                         && !schema.contains(&parts[0].value) =>

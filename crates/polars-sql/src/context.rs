@@ -67,6 +67,7 @@ use crate::grouping_sets::{
 };
 use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
 use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
+use crate::lateral::is_series_function;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
@@ -7254,7 +7255,8 @@ impl SQLContext {
                 },
                 Err(err)
                     if tbl_expr.joins.is_empty()
-                        && matches!(tbl_expr.relation, TableFactor::Derived { .. }) =>
+                        && (matches!(tbl_expr.relation, TableFactor::Derived { .. })
+                            || is_series_function(&tbl_expr.relation)) =>
                 {
                     Err(err)
                 },
@@ -9287,7 +9289,8 @@ pub(crate) fn relation_name(factor: &TableFactor) -> Option<RelationName> {
             .map(|a| RelationName::new(vec![a.name.value.clone()]))
     };
     match factor {
-        TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| {
+        TableFactor::Table { name, alias: a, .. }
+        | TableFactor::Function { name, alias: a, .. } => alias(a).or_else(|| {
             let parts = name.0.iter().filter_map(|p| p.as_ident());
             Some(RelationName::new(parts.map(|i| i.value.clone()).collect()))
         }),
