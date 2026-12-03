@@ -17,6 +17,8 @@ from polars.io.delta._utils import _delta_cloud_root_is_ambiguous
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from deltalake import DeltaTable
+
     from polars import LazyFrame
     from polars.io.delta._scan_resolver import DeltaScanResolver
 
@@ -259,6 +261,26 @@ def plugin_scan(
         elif dataset._plugin_table_schema != table_schema:
             msg = "DeltaTable schema changed after scan creation; create a new scan"
             raise SchemaError(msg)
+    if (
+        dataset._resolved_version is None
+        and not isinstance(dataset.version, int)
+        and (dataset.version is not None or table is None)
+    ):
+        # The first resolution of a snapshot that is not named by the caller: one
+        # lookup publishes it, and concurrent first collections adopt it instead of the
+        # last finished lookup replacing it. A caller-supplied DeltaTable (live
+        # updates) and an explicit version do not wait.
+        with dataset._open_lock:
+            return _plan_scan(dataset, plr, table, options)
+    return _plan_scan(dataset, plr, table, options)
+
+
+def _plan_scan(
+    dataset: DeltaScanResolver,
+    plr: Any,
+    table: DeltaTable | None,
+    options: dict[str, Any],
+) -> tuple[LazyFrame | None, int]:
     version: int | str | datetime | None = dataset.version
     if version is None:
         # A caller-supplied DeltaTable can advance between collections. Capture its
