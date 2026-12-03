@@ -2,8 +2,8 @@
 //!
 //! Two sources, in order:
 //! 1. The `polars:sortedness` entry (see [`FileSortedness`]), trusted only for a file written by
-//!    Polars whose row count the entry repeats: other tools copy the key-value metadata of a file
-//!    through a read, sort and write.
+//!    Polars whose `created_by` and row count the entry repeats: other tools, and older Polars,
+//!    copy the key-value metadata of a file through a read, sort and write.
 //! 2. `sorting_columns` stated by every row group, together with row-group statistics that
 //!    ascend (or descend, as the sort does) across row groups. A row group's `sorting_columns`
 //!    only describe the rows of that row group.
@@ -41,15 +41,9 @@ pub fn footer_sortedness(md: &FileMetadata) -> Option<&FooterSortedness> {
     })
 }
 
-/// Was the file written by Polars?
-fn written_by_polars(md: &FileMetadata) -> bool {
-    md.created_by
-        .as_deref()
-        .is_some_and(|c| c.starts_with("Polars"))
-}
-
 fn from_polars_entry(md: &FileMetadata) -> Option<FileSortedness> {
-    if !written_by_polars(md) {
+    let created_by = md.created_by.as_deref()?;
+    if !created_by.starts_with("Polars") {
         return None;
     }
     let entry = md
@@ -58,7 +52,10 @@ fn from_polars_entry(md: &FileMetadata) -> Option<FileSortedness> {
         .iter()
         .find(|kv| kv.key == polars_parquet::write::SORTEDNESS_KEY)?;
     let sortedness = FileSortedness::from_json(entry.value.as_deref()?)?;
-    (sortedness.rows == md.num_rows as u64).then_some(sortedness)
+    // The writer repeats its `created_by` in the entry: an older Polars that copied the entry
+    // into a file of its own wrote another one.
+    (sortedness.rows == md.num_rows as u64 && sortedness.created_by == created_by)
+        .then_some(sortedness)
 }
 
 /// A value of a column to compare across row groups.
@@ -259,6 +256,7 @@ fn from_sorting_columns(md: &FileMetadata) -> Option<(FileSortedness, Vec<StatOr
     orders.truncate(n);
     let facts = FileSortedness {
         rows: md.num_rows as u64,
+        created_by: md.created_by.clone().unwrap_or_default(),
         sorted,
         constant: Vec::new(),
         parted: Vec::new(),

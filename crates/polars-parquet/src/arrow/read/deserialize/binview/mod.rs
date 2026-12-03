@@ -102,6 +102,8 @@ impl BinViewDecoder {
 
     fn initialize_predicate_equals_one_of(&mut self, needles: &[ParquetScalar]) -> &EqualsOneOf {
         self.equals_one_of.get_or_insert_with(|| {
+            // Only called for pages without validity, where a null needle never matches.
+            let needles: Vec<&ParquetScalar> = needles.iter().filter(|n| !n.is_null()).collect();
             if needles.is_empty() {
                 return Box::new(EqualsOneOf::Empty);
             }

@@ -195,6 +195,29 @@ def test_row_value_in_subquery() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("condition", "z"),
+    [
+        ("b > (SELECT avg(b) FROM u WHERE u.a = t.a)", [11, 12, 13, 14]),
+        ("EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND COLUMNS(*) >= 1", [13]),
+    ],
+)
+def test_delete_with_subquery(condition: str, z: list[int]) -> None:
+    frames = {
+        "t": pl.DataFrame(
+            {
+                "a": [3, 1, 2, 1, 3, 2],
+                "b": [5, 1, 6, 0, 2, 9],
+                "z": [10, 11, 12, 13, 14, 15],
+            }
+        ),
+        "u": pl.DataFrame({"a": [1, 2, 3], "b": [1, 7, 3]}),
+    }
+    res = pl.SQLContext(frames=frames).execute(f"DELETE FROM t WHERE {condition}")
+    expected = frames["t"].filter(pl.col("z").is_in(z))
+    assert_frame_equal(res.collect(), expected)
+
+
 def test_subquery_20732() -> None:
     lf = pl.concat(
         [
