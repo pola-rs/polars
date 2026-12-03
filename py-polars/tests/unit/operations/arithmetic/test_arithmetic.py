@@ -903,19 +903,24 @@ def test_literal_subtract_schema_13284() -> None:
 @pytest.mark.parametrize(
     ("expr", "dtype"),
     [
-        (pl.lit(-1) * pl.len(), pl.Int64),
-        (pl.lit(-1) * pl.col("u64"), pl.Int64),
-        (pl.lit(-1) // pl.col("u64"), pl.Int64),
-        (pl.lit(-1) % pl.col("u64"), pl.Int64),
+        (
+            pl.lit(-1) * pl.len(),
+            pl.Int64 if pl.get_index_type() == pl.UInt32 else pl.Int128,
+        ),
+        (pl.lit(-1) * pl.col("u64"), pl.Int128),
+        (pl.lit(-1) // pl.col("u64"), pl.Int128),
+        (pl.lit(-1) % pl.col("u64"), pl.Int128),
         (pl.lit(-1) * pl.col("u8"), pl.Int16),
         (pl.lit(300) * pl.col("u8"), pl.UInt16),
         (pl.lit(2**40) * pl.col("i32"), pl.Int64),
         (pl.lit(-1) & pl.col("u8"), pl.Int16),
         (pl.lit(300) | pl.col("u8"), pl.UInt16),
-        (pl.lit(-1) ^ pl.col("u64"), pl.Int64),
-        (pl.col("u64") * pl.lit(-1), pl.Int64),
-        (pl.lit(-1) + pl.col("u64"), pl.Int64),
+        (pl.lit(-1) ^ pl.col("u64"), pl.Int128),
+        (pl.col("u64") * pl.lit(-1), pl.Int128),
+        (pl.lit(-1) + pl.col("u64"), pl.Int128),
         (pl.lit(1) * pl.col("u64"), pl.UInt64),
+        (pl.col("u64") + 1, pl.UInt64),
+        (pl.col("u64") - 1, pl.UInt64),
         (pl.lit(1) * pl.col("u8"), pl.UInt8),
         (pl.lit(1.5) * pl.col("f32"), pl.Float32),
     ],
@@ -932,6 +937,46 @@ def test_literal_lhs_arithmetic_schema(
     ).select(o=expr)
     assert lf.collect_schema() == {"o": dtype}
     assert lf.collect(engine=engine).schema == {"o": dtype}
+
+
+@pytest.mark.parametrize("value", [-1, -(2**63), -(2**63) - 1])
+def test_uint64_negative_dyn_int_supertype_31300(value: int) -> None:
+    # A negative literal with UInt64 widens to Int128, like an Int64 column does.
+    xs = [2**64 - 1, 2**63, 0, None]
+    q = pl.LazyFrame({"x": pl.Series(xs, dtype=pl.UInt64)}).select(
+        add=pl.col("x") + value,
+        radd=value + pl.col("x"),
+        sub=pl.col("x") - value,
+        rsub=value - pl.col("x"),
+        coalesce=pl.coalesce("x", pl.lit(value)),
+        then_x=pl.when(pl.col("x") > 0).then("x").otherwise(pl.lit(value)),
+        then_lit=pl.when(pl.col("x") == 0).then(pl.lit(value)).otherwise("x"),
+        concat_list=pl.concat_list("x", pl.lit(value)),
+    )
+    expected = pl.DataFrame(
+        {
+            "add": [None if x is None else x + value for x in xs],
+            "radd": [None if x is None else value + x for x in xs],
+            "sub": [None if x is None else x - value for x in xs],
+            "rsub": [None if x is None else value - x for x in xs],
+            "coalesce": [value if x is None else x for x in xs],
+            "then_x": [2**64 - 1, 2**63, value, value],
+            "then_lit": [2**64 - 1, 2**63, value, None],
+            "concat_list": [[x, value] for x in xs],
+        },
+        schema={
+            "add": pl.Int128,
+            "radd": pl.Int128,
+            "sub": pl.Int128,
+            "rsub": pl.Int128,
+            "coalesce": pl.Int128,
+            "then_x": pl.Int128,
+            "then_lit": pl.Int128,
+            "concat_list": pl.List(pl.Int128),
+        },
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
 
 
 @pytest.mark.parametrize("dtype", INTEGER_DTYPES)
