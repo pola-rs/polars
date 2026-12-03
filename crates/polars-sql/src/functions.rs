@@ -39,7 +39,7 @@ use sqlparser::tokenizer::Span;
 
 use crate::context::{is_correlated_result_col, is_using_left_key};
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
-use crate::group_context::{is_marked_aggregate, mark_aggregate};
+use crate::group_context::{has_marked_aggregate, is_marked_aggregate, mark_aggregate};
 use crate::grouping_sets::MAX_GROUPING_ARGS;
 use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
 use crate::literal_folding::fold_scalar;
@@ -67,6 +67,11 @@ pub(crate) struct SQLFunctionVisitor<'a> {
     pub(crate) reads_rows: bool,
     /// Whether the next value argument parsed is the string input of a string function.
     pub(crate) string_input: bool,
+    /// The `ORDER BY` inside the arguments of an aggregate that is not `ARRAY_AGG` or
+    /// `STRING_AGG` (see [`split_aggregate_order_by`]).
+    pub(crate) order_by: Vec<OrderByExpr>,
+    /// The sort keys and options that the value arguments are sorted by.
+    pub(crate) value_order: Option<(Vec<Expr>, SortMultipleOptions)>,
 }
 
 /// A parsed value argument. The constant argument of an aggregate is kept apart:
@@ -1743,6 +1748,15 @@ impl PolarsSQLFunctions {
         })
     }
 
+    /// Whether the result of this aggregate depends on the order of its values.
+    fn reads_values_in_order(&self) -> bool {
+        use PolarsSQLFunctions::*;
+        matches!(
+            self,
+            ArbitraryValue | First | FirstValue | Last | MaxBy | MinBy
+        )
+    }
+
     /// Whether this is a SQL aggregate function when called without OVER.
     pub(crate) fn is_builtin_aggregate(&self) -> bool {
         use PolarsSQLFunctions::*;
@@ -1809,6 +1823,13 @@ impl SQLFunctionVisitor<'_> {
             self.filter = Some(pred);
         }
         self.reads_rows = function_name.is_builtin_aggregate();
+        let order_by = std::mem::take(&mut self.order_by);
+        if let Some(keys) = self.sort_keys(&order_by)? {
+            self.check_sort_keys(&keys.0)?;
+            if function_name.reads_values_in_order() {
+                self.value_order = Some(keys);
+            }
+        }
         self.string_input = function_name.takes_string_input();
         self.check_window_shape(&function_name)?;
         if self.window.is_some() && is_frame_aggregate(&function_name, self.is_distinct()) {
@@ -3079,7 +3100,11 @@ impl SQLFunctionVisitor<'_> {
         Ok(if self.reads_rows && is_constant_key(&parsed) {
             ValueArg::Constant(parsed)
         } else {
-            ValueArg::Rows(self.apply_filter(parsed))
+            let parsed = self.apply_filter(parsed);
+            ValueArg::Rows(match &self.value_order {
+                Some((by, options)) => parsed.sort_by(by.clone(), options.clone()),
+                None => parsed,
+            })
         })
     }
 
@@ -4126,6 +4151,33 @@ impl SQLFunctionVisitor<'_> {
     }
 
     fn apply_order_by(&mut self, expr: Expr, order_by: &[OrderByExpr]) -> PolarsResult<Expr> {
+        Ok(match self.sort_keys(order_by)? {
+            Some((by, options)) => expr.sort_by(by, options),
+            None => expr,
+        })
+    }
+
+    /// Checks the keys of an `ORDER BY`, which is not applied where it does not change the
+    /// result, as for SUM or a constant value.
+    fn check_sort_keys(&mut self, by: &[Expr]) -> PolarsResult<()> {
+        polars_ensure!(
+            !by.iter().any(has_marked_aggregate),
+            SQLSyntax: "aggregate function calls cannot be nested"
+        );
+        if let Some(schema) = self.active_schema {
+            for key in by {
+                self.ctx.with_typed_subqueries(key)?.to_field(schema)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The sort keys of `order_by`, without the constant ones, and their options. The sort is
+    /// stable, so that values sorted apart stay aligned.
+    fn sort_keys(
+        &mut self,
+        order_by: &[OrderByExpr],
+    ) -> PolarsResult<Option<(Vec<Expr>, SortMultipleOptions)>> {
         let mut by = Vec::with_capacity(order_by.len());
         let mut descending = Vec::with_capacity(order_by.len());
         let mut nulls_last = Vec::with_capacity(order_by.len());
@@ -4144,14 +4196,13 @@ impl SQLFunctionVisitor<'_> {
             descending.push(options.descending);
         }
         if by.is_empty() {
-            return Ok(expr);
+            return Ok(None);
         }
-        Ok(expr.sort_by(
-            by,
-            SortMultipleOptions::default()
-                .with_order_descending_multi(descending)
-                .with_nulls_last_multi(nulls_last),
-        ))
+        let options = SortMultipleOptions::default()
+            .with_order_descending_multi(descending)
+            .with_nulls_last_multi(nulls_last)
+            .with_maintain_order(true);
+        Ok(Some((by, options)))
     }
 
     fn apply_order_by_to_distinct_array(
@@ -4807,6 +4858,43 @@ fn list_len(e: Expr, schema: Option<&Schema>) -> Expr {
         Some(DataType::Null) => e.cast(DataType::Int64),
         _ => e.list().len().cast(DataType::Int64),
     }
+}
+
+/// Takes the `ORDER BY` out of the arguments of an aggregate other than `ARRAY_AGG` and
+/// `STRING_AGG`, which read it themselves. The aggregate reads its values in that order.
+pub(crate) fn split_aggregate_order_by(
+    func: &SQLFunction,
+    ctx: &SQLContext,
+) -> Option<(SQLFunction, Vec<OrderByExpr>)> {
+    use PolarsSQLFunctions::*;
+    let FunctionArguments::List(list) = &func.args else {
+        return None;
+    };
+    if func.over.is_some()
+        || !list
+            .clauses
+            .iter()
+            .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))
+    {
+        return None;
+    }
+    let name = PolarsSQLFunctions::try_from_sql(func, ctx).ok()?;
+    if !name.is_builtin_aggregate() || matches!(name, ArrayAgg | StringAgg) {
+        return None;
+    }
+    let mut func = func.clone();
+    let FunctionArguments::List(list) = &mut func.args else {
+        unreachable!()
+    };
+    let mut order_by = vec![];
+    list.clauses.retain(|clause| match clause {
+        FunctionArgumentClause::OrderBy(exprs) => {
+            order_by.extend(exprs.iter().cloned());
+            false
+        },
+        _ => true,
+    });
+    Some((func, order_by))
 }
 
 pub(crate) fn extract_args(func: &SQLFunction) -> PolarsResult<Vec<&FunctionArgExpr>> {
