@@ -9,7 +9,11 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
-from polars._utils.deferred_warnings import defer_warnings, issue_deferrable_warning
+from polars._utils.deferred_warnings import (
+    defer_warnings,
+    flush_current_query_warnings,
+    issue_deferrable_warning,
+)
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
 from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
@@ -444,6 +448,10 @@ class DeltaScanResolver(
         )
 
     #
+    def _after_resolve(self) -> None:
+        # Planning is over, nothing has executed: issue the warnings it raised.
+        flush_current_query_warnings()
+
     # LazyFrameResolver interface functions
     #
 

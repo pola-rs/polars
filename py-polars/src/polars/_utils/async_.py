@@ -4,7 +4,10 @@ from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from polars._dependencies import _GEVENT_AVAILABLE
-from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
+from polars._utils.deferred_warnings import (
+    flush_deferred_warnings_on_exit,
+    new_warning_queue,
+)
 from polars._utils.wrap import wrap_df
 
 if TYPE_CHECKING:
@@ -19,7 +22,7 @@ T = TypeVar("T")
 
 
 class _GeventDataFrameResult(Generic[T]):
-    __slots__ = ("_result", "_value", "_watcher")
+    __slots__ = ("_result", "_value", "_watcher", "warnings")
 
     def __init__(self) -> None:
         if not _GEVENT_AVAILABLE:
@@ -32,6 +35,7 @@ class _GeventDataFrameResult(Generic[T]):
         from gevent.event import AsyncResult  # type: ignore[import-untyped]
         from gevent.hub import get_hub  # type: ignore[import-untyped]
 
+        self.warnings = new_warning_queue()
         self._value: None | Exception | PyDataFrame | list[PyDataFrame] = None
         self._result = AsyncResult()
 
@@ -43,7 +47,7 @@ class _GeventDataFrameResult(Generic[T]):
         block: bool = True,  # noqa: FBT001
         timeout: float | int | None = None,
     ) -> T:
-        with flush_deferred_warnings_on_exit():
+        with flush_deferred_warnings_on_exit(self.warnings):
             return self.result.get(block=block, timeout=timeout)
 
     @property
@@ -75,16 +79,17 @@ class _GeventDataFrameResult(Generic[T]):
 
 
 class _AioDataFrameResult(Awaitable[T], Generic[T]):
-    __slots__ = ("loop", "result")
+    __slots__ = ("loop", "result", "warnings")
 
     def __init__(self) -> None:
         from asyncio import get_event_loop
 
+        self.warnings = new_warning_queue()
         self.loop = get_event_loop()
         self.result: Future[T] = self.loop.create_future()
 
     def __await__(self) -> Generator[Any, None, T]:
-        with flush_deferred_warnings_on_exit():
+        with flush_deferred_warnings_on_exit(self.warnings):
             return (yield from self.result.__await__())
 
     def _callback(

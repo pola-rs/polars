@@ -8,7 +8,10 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from polars._dependencies import import_optional
 from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
-from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
+from polars._utils.deferred_warnings import (
+    collect_warnings_into,
+    flush_deferred_warnings_on_exit,
+)
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_df
 from polars._warnings import issue_warning
@@ -426,7 +429,8 @@ class _LocalEngine(Engine):
         result: AsyncResult[DataFrame] = (
             _GeventDataFrameResult() if gevent else _AioDataFrameResult()
         )
-        ldf.collect_with_callback(self.name, result._callback)
+        with collect_warnings_into(result.warnings):
+            ldf.collect_with_callback(self.name, result._callback)
         return result
 
     def collect_batches(
@@ -475,12 +479,13 @@ class _LocalEngine(Engine):
         result: AsyncResult[list[DataFrame]] = (
             _GeventDataFrameResult() if gevent else _AioDataFrameResult()
         )
-        plr.collect_all_with_callback(
-            [lf._ldf for lf in lfs],
-            self.name,
-            optimizations._pyoptflags,
-            result._callback_all,
-        )
+        with collect_warnings_into(result.warnings):
+            plr.collect_all_with_callback(
+                [lf._ldf for lf in lfs],
+                self.name,
+                optimizations._pyoptflags,
+                result._callback_all,
+            )
         return result
 
     def sink_parquet(
@@ -690,12 +695,21 @@ class _CollectBatches:
     def __iter__(self) -> _CollectBatches:
         return self
 
-    def __next__(self) -> DataFrame:
+    def _start(self) -> None:
+        # The query is planned, and the warnings of its resolvers issued, when it
+        # starts, on this thread and before any batch exists: a batch already pulled
+        # is never dropped by a warning raised as an error, and a consumer of the
+        # stream (a Delta commit) does not begin on a query whose warning is an error.
         with flush_deferred_warnings_on_exit():
-            return wrap_df(next(self._inner))
+            self._inner.start()
+
+    def __next__(self) -> DataFrame:
+        self._start()
+        return wrap_df(next(self._inner))
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         with flush_deferred_warnings_on_exit():
+            self._inner.start()
             return self._inner.__arrow_c_stream__(requested_schema)
 
 

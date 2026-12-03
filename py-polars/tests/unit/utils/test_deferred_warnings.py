@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 import warnings
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import polars as pl
 from polars._utils.deferred_warnings import (
     defer_warnings,
+    flush_current_query_warnings,
     flush_deferred_warnings,
     flush_deferred_warnings_on_exit,
     issue_deferrable_warning,
 )
 from polars.exceptions import PerformanceWarning
+from polars.lazyframe.resolver import LazyFrameResolver
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from polars._typing import SchemaDict
 
 
 def test_deferred_warnings_flush_not_inside_defer() -> None:
@@ -74,3 +85,122 @@ def test_deferred_warning_error_raises_inside_an_exception_handler() -> None:
                 flush_deferred_warnings_on_exit(),
             ):
                 pass
+
+
+class _WarningResolver(LazyFrameResolver):
+    """Resolves to two rows, queueing a warning while it does (as the Delta ones do)."""
+
+    def __init__(
+        self, message: str, rendezvous: threading.Barrier | None = None
+    ) -> None:
+        self.message = message
+        self.rendezvous = rendezvous
+
+    def _after_resolve(self) -> None:
+        flush_current_query_warnings()
+
+    def schema(self) -> SchemaDict:
+        return {"a": pl.Int64}
+
+    def resolve_lazyframe(self, **_: Any) -> pl.LazyFrame:
+        if self.rendezvous is not None:
+            self.rendezvous.wait(timeout=30)
+        with defer_warnings():
+            issue_deferrable_warning(self.message, PerformanceWarning)
+        return pl.LazyFrame({"a": [1, 2]})
+
+
+def test_warning_error_stops_a_sink_before_it_writes(tmp_path: Path) -> None:
+    path = tmp_path / "out.parquet"
+    seen: list[int] = []
+    # A fresh resolver per call: an unversioned resolver's plan is cached.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        with pytest.raises(PerformanceWarning, match="planning"):
+            _WarningResolver("planning").lazy().sink_parquet(path)
+        with pytest.raises(PerformanceWarning, match="planning"):
+            _WarningResolver("planning").lazy().sink_batches(
+                lambda df: seen.extend(df["a"]) or False
+            )
+        # The raised warning was consumed, not left for the next query.
+        assert pl.LazyFrame({"a": [1]}).collect().height == 1
+    assert not path.exists()
+    assert seen == []
+
+
+def test_deferred_warnings_are_issued_before_execution_and_once() -> None:
+    order: list[str] = []
+
+    def side_effect(df: pl.DataFrame) -> bool:
+        order.append("executed")
+        return False
+
+    def hook(message: object, *_: object, **__: object) -> None:
+        order.append(str(message))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = hook  # type: ignore[assignment]
+        _WarningResolver("planning").lazy().sink_batches(side_effect)
+    assert order[0] == "planning"
+    assert set(order[1:]) == {"executed"}
+
+
+def test_deferred_warnings_belong_to_their_own_query() -> None:
+    issued: list[tuple[int, str]] = []
+
+    def hook(message: object, *_: object, **__: object) -> None:
+        issued.append((threading.get_ident(), str(message)))
+
+    # Both resolvers run at the same time, each queueing before either query flushes.
+    rendezvous = threading.Barrier(2)
+    idents: dict[str, int] = {}
+
+    def collect(name: str) -> None:
+        idents[name] = threading.get_ident()
+        _WarningResolver(name, rendezvous).lazy().collect()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = hook  # type: ignore[assignment]
+        threads = [threading.Thread(target=collect, args=(n,)) for n in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert sorted(issued) == sorted([(idents["a"], "a"), (idents["b"], "b")]), (
+        "each warning is issued on its own query's thread, once"
+    )
+
+
+def test_deferred_warnings_belong_to_their_own_async_query() -> None:
+    async def run() -> None:
+        issued: list[str] = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.showwarning = lambda m, *_, **__: issued.append(str(m))  # type: ignore[assignment]
+            a = _WarningResolver("a").lazy().collect_async()
+            b = _WarningResolver("b").lazy().collect_async()
+            await b
+            assert issued == ["b"]
+            await a
+            assert issued == ["b", "a"]
+
+    asyncio.run(run())
+
+
+def test_deferred_warnings_of_collect_batches_stop_it_before_the_first_batch() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        for lazy in (False, True):
+            with pytest.raises(PerformanceWarning, match="planning"):
+                list(_WarningResolver("planning").lazy().collect_batches(lazy=lazy))
+        assert pl.LazyFrame({"a": [1]}).collect().height == 1
+
+
+def test_deferred_warnings_of_collect_batches_keep_the_pulled_batch() -> None:
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        batches = _WarningResolver("planning").lazy().collect_batches(lazy=True)
+        assert pl.concat(batches)["a"].to_list() == [1, 2]
+    assert [str(w.message) for w in record] == ["planning"]
