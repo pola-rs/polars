@@ -119,6 +119,9 @@ pub trait DslResolverTrait {
     /// Called once the resolvers of a plan have run, before the plan is optimized further and
     /// executed. An error stops the query before it has any effect.
     ///
+    /// A Python resolver whose schema was inferred is also called right after that, since the
+    /// optimizer may remove its node before it runs: it can be called more than once per query.
+    ///
     /// Runs on the thread that plans: the caller's for the synchronous entry points
     /// (`collect`, `collect_all`, sinks, the start of `collect_batches`). The asynchronous
     /// ones and background queries plan on a worker thread of their own, where it runs too.
