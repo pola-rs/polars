@@ -714,6 +714,11 @@ impl Expr {
         self.map_unary(FunctionExpr::Truncate { decimals })
     }
 
+    /// Raise the first non-null string as an error. Null rows give null of dtype `Null`.
+    pub fn raise_error(self) -> Self {
+        self.map_unary(FunctionExpr::RaiseError)
+    }
+
     /// Floor underlying floating point array to the lowest integers smaller or equal to the float value.
     #[cfg(feature = "round_series")]
     pub fn floor(self) -> Self {
