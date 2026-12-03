@@ -2378,8 +2378,9 @@ def test_delta_plugin_retries_native_planning_when_a_supplied_table_advances(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("schema_only", [False, True])
 def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schema_only: bool
 ) -> None:
     import threading
 
@@ -2406,7 +2407,11 @@ def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
 
     def collect() -> None:
         scan = resolver._plugin_scan(
-            projection=None, filter_columns=None, statistics_columns=None, limit=None
+            projection=None,
+            filter_columns=None,
+            statistics_columns=None,
+            limit=None,
+            schema_only=schema_only,
         )
         assert scan is not None
         versions.append(scan[1])
@@ -2432,3 +2437,27 @@ def test_delta_plugin_concurrent_first_collections_adopt_one_snapshot(
     inner[0].join()
     assert len(versions) == 2
     assert versions[0] == versions[1] == resolver._resolved_version
+
+
+@pytest.mark.write_disk
+def test_delta_plugin_supplied_table_metadata_commit_keeps_the_scan_usable(
+    tmp_path: Path,
+) -> None:
+    deltalake = pytest.importorskip("deltalake")
+
+    metadata = {f"k{i}": i for i in range(6)}
+    path = _table(
+        tmp_path / "t",
+        [_field("a", "long", **metadata), _field("b", "long", **metadata)],
+        [pl.DataFrame({"a": [1], "b": [2]})],
+    )
+    table = deltalake.DeltaTable(path)
+    scan = pl.scan_delta(table)
+    assert scan.collect_schema() == {"a": pl.Int64, "b": pl.Int64}
+    # A commit that does not touch the schema; deltalake writes the field metadata in
+    # another order each time it reads it.
+    table.alter.set_table_properties({"delta.appendOnly": "false"})
+    table.update_incremental()
+    restored = pickle.loads(pickle.dumps(scan))
+    assert restored.collect().rows() == [(1, 2)]
+    assert scan.collect().rows() == [(1, 2)]

@@ -20,6 +20,7 @@ from polars.io.delta._utils import (
     _extract_table_statistics_from_delta_add_actions,
     _native_uri_from_delta_table_uri,
     _resolve_delta_lake_uri,
+    _table_schema_json_changed,
 )
 from polars.io.parquet.functions import scan_parquet
 from polars.io.scan_options.cast_options import ScanCastOptions
@@ -783,11 +784,9 @@ class DeltaScanResolver(
         if self.table_uri().startswith("lakefs://"):
             uri = "lakefs://" + uri.removeprefix("s3://")
         # A query or fragment can hold a signed URL's token: keep it out of messages.
-        for marker in ("#", "?"):
-            uri, found, _ = uri.partition(marker)
-            if found:
-                uri = f"{uri}{marker}<redacted>"
-                break
+        cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
+        if cut is not None:
+            uri = f"{uri[: cut + 1]}<redacted>"
         return uri
 
     def table(self) -> DeltaTable:
@@ -885,7 +884,7 @@ class DeltaScanResolver(
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
             if self._plugin_table_schema is not None:
-                changed = table.schema().to_json() != self._plugin_table_schema
+                changed = _table_schema_json_changed(self._plugin_table_schema, table)
             else:
                 expected = self._table_schema if self.use_pyarrow else self._schema
                 changed = expected is not None and Schema(table.schema()) != expected
