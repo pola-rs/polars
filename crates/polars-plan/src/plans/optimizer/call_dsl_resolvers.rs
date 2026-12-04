@@ -123,6 +123,22 @@ pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
     Ok(())
 }
 
+/// [`notify_resolvers`] on this thread, or, inside [`defer_after_resolve`], at its caller's.
+pub fn notify_or_defer_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let deferred = DEFERRED_AFTER_RESOLVE.with_borrow_mut(|d| match d {
+        Some(d) => {
+            d.extend(resolvers.iter().cloned());
+            true
+        },
+        None => false,
+    });
+    if deferred {
+        Ok(())
+    } else {
+        notify_resolvers(resolvers)
+    }
+}
+
 /// Calls the resolvers. With `only`, just those nodes.
 #[expect(clippy::disallowed_types)]
 pub(super) fn call_dsl_resolvers(
@@ -502,16 +518,7 @@ pub(super) fn call_dsl_resolvers(
     // Let the resolvers react to what the others did (a Python one issues its queued warnings),
     // before anything executes: an error stops the query before it has any effect, such as
     // writing a sink. A planner that runs off the caller's thread defers this to it.
-    let deferred = DEFERRED_AFTER_RESOLVE.with_borrow_mut(|d| match d {
-        Some(d) => {
-            d.extend(resolvers_ran.iter().cloned());
-            true
-        },
-        None => false,
-    });
-    if !deferred {
-        notify_resolvers(&resolvers_ran)?;
-    }
+    notify_or_defer_resolvers(&resolvers_ran)?;
 
     Ok(())
 }

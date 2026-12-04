@@ -276,9 +276,8 @@ async fn fetch_metadata(
         }
         // Schema inference may have queued warnings: issue them before anything executes, also
         // for a resolver the optimizer removes later. No Python call without a Python resolver.
-        for resolver in schema_resolvers.values() {
-            resolver.after_resolve()?;
-        }
+        let resolvers: Vec<_> = schema_resolvers.values().cloned().collect();
+        crate::plans::optimizer::call_dsl_resolvers::notify_or_defer_resolvers(&resolvers)?;
     }
     if out.is_err() {
         drop(futures);
