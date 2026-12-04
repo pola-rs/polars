@@ -2499,6 +2499,47 @@ def test_delta_paths_match_is_not_a_bare_suffix() -> None:
     assert not match(["/t/b.parquet"], [])
 
 
+def test_delta_paths_match_cloud_paths_from_unescaped_log() -> None:
+    import threading
+
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    s3 = CountingS3()
+    threading.Thread(target=s3.server.serve_forever, daemon=True).start()
+    s3.client.create_bucket(Bucket="bucket")
+    try:
+        storage_options = {
+            "AWS_ACCESS_KEY_ID": s3.storage_options["aws_access_key_id"],
+            "AWS_SECRET_ACCESS_KEY": s3.storage_options["aws_secret_access_key"],
+            "AWS_REGION": s3.storage_options["aws_region"],
+            "AWS_ENDPOINT_URL": s3.endpoint,
+            "AWS_ALLOW_HTTP": "true",
+            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+        }
+        pl.DataFrame({"p": ["a b"], "x": [1]}).write_delta(
+            "s3://bucket/unescaped",
+            storage_options=storage_options,
+            delta_write_options={"partition_by": "p"},
+        )
+        table = DeltaTable("s3://bucket/unescaped", storage_options=storage_options)
+        uris = table.file_uris()
+        root = _table_root(table.table_uri)
+        written = pl.DataFrame(table.get_add_actions())
+        assert "p=a%20b/" in uris[0]
+        assert _paths_match(uris, written, root)
+
+        # A log not written by delta-rs keeps the space in the directory name
+        # unescaped, and escapes it once in the path.
+        spark_style = written.with_columns(
+            pl.col("path").str.replace("%2520", "%20", literal=True)
+        )
+        assert spark_style["path"][0] != written["path"][0]
+        assert _paths_match(uris, spark_style, root)
+        assert not _paths_match(uris, spark_style)
+    finally:
+        s3.server.shutdown()
+
+
 def test_scan_delta_credential_provider_may_open_its_own_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -98,7 +98,9 @@ def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
     ).encode("latin-1")
 
 
-def _paths_match(paths: list[str], add_actions: pl.DataFrame) -> bool:
+def _paths_match(
+    paths: list[str], add_actions: pl.DataFrame, table_root: str | None = None
+) -> bool:
     """Check that `file_uris()` and the add actions list the same files in order."""
     from urllib.parse import unquote
 
@@ -110,7 +112,13 @@ def _paths_match(paths: list[str], add_actions: pl.DataFrame) -> bool:
         return False
     for path, add_path in zip(paths, add_actions["path"], strict=True):
         rel = unquote(add_path)
-        if path != rel and not path.endswith("/" + rel):
+        if path == rel or path.endswith("/" + rel):
+            continue
+        # Cloud file_uris() keep a URL path, while a log may leave a space or a
+        # non-ASCII character in a directory name unescaped.
+        if table_root is None or path != _dv_path_key(
+            table_root + add_path, table_root
+        ):
             return False
     return True
 
@@ -478,7 +486,7 @@ class DeltaScanResolver(
         else:
             table_statistics = None
         # A caller-owned table can advance between the file list and the add actions.
-        paths_match = _paths_match(paths, add_actions)
+        paths_match = _paths_match(paths, add_actions, _table_root(table.table_uri))
         if not paths_match and not partition_columns:
             # The counts and statistics belong to other files than those scanned.
             table_statistics = None
