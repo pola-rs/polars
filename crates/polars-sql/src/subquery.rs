@@ -3573,8 +3573,49 @@ pub(crate) fn visit_foreign_qualifiers(
     let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
 }
 
+/// The FROM items of the query blocks of `query`, the items of their nested joins included,
+/// without those of its nested queries.
+pub(crate) fn block_factors(query: &Query) -> Vec<&TableFactor> {
+    fn from_set_expr<'a>(body: &'a SetExpr, factors: &mut Vec<&'a TableFactor>) {
+        match body {
+            SetExpr::Select(select) => {
+                for tbl in &select.from {
+                    from_table(tbl, factors);
+                }
+            },
+            SetExpr::SetOperation { left, right, .. } => {
+                from_set_expr(left, factors);
+                from_set_expr(right, factors);
+            },
+            _ => {},
+        }
+    }
+    fn from_table<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+        for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+            factors.push(factor);
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = factor
+            {
+                from_table(table_with_joins, factors);
+            }
+        }
+    }
+    let mut factors = Vec::new();
+    from_set_expr(&query.body, &mut factors);
+    factors
+}
+
+/// The relations the query blocks of `query` declare, without those of its nested queries.
+pub(crate) fn declared_in_block(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
+    block_factors(query)
+        .into_iter()
+        .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
+        .collect()
+}
+
 /// The relations declared anywhere in `query`, its subqueries included.
-pub(crate) fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
+fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
     struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
 
     impl Visitor for Declared<'_> {

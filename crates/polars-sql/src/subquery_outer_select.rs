@@ -34,14 +34,16 @@ use sqlparser::ast::{
 
 use crate::SQLContext;
 use crate::catalog::CatalogSpellings;
-use crate::context::{RelationName, combine_conditions, match_qualifier};
+use crate::context::{
+    RelationName, combine_conditions, is_correlated_result_col, is_using_left_key, match_qualifier,
+};
 use crate::dyn_visit::{self, visit_expressions};
 use crate::functions::PolarsSQLFunctions;
 use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, expr_references_any_column,
     has_column_selector, is_column_selector,
 };
-use crate::subquery::{declared_anywhere, eligible_query_block, strip_nested};
+use crate::subquery::{declared_in_block, eligible_query_block, strip_nested};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
 
@@ -320,39 +322,16 @@ impl SQLContext {
         {
             return None;
         }
-        let (names, schema) = if derived_select.from.is_empty() {
-            (Vec::new(), SchemaRef::default())
-        } else {
-            let mut from_only = derived_select.clone();
-            from_only.projection.clear();
-            from_only.selection = None;
-            let (names, _, schema) = self.isolated().resolve_subquery_from(&from_only).ok()??;
-            (names, schema)
-        };
         // `*` of a single relation selects its columns.
-        let wildcard_items: Vec<(&str, SQLExpr)> = match derived_select.projection.as_slice() {
-            [SelectItem::Wildcard(options)]
-                if *options == WildcardAdditionalOptions::default()
-                    && matches!(derived_select.from.as_slice(), [from] if from.joins.is_empty()) =>
-            {
-                schema
-                    .iter_names()
-                    .map(|name| {
-                        (
-                            name.as_str(),
-                            SQLExpr::Identifier(Ident::new(name.as_str())),
-                        )
-                    })
-                    .collect()
+        let is_wildcard = match derived_select.projection.as_slice() {
+            [SelectItem::Wildcard(options)] => {
+                *options == WildcardAdditionalOptions::default()
+                    && matches!(derived_select.from.as_slice(), [from] if from.joins.is_empty())
             },
-            _ => Vec::new(),
+            _ => false,
         };
-        let is_wildcard = !wildcard_items.is_empty();
         let mut items: Vec<(&str, &SQLExpr)> = Vec::new();
         let mut aliases: Vec<&str> = Vec::new();
-        if is_wildcard {
-            items.extend(wildcard_items.iter().map(|(name, expr)| (*name, expr)));
-        }
         for item in derived_select.projection.iter().filter(|_| !is_wildcard) {
             let (name, expr) = match item {
                 SelectItem::ExprWithAlias { expr, alias } => {
@@ -376,6 +355,30 @@ impl SQLContext {
             }
             items.push((name, expr));
         }
+        let (names, schema) = if derived_select.from.is_empty() {
+            (Vec::new(), SchemaRef::default())
+        } else {
+            let mut from_only = derived_select.clone();
+            from_only.projection.clear();
+            from_only.selection = None;
+            let (names, _, schema) = self.isolated().resolve_subquery_from(&from_only).ok()??;
+            (names, schema)
+        };
+        let wildcard_items: Vec<(&str, SQLExpr)> = if is_wildcard {
+            schema
+                .iter_names()
+                .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
+                .map(|name| {
+                    (
+                        name.as_str(),
+                        SQLExpr::Identifier(Ident::new(name.as_str())),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        items.extend(wildcard_items.iter().map(|(name, expr)| (*name, expr)));
         // An item may read the alias of another one, which is not kept.
         let reads_alias = items.iter().any(|(own_name, expr)| {
             visit_expressions(*expr, |e| {
@@ -547,7 +550,7 @@ fn is_inner_column(expr: &SQLExpr, names: &[RelationName], schema: &Schema) -> b
 /// Breaks on a column that is read outside the relations `names`, whose columns are
 /// `schema`: an unqualified name they don't have, or a qualified name of another relation
 /// that is not a field of one of their struct columns. In a nested query, only a qualified
-/// name that also names no relation of that query counts.
+/// name that also names no relation of the nested queries around it counts.
 struct OuterReads<'a> {
     names: &'a [RelationName],
     schema: &'a Schema,
@@ -559,7 +562,7 @@ impl Visitor for OuterReads<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.nested.push(declared_anywhere(query, self.spellings));
+        self.nested.push(declared_in_block(query, self.spellings));
         ControlFlow::Continue(())
     }
 

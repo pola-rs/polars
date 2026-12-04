@@ -2985,6 +2985,18 @@ def test_scalar_subquery_derived_table_reads_outer_unsupported(query: str) -> No
             """,
             [(1, 1), (2, 2), (3, 3)],
         ),
+        # The `o` of the derived table in the nested query is visible only there.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM (SELECT a FROM t AS o) AS i
+                    WHERE i.a = m.a AND i.a = o.a
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
         # The `o` of the nested query is its own relation.
         (
             """

@@ -40,7 +40,8 @@ use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    declared_anywhere, literal_count, literal_row_range, row_indexed_once, strip_nested,
+    block_factors, declared_in_block, literal_count, literal_row_range, row_indexed_once,
+    strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -84,15 +85,38 @@ impl Inner<'_> {
 /// The columns the derived table reads outside its own relations, or `Break` if it reads the
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
-/// `unnest` is kept. A nested query reads an outer column by a qualified name of a relation
-/// it doesn't declare itself; `nested` holds the relations of each nested query.
+/// `unnest` is kept. A nested query reads an outer column by a qualified name that names
+/// neither a relation nor a column of the nested queries around it; `nested` holds those,
+/// with `None` for columns that are not known. `local` collects the names that may read a
+/// column of a nested query.
 struct OuterColumns<'a, 'b> {
     ctx: &'a SQLContext,
     inner: &'a Inner<'b>,
     unnest: Option<&'a SQLExpr>,
     query_depth: usize,
-    nested: Vec<Vec<RelationName>>,
+    nested: Vec<(Vec<RelationName>, Option<Schema>)>,
     found: Vec<SQLExpr>,
+    local: Vec<SQLExpr>,
+}
+
+impl OuterColumns<'_, '_> {
+    /// The relations of the query blocks of `query`, and their columns if each of them can
+    /// be planned on its own.
+    fn block_scope(&self, query: &Query) -> (Vec<RelationName>, Option<Schema>) {
+        let names = declared_in_block(query, self.ctx.catalog_spellings());
+        let mut ctx = self.ctx.isolated();
+        let mut schema = Schema::default();
+        for factor in block_factors(query) {
+            let Ok((_, mut frame)) = ctx.get_table(factor) else {
+                return (names, None);
+            };
+            let Ok(frame_schema) = ctx.get_frame_schema(&mut frame) else {
+                return (names, None);
+            };
+            schema.merge((*frame_schema).clone());
+        }
+        (names, Some(schema))
+    }
 }
 
 impl Visitor for OuterColumns<'_, '_> {
@@ -101,8 +125,8 @@ impl Visitor for OuterColumns<'_, '_> {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.query_depth += 1;
         if self.query_depth > 1 {
-            self.nested
-                .push(declared_anywhere(query, self.ctx.catalog_spellings()));
+            let scope = self.block_scope(query);
+            self.nested.push(scope);
         }
         ControlFlow::Continue(())
     }
@@ -117,11 +141,21 @@ impl Visitor for OuterColumns<'_, '_> {
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
         if self.query_depth > 1 {
-            if reads_outer_from_nested(expr, &self.nested)
-                && !self.inner.binds(expr)
-                && !self.found.contains(expr)
-            {
-                self.found.push(expr.clone());
+            if let SQLExpr::CompoundIdentifier(parts) = expr {
+                let mut local = false;
+                for (names, schema) in self.nested.iter().rev() {
+                    if match_qualifier(parts, names.iter()).is_some() {
+                        return ControlFlow::Continue(());
+                    }
+                    local |= schema
+                        .as_ref()
+                        .is_none_or(|schema| schema.contains(&parts[0].value));
+                }
+                if local {
+                    self.local.push(expr.clone());
+                } else if !self.inner.binds(expr) && !self.found.contains(expr) {
+                    self.found.push(expr.clone());
+                }
             }
             return ControlFlow::Continue(());
         }
@@ -166,7 +200,7 @@ impl Visitor for OuterColumns<'_, '_> {
 
 /// Whether `expr`, in a nested query, is a qualified name of a relation that none of the
 /// nested queries around it declares.
-fn reads_outer_from_nested(expr: &SQLExpr, nested: &[Vec<RelationName>]) -> bool {
+fn names_no_nested_relation(expr: &SQLExpr, nested: &[Vec<RelationName>]) -> bool {
     matches!(expr, SQLExpr::CompoundIdentifier(parts)
         if nested.iter().all(|names| match_qualifier(parts, names.iter()).is_none()))
 }
@@ -186,7 +220,7 @@ impl VisitorMut for ReadDomain<'_> {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.query_depth += 1;
         if self.query_depth > 1 {
-            self.nested.push(declared_anywhere(query, self.spellings));
+            self.nested.push(declared_in_block(query, self.spellings));
         }
         ControlFlow::Continue(())
     }
@@ -200,7 +234,7 @@ impl VisitorMut for ReadDomain<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        if (self.query_depth == 1 || reads_outer_from_nested(expr, &self.nested))
+        if (self.query_depth == 1 || names_no_nested_relation(expr, &self.nested))
             && let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr)
         {
             *expr = column.clone();
@@ -731,8 +765,12 @@ impl SQLContext {
             query_depth: 0,
             nested: Vec::new(),
             found: Vec::new(),
+            local: Vec::new(),
         };
-        if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break() {
+        // A name that may read a column of a nested query is not replaced anywhere.
+        if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break()
+            || outer.found.iter().any(|e| outer.local.contains(e))
+        {
             return None;
         }
         let found = outer.found;
