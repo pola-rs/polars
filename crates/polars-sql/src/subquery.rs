@@ -3801,16 +3801,9 @@ pub(crate) fn derived_column_names(
     } else {
         Vec::new()
     };
-    let mut names = Vec::new();
+    let mut names: Vec<PlSmallStr> = Vec::new();
     for item in &select.projection {
         match item {
-            SelectItem::ExprWithAlias { alias, .. } => names.push(alias.value.as_str().into()),
-            SelectItem::UnnamedExpr(SQLExpr::Identifier(ident)) => {
-                names.push(ident.value.as_str().into())
-            },
-            SelectItem::UnnamedExpr(SQLExpr::CompoundIdentifier(parts)) => {
-                names.push(parts.last()?.value.as_str().into())
-            },
             SelectItem::Wildcard(options) if *options == WildcardAdditionalOptions::default() => {
                 names.extend(factor_names.iter().flatten().cloned());
             },
@@ -3832,10 +3825,27 @@ pub(crate) fn derived_column_names(
                 })?;
                 names.extend(factor_names[index].iter().cloned());
             },
-            _ => return None,
+            _ => names.push(item_name(item)?.value.as_str().into()),
         }
     }
+    // Items of the same name are renamed when planned.
+    if names.iter().collect::<PlHashSet<_>>().len() != names.len() {
+        return None;
+    }
     Some(names)
+}
+
+/// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.
+pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+            SQLExpr::Identifier(ident) => Some(ident),
+            SQLExpr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The names of the columns of `factor`, planned on its own, or named by its SELECT items

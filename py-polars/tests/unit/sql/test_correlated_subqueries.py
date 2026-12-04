@@ -3152,6 +3152,11 @@ def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -
         "SELECT o.x, l.* FROM o, LATERAL (SELECT * FROM t WHERE t.k = o.x) AS l",
         # The item keeps the name of the outer column it reads.
         "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT o.x) AS d) AS l",
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT (o.x) FROM t) AS d) AS l",
+        'SELECT o.x, l.a, l.b FROM o, LATERAL (SELECT * FROM (SELECT o.x, t.k AS "x" FROM t) AS d(a, b)) AS l',
+        # A derived table can't read the relations of the query it is in.
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d) AS l",
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d WHERE EXISTS (SELECT 1 FROM t WHERE t.a > x * 15)) AS l",
     ],
 )
 def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
@@ -3178,6 +3183,21 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # As do items of the same name.
+    frames["o"] = pl.DataFrame({"x": [1], "k:1": [99]})
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:1" AS v FROM (SELECT t.k, u.k FROM t CROSS JOIN u WHERE t.k = o.x) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # The planner renames one of the outer and inner items of the same name.
+    frames["o"] = pl.DataFrame({"k": [9]})
+    query = "SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT o.k, t.k FROM t) AS d) AS l"
+    with pytest.raises(pl.exceptions.SQLInterfaceError):
+        pl.SQLContext(frames).execute(query, eager=True)
+    query = "SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT o.k AS k, t.k FROM t) AS d) AS l"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(9,)]
     # An outer column read by a nested query keeps its name.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1, 2]})},
