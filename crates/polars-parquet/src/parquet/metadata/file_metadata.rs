@@ -218,6 +218,7 @@ impl FileMetadata {
         let CompactFileMetaData {
             version,
             schema,
+            unrecognized,
             num_rows,
             mut row_groups,
             key_value_metadata,
@@ -229,7 +230,7 @@ impl FileMetadata {
             mut footer_buf,
         } = compact;
 
-        let schema_descr = SchemaDescriptor::try_from_thrift(&schema)?;
+        let schema_descr = SchemaDescriptor::try_from_thrift(&schema, &unrecognized)?;
 
         if let Some(decryptor) = &decryptor
             && let Some(buf) =

@@ -143,10 +143,23 @@ fn read_file_metadata(
     let mut column_orders: Option<Vec<ColumnOrderTag>> = None;
     let mut encryption_algorithm: Option<EncryptionAlgorithm> = None;
     let mut footer_signing_key_metadata: Option<Vec<u8>> = None;
+    let mut unrecognized: Vec<usize> = Vec::new();
 
     read_struct_fields!(prot, |f| {
         1 => version = Some(prot.read_i32()?),
-        2 => schema = Some(read_list(prot, read_schema_element)?),
+        2 => {
+            // a repeated `schema` replaces the earlier one, so do its unrecognized indices
+            unrecognized.clear();
+            let mut index = 0;
+            schema = Some(read_list(prot, |p| {
+                let (element, is_unrecognized) = read_schema_element(p)?;
+                if is_unrecognized {
+                    unrecognized.push(index);
+                }
+                index += 1;
+                Ok(element)
+            })?);
+        },
         3 => num_rows = Some(prot.read_i64()?),
         4 => row_groups = Some(read_list(prot, |p| read_row_group(p, origin_ptr))?),
         5 => key_value_metadata = Some(read_list(prot, read_key_value)?),
@@ -159,6 +172,7 @@ fn read_file_metadata(
     Ok(CompactFileMetaData {
         version: version.require("FileMetaData.version")?,
         schema: schema.require("FileMetaData.schema")?,
+        unrecognized,
         num_rows: num_rows.require("FileMetaData.num_rows")?,
         row_groups: row_groups.require("FileMetaData.row_groups")?,
         key_value_metadata,
@@ -232,12 +246,15 @@ fn read_aes_gcm_v1(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<Aes
     })
 }
 
-/// Decode a `SchemaElement`.
+/// Decode a `SchemaElement`, and whether its `logical_type` holds a variant
+/// this reader doesn't know (which the format type has no way to hold).
 ///
 /// Same shape as `polars_parquet_format::SchemaElement`. We keep the format
 /// type because polars's `SchemaDescriptor::try_from_thrift` consumes it
 /// directly and refactoring that crosses the format-crate boundary.
-fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<SchemaElement> {
+fn read_schema_element(
+    prot: &mut ThriftSliceInputProtocol<'_>,
+) -> ParquetResult<(SchemaElement, bool)> {
     use polars_parquet_format::{ConvertedType, FieldRepetitionType, LogicalType, Type};
 
     let mut type_: Option<Type> = None;
@@ -250,6 +267,7 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
     let mut precision: Option<i32> = None;
     let mut field_id: Option<i32> = None;
     let mut logical_type: Option<LogicalType> = None;
+    let mut unrecognized_logical_type = false;
 
     read_struct_fields!(prot, |f| {
         1 => type_ = Some(Type(prot.read_i32()?)),
@@ -261,10 +279,13 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
         7 => scale = Some(prot.read_i32()?),
         8 => precision = Some(prot.read_i32()?),
         9 => field_id = Some(prot.read_i32()?),
-        10 => logical_type = read_logical_type(prot)?,
+        10 => {
+            logical_type = read_logical_type(prot)?;
+            unrecognized_logical_type = logical_type.is_none();
+        },
     });
 
-    Ok(SchemaElement {
+    let element = SchemaElement {
         type_,
         type_length,
         repetition_type,
@@ -275,7 +296,8 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
         precision,
         field_id,
         logical_type,
-    })
+    };
+    Ok((element, unrecognized_logical_type))
 }
 
 /// Decode a `RowGroup` into a [`CompactRowGroup`].
@@ -648,7 +670,7 @@ fn read_column_order(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<C
 /// Kept as `polars_parquet_format::LogicalType` so polars's `SchemaElement`
 /// consumer (`SchemaDescriptor::try_from_thrift`) sees the same shape it
 /// always has. A variant this reader does not know is skipped and decodes as
-/// `None`.
+/// `None`; a leaf annotated with it gets `PrimitiveLogicalType::Unrecognized`.
 fn read_logical_type(
     prot: &mut ThriftSliceInputProtocol<'_>,
 ) -> ParquetResult<Option<polars_parquet_format::LogicalType>> {

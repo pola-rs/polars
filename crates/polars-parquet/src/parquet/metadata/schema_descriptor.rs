@@ -100,7 +100,33 @@ impl SchemaDescriptor {
         &self.fields
     }
 
-    pub(crate) fn into_thrift(self) -> Vec<SchemaElement> {
+    /// Errors where [`Self::into_thrift`] would (a field with a logical type that can't be
+    /// written, i.e. one the reader didn't recognise), without building the elements.
+    pub(crate) fn check_writable(&self) -> ParquetResult<()> {
+        fn check(type_: &ParquetType) -> ParquetResult<()> {
+            match type_ {
+                ParquetType::PrimitiveType(primitive) => {
+                    if let Some(logical_type) = primitive.logical_type {
+                        polars_parquet_format::LogicalType::try_from(logical_type)?;
+                    }
+                },
+                ParquetType::GroupType {
+                    logical_type,
+                    fields,
+                    ..
+                } => {
+                    if let Some(logical_type) = *logical_type {
+                        polars_parquet_format::LogicalType::try_from(logical_type)?;
+                    }
+                    fields.iter().try_for_each(check)?;
+                },
+            }
+            Ok(())
+        }
+        self.fields.iter().try_for_each(check)
+    }
+
+    pub(crate) fn into_thrift(self) -> ParquetResult<Vec<SchemaElement>> {
         ParquetType::GroupType {
             field_info: FieldInfo {
                 name: self.name,
@@ -123,8 +149,11 @@ impl SchemaDescriptor {
         }
     }
 
-    pub(crate) fn try_from_thrift(elements: &[SchemaElement]) -> ParquetResult<Self> {
-        let schema = ParquetType::try_from_thrift(elements)?;
+    pub(crate) fn try_from_thrift(
+        elements: &[SchemaElement],
+        unrecognized: &[usize],
+    ) -> ParquetResult<Self> {
+        let schema = ParquetType::try_from_thrift(elements, unrecognized)?;
         Self::try_from_type(schema)
     }
 

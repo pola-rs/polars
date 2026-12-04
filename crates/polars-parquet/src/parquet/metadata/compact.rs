@@ -145,6 +145,8 @@ pub(crate) struct CompactRowGroup {
 pub(crate) struct CompactFileMetaData {
     pub version: i32,
     pub schema: Vec<SchemaElement>,
+    /// Ascending `schema` indices whose `logical_type` is unrecognised.
+    pub unrecognized: Vec<usize>,
     pub num_rows: i64,
     pub row_groups: Vec<CompactRowGroup>,
     pub key_value_metadata: Option<Vec<KeyValue>>,

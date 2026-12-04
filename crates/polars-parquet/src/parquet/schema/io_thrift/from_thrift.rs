@@ -3,15 +3,20 @@ use polars_utils::pl_str::PlSmallStr;
 
 use super::super::types::ParquetType;
 use crate::parquet::error::{ParquetError, ParquetResult};
-use crate::parquet::schema::types::FieldInfo;
+use crate::parquet::schema::types::{FieldInfo, GroupLogicalType, PrimitiveLogicalType};
 
 impl ParquetType {
-    /// Method to convert from Thrift.
-    pub fn try_from_thrift(elements: &[SchemaElement]) -> ParquetResult<ParquetType> {
+    /// Method to convert from Thrift. `unrecognized` holds the ascending `elements`
+    /// indices whose logical type the footer reader didn't recognise.
+    pub fn try_from_thrift(
+        elements: &[SchemaElement],
+        unrecognized: &[usize],
+    ) -> ParquetResult<ParquetType> {
+        debug_assert!(unrecognized.is_sorted(), "looked up by binary search");
         let mut index = 0;
         let mut schema_nodes = Vec::new();
         while index < elements.len() {
-            let t = from_thrift_helper(elements, index)?;
+            let t = from_thrift_helper(elements, index, unrecognized)?;
             index = t.0;
             schema_nodes.push(t.1);
         }
@@ -33,6 +38,7 @@ impl ParquetType {
 fn from_thrift_helper(
     elements: &[SchemaElement],
     index: usize,
+    unrecognized: &[usize],
 ) -> ParquetResult<(usize, ParquetType)> {
     // Whether or not the current node is root (message type).
     // There is only one message type node in the schema tree.
@@ -41,9 +47,12 @@ fn from_thrift_helper(
     let element = elements
         .get(index)
         .ok_or_else(|| ParquetError::oos(format!("index {index} on SchemaElement is not valid")))?;
-    let name = PlSmallStr::from_str(element.name.as_str());
-    let converted_type = element.converted_type;
 
+    // A logical type this reader doesn't know leaves only the physical type
+    let is_unrecognized = unrecognized.binary_search(&index).is_ok();
+    let converted_type = element.converted_type.filter(|_| !is_unrecognized);
+
+    let name = PlSmallStr::from_str(element.name.as_str());
     let id = element.field_id;
     match element.num_children {
         // empty root
@@ -85,11 +94,15 @@ fn from_thrift_helper(
                 })
                 .transpose()?;
 
-            let logical_type = element
-                .logical_type
-                .clone()
-                .map(|x| x.try_into())
-                .transpose()?;
+            let logical_type = if is_unrecognized {
+                Some(PrimitiveLogicalType::Unrecognized)
+            } else {
+                element
+                    .logical_type
+                    .clone()
+                    .map(|x| x.try_into())
+                    .transpose()?
+            };
 
             let tp = ParquetType::try_from_primitive(
                 name,
@@ -106,7 +119,7 @@ fn from_thrift_helper(
             let mut fields = vec![];
             let mut next_index = index + 1;
             for _ in 0..n {
-                let child_result = from_thrift_helper(elements, next_index)?;
+                let child_result = from_thrift_helper(elements, next_index, unrecognized)?;
                 next_index = child_result.0;
                 fields.push(child_result.1);
             }
@@ -124,11 +137,15 @@ fn from_thrift_helper(
 
                 let converted_type = converted_type.map(|x| x.try_into()).transpose()?;
 
-                let logical_type = element
-                    .logical_type
-                    .clone()
-                    .map(|x| x.try_into())
-                    .transpose()?;
+                let logical_type = if is_unrecognized {
+                    Some(GroupLogicalType::Unrecognized)
+                } else {
+                    element
+                        .logical_type
+                        .clone()
+                        .map(|x| x.try_into())
+                        .transpose()?
+                };
 
                 ParquetType::GroupType {
                     field_info: FieldInfo {

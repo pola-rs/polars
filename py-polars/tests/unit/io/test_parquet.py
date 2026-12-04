@@ -7426,14 +7426,30 @@ def _unrecognized_type(prev_field_id: int, fields: bytes = b"") -> bytes:
     return bytes([header, 0x0C, 0xC8, 0x01]) + fields + b"\x00\x00"
 
 
-STRING_TYPE = b"\x4c\x1c\x00\x00"
+UINT64_TYPE, STRING_TYPE = b"\x4c\xac\x13\x40\x12\x00\x00", b"\x4c\x1c\x00\x00"
 UNRECOGNIZED_GROUP_X = b"\x18\x01x\x15\x02" + _unrecognized_type(5) + b"\x00"
+UNRECOGNIZED_X = b"\x18\x01x" + _unrecognized_type(4) + b"\x00"
 UNTYPED_GROUP_X = b"\x18\x01x\x15\x02\x00"
+UNTYPED_X = b"\x18\x01x\x00"
 
 
 @pytest.mark.parametrize(
     ("values", "patches", "store_schema", "expected"),
     [
+        pytest.param(
+            pa.array([2**64 - 1], pa.uint64()),
+            {UINT64_TYPE: _unrecognized_type(6)},  # keeps converted type UINT_64
+            False,
+            [-1],
+            id="variant",
+        ),
+        pytest.param(
+            pa.array([2**64 - 1], pa.uint64()),
+            {UINT64_TYPE: _unrecognized_type(6)},
+            True,  # the stored Arrow schema doesn't reinterpret it either
+            [-1],
+            id="variant-with-arrow-schema",
+        ),
         pytest.param(
             pa.array([{"a": 1}]),
             {UNTYPED_GROUP_X: UNRECOGNIZED_GROUP_X},  # as with duckdb's VARIANT
@@ -7449,7 +7465,8 @@ def test_read_parquet_unrecognized_type_28627(
     store_schema: bool,
     expected: list[Any],
 ) -> None:
-    # a column with a logical type polars doesn't recognise is read, instead of erroring
+    # a logical type polars doesn't recognise is read by its physical type alone
+    # (not its converted type or Arrow schema), instead of erroring
     f = _write_patched_parquet(
         pa.table({"x": values}), patches, store_schema=store_schema
     )
@@ -7461,3 +7478,47 @@ def test_read_parquet_logical_type_without_variant_28627() -> None:
     f = _write_patched_parquet(pa.table({"x": ["a"]}), {STRING_TYPE: b"\x4c\x00"})
     with pytest.raises(pl.exceptions.ComputeError, match="union has no variant set"):
         pl.read_parquet(f)
+
+
+def test_read_parquet_repeated_schema_unrecognized_type_28627() -> None:
+    # a footer that (wrongly) repeats its schema uses the last one, and
+    # the unrecognised types of an earlier one don't carry over to it
+    tbl = pa.table({"t": pa.array([10], pa.uint64())})
+    data = _write_patched_parquet(tbl, {}).getvalue()
+    footer = data[-8 - int.from_bytes(data[-8:-4], "little") : -8]
+
+    # `version` (id 1), then `schema` (id 2) up to `num_rows` (id 3) of 1
+    num_rows = b"\x16\x02\x19"
+    assert (footer[0], footer[2]) == (0x15, 0x19)
+    schema = footer[3 : footer.index(num_rows)]
+
+    # repeat `schema` (long field-header form) after one with an unknown type
+    repeated = {
+        UINT64_TYPE: _unrecognized_type(6),
+        num_rows: b"\x09\x04" + schema + num_rows,
+    }
+    f = _write_patched_parquet(tbl, repeated)
+    assert pl.read_parquet(f).schema == {"t": pl.UInt64}
+
+
+def test_read_parquet_unrecognized_type_keeps_extension_28627() -> None:
+    # an Arrow extension type stored over the physical type still describes those bytes
+    class BinaryExtension(pa.ExtensionType):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__(pa.binary(), "polars.test.binary")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type: Any, serialized: Any) -> Any:
+            return cls()
+
+    values = pa.ExtensionArray.from_storage(BinaryExtension(), pa.array([b"a"]))
+    tbl = pa.table({"x": values})
+    patched = _write_patched_parquet(
+        tbl, {UNTYPED_X: UNRECOGNIZED_X}, store_schema=True
+    )
+    schema = pl.read_parquet(_write_patched_parquet(tbl, {}, store_schema=True)).schema
+    assert schema["x"] != pl.Binary
+    assert pl.read_parquet(patched).schema == schema
