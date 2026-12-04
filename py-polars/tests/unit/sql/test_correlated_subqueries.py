@@ -3407,6 +3407,13 @@ def test_lateral_nested_names() -> None:
     ) AS l ORDER BY 1
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 10), (2, 20)]
+    # A NATURAL join merges the columns of the same name, so `k:u` reads the outer row.
+    query = """
+    SELECT l.v FROM (VALUES (99)) AS o("k:u"), LATERAL (
+        SELECT "k:u" AS v FROM (VALUES (1)) AS t(k) NATURAL JOIN (VALUES (1)) AS u(k)
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(99,)]
     # A SELECT alias doesn't hide the outer relation of its name.
     query = """
     SELECT o.k, l.o FROM (VALUES (1), (2)) AS o(k), LATERAL (

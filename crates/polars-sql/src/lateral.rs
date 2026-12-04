@@ -1163,23 +1163,12 @@ impl SQLContext {
                 std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation))
             })
             .collect();
-        // Whether a FROM item adds its columns to the join output, renamed if the left has
-        // them.
-        let adds_columns: Vec<bool> = select
+        // The join of each FROM item, if it joins one before it.
+        let joins: Vec<Option<&JoinOperator>> = select
             .from
             .iter()
             .flat_map(|tbl| {
-                std::iter::once(true).chain(tbl.joins.iter().map(|j| {
-                    !matches!(
-                        j.join_operator,
-                        JoinOperator::Semi(_)
-                            | JoinOperator::LeftSemi(_)
-                            | JoinOperator::RightSemi(_)
-                            | JoinOperator::Anti(_)
-                            | JoinOperator::LeftAnti(_)
-                            | JoinOperator::RightAnti(_)
-                    )
-                }))
+                std::iter::once(None).chain(tbl.joins.iter().map(|j| Some(&j.join_operator)))
             })
             .collect();
         let names: Vec<RelationName> = factors
@@ -1192,7 +1181,7 @@ impl SQLContext {
         let mut preceding = Vec::with_capacity(factors.len());
         let mut name_count = 0;
         let mut ctx = self.isolated();
-        for (factor, adds_columns) in factors.iter().zip(adds_columns) {
+        for (factor, join) in factors.iter().zip(joins) {
             preceding.push((name_count, schema.len()));
             let mut table_name = relation_name(factor).map(|name| name.key());
             name_count += usize::from(table_name.is_some());
@@ -1226,9 +1215,25 @@ impl SQLContext {
                     Arc::new(nested_schema)
                 },
             };
-            // A join renames the right columns the left has.
+            // A join renames the right columns the left has, other than those a NATURAL join
+            // merges. A semi or anti join adds no columns.
+            let renames = !matches!(
+                join,
+                Some(
+                    JoinOperator::Semi(_)
+                        | JoinOperator::LeftSemi(_)
+                        | JoinOperator::RightSemi(_)
+                        | JoinOperator::Anti(_)
+                        | JoinOperator::LeftAnti(_)
+                        | JoinOperator::RightAnti(_)
+                        | JoinOperator::Join(JoinConstraint::Natural)
+                        | JoinOperator::Inner(JoinConstraint::Natural)
+                        | JoinOperator::Left(JoinConstraint::Natural)
+                        | JoinOperator::LeftOuter(JoinConstraint::Natural)
+                )
+            );
             for (name, dtype) in factor_schema.iter() {
-                if adds_columns
+                if renames
                     && schema.contains(name)
                     && let Some(table_name) = &table_name
                 {
