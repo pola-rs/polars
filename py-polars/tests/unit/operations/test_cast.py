@@ -1239,3 +1239,29 @@ def test_int_cast_multi_chunk_and_slice() -> None:
     )
     assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
     assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]
+
+
+@pytest.mark.parametrize(
+    ("expr", "dtype", "non_strict"),
+    [
+        (pl.concat_list(pl.lit(1000), pl.lit(2)), pl.List(pl.Int8), [None, 2]),
+        (pl.concat_list(pl.lit(-1), pl.lit(2)), pl.List(pl.UInt8), [None, 2]),
+        (pl.concat_list(pl.lit(1000.5), pl.lit(2.0)), pl.List(pl.Int8), [None, 2]),
+        (
+            pl.concat_list(pl.lit(1000), pl.lit(2)),
+            pl.List(pl.Decimal(3, 1)),
+            [None, Decimal("2.0")],
+        ),
+        (pl.concat_arr(pl.lit(1000), pl.lit(2)), pl.Array(pl.Int8, 2), [None, 2]),
+        (pl.struct(a=pl.lit(1000)), pl.Struct({"a": pl.Int8}), {"a": None}),
+    ],
+)
+def test_strict_cast_nested_dyn_literal_out_of_range(
+    expr: pl.Expr, dtype: PolarsDataType, non_strict: Any
+) -> None:
+    q = pl.LazyFrame().select(expr.cast(dtype, strict=True))
+    with pytest.raises(InvalidOperationError, match="conversion from"):
+        q.collect()
+
+    q = pl.LazyFrame().select(x=expr.cast(dtype, strict=False))
+    assert q.collect().to_dict(as_series=False) == {"x": [non_strict]}
