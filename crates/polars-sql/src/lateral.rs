@@ -34,13 +34,13 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::context::{RelationName, match_qualifier, relation_name, rename_items};
+use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    NestedScopes, derived_column_names, item_name, literal_count, literal_row_range,
-    row_indexed_once, strip_nested,
+    NestedScopes, clause_names, derived_column_names, literal_count, literal_row_range, may_name,
+    possible_names, row_indexed_once, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -295,46 +295,13 @@ impl OuterColumns<'_> {
                 if same_column {
                     continue;
                 }
-                let names = possible_names(item);
-                // A name the planner gives a column of the same name as another, `name:n`.
-                let renamed = name.rsplit_once(':').is_some_and(|(base, n)| {
-                    n.parse::<usize>().is_ok() && names.iter().any(|b| b == base)
-                });
-                if renamed || names.contains(&name) {
+                if may_name(&possible_names(item), &name) {
                     return true;
                 }
             }
         }
         false
     }
-}
-
-/// The unqualified names that `order_by`, and GROUP BY and HAVING of `selects`, read.
-fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<PlSmallStr> {
-    let mut exprs: Vec<&SQLExpr> = Vec::new();
-    if let Some(OrderBy {
-        kind: OrderByKind::Expressions(order_exprs),
-        ..
-    }) = order_by
-    {
-        exprs.extend(order_exprs.iter().map(|e| &e.expr));
-    }
-    for select in selects {
-        if let GroupByExpr::Expressions(keys, _) = &select.group_by {
-            exprs.extend(keys);
-        }
-        exprs.extend(&select.having);
-    }
-    let mut names = Vec::new();
-    for expr in exprs {
-        let _ = dyn_visit::visit_expressions(expr, |e| {
-            if let SQLExpr::Identifier(ident) = e {
-                names.push(ident.value.as_str().into());
-            }
-            ControlFlow::<()>::Continue(())
-        });
-    }
-    names
 }
 
 /// An outer column the derived table reads, and the domain column that replaces it. A
@@ -372,6 +339,19 @@ impl VisitorMut for ReadDomain<'_> {
         self.nested.enter(query);
         for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
             self.read_fields(select);
+        }
+        if let Some(OrderBy {
+            kind: OrderByKind::Expressions(order_exprs),
+            ..
+        }) = &mut query.order_by
+        {
+            let mut fields = ItemFields {
+                domain: self,
+                depth: 0,
+            };
+            for order_expr in order_exprs {
+                let _ = dyn_visit::visit_mut(&mut order_expr.expr, &mut fields);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -421,7 +401,7 @@ impl VisitorMut for ItemFields<'_, '_> {
 
 impl<'a> ReadDomain<'a> {
     /// Replaces the outer columns that the SELECT items, GROUP BY and HAVING of `select` read
-    /// outside their nested queries by fields.
+    /// outside their nested queries by fields. ORDER BY reads them too.
     fn read_fields(&mut self, select: &mut Select) {
         let mut fields = ItemFields {
             domain: self,
@@ -464,49 +444,6 @@ impl<'a> ReadDomain<'a> {
             _ => false,
         };
         outer.then_some(column)
-    }
-}
-
-/// The names the planner may give the columns of a SELECT item, other than the columns a
-/// wildcard selects: an unnamed expression is named after a column, field or function it
-/// reads, `literal` or `len`.
-fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
-    match item {
-        _ if let Some(name) = item_name(item) => vec![name.value.as_str().into()],
-        SelectItem::UnnamedExpr(expr) => {
-            let mut names = vec![PlSmallStr::from_static("literal"), "len".into()];
-            let _ = dyn_visit::visit_expressions(expr, |e| {
-                match e {
-                    SQLExpr::Identifier(ident) => names.push(ident.value.as_str().into()),
-                    SQLExpr::CompoundIdentifier(parts) => {
-                        names.extend(parts.last().map(|p| p.value.as_str().into()))
-                    },
-                    SQLExpr::Function(function) => names.extend(
-                        function
-                            .name
-                            .0
-                            .last()
-                            .and_then(|part| part.as_ident())
-                            .map(|ident| ident.value.to_lowercase().into()),
-                    ),
-                    // A field read by name, as `s -> 'name'`.
-                    SQLExpr::Value(ValueWithSpan {
-                        value: SQLValue::SingleQuotedString(field),
-                        ..
-                    }) => names.push(field.as_str().into()),
-                    _ => {},
-                }
-                ControlFlow::<()>::Continue(())
-            });
-            names
-        },
-        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-            rename_items(options)
-                .iter()
-                .map(|rename| rename.alias.value.as_str().into())
-                .collect()
-        },
-        _ => Vec::new(),
     }
 }
 

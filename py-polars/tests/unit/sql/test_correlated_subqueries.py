@@ -3295,7 +3295,7 @@ def test_lateral_nested_names() -> None:
         ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [("match",)]
-    # ORDER BY may read the name of an item that reads no column.
+    # ORDER BY reads the name of an item that reads no column, or a field of a path.
     query = """
     SELECT l.k FROM (VALUES (10)) AS o(len), LATERAL (
         SELECT d.k FROM (
@@ -3304,8 +3304,34 @@ def test_lateral_nested_names() -> None:
         ) AS d WHERE o.len > 0
     ) AS l
     """
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext().execute(query, eager=True)
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o(price), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,price}', v
+            FROM (VALUES ({'product': {'price': 9}}, 1), ({'product': {'price': 3}}, 2)) AS i(s, v)
+            ORDER BY price, v LIMIT 1
+        ) AS d WHERE o.price > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY repeats a GROUP BY expression that reads the outer row.
+    query = """
+        SELECT l.* FROM (VALUES (-1)) AS o(n), LATERAL (
+            SELECT i.x * o.n, COUNT(*) AS cnt FROM (VALUES (1), (2), (2)) AS i(x)
+            GROUP BY i.x * o.n ORDER BY i.x * o.n DESC LIMIT 1
+        ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(-1, 1)]
+    # An expression is named after the first column it reads.
+    query = """
+    SELECT l.* FROM (VALUES (1)) AS o(target), LATERAL (
+        SELECT i.k, AVG(i.x - o.target)
+        FROM (VALUES (3, 1), (4, 2), (4, 2)) AS i(k, x)
+        GROUP BY i.k HAVING AVG(i.x) > target
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(4, 1.0)]
     # HAVING may read an outer column, or a RENAME of a wildcard.
     having_frames = {
         "o": pl.DataFrame({"k": [9], "price": [9], "min_rows": [1]}),
