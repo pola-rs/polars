@@ -160,6 +160,11 @@ jobs:
           make -C crates build-polars-database
           .venv/bin/python -c 'import polars_database'
 
+      - name: Install polars_delta plugin
+        run: |
+          make -C crates build-polars-delta
+          .venv/bin/python -c 'import polars_delta'
+
       - name: Run Python tests
         working-directory: py-polars
         env:
