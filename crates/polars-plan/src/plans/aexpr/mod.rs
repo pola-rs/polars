@@ -237,6 +237,8 @@ pub enum AExpr {
         function: OpaqueColumnUdf,
         options: FunctionOptions,
         fmt_str: Box<PlSmallStr>,
+        /// Resolved when converting from the DSL, as it can depend on the input dtypes.
+        output_field: FieldRef,
     },
     /// Evaluates the `evaluation` expression on the output of the `expr`.
     ///

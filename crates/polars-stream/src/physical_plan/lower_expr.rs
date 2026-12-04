@@ -2491,9 +2491,16 @@ fn lower_exprs_with_ctx(
                 let (func, format_str);
                 match node {
                     AExpr::AnonymousFunction {
-                        function, fmt_str, ..
+                        function,
+                        fmt_str,
+                        output_field,
+                        ..
                     } => {
-                        func = function.clone().materialize()?.into_inner().as_column_udf();
+                        func = function
+                            .clone()
+                            .materialize()?
+                            .into_inner()
+                            .as_column_udf(output_field.dtype());
                         format_str = Some(fmt_str.to_string());
                     },
                     AExpr::Function {

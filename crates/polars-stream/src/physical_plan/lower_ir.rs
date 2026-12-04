@@ -2155,11 +2155,10 @@ fn lower_ir_inner(
                     ctx_schema: _,
                 } => {
                     let func = function
-                        .clone()
                         .materialize()
                         .unwrap()
                         .into_inner()
-                        .as_column_udf();
+                        .as_column_udf(output_schema.get(&output_name).unwrap());
                     let format_str = Some(format!("ANONYMOUS {fmt_str}"));
                     PhysNodeKind::ColumnarFunction {
                         inputs: trans_inputs,
