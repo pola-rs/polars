@@ -3259,17 +3259,37 @@ def test_lateral_nested_names() -> None:
         "t": pl.DataFrame({"s": [{"x": 3}, {"x": 1}], "x": [1, 2], "v": [77, 33]}),
     }
     assert pl.SQLContext(frames_by_name).execute(query, eager=True).rows() == [(1, 1)]
-    # ORDER BY that names no item.
-    assert_sql_matches(
-        {},
-        query="""
-        SELECT l.id, l.v FROM (VALUES (1), (2)) AS o(id), LATERAL (
-            SELECT o.id, t.* FROM (VALUES (2), (3)) AS t(v)
-            WHERE t.v > o.id ORDER BY t.v LIMIT 1
-        ) AS l ORDER BY l.id
-        """,
-        compare_with="duckdb",
-    )
+    # ORDER BY that names no item, or an item a wildcard doesn't select.
+    for order_by in ["t.v", "id, t.v DESC"]:
+        assert_sql_matches(
+            {},
+            query=f"""
+            SELECT l.id, l.v FROM (VALUES (1), (2)) AS o(id), LATERAL (
+                SELECT o.id, t.* FROM (VALUES (2), (3)) AS t(v)
+                WHERE t.v > o.id ORDER BY {order_by} LIMIT 1
+            ) AS l ORDER BY l.id
+            """,
+            compare_with="duckdb",
+        )
+    # An expression keeps the name of the outer column it reads.
+    query = """
+        SELECT l.v FROM (VALUES (9, 1)) AS o(k, z), LATERAL (
+            SELECT e.v FROM (SELECT CAST(o.k AS BIGINT), o.z) AS d
+            NATURAL JOIN (VALUES (9, 1, 'match'), (20, 1, 'extra')) AS e(k, z, v)
+        ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [("match",)]
+    # ORDER BY may read the name of an item that reads no column.
+    query = """
+    SELECT l.k FROM (VALUES (10)) AS o(len), LATERAL (
+        SELECT d.k FROM (
+            SELECT k, COUNT(*) FROM (VALUES (1), (2), (2)) AS t(k)
+            GROUP BY k ORDER BY len DESC, k LIMIT 1
+        ) AS d WHERE o.len > 0
+    ) AS l
+    """
+    with pytest.raises(pl.exceptions.SQLInterfaceError):
+        pl.SQLContext().execute(query, eager=True)
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},

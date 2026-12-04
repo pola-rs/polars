@@ -265,21 +265,16 @@ impl OuterColumns<'_> {
         }
     }
 
-    /// Whether the ORDER BY of `query` has a name that reads the outer row, which a SELECT
-    /// item that is not that outer column may also have. ORDER BY reads the item first.
+    /// Whether ORDER BY, GROUP BY or HAVING of `query` read a name that reads the outer
+    /// row, which a SELECT item that is not that outer column may also have. They read the
+    /// item first.
     fn orders_by_item_name(&mut self, query: &Query) -> bool {
-        let (Some(order_by), Some(selects)) = (&query.order_by, query_blocks(&query.body)) else {
+        let Some(selects) = query_blocks(&query.body) else {
             return false;
         };
-        let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
-            return false;
-        };
-        for order_expr in order_exprs {
-            let order_name = strip_nested(&order_expr.expr);
-            let SQLExpr::Identifier(ident) = order_name else {
-                continue;
-            };
-            if !self.reads_outer(order_name) {
+        for name in clause_names(query) {
+            let ident = SQLExpr::Identifier(Ident::new(name.as_str()));
+            if !self.reads_outer(&ident) {
                 continue;
             }
             for item in selects.iter().flat_map(|select| &select.projection) {
@@ -292,14 +287,47 @@ impl OuterColumns<'_> {
                 {
                     continue;
                 }
-                if possible_names(item).is_none_or(|names| names.iter().any(|n| *n == ident.value))
-                {
+                // A wildcard selects columns of the relations, which the name doesn't read.
+                // An expression of no column has a name of its own.
+                let Some(names) = possible_names(item) else {
+                    continue;
+                };
+                if names.is_empty() || names.contains(&name) {
                     return true;
                 }
             }
         }
         false
     }
+}
+
+/// The unqualified names that ORDER BY of `query`, and GROUP BY and HAVING of its query
+/// blocks, read.
+fn clause_names(query: &Query) -> Vec<PlSmallStr> {
+    let mut exprs: Vec<&SQLExpr> = Vec::new();
+    if let Some(OrderBy {
+        kind: OrderByKind::Expressions(order_exprs),
+        ..
+    }) = &query.order_by
+    {
+        exprs.extend(order_exprs.iter().map(|e| &e.expr));
+    }
+    for select in query_blocks(&query.body).into_iter().flatten() {
+        if let GroupByExpr::Expressions(keys, _) = &select.group_by {
+            exprs.extend(keys);
+        }
+        exprs.extend(&select.having);
+    }
+    let mut names = Vec::new();
+    for expr in exprs {
+        let _ = dyn_visit::visit_expressions(expr, |e| {
+            if let SQLExpr::Identifier(ident) = e {
+                names.push(ident.value.as_str().into());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    names
 }
 
 /// Replaces the outer columns of the derived table by the columns of the domain table, as
@@ -329,73 +357,59 @@ impl VisitorMut for ReadDomain<'_> {
         self.nested.enter(query);
         // A SELECT item of a nested query that is replaced keeps its name, as does one of the
         // derived table that ORDER BY names.
-        let order_names: Option<Vec<String>> = (!self.nested.is_nested()).then(|| {
-            let Some(OrderBy {
-                kind: OrderByKind::Expressions(order_exprs),
-                ..
-            }) = &query.order_by
-            else {
-                return Vec::new();
-            };
-            order_exprs
-                .iter()
-                .filter_map(|e| match strip_nested(&e.expr) {
-                    SQLExpr::Identifier(ident) => Some(ident.value.clone()),
-                    _ => None,
-                })
-                .collect()
-        });
-        if order_names.as_ref().is_some_and(|names| names.is_empty()) {
+        let clause_names = (!self.nested.is_nested()).then(|| clause_names(query));
+        if clause_names.as_ref().is_some_and(|names| names.is_empty()) {
             return ControlFlow::Continue(());
         }
         for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
             let names: Vec<Option<Vec<PlSmallStr>>> =
                 select.projection.iter().map(possible_names).collect();
-            let shared = |i: usize, own: &[PlSmallStr]| {
-                names.iter().enumerate().any(|(j, names)| {
-                    j != i
-                        && names
-                            .as_ref()
-                            .is_none_or(|names| names.iter().any(|n| own.contains(n)))
-                })
-            };
-            for (i, item) in select.projection.iter_mut().enumerate() {
-                let SelectItem::UnnamedExpr(expr) = &*item else {
+            for i in 0..select.projection.len() {
+                let SelectItem::UnnamedExpr(expr) = &select.projection[i] else {
                     continue;
                 };
                 let expr = strip_nested(expr);
-                if let Some(column) = self.replacement(expr) {
-                    let Some(alias) = item_name(item).cloned() else {
+                let (alias, column) = if let Some(column) = self.replacement(expr) {
+                    let Some(alias) = item_name(&select.projection[i]).cloned() else {
                         continue;
                     };
-                    if order_names
-                        .as_ref()
-                        .is_some_and(|names| !names.contains(&alias.value))
-                    {
-                        continue;
-                    }
-                    if shared(i, &[alias.value.as_str().into()]) {
+                    (alias, Some(column))
+                } else if self.nested.is_nested() && self.reads_replaced(expr) {
+                    // An expression named after a replaced column it reads keeps that name.
+                    let mut own = names[i].clone().unwrap_or_default();
+                    own.sort_unstable();
+                    own.dedup();
+                    let [name] = own.as_slice() else {
                         return ControlFlow::Break(());
-                    }
-                    *item = SelectItem::ExprWithAlias {
-                        expr: column,
-                        alias,
                     };
-                } else if self.nested.is_nested() {
-                    // An expression named after a replaced column it reads is named
-                    // differently once replaced.
-                    let replaced = dyn_visit::visit_expressions(expr, |e| {
-                        if self.replacement(e).is_some() {
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    })
-                    .is_break();
-                    if replaced && shared(i, names[i].as_deref().unwrap_or_default()) {
+                    (Ident::new(name.as_str()), None)
+                } else {
+                    continue;
+                };
+                let name: PlSmallStr = alias.value.as_str().into();
+                if clause_names
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(&name))
+                {
+                    continue;
+                }
+                for (j, other) in names.iter().enumerate() {
+                    let shared = match other {
+                        _ if j == i => false,
+                        Some(other) => other.contains(&name),
+                        None => self.may_be_relation_column(&name),
+                    };
+                    if shared {
                         return ControlFlow::Break(());
                     }
                 }
+                let SelectItem::UnnamedExpr(expr) = &select.projection[i] else {
+                    unreachable!()
+                };
+                select.projection[i] = SelectItem::ExprWithAlias {
+                    expr: column.unwrap_or_else(|| expr.clone()),
+                    alias,
+                };
             }
         }
         ControlFlow::Continue(())
@@ -415,6 +429,27 @@ impl VisitorMut for ReadDomain<'_> {
 }
 
 impl<'a> ReadDomain<'a> {
+    /// Whether `expr` reads a column that is replaced.
+    fn reads_replaced(&mut self, expr: &SQLExpr) -> bool {
+        dyn_visit::visit_expressions(expr, |e| {
+            if self.replacement(e).is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    /// Whether `name` may be a column of the relations here, which a wildcard selects.
+    fn may_be_relation_column(&mut self, name: &str) -> bool {
+        if self.nested.is_nested() {
+            !self.nested.is_outside_name(name)
+        } else {
+            Inner::new(self.block).has_column(name)
+        }
+    }
+
     fn new(
         ctx: &'a SQLContext,
         columns: &'a [(SQLExpr, SQLExpr)],
