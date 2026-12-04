@@ -301,24 +301,10 @@ impl StructChunked {
                 let array = builder.freeze().boxed();
                 Series::try_from((name, array))
             },
-            _ => {
-                let fields = self
-                    .fields_as_series()
-                    .iter()
-                    .map(|s| {
-                        if unchecked {
-                            s.cast_unchecked(dtype)
-                        } else {
-                            s.cast_with_options(dtype, cast_options)
-                        }
-                    })
-                    .collect::<PolarsResult<Vec<_>>>()?;
-                let mut out = Self::from_series(self.name().clone(), self.len(), fields.iter())?;
-                if self.null_count > 0 {
-                    out.zip_outer_validity(self);
-                }
-                Ok(out.into_series())
-            },
+            _ => polars_bail!(
+                InvalidOperation: "casting from {:?} to {dtype:?} not supported",
+                self.dtype()
+            ),
         }
     }
 

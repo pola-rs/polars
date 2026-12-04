@@ -89,6 +89,7 @@ from polars.datatypes import (
     Null,
     Object,
     String,
+    Struct,
     Time,
     UInt16,
     UInt32,
@@ -1159,6 +1160,10 @@ class Series(metaclass=_Meta):
             self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
             return self.to_frame().select(F.col(self.name) / other).to_series()
+        if isinstance(self.dtype, Struct):
+            if isinstance(other, Series) and isinstance(other.dtype, Struct):
+                return self.to_frame().select(F.col(self.name) / other).to_series()
+            return self._arithmetic(other, "div", "div_<>")
 
         self = (
             self

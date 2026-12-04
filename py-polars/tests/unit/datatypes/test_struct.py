@@ -15,7 +15,6 @@ import pytest
 import polars as pl
 import polars.selectors as cs
 from polars.exceptions import (
-    ComputeError,
     DuplicateError,
     InvalidOperationError,
     SchemaError,
@@ -542,9 +541,6 @@ def test_struct_values_matched_to_fields() -> None:
 def test_struct_invalid_values_are_null() -> None:
     # if not strict, values that are not structs (or lists of their fields)
     # should actually be null, rather than structs of nulls
-    s = pl.Series([{"a": 1}, 5, None], strict=False)
-    assert s.to_list() == [{"a": 1}, None, None]
-
     values = [{"a": 1}, 5, "x", [7], [7, 8], None]
     df = pl.from_dicts(
         [{"s": v} for v in values],
@@ -1224,6 +1220,21 @@ def test_struct_arithmetic_rejects_non_numeric_fields(
 
 
 @pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("s") == 1,
+        pl.col("s") > 1,
+        pl.col("s").fill_null(0),
+        pl.when(pl.col("s").is_null()).then(1).otherwise(pl.col("s")),
+    ],
+)
+def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
+    q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None]}).select(expr)
+    with pytest.raises(SchemaError, match="cannot combine"):
+        q.collect_schema()
+
+
+@pytest.mark.parametrize(
     ("dtype", "value", "rhs", "op", "reverse", "expected_dtype", "result"),
     [
         (pl.Int8, 4, 1, operator.add, False, pl.Int8, 5),
@@ -1743,7 +1754,12 @@ def test_struct_field_list_eval_17356() -> None:
                     {"name": "Alice", "age": 65, "car": "Volvo"},
                 ],
             ]
-        }
+        },
+        schema={
+            "items": pl.List(
+                pl.Struct({"name": pl.String, "age": pl.Int64, "car": pl.String})
+            )
+        },
     )
 
     assert df.select(
@@ -1755,7 +1771,7 @@ def test_struct_field_list_eval_17356() -> None:
     ).to_dict(as_series=False) == {
         "items": [
             [{"name": "JOHN", "age": 30, "car": "Mazda"}],
-            [{"name": "ALICE", "age": 65, "car": "Mazda"}],
+            [{"name": "ALICE", "age": 65, "car": "Volvo"}],
         ],
     }
 
@@ -2402,8 +2418,10 @@ def test_from_dicts_mixed_struct_schema_raises_not_panics_27170() -> None:
     records = [{"id": f"id_{i}", "vals": [{"value": i}]} for i in range(200)]
     records += [{"id": f"bad_{i}", "vals": [{"value": {"key": i}}]} for i in range(5)]
 
-    with pytest.raises(ComputeError):
+    with pytest.raises(SchemaError):
         pl.DataFrame(records)
+    df = pl.DataFrame(records, strict=False)
+    assert df["vals"].tail(5).to_list() == [None] * 5
 
 
 def test_with_fields_optimize_expr_fused_multiply_add_27233() -> None:

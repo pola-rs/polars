@@ -879,9 +879,8 @@ impl<'a> FieldsMapper<'a> {
     pub fn map_to_fill_supertype(&self, fill_idx: usize) -> PolarsResult<Field> {
         let dtype = self.fields[0].dtype();
         let fill_dtype = self.fields[fill_idx].dtype();
-        let st = fill_supertype(dtype, fill_dtype, None).ok_or_else(
-            || polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", dtype, fill_dtype),
-        )?;
+        let st = fill_supertype(dtype, fill_dtype, None)
+            .ok_or_else(|| polars_core::utils::no_supertype_err(dtype, fill_dtype))?;
         self.with_dtype(st)
     }
 
