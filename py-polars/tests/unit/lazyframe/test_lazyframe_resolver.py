@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import pickle
 import re
+import subprocess
+import sys
 import threading
 import warnings
 from contextvars import ContextVar
@@ -818,6 +821,47 @@ def test_collect_batches_hook_polling_its_own_iterator_raises() -> None:
     assert not thread.is_alive(), "polling the iterator from its own hook hung"
     assert len(errors) == 1
     assert re.search("cannot poll a `collect_batches` iterator", str(errors[0]))
+
+
+_UNPOLLED_BATCHES_SCRIPT = """
+import threading
+import polars as pl
+from polars.lazyframe.resolver import LazyFrameResolver
+
+class One(LazyFrameResolver):
+    def __init__(self):
+        self.resolved = threading.Event()
+    def schema(self):
+        return {"v": pl.Int64}
+    def resolve_lazyframe(self, **kwargs):
+        self.resolved.set()
+        return pl.LazyFrame({"v": [1]})
+    def _after_resolve(self):
+        pass
+
+a, b = One(), One()
+first = a.lazy().collect_batches()
+assert a.resolved.wait(30), "the first query never planned"
+# The first query is planned but not polled: it must not hold a blocking worker, or the
+# schema callback of this one has none left.
+assert [df.rows() for df in b.lazy().collect_batches()] == [[(1,)]]
+assert [df.rows() for df in first] == [[(1,)]]
+"""
+
+
+def test_unpolled_collect_batches_does_not_hold_a_blocking_worker() -> None:
+    env = {**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "2"}
+    # A subprocess: the size of the blocking pool is read once, at startup.
+    try:
+        subprocess.run(
+            [sys.executable, "-c", _UNPOLLED_BATCHES_SCRIPT],
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("a second query hung behind an unpolled collect_batches")
 
 
 class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101

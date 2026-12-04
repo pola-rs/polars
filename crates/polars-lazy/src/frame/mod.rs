@@ -8,7 +8,7 @@ mod err;
 mod exitable;
 
 use std::num::NonZeroUsize;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 pub use anonymous_scan::*;
@@ -778,7 +778,6 @@ impl LazyFrame {
         let (send, recv) = sync_channel(1);
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
-        let (gate_send, gate_recv) = std::sync::mpsc::channel::<()>();
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
@@ -829,25 +828,40 @@ impl LazyFrame {
                     },
                 };
                 // Without resolvers there are no warnings to issue first: execute at once.
-                // Else wait for the polling thread to have issued them: it drops the gate
-                // instead if that failed, or if the iterator was dropped.
-                let gated = !resolvers.is_empty();
-                if planned_send.send(Ok(resolvers)).is_err() || (gated && gate_recv.recv().is_err())
-                {
-                    // Stopped before executing: tell the observer `plan_with_engine` started.
-                    if let Ok(planned) = &planned
-                        && let Some(o) = planned.observer.as_ref()
-                    {
-                        o.on_query_failed(&polars_err!(ComputeError: "stopped before executing"));
+                // Else hand the plan to the polling thread, which executes it once it has
+                // issued them, so this worker is not held until then.
+                if resolvers.is_empty() {
+                    if planned_send.send(Ok((resolvers, None))).is_err() {
+                        // Stopped before executing: tell the observer `plan_with_engine` started.
+                        if let Ok(planned) = &planned
+                            && let Some(o) = planned.observer.as_ref()
+                        {
+                            o.on_query_failed(
+                                &polars_err!(ComputeError: "stopped before executing"),
+                            );
+                        }
+                        return;
+                    }
+                    let result = match planned {
+                        Ok(planned) => planned.run(),
+                        Err(ldf) => ldf.collect_with_engine(engine),
+                    };
+                    if let Err(e) = result {
+                        runner_send.send(Err(e)).ok();
                     }
                     return;
                 }
-                let result = match planned {
-                    Ok(planned) => planned.run(),
-                    Err(ldf) => ldf.collect_with_engine(engine),
-                };
-                if let Err(e) = result {
-                    runner_send.send(Err(e)).ok();
+                match planned {
+                    Ok(planned) => {
+                        let held = HeldQuery {
+                            planned: Some(planned),
+                            runner_send,
+                        };
+                        // If the iterator is gone, dropping `held` tells the observer.
+                        planned_send.send(Ok((resolvers, Some(held)))).ok();
+                    },
+                    // Resolvers come only from planning.
+                    Err(_) => unreachable!("resolvers without a plan"),
                 }
             });
         };
@@ -856,7 +870,6 @@ impl LazyFrame {
             recv,
             runner: Some(Box::new(runner)),
             planned: Some(planned_recv),
-            gate: Some(gate_send),
         };
         if !lazy {
             collect_batches.start()?;
@@ -2533,13 +2546,46 @@ impl EnginePlan {
     }
 }
 
+/// A planned query held back until the first poll has issued the resolvers' warnings.
+///
+/// It holds no thread meanwhile. Dropping it unexecuted (the iterator was dropped, or the poll
+/// failed) tells the observer that `plan_with_engine` started that the query stopped.
+struct HeldQuery {
+    planned: Option<EnginePlan>,
+    runner_send: SyncSender<PolarsResult<DataFrame>>,
+}
+
+impl HeldQuery {
+    /// Execute on a blocking worker, which a held query does not take until now.
+    fn start(mut self) {
+        if let Some(planned) = self.planned.take() {
+            let runner_send = self.runner_send.clone();
+            polars_core::runtime::ASYNC.spawn_blocking(move || {
+                if let Err(e) = planned.run() {
+                    runner_send.send(Err(e)).ok();
+                }
+            });
+        }
+    }
+}
+
+impl Drop for HeldQuery {
+    fn drop(&mut self) {
+        if let Some(planned) = &self.planned
+            && let Some(o) = planned.observer.as_ref()
+        {
+            o.on_query_failed(&polars_err!(ComputeError: "stopped before executing"));
+        }
+    }
+}
+
+type Planned = PolarsResult<(Vec<Arc<DslResolver>>, Option<HeldQuery>)>;
+
 pub struct CollectBatches {
     recv: Receiver<PolarsResult<DataFrame>>,
     runner: Option<Box<dyn FnOnce() + Send + 'static>>,
     /// The outcome of planning, until the first poll has received it.
-    planned: Option<std::sync::mpsc::Receiver<PolarsResult<Vec<Arc<DslResolver>>>>>,
-    /// Lets the worker execute; dropped to stop it before it does.
-    gate: Option<std::sync::mpsc::Sender<()>>,
+    planned: Option<std::sync::mpsc::Receiver<Planned>>,
 }
 
 impl CollectBatches {
@@ -2556,19 +2602,15 @@ impl CollectBatches {
         Ok(())
     }
 
-    /// Wait for the planning, tell the resolvers on this thread, then let the worker execute.
-    fn await_planning(
-        &mut self,
-        planned: std::sync::mpsc::Receiver<PolarsResult<Vec<Arc<DslResolver>>>>,
-    ) -> PolarsResult<()> {
-        let resolvers = planned.recv().map_err(
+    /// Wait for the planning, tell the resolvers on this thread, then execute the query.
+    fn await_planning(&mut self, planned: std::sync::mpsc::Receiver<Planned>) -> PolarsResult<()> {
+        let (resolvers, held) = planned.recv().map_err(
             |_| polars_err!(ComputeError: "the thread planning the query stopped unexpectedly"),
         )??;
-        // An error drops the gate, so the query does not execute.
-        let gate = self.gate.take();
+        // An error drops the held query, so it does not execute.
         notify_resolvers(&resolvers)?;
-        if let Some(gate) = gate {
-            gate.send(()).ok();
+        if let Some(held) = held {
+            held.start();
         }
         Ok(())
     }
