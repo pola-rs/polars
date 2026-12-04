@@ -388,7 +388,9 @@ impl<'a> AnyValueBufferBatched<'a> {
             #[cfg(feature = "dtype-array")]
             DataType::Array(inner, _) => Self::can_batch(inner),
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => fields.iter().all(|f| Self::can_batch(f.dtype())),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().all(|f| Self::can_batch(f.dtype()))
+            },
             _ => {
                 !(dtype.is_nested()
                     || dtype.is_extension()
@@ -686,12 +688,14 @@ impl<'a> AnyValueBufferTrusted<'a> {
                         let arrays = arr.values();
                         debug_assert_eq!(builders.len(), arrays.len());
                         debug_assert_eq!(fields.len(), arrays.len());
-                        for ((field, array), (builder, _)) in
-                            fields.iter().zip(arrays).zip(builders.iter_mut())
+                        for ((field, array), (builder, _)) in fields
+                            .iter_field_refs()
+                            .zip(arrays)
+                            .zip(builders.iter_mut())
                         {
                             // SAFETY: The values inside `val` need to be consistent, `idx` MUST be
                             // in-bounds for all `arr.values()` and `field.dtype` correct.
-                            let av_new = unsafe { arr_to_any_value(&**array, idx, &field.dtype) };
+                            let av_new = unsafe { arr_to_any_value(&**array, idx, field.dtype) };
                             builder.add(av_new);
                         }
                         outer_validity.push(true);
@@ -881,7 +885,7 @@ impl From<(&DataType, usize)> for AnyValueBufferTrusted<'_> {
             Struct(fields) => {
                 let outer_validity = BitmapBuilder::with_capacity(len);
                 let buffers = fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|field| {
                         let dtype = field.dtype().to_physical();
                         let buffer: AnyValueBuffer = (&dtype, len).into();

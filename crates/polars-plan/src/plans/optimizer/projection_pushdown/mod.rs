@@ -1631,7 +1631,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         )];
                         max_horizontal_inputs
                             .push(ExprIR::from_column_name(name.clone(), self.expr_arena));
-                        new_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                        new_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
 
                         let select_ir_node = storage.add(IR::Select {
                             input: *input_ir_node,
@@ -1973,7 +1973,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     for (name, selection) in predicate_selection.drain(..) {
                         Arc::make_mut(&mut scan_projected_schema)
-                            .insert(name.clone(), scan_schema.get(&name).unwrap().clone());
+                            .with_column(name.clone(), scan_schema.get(&name).unwrap().clone());
                         if select_fields {
                             scan_selection.insert_merged(name, selection);
                         }
@@ -2730,7 +2730,7 @@ fn small_dummy_column(name: PlSmallStr, height: usize) -> Column {
     // Prefer 0-field struct if possible, as it doesn't need validity allocation when
     // materialized.
     #[cfg(feature = "dtype-struct")]
-    let dtype = DataType::Struct(Vec::new());
+    let dtype = DataType::Struct(Default::default());
     #[cfg(not(feature = "dtype-struct"))]
     let dtype = DataType::Null;
 

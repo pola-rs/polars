@@ -11,7 +11,14 @@ pub type SchemaRef = Arc<Schema>;
 pub type Schema = polars_schema::Schema<DataType, ()>;
 
 pub trait SchemaExt {
-    fn from_arrow_schema(value: &ArrowSchema) -> Self;
+    fn from_arrow_schema(value: &ArrowSchema) -> PolarsResult<Self>
+    where
+        Self: Sized;
+
+    /// A schema of `fields`, which must have unique names.
+    fn try_from_fields(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self>
+    where
+        Self: Sized;
 
     fn get_field(&self, name: &str) -> Option<Field>;
 
@@ -27,11 +34,19 @@ pub trait SchemaExt {
 }
 
 impl SchemaExt for Schema {
-    fn from_arrow_schema(value: &ArrowSchema) -> Self {
-        value
-            .iter_values()
-            .map(|x| (x.name.clone(), DataType::from_arrow_field(x)))
-            .collect()
+    fn try_from_fields(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
+        Self::try_from_iter_check_duplicates(fields.into_iter().map(PolarsResult::Ok), |name| {
+            polars_err!(duplicate_field = name)
+        })
+    }
+
+    fn from_arrow_schema(value: &ArrowSchema) -> PolarsResult<Self> {
+        Self::try_from_iter_check_duplicates(
+            value
+                .iter_values()
+                .map(|x| Ok((x.name.clone(), DataType::from_arrow_field(x)?))),
+            |name| polars_err!(duplicate = name),
+        )
     }
 
     /// Look up the name in the schema and return an owned [`Field`] by cloning the data.

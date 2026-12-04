@@ -56,7 +56,7 @@ fn import_arrow_schema(schema: ArrowSchema) -> PolarsResult<PolarsArrowSchema> {
         )
     };
 
-    Ok(fields.into_iter().map(|f| (f.name.clone(), f)).collect())
+    PolarsArrowSchema::from_iter_check_duplicates(fields)
 }
 
 pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
@@ -75,7 +75,10 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
     } = header;
 
     let arrow_schema = import_arrow_schema(schema)?;
-    let schema: Schema = arrow_schema.iter_values().map(Field::from).collect();
+    let schema = arrow_schema
+        .iter_values()
+        .map(Field::try_from)
+        .collect::<PolarsResult<Schema>>()?;
 
     let files = import_struct_stream(files)?;
     let table_values = import_struct_stream(table_values)?;
@@ -274,12 +277,9 @@ fn parse_field_id(name: &str) -> PolarsResult<u32> {
 /// Null counts use the index type (per leaf for structs).
 fn idx_null_count_dtype(dtype: &DataType) -> DataType {
     match dtype {
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), idx_null_count_dtype(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => DataType::Struct(Arc::new(
+            fields.map_values(|f| idx_null_count_dtype(f.dtype())),
+        )),
         _ => IDX_DTYPE,
     }
 }

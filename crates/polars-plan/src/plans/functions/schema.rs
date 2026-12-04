@@ -53,7 +53,7 @@ impl FunctionIR {
                         if columns.iter().any(|item| item == name) {
                             match dtype {
                                 DataType::Struct(flds) => {
-                                    for fld in flds {
+                                    for fld in flds.iter_field_refs() {
                                         let fld_name = match separator {
                                             None => fld.name().clone(),
                                             Some(sep) => {
@@ -162,11 +162,12 @@ fn unpivot_schema<'a>(
         return Ok(Cow::Owned(schema.clone()));
     }
 
-    let mut new_schema = args
-        .index
-        .iter()
-        .map(|id| Ok(Field::new(id.clone(), input_schema.try_get(id)?.clone())))
-        .collect::<PolarsResult<Schema>>()?;
+    let mut new_schema = Schema::try_from_iter_check_duplicates(
+        args.index
+            .iter()
+            .map(|id| Ok(Field::new(id.clone(), input_schema.try_get(id)?.clone()))),
+        |name| polars_err!(duplicate = name),
+    )?;
 
     new_schema.with_column(args.variable_name.clone(), DataType::String);
 

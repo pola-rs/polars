@@ -652,6 +652,23 @@ def test_map_arrow_import_matches_entries_positionally() -> None:
     assert s.cast(ENTRIES).to_list() == [[{"key": "a", "value": 1}]]
 
 
+def test_map_arrow_import_same_named_key_and_value() -> None:
+    pa = pytest.importorskip("pyarrow")
+    map_type = pa.map_(
+        pa.field("x", pa.string(), nullable=False), pa.field("x", pa.int64())
+    )
+    tbl = pa.table({"m": pa.array([[("a", 1)]], type=map_type)})
+    expected = pl.Schema({"m": pl.Map(pl.String, pl.Int64)})
+    assert pl.Schema(tbl.schema) == expected
+    assert pl.from_arrow(tbl)["m"].to_list() == [{"a": 1}]  # type: ignore[index]
+
+    buf = io.BytesIO()
+    with pa.ipc.new_file(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    assert pl.scan_ipc(buf.getvalue()).collect_schema() == expected
+    assert pl.read_ipc(buf.getvalue())["m"].to_list() == [{"a": 1}]
+
+
 def test_map_arrow_import_keeps_duplicate_keys() -> None:
     pa = pytest.importorskip("pyarrow")
     # Key uniqueness is not validated on Arrow import, we just trust it blindly

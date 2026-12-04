@@ -33,12 +33,11 @@ pub trait ToStruct: AsList {
             StructChunked::new_with_dims(
                 Arc::new(Field::new(
                     ca.name().clone(),
-                    DataType::Struct(
+                    DataType::try_struct(
                         fields
                             .iter()
-                            .map(|name| Field::new(name.clone(), field_dtype.clone()))
-                            .collect(),
-                    ),
+                            .map(|name| Field::new(name.clone(), field_dtype.clone())),
+                    )?,
                 )),
                 vec![Box::new(StructArray::new(
                     ArrowDataType::Struct(

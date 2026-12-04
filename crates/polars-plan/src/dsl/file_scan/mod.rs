@@ -1135,14 +1135,14 @@ impl CastColumnsPolicy {
 
             let incoming_fields_schema = PlIndexMap::from_iter(
                 incoming_fields
-                    .iter()
+                    .iter_field_refs()
                     .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, &fld.dtype))),
+                    .map(|(i, fld)| (fld.name.as_str(), (i, fld.dtype))),
             );
 
             let mut should_cast = incoming_fields.len() != target_fields.len();
 
-            for (target_idx, target_field) in target_fields.iter().enumerate() {
+            for (target_idx, target_field) in target_fields.iter_field_refs().enumerate() {
                 let Some((incoming_idx, incoming_field_dtype)) =
                     incoming_fields_schema.get(target_field.name().as_str())
                 else {
@@ -1167,11 +1167,8 @@ impl CastColumnsPolicy {
                 // no API parameter to control this - we always do this by default.
                 should_cast |= *incoming_idx != target_idx;
 
-                should_cast |= self.should_cast_column(
-                    column_name,
-                    &target_field.dtype,
-                    incoming_field_dtype,
-                )?;
+                should_cast |=
+                    self.should_cast_column(column_name, target_field.dtype, incoming_field_dtype)?;
             }
 
             // Casting is also needed if there are extra fields, check them here.
@@ -1182,12 +1179,12 @@ impl CastColumnsPolicy {
 
             target_fields_schema.extend(
                 target_fields
-                    .iter()
+                    .iter_field_refs()
                     .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, &fld.dtype))),
+                    .map(|(i, fld)| (fld.name.as_str(), (i, fld.dtype))),
             );
 
-            for fld in incoming_fields {
+            for fld in incoming_fields.iter_field_refs() {
                 if !target_fields_schema.contains_key(fld.name.as_str()) {
                     match self.extra_struct_fields {
                         ExtraColumnsPolicy::Ignore => {

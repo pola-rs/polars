@@ -142,20 +142,20 @@ fn cast_impl(
 fn cast_single_to_struct(
     name: PlSmallStr,
     chunks: &[ArrayRef],
-    fields: &[Field],
+    fields: &Schema,
     options: CastOptions,
 ) -> PolarsResult<Series> {
     polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
     let mut new_fields = Vec::with_capacity(fields.len());
     // cast to first field dtype
-    let mut fields = fields.iter();
+    let mut fields = fields.iter_field_refs();
     let fld = fields.next().unwrap();
-    let s = cast_impl_inner(fld.name.clone(), chunks, &fld.dtype, options)?;
+    let s = cast_impl_inner(fld.name.clone(), chunks, fld.dtype, options)?;
     let length = s.len();
     new_fields.push(s);
 
     for fld in fields {
-        new_fields.push(Series::full_null(fld.name.clone(), length, &fld.dtype));
+        new_fields.push(Series::full_null(fld.name.clone(), length, fld.dtype));
     }
 
     StructChunked::from_series(name, length, new_fields.iter()).map(|ca| ca.into_series())
@@ -381,7 +381,8 @@ impl ChunkCast for BinaryChunked {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields)
                 if options == CastOptions::NonStrict
-                    && matches!(fields.as_slice(), [f] if f.dtype.is_string()) =>
+                    && fields.len() == 1
+                    && fields.iter_values().all(DataType::is_string) =>
             {
                 let s = self.cast_with_options(&DataType::String, options)?;
                 cast_single_to_struct(self.name().clone(), s.chunks(), fields, options)
@@ -420,7 +421,8 @@ impl ChunkCast for BinaryOffsetChunked {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields)
                 if options == CastOptions::NonStrict
-                    && matches!(fields.as_slice(), [f] if f.dtype.is_string()) =>
+                    && fields.len() == 1
+                    && fields.iter_values().all(DataType::is_string) =>
             {
                 self.cast_with_options(&DataType::Binary, options)?
                     .binary()?
@@ -780,14 +782,19 @@ mod test {
         let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
         let fields = vec![Field::new(PlSmallStr::from_static("x"), DataType::String)];
         let out = s
-            .cast_with_options(&DataType::Struct(fields), CastOptions::NonStrict)
+            .cast_with_options(
+                &DataType::try_struct(fields).unwrap(),
+                CastOptions::NonStrict,
+            )
             .unwrap();
         assert_eq!(out.struct_().unwrap().fields_as_series()[0].null_count(), 1);
 
         let arr = BinaryArray::<i64>::from_slice([b"42".as_slice(), b"17"]);
         let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
         let fields = vec![Field::new(PlSmallStr::from_static("v"), DataType::Int64)];
-        let out = s.strict_cast(&DataType::Struct(fields)).unwrap();
+        let out = s
+            .strict_cast(&DataType::try_struct(fields).unwrap())
+            .unwrap();
         let v = out.struct_().unwrap().fields_as_series()[0].clone();
         assert_eq!(v.i64().unwrap().to_vec(), [Some(42), Some(17)]);
     }

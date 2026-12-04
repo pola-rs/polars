@@ -304,7 +304,7 @@ impl<'a> SelectionWalker<'a> {
                                 return self.walk_default(node, out, struct_fields);
                             };
                             let evaluation = kept_fields
-                                .iter()
+                                .iter_field_refs()
                                 .filter(|field| selection.child(field.name()).is_some())
                                 .map(|field| {
                                     ExprIR::new(
@@ -357,7 +357,7 @@ impl<'a> SelectionWalker<'a> {
                         let mut input_selection = FieldSelection::validity_only();
                         let mut evaluation = Vec::new();
 
-                        for (old, new) in old_fields.iter().zip(new_names.iter()) {
+                        for (old, new) in old_fields.iter_field_refs().zip(new_names.iter()) {
                             if let Some(field_selection) = selection.child(new) {
                                 input_selection
                                     .insert_child(old.name().clone(), field_selection.clone());
@@ -754,7 +754,7 @@ impl<'a> SelectionWalker<'a> {
         let pruned_dtype = selection.prune_dtype(dtype);
         // Not to a struct without fields (validity only), which a `struct.eval` would build.
         #[cfg(feature = "dtype-struct")]
-        if pruned_dtype.contains_dtype_recursive(&DataType::Struct(vec![])) {
+        if pruned_dtype.contains_dtype_recursive(&DataType::Struct(Default::default())) {
             return None;
         }
 
@@ -1182,7 +1182,7 @@ pub(super) fn unnested_struct_selection(
     if let DataType::Struct(fields) = dtype {
         let mut selection = FieldSelection::validity_only();
 
-        for field in fields {
+        for field in fields.iter_field_refs() {
             let out_name = match separator {
                 Some(separator) => {
                     polars_utils::format_pl_smallstr!("{column}{separator}{}", field.name())
@@ -1283,7 +1283,7 @@ fn recompute_schema(
             for e in expr.iter_mut() {
                 let dtype = expr_dtype(e, input_schema, expr_arena)
                     .unwrap_or_else(|| schema.get(e.output_name()).unwrap().clone());
-                new_schema.insert(e.output_name().clone(), dtype);
+                new_schema.with_column(e.output_name().clone(), dtype);
             }
             *schema = Arc::new(new_schema);
         },
@@ -1303,7 +1303,7 @@ fn recompute_schema(
                     Some(dtype) => dtype,
                     None => input_schema.get(name).cloned(),
                 };
-                new_schema.insert(name.clone(), dtype.unwrap_or_else(|| old_dtype.clone()));
+                new_schema.with_column(name.clone(), dtype.unwrap_or_else(|| old_dtype.clone()));
             }
             *schema = Arc::new(new_schema);
         },
@@ -1477,19 +1477,9 @@ fn intersect_dtype(a: &DataType, b: &DataType) -> Option<DataType> {
     Some(match (a, b) {
         #[cfg(feature = "dtype-struct")]
         (DataType::Struct(a_fields), DataType::Struct(b_fields)) => {
-            let b_fields = fields_by_name(b_fields);
-            DataType::Struct(
-                a_fields
-                    .iter()
-                    .filter_map(|a| {
-                        let b = b_fields.get(a.name().as_str())?;
-                        Some(polars_core::prelude::Field::new(
-                            a.name().clone(),
-                            intersect_dtype(a.dtype(), b.dtype())?,
-                        ))
-                    })
-                    .collect(),
-            )
+            DataType::Struct(Arc::new(a_fields.filter_map_values(|a| {
+                intersect_dtype(a.dtype(), b_fields.get(a.name())?)
+            })))
         },
         (DataType::List(a), DataType::List(b)) => DataType::List(Box::new(intersect_dtype(a, b)?)),
         #[cfg(feature = "dtype-array")]
@@ -1499,14 +1489,6 @@ fn intersect_dtype(a: &DataType, b: &DataType) -> Option<DataType> {
         _ if a == b => a.clone(),
         _ => return None,
     })
-}
-
-/// The fields of a struct by name, for lookups that are not linear in the width.
-#[cfg(feature = "dtype-struct")]
-fn fields_by_name(
-    fields: &[polars_core::prelude::Field],
-) -> PlIndexMap<&str, &polars_core::prelude::Field> {
-    fields.iter().map(|f| (f.name().as_str(), f)).collect()
 }
 
 /// An expression reading the struct value (or list of them) of `node` (of dtype `from`) pruned
@@ -1524,14 +1506,12 @@ fn prune_to_dtype(
     match (from, to) {
         #[cfg(feature = "dtype-struct")]
         (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
-            let from_fields = fields_by_name(from_fields);
             let evaluation = to_fields
-                .iter()
+                .iter_field_refs()
                 .map(|to_field| {
-                    let from_field = from_fields[to_field.name().as_str()];
+                    let from_dtype = from_fields.get(to_field.name()).unwrap();
                     let field = expr_arena.add(AExpr::StructField(to_field.name().clone()));
-                    let field =
-                        prune_to_dtype(field, from_field.dtype(), to_field.dtype(), expr_arena);
+                    let field = prune_to_dtype(field, from_dtype, to_field.dtype(), expr_arena);
                     ExprIR::new(field, OutputName::Alias(to_field.name().clone()))
                 })
                 .collect();

@@ -112,9 +112,9 @@ pub enum AnyValue<'a> {
     // - The array itself
     // - The fields
     #[cfg(feature = "dtype-struct")]
-    Struct(usize, &'a StructArray, &'a [Field]),
+    Struct(usize, &'a StructArray, &'a SchemaRef),
     #[cfg(feature = "dtype-struct")]
-    StructOwned(Box<(Vec<AnyValue<'static>>, Vec<Field>)>),
+    StructOwned(Box<(Vec<AnyValue<'static>>, SchemaRef)>),
     /// An UTF8 encoded string type.
     StringOwned(PlSmallStr),
     Binary(&'a [u8]),
@@ -196,7 +196,7 @@ impl AnyValue<'static> {
             #[cfg(feature = "dtype-struct")]
             DT::Struct(fields) => AV::StructOwned(Box::new((
                 fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|f| AnyValue::default_value(f.dtype(), numeric_to_one, num_list_values))
                     .collect(),
                 fields.clone(),
@@ -284,16 +284,14 @@ impl AnyValue<'static> {
                 let (values, mut fields) = *payload;
                 let values = values
                     .into_iter()
-                    .zip(&mut fields)
-                    .map(
-                        |(value, field)| match targets.iter().find(|t| t.name == field.name) {
-                            Some(target) => {
-                                field.dtype.adopt_time_units_from(&target.dtype);
-                                value.cast_time_units_like(&target.dtype, strict)
-                            },
-                            None => Ok(value),
+                    .zip(Arc::make_mut(&mut fields).iter_mut())
+                    .map(|(value, (name, dtype))| match targets.get(name) {
+                        Some(target) => {
+                            dtype.adopt_time_units_from(target);
+                            value.cast_time_units_like(target, strict)
                         },
-                    )
+                        None => Ok(value),
+                    })
                     .collect::<PolarsResult<Vec<_>>>()?;
                 Ok(AnyValue::StructOwned(Box::new((values, fields))))
             },
@@ -352,14 +350,14 @@ impl<'a> AnyValue<'a> {
                     unimplemented!("Map AnyValue payload must be a Struct")
                 };
                 DataType::Map(
-                    Box::new(fields[0].dtype().clone()),
-                    Box::new(fields[1].dtype().clone()),
+                    Box::new(fields.field_at(0).unwrap().dtype().clone()),
+                    Box::new(fields.field_at(1).unwrap().dtype().clone()),
                 )
             },
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),
             #[cfg(feature = "dtype-struct")]
-            Struct(_, _, fields) => DataType::Struct(fields.to_vec()),
+            Struct(_, _, fields) => DataType::Struct((*fields).clone()),
             #[cfg(feature = "dtype-struct")]
             StructOwned(payload) => DataType::Struct(payload.1.clone()),
             #[cfg(feature = "dtype-decimal")]
@@ -818,14 +816,7 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Self::StructOwned(values) => Self::StructOwned(Box::new((
                 values.0.into_iter().map(|v| v.to_physical()).collect(),
-                values
-                    .1
-                    .into_iter()
-                    .map(|mut f| {
-                        f.dtype = f.dtype.to_physical();
-                        f
-                    })
-                    .collect(),
+                Arc::new(values.1.map_values(|f| f.dtype().to_physical())),
             ))),
 
             #[cfg(feature = "dtype-decimal")]
@@ -1203,7 +1194,7 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Struct(idx, arr, fields) => {
                 let avs = struct_to_avs_static(idx, arr, fields);
-                StructOwned(Box::new((avs, fields.to_vec())))
+                StructOwned(Box::new((avs, fields.clone())))
             },
             #[cfg(feature = "dtype-struct")]
             StructOwned(v) => StructOwned(v),
@@ -1256,8 +1247,9 @@ impl<'a> From<AnyValue<'a>> for Option<i64> {
 impl AnyValue<'_> {
     #[inline]
     pub fn eq_missing(&self, other: &Self, null_equal: bool) -> bool {
+        #[cfg(feature = "dtype-struct")]
         fn struct_owned_value_iter<'a>(
-            v: &'a (Vec<AnyValue<'_>>, Vec<Field>),
+            v: &'a (Vec<AnyValue<'_>>, SchemaRef),
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             v.0.iter().map(|v| v.as_borrowed())
         }
@@ -1265,19 +1257,19 @@ impl AnyValue<'_> {
         fn struct_value_iter<'a>(
             idx: usize,
             arr: &'a StructArray,
-            fields: &'a [Field],
+            fields: &'a Schema,
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             assert!(idx < arr.len());
             assert_eq!(arr.values().len(), fields.len());
 
             arr.values()
                 .iter()
-                .zip(fields)
-                .map(move |(field_arr, field)| unsafe {
+                .zip(fields.iter_values())
+                .map(move |(field_arr, dtype)| unsafe {
                     // SAFETY: We asserted before that idx is smaller than the array length. Since
                     // it is an invariant of StructArray that all fields have the same length this
                     // is fine to do.
-                    arr_to_any_value(field_arr.as_ref(), idx, &field.dtype)
+                    arr_to_any_value(field_arr.as_ref(), idx, dtype)
                 })
         }
 
@@ -1575,7 +1567,7 @@ impl TotalEq for AnyValue<'_> {
 }
 
 #[cfg(feature = "dtype-struct")]
-fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<AnyValue<'static>> {
+fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &Schema) -> Vec<AnyValue<'static>> {
     assert!(idx < arr.len());
 
     let arrs = arr.values();
@@ -1583,12 +1575,12 @@ fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<
     debug_assert_eq!(arrs.len(), fields.len());
 
     arrs.iter()
-        .zip(fields)
-        .map(|(arr, field)| {
+        .zip(fields.iter_values())
+        .map(|(arr, dtype)| {
             // SAFETY: We asserted above that the length of StructArray is larger than `idx`. Since
             // StructArray has the invariant that each array is the same length. This is okay to do
             // now.
-            unsafe { arr_to_any_value(arr.as_ref(), idx, &field.dtype) }.into_static()
+            unsafe { arr_to_any_value(arr.as_ref(), idx, dtype) }.into_static()
         })
         .collect()
 }
@@ -1733,7 +1725,7 @@ mod test {
         ];
 
         for (dt_a, dt_p) in dtypes {
-            let dt = DataType::from_arrow_dtype(&dt_a);
+            let dt = DataType::from_arrow_dtype(&dt_a).unwrap();
 
             assert_eq!(dt_p, dt);
         }

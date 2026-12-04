@@ -1,7 +1,7 @@
 use core::fmt::Debug;
 use core::hash::{Hash, Hasher};
 
-use indexmap::map::MutableKeys;
+use indexmap::map::{Entry, MutableKeys};
 use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_utils::aliases::{InitHashMaps, PlIndexMap};
 use polars_utils::levenshtein::did_you_mean;
@@ -9,10 +9,98 @@ use polars_utils::pl_str::PlSmallStr;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        deserialize = "Field: serde::Deserialize<'de>, Metadata: serde::Deserialize<'de>"
+    ))
+)]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct Schema<Field, Metadata> {
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "deserialize_unique_fields")
+    )]
     fields: PlIndexMap<PlSmallStr, Field>,
     metadata: Metadata,
+}
+
+/// Deserializes the fields of a [`Schema`], rejecting a repeated name.
+#[cfg(feature = "serde")]
+fn deserialize_unique_fields<'de, D, Field>(
+    deserializer: D,
+) -> Result<PlIndexMap<PlSmallStr, Field>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    Field: serde::Deserialize<'de>,
+{
+    struct FieldsVisitor<Field>(std::marker::PhantomData<Field>);
+
+    impl<'de, Field: serde::Deserialize<'de>> serde::de::Visitor<'de> for FieldsVisitor<Field> {
+        type Value = PlIndexMap<PlSmallStr, Field>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of unique names to fields")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            // The size hint is untrusted input.
+            let mut fields = PlIndexMap::with_capacity(map.size_hint().unwrap_or(0).min(1024));
+            while let Some((name, field)) = map.next_entry::<PlSmallStr, Field>()? {
+                match fields.entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(field);
+                    },
+                    Entry::Occupied(entry) => {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "duplicate name '{}' in schema",
+                            entry.key()
+                        )));
+                    },
+                }
+            }
+            Ok(fields)
+        }
+    }
+
+    deserializer.deserialize_map(FieldsVisitor(std::marker::PhantomData))
+}
+
+/// A borrowed view of one field of a [`Schema`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct FieldRef<'a, Field> {
+    pub name: &'a PlSmallStr,
+    pub dtype: &'a Field,
+}
+
+impl<Field> Clone for FieldRef<'_, Field> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Field> Copy for FieldRef<'_, Field> {}
+
+impl<'a, Field> FieldRef<'a, Field> {
+    #[inline]
+    pub fn name(&self) -> &'a PlSmallStr {
+        self.name
+    }
+
+    #[inline]
+    pub fn dtype(&self) -> &'a Field {
+        self.dtype
+    }
+}
+
+impl<'a, Field> From<(&'a PlSmallStr, &'a Field)> for FieldRef<'a, Field> {
+    #[inline]
+    fn from((name, dtype): (&'a PlSmallStr, &'a Field)) -> Self {
+        Self { name, dtype }
+    }
 }
 
 impl<Field, Metadata: Default> Default for Schema<Field, Metadata> {
@@ -58,11 +146,12 @@ impl<Field, Metadata: Default> Schema<Field, Metadata> {
         for v in iter {
             let (name, d) = v?.into();
 
-            if slf.contains(&name) {
-                return Err(err_func(&name));
+            match slf.fields.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(d);
+                },
+                Entry::Occupied(entry) => return Err(err_func(entry.key())),
             }
-
-            slf.fields.insert(name, d);
         }
 
         Ok(slf)
@@ -96,22 +185,25 @@ impl<Field, Metadata> Schema<Field, Metadata> {
 
     /// Rename field `old` to `new`, and return the (owned) old name.
     ///
-    /// If `old` is not present in the schema, the schema is not modified and `None` is returned. Otherwise the schema
-    /// is updated and `Some(old_name)` is returned.
-    pub fn rename(&mut self, old: &str, new: PlSmallStr) -> Option<PlSmallStr> {
+    /// If `old` is not present in the schema, the schema is not modified and `Ok(None)` is returned. If `new` names
+    /// another field, the schema is not modified and an error is returned. Otherwise the schema is updated and
+    /// `Ok(Some(old_name))` is returned.
+    pub fn rename(&mut self, old: &str, new: PlSmallStr) -> PolarsResult<Option<PlSmallStr>> {
+        if !self.fields.contains_key(old) {
+            return Ok(None);
+        }
+        if new != old && self.fields.contains_key(&new) {
+            polars_bail!(duplicate = new);
+        }
         // Remove `old`, get the corresponding index and dtype, and move the last item in the map to that position
-        let (old_index, old_name, dtype) = self.fields.swap_remove_full(old)?;
+        let (old_index, old_name, dtype) = self.fields.swap_remove_full(old).unwrap();
         // Insert the same dtype under the new name at the end of the map and store that index
         let (new_index, _) = self.fields.insert_full(new, dtype);
         // Swap the two indices to move the originally last element back to the end and to move the new element back to
         // its original position
         self.fields.swap_indices(old_index, new_index);
 
-        Some(old_name)
-    }
-
-    pub fn insert(&mut self, key: PlSmallStr, value: Field) -> Option<Field> {
-        self.fields.insert(key, value)
+        Ok(Some(old_name))
     }
 
     /// Insert a field with `name` and `dtype` at the given `index` into this schema.
@@ -343,8 +435,22 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     /// Iterates over the `(&name, &dtype)` pairs in this schema.
     ///
     /// For an owned version, use [`iter_fields`][Self::iter_fields], which clones the data to iterate owned `Field`s
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&PlSmallStr, &Field)> + '_ {
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&PlSmallStr, &Field)> + DoubleEndedIterator + '_ {
         self.fields.iter()
+    }
+
+    /// Iterates over the fields in this schema as [`FieldRef`]s.
+    pub fn iter_field_refs(
+        &self,
+    ) -> impl ExactSizeIterator<Item = FieldRef<'_, Field>> + DoubleEndedIterator + '_ {
+        self.fields.iter().map(FieldRef::from)
+    }
+
+    /// The field at `index`, or `None` if it is out of bounds.
+    pub fn field_at(&self, index: usize) -> Option<FieldRef<'_, Field>> {
+        self.fields.get_index(index).map(FieldRef::from)
     }
 
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&PlSmallStr, &mut Field)> + '_ {
@@ -352,7 +458,9 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over references to the names in this schema.
-    pub fn iter_names(&self) -> impl '_ + ExactSizeIterator<Item = &PlSmallStr> {
+    pub fn iter_names(
+        &self,
+    ) -> impl '_ + ExactSizeIterator<Item = &PlSmallStr> + DoubleEndedIterator {
         self.fields.keys()
     }
 
@@ -361,7 +469,7 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over references to the dtypes in this schema.
-    pub fn iter_values(&self) -> impl '_ + ExactSizeIterator<Item = &Field> {
+    pub fn iter_values(&self) -> impl '_ + ExactSizeIterator<Item = &Field> + DoubleEndedIterator {
         self.fields.values()
     }
 
@@ -370,7 +478,9 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over mut references to the dtypes in this schema.
-    pub fn iter_values_mut(&mut self) -> impl '_ + ExactSizeIterator<Item = &mut Field> {
+    pub fn iter_values_mut(
+        &mut self,
+    ) -> impl '_ + ExactSizeIterator<Item = &mut Field> + DoubleEndedIterator {
         self.fields.iter_mut().map(|(_name, dtype)| dtype)
     }
 
@@ -471,6 +581,51 @@ where
         Ok(new)
     }
 
+    /// The same names with the fields given by `f`.
+    pub fn map_values<G>(
+        &self,
+        mut f: impl FnMut(FieldRef<'_, Field>) -> G,
+    ) -> Schema<G, Metadata> {
+        Schema {
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, fld)| (name.clone(), f(FieldRef::from((name, fld)))))
+                .collect(),
+            metadata: self.metadata.clone(),
+        }
+    }
+
+    /// The same names with the fields given by `f`.
+    pub fn try_map_values<G>(
+        &self,
+        mut f: impl FnMut(FieldRef<'_, Field>) -> PolarsResult<G>,
+    ) -> PolarsResult<Schema<G, Metadata>> {
+        Ok(Schema {
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, fld)| Ok((name.clone(), f(FieldRef::from((name, fld)))?)))
+                .collect::<PolarsResult<_>>()?,
+            metadata: self.metadata.clone(),
+        })
+    }
+
+    /// The fields for which `f` returns a value, with their names unchanged.
+    pub fn filter_map_values<G>(
+        &self,
+        mut f: impl FnMut(FieldRef<'_, Field>) -> Option<G>,
+    ) -> Schema<G, Metadata> {
+        Schema {
+            fields: self
+                .fields
+                .iter()
+                .filter_map(|(name, fld)| Some((name.clone(), f(FieldRef::from((name, fld)))?)))
+                .collect(),
+            metadata: self.metadata.clone(),
+        }
+    }
+
     /// Merge borrowed `other` into `self`.
     ///
     /// Merging logic:
@@ -492,17 +647,17 @@ where
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
-        let fields = columns
-            .into_iter()
-            .map(|c| {
-                let name = c.as_ref();
-                let (_, name, dtype) = self
-                    .fields
-                    .get_full(name)
-                    .ok_or_else(|| polars_err!(col_not_found = name))?;
-                PolarsResult::Ok((name.clone(), dtype.clone()))
-            })
-            .collect::<PolarsResult<PlIndexMap<PlSmallStr, _>>>()?;
+        let mut fields = PlIndexMap::new();
+        for c in columns {
+            let name = c.as_ref();
+            let (_, name, dtype) = self
+                .fields
+                .get_full(name)
+                .ok_or_else(|| polars_err!(col_not_found = name))?;
+            if fields.insert(name.clone(), dtype.clone()).is_some() {
+                polars_bail!(duplicate = name);
+            }
+        }
         Ok(Self {
             fields,
             metadata: self.metadata().clone(),
@@ -536,20 +691,19 @@ where
     }
 
     pub fn try_project_indices(&self, indices: &[usize]) -> PolarsResult<Self> {
-        let fields = indices
-            .iter()
-            .map(|&i| {
-                let Some((k, v)) = self.fields.get_index(i) else {
-                    polars_bail!(
-                        SchemaFieldNotFound:
-                        "projection index {} is out of bounds for schema of length {}",
-                        i, self.fields.len()
-                    );
-                };
-
-                Ok((k.clone(), v.clone()))
-            })
-            .collect::<PolarsResult<PlIndexMap<_, _>>>()?;
+        let mut fields = PlIndexMap::with_capacity(indices.len());
+        for &i in indices {
+            let Some((k, v)) = self.fields.get_index(i) else {
+                polars_bail!(
+                    SchemaFieldNotFound:
+                    "projection index {} is out of bounds for schema of length {}",
+                    i, self.fields.len()
+                );
+            };
+            if fields.insert(k.clone(), v.clone()).is_some() {
+                polars_bail!(duplicate = k);
+            }
+        }
 
         Ok(Self {
             fields,
@@ -628,12 +782,17 @@ impl<F, Field, Metadata: Default> FromIterator<F> for Schema<Field, Metadata>
 where
     F: Into<(PlSmallStr, Field)>,
 {
+    /// # Panics
+    /// Panics on a repeated name. Use [`Schema::from_iter_check_duplicates`] for names that
+    /// aren't known to be unique.
     fn from_iter<I: IntoIterator<Item = F>>(iter: I) -> Self {
-        let fields = PlIndexMap::from_iter(iter.into_iter().map(|x| x.into()));
-        Self {
-            fields,
+        let iter = iter.into_iter();
+        let mut slf = Self {
+            fields: PlIndexMap::with_capacity(iter.size_hint().0),
             metadata: Metadata::default(),
-        }
+        };
+        slf.extend(iter);
+        slf
     }
 }
 
@@ -641,8 +800,21 @@ impl<F, Field, Metadata> Extend<F> for Schema<Field, Metadata>
 where
     F: Into<(PlSmallStr, Field)>,
 {
+    /// # Panics
+    /// Panics on a name that is already in the schema. Use [`Schema::hstack_mut`] to get an
+    /// error, or [`Schema::merge`] to replace the existing fields.
     fn extend<T: IntoIterator<Item = F>>(&mut self, iter: T) {
-        self.fields.extend(iter.into_iter().map(|x| x.into()))
+        for x in iter {
+            let (name, field) = x.into();
+            match self.fields.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(field);
+                },
+                Entry::Occupied(entry) => {
+                    panic!("duplicate name '{}' when building a schema", entry.key())
+                },
+            }
+        }
     }
 }
 
@@ -652,6 +824,18 @@ impl<Field, Metadata> IntoIterator for Schema<Field, Metadata> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.fields.into_iter()
+    }
+}
+
+impl<'a, Field, Metadata> IntoIterator for &'a Schema<Field, Metadata> {
+    type IntoIter = std::iter::Map<
+        indexmap::map::Iter<'a, PlSmallStr, Field>,
+        fn((&'a PlSmallStr, &'a Field)) -> FieldRef<'a, Field>,
+    >;
+    type Item = FieldRef<'a, Field>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.fields.iter().map(FieldRef::from)
     }
 }
 

@@ -21,12 +21,16 @@ pub fn field_to_rust_arrow(obj: Bound<'_, PyAny>) -> PyResult<ArrowField> {
 }
 
 pub fn field_to_rust(obj: Bound<'_, PyAny>) -> PyResult<Field> {
-    field_to_rust_arrow(obj).map(|f| (&f).into())
+    Ok(Field::try_from(&field_to_rust_arrow(obj)?).map_err(PyPolarsErr::from)?)
 }
 
 // PyList<Field> which you get by calling `list(schema)`
 pub fn pyarrow_schema_to_rust(obj: &Bound<'_, PyList>) -> PyResult<Schema> {
-    obj.into_iter().map(field_to_rust).collect()
+    let fields = obj
+        .into_iter()
+        .map(field_to_rust)
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?)
 }
 
 pub fn array_to_rust(obj: &Bound<PyAny>) -> PyResult<ArrayRef> {
@@ -60,11 +64,8 @@ pub fn to_rust_df(
         return Err(PyPolarsErr::Other("invalid top-level schema".into()).into());
     };
 
-    let schema = ArrowSchema::from_iter(fields.iter().cloned());
-
-    // Verify that field names are not duplicated. Arrow permits duplicate field names, we do not.
-    // Required to uphold safety invariants for unsafe block below.
-    if schema.len() != fields.len() {
+    // Arrow permits duplicate field names, we do not; the unchecked frames below rely on it.
+    let schema = ArrowSchema::from_iter_check_duplicates(fields.iter().cloned()).map_err(|_| {
         let mut field_map: PlHashMap<PlSmallStr, u64> = PlHashMap::with_capacity(fields.len());
         fields.iter().for_each(|field| {
             field_map
@@ -79,21 +80,20 @@ pub fn to_rust_df(
             .filter_map(|(k, v)| (v > 1).then_some(k))
             .collect();
 
-        return Err(PyPolarsErr::Polars(PolarsError::Duplicate(
+        PyPolarsErr::Polars(PolarsError::Duplicate(
             format!("column appears more than once; names must be unique: {duplicate_fields:?}")
                 .into(),
         ))
-        .into());
-    }
+    })?;
 
     if rb.is_empty() {
         let columns = schema
             .iter_values()
             .map(|field| {
-                // (`Field::from` unwraps a time zone it can't read: an error here, as
+                // (`Field::try_from` unwraps a time zone it can't read: an error here, as
                 // for the columns of a batch with rows)
                 DataType::check_arrow_time_zones(&field.dtype)?;
-                let field = Field::from(field);
+                let field = Field::try_from(field)?;
                 Ok(Series::new_empty(field.name, &field.dtype).into_column())
             })
             .collect::<PolarsResult<Vec<_>>>()

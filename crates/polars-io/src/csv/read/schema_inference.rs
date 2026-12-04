@@ -103,7 +103,7 @@ pub(super) fn infer_file_schema_impl(
         }
     }
 
-    Ok(build_schema(&headers, &column_types, schema_overwrite))
+    build_schema(&headers, &column_types, schema_overwrite)
 }
 
 fn infer_headers(
@@ -278,7 +278,7 @@ fn build_schema(
     headers: &[PlSmallStr],
     column_types: &[PlIndexSet<DataType>],
     schema_overwrite: Option<&Schema>,
-) -> Schema {
+) -> PolarsResult<Schema> {
     assert!(headers.len() == column_types.len());
 
     let get_schema_overwrite = |field_name| {
@@ -293,7 +293,8 @@ fn build_schema(
         None
     };
 
-    Schema::from_iter(
+    // `new_columns` replaces the (deduplicated) file headers, so names can repeat.
+    Schema::try_from_iter_check_duplicates(
         headers
             .iter()
             .zip(column_types)
@@ -305,8 +306,9 @@ fn build_schema(
                     )
                 });
 
-                Field::new(name, dtype)
+                Ok(Field::new(name, dtype))
             }),
+        |name| polars_err!(duplicate = name),
     )
 }
 

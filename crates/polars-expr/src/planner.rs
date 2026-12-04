@@ -690,7 +690,7 @@ fn create_physical_expr_inner(
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
 
             let mut eval_schema = schema.as_ref().clone();
-            eval_schema.insert(get_pl_structfields_name(), input_field.dtype().clone());
+            eval_schema.with_column(get_pl_structfields_name(), input_field.dtype().clone());
             let eval_schema = Arc::new(eval_schema);
 
             let evaluation = evaluation

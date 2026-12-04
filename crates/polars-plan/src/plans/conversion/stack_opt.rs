@@ -214,7 +214,7 @@ impl ConversionOptimizer {
                     .map_err(|e| add_context(e, expr_arena))?;
 
                 let mut schema = schema.clone();
-                schema.insert(get_pl_structfields_name(), struct_dtype);
+                schema.with_column(get_pl_structfields_name(), struct_dtype);
                 self.schemas.push(schema);
                 for e in evaluation {
                     self.scratch

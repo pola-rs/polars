@@ -108,7 +108,7 @@ pub(crate) fn map_sql_dtype_to_polars(dtype: &SQLDataType) -> PolarsResult<DataT
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
             polars_ensure!(!fields.is_empty(), SQLSyntax: "STRUCT type requires at least one field");
-            DataType::Struct(fields)
+            DataType::try_struct(fields)?
         },
         #[cfg(feature = "dtype-map")]
         SQLDataType::Map(key, value, _) => {
@@ -381,7 +381,7 @@ pub(crate) fn sql_type_name(dtype: &DataType) -> String {
         // `STRUCT<>` does not parse.
         DataType::Struct(fields) if !fields.is_empty() => {
             let fields = fields
-                .iter()
+                .iter_field_refs()
                 .map(|field| {
                     let name = field.name().as_str();
                     let is_plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')

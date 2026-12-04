@@ -13,7 +13,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, PlHashSet};
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
 use polars_core::schema::{Schema, SchemaRef};
-use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
@@ -82,7 +82,7 @@ impl EqualityDeletes {
         let layouts = groups
             .iter()
             .map(|g| KeyLayout::new(&g.key_schema))
-            .collect();
+            .collect::<PolarsResult<_>>()?;
         let max_sequence_numbers = groups
             .iter()
             .map(|g| {
@@ -96,7 +96,7 @@ impl EqualityDeletes {
 
         for group in groups.iter() {
             for (id, column) in group.key_schema.iter() {
-                let dtype = column.type_.to_polars_dtype();
+                let dtype = column.type_.to_polars_dtype()?;
                 if let Some(defaults) = default_values.as_deref() {
                     let default_dtypes = defaults
                         .initial_defaults
@@ -417,10 +417,11 @@ impl EqualityDeletes {
         maintain_order: bool,
         mut on_morsel: impl FnMut(DataFrame) -> PolarsResult<()>,
     ) -> PolarsResult<()> {
-        let output_schema: SchemaRef = Arc::new(Schema::from_iter(
+        let output_schema: SchemaRef = Arc::new(Schema::try_from_iter_check_duplicates(
             keys.values()
-                .map(|c| (c.name.clone(), c.type_.to_polars_dtype())),
-        ));
+                .map(|c| Ok((c.name.clone(), c.type_.to_polars_dtype()?))),
+            |name| polars_err!(duplicate = name),
+        )?);
         let column_mapping = ColumnMapping::Iceberg {
             schema: keys.clone(),
             has_name_mapping: self.table_has_name_mapping,

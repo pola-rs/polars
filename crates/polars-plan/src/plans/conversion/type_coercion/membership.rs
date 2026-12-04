@@ -295,8 +295,8 @@ fn is_null_shape_of(element: &DataType, needle: &DataType) -> bool {
         (DataType::Struct(ef), DataType::Struct(nf)) => {
             ef.len() == nf.len()
                 && ef
-                    .iter()
-                    .zip(nf)
+                    .iter_field_refs()
+                    .zip(nf.iter_field_refs())
                     .all(|(e, n)| e.name() == n.name() && is_null_shape_of(e.dtype(), n.dtype()))
         },
         _ => false,

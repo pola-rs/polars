@@ -1029,7 +1029,10 @@ mod test {
     #[cfg(feature = "dtype-struct")]
     fn strict_cast_to_nested_checks_the_fields() {
         let col = Column::from(dict_column(&["bad", "1"], &[Some(0), Some(1), Some(1)]));
-        let dtype = DataType::Struct(vec![Field::new("n".into(), DataType::Int64)]);
+        let dtype = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
+            "n".into(),
+            DataType::Int64,
+        )])));
         // The equivalent String column raises; so must the dictionary column.
         assert!(col.as_materialized_series().strict_cast(&dtype).is_err());
         assert!(col.strict_cast(&dtype).is_err());
