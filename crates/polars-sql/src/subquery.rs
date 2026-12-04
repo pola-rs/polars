@@ -3288,7 +3288,6 @@ pub(crate) fn literal_count(e: &SQLExpr) -> Option<u64> {
 // The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
 // count: `Some(None)` without a limit, `None` for one that isn't literal counts.
 pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
-    let count = literal_count;
     let range = match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => return Some(None),
         (
@@ -3299,11 +3298,13 @@ pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> 
             }),
             None,
         ) if limit_by.is_empty() => {
-            let offset = offset.as_ref().map_or(Some(0), |o| count(&o.value))?;
-            (offset, count(limit)?)
+            let offset = offset
+                .as_ref()
+                .map_or(Some(0), |o| literal_count(&o.value))?;
+            (offset, literal_count(limit)?)
         },
         (Some(LimitClause::OffsetCommaLimit { offset, limit }), None) => {
-            (count(offset)?, count(limit)?)
+            (literal_count(offset)?, literal_count(limit)?)
         },
         (
             limit_clause,
@@ -3319,10 +3320,10 @@ pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> 
                     limit: None,
                     offset: Some(offset),
                     limit_by,
-                }) if limit_by.is_empty() => count(&offset.value)?,
+                }) if limit_by.is_empty() => literal_count(&offset.value)?,
                 _ => return None,
             };
-            (offset, quantity.as_ref().map_or(Some(1), count)?)
+            (offset, quantity.as_ref().map_or(Some(1), literal_count)?)
         },
         _ => return None,
     };
@@ -3605,82 +3606,53 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 
 /// The relations the query blocks of a nested query declare, without those of the queries
 /// nested in it, and their struct columns, found when first asked for.
-pub(crate) struct BlockScope {
+struct BlockScope {
     names: Vec<RelationName>,
-    factors: Vec<TableFactor>,
-    /// The query blocks with only their FROM.
+    /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
-    /// Whether the query, or a nested query around it, has CTEs.
+    /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
+    /// of a name, so the columns are not known.
     has_ctes: bool,
     struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
 }
 
-/// What a qualified name in nested queries reads.
-#[derive(PartialEq)]
-pub(crate) enum NestedBinding {
-    /// A relation of a nested query.
-    Relation,
-    /// Maybe a field of a struct column of a nested query.
-    MaybeColumn,
-    /// Nothing of the nested queries.
-    Outside,
-}
-
 impl BlockScope {
-    /// Pushes the scope of `query` onto `scopes`, the scopes of the nested queries around it.
-    pub(crate) fn push(scopes: &mut Vec<BlockScope>, query: &Query, spellings: &CatalogSpellings) {
-        let mut scope = Self::new(query, spellings);
-        // A CTE may hide the table of a name, so the columns are not known.
-        scope.has_ctes = query.with.is_some() || scopes.last().is_some_and(|p| p.has_ctes);
-        if scope.has_ctes {
-            scope.struct_columns = Some(None);
-        }
-        scopes.push(scope);
-    }
-
-    fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
-        let selects = block_selects(query);
-        let mut factors = Vec::new();
-        for select in selects.iter().copied() {
-            for tbl in &select.from {
-                table_factors(tbl, &mut factors);
-            }
-        }
-        let names = factors
-            .iter()
-            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
-            .collect();
-        let from_clauses = selects
+    fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
+        let from_clauses: Vec<Select> = block_selects(query)
             .into_iter()
             .filter(|select| !select.from.is_empty())
-            .map(|select| {
-                let mut from = select.clone();
-                from.projection.clear();
-                from.selection = None;
-                from
-            })
+            .map(from_only)
+            .collect();
+        let names = Self::factors(&from_clauses)
+            .into_iter()
+            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
         Self {
             names,
-            factors: factors.into_iter().cloned().collect(),
             from_clauses,
-            has_ctes: false,
+            has_ctes,
             struct_columns: None,
         }
     }
 
-    /// Whether `parts` names one of the relations.
-    pub(crate) fn declares(&self, parts: &[Ident]) -> bool {
-        match_qualifier(parts, self.names.iter()).is_some()
+    fn factors(from_clauses: &[Select]) -> Vec<&TableFactor> {
+        let mut factors = Vec::new();
+        for tbl in from_clauses.iter().flat_map(|select| &select.from) {
+            table_factors(tbl, &mut factors);
+        }
+        factors
     }
 
     /// Whether `name` may be a struct column of the relations, as one of them or after their
     /// joins. It may be when one of them can't be planned on its own.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        let (factors, from_clauses) = (&self.factors, &self.from_clauses);
+        if self.has_ctes {
+            return true;
+        }
+        let from_clauses = &self.from_clauses;
         let struct_columns = self.struct_columns.get_or_insert_with(|| {
             let mut schemas = Vec::new();
-            for factor in factors {
+            for factor in Self::factors(from_clauses) {
                 let mut ctx = ctx.isolated();
                 let (_, mut frame) = ctx.get_table(factor).ok()?;
                 schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
@@ -3711,21 +3683,61 @@ impl BlockScope {
     }
 }
 
-/// What the qualified name `parts` reads of the nested queries `scopes`, the innermost last.
-pub(crate) fn nested_binding(
-    ctx: &SQLContext,
-    scopes: &mut [BlockScope],
-    parts: &[Ident],
-) -> NestedBinding {
-    for scope in scopes.iter_mut().rev() {
-        if scope.declares(parts) {
-            return NestedBinding::Relation;
-        }
-        if scope.may_have_column(ctx, &parts[0].value) {
-            return NestedBinding::MaybeColumn;
+/// `select` without its projection and WHERE.
+pub(crate) fn from_only(select: &Select) -> Select {
+    let mut from = select.clone();
+    from.projection.clear();
+    from.selection = None;
+    from
+}
+
+/// The scopes of the nested queries a visitor is in, the innermost last. The first
+/// `unscoped` queries it enters are not nested.
+pub(crate) struct NestedScopes<'a> {
+    ctx: &'a SQLContext,
+    unscoped: usize,
+    depth: usize,
+    scopes: Vec<BlockScope>,
+}
+
+impl<'a> NestedScopes<'a> {
+    pub(crate) fn new(ctx: &'a SQLContext, unscoped: usize) -> Self {
+        Self {
+            ctx,
+            unscoped,
+            depth: 0,
+            scopes: Vec::new(),
         }
     }
-    NestedBinding::Outside
+
+    pub(crate) fn enter(&mut self, query: &Query) {
+        self.depth += 1;
+        if self.depth > self.unscoped {
+            let has_ctes = query.with.is_some() || self.scopes.last().is_some_and(|s| s.has_ctes);
+            let scope = BlockScope::new(query, has_ctes, self.ctx.catalog_spellings());
+            self.scopes.push(scope);
+        }
+    }
+
+    pub(crate) fn leave(&mut self) {
+        if self.depth > self.unscoped {
+            self.scopes.pop();
+        }
+        self.depth -= 1;
+    }
+
+    pub(crate) fn is_nested(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether the qualified name `parts` reads nothing of the nested queries: no relation
+    /// of theirs, nor a field of one of their struct columns.
+    pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
+        self.scopes.iter_mut().rev().all(|scope| {
+            match_qualifier(parts, scope.names.iter()).is_none()
+                && !scope.may_have_column(self.ctx, &parts[0].value)
+        })
+    }
 }
 
 /// The relations declared anywhere in `query`, its subqueries included.
