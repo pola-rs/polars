@@ -5,7 +5,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{AnyValue, Column, DataType};
 use polars_core::scalar::Scalar;
 use polars_core::schema::SchemaRef;
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
 use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy, ScanSource};
@@ -15,6 +15,7 @@ use polars_utils::slice_enum::Slice;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
 use crate::nodes::io_sources::multi_scan::components::column_selector::builder::ColumnSelectorBuilder;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::{EqualityProbe, ProbeKeep};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
 use crate::nodes::io_sources::multi_scan::components::projection::Projection;
 use crate::nodes::io_sources::multi_scan::components::row_deletions::ExternalFilterMask;
@@ -41,6 +42,8 @@ pub enum ApplyExtraOps {
         hive_parts: Option<Arc<HivePartitionsDf>>,
         /// E.g. Iceberg deletion files.
         external_filter_mask: Option<ExternalFilterMask>,
+        /// Iceberg equality deletes. Its key columns must be in `final_output_schema`.
+        equality_probe: Option<EqualityProbe>,
     },
 
     /// Note: These fields are ordered according to the order in which they are applied.
@@ -48,6 +51,7 @@ pub enum ApplyExtraOps {
         /// Physical - i.e. applied before `external_filter_mask`. This is calculated in `initialize()` if needed.
         physical_pre_slice: Option<Slice>,
         external_filter_mask: Option<ExternalFilterMask>,
+        equality_probe: Option<EqualityProbeStep>,
         /// `(_, insertion_position)`
         row_index: Option<(RowIndex, usize)>,
         /// This will have include_file_paths, hive columns, missing columns.
@@ -100,6 +104,7 @@ impl ApplyExtraOps {
                 scan_source_idx,
                 hive_parts,
                 external_filter_mask,
+                equality_probe,
             } => {
                 // Negative slice should have been resolved earlier.
                 if let Some(Slice::Negative { .. }) = pre_slice {
@@ -202,6 +207,28 @@ impl ApplyExtraOps {
                     column_selectors.push(selector);
                 }
 
+                let equality_probe = equality_probe
+                    .map(|probe| {
+                        let key_selectors = probe
+                            .key_names()
+                            .iter()
+                            .map(|name| {
+                                let idx = final_output_schema.index_of(name).ok_or_else(|| {
+                                    polars_err!(
+                                        ComputeError:
+                                        "iceberg equality deletes: key column {name} is not read"
+                                    )
+                                })?;
+                                PolarsResult::Ok(column_selectors[idx].clone())
+                            })
+                            .collect::<PolarsResult<_>>()?;
+                        PolarsResult::Ok(EqualityProbeStep {
+                            probe,
+                            key_selectors,
+                        })
+                    })
+                    .transpose()?;
+
                 let column_selectors = if is_input_passthrough {
                     None
                 } else {
@@ -219,6 +246,7 @@ impl ApplyExtraOps {
                 let out = Self::Initialized {
                     physical_pre_slice: pre_slice,
                     external_filter_mask,
+                    equality_probe,
                     row_index: row_index.map(|ri| (ri, row_index_col_idx)),
                     column_selectors,
                     predicate: predicate.map(|x| x.scan_io_predicate),
@@ -231,6 +259,7 @@ impl ApplyExtraOps {
                     Initialized {
                         physical_pre_slice: None,
                         external_filter_mask: None,
+                        equality_probe: None,
                         row_index: None,
                         column_selectors: None,
                         predicate: None,
@@ -258,6 +287,7 @@ impl ApplyExtraOps {
         let Self::Initialized {
             physical_pre_slice,
             external_filter_mask,
+            equality_probe,
             row_index,
             column_selectors,
             predicate,
@@ -298,6 +328,10 @@ impl ApplyExtraOps {
             let local_filter_mask = external_filter_mask.slice(range.start, range.len());
             local_filter_mask.filter_df(df)?;
         };
+
+        if let Some(equality_probe) = equality_probe {
+            equality_probe.filter_df(df)?;
+        }
 
         if let Some(column_selectors) = column_selectors.as_deref() {
             let new_cols = column_selectors
@@ -354,6 +388,31 @@ impl ApplyExtraOps {
             *df = df.filter_seq(mask.bool().expect("predicate not boolean"))?;
         }
 
+        Ok(())
+    }
+}
+
+/// Removes the deleted rows of a morsel. It runs before the column selectors, so that their casts
+/// only see live rows.
+#[derive(Debug)]
+pub struct EqualityProbeStep {
+    pub probe: EqualityProbe,
+    /// In the order of `probe.key_names()`.
+    key_selectors: Vec<ColumnSelector>,
+}
+
+impl EqualityProbeStep {
+    fn filter_df(&self, df: &mut DataFrame) -> PolarsResult<()> {
+        let key_columns = self
+            .key_selectors
+            .iter()
+            .map(|s| s.select_from_columns(df.columns(), df.height()))
+            .collect::<PolarsResult<Vec<_>>>()?;
+        match self.probe.keep(&key_columns, df.height())? {
+            ProbeKeep::All => {},
+            ProbeKeep::None => *df = df.clear(),
+            ProbeKeep::Mask(mask) => *df = df.filter_seq(&mask)?,
+        }
         Ok(())
     }
 }

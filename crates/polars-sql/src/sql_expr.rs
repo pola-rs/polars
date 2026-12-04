@@ -41,12 +41,12 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::{self, Keyword};
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::context::join_idents;
 use crate::copy::with_copy_options;
 use crate::dyn_visit::visit_expressions;
-use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor};
+use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor, split_aggregate_order_by};
 use crate::group_context::{has_marked_aggregate, mark_aggregate};
 use crate::lambda::{
     check_lambda_body_expr, element_depth, lambda_element, resolve_lambda_params,
@@ -87,7 +87,8 @@ impl TakenClauses {
     /// The statements `parsed` from `sql`, with the taken clauses attached. A `POSITIONAL JOIN`
     /// parses as a `JOIN` after an alias `positional` (see [`attach_positional_aliases`]). Where
     /// it doesn't, as after another alias, the statements are parsed again with the word
-    /// `POSITIONAL` taken out (see [`extract_positional_joins`]).
+    /// `POSITIONAL` taken out (see [`extract_positional_joins`]), and so are CTE hints (see
+    /// [`drop_materialized_hints`]).
     pub(crate) fn attach(
         self,
         sql: &str,
@@ -118,7 +119,7 @@ impl TakenClauses {
         self,
         sql: &str,
         parsed: PolarsResult<Vec<T>>,
-        parse: impl FnOnce(&mut Parser<'static>) -> PolarsResult<Vec<T>>,
+        parse: impl Fn(&mut Parser<'static>) -> PolarsResult<Vec<T>>,
     ) -> PolarsResult<Vec<T>> {
         let has_lambdas = self.has_lambdas;
         let (mut nodes, versions) = match parsed {
@@ -130,10 +131,16 @@ impl TakenClauses {
                 let (mut tokens, taken) = tokenize(sql)?;
                 let versions = taken.versions;
                 let positional_joins = extract_positional_joins(&mut tokens);
-                if positional_joins.is_empty() {
-                    return Err(err);
+                let mut nodes = None;
+                if !positional_joins.is_empty() {
+                    nodes = parse(&mut parser_of(tokens.clone())).ok();
                 }
-                let mut nodes = parse(&mut parser_of(tokens)).map_err(|_| err)?;
+                if nodes.is_none() && drop_materialized_hints(&mut tokens) {
+                    nodes = parse(&mut parser_of(tokens)).ok();
+                }
+                let Some(mut nodes) = nodes else {
+                    return Err(err);
+                };
                 positional_joins.attach(&mut nodes)?;
                 (nodes, versions)
             },
@@ -148,6 +155,85 @@ impl TakenClauses {
     pub(crate) fn refuse(self) -> PolarsResult<()> {
         self.versions.refuse()
     }
+}
+
+fn is_keyword(token: &Token, keywords: &[Keyword]) -> bool {
+    matches!(token, Token::Word(word) if keywords.contains(&word.keyword))
+}
+
+/// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
+/// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
+/// name, this is only done for a query that does not parse otherwise, in a CTE definition.
+fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
+    let words: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
+        .collect();
+    let token = |w: usize| &tokens[words[w]].token;
+    // Whether the `AS` at word `w` follows `<name> [(<columns>)]` after `WITH`, `RECURSIVE` or the
+    // comma after another CTE.
+    let in_cte_definition = |w: usize| {
+        let mut name = w.checked_sub(1)?;
+        if *token(name) == Token::RParen {
+            let mut depth = 0;
+            loop {
+                match token(name) {
+                    Token::RParen => depth += 1,
+                    Token::LParen => depth -= 1,
+                    _ => {},
+                }
+                if depth == 0 {
+                    break;
+                }
+                name = name.checked_sub(1)?;
+            }
+            name = name.checked_sub(1)?;
+        }
+        let before = name.checked_sub(1)?;
+        let after_cte = || before > 0 && *token(before - 1) == Token::RParen;
+        Some(
+            matches!(token(name), Token::Word(_))
+                && ((*token(before) == Token::Comma && after_cte())
+                    || is_keyword(token(before), &[Keyword::WITH, Keyword::RECURSIVE])),
+        )
+    };
+    // Whether a query starts at word `w`.
+    let starts_query = |w: usize| {
+        words.get(w).is_some_and(|_| {
+            *token(w) == Token::LParen
+                || is_keyword(
+                    token(w),
+                    &[
+                        Keyword::SELECT,
+                        Keyword::WITH,
+                        Keyword::VALUES,
+                        Keyword::FROM,
+                    ],
+                )
+        })
+    };
+    let mut hints = vec![];
+    for w in 0..words.len() {
+        if !is_keyword(token(w), &[Keyword::MATERIALIZED])
+            || words
+                .get(w + 1)
+                .is_none_or(|_| *token(w + 1) != Token::LParen)
+            || !starts_query(w + 2)
+        {
+            continue;
+        }
+        let not = w > 0 && is_keyword(token(w - 1), &[Keyword::NOT]);
+        let Some(as_at) = w.checked_sub(1 + not as usize) else {
+            continue;
+        };
+        if is_keyword(token(as_at), &[Keyword::AS]) && in_cte_definition(as_at) == Some(true) {
+            hints.extend(not.then(|| words[w - 1]));
+            hints.push(words[w]);
+        }
+    }
+    for &i in &hints {
+        tokens[i].token = Token::Whitespace(Whitespace::Space);
+    }
+    !hints.is_empty()
 }
 
 /// How deeply the parser may recurse: a nested expression takes about one level, a nested query
@@ -212,7 +298,6 @@ pub(crate) fn parser_of(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
 /// Reads an escape string (`E'..'`) as a plain string, as the tokenizer resolved its escapes,
 /// and `TOP` as a keyword only where it starts `SELECT TOP n`.
 fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
-    let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let mut previous: Option<usize> = None;
     for i in 0..tokens.len() {
         match &mut tokens[i].token {
@@ -1393,8 +1478,23 @@ impl SQLExprVisitor<'_> {
                 let idx = adjust_one_indexed_param(self.visit_expr(index)?, true);
                 expr.list().get(idx, true)
             },
+            Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride: None,
+            } => {
+                let lower = lower_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                let upper = upper_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                list_slice_one_indexed(expr, lower, upper)
+            },
             Subscript::Slice { .. } => {
-                polars_bail!(SQLSyntax: "array slice syntax is not currently supported")
+                polars_bail!(SQLSyntax: "an array slice with a step is not supported")
             },
         })
     }
@@ -2072,6 +2172,14 @@ impl SQLExprVisitor<'_> {
         let is_window = window.is_some();
         let in_window = self.ctx.group_scope.in_window;
         self.ctx.group_scope.in_window |= is_window;
+        let stripped;
+        let (function, order_by) = match split_aggregate_order_by(function, self.ctx) {
+            Some((function, order_by)) => {
+                stripped = function;
+                (&stripped, order_by)
+            },
+            None => (function, vec![]),
+        };
         let mut visitor = SQLFunctionVisitor {
             func: function,
             ctx: self.ctx,
@@ -2080,8 +2188,9 @@ impl SQLExprVisitor<'_> {
             window,
             reads_rows: false,
             string_input: false,
+            value_order: None,
         };
-        let expr = visitor.visit_function();
+        let expr = visitor.visit_function(&order_by);
         self.ctx.group_scope.in_window = in_window;
         let expr = expr?;
 
@@ -3541,6 +3650,51 @@ pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
             .then(result)
             .otherwise(lit(LiteralValue::untyped_null())),
     }
+}
+
+/// `xs[lower:upper]`: the elements from 1-based position `lower` to `upper`, both included. A
+/// negative position counts from the end, a missing one is the start or the end, and a NULL one
+/// gives NULL.
+fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) -> Expr {
+    let int = |e: &Option<Expr>| match e {
+        None => Some(None),
+        Some(Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if *n > 0 => Some(Some(*n)),
+        _ => None,
+    };
+    if let (Some(lower), Some(upper)) = (int(&lower), int(&upper)) {
+        let offset = lower.unwrap_or(1) - 1;
+        let length = match upper {
+            Some(upper) => lit((upper - offset).max(0)),
+            None => lit(LiteralValue::untyped_null()),
+        };
+        return xs.list().slice(lit(offset), length);
+    }
+    let len = xs.clone().list().len().cast(DataType::Int64);
+    // The 0-based start, and the end that is not included.
+    let start = match lower {
+        None => lit(0i64),
+        Some(lower) => {
+            let lower = lower.cast(DataType::Int64);
+            when(lower.clone().lt(lit(0)))
+                .then(len.clone() + lower.clone())
+                .otherwise(lower - lit(1))
+                .clip_min(lit(0))
+        },
+    };
+    let Some(upper) = upper else {
+        return xs.list().slice(start, lit(LiteralValue::untyped_null()));
+    };
+    let upper = upper.cast(DataType::Int64);
+    let end = when(upper.clone().lt(lit(0)))
+        .then(len + upper.clone() + lit(1))
+        .otherwise(upper.clone());
+    // A NULL length would slice to the end.
+    when(upper.is_not_null())
+        .then(
+            xs.list()
+                .slice(start.clone(), (end - start).clip_min(lit(0))),
+        )
+        .otherwise(lit(LiteralValue::untyped_null()))
 }
 
 /// Allow an expression that represents a 1-indexed parameter to
