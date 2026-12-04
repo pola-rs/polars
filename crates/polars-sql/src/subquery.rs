@@ -3645,6 +3645,11 @@ impl BlockScope {
             .flat_map(|select| &select.projection)
             .filter_map(|item| match item {
                 SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
+                // ORDER BY may name a qualified column by its column name.
+                SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+                    SQLExpr::CompoundIdentifier(parts) => Some(parts.last()?.value.as_str().into()),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();

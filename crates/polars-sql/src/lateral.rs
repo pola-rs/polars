@@ -281,24 +281,27 @@ impl VisitorMut for ReadDomain<'_> {
         // derived table that ORDER BY may name.
         if self.nested.is_nested() || query.order_by.is_some() {
             for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
-                let names: Vec<Option<PlSmallStr>> = select
-                    .projection
-                    .iter()
-                    .map(|item| item_name(item).map(|name| name.value.as_str().into()))
-                    .collect();
+                let names: Vec<Option<Vec<PlSmallStr>>> =
+                    select.projection.iter().map(possible_names).collect();
                 for (i, item) in select.projection.iter_mut().enumerate() {
-                    let (SelectItem::UnnamedExpr(expr), Some(name)) = (&*item, &names[i]) else {
+                    let SelectItem::UnnamedExpr(expr) = &*item else {
                         continue;
                     };
                     let Some(column) = self.replacement(strip_nested(expr)) else {
                         continue;
                     };
-                    if names.iter().filter(|n| n.as_ref() == Some(name)).count() > 1 {
-                        return ControlFlow::Break(());
-                    }
                     let Some(alias) = item_name(item).cloned() else {
                         continue;
                     };
+                    let shared = names.iter().enumerate().any(|(j, names)| {
+                        j != i
+                            && names
+                                .as_ref()
+                                .is_none_or(|names| names.iter().any(|n| *n == alias.value))
+                    });
+                    if shared {
+                        return ControlFlow::Break(());
+                    }
                     *item = SelectItem::ExprWithAlias {
                         expr: column,
                         alias,
@@ -348,6 +351,29 @@ impl<'a> ReadDomain<'a> {
             _ => false,
         };
         outer.then(|| column.clone())
+    }
+}
+
+/// The names the planner may give the columns of a SELECT item, or `None` if they are not
+/// known: an unnamed expression is named after a column it reads.
+fn possible_names(item: &SelectItem) -> Option<Vec<PlSmallStr>> {
+    match item {
+        _ if let Some(name) = item_name(item) => Some(vec![name.value.as_str().into()]),
+        SelectItem::UnnamedExpr(expr) => {
+            let mut names = Vec::new();
+            let _ = dyn_visit::visit_expressions(expr, |e| {
+                match e {
+                    SQLExpr::Identifier(ident) => names.push(ident.value.as_str().into()),
+                    SQLExpr::CompoundIdentifier(parts) => {
+                        names.extend(parts.last().map(|p| p.value.as_str().into()))
+                    },
+                    _ => {},
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            Some(names)
+        },
+        _ => None,
     }
 }
 

@@ -3220,6 +3220,27 @@ def test_lateral_nested_names() -> None:
         query="SELECT l.b FROM o, LATERAL (SELECT o.x, d.k FROM (SELECT * FROM t WHERE t.k >= o.x) AS d ORDER BY x, d.k DESC LIMIT 1) AS l(a, b)",
         compare_with="duckdb",
     )
+    # ORDER BY names a qualified column by its column name.
+    struct_frames = {
+        "o": pl.DataFrame({"x": [10]}),
+        "t": pl.DataFrame({"s": [{"x": 3}, {"x": 1}, {"x": 2}], "v": [77, 33, 88]}),
+    }
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (SELECT t.s.x, v FROM t ORDER BY x, v DESC LIMIT 1) AS d
+        WHERE o.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext(struct_frames).execute(query, eager=True).rows() == [(33,)]
+    # An expression is named after a column it reads.
+    cast_frames = {"o": pl.DataFrame({"k": [9]}), "t": pl.DataFrame({"k": [1, 2]})}
+    query = """
+    SELECT l.k FROM o, LATERAL (
+        SELECT CAST(t.k AS BIGINT), o.k FROM t ORDER BY t.k LIMIT 1
+    ) AS l
+    """
+    with pytest.raises(pl.exceptions.SQLInterfaceError):
+        pl.SQLContext(cast_frames).execute(query, eager=True)
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},
