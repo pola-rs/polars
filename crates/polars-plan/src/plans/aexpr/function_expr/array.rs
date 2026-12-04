@@ -1,8 +1,10 @@
 #[cfg(feature = "array_to_struct")]
 use polars_buffer::Buffer;
 use polars_core::utils::try_get_supertype;
+use polars_utils::format_list;
 use polars_utils::slice_enum::Slice;
 
+use super::schema::concat_inner_supertype;
 use super::*;
 
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
@@ -64,9 +66,7 @@ impl IRArrayFunction {
                     .args()
                     .first()
                     .map_or(PlSmallStr::EMPTY, |x| x.name.clone()),
-                concat_arr_output_dtype(
-                    &mut mapper.args().iter().map(|x| (x.name.as_str(), &x.dtype)),
-                )?,
+                concat_arr_output_dtype(mapper.args())?,
             )),
             Length => mapper.ensure_is_array()?.with_dtype(IDX_DTYPE),
             Min | Max => mapper
@@ -245,41 +245,24 @@ impl Display for IRArrayFunction {
     }
 }
 
-/// Determine the output dtype of a `concat_arr` operation. Also performs validation to ensure input
-/// dtypes are compatible.
-fn concat_arr_output_dtype(
-    inputs: &mut dyn ExactSizeIterator<Item = (&str, &DataType)>,
-) -> PolarsResult<DataType> {
-    #[allow(clippy::len_zero)]
-    if inputs.len() == 0 {
-        // should not be reachable - we did not set ALLOW_EMPTY_INPUTS
-        panic!();
-    }
-
-    let mut inputs = inputs.map(|(name, dtype)| {
-        let (inner_dtype, width) = match dtype {
+/// Output dtype of `concat_arr`, an array of the supertype of the input elements.
+fn concat_arr_output_dtype(inputs: &[Field]) -> PolarsResult<DataType> {
+    let (inner_dtypes, widths): (Vec<_>, Vec<_>) = inputs
+        .iter()
+        .map(|f| match f.dtype() {
             DataType::Array(inner, width) => (inner.as_ref(), *width),
             dt => (dt, 1),
-        };
-        (name, dtype, inner_dtype, width)
-    });
-    let (first_name, first_dtype, first_inner_dtype, mut out_width) = inputs.next().unwrap();
+        })
+        .unzip();
 
-    for (col_name, dtype, inner_dtype, width) in inputs {
-        out_width += width;
+    let inner = concat_inner_supertype(inner_dtypes.into_iter()).map_err(|_| {
+        let dtypes: Vec<_> = inputs.iter().map(|f| f.dtype()).collect();
+        polars_err!(
+            SchemaMismatch:
+            "concat_arr dtype mismatch: failed to determine supertype of {}",
+            format_list!(&dtypes),
+        )
+    })?;
 
-        if inner_dtype != first_inner_dtype {
-            polars_bail!(
-                SchemaMismatch:
-                "concat_arr dtype mismatch: expected {} or array[{}] dtype to match dtype of first \
-                input column (name: {}, dtype: {}), got {} instead for column {}",
-                first_inner_dtype, first_inner_dtype, first_name, first_dtype, dtype, col_name,
-            )
-        }
-    }
-
-    Ok(DataType::Array(
-        Box::new(first_inner_dtype.clone()),
-        out_width,
-    ))
+    Ok(DataType::Array(Box::new(inner), widths.iter().sum()))
 }
