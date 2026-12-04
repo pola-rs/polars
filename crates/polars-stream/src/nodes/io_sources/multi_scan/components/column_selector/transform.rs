@@ -4,7 +4,7 @@ use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::flags::StatisticsFlags;
 use polars_core::prelude::{Column, DataType, IntoColumn};
 use polars_core::series::{IntoSeries, Series};
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
@@ -57,6 +57,13 @@ impl ColumnTransform {
                 debug_assert!(!matches!(options, CastOptions::Strict) || !dtype.is_nested());
 
                 let out = input.cast_with_options(dtype, *options)?;
+                // A non-strict cast nulls a value it cannot represent (a `Date` beyond
+                // what `Datetime` holds), which a lossless widening must report.
+                polars_ensure!(
+                    !(*preserves_null_count && matches!(options, CastOptions::NonStrict))
+                        || out.null_count() == input.null_count(),
+                    ComputeError: "casting `{}` to `{dtype}` overflowed", input.dtype()
+                );
                 debug_assert!(!preserves_null_count || out.null_count() == input.null_count());
                 out
             },

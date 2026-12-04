@@ -365,7 +365,9 @@ impl ColumnSelectorBuilder {
         if self.cast_columns_policy.delta_type_widening
             && polars_plan::dsl::delta_cast_is_lossless(incoming_dtype, target_dtype)
         {
-            return attach_cast(CastOptions::Strict, true);
+            // Not strict: a strict cast formats an out-of-range `Date` in its error and
+            // panics. The transform raises when a value overflowed to null instead.
+            return attach_cast(CastOptions::NonStrict, true);
         }
 
         // Decimal precision widening with equal scale (allowed Iceberg type promotion).
