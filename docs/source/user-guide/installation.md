@@ -142,6 +142,12 @@ pip install 'polars[numpy,fsspec]'
 | deltalake | Read from and write to Delta tables. |
 | iceberg   | Read from Apache Iceberg tables.     |
 
+#### Geospatial
+
+| Tag | Description                                                    |
+| --- | -------------------------------------------------------------- |
+| geo | Geospatial data types and operations through the `geo` module. |
+
 #### Other
 
 | Tag         | Description                                     |

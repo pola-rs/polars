@@ -25,7 +25,10 @@ on:
 
 env:
   RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
-
+  # FIXME: Pin a tagged GeoPolars release instead of `main`,
+  # once there is one that has the guides.
+  # Until then, a push to GeoPolars `main` can break our docs.
+  GEOPOLARS_REF: main
 jobs:
   markdown-link-check:
     if: ${{ !github.event.pull_request.draft }}
@@ -111,6 +114,16 @@ jobs:
           uv pip install --no-deps -e .
           make build
 
+      - name: Install GeoPolars
+        run: |
+          # proj links sqlite
+          sudo apt-get update && sudo apt-get install -y sqlite3 libsqlite3-dev
+          # `--no-deps` keeps the Polars we just built.
+          uv pip install --no-deps "geopolars @ git+https://github.com/pola-rs/geopolars@$GEOPOLARS_REF#subdirectory=geopolars"
+
+      - name: Download GeoPolars guides
+        run: docs/source/_build/scripts/fetch_geo.sh "$GEOPOLARS_REF"
+
       - name: Set up Graphviz
         uses: ts-graphviz/setup-graphviz@v2
 
@@ -135,6 +148,7 @@ jobs:
           # prune build files before publishing to avoid dragging that with us
           rm -rf \
             site/_build/API_REFERENCE_LINKS.yml \
+            site/_build/API_REFERENCE_LINKS.geo.yml \
             site/_build/overrides \
             site/_build/scripts \
             site/_build/snippets \
