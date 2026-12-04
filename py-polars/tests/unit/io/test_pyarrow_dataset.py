@@ -283,14 +283,16 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
 
-    # Exactly-equivalent `Float64` arithmetic pushes fully, without a residual.
-    df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
+    # Comparisons with floats stay in the engine: PyArrow's never match NaN, while
+    # Polars orders NaN above all values, so even exact `Float64` arithmetic under
+    # a comparison cannot be pushed.
+    df = pl.DataFrame({"a": [1.0, 2.0, 3.0, float("nan")], "b": [10.0] * 4})
     dset = ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
 
-    for pred, expected_expr in [
-        (pl.col("a") * 2 > 4.0, "(multiply_checked(a, 2) > 4)"),
-        (pl.col("a") + pl.col("b") > 25.0, "(add_checked(a, b) > 25)"),
-        (pl.col("b") - pl.col("a") > 18.0, "(subtract_checked(b, a) > 18)"),
+    for pred in [
+        pl.col("a") * 2 > 4.0,
+        pl.col("a") + pl.col("b") > 25.0,
+        pl.col("b") - pl.col("a") > 18.0,
     ]:
         q = pl.scan_pyarrow_dataset(dset).filter(pred)
 
@@ -298,11 +300,7 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
         result = q.collect()
         capture = capfd.readouterr().err
 
-        assert (
-            f"converted pyarrow predicate: <pyarrow.compute.Expression {expected_expr}>"
-            in capture
-        )
-        assert "residual predicate: None" in capture
+        assert "residual predicate: None" not in capture
         assert_frame_equal(result, df.filter(pred))
 
     # Anything else stays in the engine: integer overflow raises where Polars
@@ -978,6 +976,34 @@ def test_pyarrow_dataset_zone_mismatch_raises_like_polars() -> None:
         dataset.filter(pl.col("ts") == literal).collect()
 
 
+def test_pyarrow_dataset_float_comparisons_order_nan_like_polars() -> None:
+    nan = float("nan")
+    df = pl.DataFrame(
+        {"f": [nan, 1.0, 2.0, None, -1.0], "i": [1, 2, 3, 4, 5]},
+        schema={"f": pl.Float64, "i": pl.Int64},
+    )
+    for predicate in [
+        pl.col("f") > 1.0,
+        pl.col("f") >= 1,
+        pl.col("f") < 5.0,
+        pl.col("f") <= nan,
+        pl.col("f") == nan,
+        pl.col("f") != nan,
+        pl.col("f") > 1,
+        pl.col("i") < nan,
+        pl.col("i") > 1.5,
+        pl.col("f").is_between(0.0, 5.0),
+    ]:
+        _pyarrow_scan_matches_eager(df, predicate)
+
+
+def test_pyarrow_dataset_is_in_nan_list() -> None:
+    # PyArrow's `isin` matches only NaNs of the same bit pattern.
+    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
+    _pyarrow_scan_matches_eager(df, pl.col("f").is_in([float("nan"), 1.0]))
+
+
 def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
     df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
         {"t": pl.Datetime("ms")}
@@ -989,13 +1015,6 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
     assert (
         dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
     )
-
-
-def test_pyarrow_dataset_is_in_nan_list() -> None:
-    # PyArrow's `isin` matches only NaNs of the same bit pattern.
-    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
-    df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
-    _pyarrow_scan_matches_eager(df, pl.col("f").is_in([float("nan"), 1.0]))
 
 
 def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:

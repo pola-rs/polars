@@ -571,8 +571,10 @@ fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> b
     )
 }
 
-/// Whether PyArrow compares `left` with `right` like Polars. Not when both are
-/// datetimes of different zones, which Polars rejects.
+/// Whether PyArrow compares `left` with `right` like Polars. Not when:
+/// * either is a float: PyArrow's comparisons never match NaN, Polars orders it
+///   above all values and equal to itself;
+/// * both are datetimes of different zones, which Polars rejects.
 fn comparison_is_exact(
     left: Node,
     right: Node,
@@ -584,6 +586,9 @@ fn comparison_is_exact(
         expr_dtype(right, expr_arena, schema),
     ) {
         (Some(l), Some(r)) => {
+            if l.is_float() || r.is_float() {
+                return false;
+            }
             #[cfg(feature = "dtype-datetime")]
             if let (DataType::Datetime(_, l_tz), DataType::Datetime(_, r_tz)) = (&l, &r) {
                 return l_tz == r_tz;
