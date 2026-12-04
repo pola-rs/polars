@@ -272,15 +272,15 @@ impl AExpr {
             },
             AnonymousFunction {
                 input,
-                function,
                 fmt_str,
+                output_dtype,
                 ..
             } => {
-                let fields = func_args_to_fields(input, ctx)?;
-                polars_ensure!(!fields.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
-                let function = function.clone().materialize()?;
-                let out = function.get_field(ctx.schema, &fields)?;
-                Ok(out)
+                polars_ensure!(!input.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
+                Ok(Field::new(
+                    input[0].output_name().clone(),
+                    output_dtype.clone(),
+                ))
             },
             AnonymousAgg {
                 input,

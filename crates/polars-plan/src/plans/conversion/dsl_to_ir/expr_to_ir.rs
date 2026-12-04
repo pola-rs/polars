@@ -408,8 +408,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .collect::<PolarsResult<Vec<_>>>()?;
 
             let function = function.clone().materialize()?;
-            let out = function.get_field(ctx.schema, &fields)?;
-            let output_dtype = out.dtype();
+            let output_dtype = function.get_field(ctx.schema, &fields)?.dtype;
 
             assert!(
                 output_dtype.is_known(),
@@ -422,6 +421,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
+                    output_dtype,
                 },
                 output_name,
             )

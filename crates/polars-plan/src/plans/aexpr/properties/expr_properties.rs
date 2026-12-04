@@ -190,6 +190,7 @@ impl ExprProperties {
                 function: _,
                 options: _,
                 fmt_str: _,
+                output_dtype: _,
             }
             | AExpr::AnonymousAgg {
                 input,
