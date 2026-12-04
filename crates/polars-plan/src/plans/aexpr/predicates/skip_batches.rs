@@ -304,6 +304,7 @@ fn no_needle_in_range(
             let function = IRFunctionExpr::SearchSorted {
                 side,
                 descending: false,
+                returns_scalar: false,
             };
             AExprBuilder::function(input, function, arena)
         };

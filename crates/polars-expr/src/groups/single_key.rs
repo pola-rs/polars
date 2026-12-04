@@ -516,6 +516,25 @@ where
         });
     }
 
+    /// # Safety
+    /// All groupers must be a SingleKeyHashGrouper<T>.
+    unsafe fn mark_groups_partitioned_groupers(
+        &self,
+        groupers: &[Box<dyn Grouper>],
+        hash_keys: &HashKeys,
+        partitioner: &HashPartitioner,
+        marks: &mut [MutableBitmap],
+    ) {
+        assert!(marks.len() == groupers.len());
+        Self::probe_partitions(groupers, hash_keys, partitioner, |_idx, found| {
+            if let Some((p, group_idx)) = found {
+                marks
+                    .get_unchecked_mut(p)
+                    .set_unchecked(group_idx as usize, true);
+            }
+        });
+    }
+
     unsafe fn probe_subset(
         &self,
         hash_keys: &HashKeys,

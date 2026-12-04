@@ -797,6 +797,23 @@ const READ_IPC_EXCLUDED_OPTIONS: &[(&str, &str)] = &[
 ];
 
 impl PolarsTableFunctions {
+    /// The named options the function accepts; `None` when it takes none.
+    pub(crate) fn named_options(&self) -> Option<&'static [&'static str]> {
+        match self {
+            #[cfg(feature = "csv")]
+            PolarsTableFunctions::ReadCsv => Some(READ_CSV_OPTIONS),
+            #[cfg(feature = "parquet")]
+            PolarsTableFunctions::ReadParquet => Some(READ_PARQUET_OPTIONS),
+            #[cfg(feature = "ipc")]
+            PolarsTableFunctions::ReadIpc => Some(READ_IPC_OPTIONS),
+            #[cfg(feature = "json")]
+            PolarsTableFunctions::ReadNdjson => Some(READ_NDJSON_OPTIONS),
+            #[cfg(feature = "json")]
+            PolarsTableFunctions::ReadJson => None,
+            PolarsTableFunctions::GenerateSeries | PolarsTableFunctions::Range => None,
+        }
+    }
+
     // list sql names of all table functions
     pub(crate) fn keywords() -> &'static [&'static str] {
         &[
