@@ -1099,6 +1099,7 @@ def test_scan_delta_dv_falls_back_without_decoder(
     # Without the polars-delta plugin, descriptors cannot be decoded natively:
     # use the eager DeltaTable.deletion_vectors() callback, without a warning.
     monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
     monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
     with warnings.catch_warnings():
         warnings.simplefilter("error")

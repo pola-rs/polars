@@ -117,6 +117,38 @@ def test_delta_delegated_zoned_timestamp_partition_append(
     assert_frame_equal(_read(tmp_path), pl.concat([df, df]))
 
 
+def test_delta_checkpoint_recovers_legacy_zoned_timestamp_partitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import deltalake
+
+    if not (1, 2) <= parse_version(deltalake.__version__) < (1, 7):
+        pytest.skip("requires a delta-rs writer that emits naive UTC timestamps")
+    pytest.importorskip("polars_delta")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "plugin")
+    df = pl.DataFrame({"x": [1], "t": [datetime(2020, 1, 1, 20, tzinfo=UTC)]})
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["t"]})
+    df.lazy().sink_delta(
+        tmp_path,
+        mode="append",
+        delta_write_options={"writer_properties": deltalake.WriterProperties()},
+    )
+    table = DeltaTable(tmp_path)
+    assert table.version() == 1
+    table.create_checkpoint()
+
+    assert_frame_equal(
+        pl.scan_delta(tmp_path, version=1).collect(), pl.concat([df, df])
+    )
+
+    # Without the contiguous original commits, the copied text cannot establish UTC.
+    (tmp_path / "_delta_log" / f"{0:020}.json").unlink()
+    with pytest.raises(
+        ComputeError, match="cannot recover checkpoint timestamp partition writer zone"
+    ):
+        pl.scan_delta(tmp_path, version=1).collect()
+
+
 @pytest.mark.skipif(
     parse_version(deltalake.__version__) < (1, 7),
     reason="the native sink needs deltalake >= 1.7, and the read uses its datafusion engine",

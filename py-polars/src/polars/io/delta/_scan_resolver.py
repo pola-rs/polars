@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
@@ -15,8 +16,11 @@ from polars.io.cloud.credential_provider._providers import (
     _get_credentials_from_provider_expiry_aware,
 )
 from polars.io.delta._utils import (
+    _delta_cloud_root_is_ambiguous,
     _extract_table_statistics_from_delta_add_actions,
+    _native_uri_from_delta_table_uri,
     _resolve_delta_lake_uri,
+    _table_schema_json_changed,
 )
 from polars.io.parquet.functions import scan_parquet
 from polars.io.pyarrow_dataset.anonymous_scan import _scan_pyarrow_dataset
@@ -30,6 +34,7 @@ from polars.schema import Schema
 
 if TYPE_CHECKING:
     from datetime import datetime
+    from typing import Literal
 
     from deltalake import DeltaTable
 
@@ -57,8 +62,27 @@ _SUPPORTED_FEATURES = frozenset(
 )
 
 
+# Reader features polars-delta reads (crates/polars-delta/src/delta/schema.rs) that the
+# deltalake route does not; reader version 2 (column mapping) is the same case.
+# deltalake 1.7 reports `timestampWithoutTimezone` as `timestampNtz`, which passes
+# the check; the entry is for versions that keep the raw name.
+_NATIVE_ONLY_FEATURES = frozenset(
+    {
+        "columnMapping",
+        "timestampWithoutTimezone",
+        "typeWidening",
+        "typeWidening-preview",
+    }
+)
+
+
 def _check_reader_protocol(table: DeltaTable) -> None:
-    """Raise if polars cannot read a table with this reader protocol."""
+    """
+    Raise if polars cannot read a table with this reader protocol.
+
+    The error has `native_readable` set when only the deltalake route refuses the
+    table: polars-delta supports it.
+    """
     from deltalake.exceptions import DeltaProtocolError
 
     table_protocol = table.protocol()
@@ -66,7 +90,9 @@ def _check_reader_protocol(table: DeltaTable) -> None:
 
     if min_reader_version == _UNSUPPORTED_READER_VERSION:
         msg = f"delta table requires reader version {min_reader_version} (column mapping), which polars does not support"
-        raise DeltaProtocolError(msg)
+        error = DeltaProtocolError(msg)
+        error.native_readable = True  # type: ignore[attr-defined]
+        raise error
     if min_reader_version > _MAX_READER_VERSION:
         msg = f"delta table requires reader version {min_reader_version}, polars supports up to {_MAX_READER_VERSION}"
         raise DeltaProtocolError(msg)
@@ -76,7 +102,9 @@ def _check_reader_protocol(table: DeltaTable) -> None:
         )
         if len(missing_features) > 0:
             msg = f"delta table requires reader features {sorted(missing_features)}, which polars does not support"
-            raise DeltaProtocolError(msg)
+            error = DeltaProtocolError(msg)
+            error.native_readable = missing_features <= _NATIVE_ONLY_FEATURES  # type: ignore[attr-defined]
+            raise error
 
 
 def _table_id_of(table: DeltaTable) -> str | None:
@@ -230,6 +258,17 @@ class DeltaScanResolver(
     # The Delta table's `metaData.id` at first resolution (or the supplied object's):
     # a table replaced at the same URI and version number has another one.
     _resolved_table_id: str | None = field(default=None, init=False, repr=False)
+    _plugin_enabled: bool | None = field(default=None, init=False)
+    _root_planner: Literal["plugin", "deltalake"] | None = field(
+        default=None, init=False, repr=False
+    )
+    _plugin_table_schema: str | None = field(default=None, init=False, repr=False)
+    # Native planning refused the table, so deltalake's refusal gets no native hint.
+    _native_refused: bool = field(default=False, init=False, repr=False)
+    # The supplied table's version that native planning could not reopen: planned with
+    # deltalake until the table holds another one.
+    _expired_version: int | None = field(default=None, init=False, repr=False)
+    _plugin_metadata_cache: Any = field(default=None, init=False, repr=False)
     # The supplied table's id and loaded version, with an explicit `version`.
     _supplied_table_id: str | None = field(default=None, init=False, repr=False)
     _supplied_version: int | None = field(default=None, init=False, repr=False)
@@ -244,6 +283,93 @@ class DeltaScanResolver(
     _open_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
+
+    def _plugin_scan(self, **options: Any) -> tuple[LazyFrame | None, int] | None:
+        from polars.io.delta._plugin import (
+            IncompatiblePluginError,
+            _planner,
+            plugin_planner_required,
+            plugin_scan,
+            use_plugin_planner,
+        )
+
+        if self.use_pyarrow:
+            return None
+        if self._expired_version is not None:
+            table = self.table_.get()
+            if table is not None and table.version() == self._expired_version:
+                return None
+            self._expired_version = None
+        if self._root_planner == "deltalake":
+            if plugin_planner_required():
+                msg = "delta: this saved cloud path must be reopened with deltalake"
+                raise ComputeError(msg)
+            return None
+        if _planner() is not None:
+            # The environment variable is read at collect, whatever it was at scan.
+            self._plugin_enabled = None
+        if self._plugin_enabled is None:
+            self._plugin_enabled = use_plugin_planner()
+        if not self._plugin_enabled:
+            return None
+        if (
+            self._root_planner is None
+            and not plugin_planner_required()
+            and self._caller_cloud_root_is_ambiguous()
+        ):
+            # The same spelling is a literal-percent key natively but a decoded
+            # prefix for deltalake, which released Polars used: the default call
+            # keeps that meaning. `POLARS_DELTA_PLANNER=plugin` opts into the literal
+            # key; table() records the choice so that it never changes afterwards.
+            self._require_deltalake_for_ambiguous_root()
+            return None
+        try:
+            return plugin_scan(self, **options)
+        except NotImplementedError as e:
+            if plugin_planner_required():
+                raise
+            if self._root_planner == "plugin":
+                # Native planning read this raw cloud key, which deltalake would
+                # decode into another prefix: reading it would change the table.
+                msg = (
+                    f"delta: the cloud path {self._user_table_uri()!r} is ambiguous "
+                    "(a percent escape, `?` or `#`): polars-delta opened the literal "
+                    "key but cannot read that table, and deltalake would open a "
+                    f"different, decoded one instead ({e}). Use the exact key "
+                    "without such characters or a table that polars-delta supports."
+                )
+                raise ComputeError(msg) from e
+            self._native_refused = True
+            self._plugin_enabled = False
+            return None
+        except (ValueError, ComputeError) as e:
+            if self._supplied_table_replaced(e):
+                msg = (
+                    f"the Delta table at {self._user_table_uri()!r} is not the one this "
+                    "scan was created from: it no longer has the version the supplied "
+                    "DeltaTable holds; it was replaced. Create a new scan"
+                )
+                raise ComputeError(msg) from e
+            if (
+                not isinstance(e, ValueError)
+                or plugin_planner_required()
+                or not self._supplied_snapshot_expired(e)
+            ):
+                raise
+            # The caller's DeltaTable holds its loaded snapshot, but its version's
+            # log file was removed (a checkpoint replaced it): the native planner
+            # reopens the log by version, so plan from the object itself instead.
+            # Native planning is tried again once the table holds another version.
+            table = self.table_.get()
+            assert table is not None
+            self._expired_version = table.version()
+            return None
+        except IncompatiblePluginError:
+            if plugin_planner_required():
+                raise
+            # An installed `polars-delta` of another contract: use deltalake.
+            self._plugin_enabled = False
+            return None
 
     def __post_init__(self) -> None:
         # An explicit version reopens the URI instead of reading a supplied table, so
@@ -292,13 +418,51 @@ class DeltaScanResolver(
             and scanned_id != expected_id
         ):
             msg = (
-                f"the Delta table at {self.table_uri()!r} is not the one this scan was created from "
+                f"the Delta table at {self._user_table_uri()!r} is not the one this scan was created from "
                 f"(table id {scanned_id!r}, expected {expected_id!r}); it was replaced. "
                 "Create a new scan"
             )
             raise ComputeError(msg)
         if scanned_id is not None:
             self._resolved_table_id = scanned_id
+
+    def _require_deltalake_for_ambiguous_root(self) -> None:
+        """Raise a clear error if deltalake, which this path routes to, is missing."""
+        try:
+            import deltalake  # noqa: F401
+        except ImportError as e:
+            msg = (
+                f"delta: the cloud path {self._user_table_uri()!r} is ambiguous: "
+                "it reads as a literal percent escape (or `?`, `#`) in the object key, "
+                "or as the decoded prefix. By default it is read as released Polars "
+                "did (the decoded prefix), which needs `deltalake`; install it, or "
+                "set POLARS_DELTA_PLANNER=plugin to read the raw path natively"
+            )
+            raise ImportError(msg) from e
+
+    def _caller_cloud_root_is_ambiguous(self) -> bool:
+        self.table_uri()
+        return not self._table_uri_escaped and _delta_cloud_root_is_ambiguous(
+            self._native_table_uri()
+        )
+
+    def _supplied_table_replaced(self, error: Exception) -> bool:
+        """Whether the URI holds a table without the supplied DeltaTable's version."""
+        table = self.table_.get()
+        return (
+            self.version is None
+            and table is not None
+            and "is missing or unavailable" in str(error)
+            and f"Delta version {table.version()} was requested" in str(error)
+        )
+
+    def _supplied_snapshot_expired(self, error: ValueError) -> bool:
+        """Whether native planning could not reopen a supplied DeltaTable's version."""
+        return (
+            self.version is None
+            and self.table_.get() is not None
+            and "No table version found" in str(error)
+        )
 
     #
     # LazyFrameResolver interface functions
@@ -310,10 +474,28 @@ class DeltaScanResolver(
         return self._unshared_schema() if schema is None else schema
 
     def _should_share_schema(self) -> bool:
-        # Only a native planner can read the schema without opening the table.
-        return False
+        if self.use_pyarrow:
+            return False
+        from polars.io.delta._plugin import PLANNER_ENV_VAR
+
+        # _plugin_scan validates the setting and selects the planner at resolution.
+        planner = os.getenv(PLANNER_ENV_VAR)
+        return planner != "deltalake" and (
+            bool(planner) or self._plugin_enabled is not False
+        )
 
     def _try_shared_schema(self) -> Schema | None:
+        if self._schema is not None:
+            return self._schema
+        if self.use_pyarrow:
+            return None
+        # Reads the protocol and metadata without expanding file actions.
+        scan = self._plugin_scan(schema_only=True)
+        if scan is None:
+            return None
+        frame, _ = scan
+        assert frame is not None
+        self._schema = frame.collect_schema()
         return self._schema
 
     def _unshared_schema(self) -> Schema:
@@ -393,6 +575,26 @@ class DeltaScanResolver(
                 f"filter_columns: {filter_columns}, "
                 f"use_pyarrow: {self.use_pyarrow}"
             )
+
+        if (
+            scan := self._plugin_scan(
+                existing_resolved_version_key=existing_resolved_version_key,
+                limit=None,
+                projection=projection,
+                filter_columns=filter_columns,
+                statistics_columns=None,
+            )
+        ) is not None:
+            frame, resolved_version = scan
+            version_key = str(resolved_version)
+            if existing_resolved_version_key == version_key:
+                if verbose:
+                    eprint(
+                        f"DeltaScanResolver: resolve_lazyframe(): early return ({version_key = })"
+                    )
+                return None, version_key
+            assert frame is not None
+            return frame, version_key
 
         table = self.table()
         self._resolved_version = table.version()
@@ -606,13 +808,55 @@ class DeltaScanResolver(
                 self._table_uri_escaped = True
             else:
                 self.table_uri_ = _resolve_delta_lake_uri(self.table_uri_, strict=False)
-                self._table_uri_escaped = False
+                # Older pickles lack the URI flag. A stored plugin table schema
+                # identifies a scan created from a DeltaTable without time travel.
+                self._table_uri_escaped = self._plugin_table_schema is not None
 
         assert self.table_uri_ is not None
         return self.table_uri_
 
+    def _native_table_uri(self) -> str:
+        uri = self.table_uri()
+        if self._table_uri_escaped:
+            uri = _native_uri_from_delta_table_uri(uri)
+        # lakeFS is read through its S3 gateway, as file and DV paths are.
+        if uri.startswith("lakefs://"):
+            uri = "s3://" + uri.removeprefix("lakefs://")
+        return uri
+
+    def _user_table_uri(self) -> str:
+        """The native URI spelled with the scheme the caller passed (for messages).
+
+        Without its user info, query and fragment.
+        """
+        uri = self._native_table_uri()
+        if self.table_uri().startswith("lakefs://"):
+            uri = "lakefs://" + uri.removeprefix("s3://")
+        # A query or fragment can hold a signed URL's token: keep it out of messages.
+        # A local path may hold `?` or `#` in a directory name.
+        scheme = uri.partition("://")[0] if "://" in uri else None
+        if scheme is None or scheme == "file":
+            return uri
+        # So can the user info (`user:password@host`), which may hold a `/`, `?` or `#`:
+        # everything up to the last `@` goes, as in the native diagnostics (an Azure
+        # `container@account` too; an `@` in a path over-redacts, fine in a message).
+        body = len(scheme) + 3
+        at = uri.rfind("@", body)
+        if at >= 0:
+            uri = uri[:body] + uri[at + 1 :]
+        cut = min((i for i in (uri.find("?"), uri.find("#")) if i >= 0), default=None)
+        if cut is not None:
+            uri = f"{uri[: cut + 1]}<redacted>"
+        return uri
+
     def table(self) -> DeltaTable:
         """Fetch the DeltaTable object."""
+        if self._root_planner == "plugin":
+            msg = (
+                "delta: deltalake cannot reliably reopen this native Delta cloud "
+                "path. Use the polars-delta planner to read this scan."
+            )
+            raise ComputeError(msg)
         if not self._table_ready():
             # The provider may run a scan that needs this table's schema, so call it
             # before the lock (concurrent first opens may each call it). One lookup
@@ -626,7 +870,26 @@ class DeltaScanResolver(
         assert table is not None
 
         # Also checks a user-supplied DeltaTable.
-        _check_reader_protocol(table)
+        try:
+            _check_reader_protocol(table)
+        except Exception as e:
+            from polars.io.delta._plugin import deltalake_route_hint
+
+            if not getattr(e, "native_readable", False) or self._native_refused:
+                raise
+            hint = deltalake_route_hint(
+                use_pyarrow=self.use_pyarrow,
+                root_uses_deltalake=self._root_planner == "deltalake"
+                or self._caller_cloud_root_is_ambiguous(),
+            )
+            if hint is None:
+                raise
+            msg = f"{e}; {hint}"
+            raise type(e)(msg) from None
+        if not self.use_pyarrow and _delta_cloud_root_is_ambiguous(
+            self._native_table_uri()
+        ):
+            self._root_planner = "deltalake"
         return table
 
     def _table_ready(self) -> bool:
@@ -681,14 +944,73 @@ class DeltaScanResolver(
             # The caller's loaded object is dropped from the state: save the version
             # it holds (in memory, no I/O) so the restored scan reads exactly that
             # snapshot, not an older resolved one or the latest.
+            if self._plugin_table_schema is not None:
+                changed = _table_schema_json_changed(self._plugin_table_schema, table)
+            else:
+                expected = self._table_schema if self.use_pyarrow else self._schema
+                changed = expected is not None and Schema(table.schema()) != expected
+            if changed:
+                # The version saved would be read with the older schema.
+                msg = "DeltaTable schema changed after scan creation; create a new scan"
+                raise SchemaError(msg)
             state["_resolved_version"] = table.version()
             state["_resolved_table_id"] = _table_id_of(table)
+        state["_plugin_metadata_cache"] = None
         state["_pyarrow_frame"] = None
+        state["_plugin_enabled"] = None
+        state["_native_refused"] = False
+        state["_expired_version"] = None
+        state["_root_planner"] = self._root_planner
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__ = state
+        if "_root_planner" not in state:
+            native_guard = state.pop("_plugin_root_requires_native", None)
+            if native_guard:
+                self._root_planner = "plugin"
+            elif state.pop("_legacy_root_requires_deltalake", False):
+                self._root_planner = "deltalake"
+            elif (
+                self._resolved_version is not None
+                and (uri := self.table_uri_) is not None
+                and _delta_cloud_root_is_ambiguous(uri)
+            ):
+                self._recover_legacy_cloud_root(uri, native_guard=native_guard)
+        self._plugin_enabled = None
         self._open_lock = threading.Lock()
+
+    def _recover_legacy_cloud_root(
+        self, uri: str, *, native_guard: bool | None
+    ) -> None:
+        plugin_enabled = self._plugin_enabled
+        # Legacy-state lakeFS scans were all planned by deltalake (native refused them).
+        if self.use_pyarrow or plugin_enabled is False or uri.startswith("lakefs://"):
+            self._root_planner = "deltalake"
+            return
+
+        native_uri = _native_uri_from_delta_table_uri(uri)
+        escaped = self._table_uri_escaped
+        if escaped is None and self._plugin_table_schema is not None:
+            escaped = True
+        # Native planning recorded the schema of a DeltaTable with no explicit
+        # version. For time travel, old state may omit any sign of that origin.
+        if escaped is None and plugin_enabled is True and self.version is None:
+            escaped = False
+        if escaped is None and native_uri != uri:
+            msg = "delta: cannot recover the original Delta cloud path from this saved scan. Recreate the scan from its source."
+            raise ComputeError(msg)
+
+        if _delta_cloud_root_is_ambiguous(native_uri if escaped else uri):
+            if native_guard is False:
+                # This state was saved after native planning started recording
+                # ambiguous roots. The absent restriction establishes deltalake use.
+                self._root_planner = "deltalake"
+            elif plugin_enabled is None:
+                msg = "delta: cannot recover the original planner for this saved Delta cloud path. Recreate the scan from its source."
+                raise ComputeError(msg)
+            else:
+                self._root_planner = "plugin"
 
 
 # Characters delta-rs leaves unescaped in cloud file_uris(): printable ASCII except the
