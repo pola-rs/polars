@@ -1126,11 +1126,11 @@ fn lower_exprs_with_ctx(
                 let output_schema = Schema::from_iter([(
                     value_key.clone(),
                     DataType::Struct(vec![
+                        Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
                         Field::new(
                             PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME),
                             value_dtype.clone(),
                         ),
-                        Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
                     ]),
                 )]);
                 let node_key = ctx
