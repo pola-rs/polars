@@ -157,6 +157,8 @@ pub enum IRFunctionExpr {
     SearchSorted {
         side: SearchSortedSide,
         descending: bool,
+        /// Whether the search value is a scalar.
+        returns_scalar: bool,
     },
     #[cfg(feature = "range")]
     Range(IRRangeFunction),
@@ -513,9 +515,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "index_of")]
             IndexOf => {},
             #[cfg(feature = "search_sorted")]
-            SearchSorted { side, descending } => {
+            SearchSorted {
+                side,
+                descending,
+                returns_scalar,
+            } => {
                 side.hash(state);
                 descending.hash(state);
+                returns_scalar.hash(state);
             },
             #[cfg(feature = "random")]
             Random { method, .. } => method.hash(state),
@@ -1288,9 +1295,16 @@ impl IRFunctionExpr {
                 FunctionOptions::aggregation().with_casting_rules(CastingRules::FirstArgLossless)
             },
             #[cfg(feature = "search_sorted")]
-            F::SearchSorted { .. } => FunctionOptions::groupwise().with_supertyping(
-                (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
-            ),
+            F::SearchSorted { returns_scalar, .. } => {
+                let options = if *returns_scalar {
+                    FunctionOptions::aggregation()
+                } else {
+                    FunctionOptions::groupwise()
+                };
+                options.with_supertyping(
+                    (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
+                )
+            },
             #[cfg(feature = "trigonometry")]
             F::Trigonometry(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "trigonometry")]

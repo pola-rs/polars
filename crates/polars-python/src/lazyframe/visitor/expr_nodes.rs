@@ -1676,7 +1676,11 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 #[cfg(feature = "index_of")]
                 IRFunctionExpr::IndexOf => ("index_of",).into_py_any(py),
                 #[cfg(feature = "search_sorted")]
-                IRFunctionExpr::SearchSorted { side, descending } => (
+                IRFunctionExpr::SearchSorted {
+                    side,
+                    descending,
+                    returns_scalar: _,
+                } => (
                     "search_sorted",
                     match side {
                         SearchSortedSide::Any => "any",
