@@ -22,8 +22,9 @@ use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
     LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
-    ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 
 use crate::catalog::CatalogSpellings;
@@ -3696,7 +3697,7 @@ impl BlockScope {
                             columns.add(&schema);
                         },
                         Err(_) => {
-                            for name in derived_column_names(factor)? {
+                            for name in derived_column_names(&ctx, factor)? {
                                 columns.all.insert(name.clone());
                                 columns.structs.insert(name);
                             }
@@ -3746,8 +3747,12 @@ impl BlockScope {
 }
 
 /// The names of the columns of `factor`, a derived table, as its alias or SELECT items name
-/// them, or `None` if an item has no name of its own.
-fn derived_column_names(factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
+/// them, a wildcard naming the columns of the FROM items it selects. `None` if an item has
+/// no name of its own.
+pub(crate) fn derived_column_names(
+    ctx: &SQLContext,
+    factor: &TableFactor,
+) -> Option<Vec<PlSmallStr>> {
     let TableFactor::Derived {
         subquery, alias, ..
     } = factor
@@ -3766,20 +3771,64 @@ fn derived_column_names(factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
         );
     }
     let select = block_selects(subquery).into_iter().next()?;
-    select
-        .projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
+    let mut factors = Vec::new();
+    for tbl in &select.from {
+        table_factors(tbl, &mut factors);
+    }
+    let mut names = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => names.push(alias.value.as_str().into()),
             SelectItem::UnnamedExpr(SQLExpr::Identifier(ident)) => {
-                Some(ident.value.as_str().into())
+                names.push(ident.value.as_str().into())
             },
             SelectItem::UnnamedExpr(SQLExpr::CompoundIdentifier(parts)) => {
-                Some(parts.last()?.value.as_str().into())
+                names.push(parts.last()?.value.as_str().into())
             },
-            _ => None,
-        })
-        .collect()
+            SelectItem::Wildcard(options) if *options == WildcardAdditionalOptions::default() => {
+                for factor in &factors {
+                    names.extend(factor_column_names(ctx, factor)?);
+                }
+            },
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if *options == WildcardAdditionalOptions::default() => {
+                let parts: Vec<Ident> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| p.as_ident().cloned())
+                    .collect();
+                let factor = factors.iter().find(|factor| {
+                    relation_name(factor).is_some_and(|relation| {
+                        relation
+                            .spelled(factor, ctx.catalog_spellings())
+                            .named_by(&parts, false)
+                    })
+                })?;
+                names.extend(factor_column_names(ctx, factor)?);
+            },
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+/// The names of the columns of `factor`, planned on its own, or named by its SELECT items
+/// if it is a derived table that can't be.
+fn factor_column_names(ctx: &SQLContext, factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
+    let mut isolated = ctx.isolated();
+    match isolated.get_table(factor) {
+        Ok((_, mut frame)) => Some(
+            isolated
+                .get_frame_schema(&mut frame)
+                .ok()?
+                .iter_names()
+                .cloned()
+                .collect(),
+        ),
+        Err(_) => derived_column_names(ctx, factor),
+    }
 }
 
 /// `select` without its projection and WHERE.

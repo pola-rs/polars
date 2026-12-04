@@ -29,9 +29,9 @@ use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
     GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy,
-    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
-    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins, Value as SQLValue,
-    ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetQuantifier, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins,
+    Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::context::{RelationName, match_qualifier, relation_name};
@@ -39,11 +39,14 @@ use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    NestedScopes, literal_count, literal_row_range, row_indexed_once, strip_nested,
+    NestedScopes, derived_column_names, literal_count, literal_row_range, row_indexed_once,
+    strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
-use crate::subquery_pull_up::{has_aggregate, select_values, sql_function};
+use crate::subquery_pull_up::{
+    builtin_aggregate_call, calls_unknown_function, has_aggregate, select_values, sql_function,
+};
 use crate::table_functions::PolarsTableFunctions;
 use crate::{SQLContext, col, dyn_visit, unique_column_name};
 
@@ -70,6 +73,16 @@ struct LateralBlock {
 fn query_blocks(body: &SetExpr) -> Option<Vec<&Select>> {
     match body {
         SetExpr::Select(select) => Some(vec![select]),
+        // The domain id is the last column of each query block, so the blocks must be
+        // combined by position.
+        SetExpr::SetOperation { set_quantifier, .. }
+            if matches!(
+                set_quantifier,
+                SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName
+            ) =>
+        {
+            None
+        },
         SetExpr::SetOperation { left, right, .. } => {
             let mut selects = query_blocks(left)?;
             selects.extend(query_blocks(right)?);
@@ -79,7 +92,7 @@ fn query_blocks(body: &SetExpr) -> Option<Vec<&Select>> {
     }
 }
 
-/// [`query_blocks`], mutable.
+/// [`query_blocks`], mutable, also for a set operation by name.
 fn query_blocks_mut(body: &mut SetExpr) -> Option<Vec<&mut Select>> {
     match body {
         SetExpr::Select(select) => Some(vec![select]),
@@ -188,6 +201,41 @@ impl Visitor for OuterColumns<'_, '_> {
             },
             _ if is_column_selector(expr) && !is_count_star(expr) => return ControlFlow::Break(()),
             _ => {},
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Names the SELECT items that are one of `columns` after themselves, so that they keep their
+/// name when [`ReadDomain`] replaces them.
+struct NameItems<'a> {
+    columns: &'a [(SQLExpr, SQLExpr)],
+}
+
+impl VisitorMut for NameItems<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
+            for item in &mut select.projection {
+                let SelectItem::UnnamedExpr(expr) = item else {
+                    continue;
+                };
+                let name = match &*expr {
+                    SQLExpr::Identifier(ident) => ident.clone(),
+                    SQLExpr::CompoundIdentifier(parts) => match parts.last() {
+                        Some(name) => name.clone(),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                if self.columns.iter().any(|(outer, _)| outer == &*expr) {
+                    *item = SelectItem::ExprWithAlias {
+                        alias: name,
+                        expr: expr.clone(),
+                    };
+                }
+            }
         }
         ControlFlow::Continue(())
     }
@@ -650,13 +698,10 @@ impl SQLContext {
         let SetExpr::Select(select) = subquery.body.as_ref() else {
             return None;
         };
-        let one_row = match literal_row_range(subquery)? {
-            Some((_, count)) => count <= 1,
-            None => {
-                matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
-                    && has_aggregate(self, &select.projection)
-            },
-        };
+        let aggregate = matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
+            && builtin_aggregate_call(self, &select.projection).is_some();
+        let one_row =
+            aggregate || matches!(literal_row_range(subquery)?, Some((_, count)) if count <= 1);
         if !one_row || select.projection.len() != 1 || !reads_outside_in_from(self, select) {
             return None;
         }
@@ -730,6 +775,14 @@ impl SQLContext {
             && (select.having.is_some()
                 || has_aggregate(self, &select.projection)
                 || order_by.is_some_and(|order_by| has_aggregate(self, order_by)));
+        // Only known aggregates are computed per outer row.
+        if empty_group
+            && (calls_unknown_function(self, &select.projection)
+                || calls_unknown_function(self, &select.having)
+                || order_by.is_some_and(|order_by| calls_unknown_function(self, order_by)))
+        {
+            return None;
+        }
         if !modifiers.is_empty()
             || group_by.iter().any(|key| {
                 matches!(
@@ -812,6 +865,14 @@ impl SQLContext {
         for factor in &factors {
             let factor_schema = match ctx.get_table(factor) {
                 Ok((_, mut frame)) => ctx.get_frame_schema(&mut frame).ok()?,
+                // A derived table that reads a query further out, whose columns are named by
+                // its SELECT items. Only their names are read.
+                Err(_) if let Some(names) = derived_column_names(self, factor) => Arc::new(
+                    names
+                        .into_iter()
+                        .map(|name| Field::new(name, DataType::Unknown(Default::default())))
+                        .collect(),
+                ),
                 // A derived table that reads the relations of `lf` is a LATERAL join itself.
                 Err(_) => {
                     let from_item_frames = self.from_item_frames.clone();
@@ -1081,6 +1142,9 @@ impl SQLContext {
         let mut query = subquery.clone();
         query.limit_clause = None;
         query.fetch = None;
+        for columns in &columns_per_block {
+            let _ = dyn_visit::visit_mut(&mut query, &mut NameItems { columns });
+        }
         if is_set_operation {
             let selects = query_blocks_mut(&mut query.body)?;
             for (select, columns) in selects.into_iter().zip(&columns_per_block) {

@@ -3116,6 +3116,15 @@ def test_inner_subquery_filter_of_subquery_correlated_by_unqualified_name() -> N
         "SELECT x, (SELECT MAX(d.v) FROM (SELECT o.x * 10 AS v FROM t) AS d) AS n FROM o",
         # A scalar subquery in WHERE.
         "SELECT x FROM o WHERE (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) > 0",
+        # An aggregate has one row, also with a limit; an offset skips it.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT a FROM t WHERE k = x) AS d LIMIT 2) AS n FROM o",
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT a FROM t WHERE k = x) AS d OFFSET 1) AS n FROM o",
+        # A LATERAL reads the derived table before it.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE k = x) AS d, LATERAL (SELECT d.a AS v) AS e) AS n FROM o",
+        # Wildcards of derived tables.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = o.x) AS d0) AS d1) AS d2) AS n FROM o",
+        # The item keeps the name of the outer column it reads.
+        "SELECT x, (SELECT MAX(d.x) FROM (SELECT o.x FROM t WHERE t.k = o.x) AS d) AS n FROM o",
     ],
 )
 def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -> None:
@@ -3141,6 +3150,8 @@ def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -
         "SELECT o.x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT a FROM t WHERE t.k = o.x UNION ALL SELECT a FROM t) AS d) AS l",
         # The `*` of the derived table selects the columns of its relations only.
         "SELECT o.x, l.* FROM o, LATERAL (SELECT * FROM t WHERE t.k = o.x) AS l",
+        # The item keeps the name of the outer column it reads.
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT o.x) AS d) AS l",
     ],
 )
 def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
