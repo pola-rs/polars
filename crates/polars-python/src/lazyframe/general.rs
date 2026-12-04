@@ -786,12 +786,23 @@ impl PyLazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PyResult<PyCollectBatches> {
+        // The resolvers run on the worker that plans, in the context of this caller (the
+        // queue its warnings join).
+        let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
+        let planning_scope: polars_lazy::frame::PlanningScope =
+            Box::new(move || Box::new(Python::attach(|py| caller_context.enter(py))));
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
             let collect_batches = ldf
                 .clone()
-                .collect_batches(engine.0, maintain_order, chunk_size, lazy)
+                .collect_batches_scoped(
+                    engine.0,
+                    maintain_order,
+                    chunk_size,
+                    lazy,
+                    Some(planning_scope),
+                )
                 .map_err(PyPolarsErr::from)?;
 
             PyResult::Ok(PyCollectBatches {
@@ -1751,6 +1762,13 @@ impl PyCollectBatches {
         py.enter_polars(move || inner.lock().start())
     }
 
+    /// Wait for the planning (releasing the GIL, a resolver may need it), issue the warnings
+    /// of the resolvers, and let the query execute.
+    fn prepare(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
+        py.enter_polars(move || inner.lock().prepare())
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -1767,6 +1785,8 @@ impl PyCollectBatches {
         py: Python<'py>,
         requested_schema: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
+        // A warning raised as an error stops the export here, before anything executes.
+        self.prepare(py)?;
         let mut ldf = self.ldf.clone();
         // Resolving the schema can call back into Python from another thread (e.g. a
         // `PythonDataset` scan, as produced by `scan_delta` / `scan_iceberg`). Holding

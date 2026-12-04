@@ -19,6 +19,7 @@ from polars.exceptions import PerformanceWarning
 from polars.lazyframe.resolver import LazyFrameResolver
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from polars._typing import SchemaDict
@@ -200,6 +201,42 @@ def test_deferred_warnings_of_collect_batches_stop_it_before_the_first_batch() -
             with pytest.raises(PerformanceWarning, match="planning"):
                 list(_WarningResolver("planning").lazy().collect_batches(lazy=lazy))
         assert pl.LazyFrame({"a": [1]}).collect().height == 1
+
+
+def test_deferred_warnings_of_collect_batches_execute_nothing_and_leave_no_queue() -> (
+    None
+):
+    pa = pytest.importorskip("pyarrow")
+    from polars._utils import deferred_warnings
+
+    executed: list[str] = []
+
+    def execute(s: pl.Series) -> pl.Series:
+        executed.append("execute")
+        return s
+
+    def query() -> pl.LazyFrame:
+        return (
+            _WarningResolver("planning")
+            .lazy()
+            .select(pl.col("a").map_batches(execute, return_dtype=pl.Int64))
+        )
+
+    runs: dict[str, Callable[[], object]] = {
+        "iterate": lambda: list(query().collect_batches()),
+        "lazy": lambda: list(query().collect_batches(lazy=True)),
+        "stream": lambda: pa.RecordBatchReader.from_stream(
+            query().collect_batches(lazy=True)
+        ),
+    }
+    for name, run in runs.items():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", PerformanceWarning)
+            with pytest.raises(PerformanceWarning, match="planning"):
+                run()
+        assert executed == [], name
+        # Nothing was left in the queue that any later flush would issue.
+        assert deferred_warnings._shared == [], name
 
 
 def test_deferred_warnings_of_collect_batches_keep_the_pulled_batch() -> None:

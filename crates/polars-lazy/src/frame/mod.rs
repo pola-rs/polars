@@ -808,6 +808,21 @@ impl LazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PolarsResult<CollectBatches> {
+        self.collect_batches_scoped(engine, maintain_order, chunk_size, lazy, None)
+    }
+
+    /// [`collect_batches`](Self::collect_batches), with `planning_scope` called on the worker
+    /// before it plans: what it returns is kept alive while the worker plans (the caller's
+    /// Python context, for the resolvers).
+    #[cfg(feature = "async")]
+    pub fn collect_batches_scoped(
+        self,
+        engine: Engine,
+        maintain_order: bool,
+        chunk_size: Option<NonZeroUsize>,
+        lazy: bool,
+        planning_scope: Option<PlanningScope>,
+    ) -> PolarsResult<CollectBatches> {
         let (send, recv) = sync_channel(1);
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
@@ -825,7 +840,7 @@ impl LazyFrame {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
                 let engine = ldf.resolve_engine(engine);
-                // `POLARS_AUTO_STREAMING` plans as it executes.
+                let scope = planning_scope.map(|enter| enter());
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // `POLARS_AUTO_STREAMING` plans as it executes.
                     if engine != Engine::Streaming
@@ -838,6 +853,7 @@ impl LazyFrame {
                         (planned.map(Ok), resolvers)
                     }
                 }));
+                drop(scope);
                 let (planned, resolvers) = match planning {
                     Ok(planning) => planning,
                     Err(panic) => {
@@ -2565,6 +2581,9 @@ impl EnginePlan {
     }
 }
 
+/// Called on the worker that plans a `collect_batches`; what it returns lives while it plans.
+pub type PlanningScope = Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send>;
+
 pub struct CollectBatches {
     recv: Receiver<PolarsResult<DataFrame>>,
     runner: Option<Box<dyn FnOnce() + Send + 'static>>,
@@ -2587,7 +2606,17 @@ impl CollectBatches {
         Ok(())
     }
 
-    /// Wait for the planning, tell the resolvers on this thread, then let the worker execute.
+    /// Start, wait for the planning, tell the resolvers on this thread, then let the worker
+    /// execute, if the first poll has not done so yet. An error is that of planning, or of the
+    /// resolvers' notification (the query then never executes).
+    pub fn prepare(&mut self) -> PolarsResult<()> {
+        self.start()?;
+        match self.planned.take() {
+            Some(planned) => self.await_planning(planned),
+            None => Ok(()),
+        }
+    }
+
     fn await_planning(
         &mut self,
         planned: std::sync::mpsc::Receiver<PolarsResult<Vec<Arc<DslResolver>>>>,
@@ -2609,11 +2638,8 @@ impl Iterator for CollectBatches {
     type Item = PolarsResult<DataFrame>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.start().ok();
-        if let Some(planned) = self.planned.take() {
-            if let Err(e) = self.await_planning(planned) {
-                return Some(Err(e));
-            }
+        if let Err(e) = self.prepare() {
+            return Some(Err(e));
         }
         self.recv.recv().ok()
     }

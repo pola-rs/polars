@@ -11,6 +11,7 @@ from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
 from polars._utils.deferred_warnings import (
     collect_warnings_into,
     flush_deferred_warnings_on_exit,
+    new_warning_queue,
 )
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_df
@@ -449,14 +450,19 @@ class _LocalEngine(Engine):
     ) -> _CollectBatches:
         optimizations = self._with_monitoring(optimizations)
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
-        with flush_deferred_warnings_on_exit():
+        # Planned on a worker, in this context: the warnings of the resolvers join this
+        # queue, and the first poll (or the arrow export) issues them before the query
+        # executes.
+        queue = new_warning_queue()
+        with collect_warnings_into(queue):
             return _CollectBatches(
                 ldf.collect_batches(
                     engine=self.name,
                     maintain_order=maintain_order,
                     chunk_size=chunk_size,
                     lazy=lazy,
-                )
+                ),
+                queue,
             )
 
     def collect_all(
@@ -695,31 +701,22 @@ class _LocalEngine(Engine):
 class _CollectBatches:
     """Iterator over the batches produced by `Engine.collect_batches`."""
 
-    def __init__(self, inner: PyCollectBatches) -> None:
+    def __init__(self, inner: PyCollectBatches, queue: list[Any]) -> None:
         self._inner = inner
-        self._started = False
+        self._queue = queue
 
     def __iter__(self) -> _CollectBatches:
         return self
 
-    def _start(self) -> None:
-        # The query is planned, and the warnings of its resolvers issued, when it
-        # starts, on this thread and before any batch exists: a batch already pulled
-        # is never dropped by a warning raised as an error, and a consumer of the
-        # stream (a Delta commit) does not begin on a query whose warning is an error.
-        if self._started:
-            return
-        with flush_deferred_warnings_on_exit():
-            self._inner.start()
-        self._started = True
-
     def __next__(self) -> DataFrame:
-        self._start()
-        return wrap_df(next(self._inner))
+        # The first poll issues the warnings of the planning (in `_after_resolve`, from
+        # this queue) before the query executes: a warning raised as an error stops it.
+        with collect_warnings_into(self._queue):
+            return wrap_df(next(self._inner))
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
-        with flush_deferred_warnings_on_exit():
-            self._inner.start()
+        # Issued here rather than in a consumer's `get_next`, which may hold the GIL.
+        with collect_warnings_into(self._queue):
             return self._inner.__arrow_c_stream__(requested_schema)
 
 
