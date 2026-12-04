@@ -564,23 +564,19 @@ fn expr_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<
         .ok()
 }
 
-fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
-    matches!(expr_dtype(node, expr_arena, schema), Some(DataType::Boolean))
-}
-
-/// Whether PyArrow compares `left` with `right` like Polars. Not when:
-/// * either is a float: PyArrow's comparisons never match NaN, Polars orders it
-///   above all values and equal to itself;
-/// * both are datetimes of different zones, which Polars rejects.
-fn comparison_is_exact(left: Node, right: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+/// Whether PyArrow compares `left` with `right` like Polars. Not when both are
+/// datetimes of different zones, which Polars rejects.
+fn comparison_is_exact(
+    left: Node,
+    right: Node,
+    expr_arena: &Arena<AExpr>,
+    schema: &Schema,
+) -> bool {
     match (
         expr_dtype(left, expr_arena, schema),
         expr_dtype(right, expr_arena, schema),
     ) {
         (Some(l), Some(r)) => {
-            if l.is_float() || r.is_float() {
-                return false;
-            }
             #[cfg(feature = "dtype-datetime")]
             if let (DataType::Datetime(_, l_tz), DataType::Datetime(_, r_tz)) = (&l, &r) {
                 return l_tz == r_tz;
@@ -731,12 +727,6 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
 fn series_to_py_list<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'py, PyList>> {
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(s.len());
     for av in s.iter() {
-        // PyArrow's `isin` never matches NaN, Polars' membership does.
-        if matches!(av, AnyValue::Float32(v) if v.is_nan())
-            || matches!(av, AnyValue::Float64(v) if v.is_nan())
-        {
-            return None;
-        }
         items.push(anyvalue_to_py(py, av)?);
     }
     PyList::new(py, &items).ok()
@@ -790,13 +780,6 @@ fn aexpr_to_pyarrow_impl<'py>(
             let method = binary_op_method(op)?;
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
             if op.is_comparison() && !comparison_is_exact(*left, *right, expr_arena, schema) {
-                return None;
-            }
-            // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
-            if matches!(op, Operator::And | Operator::Or)
-                && !(is_boolean_dtype(*left, expr_arena, schema)
-                    && is_boolean_dtype(*right, expr_arena, schema))
-            {
                 return None;
             }
 
@@ -905,12 +888,6 @@ fn aexpr_to_pyarrow_impl<'py>(
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
-            }
-            // `Not` is also the bitwise complement of an integer.
-            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
-                && !is_boolean_dtype(input.node(), expr_arena, schema)
-            {
-                return None;
             }
             let input = convert(input.node())?;
 

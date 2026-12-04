@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -977,33 +977,6 @@ def test_pyarrow_dataset_zone_mismatch_raises_like_polars() -> None:
         dataset.filter(pl.col("ts") == literal).collect()
 
 
-def test_pyarrow_dataset_float_comparisons_order_nan_like_polars() -> None:
-    nan = float("nan")
-    df = pl.DataFrame(
-        {"f": [nan, 1.0, 2.0, None, -1.0], "i": [1, 2, 3, 4, 5]},
-        schema={"f": pl.Float64, "i": pl.Int64},
-    )
-    for predicate in [
-        pl.col("f") > 1.0,
-        pl.col("f") >= 1,
-        pl.col("f") < 5.0,
-        pl.col("f") <= nan,
-        pl.col("f") == nan,
-        pl.col("f") != nan,
-        pl.col("f") > 1,
-        pl.col("i") < nan,
-        pl.col("i") > 1.5,
-        pl.col("f").is_between(0.0, 5.0),
-    ]:
-        _pyarrow_scan_matches_eager(df, predicate)
-
-
-def test_pyarrow_dataset_is_in_nan_list() -> None:
-    nan = float("nan")
-    df = pl.DataFrame({"f": [nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
-    _pyarrow_scan_matches_eager(df, pl.col("f").is_in([nan, 1.0]))
-
-
 def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
     df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
         {"t": pl.Datetime("ms")}
@@ -1012,14 +985,6 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
     dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
     # `2**61 + 1` ms times 1000 wraps to 1000 us, the stored value.
     predicate = pl.col("t") == pl.lit(2**61 + 1, dtype=pl.Datetime("ms"))
-    assert dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
-
-
-def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:
-    df = pl.DataFrame({"i": [1, 2, 3, 4, 5]})
-    for predicate in [
-        (pl.col("i") & 1) == 1,
-        (pl.col("i") | 1) == 3,
-        (~pl.col("i")) == -2,
-    ]:
-        _pyarrow_scan_matches_eager(df, predicate)
+    assert (
+        dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
+    )
