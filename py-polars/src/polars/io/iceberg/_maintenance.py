@@ -520,9 +520,10 @@ class _BinPack:
 
     def has_delete_issues(self, task: FileScanTask) -> bool:
         from polars.io.iceberg._dataset import _referenced_data_file
+        from polars.io.iceberg._planning import equality_delete_count
 
         deletes = task.delete_files
-        if len(deletes) >= self.delete_file_threshold:
+        if len(deletes) + equality_delete_count(task) >= self.delete_file_threshold:
             return True
         rows = task.file.record_count
         if not deletes or rows <= 0:
@@ -642,6 +643,7 @@ def _unrewritable(
     from pyiceberg.manifest import DataFileContent, FileFormat
 
     from polars.io.iceberg._dataset import _referenced_data_file
+    from polars.io.iceberg._planning import group_equality_deletes, key_fields
 
     schema = table.schema()
     specs = table.specs()
@@ -660,7 +662,7 @@ def _unrewritable(
         if any(map(_is_nan, _partition_values(task.file.partition))):
             return f"data file '{task.file.file_path}' has a NaN partition value"
         for delete in task.delete_files:
-            # what the native reader reads
+            # Delete files of several data files outlive the rewrite.
             if (
                 delete.content != DataFileContent.POSITION_DELETES
                 or delete.file_format != FileFormat.PARQUET
@@ -670,21 +672,13 @@ def _unrewritable(
                     f"delete file '{delete.file_path}' is not a Parquet position "
                     "delete file of one data file"
                 )
+    try:
+        groups, _ = group_equality_deletes(selected)
+        for ids in {g.equality_ids for g in groups}:
+            key_fields(table, schema, ids)
+    except (NotImplementedError, ValueError) as e:
+        return str(e).removeprefix("iceberg: ")
     return None
-
-
-def _has_equality_deletes(table: pyiceberg.table.Table) -> bool:
-    from pyiceberg.manifest import DataFileContent, ManifestContent
-
-    snapshot = table.current_snapshot()
-    if snapshot is None:
-        return False
-    return any(
-        entry.data_file.content == DataFileContent.EQUALITY_DELETES
-        for manifest in snapshot.manifests(table.io)
-        if manifest.content == ManifestContent.DELETES
-        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
-    )
 
 
 def rewrite_data_files(
@@ -710,6 +704,7 @@ def rewrite_data_files(
 
     from polars.io.iceberg._credentials import refresh_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
+    from polars.io.iceberg._planning import plan_files
     from polars.io.iceberg._sink import (
         _SINK_UUID_PROPERTY,
         IcebergSinkState,
@@ -732,14 +727,8 @@ def rewrite_data_files(
     binpack = _BinPack.of(table.metadata.properties, options)
     if table.current_snapshot() is None:
         return 0, 0, 0
-    if _has_equality_deletes(table):
-        msg = (
-            f"rewrite_data_files of Iceberg table '{name}' is not supported: it has "
-            "equality delete files"
-        )
-        raise NotImplementedError(msg)
     tasks = (
-        list(table.scan().plan_files())
+        plan_files(table.scan())
         if row_filter is None
         else _candidate_tasks(_WriteBase.of(table, "main"), row_filter)
     )
