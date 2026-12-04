@@ -364,7 +364,19 @@ impl PolarsError {
     }
 
     pub fn wrap_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        self.map_msg(func, false)
+    }
+
+    /// Like [`Self::wrap_msg`], for a `func` that removes secrets from the message: if it
+    /// changes the message, nothing else of the original error is kept.
+    pub fn redact_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        self.map_msg(func, true)
+    }
+
+    fn map_msg<F: FnOnce(&str) -> String>(&self, func: F, redact: bool) -> Self {
         use PolarsError::*;
+        #[cfg(not(feature = "python"))]
+        let _ = redact;
         match self {
             AssertionError(msg) => AssertionError(func(msg).into()),
             ColumnNotFound(msg) => ColumnNotFound(func(msg).into()),
@@ -394,50 +406,21 @@ impl PolarsError {
                 error,
                 msg: context_msg,
             } => Context {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 msg: context_msg.clone(),
             },
             ExprContext { error, expr } => ExprContext {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 expr: expr.clone(),
             },
             Attached { error, attachment } => Attached {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.map_msg(func, redact)),
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
-            Python { error } => pyo3::Python::attach(|py| {
-                use pyo3::types::{PyAnyMethods, PyStringMethods};
-                use pyo3::{IntoPyObject, PyErr};
-
-                let value = error.value(py);
-
-                let msg = if let Ok(s) = value.str() {
-                    func(&s.to_string_lossy())
-                } else {
-                    func("<exception str() failed>")
-                };
-
-                let cls = value.get_type();
-
-                let out = PyErr::from_type(cls, (msg,));
-
-                let out = if let Ok(out_with_traceback) = (|| {
-                    out.clone_ref(py)
-                        .into_pyobject(py)?
-                        .getattr("with_traceback")
-                        .unwrap()
-                        .call1((value.getattr("__traceback__").unwrap(),))
-                })() {
-                    PyErr::from_value(out_with_traceback)
-                } else {
-                    out
-                };
-
-                Python {
-                    error: python::PyErrWrap(out),
-                }
-            }),
+            Python { error } => Python {
+                error: error.map_msg(func, redact),
+            },
         }
     }
 
