@@ -166,6 +166,37 @@ def test_round_date() -> None:
     assert_series_equal(result, expected)
 
 
+def test_round_date_pre_epoch_31333() -> None:
+    # Same truncating-division bug as `dt.truncate` (see #31333): `dt.round`
+    # on a pre-1970 `Date` returned the day after the bucket start for
+    # hour-based widths.
+    s = pl.Series([date(1969, 12, 28), date(1969, 12, 31), date(1970, 1, 3)])
+    result = s.dt.round("36h")
+    expected = pl.Series(
+        [date(1969, 12, 27), date(1969, 12, 30), date(1970, 1, 2)]
+    )
+    assert_series_equal(result, expected)
+
+    result = s.dt.round("60h")
+    expected = pl.Series(
+        [date(1969, 12, 27), date(1970, 1, 1), date(1970, 1, 3)]
+    )
+    assert_series_equal(result, expected)
+
+    result = s.dt.round("5h")
+    expected = pl.Series(
+        [date(1969, 12, 28), date(1969, 12, 30), date(1970, 1, 3)]
+    )
+    assert_series_equal(result, expected)
+
+    # Per-row `every` (broadcast path).
+    result = s.dt.round(pl.Series(["36h"] * 3))
+    expected = pl.Series(
+        [date(1969, 12, 27), date(1969, 12, 30), date(1970, 1, 2)]
+    )
+    assert_series_equal(result, expected)
+
+
 @pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
 def test_round_datetime_simple(time_unit: TimeUnit) -> None:
     s = pl.Series([datetime(2020, 1, 2, 6)], dtype=pl.Datetime(time_unit))
