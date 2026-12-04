@@ -22,7 +22,7 @@ from typing import (
 
 import polars._reexport as pl
 from polars import functions as F
-from polars._dependencies import _check_for_numpy
+from polars._dependencies import _check_for_numpy, import_optional
 from polars._dependencies import numpy as np
 from polars._utils.convert import negate_duration_string, parse_as_duration_string
 from polars._utils.deprecation import deprecated
@@ -5764,7 +5764,7 @@ class Expr(metaclass=_Meta):
             Don't map the function over values that contain nulls (this is faster).
         pass_name
             Pass the Series name to the custom function (this is more expensive).
-        strategy : {'thread_local', 'threading'}
+        strategy : {'thread_local', 'threading', 'joblib'}
             The threading strategy to use.
 
             - 'thread_local': run the python function on a single thread.
@@ -5773,6 +5773,12 @@ class Expr(metaclass=_Meta):
               your code if the amount of work per element is significant
               and the python function releases the GIL (e.g. via calling
               a c function)
+            - 'joblib': run the python function in parallel using `joblib`
+              (by default, on separate processes via its `loky` backend; this
+              can be changed with `joblib.parallel_config`). This can speed up
+              expensive pure-python functions, but has a heavy overhead:
+              starting the processes can take around a second, and the data
+              has to be copied to them.
 
             .. warning::
                 This functionality is considered **unstable**. It may be changed
@@ -5896,9 +5902,9 @@ class Expr(metaclass=_Meta):
         ... ).sort("key")  # doctest: +IGNORE_RESULT
 
         """
-        if strategy == "threading":
+        if strategy in ("threading", "joblib"):
             issue_unstable_warning(
-                "the 'threading' strategy for `map_elements` is considered unstable."
+                f"the {strategy!r} strategy for `map_elements` is considered unstable."
             )
 
         # input x: Series of type list containing the group values
@@ -5990,6 +5996,28 @@ class Expr(metaclass=_Meta):
 
             return self.map_batches(
                 wrap_threading,
+                return_dtype=return_dtype,
+                returns_scalar=False,
+                is_elementwise=True,
+            )
+        elif strategy == "joblib":
+            joblib = import_optional("joblib")
+
+            def wrap_joblib(x: Series, **kwargs: Any) -> Series:
+                n_jobs = thread_pool_size()
+                if n_jobs <= 1 or x.len() <= 1:
+                    return wrap_f(x, **kwargs)
+
+                # Keep `n_jobs` fixed so that joblib reuses its worker pool.
+                chunk_size = -(-x.len() // n_jobs)
+                chunks = [x.slice(i, chunk_size) for i in range(0, x.len(), chunk_size)]
+                out = joblib.Parallel(n_jobs=n_jobs)(
+                    joblib.delayed(wrap_f)(chunk, **kwargs) for chunk in chunks
+                )
+                return F.concat(out, rechunk=False)
+
+            return self.map_batches(
+                wrap_joblib,
                 return_dtype=return_dtype,
                 returns_scalar=False,
                 is_elementwise=True,

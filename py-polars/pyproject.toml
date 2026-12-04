@@ -89,6 +89,7 @@ iceberg = ["pyiceberg >= 0.12.0", "polars-iceberg >= 0.1.1, < 1.0.0"]
 # Other
 async = ["gevent"]
 cloudpickle = ["cloudpickle"]
+joblib = ["joblib"]
 graph = ["matplotlib"]
 plot = ["altair >= 5.4.0"]
 style = ["great-tables >= 0.8.0"]
@@ -99,7 +100,7 @@ gpu = ["cudf-polars-cu12"]
 
 # All
 all = [
-  "polars[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
+  "polars[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,joblib,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
 ]
 
 [tool.pyrefly]
