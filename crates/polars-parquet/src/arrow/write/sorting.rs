@@ -4,6 +4,8 @@
 //! they already know ([`SortingKey`]) and from a scan of each flat column's values
 //! ([`ColumnOrder::detect`]), which stops at the first row that breaks the order.
 
+use std::cmp::Ordering;
+
 use polars_arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8Array, Utf8ViewArray,
 };
@@ -11,6 +13,7 @@ use polars_arrow::datatypes::{PhysicalType, PrimitiveType};
 use polars_parquet_format::SortingColumn;
 
 use super::ParquetType;
+use crate::parquet::metadata::KeyValue;
 
 /// What is known about the order of one column's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,11 +30,132 @@ pub enum Order {
     },
 }
 
+/// A value of a column, comparable with the values of other row groups of the column.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Boundary {
+    Int(i128),
+    UInt(u128),
+    Float(f64),
+    Bool(bool),
+    /// Strings and binary, compared as bytes.
+    Bytes(Vec<u8>),
+}
+
+impl Boundary {
+    fn compare(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
+            (Self::UInt(a), Self::UInt(b)) => Some(a.cmp(b)),
+            // Equal under Polars' total equality: all NaNs are equal, and `-0.0 == 0.0`.
+            (Self::Float(a), Self::Float(b)) if a.is_nan() && b.is_nan() => Some(Ordering::Equal),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
+            (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
+            (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+
+    /// The value at `i`, which must not be null, of a column of a scanned type.
+    fn at(array: &dyn Array, i: usize) -> Option<Self> {
+        debug_assert!(array.is_valid(i));
+        Some(match array.dtype().to_physical_type() {
+            PhysicalType::Primitive(p) => {
+                macro_rules! prim {
+                    ($T:ty) => {
+                        array
+                            .as_any()
+                            .downcast_ref::<PrimitiveArray<$T>>()
+                            .unwrap()
+                            .values()[i]
+                            .boundary()
+                    };
+                }
+                match p {
+                    PrimitiveType::Int8 => prim!(i8),
+                    PrimitiveType::Int16 => prim!(i16),
+                    PrimitiveType::Int32 => prim!(i32),
+                    PrimitiveType::Int64 => prim!(i64),
+                    PrimitiveType::Int128 => prim!(i128),
+                    PrimitiveType::UInt8 => prim!(u8),
+                    PrimitiveType::UInt16 => prim!(u16),
+                    PrimitiveType::UInt32 => prim!(u32),
+                    PrimitiveType::UInt64 => prim!(u64),
+                    PrimitiveType::Float32 => prim!(f32),
+                    PrimitiveType::Float64 => prim!(f64),
+                    _ => return None,
+                }
+            },
+            PhysicalType::Boolean => Self::Bool(
+                array
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .unwrap()
+                    .value(i),
+            ),
+            PhysicalType::Utf8View => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<Utf8ViewArray>()
+                    .unwrap()
+                    .value(i)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            PhysicalType::BinaryView => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<BinaryViewArray>()
+                    .unwrap()
+                    .value(i)
+                    .to_vec(),
+            ),
+            PhysicalType::Utf8 => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<Utf8Array<i32>>()
+                    .unwrap()
+                    .value(i)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            PhysicalType::LargeUtf8 => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<Utf8Array<i64>>()
+                    .unwrap()
+                    .value(i)
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            PhysicalType::Binary => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<BinaryArray<i32>>()
+                    .unwrap()
+                    .value(i)
+                    .to_vec(),
+            ),
+            PhysicalType::LargeBinary => Self::Bytes(
+                array
+                    .as_any()
+                    .downcast_ref::<BinaryArray<i64>>()
+                    .unwrap()
+                    .value(i)
+                    .to_vec(),
+            ),
+            _ => return None,
+        })
+    }
+}
+
 /// The order of one column in one row group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnOrder {
     pub null_count: usize,
     pub order: Order,
+    /// The first and the last non-null value, for a sorted column that has some.
+    pub first: Option<Boundary>,
+    pub last: Option<Boundary>,
     /// Whether the column can be a [`SortingKey`]: a flat column of a scanned type, and no NaN if a
     /// float. Only set by [`ColumnOrder::for_key`].
     pub key_ok: bool,
@@ -43,8 +167,20 @@ impl ColumnOrder {
         Self {
             null_count,
             order: Order::Unknown,
+            first: None,
+            last: None,
             key_ok: false,
         }
+    }
+
+    /// The column, which has no nulls, is sorted as given (for example by a flag of the frame).
+    pub fn sorted_without_nulls(array: &dyn Array, descending: bool) -> Self {
+        let mut order = Self::sorted(0, descending, false);
+        if array.null_count() == 0 && !array.is_empty() {
+            order.first = Boundary::at(array, 0);
+            order.last = Boundary::at(array, array.len() - 1);
+        }
+        order
     }
 
     /// The column is sorted as given.
@@ -55,6 +191,8 @@ impl ColumnOrder {
                 descending: Some(descending),
                 nulls_first: (null_count > 0).then_some(nulls_first),
             },
+            first: None,
+            last: None,
             key_ok: false,
         }
     }
@@ -79,6 +217,8 @@ impl ColumnOrder {
                 return Self {
                     null_count,
                     order: Order::Unsorted,
+                    first: None,
+                    last: None,
                     key_ok: false,
                 };
             },
@@ -124,6 +264,12 @@ impl ColumnOrder {
                         if key {
                             key_ok = !values.iter().any(|v| v.is_nan_value());
                             Order::Unknown
+                        } else if !values.is_empty() && values.iter().all(|v| v.is_nan_value()) {
+                            // Only NaNs: all equal under Polars' total equality (not a direction).
+                            Order::Sorted {
+                                descending: None,
+                                nulls_first,
+                            }
                         } else {
                             scan!(values.iter().copied())
                         }
@@ -179,9 +325,16 @@ impl ColumnOrder {
             },
             _ => Order::Unknown,
         };
+        let (mut first, mut last) = (None, None);
+        if matches!(order, Order::Sorted { .. }) && end > start {
+            first = Boundary::at(array, start);
+            last = Boundary::at(array, end - 1);
+        }
         Self {
             null_count,
             order,
+            first,
+            last,
             key_ok,
         }
     }
@@ -189,26 +342,40 @@ impl ColumnOrder {
 
 trait IsNanValue {
     fn is_nan_value(&self) -> bool;
+    fn boundary(&self) -> Boundary;
 }
 
 macro_rules! no_nan {
-    ($($t:ty),*) => {$(impl IsNanValue for $t {
+    ($variant:ident, $wide:ty, $($t:ty),*) => {$(impl IsNanValue for $t {
         fn is_nan_value(&self) -> bool {
             false
         }
+
+        fn boundary(&self) -> Boundary {
+            Boundary::$variant(*self as $wide)
+        }
     })*};
 }
-no_nan!(i8, i16, i32, i64, i128, u8, u16, u32, u64);
+no_nan!(Int, i128, i8, i16, i32, i64, i128);
+no_nan!(UInt, u128, u8, u16, u32, u64);
 
 impl IsNanValue for f32 {
     fn is_nan_value(&self) -> bool {
         self.is_nan()
+    }
+
+    fn boundary(&self) -> Boundary {
+        Boundary::Float(f64::from(*self))
     }
 }
 
 impl IsNanValue for f64 {
     fn is_nan_value(&self) -> bool {
         self.is_nan()
+    }
+
+    fn boundary(&self) -> Boundary {
+        Boundary::Float(*self)
     }
 }
 
@@ -321,6 +488,24 @@ pub fn leaf_offsets(fields: &[ParquetType]) -> Vec<usize> {
         .collect()
 }
 
+/// How many of the leading `plan` keys a row group with these `orders` can state.
+fn plan_prefix(orders: &[ColumnOrder], plan: &[SortingKey]) -> usize {
+    for (n, key) in plan.iter().enumerate() {
+        let Some(order) = orders.get(key.column) else {
+            return n;
+        };
+        // Unknown null placement is only stated for a row group without nulls.
+        if (order.null_count > 0 && key.nulls_last.is_none()) || !order.key_ok {
+            return n;
+        }
+    }
+    plan.len()
+}
+
+fn plan_nulls_first(key: &SortingKey) -> bool {
+    !key.nulls_last.unwrap_or(false)
+}
+
 /// The `sorting_columns` of one row group.
 ///
 /// Of the lexicographic order `plan` only the first key is stated: readers up to Polars 1.30 mark
@@ -341,23 +526,14 @@ pub fn sorting_columns(
     let mut out = Vec::new();
     let mut listed = vec![false; orders.len()];
     let statable = |i: usize| leaf_offsets[i] == i;
-    if let Some(key) = plan.first() {
-        if let Some(order) = orders.get(key.column) {
-            let nulls_last = match (key.nulls_last, order.null_count) {
-                (_, 0) => Some(false),
-                (Some(nulls_last), _) => Some(nulls_last),
-                (None, _) => None,
-            };
-            if let Some(nulls_last) = nulls_last {
-                if order.key_ok && statable(key.column) {
-                    out.push(SortingColumn {
-                        column_idx: leaf_offsets[key.column] as i32,
-                        descending: key.descending,
-                        nulls_first: !nulls_last,
-                    });
-                    listed[key.column] = true;
-                }
-            }
+    if let Some(key) = plan[..plan_prefix(orders, plan)].first() {
+        if statable(key.column) {
+            out.push(SortingColumn {
+                column_idx: leaf_offsets[key.column] as i32,
+                descending: key.descending,
+                nulls_first: plan_nulls_first(key),
+            });
+            listed[key.column] = true;
         }
     }
     for (i, order) in orders.iter().enumerate() {
@@ -377,4 +553,381 @@ pub fn sorting_columns(
         }
     }
     out
+}
+
+/// The key of the Polars key-value metadata entry with the order of the file's rows.
+pub const SORTEDNESS_KEY: &str = "polars:sortedness";
+
+/// The version of the JSON in [`SORTEDNESS_KEY`].
+const SORTEDNESS_VERSION: u64 = 1;
+
+/// One column of the file's lexicographic order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedColumn {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// What the file says about its rows, by column name.
+///
+/// The entry is JSON: `{"version": 1, "rows": n, "created_by": s, "sorted": [{"column", "descending",
+/// "nulls_first"}, ..], "constant": [column, ..], "parted": [[column, ..], ..]}`.
+/// - `rows`, `created_by`: the number of rows of the file and its `created_by`. The writer always
+///   replaces the entry of the name, but other tools, and older Polars, copy the metadata of a
+///   file into another: a reader trusts the entry only for a file written by Polars whose
+///   `created_by` is the one the entry repeats, with this many rows.
+/// - `sorted`: the rows of the whole file (across row groups) are in this lexicographic order.
+///   The columns after the first are only ordered within runs of equal leading columns.
+/// - `constant`: every row has the same value in the column (null is a value), so its minimum
+///   equals its maximum. Equal is Polars' total equality, not bit equality: all NaNs are equal
+///   (any sign or payload) and `-0.0 == 0.0`. A consumer must never substitute one value for the
+///   column's data: the values may differ in sign or payload.
+/// - `parted`: for each set, rows with equal values in all of its columns are contiguous
+///   (in no particular order). Only written from facts of the plan.
+///
+/// Readers ignore keys and versions they don't know.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileSortedness {
+    /// The number of rows of the file, for a reader to check the entry is of this file's data.
+    pub rows: u64,
+    /// The `created_by` of the file, which the writer repeats in the entry.
+    pub created_by: String,
+    pub sorted: Vec<SortedColumn>,
+    pub constant: Vec<String>,
+    pub parted: Vec<Vec<String>>,
+}
+
+impl FileSortedness {
+    pub fn is_empty(&self) -> bool {
+        self.sorted.is_empty() && self.constant.is_empty() && self.parted.is_empty()
+    }
+
+    /// The names of all columns the entry says something about.
+    pub fn columns(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.sorted.iter().map(|s| s.column.clone()).collect();
+        out.extend(self.constant.iter().cloned());
+        out.extend(self.parted.iter().flatten().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The Parquet key-value metadata entry, `None` if there is nothing to say.
+    pub fn to_key_value(&self) -> Option<KeyValue> {
+        if self.is_empty() {
+            return None;
+        }
+        let value = serde_json::json!({
+            "version": SORTEDNESS_VERSION,
+            "rows": self.rows,
+            "created_by": self.created_by,
+            "sorted": self.sorted.iter().map(|s| serde_json::json!({
+                "column": s.column,
+                "descending": s.descending,
+                "nulls_first": s.nulls_first,
+            })).collect::<Vec<_>>(),
+            "constant": self.constant,
+            "parted": self.parted,
+        });
+        Some(KeyValue {
+            key: SORTEDNESS_KEY.to_string(),
+            value: Some(value.to_string()),
+        })
+    }
+
+    /// Parses the value of the [`SORTEDNESS_KEY`] entry. `None` if it is not understood: an
+    /// unknown version, or not what is described above.
+    pub fn from_json(value: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(value).ok()?;
+        if value.get("version")?.as_u64()? != SORTEDNESS_VERSION {
+            return None;
+        }
+        let names = |v: &serde_json::Value| -> Option<Vec<String>> {
+            v.as_array()?
+                .iter()
+                .map(|n| n.as_str().map(str::to_string))
+                .collect()
+        };
+        let sorted = value
+            .get("sorted")?
+            .as_array()?
+            .iter()
+            .map(|s| {
+                Some(SortedColumn {
+                    column: s.get("column")?.as_str()?.to_string(),
+                    descending: s.get("descending")?.as_bool()?,
+                    nulls_first: s.get("nulls_first")?.as_bool()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let constant = names(value.get("constant")?)?;
+        let parted = value
+            .get("parted")?
+            .as_array()?
+            .iter()
+            .map(names)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            rows: value.get("rows")?.as_u64()?,
+            created_by: value.get("created_by")?.as_str()?.to_string(),
+            sorted,
+            constant,
+            parted,
+        })
+    }
+}
+
+/// Where the nulls of a column are, over the row groups so far.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NullsPhase {
+    /// Nothing but nulls so far (or nothing).
+    Head,
+    Values,
+    /// Values, then nulls.
+    Tail,
+}
+
+#[derive(Clone, PartialEq)]
+enum Constant {
+    Init,
+    Value(Boundary),
+    AllNull,
+    No,
+}
+
+/// The order of one column over the row groups so far: is the file sorted by it?
+struct ColumnChain {
+    sorted: bool,
+    descending: Option<bool>,
+    /// Whether nulls were seen before the values, and after them.
+    head_nulls: bool,
+    tail_nulls: bool,
+    phase: NullsPhase,
+    last: Option<Boundary>,
+    constant: Constant,
+}
+
+impl ColumnChain {
+    fn new() -> Self {
+        Self {
+            sorted: true,
+            descending: None,
+            head_nulls: false,
+            tail_nulls: false,
+            phase: NullsPhase::Head,
+            last: None,
+            constant: Constant::Init,
+        }
+    }
+
+    /// `rows` is the number of rows of the row group, `u64::MAX` if not known.
+    fn push(&mut self, rows: u64, order: &ColumnOrder) {
+        let Order::Sorted {
+            descending,
+            nulls_first,
+        } = order.order
+        else {
+            self.sorted = false;
+            self.constant = Constant::No;
+            return;
+        };
+        if !self.sorted {
+            return;
+        }
+        // Without boundaries nothing can be chained (not scanned for them, or of a type they
+        // are not kept for): a column with no boundary and not all null is unknown. All null
+        // only if the row count says so: missing boundaries alone do not.
+        let has_values = order.first.is_some();
+        let all_null = !has_values && order.null_count > 0 && rows == order.null_count as u64;
+        if (has_values && order.last.is_none()) || (!has_values && !all_null) {
+            self.sorted = false;
+            self.constant = Constant::No;
+            return;
+        }
+
+        // Nulls: all at the start of the file or all at its end.
+        let violated = if all_null {
+            // After values they are at the end.
+            if self.phase != NullsPhase::Head {
+                self.tail_nulls = true;
+                self.phase = NullsPhase::Tail;
+                // Nulls at the start and at the end: no placement describes the file.
+                self.head_nulls
+            } else {
+                self.head_nulls = true;
+                false
+            }
+        } else {
+            match (nulls_first, self.phase) {
+                (_, NullsPhase::Tail) => true,
+                (Some(true), NullsPhase::Values) => true,
+                (Some(true), NullsPhase::Head) => {
+                    self.head_nulls = true;
+                    self.phase = NullsPhase::Values;
+                    false
+                },
+                (Some(false), _) if self.head_nulls => true,
+                (Some(false), _) => {
+                    self.tail_nulls = true;
+                    self.phase = NullsPhase::Tail;
+                    false
+                },
+                (None, _) => {
+                    self.phase = NullsPhase::Values;
+                    false
+                },
+            }
+        };
+        if violated {
+            self.sorted = false;
+            self.constant = Constant::No;
+            return;
+        }
+
+        // Constant: every group is all null, or has no nulls and the same single value.
+        self.constant = match (&self.constant, all_null) {
+            (Constant::Init | Constant::AllNull, true) => Constant::AllNull,
+            (Constant::Init, false) if descending.is_none() && order.null_count == 0 => {
+                Constant::Value(order.first.clone().unwrap())
+            },
+            (Constant::Value(v), false)
+                if descending.is_none()
+                    && order.null_count == 0
+                    && order.first.as_ref().unwrap().compare(v) == Some(Ordering::Equal) =>
+            {
+                Constant::Value(v.clone())
+            },
+            _ => Constant::No,
+        };
+
+        if all_null {
+            return;
+        }
+        // The direction, from this group and from the step from the previous group's last value.
+        let mut directions = Vec::with_capacity(2);
+        directions.extend(descending);
+        if let Some(last) = &self.last {
+            match last.compare(order.first.as_ref().unwrap()) {
+                Some(Ordering::Less) => directions.push(false),
+                Some(Ordering::Greater) => directions.push(true),
+                Some(Ordering::Equal) => {},
+                None => {
+                    self.sorted = false;
+                    return;
+                },
+            }
+        }
+        for d in directions {
+            match self.descending {
+                None => self.descending = Some(d),
+                Some(known) if known == d => {},
+                Some(_) => {
+                    self.sorted = false;
+                    return;
+                },
+            }
+        }
+        self.last = order.last.clone();
+    }
+}
+
+/// Collects what the row groups of a file say of their order, and states the file's.
+pub struct SortingState {
+    names: Vec<String>,
+    leaf_offsets: Vec<usize>,
+    plan: Vec<SortingKey>,
+    parted: Vec<Vec<String>>,
+    chains: Vec<ColumnChain>,
+    /// How many of the plan's keys all the row groups so far state.
+    plan_prefix: usize,
+    /// Set when a row group was written without its order.
+    broken: bool,
+}
+
+impl SortingState {
+    /// `fields` are the top-level columns of the file. `plan` is a lexicographic order of the
+    /// rows known from the plan. `parted` are sets of columns whose equal values are contiguous
+    /// known from the plan; sets with columns not in the file are dropped.
+    pub fn new(fields: &[ParquetType], plan: Vec<SortingKey>, parted: Vec<Vec<String>>) -> Self {
+        let names: Vec<String> = fields.iter().map(|f| f.name().to_string()).collect();
+        let parted = parted
+            .into_iter()
+            .filter(|set| !set.is_empty() && set.iter().all(|c| names.contains(c)))
+            .collect();
+        Self {
+            chains: fields.iter().map(|_| ColumnChain::new()).collect(),
+            leaf_offsets: leaf_offsets(fields),
+            plan_prefix: plan.len(),
+            names,
+            plan,
+            parted,
+            broken: false,
+        }
+    }
+
+    /// Takes the order of the next row group's columns (one per top-level column), and returns the
+    /// `sorting_columns` to write for the row group.
+    pub fn row_group(&mut self, rows: u64, orders: &[ColumnOrder]) -> Vec<SortingColumn> {
+        if orders.len() != self.chains.len() {
+            self.broken = true;
+            return Vec::new();
+        }
+        self.plan_prefix = self.plan_prefix.min(plan_prefix(orders, &self.plan));
+        for (chain, order) in self.chains.iter_mut().zip(orders) {
+            chain.push(rows, order);
+        }
+        sorting_columns(orders, &self.leaf_offsets, &self.plan)
+    }
+
+    /// A row group is written without its order known: nothing can be said of the file's order.
+    pub fn unknown_row_group(&mut self) {
+        self.broken = true;
+    }
+
+    /// Row groups were written around this state, or the state does not cover all of the file's
+    /// rows: the file states nothing of its rows' order.
+    pub fn invalidate(&mut self) {
+        self.broken = true;
+        self.parted.clear();
+    }
+
+    /// What the file says of its order, once all row groups were taken.
+    pub fn file_sortedness(&self) -> FileSortedness {
+        let mut out = FileSortedness {
+            parted: self.parted.clone(),
+            ..Default::default()
+        };
+        if self.broken {
+            return FileSortedness {
+                parted: out.parted,
+                ..Default::default()
+            };
+        }
+        let prefix = &self.plan[..self.plan_prefix];
+        for key in prefix {
+            out.sorted.push(SortedColumn {
+                column: self.names[key.column].clone(),
+                descending: key.descending,
+                nulls_first: plan_nulls_first(key),
+            });
+        }
+        for (i, chain) in self.chains.iter().enumerate() {
+            if prefix.iter().any(|k| k.column == i) {
+                continue;
+            }
+            match (&chain.constant, chain.sorted, chain.descending) {
+                (Constant::Value(_) | Constant::AllNull, ..) => {
+                    out.constant.push(self.names[i].clone())
+                },
+                (_, true, Some(descending)) => out.sorted.push(SortedColumn {
+                    column: self.names[i].clone(),
+                    descending,
+                    nulls_first: chain.head_nulls,
+                }),
+                _ => {},
+            }
+        }
+        out
+    }
 }

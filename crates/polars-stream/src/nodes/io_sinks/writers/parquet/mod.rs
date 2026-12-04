@@ -1,10 +1,13 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use polars_arrow::datatypes::{ArrowSchema, ArrowSchemaRef};
+use polars_arrow::datatypes::{
+    ArrowDataType, ArrowSchema, ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
+};
 use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_buffer::Buffer;
+use polars_core::prelude::{DataType, TimeUnit};
 use polars_core::runtime::ASYNC;
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
@@ -13,7 +16,7 @@ use polars_io::prelude::{ParquetWriteOptions, get_encodings};
 use polars_parquet::arrow::geo::{GEO_KEY, validate_geo_schema};
 use polars_parquet::write::{
     ColumnOrder, CompressedPage, Encoding, SchemaDescriptor, SortingKey, Version, WriteOptions,
-    leaf_offsets, to_parquet_schema,
+    to_parquet_schema,
 };
 use polars_plan::plans::Sorted;
 use polars_utils::IdxSize;
@@ -37,6 +40,34 @@ pub struct ParquetWriterStarter {
     pub row_group_size: Option<IdxSize>,
     /// A lexicographic order the rows are known to be in.
     sorting_keys: Arc<[SortingKey]>,
+    /// Sets of columns known from the plan to have contiguous equal values; written to the
+    /// file's `polars:sortedness` entry.
+    parted: Vec<Vec<String>>,
+}
+
+fn unit_rank(unit: ArrowTimeUnit) -> u8 {
+    match unit {
+        ArrowTimeUnit::Second => 0,
+        ArrowTimeUnit::Millisecond => 1,
+        ArrowTimeUnit::Microsecond => 2,
+        ArrowTimeUnit::Nanosecond => 3,
+    }
+}
+
+/// Whether exporting a column of `dtype` to `arrow` keeps distinct values distinct: a coarser
+/// time unit merges them, and then neither an order nor equal runs of the plan hold for the
+/// written values.
+fn export_keeps_distinct(dtype: &DataType, arrow: &ArrowDataType) -> bool {
+    let polars_unit = |tu: &TimeUnit| unit_rank(tu.to_arrow());
+    match (dtype, arrow) {
+        (DataType::Time, ArrowDataType::Time64(unit)) => unit_rank(*unit) >= 3,
+        (DataType::Time, ArrowDataType::Time32(_)) => false,
+        (DataType::Datetime(tu, _), ArrowDataType::Timestamp(unit, _))
+        | (DataType::Duration(tu), ArrowDataType::Duration(unit)) => {
+            unit_rank(*unit) >= polars_unit(tu)
+        },
+        _ => true,
+    }
 }
 
 /// The leading columns of `input_sorted` that can be stated as the order of the file's rows.
@@ -61,6 +92,14 @@ fn sorting_keys(
         if !can_state_order(dtype) {
             break;
         }
+        // A key after one whose values were merged is ordered only within runs of equal values
+        // of the merged ones: nothing can be said from here on.
+        if !arrow_schema
+            .get_at_index(column)
+            .is_some_and(|(_, field)| export_keeps_distinct(dtype, field.dtype()))
+        {
+            break;
+        }
         keys.push(SortingKey {
             column,
             descending,
@@ -77,6 +116,7 @@ impl ParquetWriterStarter {
         row_group_schema: ArrowSchemaRef,
         file_schema: &Schema,
         input_sorted: Option<&[Sorted]>,
+        parted: Vec<Vec<String>>,
     ) -> PolarsResult<Self> {
         // Metadata that may set its own `geo` key skips the early checks,
         // as that key replaces the derived one.
@@ -107,8 +147,19 @@ impl ParquetWriterStarter {
             sorting_keys(input_sorted, file_schema, &arrow_schema)
         };
 
+        // Equal runs of the plan are not runs of the written values where values were merged.
+        let mut parted = parted;
+        parted.retain(|set| {
+            set.iter()
+                .all(|c| match (file_schema.get(c), arrow_schema.get(c)) {
+                    (Some(dtype), Some(field)) => export_keeps_distinct(dtype, field.dtype()),
+                    _ => false,
+                })
+        });
+
         Ok(Self {
             sorting_keys,
+            parted,
             row_group_size: options
                 .row_group_size
                 .map(|x| IdxSize::try_from(x).unwrap()),
@@ -209,7 +260,8 @@ impl FileWriterStarter for ParquetWriterStarter {
         let num_leaf_columns = schema_descriptor.columns().len();
         let detect_sorting = self.options.detect_sorting && self.options.encryption.is_none();
         let sorting_keys = Arc::clone(&self.sorting_keys);
-        let leaf_offsets = leaf_offsets(schema_descriptor.fields());
+        let state_sorting = self.options.encryption.is_none()
+            && (detect_sorting || !sorting_keys.is_empty() || !self.parted.is_empty());
 
         let io_handle = tokio_handle_ext::AbortOnDropHandle(
             ASYNC.spawn(
@@ -223,8 +275,9 @@ impl FileWriterStarter for ParquetWriterStarter {
                     key_value_metadata,
                     num_leaf_columns,
                     encryption: self.options.encryption.clone(),
+                    state_sorting,
                     sorting_keys: Arc::clone(&sorting_keys),
-                    leaf_offsets,
+                    parted: self.parted.clone(),
                 }
                 .run(),
             ),

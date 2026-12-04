@@ -9,6 +9,7 @@ use polars_utils::version::{
 };
 
 use super::schema::schema_to_metadata_key;
+use super::sorting::SORTEDNESS_KEY;
 use super::{ThriftFileMetadata, WriteOptions, to_parquet_schema};
 use crate::arrow::geo::{FileStatistics, GEO_KEY, geo_key_value};
 use crate::parquet::encryption::encrypt::FileEncryptionProperties;
@@ -20,6 +21,7 @@ pub struct FileWriter<W: Write> {
     writer: crate::parquet::write::FileWriter<W>,
     schema: ArrowSchema,
     options: WriteOptions,
+    created_by: String,
 }
 
 // Accessors
@@ -27,6 +29,16 @@ impl<W: Write> FileWriter<W> {
     /// The options assigned to the file
     pub fn options(&self) -> WriteOptions {
         self.options
+    }
+
+    /// The `created_by` of the file.
+    pub fn created_by(&self) -> &str {
+        &self.created_by
+    }
+
+    /// The number of rows written so far.
+    pub fn num_rows(&self) -> u64 {
+        self.writer.num_rows()
     }
 
     /// The [`SchemaDescriptor`] assigned to this file
@@ -57,12 +69,12 @@ impl<W: Write> FileWriter<W> {
         options: WriteOptions,
         encryption_properties: Option<Arc<FileEncryptionProperties>>,
     ) -> PolarsResult<Self> {
-        let created_by = Some(format!(
+        let created_by = format!(
             "{} version {} (build {})",
             get_polars_lib_name(),
             get_polars_lib_version(),
             get_polars_lib_build_commit()
-        ));
+        );
 
         Ok(Self {
             writer: crate::parquet::write::FileWriter::try_new(
@@ -72,11 +84,12 @@ impl<W: Write> FileWriter<W> {
                     version: options.version,
                     write_statistics: options.has_statistics(),
                 },
-                created_by,
+                Some(created_by.clone()),
                 encryption_properties,
             )?,
             schema,
             options,
+            created_by,
         })
     }
 
@@ -126,9 +139,25 @@ impl<W: Write> FileWriter<W> {
     /// If `key_value_metadata` is provided, the value is taken as-is. If it is not provided,
     /// the Arrow schema is added to the metadata. GeoParquet `geo` metadata is added if enabled
     /// and not already present.
+    ///
+    /// An entry of the [`SORTEDNESS_KEY`] in `key_value_metadata` is dropped: only the owner of
+    /// the writer states the order of the rows, see [`Self::end_with_sortedness`].
     pub fn end(&mut self, key_value_metadata: Option<Vec<KeyValue>>) -> PolarsResult<u64> {
+        self.end_with_sortedness(key_value_metadata, None)
+    }
+
+    /// As [`Self::end`], and writes `sortedness`, the entry the owner of the writer built from the
+    /// rows it tracked, as the [`SORTEDNESS_KEY`] entry.
+    pub fn end_with_sortedness(
+        &mut self,
+        key_value_metadata: Option<Vec<KeyValue>>,
+        sortedness: Option<KeyValue>,
+    ) -> PolarsResult<u64> {
         let mut key_value_metadata =
             key_value_metadata.unwrap_or_else(|| vec![schema_to_metadata_key(&self.schema)]);
+        // Metadata is often copied from another file: its entry says nothing of these rows.
+        key_value_metadata.retain(|kv| kv.key != SORTEDNESS_KEY);
+        key_value_metadata.extend(sortedness);
         // GeoParquet's `bbox` needs both the minimum and the maximum.
         let statistics = (self.options.statistics.min_value && self.options.statistics.max_value)
             .then(|| FileStatistics {
