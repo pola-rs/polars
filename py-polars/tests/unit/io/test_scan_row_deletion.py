@@ -988,6 +988,38 @@ def test_scan_equality_deletes_string_key(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_scan_equality_deletes_dropped_key_without_field_ids(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import pyarrow as pa
+
+    # Key `old_id` (field 1) was dropped from the table; the file has no field IDs, so
+    # the name mapping gives its columns' IDs, and the key's names map it.
+    source = str(tmp_path / "d.parquet")
+    pl.DataFrame({"old_id": [1, 2, 3], "v": ["a", "b", "c"]}).write_parquet(source)
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        [source],
+        _iceberg_schema(v=(2, pa.string()), new=(3, pa.int64())),
+        [(_iceberg_schema(id=(1, pa.int64())), {1: ["old_id"]}, [(delete, 2)])],
+        {0: (1, [0])},
+        name_mapping={2: ["v"], 3: ["new"]},
+    )
+
+    expect = pl.DataFrame(
+        {"v": ["a", "c"], "new": [None, None]},
+        schema={"v": pl.String, "new": pl.Int64},
+    )
+    assert_frame_equal(q.collect(), expect)
+    assert_frame_equal(_two_passes(q).collect(), expect)
+    assert_frame_equal(q.select("v").collect(), expect.select("v"))
+    _, log = _collect_verbose(q, plmonkeypatch, capfd)
+    assert "two passes" not in _probe_lines(log).get(0, "")
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize("field_ids", [True, False])
 def test_scan_equality_deletes_dropped_key_name_in_use(
     tmp_path: Path,

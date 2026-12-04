@@ -434,6 +434,9 @@ impl ProjectionBuilder {
 
         let mut schema = projected_schema.as_ref().clone();
         let mut iceberg_schema = projected_iceberg_schema.as_ref().clone();
+        // A file's fields map against all table columns, so a key the table no longer has
+        // is added there too, to get its ID from a data file without field IDs.
+        let mut full_schema = full_iceberg_schema.as_ref().clone();
         let mut hidden = Schema::default();
         let mut key_names = Vec::with_capacity(keys.len());
 
@@ -456,20 +459,20 @@ impl ProjectionBuilder {
             let dtype = key.type_.to_polars_dtype();
             schema.insert(name.clone(), dtype.clone());
             hidden.insert(name.clone(), dtype);
-            iceberg_schema.insert(
-                *id,
-                IcebergColumn {
-                    name: name.clone(),
-                    ..key.clone()
-                },
-            );
+            let hidden_column = IcebergColumn {
+                name: name.clone(),
+                ..key.clone()
+            };
+            if !full_schema.contains_key(id) {
+                full_schema.insert(*id, hidden_column.clone());
+            }
+            iceberg_schema.insert(*id, hidden_column);
             key_names.push(name);
         }
 
         if *table_has_name_mapping {
-            for id in keys.keys() {
-                let key = &iceberg_schema[id];
-                if iceberg_schema.iter().any(|(other_id, column)| {
+            for (id, key) in keys.iter() {
+                if full_schema.iter().any(|(other_id, column)| {
                     other_id != id
                         && column
                             .mapped_names
@@ -492,7 +495,7 @@ impl ProjectionBuilder {
             Self::Iceberg {
                 projected_schema: Arc::new(schema),
                 projected_iceberg_schema: Arc::new(iceberg_schema),
-                full_iceberg_schema: full_iceberg_schema.clone(),
+                full_iceberg_schema: Arc::new(full_schema),
                 table_has_name_mapping: *table_has_name_mapping,
                 force_name_mapping: *force_name_mapping,
                 strict_ids: *strict_ids,
