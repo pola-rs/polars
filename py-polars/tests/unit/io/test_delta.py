@@ -2819,6 +2819,7 @@ def test_scan_delta_exact_count_not_taken_from_a_newer_version(
 ) -> None:
     import threading
 
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     write_deltalake(tmp_path, pa.table({"a": [1]}))
     dt = DeltaTable(tmp_path)
     lf = pl.scan_delta(dt)
