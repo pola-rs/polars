@@ -2505,11 +2505,16 @@ def test_scan_delta_plan_not_cached_under_an_older_version_key(
 
 def test_delta_paths_match_is_not_a_bare_suffix() -> None:
     def match(paths: list[str], add: list[str]) -> bool:
-        return _paths_match(paths, pl.DataFrame({"path": add}))
+        return _paths_match(paths, pl.DataFrame({"path": add}), "/t/")
 
     assert match(["/t/p=a b/x.parquet"], ["p=a%20b/x.parquet"])
     assert match(["s3://b/x.parquet"], ["s3://b/x.parquet"])
     assert not match(["/t/ab.parquet"], ["b.parquet"])
+    # A file in a nested directory is not the file of the same name in the root.
+    assert match(["/t/part.parquet"], ["part.parquet"])
+    assert not match(["/t/archive/part.parquet"], ["part.parquet"])
+    assert not match(["/t/a/b/part.parquet"], ["b/part.parquet"])
+    assert match(["/t/a/b/part.parquet"], ["a/b/part.parquet"])
     assert not match(["/t/b.parquet"], [])
 
 
