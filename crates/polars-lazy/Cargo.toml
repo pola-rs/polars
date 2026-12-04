@@ -39,6 +39,7 @@ tokio = { workspace = true, optional = true }
 bytes = { workspace = true }
 polars-descriptions = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 
 [build-dependencies]
 version_check = { workspace = true }
