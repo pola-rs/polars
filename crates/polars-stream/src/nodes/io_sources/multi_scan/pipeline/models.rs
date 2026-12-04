@@ -19,12 +19,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::nodes::io_sources::multi_scan::components;
 use crate::nodes::io_sources::multi_scan::components::bridge::{BridgeRecvPort, BridgeState};
+use crate::nodes::io_sources::multi_scan::components::equality_keys::EqualityProbeRead;
 use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::ForbidExtraColumns;
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
-use crate::nodes::io_sources::multi_scan::reader_interface::{FileReader, FileReaderCallbacks};
+use crate::nodes::io_sources::multi_scan::reader_interface::{
+    FetchStrategy, FileReader, FileReaderCallbacks,
+};
 use crate::pipe::PortSender;
 
 pub struct InitializedPipelineState {
@@ -103,8 +106,10 @@ pub(super) struct StartReaderArgsPerFile {
     pub(super) extra_ops_this_file: ExtraOperations,
     pub(super) callbacks: FileReaderCallbacks,
     pub(super) external_filter_mask: Option<ExternalFilterMask>,
+    pub(super) equality_probe: Option<EqualityProbeRead>,
     /// Number of files that can be read at the same time as this file.
     pub(super) max_concurrent_scans: usize,
+    pub(super) fetch_strategy: FetchStrategy,
 }
 
 /// Files are emitted in the order their morsels are ready: readers run concurrently, bounded by

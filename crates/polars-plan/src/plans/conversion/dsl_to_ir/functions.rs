@@ -665,7 +665,11 @@ pub(super) fn convert_functions(
         #[cfg(feature = "index_of")]
         F::IndexOf => I::IndexOf,
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => I::SearchSorted { side, descending },
+        F::SearchSorted { side, descending } => I::SearchSorted {
+            side,
+            descending,
+            returns_scalar: e.get(1).is_some_and(|value| value.is_scalar(ctx.arena)),
+        },
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
