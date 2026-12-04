@@ -1567,11 +1567,7 @@ fn coerce_concat_inputs(
     schema: &Schema,
 ) -> PolarsResult<Option<AExpr>> {
     let out = try_get_dtype(expr_arena, node, schema)?;
-    let inner = out
-        .inner_dtype()
-        .unwrap()
-        .clone()
-        .materialize_unknown(true)?;
+    let inner = out.inner_dtype().unwrap().clone();
     if !inner.is_known() {
         return Ok(None);
     }

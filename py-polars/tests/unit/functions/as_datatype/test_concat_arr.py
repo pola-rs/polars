@@ -336,3 +336,31 @@ def test_concat_arr_dyn_literal_order_matches_concat_list(
     )
     assert q.collect_schema() == expected.schema
     assert_frame_equal(q.collect(), expected)
+
+
+def test_concat_arr_nested_dyn_literals() -> None:
+    lf = pl.LazyFrame({"x": pl.Series([1], dtype=pl.UInt8)})
+    q = lf.select(
+        a=pl.concat_arr("x", pl.concat_arr(pl.lit(300), pl.lit(-1))),
+        b=pl.concat_arr(pl.concat_arr(pl.lit(300), pl.lit(None)), "x"),
+        c=pl.concat_arr(
+            "x", pl.concat_arr(pl.concat_arr(pl.lit(300), pl.lit(-1)), pl.lit(5))
+        ),
+        d=pl.concat_arr("x", pl.concat_arr("x", pl.lit(300))),
+    )
+    expected = pl.DataFrame(
+        {
+            "a": [[1, 300, -1]],
+            "b": [[300, None, 1]],
+            "c": [[1, 300, -1, 5]],
+            "d": [[1, 1, 300]],
+        },
+        schema={
+            "a": pl.Array(pl.Int32, 3),
+            "b": pl.Array(pl.Int32, 3),
+            "c": pl.Array(pl.Int32, 4),
+            "d": pl.Array(pl.UInt16, 3),
+        },
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)

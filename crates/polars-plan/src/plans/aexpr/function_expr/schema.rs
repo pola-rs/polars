@@ -1064,7 +1064,10 @@ pub(super) fn concat_inner_supertype<'a>(
     mut inner_dtypes: impl Iterator<Item = &'a DataType>,
 ) -> PolarsResult<DataType> {
     let first = inner_dtypes.next().unwrap().clone();
-    inner_dtypes.try_fold(first, |st, dt| try_get_supertype(&st, dt))
+    // Type coercion materializes dynamic literals before an enclosing expression sees the output.
+    inner_dtypes
+        .try_fold(first, |st, dt| try_get_supertype(&st, dt))?
+        .materialize_unknown(true)
 }
 
 pub(crate) fn args_to_supertype<D: AsRef<DataType>>(dtypes: &[D]) -> PolarsResult<DataType> {

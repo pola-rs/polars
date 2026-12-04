@@ -468,3 +468,31 @@ def test_concat_list_dyn_literal_multiple_columns() -> None:
     expected = pl.DataFrame({"a": [[1, 2, 700]]}, schema={"a": pl.List(pl.Int16)})
     assert q.collect_schema() == expected.schema
     assert_frame_equal(q.collect(), expected)
+
+
+def test_concat_list_nested_dyn_literals() -> None:
+    lf = pl.LazyFrame({"x": pl.Series([1], dtype=pl.UInt8)})
+    q = lf.select(
+        a=pl.concat_list("x", pl.concat_list(pl.lit(300), pl.lit(-1))),
+        b=pl.concat_list(pl.concat_list(pl.lit(300), pl.lit(None)), "x"),
+        c=pl.concat_list(
+            "x", pl.concat_list(pl.concat_list(pl.lit(300), pl.lit(-1)), pl.lit(5))
+        ),
+        d=pl.concat_list("x", pl.concat_list("x", pl.lit(300))),
+    )
+    expected = pl.DataFrame(
+        {
+            "a": [[1, 300, -1]],
+            "b": [[300, None, 1]],
+            "c": [[1, 300, -1, 5]],
+            "d": [[1, 1, 300]],
+        },
+        schema={
+            "a": pl.List(pl.Int32),
+            "b": pl.List(pl.Int32),
+            "c": pl.List(pl.Int32),
+            "d": pl.List(pl.UInt16),
+        },
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
