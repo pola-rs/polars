@@ -3604,12 +3604,13 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 }
 
 /// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and the columns of their FROM, planned when first asked for.
+/// nested in it, and their struct columns, found when first asked for.
 pub(crate) struct BlockScope {
     names: Vec<RelationName>,
+    factors: Vec<TableFactor>,
     /// The query blocks with only their FROM.
     froms: Vec<Select>,
-    schema: Option<Option<Schema>>,
+    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
 }
 
 /// What a qualified name in nested queries reads.
@@ -3627,7 +3628,7 @@ impl BlockScope {
     pub(crate) fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
         let selects = block_selects(query);
         let mut factors = Vec::new();
-        for select in &selects {
+        for select in selects.iter().copied() {
             for tbl in &select.from {
                 table_factors(tbl, &mut factors);
             }
@@ -3648,8 +3649,9 @@ impl BlockScope {
             .collect();
         Self {
             names,
+            factors: factors.into_iter().cloned().collect(),
             froms,
-            schema: None,
+            struct_columns: None,
         }
     }
 
@@ -3658,21 +3660,33 @@ impl BlockScope {
         match_qualifier(parts, self.names.iter()).is_some()
     }
 
-    /// Whether `name` may be a struct column of the FROM, which it may be when the FROM
-    /// can't be planned on its own.
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins. It may be when one of them can't be planned on its own.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        let froms = &self.froms;
-        let schema = self.schema.get_or_insert_with(|| {
-            let mut schema = Schema::default();
-            for from in froms {
-                let (_, _, from_schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
-                schema.merge((*from_schema).clone());
+        let (factors, froms) = (&self.factors, &self.froms);
+        let struct_columns = self.struct_columns.get_or_insert_with(|| {
+            let mut schemas = Vec::new();
+            for factor in factors {
+                let mut ctx = ctx.isolated();
+                let (_, mut frame) = ctx.get_table(factor).ok()?;
+                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
             }
-            Some(schema)
+            for from in froms {
+                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                schemas.push(schema);
+            }
+            Some(
+                schemas
+                    .iter()
+                    .flat_map(|schema| schema.iter())
+                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
         });
-        schema
+        struct_columns
             .as_ref()
-            .is_none_or(|schema| matches!(schema.get(name), Some(DataType::Struct(_))))
+            .is_none_or(|columns| columns.contains(name))
     }
 }
 
