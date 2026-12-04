@@ -996,3 +996,13 @@ def test_pyarrow_dataset_is_in_nan_list() -> None:
     stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
     df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
     _pyarrow_scan_matches_eager(df, pl.col("f").is_in([float("nan"), 1.0]))
+
+
+def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:
+    df = pl.DataFrame({"i": [1, 2, 3, 4, 5]})
+    for predicate in [
+        (pl.col("i") & 1) == 1,
+        (pl.col("i") | 1) == 3,
+        (~pl.col("i")) == -2,
+    ]:
+        _pyarrow_scan_matches_eager(df, predicate)

@@ -564,6 +564,13 @@ fn expr_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<
         .ok()
 }
 
+fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    matches!(
+        expr_dtype(node, expr_arena, schema),
+        Some(DataType::Boolean)
+    )
+}
+
 /// Whether PyArrow compares `left` with `right` like Polars. Not when both are
 /// datetimes of different zones, which Polars rejects.
 fn comparison_is_exact(
@@ -788,6 +795,13 @@ fn aexpr_to_pyarrow_impl<'py>(
             if op.is_comparison() && !comparison_is_exact(*left, *right, expr_arena, schema) {
                 return None;
             }
+            // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
+            if matches!(op, Operator::And | Operator::Or)
+                && !(is_boolean_dtype(*left, expr_arena, schema)
+                    && is_boolean_dtype(*right, expr_arena, schema))
+            {
+                return None;
+            }
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
@@ -894,6 +908,12 @@ fn aexpr_to_pyarrow_impl<'py>(
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
+            }
+            // `Not` is also the bitwise complement of an integer.
+            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
+                && !is_boolean_dtype(input.node(), expr_arena, schema)
+            {
+                return None;
             }
             let input = convert(input.node())?;
 
