@@ -270,18 +270,7 @@ impl AExpr {
                 truthy.set_dtype(st);
                 Ok(truthy)
             },
-            AnonymousFunction {
-                input,
-                function,
-                fmt_str,
-                ..
-            } => {
-                let fields = func_args_to_fields(input, ctx)?;
-                polars_ensure!(!fields.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
-                let function = function.clone().materialize()?;
-                let out = function.get_field(ctx.schema, &fields)?;
-                Ok(out)
-            },
+            AnonymousFunction { output_field, .. } => Ok(output_field.as_ref().clone()),
             AnonymousAgg {
                 input,
                 function,

@@ -8,7 +8,7 @@ mod err;
 mod exitable;
 
 use std::num::NonZeroUsize;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 pub use anonymous_scan::*;
@@ -808,25 +808,24 @@ impl LazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PolarsResult<CollectBatches> {
-        self.collect_batches_scoped(engine, maintain_order, chunk_size, lazy, None)
+        self.collect_batches_in_scope(engine, maintain_order, chunk_size, lazy, None)
     }
 
-    /// [`collect_batches`](Self::collect_batches), with `planning_scope` called on the worker
-    /// before it plans: what it returns is kept alive while the worker plans (the caller's
-    /// Python context, for the resolvers).
+    /// Like [`Self::collect_batches`], with `scope` called on each worker thread that plans or
+    /// executes the query, the guard it returns held while that thread works (e.g. to enter the
+    /// caller's Python context for resolver callbacks).
     #[cfg(feature = "async")]
-    pub fn collect_batches_scoped(
+    pub fn collect_batches_in_scope(
         self,
         engine: Engine,
         maintain_order: bool,
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
-        planning_scope: Option<PlanningScope>,
+        scope: Option<WorkerScope>,
     ) -> PolarsResult<CollectBatches> {
         let (send, recv) = sync_channel(1);
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
-        let (gate_send, gate_recv) = std::sync::mpsc::channel::<()>();
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
@@ -839,8 +838,8 @@ impl LazyFrame {
         let runner = move || {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
+                let _scope = scope.as_ref().map(|s| s());
                 let engine = ldf.resolve_engine(engine);
-                let scope = planning_scope.map(|enter| enter());
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // `POLARS_AUTO_STREAMING` plans as it executes.
                     if engine != Engine::Streaming
@@ -853,7 +852,6 @@ impl LazyFrame {
                         (planned.map(Ok), resolvers)
                     }
                 }));
-                drop(scope);
                 let (planned, resolvers) = match planning {
                     Ok(planning) => planning,
                     Err(panic) => {
@@ -878,25 +876,41 @@ impl LazyFrame {
                     },
                 };
                 // Without resolvers there are no warnings to issue first: execute at once.
-                // Else wait for the polling thread to have issued them: it drops the gate
-                // instead if that failed, or if the iterator was dropped.
-                let gated = !resolvers.is_empty();
-                if planned_send.send(Ok(resolvers)).is_err() || (gated && gate_recv.recv().is_err())
-                {
-                    // Stopped before executing: tell the observer `plan_with_engine` started.
-                    if let Ok(planned) = &planned
-                        && let Some(o) = planned.observer.as_ref()
-                    {
-                        o.on_query_failed(&polars_err!(ComputeError: "stopped before executing"));
+                // Else hand the plan to the polling thread, which executes it once it has
+                // issued them, so this worker is not held until then.
+                if resolvers.is_empty() {
+                    if planned_send.send(Ok((resolvers, None))).is_err() {
+                        // Stopped before executing: tell the observer `plan_with_engine` started.
+                        if let Ok(planned) = &planned
+                            && let Some(o) = planned.observer.as_ref()
+                        {
+                            o.on_query_failed(
+                                &polars_err!(ComputeError: "stopped before executing"),
+                            );
+                        }
+                        return;
+                    }
+                    let result = match planned {
+                        Ok(planned) => planned.run(),
+                        Err(ldf) => ldf.collect_with_engine(engine),
+                    };
+                    if let Err(e) = result {
+                        runner_send.send(Err(e)).ok();
                     }
                     return;
                 }
-                let result = match planned {
-                    Ok(planned) => planned.run(),
-                    Err(ldf) => ldf.collect_with_engine(engine),
-                };
-                if let Err(e) = result {
-                    runner_send.send(Err(e)).ok();
+                match planned {
+                    Ok(planned) => {
+                        let held = HeldQuery {
+                            planned: Some(planned),
+                            runner_send,
+                            scope,
+                        };
+                        // If the iterator is gone, dropping `held` tells the observer.
+                        planned_send.send(Ok((resolvers, Some(held)))).ok();
+                    },
+                    // Resolvers come only from planning.
+                    Err(_) => unreachable!("resolvers without a plan"),
                 }
             });
         };
@@ -905,7 +919,6 @@ impl LazyFrame {
             recv,
             runner: Some(Box::new(runner)),
             planned: Some(planned_recv),
-            gate: Some(gate_send),
         };
         if !lazy {
             collect_batches.start()?;
@@ -2587,16 +2600,52 @@ impl EnginePlan {
     }
 }
 
-/// Called on the worker that plans a `collect_batches`; what it returns lives while it plans.
-pub type PlanningScope = Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send>;
+/// A planned query held back until the first poll has issued the resolvers' warnings.
+///
+/// It holds no thread meanwhile. Dropping it unexecuted (the iterator was dropped, or the poll
+/// failed) tells the observer that `plan_with_engine` started that the query stopped.
+struct HeldQuery {
+    planned: Option<EnginePlan>,
+    runner_send: SyncSender<PolarsResult<DataFrame>>,
+    scope: Option<WorkerScope>,
+}
+
+/// Called on a worker thread; what it returns is dropped when the worker is done.
+pub type WorkerScope = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
+
+impl HeldQuery {
+    /// Execute on a blocking worker, which a held query does not take until now.
+    fn start(mut self) {
+        if let Some(planned) = self.planned.take() {
+            let runner_send = self.runner_send.clone();
+            let scope = self.scope.take();
+            polars_core::runtime::ASYNC.spawn_blocking(move || {
+                let _scope = scope.as_ref().map(|s| s());
+                if let Err(e) = planned.run() {
+                    runner_send.send(Err(e)).ok();
+                }
+            });
+        }
+    }
+}
+
+impl Drop for HeldQuery {
+    fn drop(&mut self) {
+        if let Some(planned) = &self.planned
+            && let Some(o) = planned.observer.as_ref()
+        {
+            o.on_query_failed(&polars_err!(ComputeError: "stopped before executing"));
+        }
+    }
+}
+
+type Planned = PolarsResult<(Vec<Arc<DslResolver>>, Option<HeldQuery>)>;
 
 pub struct CollectBatches {
     recv: Receiver<PolarsResult<DataFrame>>,
     runner: Option<Box<dyn FnOnce() + Send + 'static>>,
     /// The outcome of planning, until the first poll has received it.
-    planned: Option<std::sync::mpsc::Receiver<PolarsResult<Vec<Arc<DslResolver>>>>>,
-    /// Lets the worker execute; dropped to stop it before it does.
-    gate: Option<std::sync::mpsc::Sender<()>>,
+    planned: Option<std::sync::mpsc::Receiver<Planned>>,
 }
 
 impl CollectBatches {
@@ -2613,7 +2662,7 @@ impl CollectBatches {
         Ok(())
     }
 
-    /// Start, wait for the planning, tell the resolvers on this thread, then let the worker
+    /// Start, wait for the planning, tell the resolvers on this thread, then let the query
     /// execute, if the first poll has not done so yet. An error is that of planning, or of the
     /// resolvers' notification (the query then never executes).
     pub fn prepare(&mut self) -> PolarsResult<()> {
@@ -2624,18 +2673,15 @@ impl CollectBatches {
         }
     }
 
-    fn await_planning(
-        &mut self,
-        planned: std::sync::mpsc::Receiver<PolarsResult<Vec<Arc<DslResolver>>>>,
-    ) -> PolarsResult<()> {
-        let resolvers = planned.recv().map_err(
+    /// Wait for the planning, tell the resolvers on this thread, then execute the query.
+    fn await_planning(&mut self, planned: std::sync::mpsc::Receiver<Planned>) -> PolarsResult<()> {
+        let (resolvers, held) = planned.recv().map_err(
             |_| polars_err!(ComputeError: "the thread planning the query stopped unexpectedly"),
         )??;
-        // An error drops the gate, so the query does not execute.
-        let gate = self.gate.take();
+        // An error drops the held query, so it does not execute.
         notify_resolvers(&resolvers)?;
-        if let Some(gate) = gate {
-            gate.send(()).ok();
+        if let Some(held) = held {
+            held.start();
         }
         Ok(())
     }

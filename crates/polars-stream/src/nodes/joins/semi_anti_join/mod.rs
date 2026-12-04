@@ -820,6 +820,7 @@ impl ComputeNode for SemiAntiJoinNode {
                             ProbeState::partition_and_mark(
                                 recv,
                                 partitions,
+                                groupers,
                                 marks,
                                 partitioner,
                                 writers.next(),
@@ -840,6 +841,7 @@ impl ComputeNode for SemiAntiJoinNode {
                                     recv,
                                     send,
                                     partitions,
+                                    groupers,
                                     partitioner,
                                     writers.next(),
                                     &self.params,

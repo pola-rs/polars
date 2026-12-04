@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import pickle
 import re
+import subprocess
+import sys
 import threading
 import warnings
 from contextvars import ContextVar
@@ -718,6 +721,93 @@ async def _collect_async_as(name: str, r: ContextResolver) -> None:
     await r.lazy().collect_async()
 
 
+class ContextEqResolver(LazyFrameResolver):  # noqa: D101
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def schema(self) -> Any:
+        return {"x": pl.Int64}
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        return pl.LazyFrame({"x": [self.n]})
+
+    def cse_eq(self, other: object) -> bool:
+        # Equal only in the caller's context that asks for it.
+        return _CALLER.get() == "merge" and isinstance(other, ContextEqResolver)
+
+
+def _context_eq_query() -> pl.LazyFrame:
+    return pl.concat([ContextEqResolver(1).lazy(), ContextEqResolver(2).lazy()])
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
+def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context() -> None:
+    results: dict[str, list[int]] = {}
+
+    async def fetch(name: str, merge: bool) -> None:
+        _CALLER.set("merge" if merge else "distinct")
+        results[f"async-{name}"] = (await _context_eq_query().collect_async())[
+            "x"
+        ].to_list()
+        results[f"all-{name}"] = (await pl.collect_all_async([_context_eq_query()]))[0][
+            "x"
+        ].to_list()
+
+    for merge in (False, True):
+        name = "merge" if merge else "distinct"
+        token = _CALLER.set(name)
+        try:
+            results[f"sync-{name}"] = _context_eq_query().collect()["x"].to_list()
+        finally:
+            _CALLER.reset(token)
+        _run(fetch(name, merge))
+    for name in ("sync", "async", "all"):
+        assert results[f"{name}-distinct"] == [1, 2]
+    for name in ("sync", "async", "all"):
+        assert len(results[f"{name}-merge"]) == 2
+    assert results["async-merge"] == results["sync-merge"]
+    assert results["all-merge"] == results["sync-merge"]
+
+
+def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context_for_batches() -> None:
+    for name in ("distinct", "merge"):
+        token = _CALLER.set(name)
+        try:
+            expected = _context_eq_query().collect()["x"].to_list()
+            for lazy in (False, True):
+                batches = _context_eq_query().collect_batches(lazy=lazy)
+                assert [x for df in batches for x in df["x"].to_list()] == expected
+        finally:
+            _CALLER.reset(token)
+        assert expected == ([1, 1] if name == "merge" else [1, 2])
+
+
+def test_collect_batches_polled_while_holding_the_gil() -> None:
+    # The workers must not need the GIL to start: a consumer of the Arrow C stream
+    # may call `get_next` with the GIL held.
+    code = """
+import ctypes, polars as pl
+
+class Stream(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_void_p) for n in
+                ("get_schema", "get_next", "get_last_error", "release", "private_data")]
+
+it = pl.LazyFrame({"a": [1, 2]}).collect_batches(lazy=True)
+cap = it.__arrow_c_stream__()
+get = ctypes.pythonapi.PyCapsule_GetPointer
+get.restype = ctypes.c_void_p
+get.argtypes = [ctypes.py_object, ctypes.c_char_p]
+p = ctypes.cast(get(cap, b"arrow_array_stream"), ctypes.POINTER(Stream))
+get_next = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.POINTER(Stream), ctypes.c_void_p)
+buf = ctypes.create_string_buffer(256)
+print("rc", get_next(p.contents.get_next)(p, ctypes.cast(buf, ctypes.c_void_p)))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+    assert out.stdout.strip() == "rc 0", out.stderr
+
+
 class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
     calls: list[int]
 
@@ -745,6 +835,74 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
     assert r.calls == [threading.get_ident()]
     # No resolver, nothing to call.
     pl.LazyFrame({"a": [1]}).collect()
+
+
+class PollingResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    batches: Iterator[pl.DataFrame]
+
+    def _after_resolve(self) -> None:
+        next(self.batches)
+
+
+def test_collect_batches_hook_polling_its_own_iterator_raises() -> None:
+    r = PollingResolver(pl.LazyFrame({"a": [1]}))
+    r.batches = batches = r.lazy().collect_batches(lazy=True)
+    errors: list[BaseException] = []
+
+    def poll() -> None:
+        try:
+            next(batches)
+        except BaseException as e:
+            errors.append(e)
+
+    # A daemon thread: a deadlock must fail the test, not hang the run.
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "polling the iterator from its own hook hung"
+    assert len(errors) == 1
+    assert re.search("cannot poll a `collect_batches` iterator", str(errors[0]))
+
+
+_UNPOLLED_BATCHES_SCRIPT = """
+import threading
+import polars as pl
+from polars.lazyframe.resolver import LazyFrameResolver
+
+class One(LazyFrameResolver):
+    def __init__(self):
+        self.resolved = threading.Event()
+    def schema(self):
+        return {"v": pl.Int64}
+    def resolve_lazyframe(self, **kwargs):
+        self.resolved.set()
+        return pl.LazyFrame({"v": [1]})
+    def _after_resolve(self):
+        pass
+
+a, b = One(), One()
+first = a.lazy().collect_batches()
+assert a.resolved.wait(30), "the first query never planned"
+# The first query is planned but not polled: it must not hold a blocking worker, or the
+# schema callback of this one has none left.
+assert [df.rows() for df in b.lazy().collect_batches()] == [[(1,)]]
+assert [df.rows() for df in first] == [[(1,)]]
+"""
+
+
+def test_unpolled_collect_batches_does_not_hold_a_blocking_worker() -> None:
+    env = {**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "2"}
+    # A subprocess: the size of the blocking pool is read once, at startup.
+    try:
+        subprocess.run(
+            [sys.executable, "-c", _UNPOLLED_BATCHES_SCRIPT],
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("a second query hung behind an unpolled collect_batches")
 
 
 class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101

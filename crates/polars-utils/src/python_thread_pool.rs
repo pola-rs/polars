@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use pyo3::call::PyCallArgs;
 use pyo3::sync::PyOnceLock;
@@ -92,7 +93,7 @@ impl PyThreadPool {
 
 thread_local! {
     /// The context a query started on another thread was started in, while this thread runs it.
-    static ENTERED_CONTEXT: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
+    static ENTERED_CONTEXT: RefCell<Option<Arc<Py<PyAny>>>> = const { RefCell::new(None) };
 }
 
 /// The Python `contextvars` context of the caller of a query.
@@ -101,7 +102,7 @@ thread_local! {
 /// resolver called there runs in the context captured on the caller's thread instead (see
 /// [`bind_caller_context`]), so the caller's variables, such as the one that keys its warnings,
 /// are visible to it.
-pub struct CallerContext(Py<PyAny>);
+pub struct CallerContext(Arc<Py<PyAny>>);
 
 impl CallerContext {
     /// Capture the context of the calling thread, or, when it has none of its own (a Polars
@@ -111,20 +112,22 @@ impl CallerContext {
     pub fn capture(py: Python<'_>) -> PyResult<Self> {
         let own = py.import("contextvars")?.call_method0("copy_context")?;
         if own.len()? == 0
-            && let Some(ctx) = ENTERED_CONTEXT.with_borrow(|c| c.as_ref().map(|c| c.clone_ref(py)))
+            && let Some(ctx) = ENTERED_CONTEXT.with_borrow(|c| c.clone())
         {
             return Ok(Self(ctx));
         }
-        Ok(Self(own.unbind()))
+        Ok(Self(Arc::new(own.unbind())))
     }
 
     /// Make [`bind_caller_context`] on this thread use this context until the guard drops.
-    pub fn enter(&self, py: Python<'_>) -> CallerContextGuard {
-        CallerContextGuard(ENTERED_CONTEXT.replace(Some(self.0.clone_ref(py))))
+    ///
+    /// Does not take the GIL: a caller may poll this query's results while holding it.
+    pub fn enter(&self) -> CallerContextGuard {
+        CallerContextGuard(ENTERED_CONTEXT.replace(Some(self.0.clone())))
     }
 }
 
-pub struct CallerContextGuard(Option<Py<PyAny>>);
+pub struct CallerContextGuard(Option<Arc<Py<PyAny>>>);
 
 impl Drop for CallerContextGuard {
     fn drop(&mut self) {

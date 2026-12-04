@@ -748,7 +748,7 @@ impl PyLazyFrame {
             // We use a tokio spawn_blocking here as it has a high blocking
             // thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _caller_context = Python::attach(|py| caller_context.enter(py));
+                let _caller_context = caller_context.enter();
                 // Called once the query is planned: a raised exception stops it unexecuted.
                 let before_run =
                     || Python::attach(|py| before_execute.call0(py).map(drop)).map_err(Into::into);
@@ -786,27 +786,20 @@ impl PyLazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PyResult<PyCollectBatches> {
-        // The resolvers run on the worker that plans, in the context of this caller (the
-        // queue its warnings join).
+        // The resolvers run on the workers, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
-        let planning_scope: polars_lazy::frame::PlanningScope =
-            Box::new(move || Box::new(Python::attach(|py| caller_context.enter(py))));
+        let scope: polars_lazy::frame::WorkerScope =
+            Arc::new(move || Box::new(caller_context.enter()) as Box<dyn std::any::Any>);
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
             let collect_batches = ldf
                 .clone()
-                .collect_batches_scoped(
-                    engine.0,
-                    maintain_order,
-                    chunk_size,
-                    lazy,
-                    Some(planning_scope),
-                )
+                .collect_batches_in_scope(engine.0, maintain_order, chunk_size, lazy, Some(scope))
                 .map_err(PyPolarsErr::from)?;
 
             PyResult::Ok(PyCollectBatches {
-                inner: Arc::new(Mutex::new(collect_batches)),
+                inner: Arc::new(SharedBatches::new(collect_batches)),
                 ldf,
             })
         })
@@ -1748,9 +1741,48 @@ impl PyLazyFrame {
     }
 }
 
+/// The batches of a `collect_batches`, polled by one thread at a time.
+///
+/// The first poll plans the query and calls the resolvers' hooks on the polling thread, with
+/// the lock held. A hook that polls the same iterator would wait for itself forever, so that
+/// raises an error instead.
+struct SharedBatches {
+    batches: Mutex<CollectBatches>,
+    owner: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl SharedBatches {
+    fn new(batches: CollectBatches) -> Self {
+        Self {
+            batches: Mutex::new(batches),
+            owner: Mutex::new(None),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut CollectBatches) -> T) -> PolarsResult<T> {
+        struct Release<'a>(&'a Mutex<Option<std::thread::ThreadId>>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
+
+        let me = std::thread::current().id();
+        polars_ensure!(
+            *self.owner.lock() != Some(me),
+            ComputeError: "cannot poll a `collect_batches` iterator from a callback running \
+                while that same iterator is being polled (such as a resolver hook)"
+        );
+        let mut batches = self.batches.lock();
+        *self.owner.lock() = Some(me);
+        let _release = Release(&self.owner);
+        Ok(f(&mut batches))
+    }
+}
+
 #[pyclass(frozen)]
 struct PyCollectBatches {
-    inner: Arc<Mutex<CollectBatches>>,
+    inner: Arc<SharedBatches>,
     ldf: LazyFrame,
 }
 
@@ -1759,14 +1791,14 @@ impl PyCollectBatches {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         // Waiting for the lock may block on a poll.
         let inner = Arc::clone(&self.inner);
-        py.enter_polars(move || inner.lock().start())
+        py.enter_polars(move || inner.with(|b| b.start()).and_then(|r| r))
     }
 
     /// Wait for the planning (releasing the GIL, a resolver may need it), issue the warnings
     /// of the resolvers, and let the query execute.
     fn prepare(&self, py: Python<'_>) -> PyResult<()> {
         let inner = Arc::clone(&self.inner);
-        py.enter_polars(move || inner.lock().prepare())
+        py.enter_polars(move || inner.with(|b| b.prepare()).and_then(|r| r))
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1775,7 +1807,9 @@ impl PyCollectBatches {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<PyDataFrame>> {
         let inner = Arc::clone(&slf.inner);
-        py.enter_polars(|| PolarsResult::Ok(inner.lock().next().transpose()?.map(PyDataFrame::new)))
+        py.enter_polars(|| {
+            PolarsResult::Ok(inner.with(|b| b.next())?.transpose()?.map(PyDataFrame::new))
+        })
     }
 
     #[allow(unused_variables)]
@@ -1805,14 +1839,14 @@ impl PyCollectBatches {
 }
 
 pub struct ArrowStreamIterator {
-    inner: Arc<Mutex<CollectBatches>>,
+    inner: Arc<SharedBatches>,
     dtype: ArrowDataType,
     /// The arrays of the frame collected last.
     arrays: Option<Box<dyn Iterator<Item = PolarsResult<ArrayRef>> + Send>>,
 }
 
 impl ArrowStreamIterator {
-    fn new(inner: Arc<Mutex<CollectBatches>>, dtype: ArrowDataType) -> Self {
+    fn new(inner: Arc<SharedBatches>, dtype: ArrowDataType) -> Self {
         Self {
             inner,
             dtype,
@@ -1831,7 +1865,10 @@ impl Iterator for ArrowStreamIterator {
             }
             // Release the exhausted frame before waiting on the next one.
             self.arrays = None;
-            let next = self.inner.lock().next();
+            let next = match self.inner.with(|b| b.next()) {
+                Ok(next) => next,
+                Err(err) => return Some(Err(err)),
+            };
             match next? {
                 Err(err) => return Some(Err(err)),
                 Ok(mut df) => {

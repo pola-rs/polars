@@ -182,7 +182,7 @@ pub fn collect_all_with_callback(
         // We use a tokio spawn_blocking here as it has a high blocking
         // thread pool limit.
         polars_core::runtime::ASYNC.spawn_blocking(move || {
-            let _caller_context = Python::attach(|py| caller_context.enter(py));
+            let _caller_context = caller_context.enter();
             let plans = lfs
                 .into_iter()
                 .map(|lf| lf.ldf.into_inner().logical_plan)
