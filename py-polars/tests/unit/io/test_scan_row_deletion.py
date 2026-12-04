@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from polars._typing import IcebergPositionDeleteFiles
     from tests.conftest import PlMonkeyPatch
 
 
@@ -578,7 +579,7 @@ def _scan_with_equality_deletes(
     table_schema: Any,
     groups: list[Any],
     files: dict[int, tuple[int, list[int]]],
-    position_deletes: dict[int, list[str]] | None = None,
+    position_deletes: IcebergPositionDeleteFiles | None = None,
     name_mapping: dict[int, list[str]] | None = None,
     default_values: Any = None,
     include_file_paths: str | None = None,
@@ -718,9 +719,13 @@ def test_scan_equality_deletes_two_groups(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("positions", [[0], [0, 100]])
 def test_scan_equality_and_position_deletes(
-    tmp_path: Path, write_position_deletes: WritePositionDeletes, positions: list[int]
+    tmp_path: Path,
+    write_position_deletes: WritePositionDeletes,
+    positions: list[int],
+    shared: bool,
 ) -> None:
     import pyarrow as pa
 
@@ -735,7 +740,12 @@ def test_scan_equality_and_position_deletes(
         [(schema, None, [(delete, 2)])],
         {0: (1, [0])},
         # Shorter than the file, or past its end.
-        position_deletes={0: [write_position_deletes(pl.Series(positions))]},
+        position_deletes=(
+            # The delete rows name the data file path "".
+            {0: ("", [(write_position_deletes(pl.Series(positions)), True)])}
+            if shared
+            else {0: [write_position_deletes(pl.Series(positions))]}
+        ),
     )
 
     expect = pl.DataFrame({"id": [1, 2, 4, 5]})
@@ -1442,3 +1452,39 @@ def test_scan_equality_deletes_early_stop_while_key_maps_build(tmp_path: Path) -
     # The slice is above the filter, not in the scan.
     assert q.filter(pl.col("id") > 0).head(1).collect()["id"].to_list() == [1]
     assert q.select(pl.len()).collect().item() == 3 + 7 * 2
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("rows", "data_file_path", "match"),
+    [
+        # Limited to `a` by its metadata, names `b`.
+        ({"file_path": ["b"], "pos": [0]}, "a", "metadata limits it"),
+        # Several data files, without a data file path.
+        ({"file_path": ["a", "b"], "pos": [0, 1]}, None, "several data files"),
+        ({"file_path": ["a"], "pos": [-1]}, "a", "negative position"),
+        ({"file_path": [None], "pos": [0]}, "a", "null"),
+    ],
+)
+def test_scan_row_deletions_invalid_position_delete_file(
+    tmp_path: Path,
+    rows: dict[str, list[Any]],
+    data_file_path: str | None,
+    match: str,
+) -> None:
+    data = tmp_path / "data.parquet"
+    pl.DataFrame({"x": [1, 2, 3]}).write_parquet(data)
+    deletes = tmp_path / "deletes.parquet"
+    pl.DataFrame(rows, schema={"file_path": pl.String, "pos": pl.Int64}).write_parquet(
+        deletes
+    )
+    files: Any = (
+        [str(deletes)]
+        if data_file_path is None
+        else (data_file_path, [(str(deletes), False)])
+    )
+
+    q = pl.scan_parquet(data, _deletion_files=("iceberg", ({0: files}, {})))
+
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        q.collect()

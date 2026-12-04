@@ -5672,15 +5672,55 @@ def test_delete_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("DELETE FROM d WHERE k = 1")
     assert table_rows(lake, "tpch", "d") == [(3, "c"), (4, "d")]
-    # a delete file not scoped to one data file can't be read natively: refused
-    _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
+    # A delete file the native reader refuses.
+    _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
     current = lake.load_table(("tpch", "d")).current_snapshot()
-    with pytest.raises(pl.exceptions.ComputeError, match="not limited to one") as exc:
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("DELETE FROM d WHERE k = 4")
     assert "no rows of table 'd' were deleted" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == current
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("UPDATE d SET v = 'x' WHERE k = 3", [(2, "b"), (3, "x")]),
+        ("DELETE FROM d WHERE k = 3", [(2, "b")]),
+        (
+            "MERGE INTO d USING (SELECT 3 AS k, 'm' AS v) AS s ON d.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = s.v",
+            [(2, "b"), (3, "m")],
+        ),
+        ("delete_iceberg", [(2, "b")]),
+    ],
+)
+def test_catalog_table_shared_position_deletes_31330(
+    lake: CountingCatalog, statement: str, expected: list[tuple[Any, ...]]
+) -> None:
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    lake.create_table(("tpch", "d"), schema=LINEITEM.to_arrow().schema)
+    paths: list[str] = []
+    for rows in [{"k": [1, 2], "v": ["a", "b"]}, {"k": [3, 4], "v": ["c", "d"]}]:
+        pl.DataFrame(rows).write_iceberg(lake.load_table(("tpch", "d")), mode="append")
+        tasks = lake.load_table(("tpch", "d")).scan().plan_files()
+        paths += [str(t.file.file_path) for t in tasks if t.file.file_path not in paths]
+    # One delete file: position 0 of the first data file, 1 of the second.
+    _add_position_deletes(
+        lake.load_table(("tpch", "d")),
+        {paths[0]: [0], paths[1]: [1]},
+        single_delete_file=True,
+    )
+    assert table_rows(lake, "tpch", "d") == [(2, "b"), (3, "c")]
+
+    if statement == "delete_iceberg":
+        pl.delete_iceberg(lake.load_table(("tpch", "d")), pl.col("k") == 3)
+    else:
+        lake_ctx(lake).execute(statement)
+
+    # Rows deleted before stay deleted.
+    assert table_rows(lake, "tpch", "d") == expected
 
 
 @pytest.mark.write_disk
@@ -6350,11 +6390,9 @@ def test_update_catalog_table_position_deletes(
     ctx.execute("UPDATE d SET v = 'x' WHERE k = 1")
     ctx.execute("UPDATE d SET v = 'y' WHERE k = 2")
     assert table_rows(lake, "tpch", "d") == [(1, "x"), (3, "c")]
-    # a delete file not scoped to one data file: not read in full natively, refused
-    table = _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
-    with pytest.raises(pl.exceptions.ComputeError) as exc:
+    # A delete file the native reader refuses.
+    table = _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("UPDATE d SET v = 'z'")
     assert "no rows of table 'd' were updated" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == table.current_snapshot()
@@ -10901,7 +10939,7 @@ def test_call_rewrite_data_files_refused(
     _add_position_deletes(
         lake.load_table(("tpch", "s")), {data_file.file_path: [0]}, path_bounds=False
     )
-    # Polars does not read it
+    # A delete file of several data files outlives the rewrite.
     with pytest.raises(NotImplementedError, match="position delete file of one"):
         ctx.execute(rewrite_all("s"))
     # as Iceberg Java, the delete ratio counts the delete files of one data file only

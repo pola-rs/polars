@@ -662,7 +662,7 @@ def _unrewritable(
         if any(map(_is_nan, _partition_values(task.file.partition))):
             return f"data file '{task.file.file_path}' has a NaN partition value"
         for delete in task.delete_files:
-            # what the native reader reads
+            # Delete files of several data files outlive the rewrite.
             if (
                 delete.content != DataFileContent.POSITION_DELETES
                 or delete.file_format != FileFormat.PARQUET
