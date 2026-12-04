@@ -8,7 +8,8 @@ use polars_io::parquet::encryption::ParquetEncryption;
 use polars_io::parquet::write::BatchedWriter;
 use polars_io::prelude::KeyValueMetadata;
 use polars_parquet::write::{
-    Encoding, FileWriter, SchemaDescriptor, WriteOptions, write_metadata_sidecar,
+    Encoding, FileWriter, SchemaDescriptor, SortingKey, WriteOptions, sorting_columns,
+    write_metadata_sidecar,
 };
 
 use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
@@ -25,6 +26,9 @@ pub struct IOWriter {
     pub key_value_metadata: Option<KeyValueMetadata>,
     pub num_leaf_columns: usize,
     pub encryption: Option<ParquetEncryption>,
+    pub sorting_keys: Arc<[SortingKey]>,
+    /// The index of the first leaf column of each top-level column.
+    pub leaf_offsets: Vec<usize>,
 }
 
 impl IOWriter {
@@ -39,6 +43,8 @@ impl IOWriter {
             key_value_metadata,
             num_leaf_columns,
             encryption,
+            sorting_keys,
+            leaf_offsets,
         } = self;
 
         let encryption_properties = encryption
@@ -66,10 +72,13 @@ impl IOWriter {
             let EncodedRowGroup {
                 num_rows,
                 data,
+                orders,
                 morsel_permit,
             } = handle.await?;
             assert_eq!(data.len(), num_leaf_columns);
-            parquet_writer.write_row_group(num_rows as u64, &data)?;
+            let sorting_columns = (!orders.is_empty())
+                .then(|| sorting_columns(&orders, &leaf_offsets, &sorting_keys));
+            parquet_writer.write_row_group_with_sorting(num_rows as u64, &data, sorting_columns)?;
             drop(data);
             drop(morsel_permit);
         }

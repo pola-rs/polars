@@ -2424,6 +2424,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         metadata: ParquetMetadata | None = None,
         arrow_schema: ArrowSchemaExportable | None = None,
         encryption: ParquetEncryption | None = None,
+        detect_sorting: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
         sinked_paths_callback: SinkedPathsCallback | None = None,
     ) -> None: ...
@@ -2450,6 +2451,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         metadata: ParquetMetadata | None = None,
         arrow_schema: ArrowSchemaExportable | None = None,
         encryption: ParquetEncryption | None = None,
+        detect_sorting: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
         sinked_paths_callback: SinkedPathsCallback | None = None,
     ) -> LazyFrame: ...
@@ -2480,6 +2482,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         metadata: ParquetMetadata | None = None,
         arrow_schema: ArrowSchemaExportable | None = None,
         encryption: ParquetEncryption | None = None,
+        detect_sorting: bool = True,
         mkdir: bool = False,
         lazy: bool = False,
         engine: EngineType = "auto",
@@ -2599,6 +2602,12 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             .. warning::
                 This functionality is considered **unstable**. It may be changed at any
                 point without it being considered a breaking change.
+        detect_sorting
+            Scan the columns of each row group for the order of their rows, and write
+            it as the row group's `sorting_columns`: a column is listed if it is sorted
+            (ascending or descending, nulls all first or all last). The scan of a
+            column stops at the first row that breaks the order, so only sorted
+            columns are scanned in full. Never done for encrypted files.
         mkdir: bool
             Recursively create all the directories in the path.
 
@@ -2696,6 +2705,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 metadata=metadata,
                 arrow_schema=arrow_schema,
                 encryption=encryption,
+                detect_sorting=detect_sorting,
                 mkdir=mkdir,
                 sinked_paths_callback=sinked_paths_callback,
             )
@@ -2715,6 +2725,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             metadata=metadata,
             arrow_schema=arrow_schema,
             encryption=encryption,
+            detect_sorting=detect_sorting,
             mkdir=mkdir,
             optimizations=optimizations,
             sinked_paths_callback=sinked_paths_callback,

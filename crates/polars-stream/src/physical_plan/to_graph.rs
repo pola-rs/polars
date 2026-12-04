@@ -419,6 +419,7 @@ fn to_graph_rec<'a>(
                     file_format,
                     unified_sink_args,
                 },
+            input_sorted,
         } => {
             use crate::nodes::io_sinks::IOSinkNode;
             use crate::nodes::io_sinks::config::{IOSinkNodeConfig, IOSinkTarget};
@@ -433,6 +434,7 @@ fn to_graph_rec<'a>(
                 target,
                 unified_sink_args: unified_sink_args.clone(),
                 input_schema,
+                input_sorted: input_sorted.clone(),
             };
 
             ctx.add_node_with_metrics(
@@ -574,6 +576,7 @@ fn to_graph_rec<'a>(
                 target,
                 unified_sink_args: unified_sink_args.clone(),
                 input_schema,
+                input_sorted: None,
             };
 
             ctx.add_node_with_metrics(

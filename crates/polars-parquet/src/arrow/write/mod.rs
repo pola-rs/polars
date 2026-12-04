@@ -23,6 +23,7 @@ mod pages;
 mod primitive;
 mod row_group;
 mod schema;
+mod sorting;
 mod utils;
 
 pub use nested::write_rep_and_def;
@@ -105,8 +106,10 @@ pub use pages::{Nested, array_to_columns};
 use polars_arrow::compute::aggregate::estimated_bytes_size;
 use polars_arrow::match_integer_type;
 use polars_error::{PolarsResult, polars_bail};
+pub use polars_parquet_format::SortingColumn;
 pub use row_group::{RowGroupIterator, row_group_iter};
 pub use schema::{schema_to_metadata_key, to_parquet_type};
+pub use sorting::{ColumnOrder, Order, SortingKey, leaf_offsets, sorting_columns};
 
 use self::pages::{FixedSizeListNested, PrimitiveNested, StructNested};
 use crate::write::dictionary::encode_as_dictionary_optional;

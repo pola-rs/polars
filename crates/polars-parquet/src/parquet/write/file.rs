@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use polars_parquet_format::thrift::protocol::TCompactOutputProtocol;
-use polars_parquet_format::{ColumnCryptoMetaData, RowGroup};
+use polars_parquet_format::{ColumnCryptoMetaData, RowGroup, SortingColumn};
 
 use super::indexes::{serialize_column_index, serialize_offset_index};
 use super::page::PageWriteSpec;
@@ -317,6 +317,22 @@ impl<W: Write> FileWriter<W> {
         ParquetError: From<E>,
         E: std::error::Error,
     {
+        self.write_with_sorting_columns(num_rows, row_group, None)
+    }
+
+    /// Writes a row group to the file, stating the order of its rows (see [`SortingColumn`]).
+    ///
+    /// This call is IO-bounded
+    pub fn write_with_sorting_columns<E>(
+        &mut self,
+        num_rows: u64,
+        row_group: RowGroupIterColumns<'_, E>,
+        sorting_columns: Option<Vec<SortingColumn>>,
+    ) -> ParquetResult<()>
+    where
+        ParquetError: From<E>,
+        E: std::error::Error,
+    {
         if self.offset == 0 {
             self.start()?;
         }
@@ -329,6 +345,7 @@ impl<W: Write> FileWriter<W> {
             row_group,
             ordinal,
             self.encryptor.as_mut(),
+            sorting_columns.filter(|s| !s.is_empty()),
         )?;
         self.offset += size;
         self.row_groups.push(group);

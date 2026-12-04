@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::KeyValueMetadata;
 use crate::parquet::encryption::ParquetEncryption;
 
-#[derive(Default, Clone, Debug, PartialEq, Hash, Eq)]
+#[derive(Clone, Debug, PartialEq, Hash, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct ParquetWriteOptions {
@@ -29,6 +29,32 @@ pub struct ParquetWriteOptions {
     /// How to encrypt files with Parquet modular encryption
     #[cfg_attr(feature = "serde", serde(default))]
     pub encryption: Option<ParquetEncryption>,
+    /// Scan each row group's columns for their order and write it as the row group's
+    /// `sorting_columns`. The scan of a column stops at the first row breaking the order.
+    /// Never done for encrypted files.
+    #[cfg_attr(feature = "serde", serde(default = "default_detect_sorting"))]
+    pub detect_sorting: bool,
+}
+
+#[cfg(feature = "serde")]
+fn default_detect_sorting() -> bool {
+    true
+}
+
+impl Default for ParquetWriteOptions {
+    fn default() -> Self {
+        Self {
+            compression: ParquetCompression::default(),
+            statistics: StatisticsOptions::default(),
+            row_group_size: None,
+            data_page_size: None,
+            key_value_metadata: None,
+            arrow_schema: None,
+            compat_level: None,
+            encryption: None,
+            detect_sorting: true,
+        }
+    }
 }
 
 impl ParquetWriteOptions {

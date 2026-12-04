@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use polars_arrow::datatypes::ArrowSchema;
 use polars_error::{PolarsError, PolarsResult};
+use polars_parquet_format::SortingColumn;
 use polars_utils::version::{
     get_polars_lib_build_commit, get_polars_lib_name, get_polars_lib_version,
 };
@@ -107,6 +108,18 @@ impl<W: Write> FileWriter<W> {
         row_group: RowGroupIterColumns<'_, PolarsError>,
     ) -> PolarsResult<()> {
         Ok(self.writer.write(num_rows, row_group)?)
+    }
+
+    /// Writes a row group to the file, stating the order of its rows.
+    pub fn write_with_sorting_columns(
+        &mut self,
+        num_rows: u64,
+        row_group: RowGroupIterColumns<'_, PolarsError>,
+        sorting_columns: Option<Vec<SortingColumn>>,
+    ) -> PolarsResult<()> {
+        Ok(self
+            .writer
+            .write_with_sorting_columns(num_rows, row_group, sorting_columns)?)
     }
 
     /// Writes the footer of the parquet file. Returns the total size of the file.

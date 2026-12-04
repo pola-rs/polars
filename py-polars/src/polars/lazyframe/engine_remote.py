@@ -252,11 +252,15 @@ class RemoteEngine(Engine):
         metadata: ParquetMetadata | None,
         arrow_schema: ArrowSchemaExportable | None,
         encryption: ParquetEncryption | None,
+        detect_sorting: bool,
         mkdir: bool,
         optimizations: QueryOptFlags,
         sinked_paths_callback: SinkedPathsCallback | None,
     ) -> None:
         """See :meth:`polars.LazyFrame.sink_parquet`."""
+        if not detect_sorting:
+            msg = "`detect_sorting` is not supported by the remote engine"
+            raise ValueError(msg)
         self._reject_if_set(
             mkdir=mkdir,
             sync_on_close=sync_on_close,

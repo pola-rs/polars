@@ -1026,6 +1026,7 @@ class PyLazyFrame:
         metadata: KeyValueMetadata | None,
         arrow_schema: ArrowSchemaExportable | None = None,
         encryption: PyParquetEncryption | None = None,
+        detect_sorting: bool = True,
     ) -> PyLazyFrame: ...
     def sink_ipc(
         self,
