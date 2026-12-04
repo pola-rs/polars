@@ -270,7 +270,7 @@ impl AExpr {
                 truthy.set_dtype(st);
                 Ok(truthy)
             },
-            AnonymousFunction { output_field, .. } => Ok(output_field.clone()),
+            AnonymousFunction { output_field, .. } => Ok(output_field.as_ref().clone()),
             AnonymousAgg {
                 input,
                 function,

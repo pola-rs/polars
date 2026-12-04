@@ -252,3 +252,9 @@ def test_map_batches_inference_not_repeated_by_inspect() -> None:
 
     lf = pl.LazyFrame()
     assert lf.select(pl.lit(1).inspect()).collect_schema() == {"literal": pl.Int32}
+
+    e = pl.col("s").str.json_decode(pl.Unknown).inspect()
+    with pytest.raises(
+        InvalidOperationError, match="could not resolve the output dtype"
+    ):
+        pl.LazyFrame({"s": ["2"]}).select(e).collect_schema()

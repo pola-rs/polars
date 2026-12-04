@@ -601,7 +601,7 @@ fn create_physical_expr_inner(
                 options,
                 state.allow_threading,
                 schema.clone(),
-                output_field,
+                Arc::unwrap_or_clone(output_field),
                 is_scalar,
                 true,
                 false,
