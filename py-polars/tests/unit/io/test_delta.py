@@ -23,6 +23,7 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._scan_resolver import (
     DeltaScanResolver,
+    _paths_match,
     _source_sizes,
     _table_root,
 )
@@ -2459,6 +2460,43 @@ def test_scan_delta_exact_count_not_taken_from_a_newer_version(
 
     dt.load_as_version(0)
     assert lf.select(pl.len()).collect().item() == 1
+
+
+def test_scan_delta_plan_not_cached_under_an_older_version_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    original = DeltaTable.metadata
+    armed = [True]
+
+    def advancing_metadata(self: Any) -> Any:
+        # The table advances after the version was read, before the file list.
+        if armed:
+            armed.clear()
+            write_deltalake(tmp_path, pa.table({"a": [1, 2]}), mode="overwrite")
+            self.update_incremental()
+        return original(self)
+
+    monkeypatch.setattr(DeltaTable, "metadata", advancing_metadata)
+    lf.select(pl.len()).collect()
+
+    dt.load_as_version(0)
+    assert lf.select(pl.len()).collect().item() == 1
+    assert lf.collect()["a"].to_list() == [1]
+
+
+def test_delta_paths_match_is_not_a_bare_suffix() -> None:
+    def match(paths: list[str], add: list[str]) -> bool:
+        return _paths_match(paths, pl.DataFrame({"path": add}))
+
+    assert match(["/t/p=a b/x.parquet"], ["p=a%20b/x.parquet"])
+    assert match(["s3://b/x.parquet"], ["s3://b/x.parquet"])
+    assert not match(["/t/ab.parquet"], ["b.parquet"])
+    assert not match(["/t/b.parquet"], [])
 
 
 def test_scan_delta_credential_provider_may_open_its_own_table(

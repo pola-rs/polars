@@ -98,6 +98,23 @@ def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
     ).encode("latin-1")
 
 
+def _paths_match(paths: list[str], add_actions: pl.DataFrame) -> bool:
+    """Check that `file_uris()` and the add actions list the same files in order."""
+    from urllib.parse import unquote
+
+    if add_actions.height != len(paths):
+        return False
+    if not paths:
+        return True
+    if "path" not in add_actions.columns:
+        return False
+    for path, add_path in zip(paths, add_actions["path"], strict=True):
+        rel = unquote(add_path)
+        if path != rel and not path.endswith("/" + rel):
+            return False
+    return True
+
+
 def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
@@ -443,6 +460,11 @@ class DeltaScanResolver(
         # Row totals remain useful after resolution, including for runtime join
         # filters. Only filtered columns need their three column-statistics arrays.
         add_actions = pl.DataFrame(table.get_add_actions())
+        # The table may also have advanced since `version_key` was read; the plan is
+        # then of a newer version than its key, so give it a key that is never reused.
+        end_version = table.version()
+        if str(end_version) != version_key:
+            version_key = f"{version_key}:{end_version}"
         if filter_columns is not None:
             table_statistics = _extract_table_statistics_from_delta_add_actions(
                 add_actions,
@@ -456,18 +478,7 @@ class DeltaScanResolver(
         else:
             table_statistics = None
         # A caller-owned table can advance between the file list and the add actions.
-        from urllib.parse import unquote
-
-        paths_match = add_actions.height == len(paths) and (
-            not paths
-            or (
-                "path" in add_actions.columns
-                and all(
-                    path.endswith(unquote(add_path))
-                    for path, add_path in zip(paths, add_actions["path"], strict=True)
-                )
-            )
-        )
+        paths_match = _paths_match(paths, add_actions)
         if not paths_match and not partition_columns:
             # The counts and statistics belong to other files than those scanned.
             table_statistics = None
