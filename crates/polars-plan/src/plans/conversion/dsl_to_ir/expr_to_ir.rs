@@ -215,7 +215,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 AExpr::Gather {
                     expr,
                     idx,
-                    returns_scalar: *returns_scalar,
+                    returns_scalar: *returns_scalar || is_scalar_ae(idx, ctx.arena),
                     null_on_oob: *null_on_oob,
                 },
                 output_name,

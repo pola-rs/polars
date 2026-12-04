@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import sys
 from functools import lru_cache
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from polars._utils.logging import eprint, verbose
 from polars._utils.parse import parse_into_list_of_expressions
 from polars._utils.wrap import wrap_expr
 
@@ -74,8 +77,9 @@ def register_plugin_function(
         will ensure the name is set. This is an extra heap allocation per group.
     use_abs_path
         If set to `True`, the path will be resolved to an absolute path.
-        The path to the dynamic library is relative to the virtual environment by
-        default.
+        By default, a dynamic library inside a Python package is referred to by
+        its module name, and otherwise by its path relative to the virtual
+        environment.
     is_deterministic
         Indicate that the function produces the same output for the same inputs,
         allowing common subexpression and subplan elimination. Set to `False` for
@@ -96,11 +100,12 @@ def register_plugin_function(
     """
     pyexprs = parse_into_list_of_expressions(args)
     serialized_kwargs = _serialize_kwargs(kwargs)
-    plugin_path = _resolve_plugin_path(plugin_path, use_abs_path=use_abs_path)
+    lib_path, lib_module = _resolve_plugin_lib(plugin_path, use_abs_path=use_abs_path)
 
     return wrap_expr(
         plr.register_plugin_function(
-            plugin_path=str(plugin_path),
+            plugin_path=lib_path,
+            plugin_module=lib_module,
             function_name=function_name,
             args=pyexprs,
             kwargs=serialized_kwargs,
@@ -128,20 +133,78 @@ def _serialize_kwargs(kwargs: dict[str, Any] | None) -> bytes:
 
 
 @lru_cache(maxsize=16)
-def _resolve_plugin_path(path: Path | str, *, use_abs_path: bool = False) -> Path:
-    """Get the file path of the dynamic library file."""
-    if not isinstance(path, Path):
-        path = Path(path)
+def _resolve_plugin_lib(
+    path: Path | str, *, use_abs_path: bool = False
+) -> tuple[str, str | None]:
+    """
+    Get the path and module name of the dynamic library to register.
 
+    If the library is not a module inside a Python package, the module name
+    is `None` and the path is relative to the virtual environment where possible.
+    """
+    lib_path = _find_dynamic_lib(Path(path))
+    if not use_abs_path:
+        if (module := _find_plugin_module(lib_path)) is not None:
+            return module
+        if verbose():
+            eprint(
+                "could not refer to plugin library by module name, "
+                f"registering it by path: {lib_path}"
+            )
+    return str(_resolve_file_path(lib_path, use_abs_path=use_abs_path)), None
+
+
+def _find_dynamic_lib(path: Path) -> Path:
     if path.is_file():
-        return _resolve_file_path(path, use_abs_path=use_abs_path)
+        return path
 
     for p in path.iterdir():
         if _is_dynamic_lib(p):
-            return _resolve_file_path(p, use_abs_path=use_abs_path)
+            return p
 
     msg = f"no dynamic library found at path: {path}"
     raise FileNotFoundError(msg)
+
+
+def _find_plugin_module(lib_path: Path) -> tuple[str, str] | None:
+    """Get the local path and module name of a library inside a Python package."""
+    suffixes = sorted(EXTENSION_SUFFIXES, key=len, reverse=True)
+    suffix = next((s for s in suffixes if lib_path.name.endswith(s)), None)
+    if suffix is None:
+        return None
+
+    # The module name follows from the package folders, which contain `__init__.py`.
+    directory = lib_path.parent.resolve()
+    parts = [lib_path.name.removesuffix(suffix)]
+    package_dir = directory
+    while (package_dir / "__init__.py").is_file():
+        parts.append(package_dir.name)
+        package_dir = package_dir.parent
+    if len(parts) == 1 or not all(p.isidentifier() for p in parts):
+        return None
+    name = ".".join(reversed(parts))
+
+    try:
+        origin = _find_module_file(name)
+    except Exception:
+        return None
+    # The name must lead back to this folder, not to another copy of the package.
+    if Path(origin).resolve().parent != directory:
+        return None
+    return origin, name
+
+
+def _find_module_file(name: str) -> str:
+    """
+    Get the file of a plugin module.
+
+    Called by the engine to load a plugin that was registered by module name.
+    """
+    spec = importlib.util.find_spec(name)
+    if spec is None or spec.origin is None:
+        msg = f"no module named {name!r}"
+        raise ModuleNotFoundError(msg)
+    return spec.origin
 
 
 def _is_dynamic_lib(path: Path) -> bool:

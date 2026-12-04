@@ -865,3 +865,43 @@ def test_gather_nulls_at_one_end_keeps_sorted_flag_30428() -> None:
     all_null = s[pl.Series([None, 0], dtype=pl.UInt32).sort()]
     assert all_null.to_list() == [None, None]
     assert all_null.max() is None
+
+
+def test_gather_scalar_index_is_scalar() -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2, 2], "x": [1, 2, 3, 4]})
+    x = pl.col("x")
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        lit=x.gather(1), agg=x.gather(x.arg_max())
+    )
+    expected = pl.DataFrame({"g": [1, 2], "lit": [2, 4], "agg": [2, 4]})
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.select(
+        over=x.gather(1).over("g"), broadcast=x.gather(1), index=x.get(x.gather(0))
+    )
+    expected = pl.DataFrame(
+        {"over": [2, 2, 4, 4], "broadcast": [2] * 4, "index": [2] * 4}
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_gather_non_scalar_index_per_group() -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2, 2], "x": [1, 2, 3, 4], "i": [1, 0, 0, 0]})
+    x = pl.col("x")
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        column=x.gather(pl.col("i")), series=x.gather([1, 0]), one_row=x.gather([1])
+    )
+    expected = pl.DataFrame(
+        {
+            "g": [1, 2],
+            "column": [[2, 1], [3, 3]],
+            "series": [[2, 1], [4, 3]],
+            "one_row": [[2], [4]],
+        }
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
