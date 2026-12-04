@@ -3609,7 +3609,7 @@ pub(crate) struct BlockScope {
     names: Vec<RelationName>,
     factors: Vec<TableFactor>,
     /// The query blocks with only their FROM.
-    froms: Vec<Select>,
+    from_clauses: Vec<Select>,
     /// Whether the query, or a nested query around it, has CTEs.
     has_ctes: bool,
     struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
@@ -3650,7 +3650,7 @@ impl BlockScope {
             .iter()
             .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
-        let froms = selects
+        let from_clauses = selects
             .into_iter()
             .filter(|select| !select.from.is_empty())
             .map(|select| {
@@ -3663,7 +3663,7 @@ impl BlockScope {
         Self {
             names,
             factors: factors.into_iter().cloned().collect(),
-            froms,
+            from_clauses,
             has_ctes: false,
             struct_columns: None,
         }
@@ -3677,7 +3677,7 @@ impl BlockScope {
     /// Whether `name` may be a struct column of the relations, as one of them or after their
     /// joins. It may be when one of them can't be planned on its own.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        let (factors, froms) = (&self.factors, &self.froms);
+        let (factors, from_clauses) = (&self.factors, &self.from_clauses);
         let struct_columns = self.struct_columns.get_or_insert_with(|| {
             let mut schemas = Vec::new();
             for factor in factors {
@@ -3685,7 +3685,7 @@ impl BlockScope {
                 let (_, mut frame) = ctx.get_table(factor).ok()?;
                 schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
             }
-            for from in froms {
+            for from in from_clauses {
                 let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
                 schemas.push(schema);
             }
