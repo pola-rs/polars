@@ -3153,10 +3153,12 @@ def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -
         # The item keeps the name of the outer column it reads.
         "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT o.x) AS d) AS l",
         "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT (o.x) FROM t) AS d) AS l",
-        'SELECT o.x, l.a, l.b FROM o, LATERAL (SELECT * FROM (SELECT o.x, t.k AS "x" FROM t) AS d(a, b)) AS l',
         # A derived table can't read the relations of the query it is in.
         "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d) AS l",
         "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d WHERE EXISTS (SELECT 1 FROM t WHERE t.a > x * 15)) AS l",
+        "SELECT o.x, l.v FROM o, LATERAL (SELECT x AS v FROM (SELECT x + 100 AS y) AS d(x)) AS l",
+        # Unless it is read implicitly LATERAL.
+        "SELECT o.x, l.v FROM o, LATERAL (SELECT d.v FROM t CROSS JOIN (SELECT k AS v) AS d WHERE o.x > 1) AS l",
     ],
 )
 def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
@@ -3183,6 +3185,26 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    query = """
+    SELECT (SELECT "k:u" FROM (SELECT k FROM t WHERE k = o.x) AS d CROSS JOIN u LIMIT 1) AS v
+    FROM o
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # The name of a replaced item binds first in ORDER BY.
+    assert_sql_matches(
+        {
+            "o": pl.DataFrame({"x": [10]}),
+            "t": pl.DataFrame({"x": [1, 4, 2], "k": [10, 40, 20]}),
+        },
+        query="SELECT l.a, l.b FROM o, LATERAL (SELECT * FROM (SELECT o.x, t.k FROM t ORDER BY x, t.k DESC LIMIT 1) AS d(a, b)) AS l",
+        compare_with="duckdb",
+    )
+    # A derived table reads the FROM items before it first.
+    assert_sql_matches(
+        {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},
+        query="SELECT l.v FROM o, LATERAL (SELECT d.v FROM t CROSS JOIN (SELECT k AS v) AS d WHERE o.x > 0) AS l ORDER BY 1",
+        compare_with="duckdb",
+    )
     # As do items of the same name.
     frames["o"] = pl.DataFrame({"x": [1], "k:1": [99]})
     query = """

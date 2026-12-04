@@ -66,6 +66,8 @@ struct LateralBlock {
     names: Vec<RelationName>,
     schema: Schema,
     aliases: Vec<Ident>,
+    /// Per FROM item, the number of `names` and the columns of the FROM items before it.
+    preceding: Vec<(usize, Schema)>,
     empty_group: bool,
 }
 
@@ -109,7 +111,31 @@ struct Inner<'a> {
     aliases: &'a [Ident],
 }
 
-impl Inner<'_> {
+impl<'a> Inner<'a> {
+    fn new(block: &'a LateralBlock) -> Self {
+        Self {
+            names: &block.names,
+            schema: &block.schema,
+            aliases: &block.aliases,
+        }
+    }
+
+    /// The relations a FROM item reads in a nested query, as `from_items` tracks it: those
+    /// before it.
+    fn at(block: &'a LateralBlock, from_items: &FromItems) -> Self {
+        match from_items.current {
+            Some(index) => {
+                let (names, schema) = &block.preceding[index];
+                Self {
+                    names: &block.names[..*names],
+                    schema,
+                    aliases: &[],
+                }
+            },
+            None => Self::new(block),
+        }
+    }
+
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
             SQLExpr::Identifier(ident) => {
@@ -129,27 +155,27 @@ impl Inner<'_> {
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
 /// `unnest` is kept. A nested query reads an outer column by a name that reads nothing of
-/// the nested queries around it, nor of the derived table, unless it is in one of its own
-/// FROM items.
-struct OuterColumns<'a, 'b> {
+/// the nested queries around it, nor of the derived table. In a FROM item of the derived
+/// table, that is the FROM items before it.
+struct OuterColumns<'a> {
     ctx: &'a SQLContext,
-    inner: &'a Inner<'b>,
+    block: &'a LateralBlock,
     unnest: Option<&'a SQLExpr>,
     nested: NestedScopes<'a>,
-    in_from_item: bool,
+    from_items: FromItems,
     found: Vec<SQLExpr>,
 }
 
-impl Visitor for OuterColumns<'_, '_> {
+impl Visitor for OuterColumns<'_> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        enter_from_item(&self.nested, factor, &mut self.in_from_item);
+        self.from_items.enter(&self.nested, factor);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        leave_from_item(&self.nested, factor, &mut self.in_from_item);
+    fn post_visit_table_factor(&mut self, _factor: &TableFactor) -> ControlFlow<()> {
+        self.from_items.leave(&self.nested);
         ControlFlow::Continue(())
     }
 
@@ -167,7 +193,7 @@ impl Visitor for OuterColumns<'_, '_> {
         if self.nested.is_nested() {
             let outside = match expr {
                 _ if self.found.contains(expr) => false,
-                _ if !self.in_from_item && self.inner.binds(expr) => false,
+                _ if Inner::at(self.block, &self.from_items).binds(expr) => false,
                 SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
                 SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
                 _ => false,
@@ -192,7 +218,7 @@ impl Visitor for OuterColumns<'_, '_> {
                 let (mut reads_inner, mut reads_outer) = (false, false);
                 let _ = dyn_visit::visit_expressions(expr, |e| {
                     if matches!(e, SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)) {
-                        if self.inner.binds(e) {
+                        if Inner::new(self.block).binds(e) {
                             reads_inner = true;
                         } else {
                             reads_outer = true;
@@ -205,7 +231,7 @@ impl Visitor for OuterColumns<'_, '_> {
                 }
             },
             SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)
-                if !self.inner.binds(expr) && !self.found.contains(expr) =>
+                if !Inner::new(self.block).binds(expr) && !self.found.contains(expr) =>
             {
                 self.found.push(expr.clone());
             },
@@ -221,35 +247,28 @@ impl Visitor for OuterColumns<'_, '_> {
 /// its name with another item, as the planner renames one of them.
 struct ReadDomain<'a> {
     columns: &'a [(SQLExpr, SQLExpr)],
-    inner: Inner<'a>,
+    block: &'a LateralBlock,
     nested: NestedScopes<'a>,
-    in_from_item: bool,
-    /// Whether the next query is a derived table whose alias names its columns.
-    alias_names_columns: bool,
+    from_items: FromItems,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-        enter_from_item(&self.nested, factor, &mut self.in_from_item);
-        self.alias_names_columns = matches!(
-            factor,
-            TableFactor::Derived { alias: Some(alias), .. } if !alias.columns.is_empty()
-        );
+        self.from_items.enter(&self.nested, factor);
         ControlFlow::Continue(())
     }
 
-    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-        leave_from_item(&self.nested, factor, &mut self.in_from_item);
+    fn post_visit_table_factor(&mut self, _factor: &mut TableFactor) -> ControlFlow<()> {
+        self.from_items.leave(&self.nested);
         ControlFlow::Continue(())
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.nested.enter(query);
         // A SELECT item of a nested query that is replaced keeps its name.
-        let alias_names_columns = std::mem::take(&mut self.alias_names_columns);
-        if self.nested.is_nested() && !alias_names_columns {
+        if self.nested.is_nested() {
             for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
                 let names: Vec<Option<PlSmallStr>> = select
                     .projection
@@ -301,14 +320,9 @@ impl<'a> ReadDomain<'a> {
     ) -> Self {
         Self {
             columns,
-            inner: Inner {
-                names: &block.names,
-                schema: &block.schema,
-                aliases: &block.aliases,
-            },
+            block,
             nested: NestedScopes::new(ctx, unscoped),
-            in_from_item: false,
-            alias_names_columns: false,
+            from_items: FromItems::default(),
         }
     }
 
@@ -316,8 +330,8 @@ impl<'a> ReadDomain<'a> {
     fn replacement(&mut self, expr: &SQLExpr) -> Option<SQLExpr> {
         let (_, column) = self.columns.iter().find(|(outer, _)| outer == expr)?;
         let outer = match expr {
+            _ if Inner::at(self.block, &self.from_items).binds(expr) => false,
             _ if !self.nested.is_nested() => true,
-            _ if !self.in_from_item && self.inner.binds(expr) => false,
             SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
             SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
             _ => false,
@@ -326,17 +340,36 @@ impl<'a> ReadDomain<'a> {
     }
 }
 
-/// Marks the start of a FROM item of the derived table that can't read its other relations:
-/// a derived table that is not LATERAL.
-fn enter_from_item(nested: &NestedScopes, factor: &TableFactor, in_from_item: &mut bool) {
-    if !nested.is_nested() && matches!(factor, TableFactor::Derived { lateral: false, .. }) {
-        *in_from_item = true;
-    }
+/// The FROM item of the derived table a visitor is in, if it is a derived table itself.
+#[derive(Default)]
+struct FromItems {
+    count: usize,
+    depth: usize,
+    current: Option<usize>,
 }
 
-fn leave_from_item(nested: &NestedScopes, factor: &TableFactor, in_from_item: &mut bool) {
-    if !nested.is_nested() && matches!(factor, TableFactor::Derived { lateral: false, .. }) {
-        *in_from_item = false;
+impl FromItems {
+    fn enter(&mut self, nested: &NestedScopes, factor: &TableFactor) {
+        if nested.is_nested() {
+            return;
+        }
+        if self.depth == 0 {
+            if matches!(factor, TableFactor::Derived { .. }) {
+                self.current = Some(self.count);
+            }
+            self.count += 1;
+        }
+        self.depth += 1;
+    }
+
+    fn leave(&mut self, nested: &NestedScopes) {
+        if nested.is_nested() {
+            return;
+        }
+        self.depth -= 1;
+        if self.depth == 0 {
+            self.current = None;
+        }
     }
 }
 
@@ -923,10 +956,18 @@ impl SQLContext {
             })
             .collect();
         let mut schema = Schema::default();
+        let mut preceding = Vec::with_capacity(factors.len());
+        let mut name_count = 0;
         let mut ctx = self.isolated();
         for factor in &factors {
+            preceding.push((name_count, schema.clone()));
+            let mut table_name = relation_name(factor).map(|name| name.key());
+            name_count += usize::from(table_name.is_some());
             let factor_schema = match ctx.get_table(factor) {
-                Ok((_, mut frame)) => ctx.get_frame_schema(&mut frame).ok()?,
+                Ok((name, mut frame)) => {
+                    table_name = Some(name);
+                    ctx.get_frame_schema(&mut frame).ok()?
+                },
                 // A derived table that reads a query further out, whose columns are named by
                 // its SELECT items. Only their names are read.
                 Err(_) if let Some(names) = derived_column_names(self, factor) => Arc::new(
@@ -952,6 +993,14 @@ impl SQLContext {
                     Arc::new(nested_schema)
                 },
             };
+            // A join renames the right columns the left has.
+            for (name, dtype) in factor_schema.iter() {
+                if schema.contains(name)
+                    && let Some(table_name) = &table_name
+                {
+                    schema.insert(format_pl_smallstr!("{name}:{table_name}"), dtype.clone());
+                }
+            }
             schema.merge((*factor_schema).clone());
         }
         let aliases: Vec<Ident> = select
@@ -993,6 +1042,7 @@ impl SQLContext {
             names,
             schema,
             aliases,
+            preceding,
             empty_group,
         })
     }
@@ -1079,17 +1129,12 @@ impl SQLContext {
         // The outer columns that each query block reads.
         let mut found_per_block = Vec::with_capacity(blocks.len());
         for (select, block) in selects.iter().zip(&blocks) {
-            let inner = Inner {
-                names: &block.names,
-                schema: &block.schema,
-                aliases: &block.aliases,
-            };
             let mut outer = OuterColumns {
                 ctx: self,
-                inner: &inner,
+                block,
                 unnest,
                 nested: NestedScopes::new(self, if is_set_operation { 0 } else { 1 }),
-                in_from_item: false,
+                from_items: FromItems::default(),
                 found: Vec::new(),
             };
             let visited = if is_set_operation {
