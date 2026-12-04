@@ -3608,7 +3608,7 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 /// nested in it, and their struct columns, found when first asked for.
 struct BlockScope {
     names: Vec<RelationName>,
-    /// The query blocks with only their FROM.
+    /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
@@ -3683,7 +3683,7 @@ impl BlockScope {
     }
 }
 
-/// `select` with only its FROM.
+/// `select` without its projection and WHERE.
 pub(crate) fn from_only(select: &Select) -> Select {
     let mut from = select.clone();
     from.projection.clear();
