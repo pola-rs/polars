@@ -793,6 +793,33 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
     pl.LazyFrame({"a": [1]}).collect()
 
 
+class PollingResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    batches: Iterator[pl.DataFrame]
+
+    def _after_resolve(self) -> None:
+        next(self.batches)
+
+
+def test_collect_batches_hook_polling_its_own_iterator_raises() -> None:
+    r = PollingResolver(pl.LazyFrame({"a": [1]}))
+    r.batches = batches = r.lazy().collect_batches(lazy=True)
+    errors: list[BaseException] = []
+
+    def poll() -> None:
+        try:
+            next(batches)
+        except BaseException as e:
+            errors.append(e)
+
+    # A daemon thread: a deadlock must fail the test, not hang the run.
+    thread = threading.Thread(target=poll, daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "polling the iterator from its own hook hung"
+    assert len(errors) == 1
+    assert re.search("cannot poll a `collect_batches` iterator", str(errors[0]))
+
+
 class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101
     events: list[str]
     tag = ""
