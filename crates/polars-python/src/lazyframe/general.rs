@@ -589,9 +589,14 @@ impl PyLazyFrame {
     }
 
     /// Optimize and return retained `(source index, row group count)` pairs for tests,
-    /// grouped by Parquet scan.
+    /// grouped by Parquet scan. With `columns`, the column count instead.
     #[cfg(feature = "parquet")]
-    fn _retained_parquet_footers(&self, py: Python) -> PyResult<Vec<Vec<(usize, usize)>>> {
+    #[pyo3(signature = (columns=false))]
+    fn _retained_parquet_footers(
+        &self,
+        py: Python,
+        columns: bool,
+    ) -> PyResult<Vec<Vec<(usize, usize)>>> {
         use polars_plan::dsl::FileScanIR;
         use polars_plan::plans::{ArenaLpIter as _, IR};
 
@@ -609,7 +614,14 @@ impl PyLazyFrame {
                             } => Some(
                                 metadata_per_source
                                     .iter_resolved()
-                                    .map(|(i, md)| (i, md.row_groups.len()))
+                                    .map(|(i, md)| {
+                                        let n = if columns {
+                                            md.schema_descr.columns().len()
+                                        } else {
+                                            md.row_groups.len()
+                                        };
+                                        (i, n)
+                                    })
                                     .collect(),
                             ),
                             _ => None,
