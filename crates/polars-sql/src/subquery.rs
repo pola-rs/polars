@@ -3726,23 +3726,31 @@ impl BlockScope {
         let Some(Some(columns)) = &self.columns else {
             unreachable!()
         };
-        // A column that joined relations both have is named `name:relation` after the join,
-        // the relation depending on the join order.
-        columns.structs.contains(name)
+        self.has_joined_column(&columns.structs, name)
+    }
+
+    /// Whether `columns` has `name`, or the column a join names `name`: a column that joined
+    /// relations both have is named `name:relation` after the join, the relation depending on
+    /// the join order.
+    fn has_joined_column(&self, columns: &PlHashSet<PlSmallStr>, name: &str) -> bool {
+        columns.contains(name)
             || self.names.iter().any(|relation| {
                 name.strip_suffix(relation.key().as_str())
                     .and_then(|name| name.strip_suffix(':'))
-                    .is_some_and(|name| columns.structs.contains(name))
+                    .is_some_and(|name| columns.contains(name))
             })
     }
 
     /// Whether the unqualified name `name` may read a column of the relations or a SELECT
     /// item.
     fn may_have_name(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        self.aliases.contains(name)
-            || self
-                .columns(ctx)
-                .is_none_or(|columns| columns.all.contains(name))
+        if self.aliases.contains(name) || self.columns(ctx).is_none() {
+            return true;
+        }
+        let Some(Some(columns)) = &self.columns else {
+            unreachable!()
+        };
+        self.has_joined_column(&columns.all, name)
     }
 }
 

@@ -3190,6 +3190,19 @@ def test_lateral_nested_names() -> None:
     FROM o
     """
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT (SELECT "k:u" FROM (SELECT k FROM t WHERE k = o.x) AS d CROSS JOIN u LIMIT 1) AS v
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # A semi join keeps the left columns only.
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:u" AS v FROM t SEMI JOIN u ON t.k + 6 = u.k WHERE o.x = t.k
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(99,)]
     # The name of a replaced item binds first in ORDER BY.
     assert_sql_matches(
         {
@@ -3197,6 +3210,14 @@ def test_lateral_nested_names() -> None:
             "t": pl.DataFrame({"x": [1, 4, 2], "k": [10, 40, 20]}),
         },
         query="SELECT l.a, l.b FROM o, LATERAL (SELECT * FROM (SELECT o.x, t.k FROM t ORDER BY x, t.k DESC LIMIT 1) AS d(a, b)) AS l",
+        compare_with="duckdb",
+    )
+    assert_sql_matches(
+        {
+            "o": pl.DataFrame({"x": [10]}),
+            "t": pl.DataFrame({"x": [1, 4], "k": [10, 40]}),
+        },
+        query="SELECT l.b FROM o, LATERAL (SELECT o.x, d.k FROM (SELECT * FROM t WHERE t.k >= o.x) AS d ORDER BY x, d.k DESC LIMIT 1) AS l(a, b)",
         compare_with="duckdb",
     )
     # A derived table reads the FROM items before it first.

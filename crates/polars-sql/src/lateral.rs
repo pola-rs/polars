@@ -66,8 +66,9 @@ struct LateralBlock {
     names: Vec<RelationName>,
     schema: Schema,
     aliases: Vec<Ident>,
-    /// Per FROM item, the number of `names` and the columns of the FROM items before it.
-    preceding: Vec<(usize, Schema)>,
+    /// Per FROM item, the number of `names` and of `schema` columns of the FROM items before
+    /// it.
+    preceding: Vec<(usize, usize)>,
     empty_group: bool,
 }
 
@@ -107,7 +108,9 @@ fn query_blocks_mut(body: &mut SetExpr) -> Option<Vec<&mut Select>> {
 /// The columns of the relations of the derived table, whose names bind to them first.
 struct Inner<'a> {
     names: &'a [RelationName],
+    /// The first `column_count` columns of `schema`.
     schema: &'a Schema,
+    column_count: usize,
     aliases: &'a [Ident],
 }
 
@@ -116,6 +119,7 @@ impl<'a> Inner<'a> {
         Self {
             names: &block.names,
             schema: &block.schema,
+            column_count: block.schema.len(),
             aliases: &block.aliases,
         }
     }
@@ -125,10 +129,11 @@ impl<'a> Inner<'a> {
     fn at(block: &'a LateralBlock, from_items: &FromItems) -> Self {
         match from_items.current {
             Some(index) => {
-                let (names, schema) = &block.preceding[index];
+                let (name_count, column_count) = block.preceding[index];
                 Self {
-                    names: &block.names[..*names],
-                    schema,
+                    names: &block.names[..name_count],
+                    schema: &block.schema,
+                    column_count,
                     aliases: &[],
                 }
             },
@@ -136,15 +141,20 @@ impl<'a> Inner<'a> {
         }
     }
 
+    fn has_column(&self, name: &str) -> bool {
+        self.schema
+            .index_of(name)
+            .is_some_and(|index| index < self.column_count)
+    }
+
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
             SQLExpr::Identifier(ident) => {
-                self.schema.contains(&ident.value)
-                    || self.aliases.iter().any(|a| a.value == ident.value)
+                self.has_column(&ident.value) || self.aliases.iter().any(|a| a.value == ident.value)
             },
             SQLExpr::CompoundIdentifier(parts) => {
                 match_qualifier(parts, self.names.iter()).is_some()
-                    || self.schema.contains(&parts[0].value)
+                    || self.has_column(&parts[0].value)
             },
             _ => false,
         }
@@ -267,8 +277,9 @@ impl VisitorMut for ReadDomain<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.nested.enter(query);
-        // A SELECT item of a nested query that is replaced keeps its name.
-        if self.nested.is_nested() {
+        // A SELECT item of a nested query that is replaced keeps its name, as does one of the
+        // derived table that ORDER BY may name.
+        if self.nested.is_nested() || query.order_by.is_some() {
             for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
                 let names: Vec<Option<PlSmallStr>> = select
                     .projection
@@ -949,6 +960,25 @@ impl SQLContext {
                 std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation))
             })
             .collect();
+        // Whether a FROM item adds its columns to the join output, renamed if the left has
+        // them.
+        let adds_columns: Vec<bool> = select
+            .from
+            .iter()
+            .flat_map(|tbl| {
+                std::iter::once(true).chain(tbl.joins.iter().map(|j| {
+                    !matches!(
+                        j.join_operator,
+                        JoinOperator::Semi(_)
+                            | JoinOperator::LeftSemi(_)
+                            | JoinOperator::RightSemi(_)
+                            | JoinOperator::Anti(_)
+                            | JoinOperator::LeftAnti(_)
+                            | JoinOperator::RightAnti(_)
+                    )
+                }))
+            })
+            .collect();
         let names: Vec<RelationName> = factors
             .iter()
             .filter_map(|factor| {
@@ -959,8 +989,8 @@ impl SQLContext {
         let mut preceding = Vec::with_capacity(factors.len());
         let mut name_count = 0;
         let mut ctx = self.isolated();
-        for factor in &factors {
-            preceding.push((name_count, schema.clone()));
+        for (factor, adds_columns) in factors.iter().zip(adds_columns) {
+            preceding.push((name_count, schema.len()));
             let mut table_name = relation_name(factor).map(|name| name.key());
             name_count += usize::from(table_name.is_some());
             let factor_schema = match ctx.get_table(factor) {
@@ -995,7 +1025,8 @@ impl SQLContext {
             };
             // A join renames the right columns the left has.
             for (name, dtype) in factor_schema.iter() {
-                if schema.contains(name)
+                if adds_columns
+                    && schema.contains(name)
                     && let Some(table_name) = &table_name
                 {
                     schema.insert(format_pl_smallstr!("{name}:{table_name}"), dtype.clone());
