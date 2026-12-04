@@ -1152,6 +1152,13 @@ def test_scan_csv_fetch_strategy(
     assert re.findall(r"fetch_strategy: (\w+)", capture) == [strategy]
 
 
+def _bytes_requested(capture: str) -> int:
+    return sum(
+        int(m)
+        for m in re.findall(r"^multi-scan.*total_bytes_requested=(\d+)", capture, re.M)
+    )
+
+
 @pytest.mark.write_disk
 def test_scan_csv_head_reads_ahead_progressively_30352(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
@@ -1166,16 +1173,14 @@ def test_scan_csv_head_reads_ahead_progressively_30352(
     plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
     plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
     plmonkeypatch.setenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    plmonkeypatch.setenv("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
 
     capfd.readouterr()
     assert_frame_equal(pl.scan_csv(path).head(5).collect(), df.head(5))
     capture = capfd.readouterr().err
 
-    [line] = (x for x in capture.splitlines() if x.startswith("multi-scan"))
-    match = re.search(r"total_bytes_requested=(\d+)", line)
-    assert match is not None
     # Main fetches about the whole window for 5 rows.
-    assert int(match[1]) <= read_ahead_window // 2
+    assert _bytes_requested(capture) <= read_ahead_window // 2
 
 
 @pytest.mark.write_disk
@@ -1204,3 +1209,110 @@ def test_scan_csv_lines_progressive_slices(
             pl.scan_lines(paths[0]).slice(offset, length).collect()["line"].to_list()
             == lines[offset : offset + length]
         )
+
+
+# Debug only: release builds parse far more chunks before an early stop.
+@pytest.mark.debug
+@pytest.mark.write_disk
+def test_scan_csv_local_read_ahead_cap(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    chunk_size, n, scan_limit = 4 * 1024, 5_300, 64
+    path = tmp_path / "a.csv"
+    df = pl.select(a=pl.int_range(4 * n), b=pl.lit("x" * 50))
+    df.write_csv(path)
+    # 32 threads: a scan limit of 64 chunks, above the one per local file.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "32")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
+    scan_var, local_var = (
+        "POLARS_CSV_CHUNK_PREFETCH_LIMIT",
+        "POLARS_LOCAL_CHUNK_PREFETCH_LIMIT",
+    )
+
+    queries = {
+        # Past the cap, so the Progressive window reaches it.
+        "progressive": (lambda lf: lf.head(n), df.head(n)),
+        # Not pushed into the reader: Eager with an early stop.
+        "eager": (lambda lf: lf.filter(pl.col("a") >= 0).head(5), df.head(5)),
+    }
+    requested: dict[tuple[str, str], int] = {}
+    limits: dict[str, tuple[int, int]] = {}
+    # The scan's limit does not lift the local one; the local variable does.
+    for given, var in [("default", None), ("scan", scan_var), ("local", local_var)]:
+        for v in [scan_var, local_var]:
+            plmonkeypatch.delenv(v, raising=False)
+        if var is not None:
+            plmonkeypatch.setenv(var, str(scan_limit))
+        for name, (query, expected) in queries.items():
+            capfd.readouterr()
+            out = query(pl.scan_csv(path)).collect(engine="streaming")
+            capture = capfd.readouterr().err
+            assert_frame_equal(out, expected)
+            [(scan, local)] = re.findall(
+                r"prefetch_limit: (\d+), local_prefetch_limit: (\d+)", capture
+            )
+            limits[given] = (int(scan), int(local))
+            requested[given, name] = _bytes_requested(capture)
+
+    local_limit = limits["default"][1]
+    assert limits == {
+        "default": (scan_limit, local_limit),
+        "scan": (scan_limit, local_limit),
+        "local": (scan_limit, scan_limit),
+    }
+    assert local_limit < scan_limit
+    for name in queries:
+        extra = requested["local", name] - requested["default", name]
+        assert extra >= (scan_limit - local_limit) // 2 * chunk_size, name
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("threads", "compress", "limit"),
+    [("32", False, None), ("16", True, None), ("16", False, "4")],
+)
+def test_scan_csv_multi_file_read_ahead(
+    threads: str,
+    compress: bool,
+    limit: str | None,
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 32 files: every 4th of ~25-50 chunks, the others one chunk. At 32 threads all
+    # readers start; at 16 they rotate over the files. A small scan byte limit makes
+    # plain files wait for admission.
+    dfs: list[pl.DataFrame] = []
+    paths: list[Path] = []
+    for i in range(32):
+        n = 8_000 if i % 4 == 0 else 100
+        start = 100_000 * i
+        df = pl.select(a=pl.int_range(start, start + n), b=pl.int_range(n).hash(i))
+        path = tmp_path / f"{i:02}.csv{'.gz' if compress else ''}"
+        data = df.write_csv().encode()
+        path.write_bytes(gzip.compress(data) if compress else data)
+        dfs.append(df)
+        paths.append(path)
+    expected = pl.concat(dfs)
+    chunk_size = 4 * 1024
+    assert paths[0].stat().st_size > 16 * chunk_size
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_MAX_CONCURRENT_SCAN_BYTES", str(512 * 1024))
+    if limit is None:
+        plmonkeypatch.delenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", raising=False)
+    else:
+        plmonkeypatch.setenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", limit)
+
+    lf = pl.scan_csv(paths, schema=expected.schema)
+    assert_frame_equal(lf.head(5).collect(), expected.head(5))
+    assert_frame_equal(lf.collect(), expected)
+    for q in [
+        lambda lf: lf.slice(7_950, 200),
+        lambda lf: lf.tail(5),
+        lambda lf: lf.with_row_index().filter(pl.col("a") % 997 == 0),
+    ]:
+        assert_frame_equal(q(lf).collect(), q(expected.lazy()).collect())
