@@ -23,6 +23,7 @@ from polars.io.delta._utils import (
     _table_schema_json_changed,
 )
 from polars.io.parquet.functions import scan_parquet
+from polars.io.pyarrow_dataset.anonymous_scan import _scan_pyarrow_dataset
 from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
 from polars.lazyframe.resolver._resolver import (
@@ -515,7 +516,8 @@ class DeltaScanResolver(
             cached = self._pyarrow_frame
             if cached is not None and cached[0] == version:
                 return cached
-            frame = pl.scan_pyarrow_dataset(
+            # Not the unstable public function: its warning is not the caller's.
+            frame = _scan_pyarrow_dataset(
                 table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
             )
             if table.version() == version:
