@@ -557,6 +557,40 @@ fn is_float64_arithmetic(
         && (matches!(left_dtype, DataType::Float64) || matches!(right_dtype, DataType::Float64))
 }
 
+fn expr_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<DataType> {
+    expr_arena
+        .get(node)
+        .to_dtype(&ToFieldContext::new(expr_arena, schema))
+        .ok()
+}
+
+fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    matches!(expr_dtype(node, expr_arena, schema), Some(DataType::Boolean))
+}
+
+/// Whether PyArrow compares `left` with `right` like Polars. Not when:
+/// * either is a float: PyArrow's comparisons never match NaN, Polars orders it
+///   above all values and equal to itself;
+/// * both are datetimes of different zones, which Polars rejects.
+fn comparison_is_exact(left: Node, right: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    match (
+        expr_dtype(left, expr_arena, schema),
+        expr_dtype(right, expr_arena, schema),
+    ) {
+        (Some(l), Some(r)) => {
+            if l.is_float() || r.is_float() {
+                return false;
+            }
+            #[cfg(feature = "dtype-datetime")]
+            if let (DataType::Datetime(_, l_tz), DataType::Datetime(_, r_tz)) = (&l, &r) {
+                return l_tz == r_tz;
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 /// `None` if `op` is arithmetic that PyArrow may evaluate differently than
 /// Polars, `Some(())` otherwise (including for non-arithmetic operators).
 /// Shared by both lowering paths so they cannot diverge on what is safe to
@@ -638,17 +672,25 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
             let micros: i64 = match time_unit {
                 TimeUnit::Nanoseconds => (value % 1000 == 0).then_some(value / 1000)?,
                 TimeUnit::Microseconds => value,
-                TimeUnit::Milliseconds => value * 1000,
+                // A literal beyond the microsecond range is left to Polars.
+                TimeUnit::Milliseconds => value.checked_mul(1000)?,
             };
             let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)?.naive_utc();
-            let tzinfo: Option<Bound<'py, PyTzInfo>> = if let Some(tz) = time_zone {
+            // The clock fields are UTC, so build the instant in UTC and convert it
+            // to the zone: attaching the zone to them would shift the instant.
+            let zone: Option<Bound<'py, PyAny>> = if let Some(tz) = time_zone {
                 let zi = py.import("zoneinfo").ok()?;
-                let obj = zi.getattr("ZoneInfo").ok()?.call1((tz.to_string(),)).ok()?;
-                Some(obj.cast_into().ok()?)
+                Some(zi.getattr("ZoneInfo").ok()?.call1((tz.to_string(),)).ok()?)
             } else {
                 None
             };
-            PyDateTime::new(
+            let utc: Option<Bound<'py, PyTzInfo>> = if zone.is_some() {
+                let utc = py.import("datetime").ok()?.getattr("timezone").ok()?;
+                Some(utc.getattr("utc").ok()?.cast_into().ok()?)
+            } else {
+                None
+            };
+            let dt = PyDateTime::new(
                 py,
                 dt.year(),
                 dt.month() as u8,
@@ -657,10 +699,13 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
                 dt.minute() as u8,
                 dt.second() as u8,
                 dt.nanosecond() / 1000,
-                tzinfo.as_ref(),
+                utc.as_ref(),
             )
-            .ok()
-            .map(|b| b.into_any())
+            .ok()?;
+            match zone {
+                Some(zone) => dt.call_method1("astimezone", (zone,)).ok(),
+                None => Some(dt.into_any()),
+            }
         },
         // TODO: Worth supporting?
         AnyValue::Binary(_) | AnyValue::List(_) => None,
@@ -686,6 +731,12 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
 fn series_to_py_list<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'py, PyList>> {
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(s.len());
     for av in s.iter() {
+        // PyArrow's `isin` never matches NaN, Polars' membership does.
+        if matches!(av, AnyValue::Float32(v) if v.is_nan())
+            || matches!(av, AnyValue::Float64(v) if v.is_nan())
+        {
+            return None;
+        }
         items.push(anyvalue_to_py(py, av)?);
     }
     PyList::new(py, &items).ok()
@@ -738,6 +789,16 @@ fn aexpr_to_pyarrow_impl<'py>(
 
             let method = binary_op_method(op)?;
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
+            if op.is_comparison() && !comparison_is_exact(*left, *right, expr_arena, schema) {
+                return None;
+            }
+            // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
+            if matches!(op, Operator::And | Operator::Or)
+                && !(is_boolean_dtype(*left, expr_arena, schema)
+                    && is_boolean_dtype(*right, expr_arena, schema))
+            {
+                return None;
+            }
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
@@ -818,8 +879,15 @@ fn aexpr_to_pyarrow_impl<'py>(
                 ClosedInterval::Both | ClosedInterval::Right => "__le__",
             };
 
-            let lower = convert(input.get(1)?.node())?;
-            let upper = convert(input.get(2)?.node())?;
+            let (lower, upper) = (input.get(1)?.node(), input.get(2)?.node());
+            let col_node = input.first()?.node();
+            if !(comparison_is_exact(col_node, lower, expr_arena, schema)
+                && comparison_is_exact(col_node, upper, expr_arena, schema))
+            {
+                return None;
+            }
+            let lower = convert(lower)?;
+            let upper = convert(upper)?;
 
             let lower_cmp = col.call_method1(left_method, (lower,)).ok()?;
             let upper_cmp = col.call_method1(right_method, (upper,)).ok()?;
@@ -837,6 +905,12 @@ fn aexpr_to_pyarrow_impl<'py>(
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
+            }
+            // `Not` is also the bitwise complement of an integer.
+            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
+                && !is_boolean_dtype(input.node(), expr_arena, schema)
+            {
+                return None;
             }
             let input = convert(input.node())?;
 
