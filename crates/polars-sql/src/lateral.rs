@@ -196,6 +196,9 @@ impl VisitorMut for ReadDomain<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr) else {
+            return ControlFlow::Continue(());
+        };
         let outer = match expr {
             _ if self.query_depth == 1 => true,
             SQLExpr::CompoundIdentifier(parts) => {
@@ -203,7 +206,7 @@ impl VisitorMut for ReadDomain<'_> {
             },
             _ => false,
         };
-        if outer && let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr) {
+        if outer {
             *expr = column.clone();
         }
         ControlFlow::Continue(())

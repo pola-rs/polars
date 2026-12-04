@@ -3573,44 +3573,42 @@ pub(crate) fn visit_foreign_qualifiers(
     let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
 }
 
-/// The FROM items of the query blocks of `query`, the items of their nested joins included,
-/// without those of its nested queries.
-fn block_factors(query: &Query) -> Vec<&TableFactor> {
-    fn from_set_expr<'a>(body: &'a SetExpr, factors: &mut Vec<&'a TableFactor>) {
+/// The query blocks of `query`, without those of its nested queries.
+fn block_selects(query: &Query) -> Vec<&Select> {
+    fn from_set_expr<'a>(body: &'a SetExpr, selects: &mut Vec<&'a Select>) {
         match body {
-            SetExpr::Select(select) => {
-                for tbl in &select.from {
-                    from_table(tbl, factors);
-                }
-            },
+            SetExpr::Select(select) => selects.push(select),
             SetExpr::SetOperation { left, right, .. } => {
-                from_set_expr(left, factors);
-                from_set_expr(right, factors);
+                from_set_expr(left, selects);
+                from_set_expr(right, selects);
             },
             _ => {},
         }
     }
-    fn from_table<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
-        for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
-            factors.push(factor);
-            if let TableFactor::NestedJoin {
-                table_with_joins, ..
-            } = factor
-            {
-                from_table(table_with_joins, factors);
-            }
+    let mut selects = Vec::new();
+    from_set_expr(&query.body, &mut selects);
+    selects
+}
+
+/// The FROM items of `tbl`, the items of its nested joins included.
+fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+    for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+        factors.push(factor);
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            table_factors(table_with_joins, factors);
         }
     }
-    let mut factors = Vec::new();
-    from_set_expr(&query.body, &mut factors);
-    factors
 }
 
 /// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and their columns, planned when first asked for.
+/// nested in it, and the columns of their FROM, planned when first asked for.
 pub(crate) struct BlockScope {
     names: Vec<RelationName>,
-    factors: Vec<TableFactor>,
+    /// The query blocks with only their FROM.
+    froms: Vec<Select>,
     schema: Option<Option<Schema>>,
 }
 
@@ -3627,14 +3625,30 @@ pub(crate) enum NestedBinding {
 
 impl BlockScope {
     pub(crate) fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
-        let factors = block_factors(query);
+        let selects = block_selects(query);
+        let mut factors = Vec::new();
+        for select in &selects {
+            for tbl in &select.from {
+                table_factors(tbl, &mut factors);
+            }
+        }
         let names = factors
             .iter()
             .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
+        let froms = selects
+            .into_iter()
+            .filter(|select| !select.from.is_empty())
+            .map(|select| {
+                let mut from = select.clone();
+                from.projection.clear();
+                from.selection = None;
+                from
+            })
+            .collect();
         Self {
             names,
-            factors: factors.into_iter().cloned().collect(),
+            froms,
             schema: None,
         }
     }
@@ -3644,29 +3658,21 @@ impl BlockScope {
         match_qualifier(parts, self.names.iter()).is_some()
     }
 
-    /// Whether `name` may be a struct column of the relations, which it may be when one of
-    /// them can't be planned on its own.
+    /// Whether `name` may be a struct column of the FROM, which it may be when the FROM
+    /// can't be planned on its own.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        let factors = &self.factors;
+        let froms = &self.froms;
         let schema = self.schema.get_or_insert_with(|| {
-            let mut ctx = ctx.isolated();
             let mut schema = Schema::default();
-            for factor in factors {
-                let (_, mut frame) = ctx.get_table(factor).ok()?;
-                schema.merge((*ctx.get_frame_schema(&mut frame).ok()?).clone());
+            for from in froms {
+                let (_, _, from_schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                schema.merge((*from_schema).clone());
             }
             Some(schema)
         });
-        // A column that two joined relations have is named `name:relation` after the join.
-        let is_struct = |name: &str| {
-            schema
-                .as_ref()
-                .is_none_or(|schema| matches!(schema.get(name), Some(DataType::Struct(_))))
-        };
-        is_struct(name)
-            || name
-                .split_once(':')
-                .is_some_and(|(name, _)| is_struct(name))
+        schema
+            .as_ref()
+            .is_none_or(|schema| matches!(schema.get(name), Some(DataType::Struct(_))))
     }
 }
 
