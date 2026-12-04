@@ -237,6 +237,8 @@ pub enum AExpr {
         function: OpaqueColumnUdf,
         options: FunctionOptions,
         fmt_str: Box<PlSmallStr>,
+        /// Resolved when converting from the DSL, as it can depend on the input dtypes.
+        output_field: FieldRef,
     },
     /// Evaluates the `evaluation` expression on the output of the `expr`.
     ///
@@ -324,6 +326,7 @@ impl AExpr {
                 #[cfg(feature = "dtype-decimal")]
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,
+                IRFunctionExpr::RaiseError => true,
                 #[cfg(feature = "strings")]
                 IRFunctionExpr::StringExpr(f) => match f {
                     #[cfg(feature = "temporal")]
@@ -368,6 +371,10 @@ impl AExpr {
                     },
                     #[cfg(feature = "string_to_integer")]
                     IRStringFunction::ToInteger { strict: true, .. } => true,
+                    #[cfg(feature = "extract_jsonpath")]
+                    IRStringFunction::JsonDecode(_) => {
+                        !matches!(arena.get(input[0].node()), AExpr::Literal(_))
+                    },
                     _ => false,
                 },
                 _ => false,

@@ -1280,8 +1280,8 @@ impl DecimalFmtBuffer {
 mod test {
     use std::sync::LazyLock;
 
+    use bigdecimal::num_bigint::BigInt;
     use bigdecimal::{BigDecimal, RoundingMode};
-    use num_bigint::BigInt;
     use num_traits::Signed;
     use polars_utils::aliases::PlHashSet;
     use rand::prelude::*;

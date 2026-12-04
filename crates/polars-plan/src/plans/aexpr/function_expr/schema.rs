@@ -450,6 +450,7 @@ impl IRFunctionExpr {
                     _ => mapper.map_to_supertype(),
                 }
             },
+            RaiseError => mapper.with_dtype(DataType::Null),
             #[cfg(feature = "fused")]
             Fused(_) => mapper.map_to_supertype(),
             ConcatExpr { .. } => mapper.map_to_supertype(),

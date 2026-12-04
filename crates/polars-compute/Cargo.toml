@@ -31,7 +31,6 @@ zmij = { workspace = true, optional = true }
 
 [dev-dependencies]
 bigdecimal = { workspace = true }
-num-bigint = { workspace = true }
 rand = { workspace = true }
 
 polars-arrow = { workspace = true, features = ["proptest"] }

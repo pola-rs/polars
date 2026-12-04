@@ -206,7 +206,11 @@ pub fn function_expr_to_udf(
             map_as_slice!(misc::index_of)
         },
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => {
+        F::SearchSorted {
+            side,
+            descending,
+            returns_scalar: _,
+        } => {
             map_as_slice!(misc::search_sorted_impl, side, descending)
         },
         #[cfg(feature = "range")]
@@ -405,6 +409,7 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),
         #[cfg(feature = "round_series")]
@@ -491,7 +496,7 @@ pub fn function_expr_to_udf(
         } => unsafe {
             map_as_slice!(
                 polars_plan::plans::plugin::call_plugin,
-                lib.as_ref(),
+                &lib,
                 symbol.as_ref(),
                 kwargs.as_ref()
             )

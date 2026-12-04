@@ -215,7 +215,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 AExpr::Gather {
                     expr,
                     idx,
-                    returns_scalar: *returns_scalar,
+                    returns_scalar: *returns_scalar || is_scalar_ae(idx, ctx.arena),
                     null_on_oob: *null_on_oob,
                 },
                 output_name,
@@ -396,11 +396,8 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             fmt_str,
         } => {
             let input = to_expr_irs(input, ctx)?;
-            let output_name = if input.is_empty() {
-                fmt_str.as_ref().clone()
-            } else {
-                input[0].output_name().clone()
-            };
+            polars_ensure!(!input.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
+            let output_name = input[0].output_name().clone();
 
             let fields = input
                 .iter()
@@ -408,12 +405,12 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .collect::<PolarsResult<Vec<_>>>()?;
 
             let function = function.clone().materialize()?;
-            let out = function.get_field(ctx.schema, &fields)?;
-            let output_dtype = out.dtype();
-
-            assert!(
-                output_dtype.is_known(),
-                "output type of anonymous functions must be set"
+            let mut output_field = function.get_field(ctx.schema, &fields)?;
+            output_field.dtype = output_field.dtype.materialize_unknown(true)?;
+            polars_ensure!(
+                output_field.dtype().is_known(),
+                InvalidOperation: "could not resolve the output dtype '{:?}' of an anonymous function; set `return_dtype` to a known type",
+                output_field.dtype()
             );
 
             (
@@ -422,6 +419,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
+                    output_field: Arc::new(output_field),
                 },
                 output_name,
             )
