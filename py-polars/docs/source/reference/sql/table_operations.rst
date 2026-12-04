@@ -718,8 +718,8 @@ rows (copy-on-write), also on a merge-on-read table. Not supported yet:
 
 - Iceberg v3 tables.
 - Reading a data file that is not Parquet.
-- Reading a data file whose delete files cannot be applied, such as position deletes that
-  cover several data files.
+- Reading a data file whose delete files cannot be applied, such as ORC or Avro delete
+  files.
 
 If another writer commits first:
 
@@ -921,8 +921,8 @@ merged into.
 The data files holding a target row to update or delete are read in full and replaced,
 and the inserted rows are added, in one snapshot (copy-on-write). The source's keys select
 the files that are read. A merge that changes nothing commits nothing. Iceberg v3 tables,
-and files whose delete files cannot be read with them (such as position deletes that cover
-several data files), are not supported yet.
+and files whose delete files cannot be read with them (such as ORC or Avro delete files),
+are not supported yet.
 
 If another writer commits first, ``MERGE`` retries when that writer's rows cannot match
 the source's keys. Otherwise it fails, unless the table's ``write.update.isolation-level``
@@ -1107,7 +1107,7 @@ branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
-position deletes that cover several data files), are not supported yet.
+ORC or Avro delete files), are not supported yet.
 
 If another writer commits first, ``UPDATE`` retries when that writer's rows cannot match the
 condition. Otherwise it fails, unless the table's ``write.update.isolation-level`` is

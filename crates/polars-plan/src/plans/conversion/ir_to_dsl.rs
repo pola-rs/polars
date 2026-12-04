@@ -231,6 +231,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             function,
             options,
             fmt_str,
+            output_field: _,
         } => Expr::AnonymousFunction {
             input: expr_irs_to_exprs(input, expr_arena),
             function,
@@ -845,7 +846,11 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "index_of")]
         IF::IndexOf => F::IndexOf,
         #[cfg(feature = "search_sorted")]
-        IF::SearchSorted { side, descending } => F::SearchSorted { side, descending },
+        IF::SearchSorted {
+            side,
+            descending,
+            returns_scalar: _,
+        } => F::SearchSorted { side, descending },
         #[cfg(feature = "range")]
         IF::Range(f) => {
             use IRRangeFunction as IR;

@@ -63,29 +63,84 @@ impl LoadedPlugin {
     }
 }
 
-static LOADED: LazyLock<RwLock<PlIndexMap<String, Arc<LoadedPlugin>>>> =
+/// The dynamic library of an expression plugin.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PluginLib {
+    /// File path, either absolute or relative to Python's `sys.prefix`.
+    Path(PlSmallStr),
+    /// Dotted name of the Python extension module, e.g. `my_plugin._internal`.
+    Module(PlSmallStr),
+}
+
+impl Display for PluginLib {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{path}"),
+            Self::Module(name) => write!(f, "module:{name}"),
+        }
+    }
+}
+
+static LOADED: LazyLock<RwLock<PlIndexMap<PluginLib, Arc<LoadedPlugin>>>> =
     LazyLock::new(Default::default);
 
-fn get_lib(lib: &str) -> PolarsResult<Arc<LoadedPlugin>> {
+/// Local file paths of plugin modules, by module name.
+static MODULE_PATHS: LazyLock<RwLock<PlIndexMap<PlSmallStr, String>>> =
+    LazyLock::new(Default::default);
+
+/// Records the local file of a plugin module, so it can be loaded without asking Python.
+pub fn register_plugin_module(name: PlSmallStr, path: String) {
+    MODULE_PATHS.write().unwrap().insert(name, path);
+}
+
+/// Returns the local file path to load for the given plugin library.
+pub fn plugin_lib_path(lib: &PluginLib) -> PolarsResult<String> {
+    match lib {
+        PluginLib::Path(path) => {
+            #[cfg(feature = "python")]
+            if !std::path::Path::new(path.as_str()).is_absolute() {
+                // Get python virtual environment path
+                let prefix = Python::attach(|py| {
+                    let sys = py.import("sys").unwrap();
+                    let prefix = sys.getattr("prefix").unwrap();
+                    prefix.to_string()
+                });
+                let full_path = std::path::Path::new(&prefix).join(path.as_str());
+                return Ok(full_path.to_string_lossy().into_owned());
+            }
+            Ok(path.to_string())
+        },
+        PluginLib::Module(name) => {
+            if let Some(path) = MODULE_PATHS.read().unwrap().get(name) {
+                return Ok(path.clone());
+            }
+
+            #[cfg(feature = "python")]
+            {
+                Python::attach(|py| {
+                    py.import("polars.plugins")?
+                        .getattr("_find_module_file")?
+                        .call1((name.as_str(),))?
+                        .extract::<String>()
+                })
+                .map_err(
+                    |e| polars_err!(ComputeError: "could not find plugin module '{}': {}", name, e),
+                )
+            }
+            #[cfg(not(feature = "python"))]
+            polars_bail!(ComputeError: "could not find plugin module '{}': loading plugins by module name requires Python", name)
+        },
+    }
+}
+
+fn get_lib(lib: &PluginLib) -> PolarsResult<Arc<LoadedPlugin>> {
     if let Some(library) = LOADED.read().unwrap().get(lib) {
         return Ok(library.clone());
     }
 
-    #[cfg(feature = "python")]
-    let load_path = if !std::path::Path::new(lib).is_absolute() {
-        // Get python virtual environment path
-        let prefix = Python::attach(|py| {
-            let sys = py.import("sys").unwrap();
-            let prefix = sys.getattr("prefix").unwrap();
-            prefix.to_string()
-        });
-        let full_path = std::path::Path::new(&prefix).join(lib);
-        full_path.to_string_lossy().into_owned()
-    } else {
-        lib.to_string()
-    };
-    #[cfg(not(feature = "python"))]
-    let load_path = lib.to_string();
+    let load_path = plugin_lib_path(lib)?;
 
     let library = unsafe {
         Library::new(&load_path).map_err(|e| {
@@ -115,7 +170,7 @@ fn get_lib(lib: &str) -> PolarsResult<Arc<LoadedPlugin>> {
         expr_fns: Default::default(),
     });
     let mut lib_map = LOADED.write().unwrap();
-    lib_map.insert(lib.to_string(), ret.clone());
+    lib_map.insert(lib.clone(), ret.clone());
     Ok(ret)
 }
 
@@ -133,7 +188,7 @@ fn retrieve_error_msg(lib: &Library) -> String {
 #[doc(hidden)]
 pub unsafe fn call_plugin(
     s: &[Column],
-    lib: &str,
+    lib: &PluginLib,
     symbol: &str,
     kwargs: &[u8],
 ) -> PolarsResult<Column> {
@@ -206,7 +261,7 @@ unsafe fn call_plugin_fn<E>(
 
 pub(super) unsafe fn plugin_field(
     fields: &[Field],
-    lib: &str,
+    lib: &PluginLib,
     symbol: &str,
     kwargs: &[u8],
 ) -> PolarsResult<Field> {

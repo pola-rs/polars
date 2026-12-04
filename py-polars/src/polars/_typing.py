@@ -252,12 +252,16 @@ DefaultFieldValues: TypeAlias = tuple[
 IcebergEqualityDeleteGroup: TypeAlias = tuple[
     Any, dict[int, list[str]] | None, list[tuple[str, int]]
 ]
+# By source: delete file paths, or (data file path, [(delete file path, shared)]).
+IcebergPositionDeleteFiles: TypeAlias = (
+    dict[int, list[str]] | dict[int, tuple[str, list[tuple[str, bool]]]]
+)
 DeletionFiles: TypeAlias = (
-    tuple[Literal["iceberg"], tuple[dict[int, list[str]], dict[int, str]]]
+    tuple[Literal["iceberg"], tuple[IcebergPositionDeleteFiles, dict[int, str]]]
     | tuple[
         Literal["iceberg"],
         tuple[
-            dict[int, list[str]],
+            IcebergPositionDeleteFiles,
             dict[int, str],
             # (groups, {source index: (data sequence number, group indices)})
             tuple[list[IcebergEqualityDeleteGroup], dict[int, tuple[int, list[int]]]]

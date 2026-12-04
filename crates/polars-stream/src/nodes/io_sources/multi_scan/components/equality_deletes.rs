@@ -1,4 +1,5 @@
-//! Iceberg equality deletes, applied as a keep-mask per data file.
+//! Iceberg equality deletes, applied by key in the read of a data file (single pass), or as a
+//! keep-mask from a separate read of its keys (two passes).
 //!
 //! Each group's delete files are read into one map: key -> greatest data sequence number. A
 //! data row is deleted if that number is greater than its data file's.
@@ -7,15 +8,11 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use polars_arrow::bitmap::MutableBitmap;
-use polars_async::executor::AbortOnDropHandle;
-use polars_core::chunked_array::ops::row_encode::{
-    encode_rows_unordered, encode_rows_with_layout, get_row_encoding_layout, rows_dtype,
-};
+use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BinaryOffsetChunked, Column, DataType, PlHashMap};
+use polars_core::prelude::{Column, PlHashSet};
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
 use polars_core::schema::{Schema, SchemaRef};
-use polars_core::series::Series;
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
@@ -25,12 +22,14 @@ use polars_plan::dsl::deletion::{
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnMapping, ExtraColumnsPolicy, MissingColumnsPolicy, ScanSource,
 };
-use polars_row::{RowEncodingLayout, RowEncodingOptions, RowEncodingOutput};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
 
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::{
+    EncodedKeys, EqualityProbeInit, KeyLayout, KeyMap, encode_keys, probe_maps,
+};
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::functions::calc_max_concurrent_scans;
 use crate::nodes::io_sources::multi_scan::pipeline::models::ExtraOperations;
@@ -38,125 +37,6 @@ use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderB
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{BeginReadArgs, FileReaderCallbacks};
 use crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder;
-
-/// Fixed-width keys of at most 128 bits are packed into an integer, others are row-encoded bytes.
-/// Both encode nulls, so null equals null.
-#[derive(Clone)]
-enum KeyLayout {
-    Packed(RowEncodingLayout),
-    Bytes,
-}
-
-impl KeyLayout {
-    fn new(key_schema: &IcebergSchema) -> Self {
-        let dtypes: Vec<DataType> = key_schema
-            .values()
-            .map(|c| c.type_.to_polars_dtype())
-            .collect();
-        let opts = vec![RowEncodingOptions::new_unsorted(); dtypes.len()];
-        let layout = get_row_encoding_layout(&dtypes, &opts, RowEncodingOutput::Optimal);
-        match rows_dtype(&layout) {
-            DataType::UInt32 | DataType::UInt64 => Self::Packed(layout),
-            #[cfg(feature = "dtype-u128")]
-            DataType::UInt128 => Self::Packed(layout),
-            _ => Self::Bytes,
-        }
-    }
-}
-
-enum EncodedKeys {
-    Packed(Vec<u128>),
-    Bytes(BinaryOffsetChunked),
-}
-
-impl EncodedKeys {
-    fn len(&self) -> usize {
-        match self {
-            Self::Packed(keys) => keys.len(),
-            Self::Bytes(keys) => keys.len(),
-        }
-    }
-}
-
-/// Key -> greatest data sequence number of a delete file holding it.
-enum KeyMap {
-    Packed(PlHashMap<u128, i64>),
-    Bytes(PlHashMap<Box<[u8]>, i64>),
-}
-
-impl KeyMap {
-    fn new(layout: &KeyLayout) -> Self {
-        match layout {
-            KeyLayout::Packed(_) => Self::Packed(PlHashMap::default()),
-            KeyLayout::Bytes => Self::Bytes(PlHashMap::default()),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Packed(map) => map.len(),
-            Self::Bytes(map) => map.len(),
-        }
-    }
-
-    /// Keeps the greatest `seq` per key. Returns the bytes of the new keys.
-    fn insert_max(&mut self, encoded: &EncodedKeys, seq: i64) -> usize {
-        match (self, encoded) {
-            (Self::Packed(map), EncodedKeys::Packed(keys)) => {
-                map.reserve(keys.len());
-                let before = map.len();
-                for key in keys {
-                    map.entry(*key)
-                        .and_modify(|max| *max = (*max).max(seq))
-                        .or_insert(seq);
-                }
-                (map.len() - before) * size_of::<u128>()
-            },
-            (Self::Bytes(map), EncodedKeys::Bytes(keys)) => {
-                map.reserve(keys.len());
-                let mut new_bytes = 0;
-                for key in key_iter(keys) {
-                    match map.get_mut(key) {
-                        Some(max) => *max = (*max).max(seq),
-                        None => {
-                            new_bytes += key.len();
-                            map.insert(key.into(), seq);
-                        },
-                    }
-                }
-                new_bytes
-            },
-            _ => unreachable!("keys are encoded with the layout of their map"),
-        }
-    }
-
-    /// Clears the keep bits from `offset` of rows whose key has a greater sequence number.
-    fn probe(
-        &self,
-        keep: &mut MutableBitmap,
-        offset: usize,
-        encoded: &EncodedKeys,
-        data_sequence_number: i64,
-    ) {
-        match (self, encoded) {
-            (Self::Packed(map), EncodedKeys::Packed(keys)) => {
-                for (i, key) in keys.iter().enumerate() {
-                    if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
-                        keep.set(offset + i, false);
-                    }
-                }
-            },
-            (Self::Bytes(map), EncodedKeys::Bytes(keys)) => {
-                for (i, key) in key_iter(keys).enumerate() {
-                    if map.get(key).is_some_and(|seq| *seq > data_sequence_number) {
-                        keep.set(offset + i, false);
-                    }
-                }
-            },
-            _ => unreachable!("keys are encoded with the layout of their map"),
-        }
-    }
-}
 
 pub struct EqualityDeletes {
     deletes: Arc<IcebergDeletionFiles>,
@@ -172,7 +52,15 @@ pub struct EqualityDeletes {
     maps: Vec<tokio::sync::OnceCell<Arc<KeyMap>>>,
     /// Per group, the greatest data sequence number of its delete files.
     max_sequence_numbers: Vec<i64>,
+    /// `Err` holds the reason all files use two passes.
+    single_pass: Result<SinglePassScan, &'static str>,
     verbose: bool,
+}
+
+pub struct SinglePassScan {
+    pub projection_builder: ProjectionBuilder,
+    /// Hidden key columns must not take these names.
+    pub used_names: PlHashSet<PlSmallStr>,
 }
 
 impl EqualityDeletes {
@@ -184,6 +72,7 @@ impl EqualityDeletes {
         cast_columns_policy: CastColumnsPolicy,
         default_values: Option<Arc<IcebergDefaultFieldValues>>,
         table_has_name_mapping: bool,
+        single_pass: Result<SinglePassScan, &'static str>,
         verbose: bool,
     ) -> PolarsResult<Self> {
         let groups = &deletes.equality_groups;
@@ -243,6 +132,7 @@ impl EqualityDeletes {
             layouts,
             maps,
             max_sequence_numbers,
+            single_pass,
             verbose,
         })
     }
@@ -252,6 +142,67 @@ impl EqualityDeletes {
         refs.groups
             .iter()
             .any(|g| self.max_sequence_numbers[*g as usize] > refs.data_sequence_number)
+    }
+
+    /// The groups of `refs` with a delete file newer than the data file.
+    fn applicable_groups(&self, refs: &IcebergEqualityRefs) -> Vec<usize> {
+        refs.groups
+            .iter()
+            .map(|g| *g as usize)
+            .filter(|g| self.max_sequence_numbers[*g] > refs.data_sequence_number)
+            .collect()
+    }
+
+    /// The probe of a single-pass file, or the reason it needs two passes. Starts building the key
+    /// maps. At least one group of `refs` must apply.
+    pub fn probe_init(
+        self: &Arc<Self>,
+        scan_source_idx: usize,
+        refs: &IcebergEqualityRefs,
+        cloud_options: Option<Arc<CloudOptions>>,
+        num_pipelines: usize,
+        task_metrics: Option<&TaskMetricAggregator>,
+    ) -> Result<EqualityProbeInit, &'static str> {
+        let scan = self.single_pass.as_ref().map_err(|reason| *reason)?;
+        let groups = self.applicable_groups(refs);
+        let key_schemas = &self.deletes.equality_groups;
+        // `IcebergDeletionFiles::validate` has already checked the key types.
+        let keys = key_union(groups.iter().map(|g| &key_schemas[*g].key_schema)).unwrap();
+        let (projection_builder, key_names, hidden_columns) = scan
+            .projection_builder
+            .with_key_columns(&keys, &scan.used_names)?;
+
+        let probe_groups = groups
+            .iter()
+            .map(|g| {
+                let columns = key_schemas[*g]
+                    .key_schema
+                    .keys()
+                    .map(|id| keys.get_index_of(id).unwrap())
+                    .collect();
+                (columns, self.layouts[*g].clone())
+            })
+            .collect();
+
+        let this = self.clone();
+        let maps = AbortOnDropHandle::new(executor::spawn(
+            TaskPriority::Low,
+            task_metrics,
+            async move {
+                this.group_maps(&groups, &cloud_options, num_pipelines)
+                    .await
+            },
+        ));
+
+        Ok(EqualityProbeInit {
+            projection_builder,
+            hidden_columns,
+            scan_source_idx,
+            data_sequence_number: refs.data_sequence_number,
+            key_names,
+            groups: probe_groups,
+            maps,
+        })
     }
 
     /// The keep-mask over the data file's physical rows, `None` if no delete applies.
@@ -264,12 +215,7 @@ impl EqualityDeletes {
         num_pipelines: usize,
     ) -> PolarsResult<Option<MutableBitmap>> {
         let data_sequence_number = refs.data_sequence_number;
-        let groups: Vec<usize> = refs
-            .groups
-            .iter()
-            .map(|g| *g as usize)
-            .filter(|g| self.max_sequence_numbers[*g] > data_sequence_number)
-            .collect();
+        let groups = self.applicable_groups(refs);
         if groups.is_empty() {
             return Ok(None);
         }
@@ -309,7 +255,7 @@ impl EqualityDeletes {
                     let encoded = group_columns
                         .iter()
                         .zip(&groups)
-                        .map(|(columns, g)| encode_keys(&df, columns, &self.layouts[*g]))
+                        .map(|(columns, g)| encode_df_keys(&df, columns, &self.layouts[*g]))
                         .collect::<PolarsResult<Vec<_>>>()?;
                     if ready.is_none() {
                         ready = groups
@@ -320,9 +266,9 @@ impl EqualityDeletes {
                     match &ready {
                         Some(maps) => {
                             for (offset, encoded) in held.drain(..) {
-                                probe(&mut keep, offset, maps, &encoded, data_sequence_number);
+                                probe_maps(&mut keep, offset, maps, &encoded, data_sequence_number);
                             }
-                            probe(&mut keep, offset, maps, &encoded, data_sequence_number);
+                            probe_maps(&mut keep, offset, maps, &encoded, data_sequence_number);
                         },
                         None => held.push((offset, encoded)),
                     }
@@ -339,7 +285,7 @@ impl EqualityDeletes {
             read
         )?;
         for (offset, encoded) in held.drain(..) {
-            probe(&mut keep, offset, &maps, &encoded, data_sequence_number);
+            probe_maps(&mut keep, offset, &maps, &encoded, data_sequence_number);
         }
 
         Ok(Some(keep))
@@ -446,7 +392,7 @@ impl EqualityDeletes {
             num_pipelines,
             false,
             |df| {
-                encoded.push(encode_keys(&df, columns, layout)?);
+                encoded.push(encode_df_keys(&df, columns, layout)?);
                 Ok(())
             },
         )
@@ -535,6 +481,7 @@ impl EqualityDeletes {
             disable_morsel_split: false,
             maintain_order,
             last_morsel_pipelines: 1,
+            fetch_strategy: Default::default(),
             callbacks: FileReaderCallbacks {
                 file_schema_tx: None,
                 n_rows_in_file_tx: None,
@@ -564,6 +511,7 @@ impl EqualityDeletes {
                         scan_source_idx,
                         hive_parts: None,
                         external_filter_mask: None,
+                        equality_probe: None,
                         output_schema_after_predicate: None,
                     }
                     .initialize(df.schema())?,
@@ -574,18 +522,6 @@ impl EqualityDeletes {
         }
         reader_handle.await?;
         Ok(())
-    }
-}
-
-fn probe(
-    keep: &mut MutableBitmap,
-    offset: usize,
-    maps: &[Arc<KeyMap>],
-    encoded: &[EncodedKeys],
-    data_sequence_number: i64,
-) {
-    for (map, encoded) in maps.iter().zip(encoded) {
-        map.probe(keep, offset, encoded, data_sequence_number);
     }
 }
 
@@ -626,7 +562,7 @@ fn key_union<'a>(
     Ok(Arc::new(out))
 }
 
-fn encode_keys(
+fn encode_df_keys(
     df: &DataFrame,
     columns: &[PlSmallStr],
     layout: &KeyLayout,
@@ -635,26 +571,5 @@ fn encode_keys(
         .iter()
         .map(|c| df.column(c).cloned())
         .collect::<PolarsResult<_>>()?;
-    Ok(match layout {
-        KeyLayout::Packed(layout) => EncodedKeys::Packed(packed_keys(&encode_rows_with_layout(
-            &columns, layout, false,
-        )?)?),
-        KeyLayout::Bytes => EncodedKeys::Bytes(encode_rows_unordered(&columns)?),
-    })
-}
-
-fn packed_keys(rows: &Series) -> PolarsResult<Vec<u128>> {
-    Ok(match rows.dtype() {
-        DataType::UInt32 => rows.u32()?.into_no_null_iter().map(u128::from).collect(),
-        DataType::UInt64 => rows.u64()?.into_no_null_iter().map(u128::from).collect(),
-        #[cfg(feature = "dtype-u128")]
-        DataType::UInt128 => rows.u128()?.into_no_null_iter().collect(),
-        dtype => polars_bail!(
-            ComputeError: "iceberg equality deletes: packed keys of type {dtype}"
-        ),
-    })
-}
-
-fn key_iter(encoded: &BinaryOffsetChunked) -> impl Iterator<Item = &[u8]> {
-    encoded.downcast_iter().flat_map(|arr| arr.values_iter())
+    encode_keys(&columns, layout)
 }

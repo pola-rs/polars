@@ -5,6 +5,7 @@ use polars_core::prelude::{InitHashMaps, PlIndexMap, PlIndexSet};
 use polars_core::schema::iceberg::{IcebergColumnType, IcebergSchemaRef};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_str::PlSmallStr;
 
 #[cfg(feature = "python")]
 pub use super::python_delta_dv_provider::{
@@ -161,13 +162,27 @@ impl DeletionFilesList {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum IcebergPositionDeletes {
-    PositionDeletes(Buffer<PlRefPath>),
+    PositionDeletes {
+        delete_files: Buffer<IcebergPositionDeleteFile>,
+        /// Raw manifest path, matched exactly against `file_path`, so not a normalized `PlRefPath`.
+        data_file_path: Option<PlSmallStr>,
+    },
     DeletionVector {
         path: PlRefPath,
         /// Offset of the blob in the Puffin file. Without it, the blob is found by its
         /// referenced data file, which must then be unique in the Puffin file.
         content_offset: Option<u64>,
     },
+}
+
+/// A position delete file of a data file.
+#[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct IcebergPositionDeleteFile {
+    pub path: PlRefPath,
+    /// Whether the file may hold deletes of other data files.
+    pub shared: bool,
 }
 
 impl IcebergPositionDeletes {
@@ -177,7 +192,7 @@ impl IcebergPositionDeletes {
 
     pub fn len(&self) -> usize {
         match self {
-            IcebergPositionDeletes::PositionDeletes(x) => x.len(),
+            IcebergPositionDeletes::PositionDeletes { delete_files, .. } => delete_files.len(),
             IcebergPositionDeletes::DeletionVector { .. } => 1,
         }
     }

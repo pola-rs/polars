@@ -5,6 +5,7 @@ pub mod column_selector;
 pub mod default_field_values;
 #[cfg(feature = "parquet")]
 pub mod equality_deletes;
+pub mod equality_keys;
 pub mod errors;
 pub mod forbid_extra_columns;
 pub mod physical_slice;

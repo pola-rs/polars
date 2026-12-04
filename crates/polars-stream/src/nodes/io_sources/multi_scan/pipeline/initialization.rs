@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::execute::StreamingExecutionState;
 use crate::nodes::io_sources::multi_scan::components::bridge::{BridgeRecvPort, BridgeState};
 use crate::nodes::io_sources::multi_scan::components::row_deletions::{
-    DeletionFilesProvider, ExternalFilterMask, RowDeletionsInit,
+    DeletionFilesProvider, ExternalFilterMask, FileDeletesInit, RowDeletionsInit,
 };
 use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::functions::resolve_slice::resolve_to_positive_slice;
@@ -455,17 +455,20 @@ async fn finish_initialize_multi_scan_pipeline(
                 }
                 .await?;
 
-                let row_deletions: Option<RowDeletionsInit> = initialized_row_deletions
-                    .get(&scan_source_idx)
-                    .map(|x| RowDeletionsInit::Initialized(x.clone()))
-                    .or_else(|| {
-                        deletion_files_provider.spawn_row_deletions_init(
-                            scan_source_idx,
-                            cloud_options,
-                            num_pipelines,
-                            verbose,
-                        )
-                    });
+                let FileDeletesInit {
+                    mask: row_deletions,
+                    equality_probe,
+                } = match initialized_row_deletions.get(&scan_source_idx) {
+                    Some(mask) => {
+                        FileDeletesInit::mask(RowDeletionsInit::Initialized(mask.clone()))
+                    },
+                    None => deletion_files_provider.spawn_row_deletions_init(
+                        scan_source_idx,
+                        cloud_options,
+                        num_pipelines,
+                        verbose,
+                    ),
+                };
 
                 Ok(InitializedReaderState {
                     scan_source_idx,
@@ -473,6 +476,7 @@ async fn finish_initialize_multi_scan_pipeline(
                     reader,
                     n_rows_in_file,
                     row_deletions,
+                    equality_probe,
                 })
             }))
         });

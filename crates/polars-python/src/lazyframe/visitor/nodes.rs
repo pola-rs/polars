@@ -209,11 +209,18 @@ impl PyFileOptions {
                     .filter_map(|(k, d)| d.position.as_ref().map(|p| (k, p)))
                 {
                     match v {
-                        IcebergPositionDeletes::PositionDeletes(paths) => {
+                        IcebergPositionDeletes::PositionDeletes { delete_files, .. } => {
+                            // The output has no data file path to filter shared files by.
+                            if delete_files.iter().any(|f| f.shared) {
+                                return Err(PyNotImplementedError::new_err(
+                                    "iceberg position delete files of several data files",
+                                ));
+                            }
+
                             let py_paths = PyList::empty(py);
 
-                            for p in paths.iter() {
-                                py_paths.append(p.as_str())?;
+                            for f in delete_files.iter() {
+                                py_paths.append(f.path.as_str())?;
                             }
 
                             position_deletes.set_item(*k, py_paths)?;

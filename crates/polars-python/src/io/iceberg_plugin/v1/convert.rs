@@ -22,7 +22,7 @@ use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
 use polars_plan::dsl::StatisticsBounds;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
-    IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeletes,
+    IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeleteFile, IcebergPositionDeletes,
 };
 use polars_utils::aliases::{PlHashMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
@@ -190,7 +190,10 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
                     polars_bail!(ComputeError: "iceberg plugin deletes: null kind or path")
                 };
                 match kind {
-                    "position" => position.push(PlRefPath::new(path)),
+                    "position" => position.push(IcebergPositionDeleteFile {
+                        path: PlRefPath::new(path),
+                        shared: false,
+                    }),
                     "deletion_vector" => {
                         dv = Some(IcebergPositionDeletes::DeletionVector {
                             path: PlRefPath::new(path),
@@ -202,8 +205,11 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
                     },
                 }
             }
-            let value = dv
-                .unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes(Buffer::from(position)));
+            // The plugin passes no data file path.
+            let value = dv.unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes {
+                delete_files: Buffer::from(position),
+                data_file_path: None,
+            });
             deletes.insert(
                 i,
                 IcebergFileDeletes {

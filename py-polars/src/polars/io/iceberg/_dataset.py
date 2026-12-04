@@ -729,7 +729,9 @@ class IcebergScanResolver:
             and (filter_columns is not None or best_effort_statistics_columns)
             else None
         )
-        position_delete_files: dict[int, list[str]] = {}
+        position_delete_files: dict[int, list[tuple[str, bool]]] = {}
+        # By source: (data file path, [(delete file path, shared)]).
+        position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]] = {}
         deletion_vectors: dict[int, str] = {}
         # Per group: delete file -> data sequence number, and the key fields.
         groups: list[Any] = []
@@ -879,29 +881,24 @@ class IcebergScanResolver:
 
                         match deletion_file.file_format:
                             case FileFormat.PARQUET:
-                                # The native reader reads position delete files of
-                                # one data file only. This also keeps the deleted row
-                                # count exact: the rows of a delete file scoped to a
-                                # partition may belong to data files that are no
-                                # longer live.
                                 referenced = _referenced_data_file(deletion_file)
 
-                                if referenced is None:
-                                    fallback_reason = (
-                                        "position delete file not limited to one "
-                                        f"data file: {deletion_file.file_path}"
-                                    )
-                                    break
-
-                                if referenced != file_info.file.file_path:
-                                    # PyIceberg associates a delete file without
-                                    # `file_path` bounds with every data file of its
-                                    # partition.
+                                if (
+                                    referenced is not None
+                                    and referenced != file_info.file.file_path
+                                ):
+                                    # Limited to another data file.
                                     continue
 
+                                # Shared: the reader keeps this data file's rows.
+                                shared = referenced is None
+
                                 position_delete_files[i].append(
-                                    _normalize_windows_iceberg_file_uri(
-                                        deletion_file.file_path
+                                    (
+                                        _normalize_windows_iceberg_file_uri(
+                                            deletion_file.file_path
+                                        ),
+                                        shared,
                                     )
                                 )
 
@@ -982,6 +979,13 @@ class IcebergScanResolver:
                     else:
                         total_deleted_rows += position_delete_num_rows
                         total_position_delete_files += len(position_delete_files[i])
+                        # A shared file's record count includes other data files.
+                        if any(shared for _, shared in position_delete_files[i]):
+                            record_counts_known = False
+                        position_deletes[i] = (
+                            file_info.file.file_path,
+                            position_delete_files[i],
+                        )
 
                 if fallback_reason:
                     break
@@ -1112,7 +1116,7 @@ class IcebergScanResolver:
                         len(sources),
                     ),
                 ),
-                position_delete_files=position_delete_files,
+                position_deletes=position_deletes,
                 deletion_vectors=deletion_vectors,
                 equality_deletes=equality_deletes,
                 min_max_statistics=min_max_statistics,
@@ -1202,7 +1206,7 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     default_values: tuple[
         dict[int, pl.Series | str], dict[int, pl.Series], dict[int, pl.Series]
     ]
-    position_delete_files: dict[int, list[str]]
+    position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]]
     deletion_vectors: dict[int, str]
     # See `polars._typing.DeletionFiles`.
     equality_deletes: Any
@@ -1239,7 +1243,7 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
             _deletion_files=(
                 "iceberg",
                 (
-                    self.position_delete_files,
+                    self.position_deletes,
                     self.deletion_vectors,
                     self.equality_deletes,
                 ),
