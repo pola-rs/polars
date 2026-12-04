@@ -872,10 +872,6 @@ fn map_av(av: AnyValue<'_>) -> AnyValue<'_> {
     }
 }
 
-/// Reject null entries or keys under live rows.
-///
-/// Entries that no live row owns are unconstrained, so only the offset window of each run
-/// of valid rows is checked. Callers must validate the dtype and child payloads separately.
 /// The nulls of `s` and of the fields of a struct `s`, to any depth.
 fn nested_null_count(s: &Series) -> usize {
     match s.struct_() {
@@ -890,6 +886,10 @@ fn nested_null_count(s: &Series) -> usize {
     }
 }
 
+/// Reject null entries or keys under live rows.
+///
+/// Entries that no live row owns are unconstrained, so only the offset window of each run
+/// of valid rows is checked. Callers must validate the dtype and child payloads separately.
 pub(crate) fn ensure_live_entries_non_null(storage: &ListChunked) -> PolarsResult<()> {
     for arr in storage.downcast_iter() {
         let entries = arr.values();
