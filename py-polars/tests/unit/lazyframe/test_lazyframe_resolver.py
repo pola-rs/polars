@@ -732,7 +732,8 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
     with pytest.raises(ComputeError, match="stop before executing"):
         r.lazy().sink_parquet(path)
     assert not path.exists()
-    # A lazy `collect_batches` plans when it starts, on the thread that starts it.
+    # A lazy `collect_batches` plans when it starts; the resolvers are told on the
+    # thread of the first poll.
     r = AfterResolveResolver(pl.LazyFrame({"a": [1]}))
     r.calls = []
     batches = r.lazy().collect_batches(lazy=True)
@@ -795,8 +796,10 @@ def test_collect_batches_arrow_c_stream_warns_before_executing() -> None:
         warnings.simplefilter("always")
         reader = pa.RecordBatchReader.from_stream(_warning_query(r).collect_batches())
         assert reader.read_all().column("a").to_pylist() == [1]
-    assert [str(w.message) for w in caught] == ["planning warning"]
-    assert r.events == ["warn:True", "execute"]
+    # Layers above also notify when `__arrow_c_stream__` fetches the schema.
+    assert {str(w.message) for w in caught} == {"planning warning"}
+    assert set(r.events[:-1]) == {"warn:True"}
+    assert r.events[-1] == "execute"
 
 
 @pytest.mark.usefixtures("no_unclosed_event_loops")
