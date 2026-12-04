@@ -1095,6 +1095,42 @@ def test_lazyframe_resolver_resolved_before_join_order() -> None:
     ]
 
 
+class CappedSourceResolver(LazyFrameResolver, _ResolveBeforeJoinOrder):  # noqa: D101
+    def schema(self) -> SchemaDict:
+        return {"k": pl.Int64}
+
+    def resolve_lazyframe(  # type: ignore[override]
+        self,
+        *,
+        filters: list[FilterExpr],
+        **_: Any,
+    ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
+        def source(
+            with_columns: list[str] | None,
+            predicate: pl.Expr | None,
+            n_rows: int | None,
+            batch_size: int | None,
+        ) -> Iterator[pl.DataFrame]:
+            df = pl.DataFrame({"k": range(10)})
+            yield df if n_rows is None else df.head(n_rows)
+
+        lf = pl.io.plugins.register_io_source(source, schema={"k": pl.Int64}).head(2)
+        return lf, ResolvedLazyFrameProps(applied_filters=set(range(len(filters))))
+
+
+@pytest.mark.parametrize("join_order", [True, False])
+def test_lazyframe_resolver_slice_retry_keeps_smaller_limit(join_order: bool) -> None:
+    lf = (
+        CappedSourceResolver()
+        .lazy()
+        .filter(pl.col("k") >= 0)
+        .head(10)
+        .join(pl.LazyFrame({"k": range(10)}), on="k")
+    )
+    out = lf.collect(optimizations=pl.QueryOptFlags(join_order=join_order))
+    assert out.height == 2
+
+
 class RecursiveJoinResolver(RecursiveQueryResolver, _ResolveBeforeJoinOrder):  # noqa: D101
     pass
 
