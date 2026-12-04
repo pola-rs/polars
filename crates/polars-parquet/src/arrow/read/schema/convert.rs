@@ -582,7 +582,34 @@ fn to_map(
         .enumerate()
         .map(|(i, f)| {
             let arrow_hint = kv_arrow_hints.get(i);
-            let field = to_field(f, options, arrow_hint)?;
+            let info = f.get_field_info();
+            // Writers name the key and value anything, so a map's children take the key's and
+            // the value's options by position (a field ID still wins), never by name: the value
+            // may be named `key`.
+            let entered = match options.map_key.as_deref() {
+                Some(map_key) => info
+                    .id
+                    .and_then(|id| options.nested_by_id.get(&id))
+                    .map(|options| &**options)
+                    .or(if i == 0 {
+                        Some(map_key)
+                    } else {
+                        options.default.as_deref()
+                    }),
+                None => None,
+            };
+            let field = match entered {
+                Some(entered) => to_field_entered(f, entered, arrow_hint)?,
+                None => to_field(f, options, arrow_hint)?,
+            };
+            // The requested key unit drives INT96 inference; the decoder rejects a key that
+            // loses precision in it.
+            let field = field.map(|mut field| {
+                if i == 0 && options.map_key.is_some() {
+                    flag_map_key_exact(&mut field);
+                }
+                field
+            });
             Ok(field.map(|field| match arrow_hint {
                 Some(arrow_hint) => Field {
                     name: arrow_hint.name.clone(),
@@ -673,8 +700,41 @@ fn to_field(
     arrow_hint: Option<&Field>,
 ) -> PolarsResult<Option<Field>> {
     let field_info = type_.get_field_info();
+    let options = options.enter_nested(field_info.name.as_str(), field_info.id);
+    to_field_entered(type_, options, arrow_hint)
+}
 
-    let options = options.enter_nested(field_info.name.as_str());
+/// [`to_field`] with the options of the field itself already chosen.
+/// Marks every timestamp inside a map key (the key itself, or nested in a struct, list, array or
+/// map key) with [`MAP_KEY_EXACT`](super::MAP_KEY_EXACT).
+fn flag_map_key_exact(field: &mut Field) {
+    match &mut field.dtype {
+        ArrowDataType::Timestamp(..) => {
+            let mut metadata = field
+                .metadata
+                .take()
+                .map_or_else(Metadata::default, |m| (*m).clone());
+            metadata.insert(
+                PlSmallStr::from_static(super::MAP_KEY_EXACT),
+                PlSmallStr::EMPTY,
+            );
+            field.metadata = Some(Arc::new(metadata));
+        },
+        ArrowDataType::Struct(fields) => fields.iter_mut().for_each(flag_map_key_exact),
+        ArrowDataType::List(f)
+        | ArrowDataType::LargeList(f)
+        | ArrowDataType::FixedSizeList(f, _)
+        | ArrowDataType::Map(f, _) => flag_map_key_exact(f),
+        _ => {},
+    }
+}
+
+fn to_field_entered(
+    type_: &ParquetType,
+    options: &SchemaInferenceOptions,
+    arrow_hint: Option<&Field>,
+) -> PolarsResult<Option<Field>> {
+    let field_info = type_.get_field_info();
 
     let metadata: Option<Arc<Metadata>> = field_info.id.map(|x: i32| {
         Arc::new(

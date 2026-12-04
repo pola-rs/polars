@@ -612,6 +612,7 @@ fn delete_reader_builder(
     io_metrics: Option<Arc<IOMetrics>>,
 ) -> ParquetReaderBuilder {
     let mut reader_builder = ParquetReaderBuilder {
+        column_mapping: None,
         bytes_per_source: None,
         first_metadata: None,
         field_selection: None,

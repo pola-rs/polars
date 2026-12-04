@@ -988,6 +988,10 @@ fn lower_ir_inner(
                         Arc::new(
                             crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder {
                                 options: Arc::new(options.clone()),
+                                column_mapping: unified_scan_args
+                                    .column_mapping
+                                    .clone()
+                                    .map(Arc::new),
                                 field_selection: unified_scan_args
                                     .field_selection
                                     .clone()

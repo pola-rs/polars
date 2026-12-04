@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::datatypes::ArrowSchema;
 use polars_core::prelude::{InitHashMaps, PlHashMap, PlHashSet};
 use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::{
@@ -33,6 +34,9 @@ pub enum ProjectionBuilder {
         projected_schema: SchemaRef,
         /// `(physical_id, iceberg_column)`
         projected_iceberg_schema: IcebergSchemaRef,
+        /// All the table's columns, which the file's fields are mapped against: a field of a
+        /// column that is not projected is still the table's, not an extra one.
+        full_iceberg_schema: IcebergSchemaRef,
         /// Whether the table has a name mapping, for data files without field IDs. This cannot
         /// be derived from the mapped names in `projected_iceberg_schema`: the mapping may name
         /// none of the projected columns (e.g. only fields dropped from the schema).
@@ -59,6 +63,43 @@ impl ProjectionBuilder {
         }
     }
 
+    /// The IDs of the fields of a file with `file_arrow_schema`, if this reads a table with a
+    /// column mapping. They are mapped against all the table's columns, not just the projected
+    /// ones: a field of a column that is not projected is not an extra field.
+    pub fn file_iceberg_schema(
+        &self,
+        file_arrow_schema: &ArrowSchema,
+    ) -> PolarsResult<Option<IcebergSchema>> {
+        let ProjectionBuilder::Iceberg {
+            full_iceberg_schema,
+            table_has_name_mapping,
+            force_name_mapping,
+            strict_ids,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(if *strict_ids {
+            IcebergSchema::from_arrow_schema_with_strict_ids(
+                file_arrow_schema,
+                full_iceberg_schema,
+            )?
+        } else if *force_name_mapping {
+            IcebergSchema::from_arrow_schema_with_physical_names(
+                file_arrow_schema,
+                full_iceberg_schema,
+            )?
+        } else {
+            IcebergSchema::from_arrow_schema_with_name_mapping(
+                file_arrow_schema,
+                full_iceberg_schema,
+                *table_has_name_mapping,
+            )?
+        }))
+    }
+
     /// `field_selection`: the struct fields read of the columns not read whole (see
     /// [`ScanFieldSelection`]), keyed by output name; `projected_schema` has their pruned dtypes.
     pub fn new(
@@ -78,6 +119,7 @@ impl ProjectionBuilder {
             None => return ProjectionBuilder::Plain(projected_schema),
         };
         let iceberg_schema = schema;
+        let full_iceberg_schema = schema.clone();
         // Note: `projected_schema` is derived from `iceberg_schema` during IR resolution.
         // Many of the assertions below are based on this invariant.
         assert!(projected_schema.len() <= iceberg_schema.len());
@@ -126,6 +168,7 @@ impl ProjectionBuilder {
         Self::Iceberg {
             projected_schema,
             projected_iceberg_schema,
+            full_iceberg_schema,
             table_has_name_mapping: has_name_mapping,
             force_name_mapping,
             strict_ids,
@@ -215,6 +258,7 @@ impl ProjectionBuilder {
             Self::Iceberg {
                 projected_schema,
                 projected_iceberg_schema,
+                full_iceberg_schema: _,
                 table_has_name_mapping: _,
                 force_name_mapping: _,
                 strict_ids: _,
@@ -377,6 +421,7 @@ impl ProjectionBuilder {
         let Self::Iceberg {
             projected_schema,
             projected_iceberg_schema,
+            full_iceberg_schema,
             table_has_name_mapping,
             force_name_mapping,
             strict_ids,
@@ -389,6 +434,9 @@ impl ProjectionBuilder {
 
         let mut schema = projected_schema.as_ref().clone();
         let mut iceberg_schema = projected_iceberg_schema.as_ref().clone();
+        // A file's fields map against all table columns, so a key the table no longer has
+        // is added there too, to get its ID from a data file without field IDs.
+        let mut full_schema = full_iceberg_schema.as_ref().clone();
         let mut hidden = Schema::default();
         let mut key_names = Vec::with_capacity(keys.len());
 
@@ -411,20 +459,20 @@ impl ProjectionBuilder {
             let dtype = key.type_.to_polars_dtype();
             schema.insert(name.clone(), dtype.clone());
             hidden.insert(name.clone(), dtype);
-            iceberg_schema.insert(
-                *id,
-                IcebergColumn {
-                    name: name.clone(),
-                    ..key.clone()
-                },
-            );
+            let hidden_column = IcebergColumn {
+                name: name.clone(),
+                ..key.clone()
+            };
+            if !full_schema.contains_key(id) {
+                full_schema.insert(*id, hidden_column.clone());
+            }
+            iceberg_schema.insert(*id, hidden_column);
             key_names.push(name);
         }
 
         if *table_has_name_mapping {
-            for id in keys.keys() {
-                let key = &iceberg_schema[id];
-                if iceberg_schema.iter().any(|(other_id, column)| {
+            for (id, key) in keys.iter() {
+                if full_schema.iter().any(|(other_id, column)| {
                     other_id != id
                         && column
                             .mapped_names
@@ -447,6 +495,7 @@ impl ProjectionBuilder {
             Self::Iceberg {
                 projected_schema: Arc::new(schema),
                 projected_iceberg_schema: Arc::new(iceberg_schema),
+                full_iceberg_schema: Arc::new(full_schema),
                 table_has_name_mapping: *table_has_name_mapping,
                 force_name_mapping: *force_name_mapping,
                 strict_ids: *strict_ids,
@@ -624,6 +673,37 @@ mod tests {
         let b = Series::new("phys_a".into(), [3i64, 4]).into_column();
         let (source, out) = apply(&p, 1, b);
         assert_eq!((source.as_str(), out.name().as_str()), ("phys_a", "b"));
+    }
+
+    #[test]
+    fn delta_name_mode_maps_unprojected_file_fields_to_table_columns() {
+        use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::ForbidExtraColumns;
+
+        let table = two_columns();
+        let file = arrow_schema(vec![
+            field("phys_a", ADT::Int32, 1),
+            field("phys_b", ADT::Int64, 2),
+        ]);
+        let mapping = ColumnMapping::Delta {
+            schema: table.clone(),
+            by_name: true,
+        };
+        let forbid_extra = ForbidExtraColumns::Iceberg(table.clone());
+        for projected in [&["a"][..], &["b"], &["a", "b"]] {
+            let projected_schema: SchemaRef = Arc::new(
+                table
+                    .values()
+                    .filter(|c| projected.contains(&c.name.as_str()))
+                    .map(|c| Field::new(c.name.clone(), c.type_.to_polars_dtype()))
+                    .collect(),
+            );
+            let builder = ProjectionBuilder::new(projected_schema, Some(&mapping), None, None);
+            let file_schema = builder.file_iceberg_schema(&file).unwrap().unwrap();
+            // The default extra column policy checks the footer against the whole table.
+            forbid_extra
+                .check_file_schema(&Schema::default(), Some(&file_schema), "f.parquet")
+                .unwrap_or_else(|e| panic!("projection {projected:?}: {e}"));
+        }
     }
 
     #[test]

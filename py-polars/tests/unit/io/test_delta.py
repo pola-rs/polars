@@ -23,6 +23,7 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._scan_resolver import (
     DeltaScanResolver,
+    _paths_match,
     _source_sizes,
     _table_root,
 )
@@ -1750,6 +1751,8 @@ def test_delta_table_root_normalisation() -> None:
     assert _table_root("file:///C:/Users/t") == "C:/Users/t/"
     assert _table_root("s3://bucket/t/") == "s3://bucket/t/"
     assert _table_root("lakefs://repo/main/t") == "s3://repo/main/t/"
+    assert _table_root("file:///t/sp%20ace%23/%25") == "/t/sp ace#/%/"
+    assert _table_root("s3://bucket/sp%20ace") == "s3://bucket/sp%20ace/"
 
 
 def test_delta_source_sizes_lookup() -> None:
@@ -2348,3 +2351,271 @@ def test_scan_delta_pyarrow_builds_one_dataset_per_version(
     # A newer version builds another one.
     write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
     assert sorted(pl.scan_delta(tmp_path, use_pyarrow=True).collect()["a"]) == [1, 2]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_no_unstable_warning(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    plmonkeypatch.setenv("POLARS_WARN_UNSTABLE", "1")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pl.exceptions.UnstableWarning)
+        assert pl.scan_delta(tmp_path, use_pyarrow=True).collect_schema() == {
+            "a": pl.Int64
+        }
+
+
+def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
+    original = DeltaTable.to_pyarrow_dataset
+    advanced: list[int] = []
+
+    def advancing_to_pyarrow_dataset(table: DeltaTable, **k: Any) -> Any:
+        # The supplied table advances to version 1 as the first dataset is built.
+        if not advanced:
+            advanced.append(1)
+            table.update_incremental()
+        return original(table, **k)
+
+    monkeypatch.setattr(DeltaTable, "to_pyarrow_dataset", advancing_to_pyarrow_dataset)
+    lf = pl.scan_delta(dt, use_pyarrow=True)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    # Back at version 0, the held scan must not return the version 1 dataset.
+    dt.load_as_version(0)
+    assert lf.collect()["a"].to_list() == [1]
+
+
+def test_scan_delta_pyarrow_concurrent_collections_keep_their_own_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt, use_pyarrow=True)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    original = DeltaScanResolver._pyarrow_scan
+    paused = threading.Event()
+    resume = threading.Event()
+    armed = [True]
+
+    def pausing_pyarrow_scan(self: Any, table: Any) -> Any:
+        result = original(self, table)
+        if armed:
+            armed.clear()
+            paused.set()
+            assert resume.wait(timeout=60)
+        return result
+
+    monkeypatch.setattr(DeltaScanResolver, "_pyarrow_scan", pausing_pyarrow_scan)
+    first: list[pl.DataFrame] = []
+    thread = threading.Thread(target=lambda: first.append(lf.collect()), daemon=True)
+    thread.start()
+    assert paused.wait(timeout=60)
+
+    # Collection A has its (version 0) dataset; the table advances before it returns.
+    write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
+    dt.update_incremental()
+    assert sorted(lf.collect()["a"]) == [1, 2]
+    resume.set()
+    thread.join(timeout=60)
+    assert not thread.is_alive()
+
+    assert sorted(lf.collect()["a"]) == [1, 2]
+
+
+def test_scan_delta_exact_count_not_taken_from_a_newer_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt)
+
+    original = DeltaTable.file_uris
+    paused = threading.Event()
+    resume = threading.Event()
+    armed = [True]
+
+    def pausing_file_uris(self: Any, *a: Any, **k: Any) -> Any:
+        result = original(self, *a, **k)
+        if armed:
+            armed.clear()
+            paused.set()
+            assert resume.wait(timeout=60)
+        return result
+
+    monkeypatch.setattr(DeltaTable, "file_uris", pausing_file_uris)
+    first: list[int] = []
+    thread = threading.Thread(
+        target=lambda: first.append(lf.select(pl.len()).collect().item()), daemon=True
+    )
+    thread.start()
+    assert paused.wait(timeout=60)
+
+    # The file list is that of version 0; the table advances before the add actions
+    # are read.
+    write_deltalake(tmp_path, pa.table({"a": [1, 2]}), mode="overwrite")
+    dt.update_incremental()
+    resume.set()
+    thread.join(timeout=60)
+    assert not thread.is_alive()
+    assert first == [1]
+
+    dt.load_as_version(0)
+    assert lf.select(pl.len()).collect().item() == 1
+
+
+def test_scan_delta_plan_not_cached_under_an_older_version_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    original = DeltaTable.metadata
+    armed = [True]
+
+    def advancing_metadata(self: Any) -> Any:
+        # The table advances after the version was read, before the file list.
+        if armed:
+            armed.clear()
+            write_deltalake(tmp_path, pa.table({"a": [1, 2]}), mode="overwrite")
+            self.update_incremental()
+        return original(self)
+
+    monkeypatch.setattr(DeltaTable, "metadata", advancing_metadata)
+    lf.select(pl.len()).collect()
+
+    dt.load_as_version(0)
+    assert lf.select(pl.len()).collect().item() == 1
+    assert lf.collect()["a"].to_list() == [1]
+
+
+def test_delta_paths_match_is_not_a_bare_suffix() -> None:
+    def match(paths: list[str], add: list[str]) -> bool:
+        return _paths_match(paths, pl.DataFrame({"path": add}), "/t/")
+
+    assert match(["/t/p=a b/x.parquet"], ["p=a%20b/x.parquet"])
+    assert match(["s3://b/x.parquet"], ["s3://b/x.parquet"])
+    assert not match(["/t/ab.parquet"], ["b.parquet"])
+    # A file in a nested directory is not the file of the same name in the root.
+    assert match(["/t/part.parquet"], ["part.parquet"])
+    assert not match(["/t/archive/part.parquet"], ["part.parquet"])
+    assert not match(["/t/a/b/part.parquet"], ["b/part.parquet"])
+    assert match(["/t/a/b/part.parquet"], ["a/b/part.parquet"])
+    assert not match(["/t/b.parquet"], [])
+
+
+def test_scan_delta_pyarrow_float16_predicates_match_eager(
+    delta_table_path: Path,
+) -> None:
+    # PyArrow has no Float16 kernels for these, so they must stay in the engine.
+    schema = pa.schema([("age", pa.float16()), ("name", pa.string())])
+    lf = pl.scan_delta(
+        delta_table_path, use_pyarrow=True, pyarrow_options={"schema": schema}
+    )
+    eager = lf.collect()
+    assert eager.schema["age"] == pl.Float16
+    age = pl.col("age")
+    for predicate in [
+        age.is_in([1.0, 25.0, 30.0]),
+        ~age.is_in([1.0, 25.0, 30.0]),
+        age < 30.0,
+        age.is_between(20.0, 40.0),
+        age.is_nan(),
+    ]:
+        assert_frame_equal(lf.filter(predicate).collect(), eager.filter(predicate))
+
+
+def test_delta_paths_match_cloud_paths_from_unescaped_log() -> None:
+    import threading
+
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    s3 = CountingS3()
+    threading.Thread(target=s3.server.serve_forever, daemon=True).start()
+    s3.client.create_bucket(Bucket="bucket")
+    try:
+        storage_options = {
+            "AWS_ACCESS_KEY_ID": s3.storage_options["aws_access_key_id"],
+            "AWS_SECRET_ACCESS_KEY": s3.storage_options["aws_secret_access_key"],
+            "AWS_REGION": s3.storage_options["aws_region"],
+            "AWS_ENDPOINT_URL": s3.endpoint,
+            "AWS_ALLOW_HTTP": "true",
+            "AWS_S3_ALLOW_UNSAFE_RENAME": "true",
+        }
+        pl.DataFrame({"p": ["a b"], "x": [1]}).write_delta(
+            "s3://bucket/unescaped",
+            storage_options=storage_options,
+            delta_write_options={"partition_by": "p"},
+        )
+        table = DeltaTable("s3://bucket/unescaped", storage_options=storage_options)
+        uris = table.file_uris()
+        root = _table_root(table.table_uri)
+        written = pl.DataFrame(table.get_add_actions())
+        assert "p=a%20b/" in uris[0]
+        assert _paths_match(uris, written, root)
+
+        # A log not written by delta-rs keeps the space in the directory name
+        # unescaped, and escapes it once in the path.
+        spark_style = written.with_columns(
+            pl.col("path").str.replace("%2520", "%20", literal=True)
+        )
+        assert spark_style["path"][0] != written["path"][0]
+        assert _paths_match(uris, spark_style, root)
+        assert not _paths_match(uris, spark_style)
+    finally:
+        s3.server.shutdown()
+
+
+def test_scan_delta_credential_provider_may_open_its_own_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from unittest.mock import Mock
+
+    from polars.io.delta import _scan_resolver
+
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    builder = Mock()
+    builder.build_credential_provider.return_value = object()
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=builder,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    calls: list[int] = []
+
+    def provider_that_needs_the_table(_: Any) -> dict[str, str]:
+        # Like a provider that collects a clone of the scan to learn its schema.
+        if not calls:
+            calls.append(1)
+            resolver.table()
+        return {}
+
+    monkeypatch.setattr(
+        _scan_resolver,
+        "_get_credentials_from_provider_expiry_aware",
+        provider_that_needs_the_table,
+    )
+    thread = threading.Thread(target=resolver.table, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert resolver.schema() == {"a": pl.Int64}

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ethnum::I256;
 use polars_arrow::array::{
     Array, BinaryViewArray, FixedSizeBinaryArray, PrimitiveArray, StructArray,
@@ -143,8 +145,13 @@ pub fn page_iter_to_array(
         .collect_boxed(filter)?,
         (PhysicalType::Int64 | PhysicalType::Int96, Timestamp(time_unit, _)) => {
             let time_unit = *time_unit;
+            let exact = field
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.contains_key(crate::arrow::read::schema::MAP_KEY_EXACT));
             return timestamp(
                 &field.name,
+                exact,
                 pages,
                 physical_type,
                 logical_type,
@@ -689,9 +696,80 @@ pub fn int96_to_i64_s(value: [u32; 3]) -> i64 {
     day_seconds + seconds
 }
 
+/// Whether the INT96 `value` in units of `divisor` nanoseconds is outside `i64`, where the
+/// unchecked conversions above wrap.
+fn int96_overflows_unit(value: [u32; 3], divisor: i64) -> bool {
+    const JULIAN_DAY_OF_EPOCH: i128 = 2_440_588;
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+
+    let nanos_of_day = (((value[1] as i64) << 32) + value[0] as i64) as i128;
+    let total = (value[2] as i128 - JULIAN_DAY_OF_EPOCH) * NANOS_PER_DAY + nanos_of_day;
+    i64::try_from(total / divisor as i128).is_err()
+}
+
+/// Decodes INT96 to a unit coarser than nanoseconds. `exact` (a map key, whose distinct keys
+/// truncation could merge) rejects a value with a remainder in the unit; otherwise it truncates.
+/// The two modes are separate instantiations, so the truncating one has no extra work.
+#[expect(clippy::too_many_arguments)]
+fn int96_coarse<F: Copy + Fn([u32; 3]) -> i64>(
+    exact: bool,
+    field_name: &str,
+    pages: BasicDecompressor,
+    dtype: ArrowDataType,
+    filter: Option<Filter>,
+    nested: Option<Vec<InitNested>>,
+    time_unit: TimeUnit,
+    divisor: i64,
+    convert: F,
+) -> ParquetResult<(Option<NestedState>, Vec<Box<dyn Array>>, Bitmap)> {
+    if !exact {
+        return PageDecoder::new(
+            field_name,
+            pages,
+            dtype,
+            primitive::FloatDecoder::closure(convert),
+            nested,
+        )?
+        .collect_boxed(filter);
+    }
+    let lossy = AtomicBool::new(false);
+    let overflowed = AtomicBool::new(false);
+    let out = PageDecoder::new(
+        field_name,
+        pages,
+        dtype,
+        primitive::FloatDecoder::closure(|x: [u32; 3]| {
+            let ns = ((x[1] as i64) << 32) + x[0] as i64;
+            if ns % divisor != 0 {
+                lossy.store(true, Ordering::Relaxed);
+            }
+            if int96_overflows_unit(x, divisor) {
+                overflowed.store(true, Ordering::Relaxed);
+            }
+            convert(x)
+        }),
+        nested,
+    )?
+    .collect_boxed(filter)?;
+    if overflowed.load(Ordering::Relaxed) {
+        return Err(ParquetError::not_supported(format!(
+            "INT96 map key column '{field_name}' has a timestamp that the requested \
+             {time_unit:?} unit cannot hold"
+        )));
+    }
+    if lossy.load(Ordering::Relaxed) {
+        return Err(ParquetError::not_supported(format!(
+            "INT96 map key column '{field_name}' has sub-{time_unit:?} precision that the \
+             requested unit cannot hold (the file's INT96 timestamps are in nanoseconds)"
+        )));
+    }
+    Ok(out)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn timestamp(
     field_name: &str,
+    exact: bool,
     pages: BasicDecompressor,
     physical_type: &PhysicalType,
     logical_type: &Option<PrimitiveLogicalType>,
@@ -712,30 +790,39 @@ fn timestamp(
                 nested,
             )?
             .collect_boxed(filter),
-            TimeUnit::Microsecond => PageDecoder::new(
+            TimeUnit::Microsecond => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_us(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
-            TimeUnit::Millisecond => PageDecoder::new(
+                time_unit,
+                1_000,
+                int96_to_i64_us,
+            ),
+            TimeUnit::Millisecond => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_ms(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
-            TimeUnit::Second => PageDecoder::new(
+                time_unit,
+                1_000_000,
+                int96_to_i64_ms,
+            ),
+            TimeUnit::Second => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_s(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
+                time_unit,
+                1_000_000_000,
+                int96_to_i64_s,
+            ),
         };
     };
 
@@ -835,4 +922,39 @@ fn convert_interval_bytes_to_month_day_nano_struct(
         struct_value_arrays,
         month_day_millis_bytes.validity().cloned(),
     )
+}
+
+#[cfg(test)]
+mod int96_overflow_tests {
+    use super::*;
+
+    fn int96(day_since_epoch: i64, nanos_of_day: i64) -> [u32; 3] {
+        [
+            nanos_of_day as u32,
+            (nanos_of_day >> 32) as u32,
+            (day_since_epoch + 2_440_588) as u32,
+        ]
+    }
+
+    #[test]
+    fn exact_int96_keys_past_i64_are_detected() {
+        const US_PER_DAY: i64 = 86_400_000_000;
+        // `i64::MAX` microseconds is this many whole days and microseconds in the day.
+        let (day, rem_us) = (i64::MAX / US_PER_DAY, i64::MAX % US_PER_DAY);
+
+        let last = int96(day, rem_us * 1_000);
+        assert_eq!(int96_to_i64_us(last), i64::MAX);
+        assert!(!int96_overflows_unit(last, 1_000));
+        assert!(int96_overflows_unit(
+            int96(day, (rem_us + 1) * 1_000),
+            1_000
+        ));
+        assert!(int96_overflows_unit(int96(day + 1, 0), 1_000));
+        // Julian day 112,440,588 at 0 ns, a whole-microsecond value past `i64`.
+        assert!(int96_overflows_unit([0, 0, 112_440_588], 1_000));
+
+        // Coarser units hold the same instants, and the epoch is fine.
+        assert!(!int96_overflows_unit([0, 0, 112_440_588], 1_000_000_000));
+        assert!(!int96_overflows_unit(int96(0, 0), 1_000));
+    }
 }

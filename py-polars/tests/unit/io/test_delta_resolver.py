@@ -9,6 +9,7 @@ import pytest
 from deltalake import DeltaTable
 
 import polars as pl
+from polars.io.cloud._utils import NoPickleOption
 from polars.io.delta._scan_resolver import DeltaScanResolver
 from polars.testing import assert_frame_equal
 
@@ -210,3 +211,88 @@ def test_resolver_metadata_count_completeness_and_deletions() -> None:
         )
         is None
     )
+
+
+def test_resolver_concurrent_first_lookups_adopt_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars.io.delta._utils as delta_utils
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    original = delta_utils._get_delta_lake_table
+    calls = 0
+    inner_version: list[int] = []
+    second_opened = threading.Event()
+
+    def lookup(**kwargs: Any) -> DeltaTable:
+        nonlocal calls
+        calls += 1
+        table = original(**kwargs)
+        if calls > 1:
+            second_opened.set()
+            return table
+        # This is the older lookup: it read its snapshot, then the table was
+        # appended to and a second thread looked it up and finished first.
+        pl.DataFrame({"a": [2]}).write_delta(tmp_path, mode="append")
+        inner = threading.Thread(
+            target=lambda: inner_version.append(resolver.table().version())
+        )
+        inner.start()
+        second_opened.wait(timeout=0.2)
+        lookup.inner = inner  # type: ignore[attr-defined]
+        return table
+
+    monkeypatch.setattr(delta_utils, "_get_delta_lake_table", lookup)
+    outer_version = resolver.table().version()
+    lookup.inner.join()  # type: ignore[attr-defined]
+    assert inner_version == [outer_version] == [resolver.table().version()]
+
+
+def test_pyarrow_filter_orders_enum_by_category_not_by_string(
+    io_files_path: Path,
+) -> None:
+    schema = pa.schema(
+        [
+            pl.DataFrame({"name": pl.Series(["Joey"], dtype=pl.Enum(["Joey", "Ivan"]))})
+            .to_arrow(compat_level=pl.CompatLevel.oldest())
+            .schema.field("name"),
+            pa.field("age", pa.int64()),
+        ]
+    )
+    scan = pl.scan_delta(
+        io_files_path / "delta-table",
+        version=0,
+        use_pyarrow=True,
+        pyarrow_options={"schema": schema},
+    )
+    eager = scan.collect()
+    for predicate in [
+        pl.col("name") < "Ivan",
+        pl.col("name").is_between(pl.lit("Joey"), pl.lit("Ivan")),
+    ]:
+        assert_frame_equal(scan.filter(predicate).collect(), eager.filter(predicate))
+    assert eager.filter(pl.col("name") < "Ivan").height == 1
+
+
+@pytest.mark.parametrize("dtype", ["list", "struct"])
+def test_pyarrow_filter_compares_nested_columns_in_polars(
+    tmp_path: Path, dtype: str
+) -> None:
+    make = (lambda v: [v]) if dtype == "list" else (lambda v: {"f": v})
+    frame = pl.DataFrame({"x": [make(1), make(2)], "y": [make(1), make(3)]})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path, use_pyarrow=True)
+    for predicate in [pl.col("x") == pl.col("y"), pl.col("x") != pl.col("y")]:
+        assert_frame_equal(scan.filter(predicate).collect(), frame.filter(predicate))

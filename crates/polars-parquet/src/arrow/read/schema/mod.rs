@@ -18,10 +18,15 @@ use crate::arrow::geo::apply_geo_metadata;
 pub use crate::parquet::metadata::{FileMetadata, KeyValue, SchemaDescriptor};
 pub use crate::parquet::schema::types::ParquetType;
 
+/// Field metadata marking the key of a map whose scan schema was given: an INT96 key decoded to a
+/// unit coarser than nanoseconds must not silently drop precision (distinct keys would collapse).
+pub(crate) const MAP_KEY_EXACT: &str = "_PL_MAP_KEY_EXACT";
+
 /// Options when inferring schemas from Parquet.
 ///
 /// The structure mirrors the schema's nesting: `nested` holds the options for named child
 /// fields, and the conversion descends through it with [`enter_nested`][Self::enter_nested].
+#[derive(Clone, Debug)]
 pub struct SchemaInferenceOptions {
     /// The TimeUnit INT96 timestamps convert to (they store a Julian day plus nanoseconds-of-day
     /// and carry no unit of their own).
@@ -33,7 +38,17 @@ pub struct SchemaInferenceOptions {
     pub int96_coerce_to_timeunit: TimeUnit,
 
     /// Options for the named fields inside this one. Values are fully resolved at construction.
-    pub nested: PlHashMap<PlSmallStr, SchemaInferenceOptions>,
+    pub nested: PlHashMap<PlSmallStr, Arc<SchemaInferenceOptions>>,
+
+    /// Like `nested`, by the Parquet field ID of the child. Tried first, and only for fields
+    /// that carry an ID: a mapped table (Iceberg, Delta column mapping) names its columns in
+    /// files differently from the scan's schema.
+    pub nested_by_id: PlHashMap<i32, Arc<SchemaInferenceOptions>>,
+
+    /// The options of the key of a map: the first child of its entries group, by position.
+    /// Used when `nested` and `nested_by_id` have no entry for it, as writers name it
+    /// differently (`key`, `keys`, no field ID, ...) and `default` is the value's.
+    pub map_key: Option<Arc<SchemaInferenceOptions>>,
 
     /// The root default options, applying to any field `nested` has no entry for (a field the
     /// scan's schema says nothing about). `None` means these options are the default themselves.
@@ -41,12 +56,23 @@ pub struct SchemaInferenceOptions {
 }
 
 impl SchemaInferenceOptions {
-    /// The options for the named field `name` inside the current one.
-    pub fn enter_nested(&self, name: &str) -> &SchemaInferenceOptions {
-        self.nested
-            .get(name)
+    /// The options for the field `name` with Parquet field ID `id` inside the current one.
+    pub fn enter_nested(&self, name: &str, id: Option<i32>) -> &SchemaInferenceOptions {
+        self.enter_nested_exact(name, id)
             .or(self.default.as_deref())
             .unwrap_or(self)
+    }
+
+    /// Like [`enter_nested`][Self::enter_nested], but only for a field the options name (by ID or
+    /// name), without the default.
+    pub fn enter_nested_exact(
+        &self,
+        name: &str,
+        id: Option<i32>,
+    ) -> Option<&SchemaInferenceOptions> {
+        id.and_then(|id| self.nested_by_id.get(&id))
+            .or_else(|| self.nested.get(name))
+            .map(|options| &**options)
     }
 }
 
@@ -55,6 +81,8 @@ impl Default for SchemaInferenceOptions {
         SchemaInferenceOptions {
             int96_coerce_to_timeunit: TimeUnit::Nanosecond,
             nested: PlHashMap::default(),
+            nested_by_id: PlHashMap::default(),
+            map_key: None,
             default: None,
         }
     }

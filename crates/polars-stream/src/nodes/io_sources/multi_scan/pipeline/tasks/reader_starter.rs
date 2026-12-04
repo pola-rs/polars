@@ -944,44 +944,21 @@ async fn start_reader_impl(
     Ok(state)
 }
 
-/// The Iceberg schema of a data file. A file without field IDs takes them from the name mapping.
+/// The Iceberg schema of a data file, mapped against all the table's columns. A file without
+/// field IDs takes them from the name mapping.
 async fn resolve_file_iceberg_schema(
     reader: &mut dyn FileReader,
     builder: &ProjectionBuilder,
 ) -> PolarsResult<Option<IcebergSchema>> {
-    let ProjectionBuilder::Iceberg {
-        projected_iceberg_schema,
-        table_has_name_mapping,
-        force_name_mapping,
-        strict_ids,
-        ..
-    } = builder
-    else {
+    if !matches!(builder, ProjectionBuilder::Iceberg { .. }) {
         return Ok(None);
-    };
+    }
     reader
         .file_arrow_schema()
         .await?
-        .map(|x| {
-            if *strict_ids {
-                return IcebergSchema::from_arrow_schema_with_strict_ids(
-                    x.as_ref(),
-                    projected_iceberg_schema,
-                );
-            }
-            if *force_name_mapping {
-                return IcebergSchema::from_arrow_schema_with_physical_names(
-                    x.as_ref(),
-                    projected_iceberg_schema,
-                );
-            }
-            IcebergSchema::from_arrow_schema_with_name_mapping(
-                x.as_ref(),
-                projected_iceberg_schema,
-                *table_has_name_mapping,
-            )
-        })
+        .map(|x| builder.file_iceberg_schema(x.as_ref()))
         .transpose()
+        .map(Option::flatten)
 }
 
 /// The index in `to` of the column at `idx` in `from`, or `usize::MAX`.
