@@ -11,6 +11,8 @@ use polars_defs::time::group_by::{ClosedWindow, DynamicGroupOptionsIR, RollingGr
 #[cfg(feature = "search_sorted")]
 use polars_ops::series::SearchSortedSide;
 use polars_plan::dsl::{DateRangeArgs, StructEvalVariant};
+#[cfg(feature = "ffi_plugin")]
+use polars_plan::plans::plugin::{PluginLib, plugin_lib_path};
 use polars_plan::plans::{
     DynListLiteralValue, DynLiteralValue, FusedOperator, IRArrayFunction, IRBitwiseFunction,
     IRBooleanFunction, IRCorrelationMethod, IRFunctionExpr, IRListFunction, IRPowFunction,
@@ -30,6 +32,8 @@ use pyo3::types::{PyBytes, PyInt, PyList, PyTuple};
 
 use super::nodes::legacy_slice;
 use crate::Wrap;
+#[cfg(feature = "ffi_plugin")]
+use crate::error::PyPolarsErr;
 use crate::lazyframe::visit::PyExprIR;
 use crate::series::PySeries;
 
@@ -2135,7 +2139,10 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     kwargs,
                 } => (
                     "ffi_plugin",
-                    lib.as_str(),
+                    match lib {
+                        PluginLib::Path(path) => path.to_string(),
+                        PluginLib::Module(_) => plugin_lib_path(lib).map_err(PyPolarsErr::from)?,
+                    },
                     symbol.as_str(),
                     PyBytes::new(py, kwargs.as_ref()),
                     flags.is_elementwise(),

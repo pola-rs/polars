@@ -492,7 +492,7 @@ pub fn function_expr_to_udf(
         } => unsafe {
             map_as_slice!(
                 polars_plan::plans::plugin::call_plugin,
-                lib.as_ref(),
+                &lib,
                 symbol.as_ref(),
                 kwargs.as_ref()
             )
