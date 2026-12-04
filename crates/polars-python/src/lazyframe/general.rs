@@ -1742,7 +1742,7 @@ struct PyCollectBatches {
 #[pymethods]
 impl PyCollectBatches {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
-        // Planning calls the resolvers, which may need the GIL.
+        // Waiting for the lock may block on a poll.
         let inner = Arc::clone(&self.inner);
         py.enter_polars(move || inner.lock().start())
     }
