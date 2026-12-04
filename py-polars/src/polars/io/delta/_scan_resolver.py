@@ -145,10 +145,12 @@ def _paths_match(
     if "path" not in add_actions.columns:
         return False
     for path, add_path in zip(paths, add_actions["path"], strict=True):
-        rel = unquote(add_path)
-        if path == rel or path.endswith("/" + rel):
+        # An absolute add path, escaped or not, is the whole URI.
+        if path == unquote(add_path):
             continue
-        # Cloud file_uris() keep a URL path, while a log may leave a space or a
+        # A relative one is below the table root. Compare whole URIs, never a
+        # suffix, so `archive/part.parquet` is not `part.parquet`. Cloud
+        # file_uris() keep a URL path, while a log may leave a space or a
         # non-ASCII character in a directory name unescaped.
         if table_root is None or path != _dv_path_key(
             table_root + add_path, table_root
