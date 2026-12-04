@@ -87,8 +87,8 @@ deltalake = ["deltalake >= 1.2.0, != 1.5.*"]
 iceberg = ["pyiceberg >= 0.12.0", "polars-iceberg >= 0.1.1, < 1.0.0"]
 
 # Geospatial
-# `polars-geo` is GeoPolars, which Polars re-exports as the `polars.geo` module.
-geo = ["polars-geo >= 0.2.0a1, < 1.0.0"]
+# GeoPolars, which Polars re-exports as the `polars.geo` module.
+geo = ["geopolars >= 0.2.0a1, < 1.0.0"]
 
 # Other
 async = ["gevent"]

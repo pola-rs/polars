@@ -24,14 +24,14 @@ def test_import_polars_does_not_load_geo() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_geo_without_polars_geo(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_geo_without_geopolars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "geopolars", None)
     monkeypatch.delitem(sys.modules, "polars.geo", raising=False)
     with pytest.raises(ModuleNotFoundError, match=r"pip install 'polars\[geo\]'"):
         import polars.geo  # noqa: F401
 
 
-def test_geo_keeps_error_of_broken_polars_geo(
+def test_geo_keeps_error_of_broken_geopolars(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     package = tmp_path / "geopolars"
@@ -44,7 +44,7 @@ def test_geo_keeps_error_of_broken_polars_geo(
         import polars.geo  # noqa: F401
 
 
-def test_geo_reexports_polars_geo() -> None:
+def test_geo_reexports_geopolars() -> None:
     geopolars = pytest.importorskip("geopolars")
     geo = importlib.import_module("polars.geo")
 
