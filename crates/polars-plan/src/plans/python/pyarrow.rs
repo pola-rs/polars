@@ -320,6 +320,10 @@ fn to_pa(
                 return None;
             };
             let needle = input[0].dtype(schema, expr_arena).ok()?;
+            // PyArrow has no Float16 `isin` kernel.
+            if matches!(needle, DataType::Float16) {
+                return None;
+            }
             match needle_isin_haystack(function, needle, lv, *nulls_equal, list_limit)? {
                 IsInHaystack::Empty => Some("pa.compute.scalar(False)".to_string()),
                 IsInHaystack::Series(s) => {
@@ -389,7 +393,9 @@ fn to_pa(
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
                 let dtype = input.dtype(schema, expr_arena).ok()?;
-                if !dtype.is_primitive_numeric() && !dtype.is_null() {
+                if (!dtype.is_primitive_numeric() && !dtype.is_null())
+                    || matches!(dtype, DataType::Float16)
+                {
                     return None;
                 }
             }
@@ -549,6 +555,11 @@ fn is_float64_arithmetic(
         return false;
     };
 
+    // PyArrow has no Float16 arithmetic kernels.
+    if matches!(left_dtype, DataType::Float16) || matches!(right_dtype, DataType::Float16) {
+        return false;
+    }
+
     // Both sides must be plain floats or integers, and at least one side must
     // already be `Float64` so the result is `Float64` rather than an integer
     // (wrapping) or `Float32` (different rounding) type.
@@ -607,6 +618,10 @@ fn comparison_is_exact(
         expr_dtype(right, expr_arena, schema),
     ) {
         (Some(l), Some(r)) => {
+            // PyArrow has no Float16 comparison kernels.
+            if matches!(l, DataType::Float16) || matches!(r, DataType::Float16) {
+                return false;
+            }
             if l.is_float() || r.is_float() {
                 // Whether the non-literal operand `X` is on the left.
                 let x_left = if is_non_nan_literal(right, expr_arena) {
@@ -880,6 +895,10 @@ fn aexpr_to_pyarrow_impl<'py>(
                 return None;
             };
             let needle = input[0].dtype(schema, expr_arena).ok()?;
+            // PyArrow has no Float16 `isin` kernel.
+            if matches!(needle, DataType::Float16) {
+                return None;
+            }
             let isin = match needle_isin_haystack(
                 function,
                 needle,
