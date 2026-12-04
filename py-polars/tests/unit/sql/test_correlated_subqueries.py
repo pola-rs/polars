@@ -2997,6 +2997,28 @@ def test_scalar_subquery_derived_table_reads_outer_unsupported(query: str) -> No
             """,
             [(1, 1), (2, 1), (3, 1)],
         ),
+        # `rec.a` reads the outer row, and the struct column `rec` in the nested query.
+        (
+            """
+            SELECT rec.a, x.n FROM t AS rec, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE m.a <= rec.a AND EXISTS (SELECT 1 FROM v AS i WHERE rec.a = 2)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # `x.a` reads the outer row, as the column `x` of `u` is no struct.
+        (
+            """
+            SELECT x.a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.k = x.a)
+                ) AS s
+            ) AS n FROM t AS x
+            """,
+            [(1, 1), (2, 1), (3, 0)],
+        ),
         # The `o` of the nested query is its own relation.
         (
             """
@@ -3047,6 +3069,7 @@ def test_exists_in_derived_table_reads_outer(
     ctx = pl.SQLContext(
         t=pl.DataFrame({"a": [1, 2, 3]}),
         u=pl.DataFrame({"k": [1, 1, 2, None], "x": [5, 6, 7, 8]}),
+        v=pl.DataFrame({"rec": [{"a": 2}]}),
     )
     res = ctx.execute(query).collect(engine=engine)
     assert sorted(res.rows(), key=str) == expected

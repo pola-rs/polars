@@ -3619,7 +3619,7 @@ pub(crate) struct BlockScope {
 pub(crate) enum NestedBinding {
     /// A relation of a nested query.
     Relation,
-    /// Maybe a struct column of a nested query.
+    /// Maybe a field of a struct column of a nested query.
     MaybeColumn,
     /// Nothing of the nested queries.
     Outside,
@@ -3644,8 +3644,8 @@ impl BlockScope {
         match_qualifier(parts, self.names.iter()).is_some()
     }
 
-    /// Whether `name` may be a column of the relations, which it may be when one of them
-    /// can't be planned on its own.
+    /// Whether `name` may be a struct column of the relations, which it may be when one of
+    /// them can't be planned on its own.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
         let factors = &self.factors;
         let schema = self.schema.get_or_insert_with(|| {
@@ -3657,7 +3657,16 @@ impl BlockScope {
             }
             Some(schema)
         });
-        schema.as_ref().is_none_or(|schema| schema.contains(name))
+        // A column that two joined relations have is named `name:relation` after the join.
+        let is_struct = |name: &str| {
+            schema
+                .as_ref()
+                .is_none_or(|schema| matches!(schema.get(name), Some(DataType::Struct(_))))
+        };
+        is_struct(name)
+            || name
+                .split_once(':')
+                .is_some_and(|(name, _)| is_struct(name))
     }
 }
 
