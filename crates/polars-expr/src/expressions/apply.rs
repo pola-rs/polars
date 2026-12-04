@@ -843,7 +843,7 @@ mod tests {
                 function: FunctionExpr::FfiPlugin {
                     flags: FunctionOptions::elementwise(),
                     is_deterministic,
-                    lib: "test-plugin".into(),
+                    lib: polars_plan::plans::plugin::PluginLib::Path("test-plugin".into()),
                     symbol: "test-function".into(),
                     kwargs: Arc::default(),
                 },

@@ -93,16 +93,31 @@ impl MapChunked {
                 .sum()
         }
         let before = live_entries(&storage);
+        let map_storage_before = storage.clone();
         let map = Self::try_from_storage(dtype, storage)?;
         let after = live_entries(&map.storage);
         if after < before {
-            let source = self.live_storage().into_owned().into_series();
-            let unique = match canonicalize_map_storage(&source)? {
+            // Keys merged. That is fine only where the entries merged had equal original keys
+            // (an Arrow import's duplicates), so pair each entry's new key with its old one:
+            // the pairs must merge no further than the new keys did.
+            let paired =
+                try_apply_map_entries(map_storage_before.list().unwrap(), |new, values| {
+                    let old = self.keys().with_name(PlSmallStr::from_static("old"));
+                    let new = new.clone().with_name(PlSmallStr::from_static("new"));
+                    let pair = StructChunked::from_series(
+                        MAP_KEY_NAME.clone(),
+                        new.len(),
+                        [&new, &old].into_iter(),
+                    )?;
+                    Ok((pair.into_series(), values.clone()))
+                })?
+                .into_series();
+            let pairs = match canonicalize_map_storage(&paired)? {
                 Some(unique) => live_entries(&unique),
                 None => before,
             };
             polars_ensure!(
-                after == unique,
+                after == pairs,
                 ComputeError: "converting the Map keys to `{}` merged distinct keys",
                 map.key_dtype(),
             );
@@ -872,17 +887,20 @@ fn map_av(av: AnyValue<'_>) -> AnyValue<'_> {
     }
 }
 
-/// The nulls of `s` and of the fields of a struct `s`, to any depth.
+/// The nulls of `s` and of the fields of a struct or elements of a list `s`, to any depth.
 fn nested_null_count(s: &Series) -> usize {
-    match s.struct_() {
-        Ok(ca) => {
-            ca.fields_as_series()
+    match s.dtype() {
+        DataType::Struct(_) => {
+            s.struct_()
+                .unwrap()
+                .fields_as_series()
                 .iter()
                 .map(nested_null_count)
                 .sum::<usize>()
                 + s.null_count()
         },
-        Err(_) => s.null_count(),
+        DataType::List(_) => nested_null_count(&s.list().unwrap().get_inner()) + s.null_count(),
+        _ => s.null_count(),
     }
 }
 
@@ -1250,6 +1268,7 @@ mod test {
         use DataType::*;
         for (from, to) in [
             (Int8, Int64),
+            (List(Box::new(Int32)), List(Box::new(Int64))),
             (UInt8, Int16),
             (UInt32, Int64),
             (UInt16, UInt32),
@@ -1274,6 +1293,8 @@ mod test {
         }
         for (from, to) in [
             (Int64, Int32),
+            (List(Box::new(Int64)), List(Box::new(Int32))),
+            (List(Box::new(Int32)), Int64),
             (Int32, Int32),
             (UInt32, Int32),
             (Int32, UInt64),
@@ -2049,6 +2070,26 @@ mod test {
 
         let renamed = Series::new(MAP_KEY_NAME.clone(), &[3.0f64, 4.0]);
         assert_eq!(map.with_keys(&renamed).unwrap().keys().len(), 2);
+    }
+
+    #[test]
+    fn with_keys_rejects_a_collision_hidden_by_source_duplicates() {
+        // Keys [1, 1, 2] (an Arrow import may hold duplicates) become [8, 9, 9]: the second
+        // `1` and the `2` are distinct keys that merge, though the distinct counts match.
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i64, 1, 2]);
+        let values = i64_values(&[Some(1), Some(2), Some(3)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 3], None);
+        let map = unsafe {
+            MapChunked::from_storage_unchecked(map_dtype(DataType::Int64, DataType::Int64), storage)
+        };
+
+        let new = Series::new(MAP_KEY_NAME.clone(), &[8i64, 9, 9]);
+        let err = map.with_keys(&new).err().unwrap();
+        assert!(err.to_string().contains("merged distinct keys"), "{err}");
+
+        // Duplicates that stay duplicates still merge.
+        let same = Series::new(MAP_KEY_NAME.clone(), &[8i64, 8, 9]);
+        assert_eq!(map.with_keys(&same).unwrap().keys().len(), 2);
     }
 
     #[test]
