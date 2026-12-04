@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_buffer::Buffer;
@@ -117,6 +118,9 @@ pub struct ChunkPrefetchSync {
     pub(crate) prev_all_spawned: Option<WaitGroup>,
     /// Dropped once the current reader has finished spawning prefetches.
     pub(crate) current_all_spawned: Option<WaitToken>,
+    /// Bytes of files that Progressive fetches spawned to the end. A later file starts its window
+    /// there, so a slice over many files does not start small in each.
+    pub(crate) progressive_carry: Arc<AtomicUsize>,
 }
 
 impl ChunkPrefetchSync {

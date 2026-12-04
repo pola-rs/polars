@@ -32,7 +32,7 @@ use crate::nodes::io_sources::multi_scan::pipeline::models::{
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
-    BeginReadArgs, FileReader, FileReaderCallbacks, Projection,
+    BeginReadArgs, FetchStrategy, FileReader, FileReaderCallbacks, Projection,
 };
 
 /// Starts readers, potentially multiple at the same time if it can.
@@ -361,6 +361,20 @@ impl ReaderStarter {
 
             reader.prepare_read()?;
 
+            // A bounded slice may stop early. One that reaches the known end reads the whole file.
+            let fetch_strategy = match pre_slice_this_file.as_ref().map(|x| x.slice) {
+                Some(slice @ Slice::Positive { .. })
+                    if n_rows_in_file.as_ref().is_none_or(|n| {
+                        slice
+                            .end_position()
+                            .is_some_and(|end| end < n.num_physical_rows())
+                    }) =>
+                {
+                    FetchStrategy::Progressive
+                },
+                _ => FetchStrategy::Eager,
+            };
+
             let start_args_this_file = StartReaderArgsPerFile {
                 scan_source,
                 scan_source_idx,
@@ -370,6 +384,7 @@ impl ReaderStarter {
                 callbacks,
                 external_filter_mask: external_filter_mask.clone(),
                 max_concurrent_scans: max_concurrent_scans_this_file,
+                fetch_strategy,
             };
 
             let reader_start_task_handle = AbortOnDropHandle::new(executor::spawn(
@@ -476,6 +491,7 @@ async fn start_reader_impl(
         mut callbacks,
         external_filter_mask,
         max_concurrent_scans,
+        fetch_strategy,
     } = args_this_file;
 
     let file_iceberg_schema: Option<IcebergSchema> = if let ProjectionBuilder::Iceberg {
@@ -586,9 +602,11 @@ async fn start_reader_impl(
             "[ReaderStarter]: \
             scan_source_idx: {scan_source_idx}: \
             pre_slice_to_reader: {:?}, \
+            fetch_strategy: {:?}, \
             external_filter_mask: {}, \
             file_iceberg_schema: {:?}",
             pre_slice,
+            fetch_strategy,
             ExternalFilterMask::log_display(external_filter_mask.as_ref()),
             file_iceberg_schema,
         )
@@ -725,6 +743,7 @@ async fn start_reader_impl(
         disable_morsel_split,
         maintain_order,
         last_morsel_pipelines,
+        fetch_strategy,
         callbacks,
     };
 
