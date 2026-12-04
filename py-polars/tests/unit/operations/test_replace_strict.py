@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
 from polars.exceptions import InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType, PolarsDataType
 
 
 def test_replace_strict_incomplete_mapping() -> None:
@@ -145,6 +149,58 @@ def test_replace_strict_enum_to_new_enum() -> None:
 
     expected = pl.Series(["c", "e", None], dtype=new_dtype)
     assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_replace_strict_categorical_absent_old_adds_no_categories(
+    engine: EngineType,
+) -> None:
+    cats = pl.Categories.random()
+    dtype = pl.Categorical(cats)
+    lf = pl.LazyFrame({"s": ["a", "b", None]}, schema={"s": dtype})
+    lf_null = pl.LazyFrame({"s": [None, None]}, schema={"s": dtype})
+    lf_one = pl.LazyFrame({"s": ["a"]}, schema={"s": dtype})
+    per_row = pl.Series(["unused", "b", "a"])
+    nested = pl.List(dtype)
+    replace = pl.col("s").replace_strict
+    replace_cat = partial(replace, return_dtype=dtype)
+    cases: list[tuple[pl.LazyFrame, pl.Expr, list[Any], PolarsDataType]] = [
+        (lf, replace({"x": "1", "a": "2", "b": "3"}), ["2", "3", None], pl.String),
+        (lf, replace({"x": "1", "y": "2"}, default="0"), ["0", "0", "0"], pl.String),
+        (lf, replace_cat({"x": "y", "a": "b", "b": "a"}), ["b", "a", None], dtype),
+        (lf, replace_cat({"x": "y", "a": "b"}, default="a"), ["b", "a", "a"], dtype),
+        (lf, replace_cat("x", "y", default="a"), ["a", "a", "a"], dtype),
+        (lf_null, replace_cat("x", "y"), [None, None], dtype),
+        (lf_one, replace_cat({"a": "a", "x": "unused"}, default="x"), ["a"], dtype),
+        (lf, replace_cat({"a": "a"}, default=per_row), ["a", "b", "a"], dtype),
+        (
+            lf,
+            replace_cat({"a": None, "b": "a"}, default=per_row),
+            [None, "a", "a"],
+            dtype,
+        ),
+        (
+            lf_one,
+            replace(["a", "x"], [["a"], ["unused"]], return_dtype=nested),
+            [["a"]],
+            nested,
+        ),
+    ]
+    for frame, expr, expected, out_dtype in cases:
+        result = frame.select(expr).collect(engine=engine)
+        assert result["s"].to_list() == expected
+        assert result.schema == {"s": out_dtype}
+    for expr in [replace({"x": "ignored", "a": "b"}), replace_cat("x", "ignored")]:
+        with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+            lf.select(expr).collect(engine=engine)
+    with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+        pl.Series("__POLARS_REPLACE_MASK", ["a"], dtype=dtype).replace_strict("x", 5)
+    colliding = pl.Series("__POLARS_REPLACE_MASK", ["a", "b"], dtype=dtype)
+    assert colliding.replace_strict({"a": 1, "b": 2}).to_list() == [1, 2]
+    out = pl.Series("__POLARS_REPLACE_NEW", [None], dtype=dtype).replace_strict("x", 5)
+    assert out.to_list() == [None]
+    assert out.dtype == pl.Int32
+    assert cats.to_series().to_list() == ["a", "b"]
 
 
 def test_replace_strict_int_to_int_null() -> None:

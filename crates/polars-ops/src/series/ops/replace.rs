@@ -1,3 +1,4 @@
+use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinArgs, JoinCoalesce, JoinType};
@@ -5,6 +6,11 @@ use polars_error::polars_ensure;
 
 use crate::frame::join::*;
 use crate::prelude::*;
+
+const REPLACE_EXPLODE_OPTIONS: ExplodeOptions = ExplodeOptions {
+    empty_as_null: false,
+    keep_nulls: true,
+};
 
 fn find_output_length(
     fnname: &str,
@@ -40,19 +46,14 @@ pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult
         nyi = "`replace` with a replacement pattern per row"
     );
 
-    let old = old.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
-    let new = new.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
+    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
 
+    validate_old(&old)?;
+    let (old, new) = drop_unused_keys(s, old, new, Some(s.dtype()), CastOptions::Strict)?;
     if old.is_empty() {
         return Ok(s.clone());
     }
-    validate_old(&old)?;
 
     let dtype = s.dtype();
     let old = old.strict_cast(dtype)?;
@@ -90,14 +91,8 @@ pub fn replace_or_default(
         nyi = "`replace_strict` with a replacement pattern per row"
     );
 
-    let old = old.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
-    let new = new.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
+    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
 
     polars_ensure!(
         default.len() == s.len() || default.len() == 1,
@@ -109,19 +104,18 @@ pub fn replace_or_default(
         Some(dtype) => dtype,
         None => try_get_supertype(new.dtype(), default.dtype())?,
     };
-    let default = default.cast(&return_dtype)?;
-
+    let (old, new) = drop_unused_keys(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if old.is_empty() {
-        return default.broadcast_owned_to(s.len());
+        return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
     }
 
     let old = old.strict_cast(s.dtype())?;
     let new = new.cast(&return_dtype)?;
 
     if new.len() == 1 {
-        replace_by_single(s, &old, &new, &default)
+        replace_by_single(s, &old, &new, default)
     } else {
-        replace_by_multiple(s, old, new, &default)
+        replace_by_multiple(s, old, new, default)
     }
 }
 
@@ -144,14 +138,8 @@ pub fn replace_strict(
         nyi = "`replace_strict` with a replacement pattern per row"
     );
 
-    let old = old.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
-    let new = new.explode(ExplodeOptions {
-        empty_as_null: false,
-        keep_nulls: true,
-    })?;
+    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
 
     if old.is_empty() {
         polars_ensure!(
@@ -171,6 +159,7 @@ pub fn replace_strict(
         )
     }
 
+    let (old, new) = drop_unused_keys(s, old, new, return_dtype.as_ref(), CastOptions::Strict)?;
     let old = old.strict_cast(s.dtype())?;
 
     let new = match return_dtype {
@@ -194,6 +183,58 @@ fn validate_old(old: &Series) -> PolarsResult<()> {
     Ok(())
 }
 
+fn cast_may_add_categories(from: &DataType, to: &DataType) -> bool {
+    to.contains_categoricals()
+        && from != to
+        && (from.contains_dtype_recursive(&DataType::String)
+            || from.contains_categoricals()
+            || from.contains_enums())
+}
+
+/// Drops Categorical keys absent from the input rows and their paired replacement values.
+#[cfg_attr(not(feature = "dtype-categorical"), allow(unused_variables))]
+fn drop_unused_keys(
+    s: &Series,
+    old: Series,
+    new: Series,
+    new_dtype: Option<&DataType>,
+    options: CastOptions,
+) -> PolarsResult<(Series, Series)> {
+    #[cfg(feature = "dtype-categorical")]
+    if s.dtype().is_categorical()
+        && matches!(
+            old.dtype(),
+            DataType::Null | DataType::String | DataType::Categorical(..) | DataType::Enum(..)
+        )
+    {
+        let known = to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?;
+        let mut kept = &known.is_not_null() | &old.is_null();
+        // Keys absent from `s` are only dropped if casting `new` can add categories.
+        let may_add = new_dtype.is_some_and(|dt| cast_may_add_categories(new.dtype(), dt));
+        if may_add {
+            kept = &kept & &categories_present(s, &known)?;
+        }
+        if kept.all() {
+            return Ok((known, new));
+        }
+        // Unless its cast can add categories, `new` is cast before any of it is dropped, so that
+        // all of its values are checked.
+        let new = match new_dtype {
+            Some(dtype) if !may_add => new.cast_with_options(dtype, options)?,
+            _ => new,
+        };
+        let new = if new.len() == 1 {
+            // A single `new` value is only kept while a key is.
+            new.slice(0..usize::from(kept.any()))
+        } else {
+            validate_new(&new, &old)?;
+            new.filter(&kept)?
+        };
+        return Ok((known.filter(&kept)?, new));
+    }
+    Ok((old, new))
+}
+
 // Fast path for replacing by a single value
 fn replace_by_single(
     s: &Series,
@@ -205,7 +246,25 @@ fn replace_by_single(
     if old.null_count() > 0 {
         mask = mask.fill_null_with_values(true)?;
     }
-    new.zip_with(&mask, default)
+    zip_with_default(new, &mask, default)
+}
+
+/// Takes `new` where `mask` is true, else `default`. Only the `default` values used are cast to
+/// `new`'s dtype, as a cast to a Categorical adds them to its categories.
+fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> PolarsResult<Series> {
+    let mut default = default.clone();
+    if cast_may_add_categories(default.dtype(), new.dtype()) {
+        let unused = Series::full_null(default.name().clone(), 1, default.dtype());
+        if default.len() > 1 {
+            default = unused.zip_with(mask, &default)?;
+        } else if mask.all_kleene() == Some(true) {
+            default = unused;
+        }
+    }
+    if default.dtype() != new.dtype() {
+        default = default.cast(new.dtype())?;
+    }
+    new.zip_with(mask, &default)
 }
 
 /// Fast path for replacing by a single value in strict mode
@@ -246,95 +305,66 @@ fn replace_by_multiple(
 ) -> PolarsResult<Series> {
     validate_new(&new, &old)?;
 
-    let df = s.clone().into_frame();
-    let add_replacer_mask = new.null_count() > 0;
-    let replacer = create_replacer(old, new, add_replacer_mask)?;
+    let add_mask = new.null_count() > 0;
+    let joined = join_replacer(s, old, new, add_mask)?;
 
-    let joined = df.join(
-        &replacer,
-        [s.name().as_str()],
-        ["__POLARS_REPLACE_OLD"],
-        JoinArgs {
-            how: JoinType::Left,
-            coalesce: JoinCoalesce::CoalesceColumns,
-            nulls_equal: true,
-            ..Default::default()
-        },
-        None,
-    )?;
-
-    let replaced = joined
-        .column("__POLARS_REPLACE_NEW")
-        .unwrap()
-        .as_materialized_series();
+    let replaced = joined["__POLARS_REPLACE_NEW"].as_materialized_series();
 
     if replaced.null_count() == 0 {
         return Ok(replaced.clone());
     }
 
-    match joined.column("__POLARS_REPLACE_MASK") {
-        Ok(col) => {
-            let mask = col.bool().unwrap();
-            replaced.zip_with(mask, default)
-        },
-        Err(_) => {
-            let mask = &replaced.is_not_null();
-            replaced.zip_with(mask, default)
-        },
-    }
+    let mask = if add_mask {
+        joined["__POLARS_REPLACE_MASK"].bool()?.clone()
+    } else {
+        replaced.is_not_null()
+    };
+    zip_with_default(replaced, &mask, default)
 }
 
 /// General case for replacing by multiple values in strict mode
 fn replace_by_multiple_strict(s: &Series, old: Series, new: Series) -> PolarsResult<Series> {
     validate_new(&new, &old)?;
 
-    let df = s.clone().into_frame();
     let old_has_null = old.null_count() > 0;
-    let replacer = create_replacer(old, new, true)?;
+    let joined = join_replacer(s, old, new, true)?;
 
-    let joined = df.join(
-        &replacer,
-        [s.name().as_str()],
-        ["__POLARS_REPLACE_OLD"],
-        JoinArgs {
-            how: JoinType::Left,
-            coalesce: JoinCoalesce::CoalesceColumns,
-            nulls_equal: true,
-            ..Default::default()
-        },
-        None,
-    )?;
-
-    let replaced = joined.column("__POLARS_REPLACE_NEW").unwrap();
-
-    let mask = joined
-        .column("__POLARS_REPLACE_MASK")
-        .unwrap()
-        .bool()
-        .unwrap();
+    let replaced = &joined["__POLARS_REPLACE_NEW"];
+    let mask = joined["__POLARS_REPLACE_MASK"].bool()?;
     ensure_all_replaced(mask, s, old_has_null, false)?;
 
     Ok(replaced.as_materialized_series().clone())
 }
 
-// Build replacer dataframe.
-fn create_replacer(mut old: Series, mut new: Series, add_mask: bool) -> PolarsResult<DataFrame> {
-    old.rename(PlSmallStr::from_static("__POLARS_REPLACE_OLD"));
-    new.rename(PlSmallStr::from_static("__POLARS_REPLACE_NEW"));
+fn join_replacer(s: &Series, old: Series, new: Series, mask: bool) -> PolarsResult<DataFrame> {
+    let old = old.with_name(PlSmallStr::from_static("__POLARS_REPLACE_OLD"));
+    let new = new.with_name(PlSmallStr::from_static("__POLARS_REPLACE_NEW"));
 
     let len = old.len();
-    let cols = if add_mask {
-        let mask = Column::new_scalar(
+    let mut cols = vec![old.into(), new.into()];
+    if mask {
+        cols.push(Column::new_scalar(
             PlSmallStr::from_static("__POLARS_REPLACE_MASK"),
             true.into(),
-            new.len(),
-        );
-        vec![old.into(), new.into(), mask]
-    } else {
-        vec![old.into(), new.into()]
-    };
-    let out = unsafe { DataFrame::new_unchecked(len, cols) };
-    Ok(out)
+            len,
+        ));
+    }
+    let replacer = DataFrame::new(len, cols)?;
+    s.clone()
+        .with_name(PlSmallStr::from_static("__POLARS_REPLACE_OLD"))
+        .into_frame()
+        .join(
+            &replacer,
+            ["__POLARS_REPLACE_OLD"],
+            ["__POLARS_REPLACE_OLD"],
+            JoinArgs {
+                how: JoinType::Left,
+                coalesce: JoinCoalesce::CoalesceColumns,
+                nulls_equal: true,
+                ..Default::default()
+            },
+            None,
+        )
 }
 
 /// Validate the `new` input.
