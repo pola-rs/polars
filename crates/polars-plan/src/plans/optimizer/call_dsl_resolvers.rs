@@ -102,13 +102,50 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Puts the deferred resolvers of a thread back, also when unwinding.
+struct RestoreDeferred(Option<Vec<Arc<DslResolver>>>);
+
+impl Drop for RestoreDeferred {
+    fn drop(&mut self) {
+        DEFERRED_AFTER_RESOLVE.set(self.0.take());
+    }
+}
+
 /// Runs `plan`, collecting the resolvers that would be notified once they ran (see
 /// [`notify_resolvers`]) instead of notifying them on this thread: the caller does it, on its own.
 pub fn defer_after_resolve<T>(plan: impl FnOnce() -> T) -> (T, Vec<Arc<DslResolver>>) {
-    let previous = DEFERRED_AFTER_RESOLVE.replace(Some(vec![]));
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.replace(Some(vec![])));
     let out = plan();
-    let deferred = DEFERRED_AFTER_RESOLVE.replace(previous).unwrap_or_default();
+    let deferred = DEFERRED_AFTER_RESOLVE.take().unwrap_or_default();
     (out, deferred)
+}
+
+/// Runs `f` as a planning entry of its own: what it plans notifies its resolvers itself, not
+/// through the deferral of a query that is planning on this thread (a plan-time callback that
+/// collects another query).
+pub fn without_deferred_after_resolve<T>(f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.take());
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferral_is_restored_after_a_panic_and_a_nested_entry() {
+        let panicked = std::panic::catch_unwind(|| defer_after_resolve(|| panic!("planning")));
+        assert!(panicked.is_err());
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
+
+        defer_after_resolve(|| {
+            without_deferred_after_resolve(|| {
+                assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()))
+            });
+            assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_some()));
+        });
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
+    }
 }
 
 /// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
