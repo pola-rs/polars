@@ -399,11 +399,17 @@ jobs:
           ALLOW_DATABASE: ${{ inputs.allow-unreleased-database-changes }}
           ALLOW_ICEBERG: ${{ inputs.allow-unreleased-iceberg-changes }}
         run: |
+          # check_plugin <extra> <version> <allow> <contract file>...
           check_plugin() {
-            local extra=$1 version=$2 allow=$3 ffi_file=$4
+            local extra=$1 version=$2 allow=$3
+            shift 3
             local package="polars-$extra" module="polars_$extra"
             local base tag msg
-            local paths=("crates/$package" "py-polars/$package" "crates/polars-io-ext-ffi/src/$ffi_file")
+            local paths=("crates/$package" "py-polars/$package")
+            local ffi_file
+            for ffi_file in "$@"; do
+              paths+=("crates/polars-io-ext-ffi/src/$ffi_file")
+            done
 
             # A wheel only: a source build would embed nothing, or not the original build commit.
             pip install --only-binary :all: --no-deps "$package==$version"
@@ -447,7 +453,7 @@ jobs:
           }
 
           check_plugin database "$DATABASE_VERSION" "$ALLOW_DATABASE" lazyframe_resolver_v1.rs
-          check_plugin iceberg "$ICEBERG_VERSION" "$ALLOW_ICEBERG" iceberg_v1.rs
+          check_plugin iceberg "$ICEBERG_VERSION" "$ALLOW_ICEBERG" iceberg_v1.rs iceberg_v2.rs
 
   # Full Python test suite, with the polars-iceberg and polars-database plugins installed from PyPI
   # at the versions required in pyproject.toml.

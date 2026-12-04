@@ -1,4 +1,5 @@
-//! `iceberg.v1` output → `DslPlan::Scan` (see `polars_io_ext_ffi::iceberg_v1` for the layout).
+//! Plugin output → `DslPlan::Scan`, for `iceberg.v1` and `iceberg.v2` (see
+//! `polars_io_ext_ffi::iceberg_v1` and `iceberg_v2` for the layouts).
 use std::sync::Arc;
 
 use polars::prelude::default_values::DefaultFieldValues;
@@ -19,6 +20,7 @@ use polars_io::HiveOptions;
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema};
 use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
+use polars_io_ext_ffi::iceberg_v2::path_to_open;
 use polars_plan::dsl::StatisticsBounds;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
@@ -28,7 +30,7 @@ use polars_utils::aliases::{PlHashMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
-pub(super) struct ResolvedScan {
+pub(crate) struct ResolvedScan {
     pub schema: Schema,
     pub arrow_schema: PolarsArrowSchema,
     pub paths: Vec<PlRefPath>,
@@ -40,7 +42,7 @@ pub(super) struct ResolvedScan {
 }
 
 /// Import an Arrow struct schema.
-fn import_arrow_schema(schema: ArrowSchema) -> PolarsResult<PolarsArrowSchema> {
+pub(crate) fn import_arrow_schema(schema: ArrowSchema) -> PolarsResult<PolarsArrowSchema> {
     polars_ensure!(
         !schema.is_released(),
         ComputeError: "iceberg plugin returned a released schema"
@@ -67,45 +69,97 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
         table_values,
     } = output;
 
-    let header = OutputHeader::from_ffi(&header);
+    let files = Files::import(files)?;
+    let by_source = position_deletes(&files, false)?
+        .into_iter()
+        .map(|(i, position)| {
+            (
+                i,
+                IcebergFileDeletes {
+                    position: Some(position),
+                    equality: None,
+                },
+            )
+        })
+        .collect();
+    resolved_scan(
+        OutputHeader::from_ffi(&header),
+        import_arrow_schema(schema)?,
+        &files,
+        import_struct_stream(table_values)?,
+        IcebergDeletionFiles {
+            by_source,
+            equality_groups: Buffer::new(),
+        },
+    )
+}
+
+/// The columns of the `files` stream.
+pub(crate) struct Files {
+    pub height: usize,
+    pub columns: Vec<Column>,
+}
+
+impl Files {
+    pub fn import(stream: ArrowArrayStream) -> PolarsResult<Self> {
+        Ok(Self::from_frame(import_struct_stream(stream)?))
+    }
+
+    pub fn from_frame(files: Option<DataFrame>) -> Self {
+        Self {
+            height: files.as_ref().map_or(0, |f| f.height()),
+            columns: files.map_or_else(Vec::new, |f| f.into_columns()),
+        }
+    }
+
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name() == name)
+    }
+
+    pub fn required(&self, name: &str) -> PolarsResult<&Column> {
+        self.column(name).ok_or_else(
+            || polars_err!(ComputeError: "iceberg plugin files: missing column '{name}'"),
+        )
+    }
+}
+
+/// The scan of an output, with its deletion files.
+pub(crate) fn resolved_scan(
+    header: OutputHeader,
+    arrow_schema: PolarsArrowSchema,
+    files: &Files,
+    table_values: Option<DataFrame>,
+    deletes: IcebergDeletionFiles,
+) -> PolarsResult<ResolvedScan> {
     let OutputHeader {
         row_count,
         constant_errors,
         statistics: has_statistics,
     } = header;
 
-    let arrow_schema = import_arrow_schema(schema)?;
     let schema: Schema = arrow_schema.iter_values().map(Field::from).collect();
 
-    let files = import_struct_stream(files)?;
-    let table_values = import_struct_stream(table_values)?;
-
-    let n = files.as_ref().map_or(0, |f| f.height());
-    let file_columns: &[Column] = files.as_ref().map_or(&[], |f| f.columns());
-    let file_column = |name: &str| file_columns.iter().find(|c| c.name() == name);
-    let required = |name: &str| {
-        file_column(name).ok_or_else(
-            || polars_err!(ComputeError: "iceberg plugin files: missing column '{name}'"),
-        )
-    };
-
+    let n = files.height;
     let (paths, sizes, record_counts) = if n == 0 {
         (vec![], vec![], None)
     } else {
-        let path_col = required("path")?.as_materialized_series();
-        let size_col = required("size")?.cast(&DataType::UInt64)?;
+        let path_col = files.required("path")?.as_materialized_series();
+        let size_col = files.required("size")?.cast(&DataType::UInt64)?;
         polars_ensure!(
             path_col.null_count() == 0 && size_col.null_count() == 0,
             ComputeError: "iceberg plugin files: 'path' and 'size' must not contain nulls"
         );
+        // A Windows drive path `file://C:/...` is opened as `file:///C:/...` (`iceberg.v2` rule
+        // 12). `iceberg.v1` sends paths in that form already.
         let paths = path_col
             .str()?
             .iter()
             .flatten()
-            .map(PlRefPath::new)
+            .map(|path| PlRefPath::new(&*path_to_open(path)))
             .collect();
         let sizes = size_col.u64()?.into_no_null_iter().collect();
-        let record_counts = file_column("record_count")
+        let record_counts = files
+            .column("record_count")
             .map(|c| c.cast(&DataType::UInt64))
             .transpose()?;
         (paths, sizes, record_counts)
@@ -113,7 +167,7 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
 
     // Per-source constants and table-level default values.
     let mut identity_values = PlIndexMap::default();
-    if let Some(constants) = file_column("constants") {
+    if let Some(constants) = files.column("constants") {
         for field in constants.struct_()?.fields_as_series() {
             let id = parse_field_id(field.name())?;
             identity_values.insert(id, Ok(field.into_column()));
@@ -124,7 +178,7 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
     }
     // Optional: absent from plugins that predate it.
     let mut identity_present = PlIndexMap::default();
-    if let Some(present) = file_column("constants_present") {
+    if let Some(present) = files.column("constants_present") {
         for field in present.struct_()?.fields_as_series() {
             let id = parse_field_id(field.name())?;
             identity_present.insert(id, field.cast(&DataType::Boolean)?.into_column());
@@ -153,78 +207,8 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
     let default_values =
         (!default_values.is_empty()).then(|| DefaultFieldValues::Iceberg(Arc::new(default_values)));
 
-    // Deletion files.
-    let mut deletes = PlIndexMap::default();
-    if let Some(deletes_col) = file_column("deletes") {
-        let lists = deletes_col.list()?;
-        for (i, entries) in lists.series_iter().enumerate() {
-            let Some(entries) = entries else { continue };
-            if entries.is_empty() {
-                continue;
-            }
-            let entries = entries.struct_()?.fields_as_series();
-            let kinds = entries
-                .iter()
-                .find(|s| s.name() == "kind")
-                .ok_or_else(|| polars_err!(ComputeError: "iceberg plugin deletes: no 'kind'"))?
-                .str()?
-                .clone();
-            let delete_paths = entries
-                .iter()
-                .find(|s| s.name() == "path")
-                .ok_or_else(|| polars_err!(ComputeError: "iceberg plugin deletes: no 'path'"))?
-                .str()?
-                .clone();
-            // Optional: absent from plugins that predate it.
-            let content_offsets = entries
-                .iter()
-                .find(|s| s.name() == "content_offset")
-                .map(|s| s.cast(&DataType::UInt64))
-                .transpose()?;
-            let content_offsets = content_offsets.as_ref().map(|s| s.u64()).transpose()?;
-
-            let mut position = vec![];
-            let mut dv = None;
-            for (j, (kind, path)) in kinds.iter().zip(delete_paths.iter()).enumerate() {
-                let (Some(kind), Some(path)) = (kind, path) else {
-                    polars_bail!(ComputeError: "iceberg plugin deletes: null kind or path")
-                };
-                match kind {
-                    "position" => position.push(IcebergPositionDeleteFile {
-                        path: PlRefPath::new(path),
-                        shared: false,
-                    }),
-                    "deletion_vector" => {
-                        dv = Some(IcebergPositionDeletes::DeletionVector {
-                            path: PlRefPath::new(path),
-                            content_offset: content_offsets.and_then(|c| c.get(j)),
-                        })
-                    },
-                    other => {
-                        polars_bail!(ComputeError: "iceberg plugin deletes: unknown kind {other:?}")
-                    },
-                }
-            }
-            // The plugin passes no data file path.
-            let value = dv.unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes {
-                delete_files: Buffer::from(position),
-                data_file_path: None,
-            });
-            deletes.insert(
-                i,
-                IcebergFileDeletes {
-                    position: Some(value),
-                    equality: None,
-                },
-            );
-        }
-    }
-    let deletion_files = DeletionFilesList::filter_empty(Some(DeletionFilesList::Iceberg(
-        Arc::new(IcebergDeletionFiles {
-            by_source: deletes,
-            equality_groups: Buffer::new(),
-        }),
-    )));
+    let deletion_files =
+        DeletionFilesList::filter_empty(Some(DeletionFilesList::Iceberg(Arc::new(deletes))));
 
     // Statistics: `len`, then `<col>_nc` / `_min` / `_max`.
     let table_statistics = if has_statistics {
@@ -235,7 +219,7 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
             None => Column::full_null("len".into(), n, &DataType::UInt32),
         };
         let mut columns = vec![len];
-        if let Some(stats) = file_column("stats") {
+        if let Some(stats) = files.column("stats") {
             for field in stats.struct_()?.fields_as_series() {
                 let field = if field.name().ends_with("_nc") {
                     let dtype = idx_null_count_dtype(field.dtype());
@@ -266,7 +250,123 @@ pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
     })
 }
 
-fn parse_field_id(name: &str) -> PolarsResult<u32> {
+/// The position deletes of each file, by file index. With `v2`, the `deletes` column follows
+/// `iceberg.v2`: no null list, delete or size, no deletion vector beside position delete files,
+/// and the `position_shared` kind, read with the data file's path as written.
+pub(crate) fn position_deletes(
+    files: &Files,
+    v2: bool,
+) -> PolarsResult<PlIndexMap<usize, IcebergPositionDeletes>> {
+    let mut out = PlIndexMap::default();
+    let Some(deletes_col) = files.column("deletes") else {
+        return Ok(out);
+    };
+    // `iceberg.v2`: a delete row's `file_path` is matched to the data file's path as written
+    // (rule 12). `iceberg.v1` sends only `position` files.
+    let data_file_paths = if v2 {
+        Some(files.required("path")?.str()?.clone())
+    } else {
+        None
+    };
+    let lists = deletes_col.list()?;
+    for (i, entries) in lists.series_iter().enumerate() {
+        let Some(entries) = entries else {
+            polars_ensure!(
+                !v2,
+                ComputeError: "iceberg plugin deletes: null list of file {i}"
+            );
+            continue;
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        polars_ensure!(
+            !v2 || entries.null_count() == 0,
+            ComputeError: "iceberg plugin deletes: null delete of file {i}"
+        );
+        let entries = entries.struct_()?.fields_as_series();
+        if v2 {
+            let sizes = entries.iter().find(|s| s.name() == "size");
+            polars_ensure!(
+                sizes.is_some_and(|s| s.null_count() == 0),
+                ComputeError: "iceberg plugin deletes: null size of file {i}"
+            );
+        }
+        let kinds = entries
+            .iter()
+            .find(|s| s.name() == "kind")
+            .ok_or_else(|| polars_err!(ComputeError: "iceberg plugin deletes: no 'kind'"))?
+            .str()?
+            .clone();
+        let delete_paths = entries
+            .iter()
+            .find(|s| s.name() == "path")
+            .ok_or_else(|| polars_err!(ComputeError: "iceberg plugin deletes: no 'path'"))?
+            .str()?
+            .clone();
+        // Optional: absent from plugins that predate it.
+        let content_offsets = entries.iter().find(|s| s.name() == "content_offset");
+        if v2 && let Some(offsets) = content_offsets {
+            polars_ensure!(
+                offsets.i64()?.iter().flatten().all(|o| o >= 0),
+                ComputeError: "iceberg plugin deletes: negative content_offset of file {i}"
+            );
+        }
+        let content_offsets = content_offsets
+            .map(|s| s.cast(&DataType::UInt64))
+            .transpose()?;
+        let content_offsets = content_offsets.as_ref().map(|s| s.u64()).transpose()?;
+
+        let mut position = vec![];
+        let mut dv = None;
+        for (j, (kind, path)) in kinds.iter().zip(delete_paths.iter()).enumerate() {
+            let (Some(kind), Some(path)) = (kind, path) else {
+                polars_bail!(ComputeError: "iceberg plugin deletes: null kind or path")
+            };
+            match kind {
+                "position" => position.push(IcebergPositionDeleteFile {
+                    path: PlRefPath::new(&*path_to_open(path)),
+                    shared: false,
+                }),
+                "deletion_vector" => {
+                    polars_ensure!(
+                        !v2 || dv.is_none(),
+                        ComputeError: "iceberg plugin deletes: file {i} has two deletion vectors"
+                    );
+                    dv = Some(IcebergPositionDeletes::DeletionVector {
+                        path: PlRefPath::new(&*path_to_open(path)),
+                        content_offset: content_offsets.and_then(|c| c.get(j)),
+                    })
+                },
+                "position_shared" if v2 => position.push(IcebergPositionDeleteFile {
+                    path: PlRefPath::new(&*path_to_open(path)),
+                    shared: true,
+                }),
+                other => {
+                    polars_bail!(ComputeError: "iceberg plugin deletes: unknown kind {other:?}")
+                },
+            }
+        }
+        polars_ensure!(
+            !v2 || dv.is_none() || position.is_empty(),
+            ComputeError: "iceberg plugin deletes: file {i} has a deletion vector and position \
+            delete files"
+        );
+        out.insert(
+            i,
+            dv.unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes {
+                delete_files: Buffer::from(position),
+                data_file_path: data_file_paths
+                    .as_ref()
+                    .and_then(|paths| paths.get(i))
+                    .map(PlSmallStr::from),
+            }),
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_field_id(name: &str) -> PolarsResult<u32> {
     name.parse()
         .map_err(|_| polars_err!(ComputeError: "iceberg plugin: invalid field ID {name:?}"))
 }
@@ -286,7 +386,24 @@ fn idx_null_count_dtype(dtype: &DataType) -> DataType {
 
 /// Read a stream of struct arrays into a `DataFrame` of its fields. `None` if the stream's
 /// struct has no fields.
-fn import_struct_stream(stream: ArrowArrayStream) -> PolarsResult<Option<DataFrame>> {
+pub(crate) fn import_struct_stream(stream: ArrowArrayStream) -> PolarsResult<Option<DataFrame>> {
+    import_struct_series(stream)?
+        .map(|series| {
+            let height = series.len();
+            let columns = series
+                .struct_()?
+                .fields_as_series()
+                .into_iter()
+                .map(IntoColumn::into_column)
+                .collect();
+            DataFrame::new(height, columns)
+        })
+        .transpose()
+}
+
+/// Read a stream of struct arrays into a struct `Series`. `None` if the stream's struct has no
+/// fields.
+pub(crate) fn import_struct_series(stream: ArrowArrayStream) -> PolarsResult<Option<Series>> {
     let stream: ffi::ArrowArrayStream = unsafe { stream.transmute_into() };
     let mut reader = unsafe { ffi::ArrowArrayStreamReader::try_new(Box::new(stream))? };
 
@@ -307,21 +424,13 @@ fn import_struct_stream(stream: ArrowArrayStream) -> PolarsResult<Option<DataFra
         arrays.push(polars_arrow::array::new_empty_array(field.dtype.clone()));
     }
 
-    let series = Series::try_from((field, arrays))?;
-    let height = series.len();
-    let columns = series
-        .struct_()?
-        .fields_as_series()
-        .into_iter()
-        .map(IntoColumn::into_column)
-        .collect();
-    Ok(Some(DataFrame::new(height, columns)?))
+    Ok(Some(Series::try_from((field, arrays))?))
 }
 
 /// Build the parquet scan for a resolved dataset. Mirrors the `scan_parquet(...)` call of
 /// `_NativeIcebergScanData.to_lazyframe()`, with the schema supplied so no footer is read during
 /// planning.
-pub(super) fn build_scan(
+pub(crate) fn build_scan(
     scan: ResolvedScan,
     cloud_options: Option<CloudOptions>,
     cast_columns_policy: CastColumnsPolicy,

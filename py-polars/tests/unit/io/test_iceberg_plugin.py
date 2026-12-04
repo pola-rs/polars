@@ -12,12 +12,16 @@ import functools
 import importlib.metadata
 import io
 import json
+import math
 import operator
 import os
 import pickle
 import re
+import struct
 import sys
 import uuid
+import warnings
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,7 +43,13 @@ from pyiceberg.schema import Schema as IcebergSchema
 from pyiceberg.types import LongType, NestedField, StringType
 
 from tests.unit.io.test_iceberg import (
+    EQUALITY_FIXTURES,
+    _add_equality_deletes,
     _add_position_deletes,
+    _append_hand_built_data_file,
+    _keys,
+    format_file_uri_iceberg,
+    new_iceberg_scan_resolver,
     new_iceberg_table,
     sqlcatalog_uses_null_pool_connections,  # noqa: F401
 )
@@ -51,6 +61,13 @@ POLARS = f"polars=={importlib.metadata.version('polars')}"
 PLUGIN = f"polars_iceberg=={importlib.metadata.version('polars_iceberg')}"
 
 ID_V1 = "polars.io_plugin.iceberg.v1"
+ID_V2 = "polars.io_plugin.iceberg.v2"
+
+# Released plugins without `iceberg.v2` refuse equality deletes (CI also tests 0.1.1).
+requires_plugin_v2 = pytest.mark.skipif(
+    ID_V2 not in polars_iceberg._polars_io_plugin_ids,
+    reason="polars_iceberg without iceberg.v2",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -174,6 +191,7 @@ def test_iceberg_plugin_snapshot_id_not_found(metadata_path: str) -> None:
 
 def test_iceberg_plugin_ids() -> None:
     assert ID_V1 in plr._IO_PLUGIN_IDS
+    assert ID_V2 in plr._IO_PLUGIN_IDS
     assert ID_V1 in polars_iceberg._polars_io_plugin_ids
 
 
@@ -283,10 +301,22 @@ def test_iceberg_plugin_panic_is_error(
     capfd.readouterr()
 
 
+@pytest.mark.parametrize(
+    ("plugin_ids", "expect"),
+    [
+        # This Polars does not know v3.
+        ((ID_V1, ID_V2, "polars.io_plugin.iceberg.v3"), ID_V2),
+        ((ID_V1,), ID_V1),
+    ],
+)
 def test_iceberg_plugin_selects_newest_shared_id(
-    metadata_path: str, plmonkeypatch: PlMonkeyPatch
+    metadata_path: str,
+    plmonkeypatch: PlMonkeyPatch,
+    plugin_ids: tuple[str, ...],
+    expect: str,
 ) -> None:
-    newer = "polars.io_plugin.iceberg.v2"
+    if expect not in polars_iceberg._polars_io_plugin_ids:
+        pytest.skip(f"polars_iceberg without {expect}")
     requested = []
     capsule = polars_iceberg._capsule
 
@@ -294,11 +324,10 @@ def test_iceberg_plugin_selects_newest_shared_id(
         requested.append(id)
         return capsule(id)
 
-    # The plugin offers a newer ID too; this Polars only knows v1.
-    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1, newer))
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", plugin_ids)
     plmonkeypatch.setattr(polars_iceberg, "_capsule", _capsule)
     assert_frame_equal(pl.scan_iceberg(metadata_path).collect(), TEST_DF)
-    assert requested == [ID_V1]
+    assert requested == [expect]
 
 
 @pytest.mark.parametrize(
@@ -332,11 +361,23 @@ def test_iceberg_plugin_no_shared_id(
 def test_iceberg_plugin_unknown_capsule_name_refused(
     metadata_path: str, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    # Polars dispatches by the capsule name only, whatever the plugin claims.
-    other = "polars.io_plugin.iceberg.v2"
-    plmonkeypatch.setattr(
-        polars_iceberg, "_capsule", lambda _: polars_iceberg._capsule_for_testing(other)
+    import ctypes
+
+    # Polars dispatches by the capsule name only: the `iceberg.v1` entry point under
+    # another name is refused.
+    other = "polars.io_plugin.iceberg.v999"
+    assert other not in plr._IO_PLUGIN_IDS
+    get_pointer = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)(
+        ("PyCapsule_GetPointer", ctypes.pythonapi)
     )
+    new_capsule = ctypes.PYFUNCTYPE(
+        ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+    )(("PyCapsule_New", ctypes.pythonapi))
+    pointer = get_pointer(polars_iceberg._capsule(ID_V1), ID_V1.encode())
+    # The capsule points to `name`, which lives until the end of the test.
+    name = ctypes.create_string_buffer(other.encode())
+    capsule = new_capsule(pointer, name, None)
+    plmonkeypatch.setattr(polars_iceberg, "_capsule", lambda _: capsule)
     with pytest.raises(
         pl.exceptions.ComputeError,
         match=rf"unsupported polars_iceberg plugin ID \"{re.escape(other)}\"",
@@ -677,8 +718,9 @@ def test_iceberg_plugin_partition_scoped_position_deletes(
     remove_data_file: bool,
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
-    # Delete files referencing several data files are planned by PyIceberg (the plugin
-    # raises `NotImplementedError`, the PyIceberg planner falls back).
+    # Delete files referencing several data files: an `iceberg.v2` plugin plans them
+    # (`position_shared`); an `iceberg.v1` plugin raises `NotImplementedError` and the
+    # PyIceberg planner takes over.
     if planner is None:
         plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
     else:
@@ -712,14 +754,15 @@ def test_iceberg_plugin_partition_scoped_position_deletes(
         assert lf.select(pl.len()).collect().item() == expected.height
 
 
-def test_iceberg_plugin_partition_scoped_position_deletes_plugin_planner_raises(
-    tmp_path: Path,
+def test_iceberg_plugin_partition_scoped_position_deletes_v1_plugin_planner_raises(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     tbl = _new_table(tmp_path)
     tbl.append(TEST_DF.to_arrow())
     paths = _data_file_paths(tbl)
     tbl = _add_position_deletes(tbl, {paths[0]: [0]}, path_bounds=False)
 
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
     with pytest.raises(
         NotImplementedError,
         match="position delete file not limited to one data file",
@@ -767,9 +810,8 @@ def test_iceberg_plugin_decimal_partition_deletes_after_precision_widening(
     expected = pl.DataFrame(tbl.scan().to_arrow())
     assert expected.height == 2
 
-    if planner == "plugin":
-        # The delete file is matched (so the plugin reports it as unsupported, instead
-        # of ignoring it).
+    if planner == "plugin" and ID_V2 not in polars_iceberg._polars_io_plugin_ids:
+        # A v1-only plugin matches the delete file and refuses it.
         with pytest.raises(NotImplementedError, match="not limited to one data file"):
             pl.scan_iceberg(tbl).collect()
     else:
@@ -1692,3 +1734,1322 @@ def test_iceberg_plugin_top_k_with_deletes(
             pl.scan_iceberg(tbl).bottom_k(3, by="id").collect(engine="streaming"),
             df.bottom_k(3, by="id"),
         )
+
+
+def _scan_plan(
+    tbl: Any,
+    planner: str,
+    plmonkeypatch: PlMonkeyPatch,
+    *,
+    snapshot_id: int | None = None,
+    fast_deletion_count: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """The serialized parquet scan of `tbl` as planned by `planner`."""
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+    resolver = new_iceberg_scan_resolver(tbl)
+    resolver.snapshot_id = snapshot_id
+    resolver.fast_deletion_count = fast_deletion_count
+    resolved = resolver.to_dataset_scan(**kwargs)
+    assert resolved is not None
+    lf, _ = resolved
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="'json' serialization format")
+        scan: dict[str, Any] = json.loads(lf.serialize(format="json"))["Scan"]
+    return scan
+
+
+def _plan_parts(scan: dict[str, Any]) -> dict[str, Any]:
+    """
+    What a planner decides, comparable across planners.
+
+    Known differences, removed here: the files of an equality group and the position
+    delete files of a data file are in any order; only the plugin sends the offset of a
+    deletion vector; Series names; the PyIceberg planner leaves out the identity values
+    of trailing files that lack the field and have no `initial-default` (null either
+    way).
+    """
+    args = scan["unified_scan_args"]
+    n = len(scan["sources"]["Paths"])
+    deletes = args["deletion_files"]
+    if deletes is not None:
+        for group in deletes["Iceberg"]["equality_groups"]:
+            group["files"].sort(key=lambda f: f["path"]["inner"])
+        for d in deletes["Iceberg"]["by_source"].values():
+            if d["position"] is not None and "DeletionVector" in d["position"]:
+                d["position"]["DeletionVector"]["content_offset"] = None
+            if d["position"] is not None and "PositionDeletes" in d["position"]:
+                d["position"]["PositionDeletes"]["delete_files"].sort(
+                    key=lambda f: f["path"]["inner"]
+                )
+    defaults = _decode_series(args["default_values"])
+    if defaults is not None:
+        iceberg = defaults["Iceberg"]
+        for id, values in iceberg["identity_transformed_partition_fields"].items():
+            if "Ok" in values and id not in iceberg["initial_defaults"]:
+                values["Ok"] += [None] * (n - len(values["Ok"]))
+    statistics = args["table_statistics"]
+    return {
+        "sources": scan["sources"],
+        "source_sizes": args["source_sizes"],
+        "row_count": args["row_count"],
+        "deletion_files": deletes,
+        "default_values": defaults,
+        "column_mapping": args["column_mapping"],
+        "table_statistics": (
+            None
+            if statistics is None
+            else (
+                pl.read_ipc_stream(bytes(statistics[0])).to_dict(as_series=False),
+                statistics[1],
+            )
+        ),
+    }
+
+
+def _decode_series(value: Any) -> Any:
+    """`value` with each serialized Series or scalar column as its values."""
+    if isinstance(value, dict):
+        if set(value) == {"Series"}:
+            frame = pl.read_ipc_stream(io.BytesIO(bytes(value["Series"]["inner"])))
+            return frame.to_series().to_list()
+        if set(value) == {"Scalar"}:
+            scalar = value["Scalar"]
+            frame = pl.read_ipc_stream(io.BytesIO(bytes(scalar["unit_series"])))
+            return frame.to_series().to_list() * scalar["length"]
+        return {k: _decode_series(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode_series(v) for v in value]
+    return value
+
+
+def _plan_queries(tbl: Any) -> dict[str, dict[str, Any]]:
+    first = tbl.schema().fields[0].name
+    parent = tbl.current_snapshot().parent_snapshot_id
+    return {
+        "unfiltered": {},
+        "filtered": {
+            "filter_columns": [first],
+            "pyarrow_predicate": f"pa.compute.field('{first}') >= 2",
+        },
+        "previous_snapshot": {"snapshot_id": parent},
+    }
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("query", ["unfiltered", "filtered", "previous_snapshot"])
+@pytest.mark.parametrize("name", sorted(EQUALITY_FIXTURES))
+def test_iceberg_plugin_equality_plan_matches_pyiceberg(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, name: str, query: str
+) -> None:
+    tbl, _ = EQUALITY_FIXTURES[name](tmp_path)
+    kwargs = _plan_queries(tbl)[query]
+
+    plans = {
+        planner: _plan_parts(_scan_plan(tbl, planner, plmonkeypatch, **kwargs))
+        for planner in ("pyiceberg", "plugin")
+    }
+    for part in plans["pyiceberg"]:
+        assert plans["plugin"][part] == plans["pyiceberg"][part], part
+
+
+def _scope_value(value: Any) -> Any:
+    """A partition value as the equality scope compares it (`iceberg.v2` rule 3)."""
+    if isinstance(value, float):
+        return ("float", "NaN" if math.isnan(value) else struct.pack(">d", value))
+    if isinstance(value, uuid.UUID):
+        return value.bytes
+    return value
+
+
+def _effective_pairs(scan: dict[str, Any]) -> set[tuple[str, str]]:
+    """(data file, equality delete file) pairs that the plan applies."""
+    sources = [p["inner"] for p in scan["sources"]["Paths"]]
+    deletes = scan["unified_scan_args"]["deletion_files"]
+    if deletes is None:
+        return set()
+    groups = deletes["Iceberg"]["equality_groups"]
+    pairs = set()
+    for source, file_deletes in deletes["Iceberg"]["by_source"].items():
+        refs = file_deletes["equality"]
+        if refs is None:
+            continue
+        for group in refs["groups"]:
+            for f in groups[group]["files"]:
+                if f["data_sequence_number"] > refs["data_sequence_number"]:
+                    pairs.add((sources[int(source)], f["path"]["inner"]))
+    return pairs
+
+
+def _live_entries(tbl: Any, snapshot_id: int | None = None) -> list[Any]:
+    """Live manifest entries, in manifest-list and manifest order."""
+    snapshot = (
+        tbl.current_snapshot()
+        if snapshot_id is None
+        else tbl.snapshot_by_id(snapshot_id)
+    )
+    return [
+        e
+        for m in snapshot.manifests(tbl.io)
+        for e in m.fetch_manifest_entry(tbl.io, discard_deleted=True)
+    ]
+
+
+def _check_conformance(
+    tbl: Any,
+    scan: dict[str, Any],
+    *,
+    snapshot_id: int | None = None,
+    partitions: dict[str, tuple[Any, ...]] | None = None,
+    complete: bool = True,
+) -> None:
+    """
+    Check a plan against the manifest entries (`iceberg.v2` rules 3-8).
+
+    Independent of both planners. `partitions` replaces the partition tuples of the
+    named files (PyIceberg decodes doubles as float32). Unless the plan is `complete`
+    (filtered scans), only the planned data files are checked.
+    """
+    from pyiceberg.transforms import VoidTransform
+
+    entries = [
+        e for e in _live_entries(tbl, snapshot_id) if e.data_file.record_count != 0
+    ]
+    specs = tbl.specs()
+
+    def partition(file: Any) -> tuple[Any, ...]:
+        if partitions is not None and file.file_path in partitions:
+            return partitions[file.file_path]
+        return tuple(_scope_value(v) for v in file.partition)
+
+    data = {e.data_file.file_path: e for e in entries if e.data_file.content == 0}
+    eq = [e for e in entries if e.data_file.content == 2]
+
+    sources = [p["inner"] for p in scan["sources"]["Paths"]]
+    # Sources in manifest order, without files of no records.
+    if complete:
+        assert sources == list(data)
+    else:
+        assert sources == [p for p in data if p in set(sources)]
+
+    expect = set()
+    for path in sources:
+        d = data[path]
+        for e in eq:
+            spec = specs[e.data_file.spec_id]
+            same_scope = all(
+                isinstance(f.transform, VoidTransform) for f in spec.fields
+            ) or (
+                e.data_file.spec_id == d.data_file.spec_id
+                and partition(e.data_file) == partition(d.data_file)
+            )
+            if same_scope and e.sequence_number > d.sequence_number:
+                expect.add((path, e.data_file.file_path))
+    # Sound and complete: neither planner omits a delete by proof (rule 7).
+    assert _effective_pairs(scan) == expect
+
+    args = scan["unified_scan_args"]
+    deletes = args["deletion_files"]
+    if deletes is not None:
+        groups = deletes["Iceberg"]["equality_groups"]
+        referenced = set()
+        for source, file_deletes in deletes["Iceberg"]["by_source"].items():
+            refs = file_deletes["equality"]
+            if refs is None:
+                continue
+            path = sources[int(source)]
+            assert refs["data_sequence_number"] == data[path].sequence_number
+            assert refs["groups"] == sorted(set(refs["groups"]))
+            referenced.update(refs["groups"])
+        assert referenced == set(range(len(groups)))
+        for group in groups:
+            paths = [f["path"]["inner"] for f in group["files"]]
+            assert len(paths) == len(set(paths))
+        if referenced:
+            assert args["row_count"] is None
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("planner", ["pyiceberg", "plugin"])
+@pytest.mark.parametrize("name", sorted(EQUALITY_FIXTURES))
+def test_iceberg_plugin_equality_plan_conforms(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, name: str, planner: str
+) -> None:
+    tbl, _ = EQUALITY_FIXTURES[name](tmp_path)
+    for kwargs in _plan_queries(tbl).values():
+        scan = _scan_plan(tbl, planner, plmonkeypatch, **kwargs)
+        _check_conformance(
+            tbl,
+            scan,
+            snapshot_id=kwargs.get("snapshot_id"),
+            complete="filter_columns" not in kwargs,
+        )
+    if planner == "plugin":
+        for snapshot in tbl.snapshots()[-2:]:
+            _check_position_deletes(tbl, snapshot.snapshot_id)
+
+
+def _added_files(tbl: Any) -> list[str]:
+    """The files the current snapshot added."""
+    current = tbl.current_snapshot().snapshot_id
+    return [
+        e.data_file.file_path
+        for e in _live_entries(tbl)
+        if e.status == 1 and e.snapshot_id == current
+    ]
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_equality_deletes_double_partitions(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.typedef import Record
+    from pyiceberg.types import DoubleType, FloatType
+
+    # The plugin compares double partition values exactly (`iceberg.v2` rule 3); the
+    # PyIceberg planner refuses them, as PyIceberg 0.12 reads them as float32.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", FloatType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+    )
+    # A float partition value, compared as a double after the promotion.
+    tbl.append(pa.table({"k": [1, 2], "p": pa.array([0.5, 0.5], pa.float32())}))
+    partitions = dict.fromkeys(_added_files(tbl), (_scope_value(0.5),))
+    with tbl.update_schema() as update:
+        update.update_column("p", DoubleType())
+    tbl.refresh()
+
+    # 0.1 and its neighbour are one float32; -0.0 and 0.0 are two partitions.
+    values = [0.1, math.nextafter(0.1, 1.0), float("nan"), -0.0, 0.0]
+    rows = [(1, 0.5), (2, 0.5)]
+    for i, p in enumerate(values):
+        data = pa.table({"k": [10 + i, 20 + i], "p": [p, p]})
+        tbl = _add_equality_deletes(tbl, _keys(), [1], partition=Record(p), data=data)
+        partitions.update(dict.fromkeys(_added_files(tbl), (_scope_value(p),)))
+        rows += [(10 + i, p), (20 + i, p)]
+    # Deletes of the same keys in four partitions; the NaN differs in its bits.
+    nan = struct.unpack(">d", struct.pack(">Q", 0x7FF8000000000001))[0]
+    for p in [0.1, nan, -0.0, 0.5]:
+        tbl = _add_equality_deletes(
+            tbl, _keys(1, 10, 11, 12, 13, 14), [1], partition=Record(p)
+        )
+        partitions.update(dict.fromkeys(_added_files(tbl), (_scope_value(p),)))
+
+    deleted = {"(10, 0.1)", "(12, nan)", "(13, -0.0)", "(1, 0.5)"}
+    expect = sorted(repr(r) for r in rows if repr(r) not in deleted)
+    assert len(expect) == len(rows) - len(deleted)
+    out = pl.scan_iceberg(tbl).collect()
+    assert sorted(repr(r) for r in out.rows()) == expect
+    _check_conformance(
+        tbl, _scan_plan(tbl, "plugin", plmonkeypatch), partitions=partitions
+    )
+
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
+    with pytest.raises(NotImplementedError, match="floating-point value"):
+        pl.scan_iceberg(tbl).collect()
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_equality_output_in_batches(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Group references count over the whole `equality_groups` stream.
+    tbl, expect = EQUALITY_FIXTURES["scopes"](tmp_path)
+    whole = _plan_parts(_scan_plan(tbl, "plugin", plmonkeypatch))
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLUGIN_TESTING_FAIL", "split_batches")
+    assert _plan_parts(_scan_plan(tbl, "plugin", plmonkeypatch)) == whole
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == sorted(expect)
+
+
+# The output checks of the host, by testing case of the plugin.
+_MALFORMED_OUTPUTS = {
+    "null_deletes_list": "deletes: null list of file 0",
+    "null_delete": "deletes: null delete of file 0",
+    "null_equality_groups_list": "files.equality_groups: null list",
+    "null_group_ref": "files.equality_groups: null element",
+    "null_group": "equality_groups: null row",
+    "null_equality_ids": "equality_groups.equality_ids: null list",
+    "null_equality_id": "equality_groups.equality_ids: null element",
+    "null_group_files": "equality_groups.files: null list",
+    "null_group_file": "equality_groups.files: null file",
+    "null_group_file_path": "null path, sequence number or size",
+    "null_group_file_sequence_number": "null path, sequence number or size",
+    "null_group_file_size": "null path, sequence number or size",
+    "group_ref_out_of_range": "reference unknown group",
+    "group_ref_repeated": "reference group 0 twice",
+    "missing_sequence_number": "has equality groups and no data sequence number",
+    "empty_group": "group 0 has no files",
+    "empty_equality_ids": "expected ascending distinct IDs",
+    "ids_not_ascending": "expected ascending distinct IDs",
+    "id_not_in_keys": "is not in equality_keys",
+    "path_twice_in_group": "twice",
+    "unreferenced_group": "is not referenced",
+    "vector_beside_position": "has a deletion vector and position delete files",
+    "row_count_with_equality": "row count with equality deletes",
+    "row_count_with_shared": "row count with shared position delete files",
+    "constants_present_without_constants": "without constants",
+    "two_vectors": "has two deletion vectors",
+    # The list of kinds is closed.
+    "unknown_kind": 'deletes: unknown kind "unknown"',
+    "float_key": "has type f64",
+    "key_field_id_differs": "equality_keys: field",
+    "table_values_two_rows": "table_values: 2 rows, expected at most 1",
+    # Types are checked before values are converted.
+    "float_group_ref": "files: 'equality_groups' has type",
+    "float_sequence_number": "files: 'data_sequence_number' has type",
+    "float_equality_id": "equality_groups: 'equality_ids' has type",
+    "missing_deletes": "files: missing column 'deletes'",
+    "null_delete_size": "deletes: null size",
+}
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("case", sorted(_MALFORMED_OUTPUTS))
+def test_iceberg_plugin_equality_malformed_output_refused(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, case: str
+) -> None:
+    tbl, _ = EQUALITY_FIXTURES["scopes"](tmp_path)
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLUGIN_TESTING_FAIL", f"malformed:{case}")
+    with pytest.raises(
+        pl.exceptions.ComputeError, match=re.escape(_MALFORMED_OUTPUTS[case])
+    ):
+        pl.scan_iceberg(tbl).collect()
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("planner", ["plugin", None])
+@pytest.mark.parametrize(
+    ("case", "error", "match"),
+    [
+        # A struct field with a child of type `ICEBERG:type` "variant", which this
+        # host cannot read: the default planner plans the table with PyIceberg.
+        ("foreign_type", NotImplementedError, 'type "variant" of field "foreign.v"'),
+        # An extension type `iceberg.v2` does not use, without `ICEBERG:type`:
+        # malformed output, also with the default planner.
+        ("unlisted_type", pl.exceptions.ComputeError, 'field "ext" has type'),
+    ],
+)
+def test_iceberg_plugin_types_outside_the_list_refused(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    case: str,
+    error: type[Exception],
+    match: str,
+    planner: str | None,
+) -> None:
+    tbl, expect = EQUALITY_FIXTURES["scopes"](tmp_path)
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLUGIN_TESTING_FAIL", f"malformed:{case}")
+    if planner is None:
+        plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    if planner is None and error is NotImplementedError:
+        rows = pl.scan_iceberg(tbl).collect().rows()
+        assert sorted(rows, key=repr) == sorted(expect, key=repr)
+    else:
+        with pytest.raises(error, match=re.escape(match)):
+            pl.scan_iceberg(tbl).collect()
+
+
+def test_iceberg_plugin_v1_only_shared_position_deletes(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # A position delete file of a partition: `iceberg.v2` plans it.
+    tbl = _new_table(tmp_path)
+    path = _data_file_paths(tbl)[0]
+    tbl = _add_position_deletes(tbl, {path: [0]}, path_bounds=False)
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
+    with pytest.raises(
+        NotImplementedError,
+        match=re.escape(
+            f"provides {ID_V1}; `pip install --upgrade 'polars_iceberg>=0.2.0'` "
+            f"provides {ID_V2}"
+        ),
+    ) as e:
+        pl.scan_iceberg(tbl).collect()
+    assert "not limited to one data file" in str(e.value)
+
+
+def test_iceberg_plugin_v1_only_other_refusal(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Plugin 0.2.0 refuses this table too: no upgrade hint.
+    import pyarrow as pa
+    from pyiceberg.manifest import FileFormat
+
+    tbl = _new_table(tmp_path)
+    tbl = _append_hand_built_data_file(
+        tbl,
+        pa.table({"a": pa.array([1], pa.int64()), "b": ["x"]}),
+        file_format=FileFormat.ORC,
+    )
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
+    with pytest.raises(NotImplementedError, match="non-parquet data file format") as e:
+        pl.scan_iceberg(tbl).collect()
+    assert "pip install" not in str(e.value)
+
+
+@pytest.mark.parametrize("planner", [None, "plugin"])
+def test_iceberg_plugin_v1_only_equality_deletes(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str | None
+) -> None:
+    # A plugin that provides only `iceberg.v1` refuses equality deletes: PyIceberg
+    # plans the scan, or the error names the upgrade.
+    tbl, expect = EQUALITY_FIXTURES["basic"](tmp_path)
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
+    if planner is None:
+        plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+        assert sorted(pl.scan_iceberg(tbl).collect().rows()) == sorted(expect)
+    else:
+        with pytest.raises(
+            NotImplementedError,
+            match=re.escape(
+                f"provides {ID_V1}; `pip install --upgrade 'polars_iceberg>=0.2.0'` "
+                f"provides {ID_V2}"
+            ),
+        ):
+            pl.scan_iceberg(tbl).collect()
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_equality_deletes_verbose(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    tbl, _ = EQUALITY_FIXTURES["scopes"](tmp_path)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    pl.scan_iceberg(tbl).collect()
+    stderr = capfd.readouterr().err
+    assert f"plugin ID: {ID_V2}" in stderr
+    assert "num_equality_delete_groups: 3, num_equality_delete_files: 3" in stderr
+    assert "plan with PyIceberg" not in stderr
+
+
+def _check_shared_rows(
+    tbl: Any, plmonkeypatch: PlMonkeyPatch, snapshot_id: int | None = None
+) -> None:
+    """
+    Check the rows of the plugin's plan against the PyIceberg reader.
+
+    Read natively, with `position_shared` files; no row count from metadata when one is
+    listed (rule 8), also with `fast_deletion_count`.
+    """
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    expect = pl.scan_iceberg(
+        tbl, snapshot_id=snapshot_id, reader_override="pyiceberg"
+    ).collect()
+    for fast_deletion_count in (False, True):
+        lf = pl.scan_iceberg(
+            tbl, snapshot_id=snapshot_id, fast_deletion_count=fast_deletion_count
+        )
+        assert_frame_equal(lf.collect(), expect, check_row_order=False)
+        assert lf.select(pl.len()).collect().item() == expect.height
+    scan = _scan_plan(
+        tbl, "plugin", plmonkeypatch, snapshot_id=snapshot_id, fast_deletion_count=True
+    )
+    deletes = scan["unified_scan_args"]["deletion_files"]
+    shared = [
+        f
+        for d in ([] if deletes is None else deletes["Iceberg"]["by_source"].values())
+        if d["position"] is not None and "PositionDeletes" in d["position"]
+        for f in d["position"]["PositionDeletes"]["delete_files"]
+        if f["shared"]
+    ]
+    if shared:
+        assert scan["unified_scan_args"]["row_count"] is None
+
+
+def _plugin_deletes(tbl: Any, snapshot_id: int | None = None) -> dict[str, list[Any]]:
+    """
+    The deletes the plugin lists per data file, as tuples.
+
+    `(kind, path, content_offset, size, record_count, content_size_in_bytes)`.
+    """
+    from polars._utils.wrap import wrap_df
+
+    files = wrap_df(
+        plr._iceberg_plugin_files_for_testing(
+            polars_iceberg._capsule(ID_V2),
+            metadata_location=tbl.metadata_location,
+            snapshot_id=snapshot_id,
+            row_filter=None,
+            filter_columns=None,
+        )
+    )
+    fields = (
+        "kind",
+        "path",
+        "content_offset",
+        "size",
+        "record_count",
+        "content_size_in_bytes",
+    )
+    return {
+        row["path"]: [tuple(d[f] for f in fields) for d in row["deletes"]]
+        for row in files.select("path", "deletes").iter_rows(named=True)
+    }
+
+
+def _plugin_files(
+    tbl: Any, snapshot_id: int | None = None
+) -> dict[str, list[tuple[str, str]]]:
+    """The deletes the plugin lists per data file, as `(kind, path)`."""
+    return {
+        path: [(d[0], d[1]) for d in deletes]
+        for path, deletes in _plugin_deletes(tbl, snapshot_id).items()
+    }
+
+
+def _local_path(path: str) -> str:
+    """The local path of a `file` URI (also `file://C:/`), or a path."""
+    return re.sub(r"^file:(//)?(/(?=[A-Za-z]:/))?", "", path)
+
+
+def _avro_file(path: str) -> tuple[dict[str, str], list[Any]]:
+    """
+    The metadata and records of an Avro object container file.
+
+    Decoded with the file's own schema, not PyIceberg's read schemas. Records are dicts
+    by field name; arrays of logical type `map` (Iceberg's maps with non-string keys)
+    are dicts; decimals are unscaled ints, uuids `uuid.UUID`.
+    """
+    import zlib
+
+    buf = io.BytesIO(Path(_local_path(path)).read_bytes())
+
+    def long() -> int:
+        shift = n = 0
+        while True:
+            b = buf.read(1)[0]
+            n |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                return (n >> 1) ^ -(n & 1)
+
+    def raw() -> bytes:
+        return buf.read(long())
+
+    names: dict[str, Any] = {}
+
+    def register(schema: Any) -> None:
+        if isinstance(schema, list):
+            for s in schema:
+                register(s)
+        elif isinstance(schema, dict):
+            if "name" in schema and schema.get("type") in ("record", "fixed", "enum"):
+                names[schema["name"]] = schema
+            for f in schema.get("fields", []):
+                register(f["type"])
+            for key in ("items", "values"):
+                if key in schema:
+                    register(schema[key])
+            if isinstance(schema.get("type"), (dict, list)):
+                register(schema["type"])
+
+    def logical(schema: dict[str, Any], value: Any) -> Any:
+        match schema.get("logicalType"):
+            case "decimal":
+                return int.from_bytes(value, "big", signed=True)
+            case "uuid":
+                if isinstance(value, bytes):
+                    return uuid.UUID(bytes=value)
+                return uuid.UUID(value)
+        return value
+
+    def read(schema: Any) -> Any:
+        if isinstance(schema, list):
+            return read(schema[long()])
+        if isinstance(schema, str):
+            schema = names.get(schema, {"type": schema})
+        kind = schema["type"]
+        if isinstance(kind, (dict, list)):
+            return read(kind)
+        if kind in names:
+            return read(names[kind])
+        match kind:
+            case "null":
+                return None
+            case "boolean":
+                return buf.read(1) != b"\x00"
+            case "int" | "long":
+                return long()
+            case "float":
+                return struct.unpack("<f", buf.read(4))[0]
+            case "double":
+                return struct.unpack("<d", buf.read(8))[0]
+            case "bytes":
+                return logical(schema, raw())
+            case "string":
+                return logical(schema, raw().decode())
+            case "fixed":
+                return logical(schema, buf.read(schema["size"]))
+            case "enum":
+                return schema["symbols"][long()]
+            case "array" | "map":
+                items: list[Any] = []
+                while count := long():
+                    if count < 0:
+                        count = -count
+                        long()
+                    for _ in range(count):
+                        if kind == "map":
+                            items.append((raw().decode(), read(schema["values"])))
+                        else:
+                            items.append(read(schema["items"]))
+                if kind == "map":
+                    return dict(items)
+                if schema.get("logicalType") == "map":
+                    return {i["key"]: i["value"] for i in items}
+                return items
+            case "record":
+                return {f["name"]: read(f["type"]) for f in schema["fields"]}
+        msg = f"Avro type {kind}"
+        raise NotImplementedError(msg)
+
+    container = buf
+    assert buf.read(4) == b"Obj\x01"
+    meta = {k: v.decode() for k, v in read({"type": "map", "values": "bytes"}).items()}
+    sync = buf.read(16)
+    schema = json.loads(meta["avro.schema"])
+    register(schema)
+    codec = meta.get("avro.codec", "null")
+    assert codec in ("null", "deflate"), codec
+    records: list[Any] = []
+    while container.tell() < len(container.getbuffer()):
+        buf = container
+        count = long()
+        block = raw()
+        assert buf.read(16) == sync
+        buf = io.BytesIO(block if codec == "null" else zlib.decompress(block, -15))
+        records.extend(read(schema) for _ in range(count))
+    return meta, records
+
+
+def _manifest_entries(tbl: Any, snapshot_id: int | None = None) -> list[Any]:
+    """
+    The live entries of a snapshot's manifests, decoded by `_avro_file`.
+
+    Data file fields, with the manifest's `spec_id` and the inherited `sequence_number`.
+    """
+    snapshot = (
+        tbl.current_snapshot()
+        if snapshot_id is None
+        else tbl.snapshot_by_id(snapshot_id)
+    )
+    entries = []
+    for manifest in _avro_file(snapshot.manifest_list)[1]:
+        for entry in _avro_file(manifest["manifest_path"])[1]:
+            if entry["status"] == 2:
+                continue
+            sequence_number = entry.get("sequence_number")
+            if sequence_number is None and entry["status"] == 1:
+                sequence_number = manifest.get("sequence_number")
+            entries.append(
+                {
+                    **entry["data_file"],
+                    "spec_id": manifest.get("partition_spec_id", 0),
+                    "sequence_number": sequence_number or 0,
+                }
+            )
+    return entries
+
+
+def _check_position_deletes(tbl: Any, snapshot_id: int | None = None) -> None:
+    """
+    Check the position deletes and vectors of a plan against the manifests.
+
+    The plan is `_plugin_deletes`; the manifests are decoded by `_avro_file`. As
+    `iceberg.v2` rules 9 and 12: same spec and partition, sequence number `>=`, a
+    referenced data file or `file_path` bounds that can match the data file's path as
+    written; a vector supersedes position delete files. `position` for a file whose
+    metadata names one data file. A vector's offset and length select a blob of the
+    data file. Rule 11: no plan if a file that names a data file has another spec or
+    partition and is not older than it, or is an older vector.
+    """
+    entries = [e for e in _manifest_entries(tbl, snapshot_id) if e["record_count"] != 0]
+
+    def scope(file: Any) -> tuple[Any, ...]:
+        values = file["partition"].values()
+        return (file["spec_id"], *(_scope_value(v) for v in values))
+
+    def bound(file: Any, key: str) -> bytes | None:
+        return (file.get(key) or {}).get(2147483546)
+
+    def referenced(file: Any) -> str | None:
+        lower, upper = bound(file, "lower_bounds"), bound(file, "upper_bounds")
+        path: str | None = file.get("referenced_data_file")
+        if path is None and lower is not None and lower == upper:
+            path = lower.decode()
+        return path
+
+    data = {e["file_path"]: e for e in entries if e.get("content", 0) == 0}
+    deletes = [e for e in entries if e.get("content", 0) == 1]
+    refused = [
+        (f["file_path"], path)
+        for f in deletes
+        if (path := referenced(f)) in data
+        and (
+            (
+                f["file_format"] == "PUFFIN"
+                and f["sequence_number"] < data[path]["sequence_number"]
+            )
+            or (
+                scope(f) != scope(data[path])
+                and f["sequence_number"] >= data[path]["sequence_number"]
+            )
+        )
+    ]
+    if refused:
+        with pytest.raises(
+            NotImplementedError,
+            match=r"of another partition spec or partition|older than its data file",
+        ):
+            _plugin_deletes(tbl, snapshot_id)
+        return
+    listed = _plugin_deletes(tbl, snapshot_id)
+
+    assert sorted(listed) == sorted(data)
+    for path, listed_deletes in listed.items():
+        d = data[path]
+        position, vectors = set(), set()
+        for f in deletes:
+            if scope(f) != scope(d) or f["sequence_number"] < d["sequence_number"]:
+                continue
+            lower, upper = bound(f, "lower_bounds"), bound(f, "upper_bounds")
+            target = referenced(f)
+            if target is not None and target != path:
+                continue
+            if target is None and lower is not None and upper is not None:
+                if not (lower <= path.encode() <= upper):
+                    continue
+            record_count = f["record_count"] if f["record_count"] >= 0 else None
+            if f["file_format"] == "PUFFIN":
+                assert target is not None
+                vectors.add(
+                    (
+                        "deletion_vector",
+                        f["file_path"],
+                        f["content_offset"],
+                        f["file_size_in_bytes"],
+                        record_count,
+                        f["content_size_in_bytes"],
+                    )
+                )
+            else:
+                position.add(
+                    (
+                        "position" if target is not None else "position_shared",
+                        f["file_path"],
+                        None,
+                        f["file_size_in_bytes"],
+                        record_count,
+                        None,
+                    )
+                )
+        expected = vectors or position
+        assert Counter(listed_deletes) == Counter(expected), (path, expected)
+        for kind, delete_path, offset, _, _, length in listed_deletes:
+            if kind != "deletion_vector":
+                continue
+            blobs = _puffin_blobs(delete_path)
+            if offset is not None:
+                blobs = [
+                    b for b in blobs if (b["offset"], b["length"]) == (offset, length)
+                ]
+                assert len(blobs) == 1, (path, delete_path, offset)
+            targets = [
+                b["properties"]["referenced-data-file"]
+                for b in blobs
+                if b["type"] == "deletion-vector-v1"
+            ]
+            assert targets.count(path) == 1, (path, delete_path, offset)
+
+
+def _puffin_blobs(path: str) -> list[Any]:
+    """The blobs of a Puffin file's footer."""
+    data = Path(_local_path(path)).read_bytes()
+    # Footer: magic, payload, payload size (4, LE), flags (4), magic.
+    size = int.from_bytes(data[-12:-8], "little")
+    blobs: list[Any] = json.loads(data[-12 - size : -12])["blobs"]
+    return blobs
+
+
+def _shared_position_table(tmp_path: Path, *, vector: bool) -> Any:
+    """Position delete files of a partition: of two data files, and without bounds."""
+    import pyarrow as pa
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+    )
+    for ks, ps in [([1, 2, 3], ["a"] * 3), ([4, 5, 6], ["a"] * 3), ([7, 8], ["b"] * 2)]:
+        tbl.append(pa.table({"k": pa.array(ks, pa.int64()), "p": ps}))
+    # Data files by their first key.
+    by_key = {
+        pl.read_parquet(f.file_path.removeprefix("file://"))["k"][0]: f.file_path
+        for f in _plugin_data_files(tbl)
+    }
+    a1, a2, b1 = by_key[1], by_key[4], by_key[7]
+    tbl = _add_position_deletes(
+        tbl, {a1: [0], a2: [1]}, single_delete_file=True, partition=Record("a")
+    )
+    tbl = _add_position_deletes(tbl, {b1: [0]}, partition=Record("b"))
+    tbl = _add_position_deletes(
+        tbl, {a1: [1]}, path_bounds=False, partition=Record("a")
+    )
+    if vector:
+        # Supersedes the shared files for this data file only.
+        tbl = _add_position_deletes(
+            tbl, {a2: [2]}, deletion_vectors=True, partition=Record("a")
+        )
+        tbl = _add_equality_deletes(tbl, _keys(8), [1], partition=Record("b"))
+    # Newer than every delete.
+    tbl.append(pa.table({"k": pa.array([9], pa.int64()), "p": ["a"]}))
+    return tbl
+
+
+def _plugin_data_files(tbl: Any) -> list[Any]:
+    return [e.data_file for e in _live_entries(tbl) if e.data_file.content == 0]
+
+
+@requires_plugin_v2
+@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
+@pytest.mark.parametrize("vector", [False, True])
+def test_iceberg_plugin_shared_position_deletes_listed_and_read(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, vector: bool
+) -> None:
+    tbl = _shared_position_table(tmp_path, vector=vector)
+    for snapshot in tbl.snapshots():
+        _check_position_deletes(tbl, snapshot.snapshot_id)
+    kinds = sorted(k for listed in _plugin_files(tbl).values() for k, _ in listed)
+    expect = (
+        ["deletion_vector", "position", "position_shared", "position_shared"]
+        if vector
+        else ["position", *["position_shared"] * 4]
+    )
+    assert kinds == expect
+
+    # Each data file keeps the rows of a shared file that name it (rule 9); the vector
+    # supersedes the shared files of its data file only.
+    rows = (
+        [(3, "a"), (4, "a"), (5, "a"), (9, "a")]
+        if vector
+        else [(3, "a"), (4, "a"), (6, "a"), (8, "b"), (9, "a")]
+    )
+    if not vector:
+        # The PyIceberg reader cannot apply the equality delete of the other table.
+        _check_shared_rows(tbl, plmonkeypatch)
+    for planner in ("plugin", "pyiceberg"):
+        plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+        for fast_deletion_count in (False, True):
+            lf = pl.scan_iceberg(tbl, fast_deletion_count=fast_deletion_count)
+            assert sorted(lf.collect().rows()) == rows
+            assert lf.select(pl.len()).collect().item() == len(rows)
+    scan = _scan_plan(tbl, "plugin", plmonkeypatch, fast_deletion_count=True)
+    assert scan["unified_scan_args"]["row_count"] is None
+
+
+@requires_plugin_v2
+@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
+@pytest.mark.parametrize(
+    ("data_dir", "other_dir"),
+    [
+        ("file://C:/w", "file:///C:/w"),
+        ("file:///C:/w", "file://C:/w"),
+        # A host with a port: opened unchanged (rule 12).
+        ("file://h:8020/w", "file:///h:8020/w"),
+    ],
+)
+def test_iceberg_plugin_paths_compared_as_written(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, data_dir: str, other_dir: str
+) -> None:
+    import pyarrow as pa
+
+    tbl = _new_table(tmp_path)
+    for name in "abc":
+        tbl = _append_hand_built_data_file(
+            tbl,
+            pa.table({"a": pa.array([1], pa.int64()), "b": ["x"]}),
+            file_path=f"{data_dir}/{name}.parquet",
+        )
+    # Deletes name data files by their manifest path, as written (rule 12): those in
+    # the other spelling match none.
+    for d in (data_dir, other_dir):
+        a, b, c = (f"{d}/{name}.parquet" for name in "abc")
+        tbl = _add_position_deletes(
+            tbl, {a: [0]}, referenced_data_file=True, path_bounds=False
+        )
+        tbl = _add_position_deletes(tbl, {a if d == data_dir else b: [0]})
+        # Bounds a..c: also b.
+        tbl = _add_position_deletes(tbl, {a: [0], c: [0]}, single_delete_file=True)
+        tbl = _add_position_deletes(
+            tbl, {c if d == data_dir else b: [0]}, deletion_vectors=True
+        )
+
+    kinds = {
+        path: sorted(kind for kind, _ in deletes)
+        for path, deletes in _plugin_files(tbl).items()
+        if path.startswith(data_dir + "/")
+    }
+    assert kinds == {
+        f"{data_dir}/a.parquet": ["position", "position", "position_shared"],
+        f"{data_dir}/b.parquet": ["position_shared"],
+        f"{data_dir}/c.parquet": ["deletion_vector"],
+    }
+    _check_position_deletes(tbl)
+
+    # Two files of a group, `file://C:/x.parquet` and `file:///C:/x.parquet` (rule 12):
+    # distinct files, each opened as `file:///C:/x.parquet`.
+    tbl = _add_equality_deletes(tbl, pa.table({"a": pa.array([1], pa.int64())}), [1])
+    plmonkeypatch.setenv(
+        "POLARS_ICEBERG_PLUGIN_TESTING_FAIL", "malformed:group_paths_in_two_spellings"
+    )
+    scan = json.dumps(_scan_plan(tbl, "plugin", plmonkeypatch))
+    assert scan.count('"file:///C:/x.parquet"') == 2
+    assert "file://C:/x.parquet" not in scan
+
+
+@requires_plugin_v2
+@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
+@pytest.mark.parametrize("contract", [ID_V1, ID_V2])
+@pytest.mark.parametrize("case", ["partition", "spec", "older_vector"])
+def test_iceberg_plugin_single_target_deletes_refused_as_java_does(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, contract: str, case: str
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+        partition_spec=(
+            PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+            if case == "partition"
+            else None
+        ),
+    )
+    rows = pa.table({"k": pa.array([1, 2, 3], pa.int64()), "p": ["a"] * 3})
+    tbl.append(rows)
+    [path] = [f.file_path for f in _plugin_data_files(tbl)]
+    tbl = _add_position_deletes(
+        tbl, {path: [0]}, partition=Record("a") if case == "partition" else None
+    )
+    if case == "older_vector":
+        # A vector of a data file added after it.
+        later = tmp_path / "later.parquet"
+        pq.write_table(rows, later)
+        tbl = _add_position_deletes(
+            tbl, {format_file_uri_iceberg(later): [2]}, deletion_vectors=True
+        )
+        tbl.add_files([format_file_uri_iceberg(later)])
+        tbl = tbl.catalog.load_table(tbl.name())
+        match = "older than its data file"
+    else:
+        if case == "spec":
+            with tbl.update_spec() as update:
+                update.add_identity("p")
+            tbl = tbl.catalog.load_table(tbl.name())
+        # The data file's path, of another partition or spec.
+        wrong = Record("b") if case == "partition" else Record("a")
+        tbl = _add_position_deletes(tbl, {path: [1]}, partition=wrong)
+        tbl = _add_position_deletes(
+            tbl, {path: [2]}, deletion_vectors=True, partition=wrong
+        )
+        match = "of another partition spec or partition"
+
+    def scan(filtered: bool = False) -> pl.DataFrame:
+        lf = pl.scan_iceberg(tbl)
+        return (lf.filter(pl.col("p") == "a") if filtered else lf).collect()
+
+    _check_position_deletes(tbl)
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (contract,))
+    with pytest.raises(NotImplementedError, match=match):
+        scan()
+    if case == "partition":
+        # Partition pruning skips the delete manifest of `b`, which is then not
+        # inspected (rule 11), as the PyIceberg planner skips it.
+        filtered = scan(filtered=True)
+    # The default planner plans the table with PyIceberg.
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
+    expect = scan()
+    if case == "partition":
+        assert sorted(filtered["k"]) == [2, 3]
+        assert_frame_equal(filtered, scan(filtered=True), check_row_order=False)
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    assert_frame_equal(scan(), expect, check_row_order=False)
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize(
+    ("name", "column", "value"),
+    [
+        ("scopes", "p", "a"),
+        ("scopes", "p", "b"),
+        ("void_spec", "p", "a"),
+        ("two_specs", "p", "a"),
+        ("two_specs", "q", "a"),
+        ("transforms", "v", "a3"),
+    ],
+)
+def test_iceberg_plugin_equality_deletes_partition_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, name: str, column: str, value: str
+) -> None:
+    # Delete manifests are pruned by partition too: no delete of a kept file is lost.
+    tbl, expect = EQUALITY_FIXTURES[name](tmp_path)
+    i = [f.name for f in tbl.schema().fields].index(column)
+    want = sorted((r for r in expect if r[i] == value), key=repr)
+    for planner in ("plugin", "pyiceberg"):
+        plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+        out = pl.scan_iceberg(tbl).filter(pl.col(column) == value).collect()
+        assert sorted(out.rows(), key=repr) == want, planner
+    scan = _scan_plan(
+        tbl,
+        "plugin",
+        plmonkeypatch,
+        filter_columns=[column],
+        pyarrow_predicate=f"pa.compute.field('{column}') == '{value}'",
+    )
+    _check_conformance(tbl, scan, complete=False)
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("summaries", [True, False])
+def test_iceberg_plugin_delete_manifests_pruned(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    summaries: bool,
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.manifest import write_manifest_list
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+    )
+    tbl.append(pa.table({"k": pa.array([1, 2], pa.int64()), "p": ["a", "b"]}))
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": pa.array([3, 4, 5, 6], pa.int64()), "p": list("aabb")}))
+    # Deletes of partition `a`, of `b`, and of every partition (spec 0).
+    tbl = _add_equality_deletes(tbl, _keys(3), [1], spec_id=1, partition=Record("a"))
+    tbl = _add_equality_deletes(tbl, _keys(5), [1], spec_id=1, partition=Record("b"))
+    tbl = _add_equality_deletes(tbl, _keys(1, 6), [1], spec_id=0)
+    b = next(f.file_path for f in _plugin_data_files(tbl) if "p=b" in f.file_path)
+    tbl = _add_position_deletes(tbl, {b: [1]}, partition=Record("b"))
+    if not summaries:
+        # Optional in the manifest list: nothing can be pruned.
+        snapshot = tbl.current_snapshot()
+        manifests = snapshot.manifests(tbl.io)
+        for manifest in manifests:
+            # `partitions`.
+            manifest[13] = None
+            assert manifest.partitions is None
+        Path(snapshot.manifest_list.removeprefix("file://")).unlink()
+        with write_manifest_list(
+            format_version=tbl.format_version,
+            output_file=tbl.io.new_output(snapshot.manifest_list),
+            snapshot_id=snapshot.snapshot_id,
+            parent_snapshot_id=snapshot.parent_snapshot_id,
+            sequence_number=snapshot.sequence_number,
+            avro_compression="deflate",
+        ) as writer:
+            writer.add_manifests(manifests)
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    q = pl.scan_iceberg(tbl)
+    assert q.filter(pl.col("p") == "a").collect().rows() == [(4, "a")]
+    assert q.filter(pl.col("p") == "b").collect().rows() == [(2, "b")]
+    stderr = capfd.readouterr().err
+    pruned = re.findall(r"manifests \((\d+) with deletes\)", stderr)
+    assert pruned
+    if summaries:
+        # The deletes of the other partition (and its position deletes).
+        assert pruned == ["2", "1"]
+    else:
+        assert set(pruned) == {"0"}
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_equality_key_date_to_timestamp(tmp_path: Path) -> None:
+    import datetime
+
+    import pyarrow as pa
+    from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
+    from pyiceberg.types import DateType, TimestampType
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()), NestedField(2, "k", DateType())
+        ),
+    )
+    # Iceberg v3 promotes `date` to `timestamp`; PyIceberg's schema update cannot.
+    timestamp_schema = IcebergSchema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "k", TimestampType()),
+        schema_id=1,
+    )
+    tbl.catalog.commit_table(
+        tbl,
+        requirements=(),
+        updates=(
+            AddSchemaUpdate(schema=timestamp_schema),
+            SetCurrentSchemaUpdate(),
+        ),
+    )
+    tbl = tbl.catalog.load_table(tbl.name())
+    k = pa.array([datetime.datetime(2025, 1, 1), datetime.datetime(2025, 1, 2)])
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64()), "k": k}))
+    tbl = _add_equality_deletes(tbl, pa.table({"k": k[:1]}), [2])
+    # The dropped key takes the widest type it had.
+    with tbl.update_schema() as update:
+        update.delete_column("k")
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2,)]
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_partition_source_promoted_from_unknown(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.table.update import AddSchemaUpdate
+    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.typedef import Record
+    from pyiceberg.types import UnknownType
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+    )
+    # A schema in which `p` has type `unknown` (always null), as before a promotion to
+    # `string`.
+    unknown_schema = IcebergSchema(
+        NestedField(1, "k", LongType()), NestedField(2, "p", UnknownType()), schema_id=1
+    )
+    tbl.catalog.commit_table(
+        tbl, requirements=(), updates=(AddSchemaUpdate(schema=unknown_schema),)
+    )
+    tbl = tbl.catalog.load_table(tbl.name())
+    tbl.append(pa.table({"k": pa.array([1, 2], pa.int64()), "p": ["a", "a"]}))
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2, "a")]
+
+
+@requires_plugin_v2
+def test_iceberg_plugin_branch_read_with_the_table_schema(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.types import IntegerType
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "gone", LongType()),
+            NestedField(3, "s", StringType()),
+            NestedField(4, "n", IntegerType()),
+        ),
+    )
+    tbl.append(
+        pa.table(
+            {
+                "k": pa.array([1, 2], pa.int64()),
+                "gone": pa.array([10, 20], pa.int64()),
+                "s": ["a", "b"],
+                "n": pa.array([5, 6], pa.int32()),
+            }
+        )
+    )
+    head = tbl.current_snapshot()
+    assert head is not None
+    with tbl.manage_snapshots() as snapshots:
+        snapshots.create_branch(head.snapshot_id, "b1")
+    # A branch is read with the table's schema, newer than its head's.
+    with tbl.update_schema() as update:
+        update.add_column("note", StringType())
+        update.rename_column("s", "s2")
+        update.delete_column("gone")
+        update.update_column("n", LongType())
+    tbl = tbl.catalog.load_table(tbl.name())
+
+    def scan(planner: str, **kwargs: Any) -> pl.LazyFrame:
+        plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+        resolver = new_iceberg_scan_resolver(tbl)
+        resolver.version = ("branch", "b1")
+        resolved = resolver.to_dataset_scan(**kwargs)
+        assert resolved is not None
+        return resolved[0]
+
+    def plan(lf: pl.LazyFrame) -> dict[str, Any]:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="'json' serialization format")
+            return _plan_parts(json.loads(lf.serialize(format="json"))["Scan"])
+
+    filtered = {
+        "filter_columns": ["s2"],
+        "pyarrow_predicate": "pa.compute.field('s2') >= 'b'",
+    }
+    for kwargs in ({}, filtered):
+        assert plan(scan("plugin", **kwargs)) == plan(scan("pyiceberg", **kwargs))
+    # Rows of both planners through SQL: `test_catalog_time_travel_branch_schema`.
+    assert scan("plugin").collect().rows() == [(1, "a", 5, None), (2, "b", 6, None)]
+
+
+@requires_plugin_v2
+@pytest.mark.parametrize("planner", ["plugin", None])
+def test_iceberg_plugin_branch_head_without_schema_id(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str | None
+) -> None:
+    from pyiceberg.table import StaticTable
+
+    tbl = _new_table(tmp_path)
+    head = tbl.current_snapshot()
+    assert head is not None
+    with tbl.manage_snapshots() as snapshots:
+        snapshots.create_branch(head.snapshot_id, "b1")
+    tbl.append(TEST_DF.head(1).to_arrow())
+    # The head of `b1` without its optional `schema-id`.
+    metadata = json.loads(Path(_local_path(tbl.metadata_location)).read_text())
+    [snapshot] = [
+        s for s in metadata["snapshots"] if s["snapshot-id"] == head.snapshot_id
+    ]
+    del snapshot["schema-id"]
+    path = tmp_path / "head-without-schema-id.metadata.json"
+    path.write_text(json.dumps(metadata))
+    static = StaticTable.from_metadata(str(path))
+
+    def rows(planner: str | None) -> list[tuple[Any, ...]]:
+        if planner is None:
+            plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER", raising=False)
+        else:
+            plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+        resolver = new_iceberg_scan_resolver(static)
+        resolver.version = ("branch", "b1")
+        resolved = resolver.to_dataset_scan()
+        assert resolved is not None
+        return sorted(resolved[0].collect().rows())
+
+    assert rows(planner) == rows("pyiceberg") == sorted(TEST_DF.rows())

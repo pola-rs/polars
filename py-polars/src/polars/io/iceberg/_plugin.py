@@ -5,10 +5,10 @@ Used by `IcebergScanResolver` in place of PyIceberg's `plan_files()`. Selected b
 `POLARS_ICEBERG_PLANNER`: `plugin` requires the plugin, `pyiceberg` never uses it, and
 unset uses it when available, otherwise falls back to PyIceberg with a
 `PerformanceWarning`. Unless the plugin is required, tables with features it does not
-support (e.g. equality deletes) are planned with PyIceberg. The plugin is called
-through the minimal FFI contract of the newest plugin ID shared by this Polars
-(`plr._IO_PLUGIN_IDS`) and the plugin (`polars_iceberg._polars_io_plugin_ids`); see
-`polars-io-ext-ffi`.
+support (e.g. equality deletes, before `iceberg.v2`) are planned with PyIceberg. The
+plugin is called through the minimal FFI contract of the newest plugin ID shared by this
+Polars (`plr._IO_PLUGIN_IDS`) and the plugin (`polars_iceberg._polars_io_plugin_ids`);
+see `polars-io-ext-ffi`.
 
 The handshake (`_polars_io_plugin_ids`, `_capsule(id)`) never changes. Plugin IDs end
 in `.v<N>`, which only orders them for error messages.
@@ -49,10 +49,11 @@ PLUGIN_PACKAGE_NAME = "polars_iceberg"
 # install hints.
 _MIN_PLUGIN_VERSION: dict[str, str] = {
     "polars.io_plugin.iceberg.v1": "0.1.0",
+    "polars.io_plugin.iceberg.v2": "0.2.0",
 }
 
 PLANNER_ENV_VAR = "POLARS_ICEBERG_PLANNER"
-# Testing only: `io` or `panic`, passed to the plugin as `testing_fail`.
+# Testing only: passed to the plugin as `testing_fail` (values defined by the plugin).
 _TESTING_FAIL_ENV_VAR = "POLARS_ICEBERG_PLUGIN_TESTING_FAIL"
 
 
@@ -129,13 +130,20 @@ def plugin_scan(
     fast_deletion_count: bool,
     user_storage_options: StorageOptionsDict | None,
     catalog_name: str | None = None,
+    schema_id: int | None = None,
 ) -> LazyFrame:
-    """Plan the scan of `tbl` with the plugin; returns the native parquet scan."""
+    """
+    Plan the scan of `tbl` with the plugin; returns the native parquet scan.
+
+    `schema_id` reads the snapshot with another schema of the table (`iceberg.v2`).
+    """
     from polars.io.iceberg._credentials import renewing_credential_provider
     from polars.io.iceberg._utils import name_mapping_by_field_id
 
     plr = _plr()
-    capsule = _plugin_capsule(plr._IO_PLUGIN_IDS)
+    plugin_id, capsule = _plugin_id_and_capsule(plr._IO_PLUGIN_IDS)
+    if verbose():
+        eprint(f"IcebergScanResolver: to_dataset_scan(): plugin ID: {plugin_id}")
 
     # The plugin reads metadata with Polars' storage, configured from the FileIO's
     # properties; a custom FileIO may read from storage that Polars cannot access.
@@ -175,40 +183,65 @@ def plugin_scan(
         else None
     )
 
-    return wrap_ldf(
-        plr._iceberg_plugin_scan(
-            capsule,
-            # The `iceberg.v1` request (`polars_io_ext_ffi::iceberg_v1::Request`).
-            metadata_location=metadata_location,
-            snapshot_id=snapshot_id,
-            from_snapshot_id_exclusive=from_snapshot_id_exclusive,
-            to_snapshot_id_inclusive=to_snapshot_id_inclusive,
-            projection=projection,
-            filter_columns=filter_columns,
-            statistics_columns=statistics_columns,
-            row_filter=(
-                _row_filter_json(iceberg_table_filter)
-                if iceberg_table_filter is not None
-                else None
-            ),
-            limit=limit,
-            use_metadata_statistics=use_metadata_statistics,
-            fast_deletion_count=fast_deletion_count,
-            verbose=verbose(),
-            testing_fail=os.getenv(_TESTING_FAIL_ENV_VAR) or None,
-            source_url=metadata_location,
-            storage_options=storage_options or None,
-            credential_provider=credential_provider,
-            cast_options=ScanCastOptions._default_iceberg(),
-            metadata_cache=(
-                metadata_cache.plugin_cache()
-                if metadata_cache_scope is not None
-                else None
-            ),
-            metadata_cache_scope=metadata_cache_scope,
-            name_mapping=name_mapping_by_field_id(tbl),
+    try:
+        return wrap_ldf(
+            plr._iceberg_plugin_scan(
+                capsule,
+                # The `iceberg.v1` request (`polars_io_ext_ffi::iceberg_v1::Request`).
+                metadata_location=metadata_location,
+                snapshot_id=snapshot_id,
+                from_snapshot_id_exclusive=from_snapshot_id_exclusive,
+                to_snapshot_id_inclusive=to_snapshot_id_inclusive,
+                projection=projection,
+                filter_columns=filter_columns,
+                statistics_columns=statistics_columns,
+                row_filter=(
+                    _row_filter_json(iceberg_table_filter)
+                    if iceberg_table_filter is not None
+                    else None
+                ),
+                limit=limit,
+                use_metadata_statistics=use_metadata_statistics,
+                fast_deletion_count=fast_deletion_count,
+                verbose=verbose(),
+                testing_fail=os.getenv(_TESTING_FAIL_ENV_VAR) or None,
+                source_url=metadata_location,
+                storage_options=storage_options or None,
+                credential_provider=credential_provider,
+                cast_options=ScanCastOptions._default_iceberg(),
+                metadata_cache=(
+                    metadata_cache.plugin_cache()
+                    if metadata_cache_scope is not None
+                    else None
+                ),
+                metadata_cache_scope=metadata_cache_scope,
+                name_mapping=name_mapping_by_field_id(tbl),
+                schema_id=schema_id,
+            )
         )
-    )
+    except NotImplementedError as e:
+        # `iceberg.v1` refuses equality deletes, position delete files of several data
+        # files and a schema ID, which `iceberg.v2` plans.
+        newest = max(plr._IO_PLUGIN_IDS, key=_id_version)
+        if (
+            _id_version(plugin_id) > 1
+            or newest not in _MIN_PLUGIN_VERSION
+            or not any(
+                refusal in str(e)
+                for refusal in (
+                    "equality delete files",
+                    "not limited to one data file",
+                    "another schema than its own",
+                )
+            )
+        ):
+            raise
+        msg = (
+            f"{e} (the installed {PLUGIN_PACKAGE_NAME} provides {plugin_id}; "
+            f"`pip install --upgrade '{PLUGIN_PACKAGE_NAME}>="
+            f"{_MIN_PLUGIN_VERSION[newest]}'` provides {newest})"
+        )
+        raise NotImplementedError(msg) from e
 
 
 _AZURE_SCHEMES = ("abfs", "abfss", "adl", "az", "azure", "wasb", "wasbs")
@@ -524,6 +557,11 @@ def _plr() -> Any:
 
 def _plugin_capsule(supported_ids: list[str]) -> Any:
     """Capsule of the newest plugin ID shared by Polars and the installed plugin."""
+    return _plugin_id_and_capsule(supported_ids)[1]
+
+
+def _plugin_id_and_capsule(supported_ids: list[str]) -> tuple[str, Any]:
+    """The newest plugin ID shared by Polars and the plugin, and its capsule."""
     try:
         import polars_iceberg
     except ModuleNotFoundError as e:
@@ -542,7 +580,8 @@ def _plugin_capsule(supported_ids: list[str]) -> Any:
             _incompatible_message(supported_ids, plugin_ids, polars_iceberg)
         )
 
-    return polars_iceberg._capsule(max(shared, key=_id_version))
+    plugin_id = max(shared, key=_id_version)
+    return plugin_id, polars_iceberg._capsule(plugin_id)
 
 
 # Object store keys of catalog-provided credentials
