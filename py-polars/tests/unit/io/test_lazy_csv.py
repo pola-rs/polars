@@ -1252,7 +1252,7 @@ def test_scan_csv_local_read_ahead_cap(
         "POLARS_LOCAL_CHUNK_PREFETCH_LIMIT",
     )
 
-    queries = {
+    queries: dict[str, tuple[Callable[[pl.LazyFrame], pl.LazyFrame], pl.DataFrame]] = {
         # Past the cap, so the Progressive window reaches it.
         "progressive": (lambda lf: lf.head(n), df.head(n)),
         # Not pushed into the reader: Eager with an early stop.
@@ -1330,9 +1330,10 @@ def test_scan_csv_multi_file_read_ahead(
     lf = pl.scan_csv(paths, schema=expected.schema)
     assert_frame_equal(lf.head(5).collect(), expected.head(5))
     assert_frame_equal(lf.collect(), expected)
-    for q in [
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
         lambda lf: lf.slice(7_950, 200),
         lambda lf: lf.tail(5),
         lambda lf: lf.with_row_index().filter(pl.col("a") % 997 == 0),
-    ]:
+    ]
+    for q in queries:
         assert_frame_equal(q(lf).collect(), q(expected.lazy()).collect())
