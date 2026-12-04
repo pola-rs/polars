@@ -101,8 +101,7 @@ impl Visitor for OuterColumns<'_, '_> {
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.query_depth += 1;
         if self.query_depth > 1 {
-            self.nested
-                .push(BlockScope::new(query, self.ctx.catalog_spellings()));
+            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
         }
         ControlFlow::Continue(())
     }
@@ -181,8 +180,7 @@ impl VisitorMut for ReadDomain<'_> {
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.query_depth += 1;
         if self.query_depth > 1 {
-            self.nested
-                .push(BlockScope::new(query, self.ctx.catalog_spellings()));
+            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
         }
         ControlFlow::Continue(())
     }

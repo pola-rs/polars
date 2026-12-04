@@ -3610,6 +3610,8 @@ pub(crate) struct BlockScope {
     factors: Vec<TableFactor>,
     /// The query blocks with only their FROM.
     froms: Vec<Select>,
+    /// Whether the query, or a nested query around it, has CTEs.
+    has_ctes: bool,
     struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
 }
 
@@ -3625,7 +3627,18 @@ pub(crate) enum NestedBinding {
 }
 
 impl BlockScope {
-    pub(crate) fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
+    /// Pushes the scope of `query` onto `scopes`, the scopes of the nested queries around it.
+    pub(crate) fn push(scopes: &mut Vec<BlockScope>, query: &Query, spellings: &CatalogSpellings) {
+        let mut scope = Self::new(query, spellings);
+        // A CTE may hide the table of a name, so the columns are not known.
+        scope.has_ctes = query.with.is_some() || scopes.last().is_some_and(|p| p.has_ctes);
+        if scope.has_ctes {
+            scope.struct_columns = Some(None);
+        }
+        scopes.push(scope);
+    }
+
+    fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
         let selects = block_selects(query);
         let mut factors = Vec::new();
         for select in selects.iter().copied() {
@@ -3651,6 +3664,7 @@ impl BlockScope {
             names,
             factors: factors.into_iter().cloned().collect(),
             froms,
+            has_ctes: false,
             struct_columns: None,
         }
     }
@@ -3684,9 +3698,19 @@ impl BlockScope {
                     .collect(),
             )
         });
-        struct_columns
-            .as_ref()
-            .is_none_or(|columns| columns.contains(name))
+        // A column that joined relations both have is named `name:relation` after the join,
+        // the relation depending on the join order.
+        let renamed = name
+            .rsplit_once(':')
+            .filter(|(_, relation)| {
+                self.names
+                    .iter()
+                    .any(|n| n.named_by(&[Ident::new(*relation)], true))
+            })
+            .map(|(name, _)| name);
+        struct_columns.as_ref().is_none_or(|columns| {
+            columns.contains(name) || renamed.is_some_and(|name| columns.contains(name))
+        })
     }
 }
 
