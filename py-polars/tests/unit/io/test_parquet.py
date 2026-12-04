@@ -3822,6 +3822,7 @@ def test_int96_nested_map_key_precision(
     tmp_path: Path, shape: str, ns: tuple[int, int]
 ) -> None:
     ts = pa.timestamp("ns")
+    keys: list[Any]
     if shape == "struct":
         key_type = pa.struct([("t", ts)])
         keys = [{"t": ns[0]}, {"t": ns[1]}]
