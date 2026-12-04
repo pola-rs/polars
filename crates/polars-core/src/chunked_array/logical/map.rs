@@ -887,17 +887,20 @@ fn map_av(av: AnyValue<'_>) -> AnyValue<'_> {
     }
 }
 
-/// The nulls of `s` and of the fields of a struct `s`, to any depth.
+/// The nulls of `s` and of the fields of a struct or elements of a list `s`, to any depth.
 fn nested_null_count(s: &Series) -> usize {
-    match s.struct_() {
-        Ok(ca) => {
-            ca.fields_as_series()
+    match s.dtype() {
+        DataType::Struct(_) => {
+            s.struct_()
+                .unwrap()
+                .fields_as_series()
                 .iter()
                 .map(nested_null_count)
                 .sum::<usize>()
                 + s.null_count()
         },
-        Err(_) => s.null_count(),
+        DataType::List(_) => nested_null_count(&s.list().unwrap().get_inner()) + s.null_count(),
+        _ => s.null_count(),
     }
 }
 
@@ -1265,6 +1268,7 @@ mod test {
         use DataType::*;
         for (from, to) in [
             (Int8, Int64),
+            (List(Box::new(Int32)), List(Box::new(Int64))),
             (UInt8, Int16),
             (UInt32, Int64),
             (UInt16, UInt32),
@@ -1289,6 +1293,8 @@ mod test {
         }
         for (from, to) in [
             (Int64, Int32),
+            (List(Box::new(Int64)), List(Box::new(Int32))),
+            (List(Box::new(Int32)), Int64),
             (Int32, Int32),
             (UInt32, Int32),
             (Int32, UInt64),
