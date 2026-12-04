@@ -782,12 +782,17 @@ impl PyLazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PyResult<PyCollectBatches> {
+        // The resolvers run on the workers, in the context of this caller.
+        let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
+        let scope: polars_lazy::frame::WorkerScope = Arc::new(move || {
+            Python::attach(|py| Box::new(caller_context.enter(py)) as Box<dyn std::any::Any>)
+        });
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
             let collect_batches = ldf
                 .clone()
-                .collect_batches(engine.0, maintain_order, chunk_size, lazy)
+                .collect_batches_in_scope(engine.0, maintain_order, chunk_size, lazy, Some(scope))
                 .map_err(PyPolarsErr::from)?;
 
             PyResult::Ok(PyCollectBatches {

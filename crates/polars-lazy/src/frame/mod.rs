@@ -775,6 +775,21 @@ impl LazyFrame {
         chunk_size: Option<NonZeroUsize>,
         lazy: bool,
     ) -> PolarsResult<CollectBatches> {
+        self.collect_batches_in_scope(engine, maintain_order, chunk_size, lazy, None)
+    }
+
+    /// Like [`Self::collect_batches`], with `scope` called on each worker thread that plans or
+    /// executes the query, the guard it returns held while that thread works (e.g. to enter the
+    /// caller's Python context for resolver callbacks).
+    #[cfg(feature = "async")]
+    pub fn collect_batches_in_scope(
+        self,
+        engine: Engine,
+        maintain_order: bool,
+        chunk_size: Option<NonZeroUsize>,
+        lazy: bool,
+        scope: Option<WorkerScope>,
+    ) -> PolarsResult<CollectBatches> {
         let (send, recv) = sync_channel(1);
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
@@ -790,6 +805,7 @@ impl LazyFrame {
         let runner = move || {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
+                let _scope = scope.as_ref().map(|s| s());
                 let engine = ldf.resolve_engine(engine);
                 // `POLARS_AUTO_STREAMING` plans as it executes.
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -856,6 +872,7 @@ impl LazyFrame {
                         let held = HeldQuery {
                             planned: Some(planned),
                             runner_send,
+                            scope,
                         };
                         // If the iterator is gone, dropping `held` tells the observer.
                         planned_send.send(Ok((resolvers, Some(held)))).ok();
@@ -2553,14 +2570,20 @@ impl EnginePlan {
 struct HeldQuery {
     planned: Option<EnginePlan>,
     runner_send: SyncSender<PolarsResult<DataFrame>>,
+    scope: Option<WorkerScope>,
 }
+
+/// Called on a worker thread; what it returns is dropped when the worker is done.
+pub type WorkerScope = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
 
 impl HeldQuery {
     /// Execute on a blocking worker, which a held query does not take until now.
     fn start(mut self) {
         if let Some(planned) = self.planned.take() {
             let runner_send = self.runner_send.clone();
+            let scope = self.scope.take();
             polars_core::runtime::ASYNC.spawn_blocking(move || {
+                let _scope = scope.as_ref().map(|s| s());
                 if let Err(e) = planned.run() {
                     runner_send.send(Err(e)).ok();
                 }

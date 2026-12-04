@@ -767,6 +767,19 @@ def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context() -> None:
     assert results["all-merge"] == results["sync-merge"]
 
 
+def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context_for_batches() -> None:
+    for name in ("distinct", "merge"):
+        token = _CALLER.set(name)
+        try:
+            expected = _context_eq_query().collect()["x"].to_list()
+            for lazy in (False, True):
+                batches = _context_eq_query().collect_batches(lazy=lazy)
+                assert [x for df in batches for x in df["x"].to_list()] == expected
+        finally:
+            _CALLER.reset(token)
+        assert expected == ([1, 1] if name == "merge" else [1, 2])
+
+
 class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
     calls: list[int]
 
