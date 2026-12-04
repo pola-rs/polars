@@ -727,6 +727,12 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
 fn series_to_py_list<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'py, PyList>> {
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(s.len());
     for av in s.iter() {
+        // PyArrow's `isin` never matches NaN, Polars' membership does.
+        if matches!(av, AnyValue::Float32(v) if v.is_nan())
+            || matches!(av, AnyValue::Float64(v) if v.is_nan())
+        {
+            return None;
+        }
         items.push(anyvalue_to_py(py, av)?);
     }
     PyList::new(py, &items).ok()

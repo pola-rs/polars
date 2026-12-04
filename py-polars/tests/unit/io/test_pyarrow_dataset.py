@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -988,3 +989,10 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
     assert (
         dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
     )
+
+
+def test_pyarrow_dataset_is_in_nan_list() -> None:
+    # PyArrow's `isin` matches only NaNs of the same bit pattern.
+    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
+    _pyarrow_scan_matches_eager(df, pl.col("f").is_in([float("nan"), 1.0]))
