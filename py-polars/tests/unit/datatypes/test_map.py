@@ -3169,3 +3169,20 @@ def test_map_struct_key_widens_field_by_field() -> None:
     narrow = pl.Map(pl.Struct({"k": pl.Int16, "s": pl.String}), pl.Int64)
     with pytest.raises(InvalidOperationError, match="cannot cast Map key"):
         s.cast(narrow)
+
+
+def test_map_list_key_widens_element_wise() -> None:
+    pa = pytest.importorskip("pyarrow")
+    s = pl.Series(
+        pa.array(
+            [[([1, 2], 10), ([3], 20)]], type=pa.map_(pa.list_(pa.int32()), pa.int64())
+        )
+    )
+    wide = pl.Map(pl.List(pl.Int64), pl.Int64)
+    out = s.cast(wide)
+    assert out.dtype == wide
+    assert out.map.keys().to_list() == [[[1, 2], [3]]]
+    assert out.map.values().to_list() == [[10, 20]]
+    narrow = pl.Map(pl.List(pl.Int16), pl.Int64)
+    with pytest.raises(InvalidOperationError, match="cannot cast Map key"):
+        s.cast(narrow)

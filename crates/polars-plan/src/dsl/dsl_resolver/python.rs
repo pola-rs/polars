@@ -322,12 +322,9 @@ impl DslResolverTrait for PythonDslResolver {
 
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
         Python::attach(|py| {
-            PolarsResult::Ok(
-                self.resolver
-                    .getattr(py, intern!(py, "cse_eq"))?
-                    .call1(py, (&other.resolver,))?
-                    .extract::<bool>(py)?,
-            )
+            // Run in the caller's context, as the schema and resolution callbacks do.
+            let eq = bind_caller_context(py, self.resolver.getattr(py, intern!(py, "cse_eq"))?)?;
+            PolarsResult::Ok(eq.call1(py, (&other.resolver,))?.extract::<bool>(py)?)
         })
     }
 }

@@ -247,6 +247,101 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
+/// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
+/// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
+/// results with boolean operators.
+pub fn is_infallible_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let dtype = |node: Node| {
+        expr_arena
+            .get(node)
+            .to_dtype(&ctx)
+            .and_then(|dtype| dtype.materialize_unknown(false))
+            .ok()
+    };
+    let compare = |left: Node, right: Option<DataType>| {
+        dtype(left)
+            .zip(right)
+            .is_some_and(|(left, right)| compares_without_raise(&left, &right))
+    };
+
+    property_rec(node, expr_arena, |stack, ae, expr_arena| {
+        use IRBooleanFunction as B;
+        use Operator as O;
+
+        match ae {
+            AExpr::Column(_) => true,
+            AExpr::Literal(lv) => lv.is_scalar(),
+            AExpr::BinaryExpr { left, op, right } => {
+                stack.extend([*right, *left]);
+                match op {
+                    O::And | O::Or => true,
+                    O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::EqValidity => {
+                        compare(*left, dtype(*right))
+                    },
+                    _ => false,
+                }
+            },
+            AExpr::Function {
+                input, function, ..
+            } => {
+                let literal_args = || {
+                    input[1..]
+                        .iter()
+                        .all(|e| is_single_literal_ae(e.node(), expr_arena))
+                };
+                let infallible = match function {
+                    IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
+                    | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
+                    // The values are compared with the elements of the list.
+                    #[cfg(feature = "is_in")]
+                    IRFunctionExpr::Boolean(B::IsIn { .. }) => {
+                        input.len() == 2
+                            && literal_args()
+                            && compare(
+                                input[0].node(),
+                                dtype(input[1].node())
+                                    .map(|dt| dt.inner_dtype().cloned().unwrap_or(dt)),
+                            )
+                    },
+                    #[cfg(feature = "is_between")]
+                    IRFunctionExpr::Boolean(B::IsBetween { .. }) => {
+                        input.len() == 3
+                            && literal_args()
+                            && input[1..]
+                                .iter()
+                                .all(|e| compare(input[0].node(), dtype(e.node())))
+                    },
+                    _ => false,
+                };
+                if infallible {
+                    stack.push(input[0].node());
+                }
+                infallible
+            },
+            _ => false,
+        }
+    })
+}
+
+/// Whether comparing a value of `left` with a value of `right` never raises. Comparing a 128-bit
+/// integer with a decimal, or a string with a categorical that lacks it, can raise.
+fn compares_without_raise(left: &DataType, right: &DataType) -> bool {
+    let plain =
+        |dt: &DataType| dt.is_primitive() || dt.is_decimal() || dt.is_temporal() || dt.is_null();
+    let numeric = |dt: &DataType| dt.is_primitive_numeric() || dt.is_decimal();
+    let int128 = |dt: &DataType| matches!(dt, DataType::Int128 | DataType::UInt128);
+    plain(left)
+        && plain(right)
+        && (left == right
+            || left.is_null()
+            || right.is_null()
+            || (numeric(left)
+                && numeric(right)
+                && !(int128(left) && right.is_decimal())
+                && !(left.is_decimal() && int128(right))))
+}
+
 /// Whether `ae` yields an input-independent scalar when all its inputs do.
 pub(super) fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
     match ae {

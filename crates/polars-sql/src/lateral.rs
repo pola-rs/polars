@@ -27,9 +27,10 @@ use polars_defs::join::{JoinCoalesce, MaintainOrderJoin};
 use polars_lazy::prelude::*;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, GroupByExpr, Ident, Join,
-    JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByKind, Query, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins, Value as SQLValue,
+    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
+    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy,
+    OrderByKind, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
+    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins, Value as SQLValue,
     ValueWithSpan, Visitor, VisitorMut,
 };
 
@@ -37,10 +38,13 @@ use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
-use crate::subquery::{row_indexed_once, strip_nested};
+use crate::subquery::{
+    NestedScopes, literal_count, literal_row_range, row_indexed_once, strip_nested,
+};
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
-use crate::subquery_pull_up::has_aggregate;
+use crate::subquery_pull_up::{has_aggregate, select_values, sql_function};
+use crate::table_functions::PolarsTableFunctions;
 use crate::{SQLContext, col, dyn_visit, unique_column_name};
 
 /// The inputs of a LATERAL join: the left input with a key column, the derived table with a
@@ -78,32 +82,44 @@ impl Inner<'_> {
 
 /// The columns the derived table reads outside its own relations, or `Break` if it reads the
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
-/// an aggregate of outer columns only, which aggregates the outer query.
+/// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
+/// `unnest` is kept. A nested query reads an outer column by a qualified name that reads
+/// nothing of the nested queries around it.
 struct OuterColumns<'a, 'b> {
     ctx: &'a SQLContext,
     inner: &'a Inner<'b>,
-    query_depth: usize,
+    unnest: Option<&'a SQLExpr>,
+    nested: NestedScopes<'a>,
     found: Vec<SQLExpr>,
 }
 
 impl Visitor for OuterColumns<'_, '_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.query_depth += 1;
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.query_depth -= 1;
+        self.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-        if self.query_depth > 1 {
+        if self.nested.is_nested() {
+            if let SQLExpr::CompoundIdentifier(parts) = expr {
+                if self.nested.is_outside(parts)
+                    && !self.inner.binds(expr)
+                    && !self.found.contains(expr)
+                {
+                    self.found.push(expr.clone());
+                }
+            }
             return ControlFlow::Continue(());
         }
         match expr {
+            _ if self.unnest == Some(expr) => {},
             SQLExpr::Function(function)
                 if function.over.is_some() || calls_query_function(self.ctx, expr) =>
             {
@@ -141,29 +157,36 @@ impl Visitor for OuterColumns<'_, '_> {
     }
 }
 
-/// Replaces the outer columns of the derived table by the columns of the domain table.
+/// Replaces the outer columns of the derived table by the columns of the domain table, as
+/// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
     columns: &'a [(SQLExpr, SQLExpr)],
-    query_depth: usize,
+    nested: NestedScopes<'a>,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-        self.query_depth += 1;
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-        self.query_depth -= 1;
+        self.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        if self.query_depth == 1
-            && let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr)
-        {
+        let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr) else {
+            return ControlFlow::Continue(());
+        };
+        let outer = match expr {
+            _ if !self.nested.is_nested() => true,
+            SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
+            _ => false,
+        };
+        if outer {
             *expr = column.clone();
         }
         ControlFlow::Continue(())
@@ -261,6 +284,104 @@ fn table(name: &Ident) -> TableFactor {
         json_path: None,
         sample: None,
         index_hints: vec![],
+    }
+}
+
+/// A call of `generate_series` or `range` in FROM, which may read the relations before it.
+pub(crate) struct SeriesCall<'a> {
+    function_name: String,
+    /// The name as written, which names the relation without an alias.
+    spelled: &'a Ident,
+    args: &'a [FunctionArg],
+    alias: Option<&'a TableAlias>,
+}
+
+/// `relation` as a call of `generate_series` or `range` with positional arguments that hold
+/// no subquery, or `None`.
+pub(crate) fn series_call(relation: &TableFactor) -> Option<SeriesCall<'_>> {
+    let (name, args, alias) = match relation {
+        TableFactor::Table {
+            name,
+            alias,
+            args:
+                Some(TableFunctionArgs {
+                    args,
+                    settings: None,
+                }),
+            with_hints,
+            version: None,
+            with_ordinality: false,
+            partitions,
+            json_path: None,
+            sample: None,
+            index_hints,
+        } if with_hints.is_empty() && partitions.is_empty() && index_hints.is_empty() => {
+            (name, args, alias)
+        },
+        TableFactor::Function {
+            name,
+            args,
+            with_ordinality: false,
+            alias,
+            ..
+        } => (name, args, alias),
+        _ => return None,
+    };
+    let [function_name] = name.0.as_slice() else {
+        return None;
+    };
+    let spelled = function_name.as_ident()?;
+    let function_name = spelled.value.to_lowercase();
+    let is_series = matches!(
+        function_name.parse::<PolarsTableFunctions>(),
+        Ok(PolarsTableFunctions::GenerateSeries | PolarsTableFunctions::Range)
+    );
+    let plain_args = args.iter().all(|arg| {
+        matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if !expr_contains_subquery(e))
+    });
+    let plain_alias = alias.as_ref().is_none_or(|alias| {
+        alias.columns.len() <= 1 && alias.columns.iter().all(|c| c.data_type.is_none())
+    });
+    (is_series && plain_args && plain_alias).then(|| SeriesCall {
+        function_name,
+        spelled,
+        args,
+        alias: alias.as_ref(),
+    })
+}
+
+impl SeriesCall<'_> {
+    /// The call as the derived table `(SELECT UNNEST(f(args)) AS c) AS name(column)`, and its
+    /// `UNNEST` call. Without a name, both are named after the function, as when the arguments
+    /// are constant.
+    fn derived_table(&self) -> Option<(TableFactor, SQLExpr)> {
+        let series = SQLExpr::Function(sql_function(&self.function_name, self.args.to_vec()));
+        let unnest = SQLExpr::Function(sql_function(
+            "UNNEST",
+            vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(series))],
+        ));
+        // The item is renamed by the alias, so that its name doesn't hide an argument.
+        let query = select_values([(unnest.clone(), "__POLARS_SERIES")]).ok()?;
+        let (name, column) = match self.alias {
+            None => (self.spelled.clone(), None),
+            Some(alias) => (alias.name.clone(), alias.columns.first().cloned()),
+        };
+        let column = column.unwrap_or_else(|| TableAliasColumnDef {
+            name: Ident::new(&self.function_name),
+            data_type: None,
+        });
+        let table = TableFactor::Derived {
+            lateral: true,
+            subquery: Box::new(query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name,
+                columns: vec![column],
+                at: None,
+            }),
+            sample: None,
+        };
+        Some((table, unnest))
     }
 }
 
@@ -389,6 +510,11 @@ impl SQLContext {
         join_operator: &JoinOperator,
         lf: &LazyFrame,
     ) -> Option<LateralJoin> {
+        let series = series_call(relation).and_then(|call| call.derived_table());
+        let (relation, unnest) = match &series {
+            Some((table, unnest)) => (table, Some(unnest)),
+            None => (relation, None),
+        };
         let TableFactor::Derived {
             subquery,
             alias: Some(alias),
@@ -410,11 +536,19 @@ impl SQLContext {
             },
             _ => return None,
         };
+        let row_range = match &subquery.limit_clause {
+            Some(LimitClause::LimitOffset {
+                limit: None,
+                offset: Some(offset),
+                limit_by,
+            }) if limit_by.is_empty() && subquery.fetch.is_none() => {
+                Some((literal_count(&offset.value)?, u64::MAX))
+            },
+            _ => literal_row_range(subquery)?,
+        };
         // A CTE of the derived table may hide a relation whose columns would be read instead.
-        if !alias.columns.is_empty()
+        if alias.columns.iter().any(|c| c.data_type.is_some())
             || subquery.with.is_some()
-            || subquery.limit_clause.is_some()
-            || subquery.fetch.is_some()
             || !subquery.locks.is_empty()
             || subquery.for_clause.is_some()
             || subquery.settings.is_some()
@@ -561,7 +695,8 @@ impl SQLContext {
         let mut outer = OuterColumns {
             ctx: self,
             inner: &inner,
-            query_depth: 0,
+            unnest,
+            nested: NestedScopes::new(self, 1),
             found: Vec::new(),
         };
         if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break() {
@@ -664,11 +799,13 @@ impl SQLContext {
 
         // The derived table reads the domain table, and keeps the id of the outer values.
         let mut query = subquery.as_ref().clone();
+        query.limit_clause = None;
+        query.fetch = None;
         let _ = dyn_visit::visit_mut(
             &mut query,
             &mut ReadDomain {
                 columns: &columns,
-                query_depth: 0,
+                nested: NestedScopes::new(self, 1),
             },
         );
         let domain = if empty_group {
@@ -704,15 +841,39 @@ impl SQLContext {
                 ctx.execute_query(&query)
             })
             .ok()?;
-        // An unnamed SELECT item named after an outer column takes that column's name.
         let right_schema = self.get_frame_schema(&mut right).ok()?;
-        let (renamed, names): (Vec<_>, Vec<_>) = values
-            .iter()
-            .zip(&value_names)
-            .filter(|(value, _)| right_schema.contains(value))
-            .map(|(value, name)| (value.clone(), name.clone()))
-            .unzip();
-        let right = right.rename(renamed, names, true);
+        let (renamed, names): (Vec<_>, Vec<_>) = if alias.columns.is_empty() {
+            // An unnamed SELECT item named after an outer column takes that column's name.
+            values
+                .iter()
+                .zip(&value_names)
+                .filter(|(value, _)| right_schema.contains(value))
+                .map(|(value, name)| (value.clone(), name.clone()))
+                .unzip()
+        } else {
+            let items: Vec<PlSmallStr> = right_schema
+                .iter_names()
+                .filter(|name| **name != right_key)
+                .cloned()
+                .collect();
+            if items.len() != alias.columns.len() {
+                return None;
+            }
+            let names = alias.columns.iter().map(|c| c.name.value.as_str().into());
+            items.into_iter().zip(names).unzip()
+        };
+        let mut right = right.rename(renamed, names, true);
+        // The LIMIT and OFFSET apply to the rows of each outer value.
+        if let Some((offset, n)) = row_range {
+            let row = int_range(lit(0), len(), 1, IDX_DTYPE)
+                .over([col(right_key.clone())])
+                .ok()?;
+            right = right.filter(
+                row.clone()
+                    .gt_eq(lit(offset))
+                    .and(row.lt(lit(offset.saturating_add(n)))),
+            );
+        }
 
         let key_condition = SQLExpr::BinaryOp {
             left: Box::new(SQLExpr::Identifier(Ident::new(left_key.as_str()))),
