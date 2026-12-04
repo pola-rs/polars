@@ -81,8 +81,9 @@ pub trait Grouper: Any + Send + Sync {
     /// that group's partition. A null key whose nulls are not valid marks
     /// nothing.
     /// # Safety
-    /// All groupers must have the same schema, the schema of `keys`, and marks[p]
-    /// must have a bit for every group of groupers[p].
+    /// All groupers must be of the type of this grouper and made for the key
+    /// encoding of `keys`, and marks[p] must have a bit for every group of
+    /// groupers[p].
     unsafe fn mark_groups_partitioned_groupers(
         &self,
         groupers: &[Box<dyn Grouper>],

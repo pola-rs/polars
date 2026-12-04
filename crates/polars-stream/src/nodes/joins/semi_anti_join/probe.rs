@@ -31,8 +31,8 @@ pub struct SemiAntiTable {
 pub struct ProbeState {
     /// The partitions of an unordered join that outputs rows.
     pub partitions: Vec<JoinPartition<SemiAntiTable>>,
-    /// The grouper of each partition of an ordered join, `is_in`, or a join with all partitions
-    /// in memory. Empty otherwise.
+    /// The grouper of each partition of an ordered join, `is_in`, or a join with several
+    /// partitions, all in memory. Empty otherwise.
     pub groupers: Vec<Box<dyn Grouper>>,
     pub partitioner: HashPartitioner,
     /// When the left side is built: per probe pipeline and partition, the groups of the tables in
