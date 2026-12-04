@@ -318,3 +318,41 @@ def test_resolver_concurrent_first_lookups_adopt_one_snapshot(
     outer_version = resolver.table().version()
     lookup.inner.join()  # type: ignore[attr-defined]
     assert inner_version == [outer_version] == [resolver.table().version()]
+
+
+def test_pyarrow_filter_orders_enum_by_category_not_by_string(
+    io_files_path: Path,
+) -> None:
+    schema = pa.schema(
+        [
+            pl.DataFrame({"name": pl.Series(["Joey"], dtype=pl.Enum(["Joey", "Ivan"]))})
+            .to_arrow(compat_level=pl.CompatLevel.oldest())
+            .schema.field("name"),
+            pa.field("age", pa.int64()),
+        ]
+    )
+    scan = pl.scan_delta(
+        io_files_path / "delta-table",
+        version=0,
+        use_pyarrow=True,
+        pyarrow_options={"schema": schema},
+    )
+    eager = scan.collect()
+    for predicate in [
+        pl.col("name") < "Ivan",
+        pl.col("name").is_between(pl.lit("Joey"), pl.lit("Ivan")),
+    ]:
+        assert_frame_equal(scan.filter(predicate).collect(), eager.filter(predicate))
+    assert eager.filter(pl.col("name") < "Ivan").height == 1
+
+
+@pytest.mark.parametrize("dtype", ["list", "struct"])
+def test_pyarrow_filter_compares_nested_columns_in_polars(
+    tmp_path: Path, dtype: str
+) -> None:
+    make = (lambda v: [v]) if dtype == "list" else (lambda v: {"f": v})
+    frame = pl.DataFrame({"x": [make(1), make(2)], "y": [make(1), make(3)]})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path, use_pyarrow=True)
+    for predicate in [pl.col("x") == pl.col("y"), pl.col("x") != pl.col("y")]:
+        assert_frame_equal(scan.filter(predicate).collect(), frame.filter(predicate))
