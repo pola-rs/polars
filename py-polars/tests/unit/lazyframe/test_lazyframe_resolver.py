@@ -780,6 +780,32 @@ def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context_for_batches() -> 
         assert expected == ([1, 1] if name == "merge" else [1, 2])
 
 
+def test_collect_batches_polled_while_holding_the_gil() -> None:
+    # The workers must not need the GIL to start: a consumer of the Arrow C stream
+    # may call `get_next` with the GIL held.
+    code = """
+import ctypes, polars as pl
+
+class Stream(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_void_p) for n in
+                ("get_schema", "get_next", "get_last_error", "release", "private_data")]
+
+it = pl.LazyFrame({"a": [1, 2]}).collect_batches(lazy=True)
+cap = it.__arrow_c_stream__()
+get = ctypes.pythonapi.PyCapsule_GetPointer
+get.restype = ctypes.c_void_p
+get.argtypes = [ctypes.py_object, ctypes.c_char_p]
+p = ctypes.cast(get(cap, b"arrow_array_stream"), ctypes.POINTER(Stream))
+get_next = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.POINTER(Stream), ctypes.c_void_p)
+buf = ctypes.create_string_buffer(256)
+print("rc", get_next(p.contents.get_next)(p, ctypes.cast(buf, ctypes.c_void_p)))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+    assert out.stdout.strip() == "rc 0", out.stderr
+
+
 class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
     calls: list[int]
 

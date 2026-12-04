@@ -747,7 +747,7 @@ impl PyLazyFrame {
             // We use a tokio spawn_blocking here as it has a high blocking
             // thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _caller_context = Python::attach(|py| caller_context.enter(py));
+                let _caller_context = caller_context.enter();
                 let result = ldf
                     .collect_with_engine(engine.0)
                     .map(|r| match r {
@@ -784,9 +784,8 @@ impl PyLazyFrame {
     ) -> PyResult<PyCollectBatches> {
         // The resolvers run on the workers, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
-        let scope: polars_lazy::frame::WorkerScope = Arc::new(move || {
-            Python::attach(|py| Box::new(caller_context.enter(py)) as Box<dyn std::any::Any>)
-        });
+        let scope: polars_lazy::frame::WorkerScope =
+            Arc::new(move || Box::new(caller_context.enter()) as Box<dyn std::any::Any>);
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
