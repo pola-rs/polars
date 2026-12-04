@@ -128,26 +128,6 @@ pub fn without_deferred_after_resolve<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deferral_is_restored_after_a_panic_and_a_nested_entry() {
-        let panicked = std::panic::catch_unwind(|| defer_after_resolve(|| panic!("planning")));
-        assert!(panicked.is_err());
-        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
-
-        defer_after_resolve(|| {
-            without_deferred_after_resolve(|| {
-                assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()))
-            });
-            assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_some()));
-        });
-        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
-    }
-}
-
 /// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
 /// query before it has any effect.
 pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
@@ -570,5 +550,25 @@ fn drain_resolve_tasks<T>(resolve_tasks: &mut FuturesUnordered<Pin<Box<dyn Futur
         && verbose()
     {
         eprintln!("call_dsl_resolvers: gave up waiting for resolvers still running after an error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferral_is_restored_after_a_panic_and_a_nested_entry() {
+        let panicked = std::panic::catch_unwind(|| defer_after_resolve(|| panic!("planning")));
+        assert!(panicked.is_err());
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
+
+        defer_after_resolve(|| {
+            without_deferred_after_resolve(|| {
+                assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()))
+            });
+            assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_some()));
+        });
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
     }
 }
