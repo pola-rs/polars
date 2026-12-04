@@ -2900,12 +2900,38 @@ def test_scan_delta_plan_not_cached_under_an_older_version_key(
 
 def test_delta_paths_match_is_not_a_bare_suffix() -> None:
     def match(paths: list[str], add: list[str]) -> bool:
-        return _paths_match(paths, pl.DataFrame({"path": add}))
+        return _paths_match(paths, pl.DataFrame({"path": add}), "/t/")
 
     assert match(["/t/p=a b/x.parquet"], ["p=a%20b/x.parquet"])
     assert match(["s3://b/x.parquet"], ["s3://b/x.parquet"])
     assert not match(["/t/ab.parquet"], ["b.parquet"])
+    # A file in a nested directory is not the file of the same name in the root.
+    assert match(["/t/part.parquet"], ["part.parquet"])
+    assert not match(["/t/archive/part.parquet"], ["part.parquet"])
+    assert not match(["/t/a/b/part.parquet"], ["b/part.parquet"])
+    assert match(["/t/a/b/part.parquet"], ["a/b/part.parquet"])
     assert not match(["/t/b.parquet"], [])
+
+
+def test_scan_delta_pyarrow_float16_predicates_match_eager(
+    delta_table_path: Path,
+) -> None:
+    # PyArrow has no Float16 kernels for these, so they must stay in the engine.
+    schema = pa.schema([("age", pa.float16()), ("name", pa.string())])
+    lf = pl.scan_delta(
+        delta_table_path, use_pyarrow=True, pyarrow_options={"schema": schema}
+    )
+    eager = lf.collect()
+    assert eager.schema["age"] == pl.Float16
+    age = pl.col("age")
+    for predicate in [
+        age.is_in([1.0, 25.0, 30.0]),
+        ~age.is_in([1.0, 25.0, 30.0]),
+        age < 30.0,
+        age.is_between(20.0, 40.0),
+        age.is_nan(),
+    ]:
+        assert_frame_equal(lf.filter(predicate).collect(), eager.filter(predicate))
 
 
 def test_delta_paths_match_cloud_paths_from_unescaped_log() -> None:
