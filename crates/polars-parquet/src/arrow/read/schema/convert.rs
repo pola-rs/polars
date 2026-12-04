@@ -605,19 +605,8 @@ fn to_map(
             // The requested key unit drives INT96 inference; the decoder rejects a key that
             // loses precision in it.
             let field = field.map(|mut field| {
-                if i == 0
-                    && options.map_key.is_some()
-                    && matches!(field.dtype, ArrowDataType::Timestamp(..))
-                {
-                    let mut metadata = field
-                        .metadata
-                        .take()
-                        .map_or_else(Metadata::default, |m| (*m).clone());
-                    metadata.insert(
-                        PlSmallStr::from_static(super::MAP_KEY_EXACT),
-                        PlSmallStr::EMPTY,
-                    );
-                    field.metadata = Some(Arc::new(metadata));
+                if i == 0 && options.map_key.is_some() {
+                    flag_map_key_exact(&mut field);
                 }
                 field
             });
@@ -716,6 +705,30 @@ fn to_field(
 }
 
 /// [`to_field`] with the options of the field itself already chosen.
+/// Marks every timestamp inside a map key (the key itself, or nested in a struct, list, array or
+/// map key) with [`MAP_KEY_EXACT`](super::MAP_KEY_EXACT).
+fn flag_map_key_exact(field: &mut Field) {
+    match &mut field.dtype {
+        ArrowDataType::Timestamp(..) => {
+            let mut metadata = field
+                .metadata
+                .take()
+                .map_or_else(Metadata::default, |m| (*m).clone());
+            metadata.insert(
+                PlSmallStr::from_static(super::MAP_KEY_EXACT),
+                PlSmallStr::EMPTY,
+            );
+            field.metadata = Some(Arc::new(metadata));
+        },
+        ArrowDataType::Struct(fields) => fields.iter_mut().for_each(flag_map_key_exact),
+        ArrowDataType::List(f)
+        | ArrowDataType::LargeList(f)
+        | ArrowDataType::FixedSizeList(f, _)
+        | ArrowDataType::Map(f, _) => flag_map_key_exact(f),
+        _ => {},
+    }
+}
+
 fn to_field_entered(
     type_: &ParquetType,
     options: &SchemaInferenceOptions,

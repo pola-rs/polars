@@ -3757,7 +3757,7 @@ def test_int96_map_key_losing_precision_in_requested_unit_errors(
     tmp_path: Path, keys: list[int]
 ) -> None:
     path = _int96_map_file(tmp_path, keys, [10, 20])  # type: ignore[arg-type]
-    with pytest.raises(pl.exceptions.ComputeError, match="map key.*precision"):
+    with pytest.raises(pl.exceptions.ComputeError, match=r"map key.*precision"):
         _scan_int96_map(path, "us")
 
 
@@ -3814,6 +3814,38 @@ def test_int96_map_value_with_sub_unit_precision_still_truncates(
     schema = {"m": pl.Map(pl.Int64, pl.Datetime("us"))}
     out = pl.scan_parquet(path, schema=schema).collect(engine="streaming")["m"]
     assert out.to_list() == [{1: datetime(1970, 1, 1, 0, 0, 0, 1)}]
+
+
+@pytest.mark.parametrize("shape", ["struct", "list"])
+@pytest.mark.parametrize("ns", [(1, 2), (1_000, 2_000)])
+def test_int96_nested_map_key_precision(
+    tmp_path: Path, shape: str, ns: tuple[int, int]
+) -> None:
+    ts = pa.timestamp("ns")
+    if shape == "struct":
+        key_type = pa.struct([("t", ts)])
+        keys = [{"t": ns[0]}, {"t": ns[1]}]
+        key_dtype: pl.DataType = pl.Struct({"t": pl.Datetime("us")})
+    else:
+        key_type = pa.list_(ts)
+        keys = [[ns[0]], [ns[1]]]
+        key_dtype = pl.List(pl.Datetime("us"))
+    tbl = pa.table(
+        {
+            "m": pa.array(
+                [list(zip(keys, [10, 20], strict=True))], pa.map_(key_type, pa.int64())
+            )
+        }
+    )
+    path = tmp_path / "nested_key.parquet"
+    pq.write_table(tbl, path, use_deprecated_int96_timestamps=True, store_schema=False)
+    lf = pl.scan_parquet(path, schema={"m": pl.Map(key_dtype, pl.Int64)})
+    if ns == (1, 2):
+        with pytest.raises(pl.exceptions.ComputeError, match=r"map key.*precision"):
+            lf.collect(engine="streaming")
+    else:
+        out = lf.collect(engine="streaming")
+        assert out.select(pl.col("m").map.keys().list.len()).item() == 2
 
 
 @pytest.mark.parametrize(("unit", "microsecond"), [("ms", 456_000), ("us", 456_789)])

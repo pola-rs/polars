@@ -1103,12 +1103,17 @@ mod tests {
             let ArrowDataType::Struct(kv) = entries.dtype() else {
                 panic!()
             };
-            [0, 1].map(|i| {
-                kv[i]
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|m| m.contains_key("_PL_MAP_KEY_EXACT"))
-            })
+            // Whether the timestamp leaf under the field is flagged.
+            fn flagged(field: &polars_arrow::datatypes::Field) -> bool {
+                match field.dtype() {
+                    ArrowDataType::Struct(fields) => flagged(&fields[0]),
+                    _ => field
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key("_PL_MAP_KEY_EXACT")),
+                }
+            }
+            [0, 1].map(|i| flagged(&kv[i]))
         };
         let map_dtype = DataType::Map(Box::new(us.clone()), Box::new(us.clone()));
         let schema = Schema::from_iter([("m".into(), map_dtype)]);
@@ -1139,6 +1144,50 @@ mod tests {
             flags(message, Some(mapping), Schema::default()),
             [true, false]
         );
+        // A struct key: its timestamp leaf is flagged, in a mapped table or not.
+        let message = "message m { OPTIONAL GROUP other (MAP) = 1 { REPEATED GROUP key_value {
+            REQUIRED GROUP k = 2 { REQUIRED INT96 t = 4; } OPTIONAL INT96 v = 3; } } }";
+        let key = IcebergColumn {
+            type_: IcebergColumnType::Struct(IcebergSchema::from_iter([(
+                4,
+                primitive("t", 4, DataType::Datetime(PlTimeUnit::Microseconds, None)),
+            )])),
+            ..primitive("key", 2, DataType::Null)
+        };
+        let mut map = IcebergColumn {
+            type_: IcebergColumnType::Map(
+                Box::new(key),
+                Box::new(primitive(
+                    "value",
+                    3,
+                    DataType::Datetime(PlTimeUnit::Microseconds, None),
+                )),
+            ),
+            ..primitive("m", 1, DataType::Null)
+        };
+        map.mapped_names = vec!["other".into()];
+        let mapping = ColumnMapping::Iceberg {
+            schema: Arc::new(IcebergSchema::from_iter([(1, map)])),
+            has_name_mapping: false,
+        };
+        assert_eq!(
+            flags(message, Some(mapping), Schema::default()),
+            [true, false]
+        );
+        let message = "message m { OPTIONAL GROUP m (MAP) { REPEATED GROUP key_value {
+            REQUIRED GROUP key { REQUIRED INT96 t; } OPTIONAL INT96 value; } } }";
+        let key = DataType::Struct(vec![polars_core::prelude::Field::new(
+            "t".into(),
+            DataType::Datetime(PlTimeUnit::Microseconds, None),
+        )]);
+        let schema = Schema::from_iter([(
+            "m".into(),
+            DataType::Map(
+                Box::new(key),
+                Box::new(DataType::Datetime(PlTimeUnit::Microseconds, None)),
+            ),
+        )]);
+        assert_eq!(flags(message, None, schema), [true, false]);
     }
 
     #[cfg(feature = "dtype-map")]
