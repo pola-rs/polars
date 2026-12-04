@@ -18,6 +18,9 @@ pub struct IcebergSinkState {
     pub py_catalog_class_qualname: Option<PlSmallStr>,
 
     pub catalog_name: PlSmallStr,
+    /// The version of the catalog that `catalog_name` first resolved to, if its resolver gives
+    /// one. The commit resolves the name at this version.
+    pub catalog_version: Option<PlSmallStr>,
     pub catalog_properties: IcebergProperties,
 
     pub table_name: PlSmallStr,

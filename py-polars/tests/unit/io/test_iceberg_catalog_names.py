@@ -22,8 +22,11 @@ from pyiceberg.catalog.sql import SqlCatalog
 
 from polars.io.iceberg import _catalog_resolver
 from polars.io.iceberg._catalog_resolver import (
+    CatalogDescriptor,
+    ResolvedCatalog,
     check_catalog_name,
     resolve_catalog,
+    resolve_catalog_for_plan,
     set_iceberg_catalog_resolver,
 )
 from polars.io.iceberg._sink import IcebergSinkState
@@ -148,7 +151,7 @@ def test_default_resolver_failure_is_compute_error(
 
 
 def test_resolver_error_passes_through() -> None:
-    def resolver(name: str) -> Catalog:
+    def resolver(name: str) -> ResolvedCatalog:
         msg = "not connected"
         raise ComputeError(msg)
 
@@ -165,7 +168,7 @@ def test_resolver_error_passes_through() -> None:
 
 def test_resolver_error_names_the_catalog() -> None:
     # A mapping's `__getitem__` raises a KeyError naming only the key.
-    catalogs: dict[str, Catalog] = {}
+    catalogs: dict[str, ResolvedCatalog] = {}
     set_iceberg_catalog_resolver(catalogs.__getitem__)
 
     with pytest.raises(KeyError) as excinfo:
@@ -175,18 +178,51 @@ def test_resolver_error_names_the_catalog() -> None:
     ]
 
 
-def test_resolver_returning_non_catalog_is_type_error() -> None:
-    set_iceberg_catalog_resolver(lambda _: object())  # type: ignore[arg-type, return-value]
+def test_resolver_returning_bare_catalog_is_type_error(sales: SqlCatalog) -> None:
+    set_iceberg_catalog_resolver(lambda _: sales)  # type: ignore[arg-type, return-value]
 
-    with pytest.raises(TypeError, match="returned 'object' for catalog 'sales'"):
+    with pytest.raises(
+        TypeError,
+        match="SqlCatalog' for catalog 'sales'; expected a ResolvedCatalog",
+    ):
+        resolve_catalog("sales")
+
+
+def test_resolver_returning_non_catalog_is_type_error() -> None:
+    set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(object(), "v1"))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="with a 'object' for catalog 'sales'"):
         resolve_catalog("sales")
 
 
 def test_resolver_returning_noop_catalog_is_type_error() -> None:
-    set_iceberg_catalog_resolver(lambda _: NoopCatalog("x"))
+    set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(NoopCatalog("x"), "v1"))
 
     with pytest.raises(TypeError, match="NoopCatalog for catalog 'sales'"):
         resolve_catalog("sales")
+
+
+def test_resolver_returning_non_str_version_is_type_error(sales: SqlCatalog) -> None:
+    set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(sales, 1))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="version of type 'int' for catalog 'sales'"):
+        resolve_catalog("sales")
+
+
+def test_resolver_without_versions(sales: SqlCatalog) -> None:
+    set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(sales))
+
+    assert resolve_catalog("sales") is sales
+    resolved = resolve_catalog_for_plan(CatalogDescriptor("sales"))
+    assert resolved == ResolvedCatalog(sales, None)
+
+    # A plan that was given a version does not lose its check.
+    with pytest.raises(
+        ComputeError,
+        match="it resolved to version None, but the query was planned with "
+        "version 'v1'",
+    ):
+        resolve_catalog_for_plan(CatalogDescriptor("sales", "v1"))
 
 
 def test_check_catalog_name_rejects_empty() -> None:
@@ -256,9 +292,9 @@ def test_scan_two_named_catalogs_in_one_query(
     catalogs = {"sales": sales, "east": east}
     names: list[str] = []
 
-    def resolver(name: str) -> Catalog:
+    def resolver(name: str) -> ResolvedCatalog:
         names.append(name)
-        return catalogs[name]
+        return ResolvedCatalog(catalogs[name], "v1")
 
     set_iceberg_catalog_resolver(resolver)
     df = pl.concat(
@@ -364,7 +400,7 @@ def test_sink_surfaces_resolver_error_after_deserialize(sales: SqlCatalog) -> No
     state = IcebergSinkState.new("ns.t", mode="append", catalog="sales")
     data = state.attach_sink(pl.LazyFrame({"a": [3]})).serialize()
 
-    def refusing(name: str) -> Catalog:
+    def refusing(name: str) -> ResolvedCatalog:
         msg = "can only be resolved while planning"
         raise ComputeError(msg)
 
@@ -431,7 +467,7 @@ def test_sink_state_resolves_again_after_pickling(sales: SqlCatalog) -> None:
     pickle.loads(data).table()
     assert names == ["sales"]
 
-    def refusing(name: str) -> Catalog:
+    def refusing(name: str) -> ResolvedCatalog:
         msg = "can only be resolved while planning"
         raise ComputeError(msg)
 
@@ -444,3 +480,128 @@ def test_sink_state_resolves_again_after_pickling(sales: SqlCatalog) -> None:
     assert excinfo.value.__notes__ == [
         "raised by the Iceberg catalog resolver for catalog 'sales'"
     ]
+
+
+def test_resolve_for_plan_returns_the_version_to_keep(sales: SqlCatalog) -> None:
+    resolver, names = recording_catalog_resolver(sales, "v1")
+    set_iceberg_catalog_resolver(resolver)
+
+    resolved = ResolvedCatalog(sales, "v1")
+    assert resolve_catalog_for_plan(CatalogDescriptor("sales")) == resolved
+    assert resolve_catalog_for_plan(CatalogDescriptor("sales", "v1")) == resolved
+    # The resolver is only ever given the name.
+    assert names == ["sales", "sales"]
+
+
+def test_resolve_for_plan_fails_on_another_version(sales: SqlCatalog) -> None:
+    resolver, _ = recording_catalog_resolver(sales, "v2")
+    set_iceberg_catalog_resolver(resolver)
+
+    with pytest.raises(
+        ComputeError,
+        match="catalog 'sales' changed while it was in use: it resolved to "
+        "version 'v2', but the query was planned with version 'v1'",
+    ):
+        resolve_catalog_for_plan(CatalogDescriptor("sales", "v1"))
+
+
+def test_default_resolver_has_no_version(
+    sales: SqlCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pyiceberg.catalog, "load_catalog", lambda name, **_: sales)
+
+    resolved = resolve_catalog_for_plan(CatalogDescriptor("sales"))
+    assert resolved == ResolvedCatalog(sales, None)
+
+
+@pytest.mark.usefixtures("_pyiceberg_planner")
+def test_scan_keeps_the_version_its_catalog_name_resolved_to(
+    sales: SqlCatalog,
+) -> None:
+    resolver, _ = recording_catalog_resolver(sales, "catalog-version-1")
+    set_iceberg_catalog_resolver(resolver)
+    lf = pl.scan_iceberg("ns.t", catalog="sales")
+
+    # Not resolved yet: the plan has no version to hold.
+    assert b"catalog-version-1" not in lf.serialize()
+
+    lf.collect_schema()
+    data = lf.serialize()
+    assert b"catalog-version-1" in data
+
+    # Another process resolves the name again and gets the same version.
+    resolver, names = recording_catalog_resolver(sales, "catalog-version-1")
+    set_iceberg_catalog_resolver(resolver)
+    df = pl.LazyFrame.deserialize(io.BytesIO(data)).collect()
+
+    assert_frame_equal(df, pl.DataFrame({"a": [1, 2]}))
+    assert names == ["sales"]
+
+
+@pytest.mark.usefixtures("_pyiceberg_planner")
+def test_scan_fails_if_the_catalog_changed_since_it_was_resolved(
+    sales: SqlCatalog,
+) -> None:
+    resolver, _ = recording_catalog_resolver(sales, "v1")
+    set_iceberg_catalog_resolver(resolver)
+    lf = pl.scan_iceberg("ns.t", catalog="sales")
+    lf.collect_schema()
+    data = lf.serialize()
+
+    resolver, _ = recording_catalog_resolver(sales, "v2")
+    set_iceberg_catalog_resolver(resolver)
+
+    with pytest.raises(
+        ComputeError, match="catalog 'sales' changed while it was in use"
+    ):
+        pl.LazyFrame.deserialize(io.BytesIO(data)).collect()
+
+
+@pytest.mark.usefixtures("_pyiceberg_planner")
+def test_sink_state_keeps_the_version_its_catalog_name_resolved_to(
+    sales: SqlCatalog,
+) -> None:
+    resolver, _ = recording_catalog_resolver(sales, "v1")
+    set_iceberg_catalog_resolver(resolver)
+    state = IcebergSinkState.new("ns.t", mode="append", catalog="sales")
+    assert state.catalog_version is None
+
+    state._attach_resolved_sink(pl.LazyFrame({"a": [3]})._ldf)
+    assert state.catalog_version == "v1"
+    data = pickle.dumps(state)
+
+    # What a commit task in another process receives: the state after planning.
+    pickle.loads(data).table()
+
+    resolver, _ = recording_catalog_resolver(sales, "v2")
+    set_iceberg_catalog_resolver(resolver)
+    with pytest.raises(
+        ComputeError, match="catalog 'sales' changed while it was in use"
+    ):
+        pickle.loads(data).commit([])
+    assert_frame_equal(table_rows(sales), pl.DataFrame({"a": [1, 2]}))
+
+
+@pytest.mark.usefixtures("_pyiceberg_planner")
+def test_sink_plan_keeps_the_catalog_version(sales: SqlCatalog) -> None:
+    set_iceberg_catalog_resolver(failing_catalog_resolver)
+    state = IcebergSinkState.new("ns.t", mode="append", catalog="sales")
+    # As after planning, which hands the state on with the version it resolved.
+    state.catalog_version = "catalog-version-1"
+    data = state.attach_sink(pl.LazyFrame({"a": [3]})).serialize()
+    assert b"catalog-version-1" in data
+
+    resolver, _ = recording_catalog_resolver(sales, "catalog-version-2")
+    set_iceberg_catalog_resolver(resolver)
+    with pytest.raises(
+        ComputeError, match="catalog 'sales' changed while it was in use"
+    ):
+        pl.LazyFrame.deserialize(io.BytesIO(data)).collect()
+    assert_frame_equal(table_rows(sales), pl.DataFrame({"a": [1, 2]}))
+
+    resolver, names = recording_catalog_resolver(sales, "catalog-version-1")
+    set_iceberg_catalog_resolver(resolver)
+    pl.LazyFrame.deserialize(io.BytesIO(data)).collect()
+
+    assert_frame_equal(table_rows(sales), pl.DataFrame({"a": [1, 2, 3]}))
+    assert names

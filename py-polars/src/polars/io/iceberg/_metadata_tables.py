@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from polars._utils.logging import eprint, verbose
 from polars.exceptions import InvalidOperationError
 from polars.io.cloud._utils import NoPickleOption
-from polars.io.iceberg._catalog_resolver import catalog_from
+from polars.io.iceberg._catalog_resolver import CatalogDescriptor, catalog_from
 from polars.io.iceberg._dataset import _load_catalog_table, _reusable_catalog
 from polars.lazyframe.resolver._resolver import LazyFrameResolver
 
@@ -135,12 +135,15 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
         """Load the table and read its metadata table."""
         from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
+        config = self.catalog_config
         catalog = self.catalog_.get()
         if catalog is None:
-            catalog = catalog_from(self.catalog_config)
+            catalog = catalog_from(config)
         descriptor = IcebergCatalogTableDescriptor(
             table_identifier=self.table_identifier,
-            catalog_config=self.catalog_config,
+            catalog_config=(
+                CatalogDescriptor(config) if isinstance(config, str) else config
+            ),
             catalog_=NoPickleOption(None),
             display_name=self.display_name,
         )

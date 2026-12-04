@@ -5688,6 +5688,10 @@ def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     from polars.io.iceberg import _catalog_resolver
+    from polars.io.iceberg._catalog_resolver import (
+        CatalogDescriptor,
+        ResolvedCatalog,
+    )
     from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
     now = int(datetime.now().timestamp())
@@ -5697,15 +5701,15 @@ def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     )
     names = []
 
-    def resolve(name: str) -> SqlCatalog:
+    def resolve(name: str) -> ResolvedCatalog:
         names.append(name)
-        return catalog
+        return ResolvedCatalog(catalog, "v1")
 
     plmonkeypatch.setattr(_catalog_resolver, "ICEBERG_CATALOG_RESOLVER", resolve)
 
     resolver = new_iceberg_scan_resolver(tbl)
     resolver.table.table_descriptor_ = IcebergCatalogTableDescriptor(
-        table_identifier=tbl.name(), catalog_config="sales"
+        table_identifier=tbl.name(), catalog_config=CatalogDescriptor("sales")
     )
     scan_data = resolver._to_dataset_scan_impl()
     assert isinstance(scan_data, _NativeIcebergScanData)
@@ -5724,6 +5728,59 @@ def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     provider.clear_cached_credentials()
     assert provider() == ({"bearer_token": "t2"}, now + 7200 - 60)
     assert names == ["sales"]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_renewal_fails_if_the_catalog_changed(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from polars.io.iceberg import _catalog_resolver
+    from polars.io.iceberg._catalog_resolver import (
+        CatalogDescriptor,
+        ResolvedCatalog,
+    )
+    from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _vended_table(
+        tmp_path, _gcs_vended_properties("t1", now + 3600), "gs"
+    )
+    version = ["v1"]
+    plmonkeypatch.setattr(
+        _catalog_resolver,
+        "ICEBERG_CATALOG_RESOLVER",
+        lambda name: ResolvedCatalog(catalog, version[0]),
+    )
+
+    resolver = new_iceberg_scan_resolver(tbl)
+    # As after the scan loaded the table through the name.
+    resolver.table.table_descriptor_ = IcebergCatalogTableDescriptor(
+        table_identifier=tbl.name(),
+        catalog_config=CatalogDescriptor("sales", "v1"),
+    )
+    scan_data = resolver._to_dataset_scan_impl()
+    assert isinstance(scan_data, _NativeIcebergScanData)
+    builder = scan_data.credential_provider
+    assert isinstance(builder, CredentialProviderBuilder)
+
+    # Renewals, here as in another process, resolve the name again.
+    provider: Any = pickle.loads(pickle.dumps(builder)).build_credential_provider()
+    catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
+    provider.clear_cached_credentials()
+    assert provider() == ({"bearer_token": "t2"}, now + 7200 - 60)
+
+    # The last credentials are used until they expire, as for any failed renewal.
+    version[0] = "v2"
+    provider.clear_cached_credentials()
+    assert provider() == ({"bearer_token": "t2"}, now + 10)
+
+    clock.now = now + 7200
+    provider.clear_cached_credentials()
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="catalog 'sales' changed while it was in use"
+    ):
+        provider()
 
 
 @pytest.mark.write_disk
@@ -6199,7 +6256,9 @@ def test_sink_iceberg_renews_vended_credentials(
 
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: tbl)
     plmonkeypatch.setattr(
-        _catalog_resolver, "ICEBERG_CATALOG_RESOLVER", lambda name: catalog
+        _catalog_resolver,
+        "ICEBERG_CATALOG_RESOLVER",
+        lambda name: _catalog_resolver.ResolvedCatalog(catalog, "v1"),
     )
     kwargs = _sink_parquet_kwargs("ns.t", plmonkeypatch, catalog="sales")
     pickled = pickle.dumps(kwargs["credential_provider"])

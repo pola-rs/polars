@@ -13,7 +13,11 @@ from polars._utils.logging import eprint
 from polars._utils.wrap import wrap_ldf
 from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
-from polars.io.iceberg._catalog_resolver import check_catalog_name, resolve_catalog
+from polars.io.iceberg._catalog_resolver import (
+    CatalogDescriptor,
+    check_catalog_name,
+    resolve_catalog_for_plan,
+)
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
     _reusable_catalog,
@@ -1630,6 +1634,10 @@ class IcebergSinkState:
     py_catalog_class_qualname: str | None
 
     catalog_name: str
+    # The version of the catalog that `catalog_name` first resolved to. Kept in the
+    # plan, so that the commit, possibly in another process, gets the catalog the
+    # data was written for or fails. The default resolver has no versions.
+    catalog_version: str | None
     catalog_properties: dict[str, Any]
 
     table_name: str
@@ -1774,6 +1782,7 @@ class IcebergSinkState:
             py_catalog_class_module=catalog_class_module,
             py_catalog_class_qualname=catalog_class_qualname,
             catalog_name=catalog_name,
+            catalog_version=None,
             catalog_properties=catalog_properties,
             table_name=target if isinstance(target, str) else ".".join(target.name()),
             mode=mode,
@@ -1859,7 +1868,11 @@ class IcebergSinkState:
 
                 if class_module is None and class_qualname is None:
                     # Only the catalog's name was kept: resolve it in this process.
-                    catalog = resolve_catalog(self.catalog_name)
+                    resolved = resolve_catalog_for_plan(
+                        CatalogDescriptor(self.catalog_name, self.catalog_version)
+                    )
+                    catalog = resolved.catalog
+                    self.catalog_version = resolved.version
                 elif class_module is None or class_qualname is None:
                     msg = (
                         "invalid Iceberg sink state: the catalog class module and "
@@ -2116,8 +2129,10 @@ class IcebergSinkState:
             self.iceberg_storage_properties,
             _data_location(table),
             # Only the name was kept: renewals resolve it too.
-            catalog_name=(
-                self.catalog_name if self.py_catalog_class_module is None else None
+            catalog_descriptor=(
+                CatalogDescriptor(self.catalog_name, self.catalog_version)
+                if self.py_catalog_class_module is None
+                else None
             ),
         )
 

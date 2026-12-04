@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from polars.io.cloud.credential_provider._providers import (
         CredentialProviderFunctionReturn,
     )
+    from polars.io.iceberg._catalog_resolver import CatalogDescriptor
 
 # Credentials are renewed this long before they expire, so that requests in flight do
 # not use expired ones.
@@ -72,7 +73,7 @@ def renewing_credential_provider(
     user_storage_options: Mapping[str, Any] | None,
     location: str,
     *,
-    catalog_name: str | None = None,
+    catalog_descriptor: CatalogDescriptor | None = None,
 ) -> tuple[dict[str, Any], CredentialProviderBuilder | Literal["auto"]]:
     """
     Move the vended credentials that the catalog can renew out of `storage_options`.
@@ -83,8 +84,9 @@ def renewing_credential_provider(
     user, and vended ones without an expiry, stay where they are: the provider is
     then "auto", as for other scans and sinks.
 
-    `catalog_name` is the catalog's name if `tbl` was loaded by it: renewals then
-    resolve the name too, rather than carry the catalog's properties.
+    `catalog_descriptor` is the catalog's name, and the version it resolved to, if
+    `tbl` was loaded by it: renewals then resolve the name too, rather than carry
+    the catalog's properties.
     """
     if not storage_options or _has_credentials(user_storage_options):
         return storage_options or {}, "auto"
@@ -93,7 +95,9 @@ def renewing_credential_provider(
         return storage_options, "auto"
 
     provider = IcebergCatalogCredentialProvider(
-        _table_descriptor(tbl, catalog_name), location, tbl.io.properties
+        _table_descriptor(tbl, catalog_descriptor),
+        location,
+        tbl.io.properties,
     )
     return (
         {k: v for k, v in storage_options.items() if k not in keys},
@@ -142,11 +146,11 @@ def _credential_prefix(location: str) -> str:
 
 
 def _table_descriptor(
-    tbl: pyiceberg.table.Table, catalog_name: str | None
+    tbl: pyiceberg.table.Table, catalog_descriptor: CatalogDescriptor | None
 ) -> IcebergCatalogTableDescriptor:
-    if catalog_name is not None:
+    if catalog_descriptor is not None:
         return IcebergCatalogTableDescriptor(
-            table_identifier=tbl.name(), catalog_config=catalog_name
+            table_identifier=tbl.name(), catalog_config=catalog_descriptor
         )
     return IcebergCatalogTableDescriptor(
         table_identifier=tbl.name(),
