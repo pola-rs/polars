@@ -3232,22 +3232,38 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(struct_frames).execute(query, eager=True).rows() == [(33,)]
-    # An expression is named after a column it reads.
+    # An expression is named after a column it reads, outer or not.
     cast_frames = {"o": pl.DataFrame({"k": [9]}), "t": pl.DataFrame({"k": [1, 2]})}
     query = """
     SELECT l.k FROM o, LATERAL (
         SELECT CAST(t.k AS BIGINT), o.k FROM t ORDER BY t.k LIMIT 1
     ) AS l
     """
-    with pytest.raises(pl.exceptions.PolarsError):
-        pl.SQLContext(cast_frames).execute(query, eager=True)
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(1,)]
     query = """
     SELECT l.k FROM o, LATERAL (
         SELECT d.k FROM (SELECT CAST(o.k AS BIGINT), t.k FROM t) AS d
     ) AS l
     """
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext(cast_frames).execute(query, eager=True)
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(9,), (9,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT CAST(o.k AS BIGINT), d.v
+        FROM (SELECT * FROM t WHERE t.k < o.k) AS d
+        ORDER BY k, d.v DESC LIMIT 1
+    ) AS l(ck, v)
+    """
+    cast_frames["t"] = pl.DataFrame({"k": [1, 2], "v": [100, 200]})
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(200,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (
+            SELECT CASE WHEN t.k > o.k THEN 1 ELSE 0 END, t.v
+            FROM t ORDER BY k, t.v DESC LIMIT 1
+        ) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(100,)]
     # ORDER BY reads the item of the scalar subquery first.
     query = """
     SELECT id, (
@@ -3290,6 +3306,38 @@ def test_lateral_nested_names() -> None:
     """
     with pytest.raises(pl.exceptions.SQLInterfaceError):
         pl.SQLContext().execute(query, eager=True)
+    # HAVING may read an outer column, or a RENAME of a wildcard.
+    having_frames = {
+        "o": pl.DataFrame({"k": [9], "price": [9], "min_rows": [1]}),
+        "t": pl.DataFrame({"k": [1, 2], "v": [100, 200]}),
+    }
+    query = """
+    SELECT l.k, l.n FROM o, LATERAL (
+        SELECT k, COUNT(*) FROM t WHERE k <= o.k GROUP BY k HAVING COUNT(*) >= min_rows
+    ) AS l(k, n) ORDER BY 1
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [
+        (1, 1),
+        (2, 1),
+    ]
+    query = """
+    SELECT l.price FROM o, LATERAL (
+        SELECT d.price FROM (
+            SELECT * RENAME (v AS price) FROM t ORDER BY price DESC LIMIT 1
+        ) AS d WHERE o.price > 0
+    ) AS l
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [(200,)]
+    # HAVING of a set operation branch may read the name of an item.
+    query = """
+    SELECT l.val FROM (VALUES (2)) AS o(x), LATERAL (
+        SELECT t.s.x FROM (VALUES ({'x': -1}), ({'x': 1})) AS t(s)
+        GROUP BY t.s.x HAVING x > 0
+        UNION ALL SELECT o.x
+    ) AS l(val)
+    """
+    with pytest.raises(pl.exceptions.PolarsError):
+        pl.SQLContext().execute(query, eager=True)
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},
@@ -3304,13 +3352,11 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
-    # The planner renames one of the outer and inner items of the same name.
+    # The planner renames the later of the outer and inner items of the same name.
     frames["o"] = pl.DataFrame({"k": [9]})
-    query = "SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT o.k, t.k FROM t) AS d) AS l"
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext(frames).execute(query, eager=True)
-    query = "SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT o.k AS k, t.k FROM t) AS d) AS l"
-    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(9,)]
+    for items, expected in [("o.k, t.k", 9), ("t.k, o.k", 1), ("o.k AS k, t.k", 9)]:
+        query = f"SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT {items} FROM t) AS d) AS l"
+        assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(expected,)]
     # An outer column read by a nested query keeps its name.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1, 2]})},

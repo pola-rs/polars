@@ -31,7 +31,7 @@ use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
     declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
-    relation_name,
+    relation_name, rename_items,
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
@@ -3643,14 +3643,26 @@ impl BlockScope {
         let aliases = selects
             .iter()
             .flat_map(|select| &select.projection)
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
-                // ORDER BY may name a qualified column by its column name.
-                SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
-                    SQLExpr::CompoundIdentifier(parts) => Some(parts.last()?.value.as_str().into()),
-                    _ => None,
-                },
-                _ => None,
+            .flat_map(|item| -> Vec<PlSmallStr> {
+                match item {
+                    SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.as_str().into()],
+                    // ORDER BY may name a qualified column by its column name.
+                    SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+                        SQLExpr::CompoundIdentifier(parts) => parts
+                            .last()
+                            .map(|part| part.value.as_str().into())
+                            .into_iter()
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                        rename_items(options)
+                            .iter()
+                            .map(|rename| rename.alias.value.as_str().into())
+                            .collect()
+                    },
+                    _ => Vec::new(),
+                }
             })
             .collect();
         let from_clauses: Vec<Select> = selects

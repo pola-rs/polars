@@ -34,7 +34,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::context::{RelationName, match_qualifier, relation_name};
+use crate::context::{RelationName, match_qualifier, relation_name, rename_items};
 use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
@@ -191,7 +191,9 @@ impl Visitor for OuterColumns<'_> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.nested.enter(query);
-        if self.orders_by_item_name(query) {
+        if let Some(selects) = query_blocks(&query.body)
+            && self.reads_item_name(query.order_by.as_ref(), &selects)
+        {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -265,14 +267,11 @@ impl OuterColumns<'_> {
         }
     }
 
-    /// Whether ORDER BY, GROUP BY or HAVING of `query` read a name that reads the outer
-    /// row, which a SELECT item that is not that outer column may also have. They read the
-    /// item first.
-    fn orders_by_item_name(&mut self, query: &Query) -> bool {
-        let Some(selects) = query_blocks(&query.body) else {
-            return false;
-        };
-        for name in clause_names(query) {
+    /// Whether `order_by`, or GROUP BY or HAVING of `selects`, read a name that reads the
+    /// outer row, which a SELECT item that is not that outer column may also have. They read
+    /// the item first.
+    fn reads_item_name(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> bool {
+        for name in clause_names(order_by, selects) {
             let ident = SQLExpr::Identifier(Ident::new(name.as_str()));
             if !self.reads_outer(&ident) {
                 continue;
@@ -287,12 +286,7 @@ impl OuterColumns<'_> {
                 {
                     continue;
                 }
-                // A wildcard selects columns of the relations, which the name doesn't read.
-                // An expression of no column has a name of its own.
-                let Some(names) = possible_names(item) else {
-                    continue;
-                };
-                if names.is_empty() || names.contains(&name) {
+                if possible_names(item).contains(&name) {
                     return true;
                 }
             }
@@ -301,18 +295,17 @@ impl OuterColumns<'_> {
     }
 }
 
-/// The unqualified names that ORDER BY of `query`, and GROUP BY and HAVING of its query
-/// blocks, read.
-fn clause_names(query: &Query) -> Vec<PlSmallStr> {
+/// The unqualified names that `order_by`, and GROUP BY and HAVING of `selects`, read.
+fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<PlSmallStr> {
     let mut exprs: Vec<&SQLExpr> = Vec::new();
     if let Some(OrderBy {
         kind: OrderByKind::Expressions(order_exprs),
         ..
-    }) = &query.order_by
+    }) = order_by
     {
         exprs.extend(order_exprs.iter().map(|e| &e.expr));
     }
-    for select in query_blocks(&query.body).into_iter().flatten() {
+    for select in selects {
         if let GroupByExpr::Expressions(keys, _) = &select.group_by {
             exprs.extend(keys);
         }
@@ -330,11 +323,19 @@ fn clause_names(query: &Query) -> Vec<PlSmallStr> {
     names
 }
 
+/// An outer column the derived table reads, and the domain column that replaces it. A
+/// SELECT item reads `field` instead, a field named after the outer column, so that the
+/// planner names the item as it would with the outer column.
+struct DomainColumn {
+    outer: SQLExpr,
+    column: SQLExpr,
+    field: SQLExpr,
+}
+
 /// Replaces the outer columns of the derived table by the columns of the domain table, as
-/// [`OuterColumns`] found them. Breaks if a replaced SELECT item of a nested query shares
-/// its name with another item, as the planner renames one of them.
+/// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
-    columns: &'a [(SQLExpr, SQLExpr)],
+    columns: &'a [DomainColumn],
     block: &'a LateralBlock,
     nested: NestedScopes<'a>,
     from_items: FromItems,
@@ -355,62 +356,8 @@ impl VisitorMut for ReadDomain<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.nested.enter(query);
-        // A SELECT item of a nested query that is replaced keeps its name, as does one of the
-        // derived table that ORDER BY names.
-        let clause_names = (!self.nested.is_nested()).then(|| clause_names(query));
-        if clause_names.as_ref().is_some_and(|names| names.is_empty()) {
-            return ControlFlow::Continue(());
-        }
         for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
-            let names: Vec<Option<Vec<PlSmallStr>>> =
-                select.projection.iter().map(possible_names).collect();
-            for i in 0..select.projection.len() {
-                let SelectItem::UnnamedExpr(expr) = &select.projection[i] else {
-                    continue;
-                };
-                let expr = strip_nested(expr);
-                let (alias, column) = if let Some(column) = self.replacement(expr) {
-                    let Some(alias) = item_name(&select.projection[i]).cloned() else {
-                        continue;
-                    };
-                    (alias, Some(column))
-                } else if self.nested.is_nested() && self.reads_replaced(expr) {
-                    // An expression named after a replaced column it reads keeps that name.
-                    let mut own = names[i].clone().unwrap_or_default();
-                    own.sort_unstable();
-                    own.dedup();
-                    let [name] = own.as_slice() else {
-                        return ControlFlow::Break(());
-                    };
-                    (Ident::new(name.as_str()), None)
-                } else {
-                    continue;
-                };
-                let name: PlSmallStr = alias.value.as_str().into();
-                if clause_names
-                    .as_ref()
-                    .is_some_and(|names| !names.contains(&name))
-                {
-                    continue;
-                }
-                for (j, other) in names.iter().enumerate() {
-                    let shared = match other {
-                        _ if j == i => false,
-                        Some(other) => other.contains(&name),
-                        None => self.may_be_relation_column(&name),
-                    };
-                    if shared {
-                        return ControlFlow::Break(());
-                    }
-                }
-                let SelectItem::UnnamedExpr(expr) = &select.projection[i] else {
-                    unreachable!()
-                };
-                select.projection[i] = SelectItem::ExprWithAlias {
-                    expr: column.unwrap_or_else(|| expr.clone()),
-                    alias,
-                };
-            }
+            self.read_fields(select);
         }
         ControlFlow::Continue(())
     }
@@ -422,37 +369,61 @@ impl VisitorMut for ReadDomain<'_> {
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
         if let Some(column) = self.replacement(expr) {
-            *expr = column;
+            *expr = column.column.clone();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Replaces the outer columns a SELECT item reads, outside its nested queries, by the
+/// fields of the domain table.
+struct ItemFields<'r, 'a> {
+    domain: &'r mut ReadDomain<'a>,
+    depth: usize,
+}
+
+impl VisitorMut for ItemFields<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if self.depth == 0
+            && let Some(column) = self.domain.replacement(expr)
+        {
+            *expr = column.field.clone();
         }
         ControlFlow::Continue(())
     }
 }
 
 impl<'a> ReadDomain<'a> {
-    /// Whether `expr` reads a column that is replaced.
-    fn reads_replaced(&mut self, expr: &SQLExpr) -> bool {
-        dyn_visit::visit_expressions(expr, |e| {
-            if self.replacement(e).is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
+    /// Replaces the outer columns the unnamed SELECT items of `select` read by fields.
+    fn read_fields(&mut self, select: &mut Select) {
+        for item in &mut select.projection {
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let _ = dyn_visit::visit_mut(
+                    expr,
+                    &mut ItemFields {
+                        domain: self,
+                        depth: 0,
+                    },
+                );
             }
-        })
-        .is_break()
-    }
-
-    /// Whether `name` may be a column of the relations here, which a wildcard selects.
-    fn may_be_relation_column(&mut self, name: &str) -> bool {
-        if self.nested.is_nested() {
-            !self.nested.is_outside_name(name)
-        } else {
-            Inner::new(self.block).has_column(name)
         }
     }
 
     fn new(
         ctx: &'a SQLContext,
-        columns: &'a [(SQLExpr, SQLExpr)],
+        columns: &'a [DomainColumn],
         block: &'a LateralBlock,
         unscoped: usize,
     ) -> Self {
@@ -465,8 +436,8 @@ impl<'a> ReadDomain<'a> {
     }
 
     /// The domain column that replaces `expr` here, if it reads an outer column.
-    fn replacement(&mut self, expr: &SQLExpr) -> Option<SQLExpr> {
-        let (_, column) = self.columns.iter().find(|(outer, _)| outer == expr)?;
+    fn replacement(&mut self, expr: &SQLExpr) -> Option<&'a DomainColumn> {
+        let column = self.columns.iter().find(|column| column.outer == *expr)?;
         let outer = match expr {
             _ if Inner::at(self.block, &self.from_items).binds(expr) => false,
             _ if !self.nested.is_nested() => true,
@@ -474,23 +445,32 @@ impl<'a> ReadDomain<'a> {
             SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
             _ => false,
         };
-        outer.then(|| column.clone())
+        outer.then_some(column)
     }
 }
 
-/// The names the planner may give the columns of a SELECT item, or `None` if they are not
-/// known: an unnamed expression is named after a column or field it reads.
-fn possible_names(item: &SelectItem) -> Option<Vec<PlSmallStr>> {
+/// The names the planner may give the columns of a SELECT item, other than the columns a
+/// wildcard selects: an unnamed expression is named after a column, field or function it
+/// reads, `literal` or `len`.
+fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
     match item {
-        _ if let Some(name) = item_name(item) => Some(vec![name.value.as_str().into()]),
+        _ if let Some(name) = item_name(item) => vec![name.value.as_str().into()],
         SelectItem::UnnamedExpr(expr) => {
-            let mut names = Vec::new();
+            let mut names = vec![PlSmallStr::from_static("literal"), "len".into()];
             let _ = dyn_visit::visit_expressions(expr, |e| {
                 match e {
                     SQLExpr::Identifier(ident) => names.push(ident.value.as_str().into()),
                     SQLExpr::CompoundIdentifier(parts) => {
                         names.extend(parts.last().map(|p| p.value.as_str().into()))
                     },
+                    SQLExpr::Function(function) => names.extend(
+                        function
+                            .name
+                            .0
+                            .last()
+                            .and_then(|part| part.as_ident())
+                            .map(|ident| ident.value.to_lowercase().into()),
+                    ),
                     // A field read by name, as `s -> 'name'`.
                     SQLExpr::Value(ValueWithSpan {
                         value: SQLValue::SingleQuotedString(field),
@@ -500,9 +480,15 @@ fn possible_names(item: &SelectItem) -> Option<Vec<PlSmallStr>> {
                 }
                 ControlFlow::<()>::Continue(())
             });
-            Some(names)
+            names
         },
-        _ => None,
+        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+            rename_items(options)
+                .iter()
+                .map(|rename| rename.alias.value.as_str().into())
+                .collect()
+        },
+        _ => Vec::new(),
     }
 }
 
@@ -1325,6 +1311,9 @@ impl SQLContext {
                 found: Vec::new(),
             };
             let visited = if is_set_operation {
+                if outer.reads_item_name(None, &[*select]) {
+                    return None;
+                }
                 dyn_visit::visit(*select, &mut outer)
             } else {
                 dyn_visit::visit(subquery, &mut outer)
@@ -1347,7 +1336,7 @@ impl SQLContext {
         // The name of each outer value, as the derived table would name a column of it.
         let mut value_names: Vec<PlSmallStr> = Vec::new();
         // Per query block, its outer columns and the domain columns that replace them.
-        let mut columns_per_block: Vec<Vec<(SQLExpr, SQLExpr)>> = Vec::new();
+        let mut columns_per_block: Vec<Vec<DomainColumn>> = Vec::new();
         for found in found_per_block {
             let mut columns = Vec::new();
             for sql_expr in found {
@@ -1377,11 +1366,18 @@ impl SQLContext {
                         outer_exprs.len() - 1
                     },
                 };
-                let column = SQLExpr::CompoundIdentifier(vec![
-                    domain_name.clone(),
-                    Ident::new(format!("{prefix}_V{index}")),
-                ]);
-                columns.push((sql_expr, column));
+                columns.push(DomainColumn {
+                    outer: sql_expr,
+                    column: SQLExpr::CompoundIdentifier(vec![
+                        domain_name.clone(),
+                        Ident::new(format!("{prefix}_V{index}")),
+                    ]),
+                    field: SQLExpr::CompoundIdentifier(vec![
+                        domain_name.clone(),
+                        Ident::new(format!("{prefix}_S{index}")),
+                        Ident::with_quote('"', value_names[index].as_str()),
+                    ]),
+                });
             }
             columns_per_block.push(columns);
         }
@@ -1403,6 +1399,17 @@ impl SQLContext {
                 )
                 .unique(None, UniqueKeepStrategy::Any),
             id.clone(),
+        )
+        .with_columns(
+            values
+                .iter()
+                .zip(&value_names)
+                .enumerate()
+                .map(|(i, (value, name))| {
+                    as_struct(vec![col(value.clone()).alias(name.clone())])
+                        .alias(format_pl_smallstr!("{prefix}_S{i}"))
+                })
+                .collect::<Vec<_>>(),
         );
         let left = lf
             .join_builder()
@@ -1442,20 +1449,15 @@ impl SQLContext {
             for ((select, columns), block) in
                 selects.into_iter().zip(&columns_per_block).zip(&blocks)
             {
-                let visited =
-                    dyn_visit::visit_mut(select, &mut ReadDomain::new(self, columns, block, 0));
-                if visited.is_break() {
-                    return None;
-                }
+                let mut reader = ReadDomain::new(self, columns, block, 0);
+                reader.read_fields(select);
+                let _ = dyn_visit::visit_mut(select, &mut reader);
             }
         } else {
-            let visited = dyn_visit::visit_mut(
+            let _ = dyn_visit::visit_mut(
                 &mut query,
                 &mut ReadDomain::new(self, &columns_per_block[0], &blocks[0], 1),
             );
-            if visited.is_break() {
-                return None;
-            }
         }
         let domain = if empty_group {
             self.aggregate_per_domain_row(
@@ -1485,6 +1487,12 @@ impl SQLContext {
                         .chain(values.iter().map(|v| v.as_str()))
                         .map(domain_column),
                 );
+                group_by.extend(
+                    columns_per_block
+                        .iter()
+                        .flatten()
+                        .map(|column| column.field.clone()),
+                );
             }
         }
         let mut right = self
@@ -1496,16 +1504,8 @@ impl SQLContext {
                 ctx.execute_query(&query)
             })
             .ok()?;
-        let right_schema = self.get_frame_schema(&mut right).ok()?;
-        let (renamed, names): (Vec<_>, Vec<_>) = if alias.columns.is_empty() {
-            // An unnamed SELECT item named after an outer column takes that column's name.
-            values
-                .iter()
-                .zip(&value_names)
-                .filter(|(value, _)| right_schema.contains(value))
-                .map(|(value, name)| (value.clone(), name.clone()))
-                .unzip()
-        } else {
+        if !alias.columns.is_empty() {
+            let right_schema = self.get_frame_schema(&mut right).ok()?;
             let items: Vec<PlSmallStr> = right_schema
                 .iter_names()
                 .filter(|name| **name != right_key)
@@ -1514,10 +1514,9 @@ impl SQLContext {
             if items.len() != alias.columns.len() {
                 return None;
             }
-            let names = alias.columns.iter().map(|c| c.name.value.as_str().into());
-            items.into_iter().zip(names).unzip()
-        };
-        let mut right = right.rename(renamed, names, true);
+            let names = alias.columns.iter().map(|c| c.name.value.as_str());
+            right = right.rename(items, names, true);
+        }
         // The LIMIT and OFFSET apply to the rows of each outer value.
         if let Some((offset, n)) = row_range {
             let row = int_range(lit(0), len(), 1, IDX_DTYPE)
