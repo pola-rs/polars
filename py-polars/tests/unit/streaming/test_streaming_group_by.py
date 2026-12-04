@@ -669,6 +669,54 @@ def test_streaming_group_by_sorted_runs(
     )
 
 
+@pytest.mark.parametrize("run", [16, 40])
+def test_streaming_group_by_runs_first_last_item(
+    run: int, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_HOT_TABLE_SIZE", "16")
+    plmonkeypatch.setenv("POLARS_MAX_HOT_TABLE_SIZE", "16")
+
+    # Runs of equal keys with nulls in the values, with far more keys than the hot table
+    # holds, then keys with a single row.
+    n = 4_000
+    k = np.concatenate([np.arange(n // run).repeat(run), 10_000 + np.arange(300)])
+    v = [None if i % 5 == 0 or i % 17 == 3 else i for i in range(len(k))]
+    df = pl.DataFrame({"k": k, "v": pl.Series(v, dtype=pl.Int64)})
+    df = df.with_columns(s=pl.col("v").cast(pl.String))
+    q = (
+        df.lazy()
+        .group_by("k")
+        .agg(
+            pl.col("v").first().alias("f"),
+            pl.col("v").last().alias("l"),
+            pl.col("s").first().alias("sf"),
+            pl.col("s").last().alias("sl"),
+        )
+    )
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    ones = df.filter(pl.col("k") >= 10_000)
+    q = (
+        ones.lazy()
+        .group_by("k")
+        .agg(pl.col("v").item(), pl.col("s").item().alias("si"))
+    )
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+    # Item with runs of several rows must raise.
+    q = df.lazy().group_by("k").agg(pl.col("v").item())
+    with pytest.raises(pl.exceptions.ComputeError, match="item"):
+        q.collect(engine="streaming")
+
+
 @pytest.mark.parametrize("n_groups", [3, 100])
 def test_streaming_group_by_null_on_empty_after_valid_morsels(
     n_groups: int, plmonkeypatch: PlMonkeyPatch

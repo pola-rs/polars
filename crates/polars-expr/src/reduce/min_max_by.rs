@@ -29,7 +29,6 @@ pub fn new_min_by_reduction(
     let payload = new_last_reduction(dtype.clone());
     Ok(match &by_dtype {
         Boolean => Box::new(SPGR::new(by_dtype, BooleanMinSelector, payload, null_keys)),
-        #[cfg(all(feature = "dtype-f16", feature = "propagate_nans"))]
         #[cfg(feature = "dtype-f16")]
         Float16 => Box::new(SPGR::new(
             by_dtype,
@@ -92,7 +91,13 @@ pub fn new_max_by_reduction(
     let payload = new_last_reduction(dtype.clone());
     Ok(match &by_dtype {
         Boolean => Box::new(SPGR::new(by_dtype, BooleanMaxSelector, payload, null_keys)),
-        #[cfg(all(feature = "dtype-f16", feature = "propagate_nans"))]
+        #[cfg(feature = "dtype-f16")]
+        Float16 if null_keys != NullKeys::Skip => Box::new(SPGR::new(
+            by_dtype,
+            NanMaxSelector::<Float16Type>(PhantomData),
+            payload,
+            null_keys,
+        )),
         #[cfg(feature = "dtype-f16")]
         Float16 => Box::new(SPGR::new(
             by_dtype,

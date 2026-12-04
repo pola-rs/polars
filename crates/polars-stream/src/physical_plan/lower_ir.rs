@@ -1352,19 +1352,11 @@ fn lower_ir_inner(
 
             let phys_input = lower_ir!(input)?;
 
-            let input_schema = phys_input.output_schema(phys_sm);
-            let are_keys_sorted = ctx
-                .sortedness
-                // Inferred facts are trusted too, but the sorted group_by can be slower than
-                // hash: only stated facts choose it until the sorted path is fast.
-                .are_keys_sorted_any_ignoring_constants(
-                    input,
-                    &keys,
-                    expr_arena,
-                    input_schema,
-                    true,
-                )
-                .is_some();
+            // Stated or inferred facts. The order pass pins the input order for the same choice
+            // (`FactPath::select`).
+            let are_keys_sorted =
+                FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
+                    == Some(FactPath::SortedGroupBy);
 
             return build_group_by_stream_with_key_ranges(
                 phys_input,
@@ -1894,8 +1886,12 @@ fn lower_ir_inner(
 
             // Parted unique node (equal keys are contiguous), the fastest strategy. The order
             // pass turns on the scans' order for the same choice (`FactPath::select`).
-            let uses_parted_unique = FactPath::select(ir_arena.get(node), ir_arena, ctx.sortedness)
-                == Some(FactPath::PartedUnique);
+            let uses_parted_unique =
+                FactPath::select(ir_arena.get(node), ir_arena, expr_arena, ctx.sortedness)
+                    == Some(FactPath::PartedUnique);
+            // The fallback to a group_by takes stated and inferred facts, as a group_by does. It
+            // has no pin of its own, and needs none: a fact is only there while the order pass
+            // left the input ordered, so the sorted path is taken only on an order that is read.
             let are_keys_sorted = ctx
                 .sortedness
                 .are_keys_sorted_any_ignoring_constants(
@@ -1903,7 +1899,7 @@ fn lower_ir_inner(
                     &keys,
                     expr_arena,
                     input_schema.as_ref(),
-                    true,
+                    false,
                 )
                 .is_some();
             if uses_parted_unique {

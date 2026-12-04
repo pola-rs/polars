@@ -72,19 +72,53 @@ def test_unique_on_unsorted_file_takes_the_hash_path(
     check_unique_matches_hash(path, ["k"], parted=False)
 
 
-def test_group_by_on_sorted_file_takes_the_hash_path(
+def test_unique_none_on_sorted_file_falls_back_to_the_sorted_group_by(
     tmp_path: Path, sorted_df: pl.DataFrame
 ) -> None:
-    # A group_by over an unhinted sorted file takes the hash path: inferred facts don't
-    # select the sorted group_by until it is fast.
+    # keep="none" has no parted unique: it lowers to a group_by, which takes inferred
+    # facts.
     path = tmp_path / "f.parquet"
     sorted_df.sort("k").write_parquet(path, row_group_size=3)
-    q = pl.scan_parquet(path).group_by("k").agg(pl.col("v").sum())
-    dot = physical_plan(q)
-    assert "sorted-group-by" not in dot
+    q = pl.scan_parquet(path).unique("k", keep="none", maintain_order=True)
+    assert "sorted-group-by" in physical_plan(q)
+    expected = pl.read_parquet(path).unique("k", keep="none", maintain_order=True)
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(q.collect(engine=engine), expected)  # type: ignore[arg-type]
+
+    other = pl.scan_parquet(path).unique("v", keep="none", maintain_order=True)
+    assert "sorted-group-by" not in physical_plan(other)
+
+
+def test_group_by_on_sorted_file_takes_the_sorted_path(
+    tmp_path: Path, sorted_df: pl.DataFrame
+) -> None:
+    # The sorted group_by is fast, so it takes inferred facts too: no hint needed.
+    path = tmp_path / "f.parquet"
+    sorted_df.sort("k").write_parquet(path, row_group_size=3)
+    q = (
+        pl.scan_parquet(path)
+        .group_by("k")
+        .agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    )
+    assert "sorted-group-by" in physical_plan(q)
+    expected = (
+        pl.read_parquet(path)
+        .group_by("k")
+        .agg(pl.col("v").sum(), pl.col("v").max().alias("m"))
+    )
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(
+            q.collect(engine=engine),  # type: ignore[arg-type]
+            expected,
+            check_row_order=False,
+        )
+
+    # Not sorted on `v`: the hash path.
+    other = pl.scan_parquet(path).group_by("v").agg(pl.col("k").sum())
+    assert "sorted-group-by" not in physical_plan(other)
     assert_frame_equal(
-        q.collect(engine="streaming"),
-        q.collect(engine="in-memory"),
+        other.collect(engine="streaming"),
+        other.collect(engine="in-memory"),
         check_row_order=False,
     )
 
@@ -474,7 +508,9 @@ def test_scan_order_is_pinned_only_for_a_consumer_of_its_facts(
     # Nothing to use, or nothing that uses it: the scan may read out of order.
     assert order(unsorted_path, unique) == {"false"}
     assert order(sorted_path, other_keys) == {"false"}
-    assert order(sorted_path, group_by) == {"false"}
+    assert order(unsorted_path, group_by) == {"false"}
+    # The sorted group_by uses them too.
+    assert order(sorted_path, group_by) == {"true"}
     # The result is ordered.
     assert order(sorted_path, lambda lf: lf) == {"true"}
 
@@ -487,6 +523,47 @@ def test_sort_of_a_sorted_scan_is_removed(
     lf = pl.scan_parquet(path).sort("k")
     assert "SORT BY" not in lf.explain()
     assert_frame_equal(lf.collect(engine="streaming"), pl.read_parquet(path).sort("k"))
+
+
+def test_sorted_group_by_does_not_keep_the_order_of_a_join(
+    tmp_path: Path, sorted_df: pl.DataFrame
+) -> None:
+    # The scan's order reaches the group_by only through a join that keeps its left
+    # order for nothing else: keeping it costs more than the sorted group_by saves, so
+    # it isn't kept.
+    path = tmp_path / "f.parquet"
+    sorted_df.sort("k").write_parquet(path, row_group_size=3)
+    right = pl.LazyFrame({"v": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "w": range(10)})
+
+    def query(maintain_order: Any) -> pl.LazyFrame:
+        return (
+            pl.scan_parquet(path)
+            .join(right, on="v", how="left", maintain_order=maintain_order)
+            .group_by("k")
+            .agg(pl.col("w").sum())
+        )
+
+    q = query("left")
+    dot = physical_plan(q)
+    assert "sorted-group-by" not in dot
+    assert "group-by" in dot
+    expected = pl.read_parquet(path).join(right.collect(), on="v", how="left")
+    expected = expected.group_by("k").agg(pl.col("w").sum())
+    for engine in ("streaming", "in-memory"):
+        assert_frame_equal(
+            q.collect(engine=engine),  # type: ignore[arg-type]
+            expected,
+            check_row_order=False,
+        )
+    # A stated hint on the keys pins the order: the group_by uses it.
+    observed = (
+        pl.scan_parquet(path)
+        .join(right, on="v", how="left", maintain_order="left")
+        .set_sorted("k")
+        .group_by("k")
+        .agg(pl.col("w").sum())
+    )
+    assert "sorted-group-by" in physical_plan(observed)
 
 
 def test_polars_entry_copied_by_an_older_polars_writer_is_ignored(

@@ -164,6 +164,28 @@ where
 {
     type Dtype = T;
     type Value = Value<T::Native, P::Count>;
+    const RUN_ORDERED: bool = true;
+
+    #[inline(always)]
+    unsafe fn reduce_range(
+        &self,
+        v: &mut Self::Value,
+        arr: &<Self::Dtype as PolarsDataType>::Array,
+        start: usize,
+        len: usize,
+        seq_id: u64,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.0.should_replace(seq_id, v.seq) {
+            let i = start + self.0.index(len);
+            v.value = unsafe { arr.get_unchecked(i) };
+            v.seq = seq_id;
+        }
+        P::add_count(&mut v.count, len);
+        true
+    }
 
     fn init(&self) -> Self::Value {
         Value::default()
@@ -243,6 +265,28 @@ where
 {
     type Dtype = T;
     type Value = Value<Vec<u8>, P::Count>;
+    const RUN_ORDERED: bool = true;
+
+    #[inline(always)]
+    unsafe fn reduce_range(
+        &self,
+        v: &mut Self::Value,
+        arr: &<Self::Dtype as PolarsDataType>::Array,
+        start: usize,
+        len: usize,
+        seq_id: u64,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.0.should_replace(seq_id, v.seq) {
+            let i = start + self.0.index(len);
+            replace_opt_bytes(&mut v.value, unsafe { arr.get_unchecked(i) });
+            v.seq = seq_id;
+        }
+        P::add_count(&mut v.count, len);
+        true
+    }
 
     fn init(&self) -> Self::Value {
         Value::default()
@@ -303,6 +347,28 @@ where
 {
     type Dtype = BooleanType;
     type Value = Value<bool, P::Count>;
+    const RUN_ORDERED: bool = true;
+
+    #[inline(always)]
+    unsafe fn reduce_range(
+        &self,
+        v: &mut Self::Value,
+        arr: &<Self::Dtype as PolarsDataType>::Array,
+        start: usize,
+        len: usize,
+        seq_id: u64,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        if self.0.should_replace(seq_id, v.seq) {
+            let i = start + self.0.index(len);
+            v.value = unsafe { arr.get_unchecked(i) };
+            v.seq = seq_id;
+        }
+        P::add_count(&mut v.count, len);
+        true
+    }
 
     fn init(&self) -> Self::Value {
         Value::default()
@@ -493,6 +559,8 @@ impl<P: Policy + 'static> GroupedReduction for GenericFirstLastGroupedReduction<
                 P::check_count(*count, allow_empty)?;
             }
         }
+        // The next use starts with no groups: counts must not carry over into it.
+        self.counts.clear();
         let phys_type = self.in_dtype.to_physical();
         let mut buf = AnyValueBufferTrusted::new(&phys_type, self.values.len());
         for v in core::mem::take(&mut self.values) {

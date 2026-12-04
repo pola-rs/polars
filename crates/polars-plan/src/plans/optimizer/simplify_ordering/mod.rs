@@ -134,7 +134,7 @@ struct SimplifyIRNodeOrder<'a> {
 fn fact_path_possible(nodes: &[Node], ir_arena: &Arena<IR>) -> bool {
     nodes
         .iter()
-        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. }))
+        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. } | IR::GroupBy { .. }))
         && nodes
             .iter()
             .any(|n| matches!(ir_arena.get(*n), IR::Scan { .. }))
@@ -161,8 +161,8 @@ fn pin_scans_for_fact_paths(
     let mut seen = PlIndexSet::default();
     for &n in nodes {
         let ir = ir_arena.get(n);
-        if FactPath::select(ir, ir_arena, &with_scans_ordered).is_some()
-            && FactPath::select(ir, ir_arena, &as_flagged).is_none()
+        if FactPath::select(ir, ir_arena, expr_arena, &with_scans_ordered).is_some()
+            && FactPath::select(ir, ir_arena, expr_arena, &as_flagged).is_none()
         {
             collect_fact_scans(n, ir_arena, &mut seen, &mut scans);
         }

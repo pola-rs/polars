@@ -87,6 +87,7 @@ where
     type Dtype = T;
     type Value = (f64, usize);
     const ORDER_INDEPENDENT: bool = true;
+    const ONE_RUN: bool = true;
 
     #[inline(always)]
     fn init(&self) -> Self::Value {

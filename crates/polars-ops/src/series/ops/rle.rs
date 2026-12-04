@@ -1,5 +1,6 @@
 use std::hash::Hash;
 
+use polars_arrow::array::Array;
 use polars_core::prelude::*;
 use polars_core::series::{BitRepr, IsSorted};
 use polars_core::with_match_physical_float_polars_type;
@@ -11,6 +12,158 @@ pub static RLE_LENGTH_COLUMN_NAME: &str = "len";
 
 /// Get the run-lengths of values.
 pub fn rle_lengths(s: &Column, lengths: &mut Vec<IdxSize>) -> PolarsResult<()> {
+    rle_lengths_impl::<false>(s, lengths)
+}
+
+/// Get the run-lengths of values that are parted: equal values are contiguous. Searches for the
+/// end of a long run instead of reading each of its values, which is faster for few, long runs.
+/// For values that are not parted the lengths are some partition of the values, not the runs.
+pub fn rle_lengths_parted(s: &Column, lengths: &mut Vec<IdxSize>) -> PolarsResult<()> {
+    rle_lengths_impl::<true>(s, lengths)
+}
+
+/// A function telling whether two rows of `s` are equal, nulls too, as the runs are.
+fn row_eq(s: &Series) -> Box<dyn Fn(usize, usize) -> bool> {
+    fn of<T>(ca: ChunkedArray<T>) -> Box<dyn Fn(usize, usize) -> bool>
+    where
+        T: PolarsDataType + 'static,
+        for<'a> T::Physical<'a>: ToTotalOrd + Copy,
+        for<'a> <T::Physical<'a> as ToTotalOrd>::TotalOrdItem: Eq,
+    {
+        // SAFETY: the rows are in bounds.
+        Box::new(move |i, j| unsafe {
+            ca.get_unchecked(i).map(|v| v.to_total_ord())
+                == ca.get_unchecked(j).map(|v| v.to_total_ord())
+        })
+    }
+
+    let phys = s.to_physical_repr();
+    match phys.dtype() {
+        DataType::Boolean => return of(phys.bool().unwrap().clone()),
+        dt if dt.is_float() => {
+            with_match_physical_float_polars_type!(dt, |$T| {
+                let ca: &ChunkedArray<$T> = phys.as_ref().as_ref().as_ref();
+                return of(ca.clone());
+            })
+        },
+        // Compared directly: the bit representation of 128-bit values needs `dtype-u128`.
+        #[cfg(feature = "dtype-i128")]
+        DataType::Int128 => return of(phys.i128().unwrap().clone()),
+        dt if dt.is_numeric() => {
+            use BitRepr as B;
+            return match phys.bit_repr().unwrap() {
+                B::U8(ca) => of(ca),
+                B::U16(ca) => of(ca),
+                B::U32(ca) => of(ca),
+                B::U64(ca) => of(ca),
+                #[cfg(feature = "dtype-u128")]
+                B::U128(ca) => of(ca),
+            };
+        },
+        DataType::String => return of(phys.str().unwrap().as_binary()),
+        DataType::Binary => return of(phys.binary().unwrap().clone()),
+        DataType::BinaryOffset => return of(phys.binary_offset().unwrap().clone()),
+        _ => {},
+    }
+    let s = s.clone();
+    Box::new(move |i, j| matches!((s.get(i), s.get(j)), (Ok(a), Ok(b)) if a == b))
+}
+
+/// Whether rows of `s`, which are parted, are mostly in runs of more than a few dozen: whether
+/// most of the pairs of rows that far apart, sampled over `s`, are equal.
+fn has_long_runs(s: &Series) -> bool {
+    const PAIRS: usize = 16;
+    const GAP: usize = 64;
+    if s.len() <= 2 * GAP {
+        return false;
+    }
+    let same = (0..PAIRS)
+        .filter(|j| {
+            let i = j * (s.len() - GAP) / PAIRS;
+            matches!((s.get(i), s.get(i + GAP)), (Ok(a), Ok(b)) if a == b)
+        })
+        .count();
+    same * 2 > PAIRS
+}
+
+/// The run lengths of rows where a run ends where it ends in `a` or in `b`, which have the same
+/// number of rows.
+fn merge_run_lengths(a: &[IdxSize], b: &[IdxSize], out: &mut Vec<IdxSize>) {
+    out.clear();
+    out.reserve(a.len().max(b.len()));
+    let (mut i, mut j) = (0, 0);
+    let (mut end_a, mut end_b) = (a[0], b[0]);
+    let mut prev = 0;
+    loop {
+        let end = end_a.min(end_b);
+        out.push(end - prev);
+        prev = end;
+        if end_a == end {
+            i += 1;
+            if i == a.len() {
+                break;
+            }
+            end_a += a[i];
+        }
+        if end_b == end {
+            j += 1;
+            if j == b.len() {
+                break;
+            }
+            end_b += b[j];
+        }
+    }
+}
+
+/// Run lengths of a struct that is parted as a whole, without outer nulls and with fields.
+fn struct_lengths_parted(s: &Series, lengths: &mut Vec<IdxSize>) -> PolarsResult<()> {
+    if has_long_runs(s) {
+        // Search for the ends of the runs of rows, which are only parted as a whole, not by field.
+        let eqs: Vec<_> = s.struct_()?.fields_as_series().iter().map(row_eq).collect();
+        let mut pos = 0;
+        while pos < s.len() {
+            let end = first_past_run(pos, s.len(), |k| eqs.iter().all(|eq| eq(pos, k)));
+            debug_assert!(end > pos, "row equality is not reflexive");
+            // Progress even for an `eq` that is not reflexive.
+            let end = end.max(pos + 1);
+            lengths.push((end - pos) as IdxSize);
+            pos = end;
+        }
+        return Ok(());
+    }
+
+    // A run ends where one of the fields has its run end. The buffers of the other fields' lengths
+    // are kept per thread, and rotate with `lengths`, so that no unit allocates.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<IdxSize>, Vec<IdxSize>)> = const {
+            std::cell::RefCell::new((Vec::new(), Vec::new()))
+        };
+    }
+    let (mut field_lengths, mut merged) = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let mut result = Ok(());
+    for (i, field) in s.struct_()?.fields_as_series().into_iter().enumerate() {
+        let field = field.into_column();
+        if i == 0 {
+            result = rle_lengths_impl::<false>(&field, lengths);
+        } else {
+            result = rle_lengths_impl::<false>(&field, &mut field_lengths);
+            if result.is_ok() {
+                merge_run_lengths(lengths, &field_lengths, &mut merged);
+                std::mem::swap(lengths, &mut merged);
+            }
+        }
+        if result.is_err() {
+            break;
+        }
+    }
+    SCRATCH.with(|c| *c.borrow_mut() = (field_lengths, merged));
+    result
+}
+
+fn rle_lengths_impl<const PARTED: bool>(
+    s: &Column,
+    lengths: &mut Vec<IdxSize>,
+) -> PolarsResult<()> {
     lengths.clear();
     if s.is_empty() {
         return Ok(());
@@ -25,45 +178,61 @@ pub fn rle_lengths(s: &Column, lengths: &mut Vec<IdxSize>) -> PolarsResult<()> {
         return Ok(());
     }
 
+    // Only parted structs without outer nulls and with fields take the paths of their fields,
+    // which ignore the outer validity. Otherwise the generic comparison below decides.
+    if PARTED && let DataType::Struct(fields) = s.dtype() {
+        let s = s.as_materialized_series();
+        let outer_nulls = s.chunks().iter().any(|a| a.null_count() > 0);
+        if !fields.is_empty() && !outer_nulls {
+            return struct_lengths_parted(s, lengths);
+        }
+    }
+
     let s = s.as_materialized_series().to_physical_repr();
     match s.dtype() {
         DataType::Boolean => {
             let ca: &BooleanChunked = s.as_ref().as_ref().as_ref();
-            rle_lengths_helper_ca(ca, lengths);
+            rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
             return Ok(());
         },
         dt if dt.is_float() => {
             with_match_physical_float_polars_type!(dt, |$T| {
                 let ca: &ChunkedArray<$T> = s.as_ref().as_ref().as_ref();
-                rle_lengths_helper_ca(ca, lengths);
+                rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
                 return Ok(());
             })
+        },
+        #[cfg(feature = "dtype-i128")]
+        DataType::Int128 => {
+            let ca: &Int128Chunked = s.as_ref().as_ref().as_ref();
+            rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
+            return Ok(());
         },
         dt if dt.is_numeric() => {
             use BitRepr as B;
             match s.bit_repr().unwrap() {
-                B::U8(ca) => rle_lengths_helper_ca(&ca, lengths),
-                B::U16(ca) => rle_lengths_helper_ca(&ca, lengths),
-                B::U32(ca) => rle_lengths_helper_ca(&ca, lengths),
-                B::U64(ca) => rle_lengths_helper_ca(&ca, lengths),
+                B::U8(ca) => rle_lengths_helper_ca_impl::<_, PARTED>(&ca, lengths),
+                B::U16(ca) => rle_lengths_helper_ca_impl::<_, PARTED>(&ca, lengths),
+                B::U32(ca) => rle_lengths_helper_ca_impl::<_, PARTED>(&ca, lengths),
+                B::U64(ca) => rle_lengths_helper_ca_impl::<_, PARTED>(&ca, lengths),
                 #[cfg(feature = "dtype-u128")]
-                B::U128(ca) => rle_lengths_helper_ca(&ca, lengths),
+                B::U128(ca) => rle_lengths_helper_ca_impl::<_, PARTED>(&ca, lengths),
             }
             return Ok(());
         },
         DataType::String => {
             let ca: &StringChunked = s.as_ref().as_ref().as_ref();
-            rle_lengths_helper_ca(&ca.as_binary(), lengths);
+            rle_lengths_helper_ca_impl::<_, PARTED>(&ca.as_binary(), lengths);
             return Ok(());
         },
         DataType::Binary => {
             let ca: &BinaryChunked = s.as_ref().as_ref().as_ref();
-            rle_lengths_helper_ca(ca, lengths);
+            rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
             return Ok(());
         },
         DataType::BinaryOffset => {
             let ca: &BinaryOffsetChunked = s.as_ref().as_ref().as_ref();
-            rle_lengths_helper_ca(ca, lengths);
+            rle_lengths_helper_ca_impl::<_, PARTED>(ca, lengths);
             return Ok(());
         },
         _ => {},
@@ -102,6 +271,49 @@ where
     T::Physical<'a>: TotalHash + TotalEq + ToTotalOrd + Copy,
     <T::Physical<'a> as ToTotalOrd>::TotalOrdItem: Hash + Eq + Copy,
 {
+    rle_lengths_helper_ca_impl::<T, false>(ca, lengths)
+}
+
+/// The first row in `from..n` not in the run that rows before `from` are in, if the rows equal to
+/// it are contiguous: `in_run(row)` holds for a prefix of `from..n`. Exponential, then binary search.
+fn first_past_run(from: usize, n: usize, in_run: impl Fn(usize) -> bool) -> usize {
+    let mut lo = from;
+    let mut hi = n;
+    let mut step = 1;
+    loop {
+        let probe = lo + step;
+        if probe >= n {
+            break;
+        }
+        if !in_run(probe) {
+            hi = probe;
+            break;
+        }
+        lo = probe + 1;
+        step *= 2;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if in_run(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The rows after which a run is searched for its end instead of read.
+const PARTED_BLOCK: usize = 64;
+
+fn rle_lengths_helper_ca_impl<'a, T, const PARTED: bool>(
+    ca: &'a ChunkedArray<T>,
+    lengths: &mut Vec<IdxSize>,
+) where
+    T: PolarsDataType,
+    T::Physical<'a>: TotalHash + TotalEq + ToTotalOrd + Copy,
+    <T::Physical<'a> as ToTotalOrd>::TotalOrdItem: Hash + Eq + Copy,
+{
     lengths.clear();
     if ca.is_empty() {
         return;
@@ -130,13 +342,42 @@ where
             let mut out_idx = 0;
             let mut run_len = 0;
             for arr in ca.downcast_iter() {
-                for val in arr.values_iter() {
-                    let val = val.to_total_ord();
-                    let diff = val != prev;
-                    run_len = 1 + select_unpredictable(diff, 0, run_len);
-                    out_idx += diff as usize;
-                    lengths.as_mut_ptr().add(out_idx).write(run_len);
-                    prev = val;
+                if !PARTED {
+                    for val in arr.values_iter() {
+                        let val = val.to_total_ord();
+                        let diff = val != prev;
+                        run_len = 1 + select_unpredictable(diff, 0, run_len);
+                        out_idx += diff as usize;
+                        lengths.as_mut_ptr().add(out_idx).write(run_len);
+                        prev = val;
+                    }
+                    continue;
+                }
+
+                // Blocks of rows, read one by one. A block of one run is followed by a search
+                // for the end of the run.
+                let n = arr.len();
+                let mut i = 0;
+                while i < n {
+                    let end = (i + PARTED_BLOCK).min(n);
+                    let before = out_idx;
+                    for k in i..end {
+                        let val = arr.value_unchecked(k).to_total_ord();
+                        let diff = val != prev;
+                        run_len = 1 + select_unpredictable(diff, 0, run_len);
+                        out_idx += diff as usize;
+                        lengths.as_mut_ptr().add(out_idx).write(run_len);
+                        prev = val;
+                    }
+                    let full = end - i == PARTED_BLOCK;
+                    i = end;
+                    if full && out_idx == before && i < n {
+                        let lo =
+                            first_past_run(i, n, |k| arr.value_unchecked(k).to_total_ord() == prev);
+                        run_len += (lo - i) as IdxSize;
+                        lengths.as_mut_ptr().add(out_idx).write(run_len);
+                        i = lo;
+                    }
                 }
             }
             lengths.set_len(out_idx + 1);

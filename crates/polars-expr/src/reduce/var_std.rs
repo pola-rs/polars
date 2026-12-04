@@ -1,6 +1,8 @@
 use std::marker::PhantomData;
 
 use num_traits::AsPrimitive;
+use polars_arrow::array::PrimitiveArray;
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_compute::moment::VarState;
 use polars_core::with_match_physical_numeric_polars_type;
 
@@ -67,6 +69,8 @@ impl<T> Clone for VarStdReducer<T> {
 impl<T: PolarsNumericType> Reducer for VarStdReducer<T> {
     type Dtype = T;
     type Value = VarState;
+    const RUN_ORDERED: bool = true;
+    const ONE_RUN: bool = true;
 
     fn init(&self) -> Self::Value {
         VarState::default()
@@ -95,6 +99,26 @@ impl<T: PolarsNumericType> Reducer for VarStdReducer<T> {
         for arr in ca.downcast_iter() {
             v.combine(&polars_compute::moment::var(arr))
         }
+    }
+
+    /// The moments of the run by the two-pass kernel, merged into the state of the group.
+    unsafe fn reduce_range(
+        &self,
+        v: &mut Self::Value,
+        arr: &PrimitiveArray<T::Native>,
+        start: usize,
+        len: usize,
+        _seq_id: u64,
+    ) -> bool {
+        unsafe {
+            let vals = arr.values().get_unchecked(start..start + len);
+            let mask = arr
+                .validity()
+                .filter(|_| arr.has_nulls())
+                .map(|b| BitMask::from_bitmap(b).sliced_unchecked(start, len));
+            v.combine(&polars_compute::moment::var_masked(vals, mask));
+        }
+        len > 0
     }
 
     fn finish(

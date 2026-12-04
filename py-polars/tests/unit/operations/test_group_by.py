@@ -3174,6 +3174,81 @@ def test_sorted_group_by_more_keys_than_sorted_columns() -> None:
     assert_frame_equal(q.collect(engine="streaming"), expected)
 
 
+def _parted_lf(n: int) -> pl.LazyFrame:
+    # Long runs of `a`, and runs of `b` within them, that cross morsels.
+    return (
+        pl.LazyFrame(
+            {
+                "a": [i // 700 for i in range(n)],
+                "b": [(i * 7) % 3 for i in range(n)],
+                "c": [(i * 5) % 11 for i in range(n)],
+                "v": list(range(n)),
+            }
+        )
+        .sort("a", "c", "b")
+        .with_columns(k=pl.lit(7))
+    )
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        # The same columns as the sorted ones, in another order.
+        ["c", "a"],
+        # Constants are skipped, in the keys and in the order.
+        ["c", "k", "a"],
+        ["b", "c", "a"],
+    ],
+)
+def test_sorted_group_by_parted_keys_in_another_order(
+    keys: list[str], plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "64")
+    q = (
+        _parted_lf(6000)
+        .group_by(keys, maintain_order=True)
+        .agg(pl.col("v").sum(), pl.col("v").first().alias("f"), pl.len())
+    )
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "sorted-group-by" in dot
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
+def test_sorted_group_by_parted_set_in_another_order(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "64")
+    q = (
+        _parted_lf(6000)
+        .group_by("a", "c")
+        .agg(pl.col("v").sum())
+        .group_by("c", "a")
+        .agg(pl.col("v").sum().alias("s"), pl.len())
+    )
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "sorted-group-by" in dot
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
+@pytest.mark.parametrize("keys", [["b"], ["a", "v"], ["k"], ["k", "k2"]])
+def test_group_by_other_keys_or_constants_is_not_sorted_group_by(
+    keys: list[str],
+) -> None:
+    q = (
+        _parted_lf(600)
+        .with_columns(k2=pl.col("k"))
+        .group_by(keys, maintain_order=True)
+        .agg(pl.len())
+    )
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "sorted-group-by" not in dot
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
 def test_sorted_group_by_slice() -> None:
     lf = (
         pl.DataFrame({"a": [0, 5, 2, 1, 3] * 50})
