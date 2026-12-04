@@ -883,6 +883,12 @@ impl LazyFrame {
                 let gated = !resolvers.is_empty();
                 if planned_send.send(Ok(resolvers)).is_err() || (gated && gate_recv.recv().is_err())
                 {
+                    // Stopped before executing: tell the observer `plan_with_engine` started.
+                    if let Ok(planned) = &planned
+                        && let Some(o) = planned.observer.as_ref()
+                    {
+                        o.on_query_failed(&polars_err!(ComputeError: "stopped before executing"));
+                    }
                     return;
                 }
                 let result = match planned {
@@ -2596,9 +2602,10 @@ pub struct CollectBatches {
 impl CollectBatches {
     /// Start the worker that plans the query, if not already.
     ///
-    /// This does not wait for the planning, and does not execute the query: the first poll
-    /// does that, once it has issued the warnings of the resolvers (or returned the planning
-    /// error). Never fails.
+    /// This does not wait for the planning. A query without resolvers executes as soon as it
+    /// is planned; one with resolvers, once the first poll has issued their warnings (or
+    /// returned the planning error). Dropping the iterator before that first poll discards the
+    /// pending warnings: nothing executed. Never fails.
     pub fn start(&mut self) -> PolarsResult<()> {
         if let Some(runner) = self.runner.take() {
             runner();
