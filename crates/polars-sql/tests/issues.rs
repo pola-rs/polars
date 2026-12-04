@@ -202,3 +202,24 @@ fn iss_23134() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn iss_31357() -> PolarsResult<()> {
+    // SQL CAST to DECIMAL rounds ties half away from zero (like PostgreSQL),
+    // not half to even.
+    let mut context = SQLContext::new();
+    let df = context
+        .execute(
+            r#"
+            SELECT CAST(2.00025 AS DECIMAL(19,4)) AS a,
+                   CAST(-2.00025 AS DECIMAL(19,4)) AS b,
+                   CAST(CAST(0.125 AS DECIMAL(5,3)) AS DECIMAL(5,2)) AS c
+            "#,
+        )?
+        .collect()?;
+
+    assert_eq!(df.column("a")?.get(0)?, AnyValue::Decimal(20003, 19, 4));
+    assert_eq!(df.column("b")?.get(0)?, AnyValue::Decimal(-20003, 19, 4));
+    assert_eq!(df.column("c")?.get(0)?, AnyValue::Decimal(13, 5, 2));
+    Ok(())
+}

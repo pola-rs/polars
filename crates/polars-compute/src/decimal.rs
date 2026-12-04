@@ -266,9 +266,13 @@ fn div_128_pow10_impl(n: u128, e: usize) -> (u128, bool) {
     (hi >> s, lo < c && (hi << (128 - s)) == 0)
 }
 
-/// Returns round(x / 10^e), with e <= DEC128_MAX_PREC, rounding to nearest even.
+/// Returns round(x / 10^e), with e <= DEC128_MAX_PREC, rounding to nearest.
+///
+/// Ties round half to even when `ties_to_even` is set, half away from zero
+/// otherwise. Casts use half away from zero to match PostgreSQL; decimal
+/// arithmetic keeps half to even.
 #[inline]
-fn div_128_pow10_round(x: i128, e: usize) -> i128 {
+fn div_128_pow10_round(x: i128, e: usize, ties_to_even: bool) -> i128 {
     if e == 0 {
         return x;
     }
@@ -278,7 +282,7 @@ fn div_128_pow10_round(x: i128, e: usize) -> i128 {
     let (q, is_multiple) = div_128_pow10_impl(z, e);
     let mut ret = q as i128;
     // z = n + 10^e/2, so 10^e divides z iff n is exactly halfway; round to even.
-    if is_multiple && ret % 2 == 1 {
+    if ties_to_even && is_multiple && ret % 2 == 1 {
         ret -= 1;
     }
     if x < 0 { -ret } else { ret }
@@ -596,6 +600,10 @@ where
 
 /// Converts a f64 to a Decimal128 with the given precision and scale, returning
 /// None if the value doesn't fit.
+///
+/// Ties round half away from zero, matching PostgreSQL (and Polars' own
+/// `ROUND`): a cast of a value exactly halfway between two representable
+/// decimals rounds away from zero, not to even.
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
     // TODO: correctly rounded result. This rounds multiple times.
@@ -604,7 +612,7 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
         // Comparison will fail for NaN, making us return None.
         return None;
     }
-    unsafe { Some((x * POW10_F64[s]).round_ties_even().to_int_unchecked()) }
+    unsafe { Some((x * POW10_F64[s]).round().to_int_unchecked()) }
 }
 
 /// Converts between two Decimal128s, with a new precision and scale, returning
@@ -612,7 +620,7 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
 #[inline]
 pub fn dec128_rescale(x: i128, old_s: usize, new_p: usize, new_s: usize) -> Option<i128> {
     let r = if new_s < old_s {
-        div_128_pow10_round(x, old_s - new_s)
+        div_128_pow10_round(x, old_s - new_s, false)
     } else if new_s > old_s {
         mul_128_pow10(x, new_s - old_s)?
     } else {
@@ -727,7 +735,7 @@ fn i256_to_dec128(x: I256, s: usize, s_out: usize) -> Option<i128> {
 #[inline]
 fn i128_to_dec128_scaled(x: i128, s: usize, s_out: usize) -> Option<i128> {
     let r = match s_out.cmp(&s) {
-        Ordering::Less => div_128_pow10_round(x, s - s_out),
+        Ordering::Less => div_128_pow10_round(x, s - s_out, true),
         Ordering::Equal => x,
         Ordering::Greater => x.checked_mul(POW10_I128[s_out - s])?,
     };
