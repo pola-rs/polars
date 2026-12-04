@@ -1862,6 +1862,19 @@ def _scope_value(value: Any) -> Any:
     return value
 
 
+def _opened(path: str) -> str:
+    """The path a scan opens for a manifest path (`iceberg.v2` rule 12)."""
+    rest = path.removeprefix("file://")
+    if (
+        rest != path
+        and rest[:1].isalpha()
+        and rest[1:2] == ":"
+        and rest[2:3] in ("/", "\\")
+    ):
+        return f"file:///{rest}"
+    return path
+
+
 def _effective_pairs(scan: dict[str, Any]) -> set[tuple[str, str]]:
     """(data file, equality delete file) pairs that the plan applies."""
     sources = [p["inner"] for p in scan["sources"]["Paths"]]
@@ -1922,7 +1935,10 @@ def _check_conformance(
             return partitions[file.file_path]
         return tuple(_scope_value(v) for v in file.partition)
 
-    data = {e.data_file.file_path: e for e in entries if e.data_file.content == 0}
+    # Scans list the paths they open.
+    data = {
+        _opened(e.data_file.file_path): e for e in entries if e.data_file.content == 0
+    }
     eq = [e for e in entries if e.data_file.content == 2]
 
     sources = [p["inner"] for p in scan["sources"]["Paths"]]
@@ -1944,7 +1960,7 @@ def _check_conformance(
                 and partition(e.data_file) == partition(d.data_file)
             )
             if same_scope and e.sequence_number > d.sequence_number:
-                expect.add((path, e.data_file.file_path))
+                expect.add((path, _opened(e.data_file.file_path)))
     # Sound and complete: neither planner omits a delete by proof (rule 7).
     assert _effective_pairs(scan) == expect
 
