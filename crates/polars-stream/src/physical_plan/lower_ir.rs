@@ -1028,8 +1028,29 @@ fn lower_ir_inner(
 
                     #[cfg(feature = "csv")]
                     FileScanIR::Csv { options } => {
+                        // Reuse the schema inferred at plan time (see `csv_file_info`)
+                        // so the reader does not infer it a second time at execution
+                        // (gh#31362). With a schema set, the reader skips inference
+                        // (`read_until_start_and_infer_schema`).
+                        //
+                        // This is only done for single-source scans: for multiple
+                        // sources the plan-time schema is a merge across files, and a
+                        // file holding only a subset of the columns would then fail
+                        // the reader's schema validation instead of being aligned by
+                        // the multi-scan layer.
+                        let options = if options.schema.is_none()
+                            && scan_sources.len() == 1
+                            && let Some(reader_schema) = file_info.reader_schema_polars()
+                        {
+                            let mut options = options.as_ref().clone();
+                            options.schema = Some(reader_schema.clone());
+                            Arc::new(options)
+                        } else {
+                            options.clone()
+                        };
+
                         Arc::new(crate::nodes::io_sources::csv::builder::CsvReaderBuilder {
-                            options: options.clone(),
+                            options,
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),

@@ -678,6 +678,33 @@ def test_scan_csv_progressive_infer_schema_length(
 
 
 @pytest.mark.write_disk
+def test_scan_csv_sink_reuses_inferred_schema_31362(tmp_path: Path) -> None:
+    # https://github.com/pola-rs/polars/issues/31362
+    # `scan_csv` + `sink_parquet`/`collect` used to infer the schema twice:
+    # once at plan time and once at execution. The plan-time inferred schema
+    # is now reused at execution, so the inferred scan must produce exactly
+    # the same schema/data as the explicit-schema path (which never re-infers).
+    n_rows = 10_000
+    df = pl.DataFrame({f"c{i}": [float(j) for j in range(n_rows)] for i in range(5)})
+    file_path = tmp_path / "infer.csv"
+    df.write_csv(file_path)
+
+    for infer_len in [100, n_rows]:
+        assert_frame_equal(
+            pl.scan_csv(file_path, infer_schema_length=infer_len).collect(), df
+        )
+
+        out = io.BytesIO()
+        pl.scan_csv(file_path, infer_schema_length=infer_len).sink_parquet(out)
+        assert_frame_equal(pl.read_parquet(out), df)
+
+        schema = pl.scan_csv(file_path, infer_schema_length=infer_len).collect_schema()
+        out = io.BytesIO()
+        pl.scan_csv(file_path, schema=schema).sink_parquet(out)
+        assert_frame_equal(pl.read_parquet(out), df)
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("compression", "prefix_len"),
     [("uncompressed", 64 * 1024), ("zstd", 256 * 1024), ("gzip", 256 * 1024)],

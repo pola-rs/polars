@@ -94,6 +94,17 @@ impl FileInfo {
             Either::Right(v) => v.get_at_index(i).unwrap().0,
         }))
     }
+
+    /// The schema the reader itself should use, if it is stored as a Polars
+    /// schema (i.e. the plan-time inferred or user-provided file schema,
+    /// excluding hive/row-index/file-path columns). `None` when the reader
+    /// schema is stored as an Arrow schema (e.g. IPC/Parquet) or is unknown.
+    pub fn reader_schema_polars(&self) -> Option<&SchemaRef> {
+        match self.reader_schema.as_ref()? {
+            Either::Left(_) => None,
+            Either::Right(schema) => Some(schema),
+        }
+    }
 }
 
 pub(crate) fn det_join_schema(
