@@ -64,21 +64,25 @@ fn read_list<T>(
 
 /// Walk a Thrift struct's fields, dispatching on id; unmatched ids skip.
 /// `$f` exposes `f.id`, `f.field_type`, `f.bool_val` inside each arm.
+/// Evaluates to whether the struct had any field (for a union: a variant).
 macro_rules! read_struct_fields {
-    ($prot:ident, |$f:ident| { $($id:literal => $arm:expr),* $(,)? }) => {
+    ($prot:ident, |$f:ident| { $($id:literal => $arm:expr),* $(,)? }) => {{
         let mut last_field_id = 0i16;
+        let mut has_fields = false;
         loop {
             let $f = $prot.read_field_begin(last_field_id)?;
             if $f.field_type == FieldType::Stop {
                 break;
             }
+            has_fields = true;
             match $f.id {
                 $($id => { $arm; },)*
                 _ => $prot.skip($f.field_type)?,
             }
             last_field_id = $f.id;
         }
-    };
+        has_fields
+    }};
 }
 
 /// Decode a Parquet `FileMetaData` footer into [`CompactFileMetaData`].
@@ -257,7 +261,7 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
         7 => scale = Some(prot.read_i32()?),
         8 => precision = Some(prot.read_i32()?),
         9 => field_id = Some(prot.read_i32()?),
-        10 => logical_type = Some(read_logical_type(prot)?),
+        10 => logical_type = read_logical_type(prot)?,
     });
 
     Ok(SchemaElement {
@@ -643,17 +647,18 @@ fn read_column_order(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<C
 ///
 /// Kept as `polars_parquet_format::LogicalType` so polars's `SchemaElement`
 /// consumer (`SchemaDescriptor::try_from_thrift`) sees the same shape it
-/// always has.
+/// always has. A variant this reader does not know is skipped and decodes as
+/// `None`.
 fn read_logical_type(
     prot: &mut ThriftSliceInputProtocol<'_>,
-) -> ParquetResult<polars_parquet_format::LogicalType> {
+) -> ParquetResult<Option<polars_parquet_format::LogicalType>> {
     use polars_parquet_format::{
         BsonType, DateType, EnumType, Float16Type, JsonType, ListType, LogicalType, MapType,
         NullType, StringType, UUIDType,
     };
 
     let mut ret: Option<LogicalType> = None;
-    read_struct_fields!(prot, |f| {
+    let has_variant = read_struct_fields!(prot, |f| {
         1 => {
             read_empty_struct(prot)?;
             ret.get_or_insert(LogicalType::STRING(StringType {}));
@@ -711,7 +716,10 @@ fn read_logical_type(
             ret.get_or_insert(LogicalType::FLOAT16(Float16Type {}));
         },
     });
-    ret.ok_or_else(|| ParquetError::oos("LogicalType union has no variant set"))
+    if !has_variant {
+        return Err(ParquetError::oos("LogicalType union has no variant set"));
+    }
+    Ok(ret)
 }
 
 fn read_empty_struct(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<()> {

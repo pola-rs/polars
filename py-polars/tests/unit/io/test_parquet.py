@@ -7401,3 +7401,63 @@ def test_is_in_null_needle_page_without_validity(
     assert (
         pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
     )
+
+
+def _write_patched_parquet(
+    tbl: pa.Table, patches: dict[bytes, bytes], **kwargs: Any
+) -> io.BytesIO:
+    # write `tbl` (without an Arrow schema unless asked), then replace each key
+    # of `patches` (which must be present) in the Thrift footer
+    buf = io.BytesIO()
+    pq.write_table(tbl, buf, **{"store_schema": False, **kwargs})
+    data = buf.getvalue()
+    footer_len = int.from_bytes(data[-8:-4], "little")
+    body, footer = data[: -8 - footer_len], data[-8 - footer_len : -8]
+    for old, new in patches.items():
+        assert old in footer
+        footer = footer.replace(old, new)
+    return io.BytesIO(body + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+
+
+def _unrecognized_type(prev_field_id: int, fields: bytes = b"") -> bytes:
+    # `logical_type` (id 10) following field `prev_field_id` of a `SchemaElement`,
+    # set to a union variant (id 100) this reader doesn't know, holding `fields`
+    header = (10 - prev_field_id) << 4 | 0x0C  # struct field
+    return bytes([header, 0x0C, 0xC8, 0x01]) + fields + b"\x00\x00"
+
+
+STRING_TYPE = b"\x4c\x1c\x00\x00"
+UNRECOGNIZED_GROUP_X = b"\x18\x01x\x15\x02" + _unrecognized_type(5) + b"\x00"
+UNTYPED_GROUP_X = b"\x18\x01x\x15\x02\x00"
+
+
+@pytest.mark.parametrize(
+    ("values", "patches", "store_schema", "expected"),
+    [
+        pytest.param(
+            pa.array([{"a": 1}]),
+            {UNTYPED_GROUP_X: UNRECOGNIZED_GROUP_X},  # as with duckdb's VARIANT
+            False,
+            [{"a": 1}],
+            id="group",
+        ),
+    ],
+)
+def test_read_parquet_unrecognized_type_28627(
+    values: pa.Array,
+    patches: dict[bytes, bytes],
+    store_schema: bool,
+    expected: list[Any],
+) -> None:
+    # a column with a logical type polars doesn't recognise is read, instead of erroring
+    f = _write_patched_parquet(
+        pa.table({"x": values}), patches, store_schema=store_schema
+    )
+    assert pl.read_parquet(f).to_series().to_list() == expected
+
+
+def test_read_parquet_logical_type_without_variant_28627() -> None:
+    # an empty `logical_type` union is malformed, rather than unrecognised
+    f = _write_patched_parquet(pa.table({"x": ["a"]}), {STRING_TYPE: b"\x4c\x00"})
+    with pytest.raises(pl.exceptions.ComputeError, match="union has no variant set"):
+        pl.read_parquet(f)
