@@ -1118,7 +1118,7 @@ endpoint_url = http://127.0.0.1:54321
     }
 
     with pytest.raises((DeltaError, OSError), match=r"http://127.0.0.1:54321"):
-        pl.scan_delta("s3://.../...").collect()
+        pl.scan_delta("s3://.../...", storage_options={"max_retries": 0}).collect()
 
     with pytest.raises((DeltaError, OSError), match=r"http://127.0.0.1:54321"):
         pl.DataFrame({"x": 1}).write_delta("s3://.../...", mode="append")
