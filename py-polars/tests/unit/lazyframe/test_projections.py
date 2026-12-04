@@ -1070,6 +1070,19 @@ def test_projection_pushdown_sliced_union_len_reads_no_columns_30360(
         assert (sliced.select(pl.len() != 0)).collect().item() == (expected != 0)
 
 
+def test_projection_pushdown_literal_only_select_reads_no_columns_31360(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "out.parquet"
+    pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]}).write_parquet(path)
+
+    q = pl.scan_parquet(path).with_columns(c=pl.lit(0)).select("c")
+    plan = q.explain()
+    assert "PROJECT 0/2 COLUMNS" in plan
+    assert "PROJECT 1/2 COLUMNS" not in plan
+    assert_frame_equal(q.collect(), pl.DataFrame({"c": [0, 0, 0]}))
+
+
 @pytest.mark.parametrize(
     ("sink", "scan"),
     [

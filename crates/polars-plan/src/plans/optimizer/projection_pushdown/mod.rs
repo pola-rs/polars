@@ -807,8 +807,19 @@ impl ProjectionPushdownVisitor<'_, '_> {
                     }
                 }
 
-                // Must project at least 1 column for height.
-                if input_names_projection.is_empty() {
+                // E.g. `with_columns(<literal>.sum().over(<literal>))`, we must project at
+                // least 1 input column for height. Otherwise, when no input column is
+                // needed (e.g. only a literal column is selected), allow the input
+                // projection to be empty so that e.g. a Parquet scan reads no columns
+                // at all.
+                if input_names_projection.is_empty()
+                    && exprs.iter().any(|e| {
+                        walker
+                            .expr_arena
+                            .iter(e.node())
+                            .any(|(_, ae)| matches!(ae, AExpr::Over { .. }))
+                    })
+                {
                     input_names_projection
                         .extend_whole(min_dtype_size_col(input_schema.iter()).cloned());
                 }
