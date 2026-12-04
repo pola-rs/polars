@@ -258,6 +258,7 @@ impl DeletionFilesProvider {
                                     disable_morsel_split: false,
                                     maintain_order: true,
                                     last_morsel_pipelines: 1,
+                                    fetch_strategy: Default::default(),
                                     callbacks: FileReaderCallbacks {
                                         file_schema_tx: None,
                                         n_rows_in_file_tx: None,

@@ -24,7 +24,9 @@ use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSl
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
-use crate::nodes::io_sources::multi_scan::reader_interface::{FileReader, FileReaderCallbacks};
+use crate::nodes::io_sources::multi_scan::reader_interface::{
+    FetchStrategy, FileReader, FileReaderCallbacks,
+};
 use crate::pipe::PortSender;
 
 pub struct InitializedPipelineState {
@@ -105,6 +107,7 @@ pub(super) struct StartReaderArgsPerFile {
     pub(super) external_filter_mask: Option<ExternalFilterMask>,
     /// Number of files that can be read at the same time as this file.
     pub(super) max_concurrent_scans: usize,
+    pub(super) fetch_strategy: FetchStrategy,
 }
 
 /// Files are emitted in the order their morsels are ready: readers run concurrently, bounded by
