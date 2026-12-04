@@ -763,9 +763,10 @@ impl LazyFrame {
     /// The query is planned on a worker, never on the calling thread (so a caller that
     /// serves the planning, such as an event loop a resolver calls back into, is not blocked).
     /// If lazy is true that worker starts at the first poll (or when start is called on
-    /// CollectBatches), else now. It does not execute the query until the first poll has
-    /// reported its outcome: the planning error, or the warnings of the resolvers, issued on
-    /// the polling thread.
+    /// CollectBatches), else now. A query with resolvers does not execute until the first
+    /// poll has reported the planning outcome: the planning error, or the warnings of the
+    /// resolvers, issued on the polling thread. One without executes as soon as it is planned,
+    /// ahead of the first poll.
     #[cfg(feature = "async")]
     pub fn collect_batches(
         self,
@@ -792,13 +793,33 @@ impl LazyFrame {
             polars_core::runtime::ASYNC.spawn_blocking(move || {
                 let engine = ldf.resolve_engine(engine);
                 // `POLARS_AUTO_STREAMING` plans as it executes.
-                let (planned, resolvers) = if engine != Engine::Streaming
-                    && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
-                {
-                    (Ok(Err(ldf)), vec![])
-                } else {
-                    let (planned, resolvers) = defer_after_resolve(|| ldf.plan_with_engine(engine));
-                    (planned.map(Ok), resolvers)
+                let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // `POLARS_AUTO_STREAMING` plans as it executes.
+                    if engine != Engine::Streaming
+                        && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
+                    {
+                        (Ok(Err(ldf)), vec![])
+                    } else {
+                        let (planned, resolvers) =
+                            defer_after_resolve(|| ldf.plan_with_engine(engine));
+                        (planned.map(Ok), resolvers)
+                    }
+                }));
+                let (planned, resolvers) = match planning {
+                    Ok(planning) => planning,
+                    Err(panic) => {
+                        let msg = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        planned_send
+                            .send(Err(
+                                polars_err!(ComputeError: "planning the query panicked: {msg}"),
+                            ))
+                            .ok();
+                        return;
+                    },
                 };
                 let planned = match planned {
                     Ok(planned) => planned,
@@ -807,9 +828,12 @@ impl LazyFrame {
                         return;
                     },
                 };
-                // Wait for the polling thread to have issued the warnings: it drops the
-                // gate instead if that failed, or if the iterator was dropped.
-                if planned_send.send(Ok(resolvers)).is_err() || gate_recv.recv().is_err() {
+                // Without resolvers there are no warnings to issue first: execute at once.
+                // Else wait for the polling thread to have issued them: it drops the gate
+                // instead if that failed, or if the iterator was dropped.
+                let gated = !resolvers.is_empty();
+                if planned_send.send(Ok(resolvers)).is_err() || (gated && gate_recv.recv().is_err())
+                {
                     return;
                 }
                 let result = match planned {
