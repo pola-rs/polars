@@ -3345,24 +3345,65 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
-    # A function may be named after any of its arguments.
+    # ORDER BY reads an item named after the outer column it reads.
     query = """
     SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
         SELECT IF(active, o.price, 0), v FROM (VALUES (true, 1), (false, 2)) AS i(active, v)
         ORDER BY price, v LIMIT 1
     ) AS l
     """
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext().execute(query, eager=True)
-    # A CASE is named after its results, not its conditions.
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY reads a field of a struct item, nested or not.
+    for nested, item in [
+        (True, "i.details.stats"),
+        (False, "i.details.stats"),
+        (False, "i.details.stats AS stats"),
+    ]:
+        inner = f"""
+            SELECT {item}, i.v
+            FROM (VALUES ({{'stats': {{'price': 9}}}}, 1), ({{'stats': {{'price': 3}}}}, 2))
+                AS i(details, v)
+            WHERE o.k > 0 ORDER BY stats.price, i.v LIMIT 1
+        """
+        if nested:
+            inner = f"SELECT d.v FROM ({inner}) AS d"
+        query = f"""
+        SELECT l.v FROM (VALUES ({{'price': 5}}, 1)) AS o(stats, k), LATERAL ({inner}) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A SELECT alias doesn't hide the outer relation of its name.
     query = """
-    SELECT l.* FROM (VALUES (7)) AS o(threshold), LATERAL (
-        SELECT i.k, MAX(CASE WHEN i.amount >= threshold THEN i.amount END)
-        FROM (VALUES (1, 9), (2, 3)) AS i(k, amount)
-        GROUP BY i.k HAVING SUM(i.amount) > threshold
+    SELECT o.k, l.o FROM (VALUES (1), (2)) AS o(k), LATERAL (
+        SELECT i.v AS o FROM (VALUES (1, 10), (2, 20)) AS i(k, v) WHERE i.k = o.k
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 10), (2, 20)]
+    # A path key may hold a dot.
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o("unit.price"), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,unit.price}', v FROM (VALUES
+                ({'product': {'unit.price': 9}}, 1), ({'product': {'unit.price': 3}}, 2)
+            ) AS i(s, v)
+            ORDER BY "unit.price", v LIMIT 1
+        ) AS d WHERE o."unit.price" > 0
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 9)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A CASE is named after its results, not its conditions.
+    for item in (
+        "CASE WHEN i.amount >= threshold THEN i.amount END",
+        "CASE WHEN threshold <= i.amount THEN i.amount END",
+        "COALESCE(i.amount, threshold)",
+    ):
+        query = f"""
+        SELECT l.* FROM (VALUES (7)) AS o(threshold), LATERAL (
+            SELECT i.k, MAX({item})
+            FROM (VALUES (1, 9), (2, 3)) AS i(k, amount)
+            GROUP BY i.k HAVING SUM(i.amount) > threshold
+        ) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 9)]
     # An expression is named after the first column it reads.
     query = """
     SELECT l.* FROM (VALUES (1)) AS o(target), LATERAL (
@@ -3394,6 +3435,16 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [(200,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (SELECT t.* RENAME (v AS price), price + 1 AS v FROM t) AS d
+        WHERE o.price > 0
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [
+        (101,),
+        (201,),
+    ]
     # GROUP BY repeats an item that reads the outer row.
     query = """
     SELECT d.* FROM o CROSS JOIN LATERAL (
@@ -3441,10 +3492,9 @@ def test_lateral_nested_names() -> None:
         SELECT t.s.x FROM (VALUES ({'x': -1}), ({'x': 1})) AS t(s)
         GROUP BY t.s.x HAVING x > 0
         UNION ALL SELECT o.x
-    ) AS l(val)
+    ) AS l(val) ORDER BY 1
     """
-    with pytest.raises(pl.exceptions.PolarsError):
-        pl.SQLContext().execute(query, eager=True)
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,), (2,)]
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},

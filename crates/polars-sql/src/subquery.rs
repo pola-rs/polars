@@ -3613,7 +3613,8 @@ struct BlockScope {
     names: Vec<RelationName>,
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
-    /// The aliases of the SELECT items of the query blocks.
+    /// The aliases of the SELECT items of the query blocks, the names wildcards rename
+    /// columns to, and the names ORDER BY, GROUP BY or HAVING read that an item may have.
     aliases: PlHashSet<PlSmallStr>,
     /// Whether a SELECT item may have any name: a wildcard of a struct column.
     any_name: bool,
@@ -3645,9 +3646,15 @@ impl BlockScope {
         let selects = block_selects(query);
         let items = || selects.iter().flat_map(|select| &select.projection);
         let mut aliases: PlHashSet<PlSmallStr> = items()
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
-                _ => None,
+            .flat_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.as_str().into()],
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                    rename_items(options)
+                        .iter()
+                        .map(|rename| rename.alias.value.as_str().into())
+                        .collect()
+                },
+                _ => Vec::new(),
             })
             .collect();
         // ORDER BY, GROUP BY and HAVING read a SELECT item of the name first.
@@ -3885,7 +3892,8 @@ pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
     }
 }
 
-/// The unqualified names that `order_by`, and GROUP BY and HAVING of `selects`, read.
+/// The unqualified names that `order_by`, and GROUP BY and HAVING of `selects`, read, and
+/// the first part of qualified names, which may be a SELECT item of struct type.
 pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<PlSmallStr> {
     let mut exprs: Vec<&SQLExpr> = Vec::new();
     if let Some(OrderBy {
@@ -3904,8 +3912,10 @@ pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> V
     let mut names = Vec::new();
     for expr in exprs {
         let _ = dyn_visit::visit_expressions(expr, |e| {
-            if let SQLExpr::Identifier(ident) = e {
-                names.push(ident.value.as_str().into());
+            match e {
+                SQLExpr::Identifier(ident) => names.push(ident.value.as_str().into()),
+                SQLExpr::CompoundIdentifier(parts) => names.push(parts[0].value.as_str().into()),
+                _ => {},
             }
             ControlFlow::<()>::Continue(())
         });
@@ -3915,7 +3925,7 @@ pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> V
 
 /// Whether a column the planner gives one of `names` may be `name`, as is, or as `name:n`
 /// if another column has that name.
-pub(crate) fn may_name(names: &[PlSmallStr], name: &str) -> bool {
+fn may_name(names: &[PlSmallStr], name: &str) -> bool {
     names.iter().any(|n| n == name)
         || name
             .rsplit_once(':')
@@ -3926,7 +3936,7 @@ pub(crate) fn may_name(names: &[PlSmallStr], name: &str) -> bool {
 /// wildcard selects. An unnamed expression is named after the first column it reads, or
 /// that an argument of a function or a result of a CASE reads, a field or function it
 /// reads, `literal` or `len`.
-pub(crate) fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
+fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
     fn first_column(expr: &SQLExpr) -> Option<PlSmallStr> {
         let mut name = None;
         let _ = dyn_visit::visit_expressions(expr, |e| match e {
@@ -3987,13 +3997,15 @@ pub(crate) fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
                         ..
                     }) => {
                         names.push(field.as_str().into());
-                        names.extend(
-                            field
-                                .split(['{', '}', ',', '[', ']', '.', '$'])
-                                .map(str::trim)
-                                .filter(|part| !part.is_empty())
-                                .map(|part| part.trim_matches('"').into()),
-                        );
+                        // A key may hold a dot, or the dot may separate keys.
+                        for key in field
+                            .split(['{', '}', ',', '[', ']', '$'])
+                            .map(|key| key.trim().trim_matches('"'))
+                            .filter(|key| !key.is_empty())
+                        {
+                            names.push(key.into());
+                            names.extend(key.split('.').map(PlSmallStr::from));
+                        }
                     },
                     _ => {},
                 }

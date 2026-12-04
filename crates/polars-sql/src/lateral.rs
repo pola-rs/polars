@@ -39,8 +39,8 @@ use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    NestedScopes, clause_names, derived_column_names, literal_count, literal_row_range, may_name,
-    possible_names, row_indexed_once, strip_nested,
+    NestedScopes, clause_names, derived_column_names, literal_count, literal_row_range,
+    row_indexed_once, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -66,6 +66,9 @@ struct LateralBlock {
     names: Vec<RelationName>,
     schema: Schema,
     aliases: Vec<Ident>,
+    /// The names of SELECT items that ORDER BY, GROUP BY or HAVING read, also as the first
+    /// part of a qualified name.
+    item_names: Vec<Ident>,
     /// Per FROM item, the number of `names` and of `schema` columns of the FROM items before
     /// it.
     preceding: Vec<(usize, usize)>,
@@ -112,6 +115,7 @@ struct Inner<'a> {
     schema: &'a Schema,
     column_count: usize,
     aliases: &'a [Ident],
+    item_names: &'a [Ident],
 }
 
 impl<'a> Inner<'a> {
@@ -121,6 +125,7 @@ impl<'a> Inner<'a> {
             schema: &block.schema,
             column_count: block.schema.len(),
             aliases: &block.aliases,
+            item_names: &block.item_names,
         }
     }
 
@@ -135,6 +140,7 @@ impl<'a> Inner<'a> {
                     schema: &block.schema,
                     column_count,
                     aliases: &[],
+                    item_names: &[],
                 }
             },
             None => Self::new(block),
@@ -147,14 +153,21 @@ impl<'a> Inner<'a> {
             .is_some_and(|index| index < self.column_count)
     }
 
+    fn is_item(&self, name: &str) -> bool {
+        self.item_names.iter().any(|item| item.value == name)
+    }
+
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
             SQLExpr::Identifier(ident) => {
-                self.has_column(&ident.value) || self.aliases.iter().any(|a| a.value == ident.value)
+                self.has_column(&ident.value)
+                    || self.aliases.iter().any(|a| a.value == ident.value)
+                    || self.is_item(&ident.value)
             },
             SQLExpr::CompoundIdentifier(parts) => {
                 match_qualifier(parts, self.names.iter()).is_some()
                     || self.has_column(&parts[0].value)
+                    || self.is_item(&parts[0].value)
             },
             _ => false,
         }
@@ -175,6 +188,16 @@ struct OuterColumns<'a> {
     nested: NestedScopes<'a>,
     from_items: FromItems,
     found: Vec<SQLExpr>,
+    item_names: ItemNames,
+}
+
+/// The names that ORDER BY, GROUP BY or HAVING of the derived table read as outer columns,
+/// and the SELECT items that are one of those outer columns. These clauses read a SELECT
+/// item of the name first, so no other item may have the name.
+#[derive(Default)]
+struct ItemNames {
+    names: Vec<PlSmallStr>,
+    outer_items: Vec<usize>,
 }
 
 impl Visitor for OuterColumns<'_> {
@@ -192,10 +215,10 @@ impl Visitor for OuterColumns<'_> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.nested.enter(query);
-        if let Some(selects) = query_blocks(&query.body)
-            && self.reads_item_name(query.order_by.as_ref(), &selects)
+        if !self.nested.is_nested()
+            && let Some(selects) = query_blocks(&query.body)
         {
-            return ControlFlow::Break(());
+            self.item_names = self.item_names(query.order_by.as_ref(), &selects);
         }
         ControlFlow::Continue(())
     }
@@ -268,39 +291,51 @@ impl OuterColumns<'_> {
         }
     }
 
-    /// Whether `order_by`, or GROUP BY or HAVING of `selects`, read a name that reads the
-    /// outer row, which a SELECT item that is not that outer column may also have. They read
-    /// the item first.
-    fn reads_item_name(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> bool {
+    /// The names that `order_by`, or GROUP BY or HAVING of `selects`, read as outer
+    /// columns, and the SELECT items that are one of those outer columns.
+    fn item_names(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> ItemNames {
+        let mut item_names = ItemNames::default();
+        let inner = Inner::new(self.block);
         for name in clause_names(order_by, selects) {
-            let ident = SQLExpr::Identifier(Ident::new(name.as_str()));
-            if !self.outer_schema.contains(&name) || !self.reads_outer(&ident) {
-                continue;
-            }
-            for item in selects.iter().flat_map(|select| &select.projection) {
-                // The outer column itself.
-                let same_column = match item {
-                    SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
-                        SQLExpr::Identifier(item_ident) => item_ident.value == name,
-                        expr @ SQLExpr::CompoundIdentifier(parts) => {
-                            matches!(parts.as_slice(), [qualifier, column]
-                                if column.value == name
-                                    && !self.outer_schema.contains(&qualifier.value))
-                                && self.reads_outer(expr)
-                        },
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                if same_column {
-                    continue;
-                }
-                if may_name(&possible_names(item), &name) {
-                    return true;
-                }
+            // Not the aliases, which the first part of a qualified name doesn't read.
+            if self.outer_schema.contains(&name)
+                && !inner.has_column(&name)
+                && !inner.is_item(&name)
+                && !item_names.names.contains(&name)
+            {
+                item_names.names.push(name);
             }
         }
-        false
+        for (i, item) in selects
+            .iter()
+            .flat_map(|select| &select.projection)
+            .enumerate()
+        {
+            if item_names
+                .names
+                .iter()
+                .any(|name| self.is_outer_column(item, name))
+            {
+                item_names.outer_items.push(i);
+            }
+        }
+        item_names
+    }
+
+    /// Whether `item` is the outer column `name` itself.
+    fn is_outer_column(&mut self, item: &SelectItem, name: &str) -> bool {
+        let SelectItem::UnnamedExpr(expr) = item else {
+            return false;
+        };
+        match strip_nested(expr) {
+            expr @ SQLExpr::Identifier(ident) => ident.value == name && self.reads_outer(expr),
+            expr @ SQLExpr::CompoundIdentifier(parts) => {
+                matches!(parts.as_slice(), [qualifier, column]
+                    if column.value == name && !self.outer_schema.contains(&qualifier.value))
+                    && self.reads_outer(expr)
+            },
+            _ => false,
+        }
     }
 }
 
@@ -1170,9 +1205,51 @@ impl SQLContext {
             names,
             schema,
             aliases,
+            item_names: Vec::new(),
             preceding,
             empty_group,
         })
+    }
+
+    /// The names of `item_names` that a SELECT item of `select`, a query block of `query`,
+    /// has, as the planner names it. The items that are one of those outer columns don't
+    /// count. The query reads the domain table `domain`.
+    fn items_named(
+        &self,
+        query: &Query,
+        select: &Select,
+        item_names: &ItemNames,
+        domain_name: &Ident,
+        domain: &LazyFrame,
+    ) -> PolarsResult<Vec<Ident>> {
+        if item_names.names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut select = select.clone();
+        for &i in &item_names.outer_items {
+            if let SelectItem::UnnamedExpr(expr) = &select.projection[i] {
+                select.projection[i] = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: Ident::new(format!("__POLARS_OUTER_ITEM_{i}")),
+                };
+            }
+        }
+        let mut probe = query.clone();
+        probe.order_by = None;
+        *probe.body = SetExpr::Select(Box::new(select));
+        let mut ctx = self.isolated();
+        ctx.table_map
+            .write()
+            .unwrap()
+            .insert(domain_name.value.clone(), domain.clone());
+        let mut lf = ctx.execute_query(&probe)?;
+        let schema = ctx.get_frame_schema(&mut lf)?;
+        Ok(item_names
+            .names
+            .iter()
+            .filter(|name| schema.contains(name))
+            .map(|name| Ident::new(name.as_str()))
+            .collect())
     }
 
     /// The inputs of the join of `lf` with `relation`, a derived table that reads columns of
@@ -1183,6 +1260,19 @@ impl SQLContext {
         join_operator: &JoinOperator,
         lf: &LazyFrame,
     ) -> Option<LateralJoin> {
+        self.lateral_join_reading_items(relation, join_operator, lf, None)
+    }
+
+    /// [`Self::lateral_join`], where ORDER BY, GROUP BY and HAVING of each query block read
+    /// the SELECT items of the names `item_names` has for it.
+    fn lateral_join_reading_items(
+        &mut self,
+        relation: &TableFactor,
+        join_operator: &JoinOperator,
+        lf: &LazyFrame,
+        item_names: Option<&[Vec<Ident>]>,
+    ) -> Option<LateralJoin> {
+        let (factor, input) = (relation, lf);
         let series = series_call(relation).and_then(|call| call.derived_table());
         let (relation, unnest) = match &series {
             Some((table, unnest)) => (table, Some(unnest)),
@@ -1243,10 +1333,15 @@ impl SQLContext {
         let subquery = &query;
         let selects = query_blocks(&subquery.body)?;
         let order_by = subquery.order_by.as_ref().filter(|_| !is_set_operation);
-        let blocks = selects
+        let mut blocks = selects
             .iter()
             .map(|select| self.lateral_block(select, order_by, lf))
             .collect::<Option<Vec<_>>>()?;
+        if let Some(item_names) = item_names {
+            for (block, names) in blocks.iter_mut().zip(item_names) {
+                block.item_names = names.clone();
+            }
+        }
         // An empty group yields a row for an outer row without inner rows.
         let empty_group = match blocks.as_slice() {
             [block] => block.empty_group,
@@ -1260,6 +1355,7 @@ impl SQLContext {
 
         // The outer columns that each query block reads.
         let mut found_per_block = Vec::with_capacity(blocks.len());
+        let mut item_names_per_block = Vec::with_capacity(blocks.len());
         for (select, block) in selects.iter().zip(&blocks) {
             let mut outer = OuterColumns {
                 ctx: self,
@@ -1269,11 +1365,10 @@ impl SQLContext {
                 nested: NestedScopes::new(self, if is_set_operation { 0 } else { 1 }),
                 from_items: FromItems::default(),
                 found: Vec::new(),
+                item_names: ItemNames::default(),
             };
             let visited = if is_set_operation {
-                if outer.reads_item_name(None, &[*select]) {
-                    return None;
-                }
+                outer.item_names = outer.item_names(None, &[*select]);
                 dyn_visit::visit(*select, &mut outer)
             } else {
                 dyn_visit::visit(subquery, &mut outer)
@@ -1282,6 +1377,7 @@ impl SQLContext {
                 return None;
             }
             found_per_block.push(outer.found);
+            item_names_per_block.push(outer.item_names);
         }
 
         let prefix = format!("__POLARS_LATERAL_{}", unique_column_name());
@@ -1451,6 +1547,24 @@ impl SQLContext {
                         .map(|column| column.field.clone()),
                 );
             }
+        }
+        // ORDER BY, GROUP BY and HAVING read a SELECT item of the name first.
+        let items_named = query_blocks(&query.body)?
+            .into_iter()
+            .zip(&item_names_per_block)
+            .map(|(select, names)| self.items_named(&query, select, names, &domain_name, &domain))
+            .collect::<PolarsResult<Vec<_>>>()
+            .ok()?;
+        if items_named.iter().any(|names| !names.is_empty()) {
+            return match item_names {
+                None => self.lateral_join_reading_items(
+                    factor,
+                    join_operator,
+                    input,
+                    Some(&items_named),
+                ),
+                Some(_) => None,
+            };
         }
         let mut right = self
             .execute_isolated(|ctx| {
