@@ -167,13 +167,8 @@ impl AnonymousColumnsUdf for PythonUdfExpression {
             },
             Some(output_type) => output_type
                 .clone()
-                .into_datatype_with_self(input_schema, fields[0].dtype())?
-                .materialize_unknown(true)?,
+                .into_datatype_with_self(input_schema, fields[0].dtype())?,
         };
-        polars_ensure!(
-            dtype.is_known(),
-            InvalidOperation: "could not resolve the output dtype '{dtype:?}' of a UDF; set `return_dtype` to a known type"
-        );
 
         // Take the name of first field, just like `map_field`.
         Ok(Field::new(fields[0].name().clone(), dtype))
