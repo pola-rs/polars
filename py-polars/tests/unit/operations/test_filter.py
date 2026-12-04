@@ -478,3 +478,62 @@ assert out.len() == 10_000
 assert out[0] == "x" * 1024
 """
     )
+
+
+def _struct_filter_data(n: int) -> list[dict[str, object] | None]:
+    rows: list[dict[str, object] | None] = []
+    for i in range(n):
+        if i % 5 == 3:
+            rows.append(None)
+        else:
+            rows.append(
+                {
+                    "a": None if i % 4 == 0 else i,
+                    "s": f"a longer string value {i}",
+                    "b": i % 3 == 0,
+                    "l": [i, None] if i % 6 else None,
+                    "n": None if i % 7 == 0 else {"x": i, "y": None if i % 2 else "y"},
+                }
+            )
+    return rows
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("sliced", [False, True])
+def test_filter_struct_nested_nulls(chunked: bool, sliced: bool) -> None:
+    n = 300
+    rows = _struct_filter_data(n)
+    s = pl.Series("st", rows)
+    if chunked:
+        s = pl.concat([s[:100], s[100:101], s[101:]], rechunk=False)
+        assert s.n_chunks() == 3
+    if sliced:
+        s = s.slice(7, 250)
+        rows = rows[7:257]
+    rng = np.random.default_rng(0)
+    for p in (0.05, 0.5, 0.95):
+        keep = rng.random(len(rows)) < p
+        mask = pl.Series(keep)
+        expected = [r for r, k in zip(rows, keep, strict=True) if k]
+
+        out = s.filter(mask)
+        assert out.dtype == s.dtype
+        assert out.to_list() == expected
+
+        df = pl.DataFrame({"st": s, "i": range(len(rows))}).filter(mask)
+        assert df["st"].to_list() == expected
+        assert df["i"].to_list() == [i for i, k in enumerate(keep) if k]
+        assert out.null_count() == sum(r is None for r in expected)
+
+
+def test_filter_struct_all_none_and_empty() -> None:
+    s = pl.Series("st", [{"a": 1}, None, {"a": None}, {"a": 4}])
+    assert s.filter(pl.Series([False] * 4)).to_list() == []
+    assert s.filter(pl.Series([True] * 4)).to_list() == s.to_list()
+    assert s.filter(pl.Series([True, False, True, False])).to_list() == [
+        {"a": 1},
+        {"a": None},
+    ]
+    assert s.filter(pl.Series([None, True, None, True])).to_list() == [None, {"a": 4}]
+    empty = pl.Series("st", [], dtype=pl.Struct({"a": pl.Int64}))
+    assert empty.filter(pl.Series([], dtype=pl.Boolean)).dtype == empty.dtype
