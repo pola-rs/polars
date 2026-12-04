@@ -585,16 +585,13 @@ fn create_physical_expr_inner(
             function,
             options,
             fmt_str: _,
+            output_field,
         } => {
             let is_scalar = is_scalar_ae(expression, expr_arena);
-            let output_field = expr_arena
-                .get(expression)
-                .to_field(&ToFieldContext::new(expr_arena, schema))?;
-
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
 
             let function = function.clone().materialize()?;
-            let function = function.into_inner().as_column_udf();
+            let function = function.into_inner().as_column_udf(output_field.dtype());
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
@@ -604,7 +601,7 @@ fn create_physical_expr_inner(
                 options,
                 state.allow_threading,
                 schema.clone(),
-                output_field,
+                Arc::unwrap_or_clone(output_field),
                 is_scalar,
                 true,
                 false,

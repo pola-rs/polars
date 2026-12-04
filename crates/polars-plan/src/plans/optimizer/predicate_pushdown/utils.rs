@@ -258,7 +258,7 @@ pub(crate) fn push_past(
             )?;
             if !eligibility.allows(&key)
                 || aexpr_to_leaf_names_iter(predicate.node(), expr_arena)
-                    .any(|name| projection_map.order_keeping_exprs.contains_key(name))
+                    .any(|name| projection_map.substitutions.contains_key(name))
             {
                 return Ok(None);
             }
@@ -274,14 +274,15 @@ pub(crate) fn push_past(
 pub struct ProjectionMap {
     /// Output name to input name of the plain columns that get another name.
     pub renames: PlIndexMap<PlSmallStr, PlSmallStr>,
-    /// Output name to its order-keeping expression of one input column.
-    pub order_keeping_exprs: PlIndexMap<PlSmallStr, Node>,
+    /// Output name to its expression of one input column that a predicate may use instead: an
+    /// order-keeping expression or a Binary to String cast of a column of a Parquet scan.
+    pub substitutions: PlIndexMap<PlSmallStr, Node>,
 }
 
 impl ProjectionMap {
     /// Rewrite `expr` on the output columns to the same expression on the input columns.
     pub fn map_to_input(&self, expr: &mut ExprIR, expr_arena: &mut Arena<AExpr>) {
-        if self.order_keeping_exprs.is_empty() {
+        if self.substitutions.is_empty() {
             map_column_references(expr, expr_arena, &self.renames);
             return;
         }
@@ -295,7 +296,7 @@ impl ProjectionMap {
             if let Some(input_name) = self.renames.get(name) {
                 return expr_arena.add(AExpr::Column(input_name.clone()));
             }
-            if let Some(&expr) = self.order_keeping_exprs.get(name) {
+            if let Some(&expr) = self.substitutions.get(name) {
                 return copy_without_strict_casts(expr, expr_arena);
             }
             return node;
@@ -315,12 +316,15 @@ impl ProjectionMap {
     }
 }
 
-/// Copies an order-keeping expression. Its casts can't fail, so they are made non-strict to not
-/// block the pushdown of the predicate it ends up in.
+/// Copies a projection expression into a predicate. Strict casts are made non-strict, so they
+/// don't block the pushdown of the predicate. A value that fails to cast gives null in the
+/// predicate; if its row passes the predicate, the strict cast in the projection still raises.
 #[recursive::recursive]
 fn copy_without_strict_casts(node: Node, expr_arena: &mut Arena<AExpr>) -> Node {
     let mut ae = expr_arena.get(node).clone();
-    if let AExpr::Cast { options, .. } = &mut ae {
+    if let AExpr::Cast { options, .. } = &mut ae
+        && options.is_strict()
+    {
         *options = CastOptions::NonStrict;
     }
     let mut inputs = vec![];
@@ -331,6 +335,75 @@ fn copy_without_strict_casts(node: Node, expr_arena: &mut Arena<AExpr>) -> Node 
         .map(|input| copy_without_strict_casts(*input, expr_arena))
         .collect::<Vec<_>>();
     expr_arena.add(ae.replace_inputs(&new_inputs))
+}
+
+/// The input column of a Binary to String cast of a column. Non-strict, the cast gives null
+/// instead of raising.
+fn substitutable_cast_input<'a>(
+    node: Node,
+    expr_arena: &'a Arena<AExpr>,
+    schema: &Schema,
+) -> Option<&'a PlSmallStr> {
+    let AExpr::Cast {
+        expr,
+        dtype,
+        options,
+    } = expr_arena.get(node)
+    else {
+        return None;
+    };
+    if dtype != &DataType::String || *options == CastOptions::Overflowing {
+        return None;
+    }
+    match expr_arena.get(*expr) {
+        AExpr::Column(name) if schema.get(name) == Some(&DataType::Binary) => Some(name),
+        _ => None,
+    }
+}
+
+/// Every reference to a substituted cast gets its own copy of it, so only keep the cast
+/// substitutions of an input column that the predicates reference once.
+fn remove_repeated_cast_substitutions(
+    substitutions: &mut PlIndexMap<PlSmallStr, Node>,
+    modified_projection_columns: &mut PlIndexSet<PlSmallStr>,
+    acc_predicates: &PlIndexMap<PlSmallStr, ExprIR>,
+    expr_arena: &Arena<AExpr>,
+    input_schema: &Schema,
+) {
+    let cast_inputs = substitutions
+        .iter()
+        .filter_map(|(name, &node)| {
+            let input_name = substitutable_cast_input(node, expr_arena, input_schema)?;
+            Some((name.clone(), input_name))
+        })
+        .collect::<Vec<_>>();
+    if cast_inputs.is_empty() {
+        return;
+    }
+
+    let mut references = PlIndexMap::<&PlSmallStr, usize>::new();
+    for (_, e) in acc_predicates.iter() {
+        for column in aexpr_to_column_nodes_iter(e.node(), expr_arena) {
+            let name = column_node_to_name(column, expr_arena);
+            if let Some(&node) = substitutions.get(name)
+                && let Some(input_name) = substitutable_cast_input(node, expr_arena, input_schema)
+            {
+                *references.entry(input_name).or_default() += 1;
+            }
+        }
+    }
+    for (name, input_name) in &cast_inputs {
+        match references.get(input_name) {
+            Some(1) => {},
+            Some(_) => {
+                substitutions.swap_remove(name);
+                modified_projection_columns.insert(name.clone());
+            },
+            None => {
+                substitutions.swap_remove(name);
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -357,7 +430,8 @@ impl PushdownEligibility {
 pub fn pushdown_eligibility(
     projection_nodes: &[ExprIR],
     // Whether `projection_nodes` give the output columns, so that a predicate on an
-    // order-keeping one may be rewritten to its expression.
+    // order-keeping one, or a Binary to String cast on a Parquet scan, may be rewritten to its
+    // expression.
     is_projection: bool,
     // Predicates that need to be checked (key, expr_ir)
     new_predicates: &[(&PlSmallStr, ExprIR)],
@@ -372,11 +446,16 @@ pub fn pushdown_eligibility(
     scratch.clear();
     let ae_nodes_stack = scratch;
     let input_ir = ir_arena.get(input);
+    let is_parquet_scan = match input_ir {
+        #[cfg(feature = "parquet")]
+        IR::Scan { scan_type, .. } => matches!(&**scan_type, FileScanIR::Parquet { .. }),
+        _ => false,
+    };
 
     let mut alias_to_col_map =
         optimizer::init_hashmap::<PlSmallStr, PlSmallStr>(Some(projection_nodes.len()));
     let mut col_to_alias_map = alias_to_col_map.clone();
-    let mut order_keeping_exprs = PlIndexMap::new();
+    let mut substitutions = PlIndexMap::new();
     let mut input_schema = None;
 
     let mut modified_projection_columns =
@@ -469,12 +548,14 @@ pub fn pushdown_eligibility(
             continue;
         }
 
-        let is_order_keeping = is_projection && {
+        let can_substitute = is_projection && {
             let input_schema = input_schema.get_or_insert_with(|| input_ir.schema(ir_arena));
-            order_keeping_column(e.node(), expr_arena, input_schema).is_some()
+            (is_parquet_scan
+                && substitutable_cast_input(e.node(), expr_arena, input_schema).is_some())
+                || order_keeping_column(e.node(), expr_arena, input_schema).is_some()
         };
-        if is_order_keeping {
-            order_keeping_exprs.insert(e.output_name().clone(), e.node());
+        if can_substitute {
+            substitutions.insert(e.output_name().clone(), e.node());
         } else if !does_not_modify_rec(e.node(), expr_arena) {
             modified_projection_columns.insert(e.output_name().clone());
         }
@@ -493,8 +574,18 @@ pub fn pushdown_eligibility(
         }
     }
 
+    if is_parquet_scan && let Some(input_schema) = &input_schema {
+        remove_repeated_cast_substitutions(
+            &mut substitutions,
+            &mut modified_projection_columns,
+            acc_predicates,
+            expr_arena,
+            input_schema,
+        );
+    }
+
     if has_window {
-        modified_projection_columns.extend(order_keeping_exprs.drain(..).map(|(name, _)| name));
+        modified_projection_columns.extend(substitutions.drain(..).map(|(name, _)| name));
     }
 
     if has_window && !col_to_alias_map.is_empty() {
@@ -620,7 +711,7 @@ pub fn pushdown_eligibility(
 
     let projection_map = ProjectionMap {
         renames: alias_to_col_map,
-        order_keeping_exprs,
+        substitutions,
     };
     Ok(match to_local.len() {
         0 => (PushdownEligibility::Full, projection_map),

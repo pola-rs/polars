@@ -5672,15 +5672,55 @@ def test_delete_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("DELETE FROM d WHERE k = 1")
     assert table_rows(lake, "tpch", "d") == [(3, "c"), (4, "d")]
-    # a delete file not scoped to one data file can't be read natively: refused
-    _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
+    # A delete file the native reader refuses.
+    _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
     current = lake.load_table(("tpch", "d")).current_snapshot()
-    with pytest.raises(pl.exceptions.ComputeError, match="not limited to one") as exc:
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("DELETE FROM d WHERE k = 4")
     assert "no rows of table 'd' were deleted" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == current
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("UPDATE d SET v = 'x' WHERE k = 3", [(2, "b"), (3, "x")]),
+        ("DELETE FROM d WHERE k = 3", [(2, "b")]),
+        (
+            "MERGE INTO d USING (SELECT 3 AS k, 'm' AS v) AS s ON d.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = s.v",
+            [(2, "b"), (3, "m")],
+        ),
+        ("delete_iceberg", [(2, "b")]),
+    ],
+)
+def test_catalog_table_shared_position_deletes_31330(
+    lake: CountingCatalog, statement: str, expected: list[tuple[Any, ...]]
+) -> None:
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    lake.create_table(("tpch", "d"), schema=LINEITEM.to_arrow().schema)
+    paths: list[str] = []
+    for rows in [{"k": [1, 2], "v": ["a", "b"]}, {"k": [3, 4], "v": ["c", "d"]}]:
+        pl.DataFrame(rows).write_iceberg(lake.load_table(("tpch", "d")), mode="append")
+        tasks = lake.load_table(("tpch", "d")).scan().plan_files()
+        paths += [str(t.file.file_path) for t in tasks if t.file.file_path not in paths]
+    # One delete file: position 0 of the first data file, 1 of the second.
+    _add_position_deletes(
+        lake.load_table(("tpch", "d")),
+        {paths[0]: [0], paths[1]: [1]},
+        single_delete_file=True,
+    )
+    assert table_rows(lake, "tpch", "d") == [(2, "b"), (3, "c")]
+
+    if statement == "delete_iceberg":
+        pl.delete_iceberg(lake.load_table(("tpch", "d")), pl.col("k") == 3)
+    else:
+        lake_ctx(lake).execute(statement)
+
+    # Rows deleted before stay deleted.
+    assert table_rows(lake, "tpch", "d") == expected
 
 
 @pytest.mark.write_disk
@@ -6350,11 +6390,9 @@ def test_update_catalog_table_position_deletes(
     ctx.execute("UPDATE d SET v = 'x' WHERE k = 1")
     ctx.execute("UPDATE d SET v = 'y' WHERE k = 2")
     assert table_rows(lake, "tpch", "d") == [(1, "x"), (3, "c")]
-    # a delete file not scoped to one data file: not read in full natively, refused
-    table = _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
-    with pytest.raises(pl.exceptions.ComputeError) as exc:
+    # A delete file the native reader refuses.
+    table = _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("UPDATE d SET v = 'z'")
     assert "no rows of table 'd' were updated" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == table.current_snapshot()
@@ -10888,28 +10926,20 @@ def test_call_rewrite_data_files_invalid(
 def test_call_rewrite_data_files_refused(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import pyarrow as pa
     from pyiceberg.table import Table
 
     import polars.io.iceberg._maintenance as maintenance
-    from tests.unit.io.test_iceberg import _add_position_deletes
+    from tests.unit.io.test_iceberg import _add_equality_deletes, _add_position_deletes
 
     ctx = lake_ctx(lake)
-    ctx.execute("CREATE TABLE e (k INT)")
-    ctx.execute("INSERT INTO e VALUES (1), (2)")
     ctx.execute("CREATE TABLE s (k INT)")
     ctx.execute("INSERT INTO s VALUES (1), (2)")
-    deletes: list[tuple[str, dict[str, Any]]] = [
-        ("e", {"equality_ids": [1]}),
-        ("s", {"path_bounds": False}),
-    ]
-    for name, kwargs in deletes:
-        (data_file,) = live_files(lake, "tpch", name)
-        _add_position_deletes(
-            lake.load_table(("tpch", name)), {data_file.file_path: [0]}, **kwargs
-        )
-    # Polars reads neither
-    with pytest.raises(NotImplementedError, match="equality delete files"):
-        ctx.execute(rewrite_all("e"))
+    (data_file,) = live_files(lake, "tpch", "s")
+    _add_position_deletes(
+        lake.load_table(("tpch", "s")), {data_file.file_path: [0]}, path_bounds=False
+    )
+    # A delete file of several data files outlives the rewrite.
     with pytest.raises(NotImplementedError, match="position delete file of one"):
         ctx.execute(rewrite_all("s"))
     # as Iceberg Java, the delete ratio counts the delete files of one data file only
@@ -10928,6 +10958,17 @@ def test_call_rewrite_data_files_refused(
         update.delete_column("g")
     with pytest.raises(NotImplementedError, match="partition field 'g' of spec 0"):
         ctx.execute(rewrite_all("p"))
+    # Polars does not apply equality deletes on a double key
+    ctx.execute("CREATE TABLE f (x DOUBLE)")
+    ctx.execute("INSERT INTO f VALUES (1.0), (2.0)")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "f")), pa.table({"x": pa.array([1.0])}), [1]
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"table 'tpch\.f' is not supported: equality delete key 'x' of type double",
+    ):
+        ctx.execute(rewrite_all("f"))
     # as PyIceberg 0.12.0, which reads doubles as 32-bit floats (#30832)
     monkeypatch.setattr(maintenance, "_pyiceberg_rounds_doubles", lambda: True)
     ctx.execute("CREATE TABLE d (x DOUBLE, k INT) PARTITION BY (x)")
@@ -11515,3 +11556,65 @@ def test_call_add_files_fsspec(lake: CountingCatalog, tmp_path: Path) -> None:
     finally:
         hidden.chmod(0o755)
     assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (7, "g")]
+
+
+def _equality_delete_table(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
+    """Table `e` (k INT, v VARCHAR) of rows 1 to 4, with an equality delete of k = 2."""
+    import pyarrow as pa
+
+    from tests.unit.io.test_iceberg import _add_equality_deletes
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (k INT, v VARCHAR)")
+    ctx.execute("INSERT INTO e VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "e")), pa.table({"k": pa.array([2], pa.int32())}), [1]
+    )
+    return ctx
+
+
+def _polars_rows(lake: CountingCatalog, name: str) -> list[tuple[Any, ...]]:
+    # PyIceberg's reader cannot apply equality deletes.
+    return sorted(pl.scan_iceberg(lake.load_table(("tpch", name))).collect().rows())
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "expect"),
+    [
+        # The rewritten file keeps the deleted row deleted.
+        ("UPDATE e SET v = 'x' WHERE k >= 3", [(1, "a"), (3, "x"), (4, "x")]),
+        # Key 2 is deleted, so it does not match.
+        (
+            "MERGE INTO e USING (SELECT 2 AS k UNION ALL SELECT 3) AS s ON e.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = 'matched' "
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'inserted')",
+            [(1, "a"), (2, "inserted"), (3, "matched"), (4, "d")],
+        ),
+    ],
+)
+def test_update_merge_catalog_table_with_equality_deletes(
+    lake: CountingCatalog, statement: str, expect: list[tuple[Any, ...]]
+) -> None:
+    ctx = _equality_delete_table(lake)
+    ctx.execute(statement)
+    assert _polars_rows(lake, "e") == expect
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_equality_delete_threshold(
+    lake: CountingCatalog,
+) -> None:
+    ctx = _equality_delete_table(lake)
+    before = lake.load_table(("tpch", "e")).metadata.current_snapshot_id
+    # The file has one delete file, an equality delete.
+    call = (
+        "CALL system.rewrite_data_files(table => 'e', "
+        "options => map('delete-file-threshold', '{}'))"
+    )
+    assert ctx.execute(call.format(2), eager=True).rows()[0][:2] == (0, 0)
+    assert ctx.execute(call.format(1), eager=True).rows()[0][:2] == (1, 1)
+    assert _polars_rows(lake, "e") == [(1, "a"), (3, "c"), (4, "d")]
+    # The snapshot before the rewrite still applies the delete.
+    old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
+    assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]
