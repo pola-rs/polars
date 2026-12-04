@@ -2386,11 +2386,6 @@ def test_subquery_unknown_qualifier(condition: str, name: str, error: str) -> No
         ) AS n
         FROM a JOIN e ON a.k = e.ek
         """,
-        """
-        SELECT a.k, e.ek FROM a JOIN e ON EXISTS (
-            SELECT 1 FROM c WHERE c.ck = a.k AND c.x > (SELECT AVG(k) FROM a)
-        )
-        """,
     ],
 )
 def test_correlated_subquery_inner_subquery_filter_reads_outer(query: str) -> None:
@@ -2929,14 +2924,6 @@ def test_scalar_subquery_derived_table_reads_outer(
 @pytest.mark.parametrize(
     "query",
     [
-        # A limit of the derived table applies per outer row.
-        """
-        SELECT a, (
-            SELECT SUM(s.x) FROM (SELECT x FROM u WHERE u.k = o.a ORDER BY x LIMIT 1) AS s
-        ) AS r FROM t AS o
-        """,
-        # The aggregate of a value of the outer row would aggregate the outer query.
-        "SELECT a, (SELECT MAX(b.v) FROM (SELECT o.a * 10 AS v FROM u) AS b) AS r FROM t AS o",
         # `u.k` reads the outer `u`, not the relation of the derived table.
         """
         SELECT o.a, (
@@ -3073,3 +3060,94 @@ def test_exists_in_derived_table_reads_outer(
     )
     res = ctx.execute(query).collect(engine=engine)
     assert sorted(res.rows(), key=str) == expected
+
+
+def test_inner_subquery_filter_of_subquery_correlated_by_unqualified_name() -> None:
+    # A conjunct with a nested subquery that reads only the inner relations, in a
+    # subquery that reads the outer row by an unqualified name.
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "g": [1, 2, 2]}),
+        "u": pl.DataFrame({"v": [1, 5]}),
+    }
+    for query in [
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE NOT EXISTS (SELECT * FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND NOT EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND g IN (SELECT v FROM u)) ORDER BY x",
+        "SELECT x, (SELECT COUNT(*) FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) AS n FROM o ORDER BY x",
+        "SELECT x, (SELECT COUNT(*) FROM t WHERE k = x AND g IN (SELECT v FROM u)) AS n FROM o ORDER BY x",
+    ]:
+        assert_sql_matches(frames, query=query, compare_with="duckdb")
+    frames = {
+        "a": pl.DataFrame({"k": [1, 2]}),
+        "c": pl.DataFrame({"ck": [1, 2], "x": [1, 2]}),
+        "e": pl.DataFrame({"ek": [1, 2]}),
+    }
+    assert_sql_matches(
+        frames,
+        query="""
+        SELECT a.k, e.ek FROM a JOIN e ON EXISTS (
+            SELECT 1 FROM c WHERE c.ck = a.k AND c.x > (SELECT AVG(k) FROM a)
+        ) ORDER BY a.k, e.ek
+        """,
+        compare_with="duckdb",
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Two derived tables.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS n FROM o",
+        "SELECT o.x, (SELECT COUNT(*) FROM (SELECT d1.a FROM (SELECT t.a FROM t WHERE t.k = o.x) AS d1) AS d2) AS n FROM o",
+        # Three derived tables.
+        "SELECT x, (SELECT SUM(d3.a) FROM (SELECT * FROM (SELECT DISTINCT a FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS d3) AS n FROM o",
+        # A UNION ALL in the derived table.
+        "SELECT o.x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE t.k = o.x UNION ALL SELECT a FROM t WHERE t.k = o.x) AS d) AS n FROM o",
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE k = x UNION SELECT a FROM t WHERE k = x + 1) AS d) AS n FROM o",
+        # A derived table with a scalar subquery of its own.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT *, (SELECT MAX(a) FROM t) AS m FROM t WHERE k = x) AS d) AS n FROM o",
+        # A derived table joined to a LATERAL.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT * FROM t WHERE k = x) AS l, LATERAL (SELECT 1 AS one) AS a) AS n FROM o",
+        # A limit of the derived table applies per outer row.
+        "SELECT x, (SELECT SUM(s.a) FROM (SELECT a FROM t WHERE t.k = o.x ORDER BY a DESC LIMIT 1) AS s) AS n FROM o",
+        # The aggregate reads a derived column that holds a value of the outer row.
+        "SELECT x, (SELECT MAX(d.v) FROM (SELECT o.x * 10 AS v FROM t) AS d) AS n FROM o",
+        # A scalar subquery in WHERE.
+        "SELECT x FROM o WHERE (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) > 0",
+    ],
+)
+def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "a": [10, 20, 30]}),
+    }
+    assert_sql_matches(
+        frames, query=query, compare_with="duckdb", check_row_order=False
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT o.x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT DISTINCT t.a FROM t WHERE t.k = o.x) AS d) AS l",
+        "SELECT x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT a FROM t WHERE k = x) AS d) AS l",
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT d2.a FROM (SELECT d1.a FROM (SELECT t.a FROM t WHERE t.k = o.x) AS d1) AS d2) AS l",
+        "SELECT x, l.n FROM o LEFT JOIN LATERAL (SELECT COUNT(*) AS n FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS l ON TRUE",
+        # A set operation as the derived table, or in it.
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT t.a FROM t WHERE t.k = o.x UNION ALL SELECT t.a FROM t WHERE t.k = o.x) AS l",
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT t.a FROM t WHERE t.k = o.x EXCEPT SELECT t.a FROM t WHERE t.a > 10) AS l",
+        "SELECT o.x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT a FROM t WHERE t.k = o.x UNION ALL SELECT a FROM t) AS d) AS l",
+        # The `*` of the derived table selects the columns of its relations only.
+        "SELECT o.x, l.* FROM o, LATERAL (SELECT * FROM t WHERE t.k = o.x) AS l",
+    ],
+)
+def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "a": [10, 20, 30]}),
+    }
+    assert_sql_matches(
+        frames, query=query, compare_with="duckdb", check_row_order=False
+    )

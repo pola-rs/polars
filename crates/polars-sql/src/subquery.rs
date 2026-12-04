@@ -878,9 +878,7 @@ impl SQLContext {
         let Some(selection) = selection else {
             return Ok(Some(unchanged(inner_lf)));
         };
-        if !expr_contains_subquery(selection)
-            || !is_correlated_subquery(subquery, self.catalog_spellings())
-        {
+        if !expr_contains_subquery(selection) {
             return Ok(Some(unchanged(inner_lf)));
         }
         let factored = factored_selection(selection);
@@ -900,7 +898,10 @@ impl SQLContext {
                 rest.push(conj);
             }
         }
-        if with_subquery.is_empty() {
+        // An unqualified outer column correlates the subquery as well.
+        if with_subquery.is_empty()
+            || (rest.is_empty() && !is_correlated_subquery(subquery, self.catalog_spellings()))
+        {
             return Ok(Some(unchanged(inner_lf)));
         }
 
@@ -3605,20 +3606,48 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 }
 
 /// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and their struct columns, found when first asked for.
+/// nested in it, and their columns, found when first asked for.
 struct BlockScope {
     names: Vec<RelationName>,
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
+    /// The aliases of the SELECT items of the query blocks.
+    aliases: PlHashSet<PlSmallStr>,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
     has_ctes: bool,
-    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
+    columns: Option<Option<BlockColumns>>,
+}
+
+/// The columns of the relations of a [`BlockScope`], and those that may be struct columns.
+struct BlockColumns {
+    all: PlHashSet<PlSmallStr>,
+    structs: PlHashSet<PlSmallStr>,
+}
+
+impl BlockColumns {
+    fn add(&mut self, schema: &Schema) {
+        for (name, dtype) in schema.iter() {
+            self.all.insert(name.clone());
+            if matches!(dtype, DataType::Struct(_)) {
+                self.structs.insert(name.clone());
+            }
+        }
+    }
 }
 
 impl BlockScope {
     fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
-        let from_clauses: Vec<Select> = block_selects(query)
+        let selects = block_selects(query);
+        let aliases = selects
+            .iter()
+            .flat_map(|select| &select.projection)
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
+                _ => None,
+            })
+            .collect();
+        let from_clauses: Vec<Select> = selects
             .into_iter()
             .filter(|select| !select.from.is_empty())
             .map(from_only)
@@ -3630,8 +3659,9 @@ impl BlockScope {
         Self {
             names,
             from_clauses,
+            aliases,
             has_ctes,
-            struct_columns: None,
+            columns: None,
         }
     }
 
@@ -3643,44 +3673,113 @@ impl BlockScope {
         factors
     }
 
-    /// Whether `name` may be a struct column of the relations, as one of them or after their
-    /// joins. It may be when one of them can't be planned on its own.
-    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+    /// The columns of the relations, as each of them and after their joins, or `None` if
+    /// they are not known. A derived table that can't be planned on its own, as it reads a
+    /// query further out, has the columns its SELECT items name.
+    fn columns(&mut self, ctx: &SQLContext) -> Option<&BlockColumns> {
         if self.has_ctes {
-            return true;
+            return None;
         }
         let from_clauses = &self.from_clauses;
-        let struct_columns = self.struct_columns.get_or_insert_with(|| {
-            let mut schemas = Vec::new();
-            for factor in Self::factors(from_clauses) {
-                let mut ctx = ctx.isolated();
-                let (_, mut frame) = ctx.get_table(factor).ok()?;
-                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
-            }
-            for from in from_clauses {
-                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
-                schemas.push(schema);
-            }
-            Some(
-                schemas
-                    .iter()
-                    .flat_map(|schema| schema.iter())
-                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
-                    .map(|(name, _)| name.clone())
-                    .collect(),
-            )
-        });
+        self.columns
+            .get_or_insert_with(|| {
+                let mut columns = BlockColumns {
+                    all: PlHashSet::new(),
+                    structs: PlHashSet::new(),
+                };
+                let mut all_planned = true;
+                for factor in Self::factors(from_clauses) {
+                    let mut ctx = ctx.isolated();
+                    match ctx.get_table(factor) {
+                        Ok((_, mut frame)) => {
+                            let schema = ctx.get_frame_schema(&mut frame).ok()?;
+                            columns.add(&schema);
+                        },
+                        Err(_) => {
+                            for name in derived_column_names(factor)? {
+                                columns.all.insert(name.clone());
+                                columns.structs.insert(name);
+                            }
+                            all_planned = false;
+                        },
+                    }
+                }
+                for from in from_clauses {
+                    match ctx.isolated().resolve_subquery_from(from) {
+                        Ok(Some((_, _, schema))) => columns.add(&schema),
+                        _ if all_planned => return None,
+                        _ => {},
+                    }
+                }
+                Some(columns)
+            })
+            .as_ref()
+    }
+
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins.
+    fn may_have_struct_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        if self.columns(ctx).is_none() {
+            return true;
+        }
+        let Some(Some(columns)) = &self.columns else {
+            unreachable!()
+        };
         // A column that joined relations both have is named `name:relation` after the join,
         // the relation depending on the join order.
-        struct_columns.as_ref().is_none_or(|columns| {
-            columns.contains(name)
-                || self.names.iter().any(|relation| {
-                    name.strip_suffix(relation.key().as_str())
-                        .and_then(|name| name.strip_suffix(':'))
-                        .is_some_and(|name| columns.contains(name))
-                })
-        })
+        columns.structs.contains(name)
+            || self.names.iter().any(|relation| {
+                name.strip_suffix(relation.key().as_str())
+                    .and_then(|name| name.strip_suffix(':'))
+                    .is_some_and(|name| columns.structs.contains(name))
+            })
     }
+
+    /// Whether the unqualified name `name` may read a column of the relations or a SELECT
+    /// item.
+    fn may_have_name(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        self.aliases.contains(name)
+            || self
+                .columns(ctx)
+                .is_none_or(|columns| columns.all.contains(name))
+    }
+}
+
+/// The names of the columns of `factor`, a derived table, as its alias or SELECT items name
+/// them, or `None` if an item has no name of its own.
+fn derived_column_names(factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
+    let TableFactor::Derived {
+        subquery, alias, ..
+    } = factor
+    else {
+        return None;
+    };
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        return Some(
+            alias
+                .columns
+                .iter()
+                .map(|c| c.name.value.as_str().into())
+                .collect(),
+        );
+    }
+    let select = block_selects(subquery).into_iter().next()?;
+    select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str().into()),
+            SelectItem::UnnamedExpr(SQLExpr::Identifier(ident)) => {
+                Some(ident.value.as_str().into())
+            },
+            SelectItem::UnnamedExpr(SQLExpr::CompoundIdentifier(parts)) => {
+                Some(parts.last()?.value.as_str().into())
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// `select` without its projection and WHERE.
@@ -3735,8 +3834,17 @@ impl<'a> NestedScopes<'a> {
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
         self.scopes.iter_mut().rev().all(|scope| {
             match_qualifier(parts, scope.names.iter()).is_none()
-                && !scope.may_have_column(self.ctx, &parts[0].value)
+                && !scope.may_have_struct_column(self.ctx, &parts[0].value)
         })
+    }
+
+    /// Whether the unqualified name `name` reads nothing of the nested queries: no column of
+    /// their relations, nor one of their SELECT items.
+    pub(crate) fn is_outside_name(&mut self, name: &str) -> bool {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .all(|scope| !scope.may_have_name(self.ctx, name))
     }
 }
 
@@ -4012,6 +4120,11 @@ impl CorrelatedLowering<'_> {
                 lhs,
                 subquery,
             )?,
+        };
+        // A derived table of the subquery may read the outer row, as a LATERAL join does.
+        let lowered = match (lowered, &kind) {
+            (None, SubqueryKind::Scalar) => self.ctx.scalar_lateral_join(&self.lf, subquery),
+            (lowered, _) => lowered,
         };
         let Some((new_lf, name)) = lowered else {
             return Ok(None);
