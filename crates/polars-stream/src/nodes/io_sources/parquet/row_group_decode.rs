@@ -516,14 +516,7 @@ fn decode_column(
     let mut series = Series::try_from((arrow_field, arrays))?;
     canonicalize_parquet_maps(&mut series)?;
 
-    if let Some(col_idxs) = row_group_data
-        .row_group_metadata
-        .columns_idxs_under_root_iter(&arrow_field.name)
-    {
-        if col_idxs.len() == 1 {
-            try_set_sorted_flag(&mut series, col_idxs[0], &row_group_data.sorting_map);
-        }
-    }
+    try_set_sorted_flag(&mut series, &row_group_data.row_group_metadata);
 
     // TODO: Also load in the metadata.
 
@@ -1270,14 +1263,7 @@ fn decode_column_prefiltered(
 
     let mut series = Series::try_from((arrow_field, array))?;
 
-    if let Some(col_idxs) = row_group_data
-        .row_group_metadata
-        .columns_idxs_under_root_iter(&arrow_field.name)
-    {
-        if col_idxs.len() == 1 {
-            try_set_sorted_flag(&mut series, col_idxs[0], &row_group_data.sorting_map);
-        }
-    }
+    try_set_sorted_flag(&mut series, &row_group_data.row_group_metadata);
 
     let mut series = if !prefilter {
         let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, mask_bitmap.clone());
