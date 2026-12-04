@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ir_graph::{IRNodeEdgeKeys, build_ir_traversal_graph, unpack_edges_mut};
 use polars_core::frame::UniqueKeepStrategy;
-use polars_core::prelude::PlIndexMap;
+use polars_core::prelude::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::scratch_vec::ScratchVec;
 use slotmap::{SlotMap, new_key_type};
@@ -16,7 +16,7 @@ use crate::plans::simplify_ordering::expr::{
     ExprOrderSimplifier, ObservableOrders, flags_at, is_order_insensitive_window, non_scalar_keys,
 };
 use crate::plans::simplify_ordering::ir_node_key::IRNodeKey;
-use crate::plans::{IRAggExpr, is_scalar_ae};
+use crate::plans::{FactPath, IRAggExpr, IRPlanSorted, is_scalar_ae};
 use crate::prelude::{AExpr, IR};
 
 #[derive(Default, Debug, Clone)]
@@ -63,6 +63,11 @@ pub fn simplify_and_fetch_orderings(
     let (mut ir_nodes_stack, mut ir_node_to_edges_map, mut all_edges_map, cache_updater) =
         build_ir_traversal_graph(roots, ir_arena);
 
+    // Only plans where a node could take a fact path, and a scan could give the facts, need the
+    // check after the pass.
+    let fact_path_possible = fact_path_possible(&ir_nodes_stack, ir_arena);
+    let all_nodes = fact_path_possible.then(|| ir_nodes_stack.clone());
+
     let eos_revisit_cache = &mut PlIndexMap::default();
     let ae_nodes_scratch = &mut ScratchVec::default();
     let mut deleted_idxs = vec![];
@@ -107,6 +112,12 @@ pub fn simplify_and_fetch_orderings(
         }
     }
 
+    // Rule (b) of the order rule (see `IRPlanSorted`): the scans a fact path needs the order of.
+    // Decided on the flags this pass left, so it never keeps the order of anything else.
+    if let Some(all_nodes) = all_nodes {
+        pin_scans_for_fact_paths(roots, &all_nodes, ir_arena, expr_arena);
+    }
+
     (ir_node_to_edges_map, all_edges_map)
 }
 
@@ -117,6 +128,98 @@ struct SimplifyIRNodeOrder<'a> {
     expr_arena: &'a mut Arena<AExpr>,
     eos_revisit_cache: &'a mut PlIndexMap<Node, ObservableOrders>,
     ae_nodes_scratch: &'a mut ScratchVec<Node>,
+}
+
+/// Could a node take a fact path, and a scan give it the facts?
+fn fact_path_possible(nodes: &[Node], ir_arena: &Arena<IR>) -> bool {
+    nodes
+        .iter()
+        .any(|n| matches!(ir_arena.get(*n), IR::Distinct { .. }))
+        && nodes
+            .iter()
+            .any(|n| matches!(ir_arena.get(*n), IR::Scan { .. }))
+}
+
+/// Turn on `maintain_order` for the scans that give a node its fact path, and only those.
+///
+/// A fact path needs a fact that depends on the order of a scan. Whether the fact holds depends
+/// on the flags of the operators between (a join or distinct that keeps its order, say), which
+/// the order pass has already set to what the plan observes. The pin never changes them: if the
+/// fact needs an order that nothing else observes, the node stays on its general path rather
+/// than keeping that order, which costs more than the path saves. Only the scans' flags change,
+/// so lowering finds the same facts. A fact that holds without any scan's order (a sort, a
+/// group_by output) needs no pin.
+fn pin_scans_for_fact_paths(
+    roots: &[Node],
+    nodes: &[Node],
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) {
+    let as_flagged = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena, false);
+    let with_scans_ordered = IRPlanSorted::resolve_all(roots, ir_arena, expr_arena, true);
+    let mut scans = PlIndexSet::default();
+    let mut seen = PlIndexSet::default();
+    for &n in nodes {
+        let ir = ir_arena.get(n);
+        if FactPath::select(ir, ir_arena, &with_scans_ordered).is_some()
+            && FactPath::select(ir, ir_arena, &as_flagged).is_none()
+        {
+            collect_fact_scans(n, ir_arena, &mut seen, &mut scans);
+        }
+    }
+    for node in scans {
+        if let IR::Scan { maintain_order, .. } = ir_arena.get_mut(node) {
+            *maintain_order = true;
+        }
+    }
+}
+
+/// The scans below `node` whose order its facts can come from.
+fn collect_fact_scans(
+    node: Node,
+    ir_arena: &Arena<IR>,
+    seen: &mut PlIndexSet<Node>,
+    scans: &mut PlIndexSet<Node>,
+) {
+    use polars_defs::join::{JoinType, MaintainOrderJoin as MO};
+
+    if !seen.insert(node) {
+        return;
+    }
+    let ir = ir_arena.get(node);
+    match ir {
+        IR::Scan { .. } => {
+            scans.insert(node);
+        },
+        // The rows are permuted: only the facts that don't depend on the order remain.
+        IR::Sort { .. } => {},
+        // The output rows follow one side.
+        IR::Join {
+            input_left,
+            input_right,
+            options,
+            ..
+        } => {
+            let args = &options.args;
+            let from_right = matches!(args.maintain_order, MO::Right | MO::RightLeft)
+                && matches!(args.how, JoinType::Inner | JoinType::Right);
+            collect_fact_scans(
+                if from_right {
+                    *input_right
+                } else {
+                    *input_left
+                },
+                ir_arena,
+                seen,
+                scans,
+            );
+        },
+        _ => {
+            for input in ir.inputs() {
+                collect_fact_scans(input, ir_arena, seen, scans);
+            }
+        },
+    }
 }
 
 impl SimplifyIRNodeOrder<'_> {

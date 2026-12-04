@@ -3,4 +3,5 @@
 pub mod encryption;
 pub mod metadata;
 pub mod read;
+pub mod sortedness;
 pub mod write;

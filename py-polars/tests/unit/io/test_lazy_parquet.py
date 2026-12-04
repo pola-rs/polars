@@ -2025,7 +2025,11 @@ def test_scan_parquet_maintain_order_only_if_observed(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     f = io.BytesIO()
-    pl.DataFrame({"a": range(10), "b": [0, 1] * 5}).write_parquet(f, row_group_size=2)
+    # The footer states no order (a `range` is flagged sorted, a list is not): a scan
+    # whose footer does is kept ordered for the sake of its consumers.
+    pl.DataFrame({"a": list(range(10)), "b": [0, 1] * 5}).write_parquet(
+        f, row_group_size=2, detect_sorting=False
+    )
     f.seek(0)
 
     q = query(pl.scan_parquet(f))

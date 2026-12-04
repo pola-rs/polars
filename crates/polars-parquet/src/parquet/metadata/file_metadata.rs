@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use polars_buffer::Buffer;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
@@ -12,6 +12,29 @@ use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
 use crate::parquet::schema::types::ParquetType;
 pub use crate::parquet::thrift_format::KeyValue;
+use crate::write::FileSortedness;
+
+/// The row order a footer states, as inferred by `polars_io::parquet::sortedness`.
+#[derive(Debug, Clone)]
+pub struct FooterSortedness {
+    pub sortedness: FileSortedness,
+    /// Set if inferred from `sorting_columns` and row-group statistics rather than from the
+    /// `polars:sortedness` entry of a file Polars wrote: one entry per sorted column, the order
+    /// the statistics (and so the claim) have for its values.
+    pub orders: Option<Vec<StatOrder>>,
+}
+
+/// The order of the physical values of a column, as its statistics compare them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatOrder {
+    /// Integers as signed (including those of a date, a time, a decimal).
+    Signed,
+    /// Integers as unsigned.
+    Unsigned,
+    Boolean,
+    /// Bytes, lexicographic as unsigned.
+    Bytes,
+}
 
 /// Metadata for a Parquet file.
 //
@@ -63,6 +86,9 @@ pub struct FileMetadata {
     ///
     /// Not serialized, so is always `None` after deserializing.
     pub(crate) decryptor: Option<Arc<FileDecryptor>>,
+    /// The row order the footer states, computed once by [`Self::sortedness_with`]. Derived from
+    /// the other fields: don't change them after it is read.
+    pub(super) sortedness: OnceLock<Option<Box<FooterSortedness>>>,
 }
 
 impl FileMetadata {
@@ -74,6 +100,16 @@ impl FileMetadata {
     /// Returns the file-level key-value metadata, if present.
     pub fn key_value_metadata(&self) -> &Option<Vec<KeyValue>> {
         &self.key_value_metadata
+    }
+
+    /// The row order this footer states, from `compute` on the first call and remembered after.
+    pub fn sortedness_with(
+        &self,
+        compute: impl FnOnce(&Self) -> Option<FooterSortedness>,
+    ) -> Option<&FooterSortedness> {
+        self.sortedness
+            .get_or_init(|| compute(self).map(Box::new))
+            .as_deref()
     }
 
     /// Returns column order for the `i`th leaf column in this file.
@@ -96,7 +132,8 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves.
+    /// path), and so are the row groups' `sorting_columns`, whose column indices are those of
+    /// the full schema (a pruned footer states no row order); `column_orders` is kept for the remaining leaves.
     ///
     /// Metadata for encrypted files is returned unpruned, as decrypting column
     /// chunks relies on each column's position in the full file schema.
@@ -178,7 +215,8 @@ impl FileMetadata {
                     columns: kept_chunks,
                     total_byte_size: rg.total_byte_size() as i64,
                     num_rows: rg.num_rows() as i64,
-                    sorting_columns: rg.sorting_columns().map(|sc| sc.to_vec()),
+                    // Their column indices are leaves of the full schema.
+                    sorting_columns: None,
                 };
 
                 let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg, None)?;
@@ -198,6 +236,7 @@ impl FileMetadata {
             column_orders,
             footer_buf: self.footer_buf.clone(),
             decryptor: self.decryptor.clone(),
+            sortedness: OnceLock::new(),
         })
     }
 
@@ -265,6 +304,7 @@ impl FileMetadata {
             column_orders,
             footer_buf,
             decryptor,
+            sortedness: OnceLock::new(),
         })
     }
 }
@@ -417,6 +457,7 @@ mod tests {
             schema_descr,
             footer_buf,
             decryptor: None,
+            sortedness: OnceLock::new(),
         }
     }
 

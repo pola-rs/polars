@@ -12,6 +12,8 @@ use polars_utils::unique_id::UniqueId;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+mod scan;
+
 use crate::dsl::Operator;
 #[cfg(all(feature = "strings", feature = "concat_str"))]
 use crate::plans::IRStringFunction;
@@ -53,7 +55,39 @@ impl IRPlanSorted {
             &mut cache_proxy,
             &mut names_set_scratch,
             true,
+            false,
         );
+        Self(sortedness)
+    }
+
+    /// Resolve the facts of every node below any of the `roots`.
+    ///
+    /// With `assume_scans_ordered`, every scan is taken to read in order, whatever its
+    /// `maintain_order` says: the facts that are there with it and not without depend on a scan's
+    /// order.
+    pub fn resolve_all(
+        roots: &[Node],
+        ir_arena: &Arena<IR>,
+        expr_arena: &Arena<AExpr>,
+        assume_scans_ordered: bool,
+    ) -> Self {
+        let mut seen = PlIndexSet::default();
+        let mut sortedness = PlIndexMap::default();
+        let mut cache_proxy = PlIndexMap::default();
+        let mut names_set_scratch = ScratchIndexSet::default();
+        for &root in roots {
+            is_sorted_rec(
+                root,
+                ir_arena,
+                expr_arena,
+                &mut seen,
+                &mut sortedness,
+                &mut cache_proxy,
+                &mut names_set_scratch,
+                true,
+                assume_scans_ordered,
+            );
+        }
         Self(sortedness)
     }
 
@@ -248,6 +282,12 @@ impl ColOrder {
         }
     }
 
+    /// Mark this order as inferred.
+    pub fn inferred(mut self) -> Self {
+        self.stated = false;
+        self
+    }
+
     fn with_stated(mut self, stated: bool) -> Self {
         self.stated = stated;
         self
@@ -286,15 +326,6 @@ impl ColOrder {
             descending: self.kind.descending(),
             nulls_last: self.nulls_last,
         })
-    }
-
-    fn reverse(&self) -> Self {
-        Self::new(
-            self.column.clone(),
-            self.kind.reverse(),
-            self.nulls_last.map(|x| !x),
-        )
-        .with_stated(self.stated)
     }
 }
 
@@ -609,48 +640,114 @@ pub fn are_keys_parted(
         return true;
     }
 
-    let mut set: Vec<PlSmallStr> = Vec::with_capacity(keys.len());
+    let mut columns: Vec<&PlSmallStr> = Vec::with_capacity(keys.len());
     for key in keys {
         let Some(c) = into_column(key.node(), expr_arena) else {
             return false;
         };
-        if !ir_sorted.is_constant(c) && !set.contains(c) {
-            set.push(c.clone());
-        }
+        columns.push(c);
     }
-    if set.is_empty() {
-        // Every row has the same key.
-        return !keys.is_empty();
-    }
+    ir_sorted.are_columns_parted(&columns)
+}
 
-    // Constants are dropped from the sets as well: they don't split any run.
-    if ir_sorted.parted_sets.iter().any(|s| {
-        let reduced: Vec<PlSmallStr> = s
-            .columns
-            .iter()
-            .filter(|c| !ir_sorted.is_constant(c))
-            .cloned()
-            .collect();
-        same_set(&reduced, &set)
-    }) {
-        return true;
-    }
-    let mut prefix: Vec<&PlSmallStr> = Vec::new();
-    for c in ir_sorted.list.iter() {
-        if ir_sorted.is_constant(&c.column) {
-            continue;
+impl IRSorted {
+    /// Are the equal values of the columns together contiguous, in any order of the runs? Plain
+    /// columns only: see `are_keys_parted`.
+    pub fn are_columns_parted(&self, columns: &[&PlSmallStr]) -> bool {
+        let ir_sorted = self;
+        let mut set: Vec<PlSmallStr> = Vec::with_capacity(columns.len());
+        for &c in columns {
+            if !ir_sorted.is_constant(c) && !set.contains(c) {
+                set.push(c.clone());
+            }
         }
-        if !prefix.contains(&&c.column) {
-            prefix.push(&c.column);
+        if set.is_empty() {
+            // Every row has the same key.
+            return !columns.is_empty();
         }
-        if prefix.len() > set.len() {
-            return false;
-        }
-        if prefix.len() == set.len() && prefix.iter().all(|p| set.contains(p)) {
+        // Constants are dropped from the sets as well: they don't split any run.
+        if ir_sorted.parted_sets.iter().any(|s| {
+            let reduced: Vec<PlSmallStr> = s
+                .columns
+                .iter()
+                .filter(|c| !ir_sorted.is_constant(c))
+                .cloned()
+                .collect();
+            same_set(&reduced, &set)
+        }) {
             return true;
         }
+        let mut prefix: Vec<&PlSmallStr> = Vec::new();
+        for c in ir_sorted.list.iter() {
+            if ir_sorted.is_constant(&c.column) {
+                continue;
+            }
+            if !prefix.contains(&&c.column) {
+                prefix.push(&c.column);
+            }
+            if prefix.len() > set.len() {
+                return false;
+            }
+            if prefix.len() == set.len() && prefix.iter().all(|p| set.contains(p)) {
+                return true;
+            }
+        }
+        false
     }
-    false
+}
+
+/// A path a node takes only when its input has a fact about the order of the rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactPath {
+    /// `Distinct` on keys that are parted: one pass over the runs of equal keys.
+    PartedUnique,
+}
+
+impl FactPath {
+    /// The path `ir` will take, given the facts of its input.
+    ///
+    /// The one place that decides it: streaming lowering calls it with the facts after the order
+    /// pass (so a fact on an unordered edge has already been dropped), and the order pass calls it
+    /// after its propagation, with the scans taken as ordered, to turn on the order of the scans
+    /// of a node that will use them. The choice must not depend on anything else, or the two would
+    /// disagree. The group_by of the sorted path (stated facts only until P8) adds its arm here.
+    pub fn select(ir: &IR, ir_arena: &Arena<IR>, sortedness: &IRPlanSorted) -> Option<Self> {
+        match ir {
+            IR::Distinct { input, options } => {
+                let input_schema = ir_arena.get(*input).schema(ir_arena);
+                Self::select_distinct(options, input_schema.as_ref(), sortedness.get(*input))
+            },
+            _ => None,
+        }
+    }
+
+    /// `Distinct`: a parted unique when the keys are contiguous and which row of a run is kept
+    /// doesn't matter beyond the first.
+    pub fn select_distinct(
+        options: &crate::plans::DistinctOptionsIR,
+        input_schema: &Schema,
+        input_sorted: Option<&IRSorted>,
+    ) -> Option<Self> {
+        use polars_core::frame::UniqueKeepStrategy as K;
+        if !matches!(options.keep_strategy, K::First | K::Any) {
+            return None;
+        }
+        let columns: Vec<&PlSmallStr> = match &options.subset {
+            Some(subset) => subset.iter().collect(),
+            None => input_schema.iter_names().collect(),
+        };
+        // The parted node encodes the keys as rows, which objects do not support.
+        if columns.iter().any(|name| {
+            input_schema
+                .get(name)
+                .is_some_and(|dt| dt.contains_objects())
+        }) {
+            return None;
+        }
+        input_sorted?
+            .are_columns_parted(&columns)
+            .then_some(Self::PartedUnique)
+    }
 }
 
 /// Is this expression sorted given the sortedness of the input dataframe?
@@ -686,6 +783,7 @@ pub fn is_sorted(root: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
         &mut cache_proxy,
         &mut names_set_scratch,
         false,
+        false,
     )
 }
 
@@ -700,6 +798,7 @@ fn is_sorted_rec(
     cache_proxy: &mut PlIndexMap<UniqueId, Option<IRSorted>>,
     names_set_scratch: &mut ScratchIndexSet<PlSmallStr>,
     create_full_map: bool,
+    assume_scans_ordered: bool,
 ) -> Option<IRSorted> {
     if let Some(s) = sortedness.get(&root) {
         return Some(s.clone());
@@ -719,6 +818,7 @@ fn is_sorted_rec(
                 cache_proxy,
                 names_set_scratch,
                 create_full_map,
+                assume_scans_ordered,
             )
         }};
     }
@@ -751,7 +851,24 @@ fn is_sorted_rec(
                 None => IRSorted::default().with_constants(constants).non_empty(),
             }
         },
-        IR::Scan { .. } => None,
+        IR::Scan {
+            sources,
+            file_info,
+            hive_parts,
+            output_schema,
+            scan_type,
+            unified_scan_args,
+            maintain_order,
+            ..
+        } => scan::scan_sortedness(
+            sources,
+            file_info,
+            hive_parts.is_some(),
+            output_schema.as_ref(),
+            scan_type,
+            unified_scan_args,
+            *maintain_order || assume_scans_ordered,
+        ),
         IR::DataFrameScan {
             df, output_schema, ..
         } => {
@@ -1045,8 +1162,19 @@ fn is_sorted_rec(
                 return None;
             }
             let idxs_sorted = &idxs_sorted.list[0];
-            // Grouped indices don't make a monotone gather.
-            if !idxs_sorted.kind.is_sorted() {
+            // Only ascending indices make a gather that keeps the order of the payload: grouped
+            // or unknown-direction ones don't, and reversing the payload for descending indices
+            // would also move the nulls of the payload but not those of the indices.
+            if idxs_sorted.kind != OrderKind::Asc {
+                return None;
+            }
+            // Signed indices count from the end when negative: not monotone positions.
+            let idx_unsigned = ir_arena
+                .get(idxs)
+                .schema(ir_arena)
+                .get(idxs_sorted.column.as_str())
+                .is_some_and(|dtype| dtype.is_unsigned_integer());
+            if !idx_unsigned {
                 return None;
             }
 
@@ -1062,33 +1190,14 @@ fn is_sorted_rec(
 
             // Furthermore, if out-of-bounds can create nulls those must match the null location,
             // that is, the larger indices must be on the side where the nulls are.
-            if null_on_oob {
-                if idxs_sorted.nulls_last.is_none()
-                    || idxs_sorted.nulls_last != idxs_sorted.kind.descending().map(|b| !b)
-                {
-                    return None;
-                }
+            if null_on_oob && idxs_sorted.nulls_last != Some(true) {
+                return None;
             }
 
             let out_sorted = input_sorted
                 .list
                 .iter()
-                .map(|s| {
-                    match idxs_sorted.kind {
-                        OrderKind::Asc => s.clone(),
-                        OrderKind::Desc => s.reverse(),
-                        OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
-                            s.column.clone(),
-                            if s.kind.is_sorted() {
-                                OrderKind::SortedUnknown
-                            } else {
-                                OrderKind::Grouped
-                            },
-                            None,
-                        ),
-                    }
-                    .with_stated(s.stated && idxs_sorted.stated)
-                })
+                .map(|s| s.clone().with_stated(s.stated && idxs_sorted.stated))
                 .collect_vec();
             Some(IRSorted::from_list(out_sorted))
         },
