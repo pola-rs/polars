@@ -10,7 +10,7 @@ use super::schema_descriptor::SchemaDescriptor;
 use crate::parquet::encryption::decrypt::{FileDecryptor, decrypt_column_metadata};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
-use crate::parquet::schema::types::ParquetType;
+use crate::parquet::schema::types::{ParquetType, PrimitiveLogicalType};
 pub use crate::parquet::thrift_format::KeyValue;
 
 /// Metadata for a Parquet file.
@@ -285,6 +285,12 @@ fn parse_column_orders(
             .iter()
             .zip(orders.iter())
             .map(|(column, order)| match order {
+                // column order cannot apply on a leaf whose logical type is unrecognized
+                _ if column.descriptor.primitive_type.logical_type
+                    == Some(PrimitiveLogicalType::Unrecognized) =>
+                {
+                    ColumnOrder::Unsupported
+                },
                 ColumnOrderTag::TypeDefined => {
                     let sort_order = get_sort_order(
                         &column.descriptor.primitive_type.logical_type,

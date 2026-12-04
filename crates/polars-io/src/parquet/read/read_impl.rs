@@ -83,6 +83,15 @@ pub fn create_sorting_map(md: &RowGroupMetadata) -> Vec<(usize, IsSorted)> {
 
     if let Some(sorting_columns) = md.sorting_columns() {
         for sorting in sorting_columns {
+            // Rows sorted by a logical type this reader doesn't recognise need not be
+            // sorted by their decoded values, and later sorting columns only order its ties.
+            if md
+                .parquet_columns()
+                .get(sorting.column_idx as usize)
+                .is_some_and(ColumnChunkMetadata::has_unrecognized_logical_type)
+            {
+                break;
+            }
             sorting_map.push((
                 sorting.column_idx as usize,
                 if sorting.descending {

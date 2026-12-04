@@ -4,6 +4,7 @@ import base64
 import decimal
 import functools
 import io
+import json
 import math
 import re
 import subprocess
@@ -7522,3 +7523,83 @@ def test_read_parquet_unrecognized_type_keeps_extension_28627() -> None:
     schema = pl.read_parquet(_write_patched_parquet(tbl, {}, store_schema=True)).schema
     assert schema["x"] != pl.Binary
     assert pl.read_parquet(patched).schema == schema
+
+
+@pytest.mark.parametrize(
+    ("values", "patches", "value"),
+    [
+        pytest.param(
+            pa.array(["needle"]),
+            {STRING_TYPE: _unrecognized_type(6), b"needle": b"zzzzzz"},
+            b"needle",
+            id="type-defined-order",
+        ),
+        pytest.param(
+            pa.array([2.5]),
+            {
+                UNTYPED_X: UNRECOGNIZED_X,
+                # `column_orders` (id 7): TYPE_ORDER -> IEEE_754_TOTAL_ORDER
+                b"\x19\x1c\x1c\x00\x00": b"\x19\x1c\x2c\x00\x00",
+                np.float64(2.5).tobytes(): np.float64(9.5).tobytes(),
+            },
+            2.5,
+            id="ieee754-total-order",
+        ),
+    ],
+)
+def test_read_parquet_unrecognized_type_ignores_bounds_28627(
+    values: pa.Array, patches: dict[bytes, bytes], value: Any
+) -> None:
+    # whatever its column order, the min/max of a leaf with a logical type polars
+    # doesn't recognise need not bound its values, so don't prune its row groups
+    f = _write_patched_parquet(pa.table({"x": values}), patches)
+    assert pl.scan_parquet(f).filter(pl.col("x") == value).collect().height == 1
+
+
+def test_read_parquet_unrecognized_type_ignores_sorting_columns_28627() -> None:
+    # rows sorted by a logical type polars doesn't recognise need not
+    # be sorted by the physical value polars reads the leaf as
+    tbl = pa.table({"x": pa.array([1, 5, 2**64 - 1], pa.uint64())})
+    patches = {UINT64_TYPE: _unrecognized_type(6)}
+    f = _write_patched_parquet(tbl, patches, sorting_columns=[pq.SortingColumn(0)])
+
+    s = pl.read_parquet(f).to_series()
+    assert s.to_list() == [1, 5, -1]
+    assert not s.flags["SORTED_ASC"]
+    assert (s.min(), s.max()) == (-1, 5)
+
+
+def test_read_parquet_unrecognized_type_has_no_key_range_28627(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # the min/max of a leaf with a logical type polars doesn't recognise
+    # need not bound its values, so they don't give a packed key a range
+    # (packed keys and their verbose layout are streaming-engine only)
+    tbl = pa.table({"x": pa.array([1, 2, 3], pa.uint64()), "y": [1, 1, 2]})
+    f = _write_patched_parquet(tbl, {UINT64_TYPE: _unrecognized_type(6)})
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    pl.scan_parquet(f).group_by("x", "y").agg(pl.len()).collect(engine="streaming")
+    (layout,) = re.findall(r"packed keys: (.*)", capfd.readouterr().err)
+    key_ranges = re.findall(r"\[\d+\.\.\d+\)( range of \d+)?", layout)
+    assert key_ranges[0] == ""  # "x"
+
+
+def test_delta_file_stats_unrecognized_type_28627() -> None:
+    # the min/max of a leaf with a logical type polars doesn't recognise
+    # need not bound its values, so they aren't Delta statistics
+    try:
+        from polars._plr import _delta_file_stats
+    except ImportError:
+        pytest.skip("`_delta_file_stats` needs the `json` feature")
+
+    tbl = pa.table({"id": [1, 2], "x": [1.0, 256.0]})
+    data = _write_patched_parquet(tbl, {UNTYPED_X: UNRECOGNIZED_X}).getvalue()
+    _, stats_json, _ = _delta_file_stats(data, [("id",), ("x",)])
+    assert json.loads(stats_json) == {
+        "numRecords": 2,
+        "minValues": {"id": 1},
+        "maxValues": {"id": 2},
+        "nullCount": {"id": 0, "x": 0},
+    }
