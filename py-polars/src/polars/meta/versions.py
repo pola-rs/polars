@@ -123,6 +123,11 @@ def _get_database_drivers() -> tuple[str, str]:
     )
 
 
+# Distribution names of the dependencies that differ from their import name
+# and have no `__version__`.
+_DISTRIBUTION_NAMES = {"geopolars": "polars-geo"}
+
+
 # See the list of dependencies in pyproject.toml.
 def _get_dependency_list() -> list[str]:
     return [
@@ -135,6 +140,7 @@ def _get_dependency_list() -> list[str]:
         "deltalake",
         "fastexcel",
         "fsspec",
+        "geopolars",
         "gevent",
         "google.auth",
         "great_tables",
@@ -183,8 +189,9 @@ def _get_dependency_version(dep_name: str) -> str:
     if hasattr(module, "__version__"):
         module_version = module.__version__
     else:
-        try:
-            module_version = importlib.metadata.version(dep_name)  # pragma: no cover
+        try:  # pragma: no cover
+            distribution = _DISTRIBUTION_NAMES.get(dep_name, dep_name)
+            module_version = importlib.metadata.version(distribution)
         except Exception:
             return "<invalid install>"
 
