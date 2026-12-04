@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ethnum::I256;
 use polars_arrow::array::{
     Array, BinaryViewArray, FixedSizeBinaryArray, PrimitiveArray, StructArray,
@@ -143,8 +145,13 @@ pub fn page_iter_to_array(
         .collect_boxed(filter)?,
         (PhysicalType::Int64 | PhysicalType::Int96, Timestamp(time_unit, _)) => {
             let time_unit = *time_unit;
+            let exact = field
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.contains_key(crate::arrow::read::schema::MAP_KEY_EXACT));
             return timestamp(
                 &field.name,
+                exact,
                 pages,
                 physical_type,
                 logical_type,
@@ -689,9 +696,59 @@ pub fn int96_to_i64_s(value: [u32; 3]) -> i64 {
     day_seconds + seconds
 }
 
+/// Decodes INT96 to a unit coarser than nanoseconds. `exact` (a map key, whose distinct keys
+/// truncation could merge) rejects a value with a remainder in the unit; otherwise it truncates.
+/// The two modes are separate instantiations, so the truncating one has no extra work.
+#[expect(clippy::too_many_arguments)]
+fn int96_coarse<F: Copy + Fn([u32; 3]) -> i64>(
+    exact: bool,
+    field_name: &str,
+    pages: BasicDecompressor,
+    dtype: ArrowDataType,
+    filter: Option<Filter>,
+    nested: Option<Vec<InitNested>>,
+    time_unit: TimeUnit,
+    divisor: i64,
+    convert: F,
+) -> ParquetResult<(Option<NestedState>, Vec<Box<dyn Array>>, Bitmap)> {
+    if !exact {
+        return PageDecoder::new(
+            field_name,
+            pages,
+            dtype,
+            primitive::FloatDecoder::closure(convert),
+            nested,
+        )?
+        .collect_boxed(filter);
+    }
+    let lossy = AtomicBool::new(false);
+    let out = PageDecoder::new(
+        field_name,
+        pages,
+        dtype,
+        primitive::FloatDecoder::closure(|x: [u32; 3]| {
+            let ns = ((x[1] as i64) << 32) + x[0] as i64;
+            if ns % divisor != 0 {
+                lossy.store(true, Ordering::Relaxed);
+            }
+            convert(x)
+        }),
+        nested,
+    )?
+    .collect_boxed(filter)?;
+    if lossy.load(Ordering::Relaxed) {
+        return Err(ParquetError::not_supported(format!(
+            "INT96 map key column '{field_name}' has sub-{time_unit:?} precision that the \
+             requested unit cannot hold (the file's INT96 timestamps are in nanoseconds)"
+        )));
+    }
+    Ok(out)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn timestamp(
     field_name: &str,
+    exact: bool,
     pages: BasicDecompressor,
     physical_type: &PhysicalType,
     logical_type: &Option<PrimitiveLogicalType>,
@@ -712,30 +769,39 @@ fn timestamp(
                 nested,
             )?
             .collect_boxed(filter),
-            TimeUnit::Microsecond => PageDecoder::new(
+            TimeUnit::Microsecond => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_us(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
-            TimeUnit::Millisecond => PageDecoder::new(
+                time_unit,
+                1_000,
+                int96_to_i64_us,
+            ),
+            TimeUnit::Millisecond => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_ms(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
-            TimeUnit::Second => PageDecoder::new(
+                time_unit,
+                1_000_000,
+                int96_to_i64_ms,
+            ),
+            TimeUnit::Second => int96_coarse(
+                exact,
                 field_name,
                 pages,
                 dtype,
-                primitive::FloatDecoder::closure(|x: [u32; 3]| int96_to_i64_s(x)),
+                filter,
                 nested,
-            )?
-            .collect_boxed(filter),
+                time_unit,
+                1_000_000_000,
+                int96_to_i64_s,
+            ),
         };
     };
 
