@@ -264,6 +264,9 @@ seen = []
 # CPython 3.14 a hook that collects another scan while the warnings lock is held
 # waits for a second worker that warns too.
 def hook(message, category, filename, lineno, file=None, line=None):
+    # Two blocking threads in use at once, which depends on timing, also warns.
+    if "POLARS_MAX_BLOCKING_THREAD_COUNT" in str(message):
+        return
     seen.append(str(message))
     if len(seen) == 1:
         assert b.collect_schema() == {"b": pl.Int64}
