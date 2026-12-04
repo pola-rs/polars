@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -109,8 +110,33 @@ impl InitializedState {
     }
 }
 
+/// Chunks in flight per local file by default, `POLARS_LOCAL_CHUNK_PREFETCH_LIMIT` sets it: 512 MiB
+/// at the default chunk size. Deeper read-ahead was not faster on NVMe, EBS or EFS, and holds more
+/// memory.
+const LOCAL_PREFETCH_LIMIT: usize = 16;
+
+/// The scan's prefetch limit, `env_var` or 2 per pipeline, and the one per local file, at most the
+/// scan's: `POLARS_LOCAL_CHUNK_PREFETCH_LIMIT` or [`LOCAL_PREFETCH_LIMIT`].
+pub(crate) fn prefetch_limits(env_var: &str, num_pipelines: usize) -> (usize, usize) {
+    let parse = |var: &str| {
+        std::env::var(var).ok().map(|x| {
+            x.parse::<NonZeroUsize>()
+                .unwrap_or_else(|_| panic!("invalid value for {var}: {x}"))
+                .get()
+        })
+    };
+    let scan = parse(env_var)
+        .unwrap_or(num_pipelines.saturating_mul(2))
+        .max(1);
+    let local = parse("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT").unwrap_or(LOCAL_PREFETCH_LIMIT);
+    (scan, scan.min(local))
+}
+
 pub struct ChunkPrefetchSync {
+    /// Chunks in flight across the scan's files: the permits of `prefetch_semaphore`.
     pub(crate) prefetch_limit: usize,
+    /// Chunks in flight per local file (`DynByteSource::File`), at most `prefetch_limit`.
+    pub(crate) local_prefetch_limit: usize,
     pub(crate) prefetch_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
 
