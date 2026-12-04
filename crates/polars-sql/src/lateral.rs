@@ -169,6 +169,7 @@ impl<'a> Inner<'a> {
 /// table, that is the FROM items before it.
 struct OuterColumns<'a> {
     ctx: &'a SQLContext,
+    outer_schema: &'a Schema,
     block: &'a LateralBlock,
     unnest: Option<&'a SQLExpr>,
     nested: NestedScopes<'a>,
@@ -273,20 +274,33 @@ impl OuterColumns<'_> {
     fn reads_item_name(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> bool {
         for name in clause_names(order_by, selects) {
             let ident = SQLExpr::Identifier(Ident::new(name.as_str()));
-            if !self.reads_outer(&ident) {
+            if !self.outer_schema.contains(&name) || !self.reads_outer(&ident) {
                 continue;
             }
             for item in selects.iter().flat_map(|select| &select.projection) {
-                if let SelectItem::UnnamedExpr(expr) = item
-                    && matches!(
-                        strip_nested(expr),
-                        SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)
-                    )
-                    && self.reads_outer(strip_nested(expr))
-                {
+                // The outer column itself.
+                let same_column = match item {
+                    SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+                        SQLExpr::Identifier(item_ident) => item_ident.value == name,
+                        expr @ SQLExpr::CompoundIdentifier(parts) => {
+                            matches!(parts.as_slice(), [qualifier, column]
+                                if column.value == name
+                                    && !self.outer_schema.contains(&qualifier.value))
+                                && self.reads_outer(expr)
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if same_column {
                     continue;
                 }
-                if possible_names(item).contains(&name) {
+                let names = possible_names(item);
+                // A name the planner gives a column of the same name as another, `name:n`.
+                let renamed = name.rsplit_once(':').is_some_and(|(base, n)| {
+                    n.parse::<usize>().is_ok() && names.iter().any(|b| b == base)
+                });
+                if renamed || names.contains(&name) {
                     return true;
                 }
             }
@@ -406,19 +420,23 @@ impl VisitorMut for ItemFields<'_, '_> {
 }
 
 impl<'a> ReadDomain<'a> {
-    /// Replaces the outer columns the unnamed SELECT items of `select` read by fields.
+    /// Replaces the outer columns that the SELECT items, GROUP BY and HAVING of `select` read
+    /// outside their nested queries by fields.
     fn read_fields(&mut self, select: &mut Select) {
+        let mut fields = ItemFields {
+            domain: self,
+            depth: 0,
+        };
+        // GROUP BY and HAVING read the same as the SELECT items, so that they repeat them.
         for item in &mut select.projection {
-            if let SelectItem::UnnamedExpr(expr) = item {
-                let _ = dyn_visit::visit_mut(
-                    expr,
-                    &mut ItemFields {
-                        domain: self,
-                        depth: 0,
-                    },
-                );
+            if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+                let _ = dyn_visit::visit_mut(expr, &mut fields);
             }
         }
+        if let GroupByExpr::Expressions(keys, _) = &mut select.group_by {
+            let _ = dyn_visit::visit_mut(keys, &mut fields);
+        }
+        let _ = dyn_visit::visit_mut(&mut select.having, &mut fields);
     }
 
     fn new(
@@ -1299,11 +1317,16 @@ impl SQLContext {
             _ => false,
         };
 
+        // The domain and the left input must see the same rows.
+        let mut lf = lf.clone().cache();
+        let left_schema = self.get_frame_schema(&mut lf).ok()?;
+
         // The outer columns that each query block reads.
         let mut found_per_block = Vec::with_capacity(blocks.len());
         for (select, block) in selects.iter().zip(&blocks) {
             let mut outer = OuterColumns {
                 ctx: self,
+                outer_schema: &left_schema,
                 block,
                 unnest,
                 nested: NestedScopes::new(self, if is_set_operation { 0 } else { 1 }),
@@ -1324,9 +1347,6 @@ impl SQLContext {
             found_per_block.push(outer.found);
         }
 
-        // The domain and the left input must see the same rows.
-        let mut lf = lf.clone().cache();
-        let left_schema = self.get_frame_schema(&mut lf).ok()?;
         let prefix = format!("__POLARS_LATERAL_{}", unique_column_name());
         let domain_name = Ident::new(&prefix);
         let id = format_pl_smallstr!("{prefix}_ID");

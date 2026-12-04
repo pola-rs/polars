@@ -3328,6 +3328,47 @@ def test_lateral_nested_names() -> None:
     ) AS l
     """
     assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [(200,)]
+    # GROUP BY repeats an item that reads the outer row.
+    query = """
+    SELECT d.* FROM o CROSS JOIN LATERAL (
+        SELECT i.x + o.k, COUNT(*) AS n FROM i GROUP BY i.x + o.k
+    ) AS d ORDER BY 1, 2
+    """
+    group_frames = {
+        "o": pl.DataFrame({"k": [1, 2]}),
+        "i": pl.DataFrame({"x": [1, 1, 2]}),
+    }
+    assert pl.SQLContext(group_frames).execute(query, eager=True).rows() == [
+        (2, 2),
+        (3, 1),
+        (3, 2),
+        (4, 1),
+    ]
+    # ORDER BY an item name the outer row doesn't have.
+    group_frames["i"] = pl.DataFrame({"k": [1, 1, 2], "x": [5, 6, 7]})
+    query = """
+    SELECT l.* FROM o, LATERAL (
+        SELECT i.k, COUNT(*) FROM i WHERE i.x > o.k GROUP BY i.k ORDER BY len DESC LIMIT 1
+    ) AS l
+    """
+    assert pl.SQLContext(group_frames).execute(query, eager=True).rows() == [
+        (1, 2),
+        (1, 2),
+    ]
+    # A wildcard of a struct column may name any column.
+    query = """
+    SELECT l.* FROM o, LATERAL (
+        SELECT o.k AS z, t.price FROM (SELECT s.* FROM i ORDER BY price DESC LIMIT 1) AS t
+    ) AS l ORDER BY 1
+    """
+    struct_wildcard_frames = {
+        "o": pl.DataFrame({"k": [1, 2], "price": [100, 200]}),
+        "i": pl.DataFrame({"s": [{"price": 3}, {"price": 7}]}),
+    }
+    assert pl.SQLContext(struct_wildcard_frames).execute(query, eager=True).rows() == [
+        (1, 7),
+        (2, 7),
+    ]
     # HAVING of a set operation branch may read the name of an item.
     query = """
     SELECT l.val FROM (VALUES (2)) AS o(x), LATERAL (

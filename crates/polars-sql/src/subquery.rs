@@ -3614,6 +3614,8 @@ struct BlockScope {
     from_clauses: Vec<Select>,
     /// The aliases of the SELECT items of the query blocks.
     aliases: PlHashSet<PlSmallStr>,
+    /// Whether a SELECT item may have any name: a wildcard of a struct column.
+    any_name: bool,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
     has_ctes: bool,
@@ -3665,19 +3667,39 @@ impl BlockScope {
                 }
             })
             .collect();
+        let qualified_wildcards: Vec<Vec<Ident>> = selects
+            .iter()
+            .flat_map(|select| &select.projection)
+            .filter_map(|item| match item {
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    _,
+                ) => Some(
+                    name.0
+                        .iter()
+                        .filter_map(|part| part.as_ident().cloned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
         let from_clauses: Vec<Select> = selects
             .into_iter()
             .filter(|select| !select.from.is_empty())
             .map(from_only)
             .collect();
-        let names = Self::factors(&from_clauses)
+        let names: Vec<RelationName> = Self::factors(&from_clauses)
             .into_iter()
             .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
+        let any_name = qualified_wildcards
+            .iter()
+            .any(|parts| !names.iter().any(|relation| relation.named_by(parts, false)));
         Self {
             names,
             from_clauses,
             aliases,
+            any_name,
             has_ctes,
             columns: None,
         }
@@ -3761,7 +3783,7 @@ impl BlockScope {
     /// Whether the unqualified name `name` may read a column of the relations or a SELECT
     /// item.
     fn may_have_name(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        if self.aliases.contains(name) || self.columns(ctx).is_none() {
+        if self.any_name || self.aliases.contains(name) || self.columns(ctx).is_none() {
             return true;
         }
         let Some(Some(columns)) = &self.columns else {
