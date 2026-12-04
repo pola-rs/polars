@@ -601,7 +601,9 @@ class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101
     events: list[str]
 
     def _after_resolve(self) -> None:
-        self.events.append(f"warn:{threading.get_ident() == threading.main_thread().ident}")
+        self.events.append(
+            f"warn:{threading.get_ident() == threading.main_thread().ident}"
+        )
         warnings.warn("planning warning", UserWarning, stacklevel=2)
 
 

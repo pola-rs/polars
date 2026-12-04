@@ -34,7 +34,8 @@ class LazyFrameResolver(abc.ABC):
 
         Runs on the thread that plans: the caller's for `collect`, `collect_all` and
         sinks; for an asynchronous or background query a worker's. For
-        `collect_batches` it runs on the thread of the first poll. An exception stops the query before it has any effect.
+        `collect_batches` it runs on the thread of the first poll. An exception stops
+        the query before it has any effect.
         """
 
     @abc.abstractmethod

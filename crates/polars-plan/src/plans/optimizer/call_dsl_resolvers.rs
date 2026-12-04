@@ -114,7 +114,7 @@ pub fn defer_after_resolve<T>(plan: impl FnOnce() -> T) -> (T, Vec<Arc<DslResolv
 /// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
 /// query before it has any effect.
 pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
-    let mut notified = polars_utils::aliases::PlHashSet::default();
+    let mut notified = PlIndexSet::default();
     for resolver in resolvers {
         if notified.insert(Arc::as_ptr(resolver)) {
             resolver.after_resolve()?;
