@@ -17,6 +17,7 @@ use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::chunked_array::temporal::string::StringMethods;
 use polars_core::prelude::*;
 use polars_core::utils::{any_values_to_supertype, try_get_supertype};
+use polars_defs::expr::RoundMode;
 use polars_defs::time::duration::Duration;
 use polars_error::SqlLocationKind;
 use polars_lazy::prelude::*;
@@ -2736,6 +2737,20 @@ impl SQLExprVisitor<'_> {
         {
             return Ok(parsed);
         }
+
+        // `CAST(<float/decimal> AS <integer>)` rounds half away from zero, as in
+        // PostgreSQL, rather than truncating like `Expr.cast` does.
+        let expr = if polars_type.is_integer() {
+            match self.cast_or_expr_dtype(&expr) {
+                Some(dtype) if dtype.is_float() || dtype.is_decimal() => {
+                    expr.round(0, RoundMode::HalfAwayFromZero)
+                },
+                _ => expr,
+            }
+        } else {
+            expr
+        };
+
         Ok(if strict {
             expr.strict_cast(polars_type)
         } else {

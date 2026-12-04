@@ -202,3 +202,30 @@ fn iss_23134() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn iss_31356() -> PolarsResult<()> {
+    // https://github.com/pola-rs/polars/issues/31356
+    // SQL `CAST` of a float or decimal to an integer rounds half away from zero,
+    // as in PostgreSQL, rather than truncating like `Expr.cast` does.
+    let mut context = SQLContext::new();
+    let df = context
+        .execute(
+            r#"
+            SELECT CAST(CAST(0.7 AS DOUBLE PRECISION) AS INTEGER) AS a,
+                   CAST(CAST(-0.7 AS DOUBLE PRECISION) AS INTEGER) AS b,
+                   CAST(CAST(1.7 AS DECIMAL(5,1)) AS INTEGER) AS c,
+                   CAST(1.7 AS INTEGER) AS d,
+                   CAST(CAST(2.5 AS DOUBLE PRECISION) AS INTEGER) AS e,
+                   CAST(CAST(-2.5 AS DOUBLE PRECISION) AS INTEGER) AS f
+            "#,
+        )?
+        .collect()?;
+    assert_eq!(df.column("a")?.i32()?.get(0), Some(1));
+    assert_eq!(df.column("b")?.i32()?.get(0), Some(-1));
+    assert_eq!(df.column("c")?.i32()?.get(0), Some(2));
+    assert_eq!(df.column("d")?.i32()?.get(0), Some(2));
+    assert_eq!(df.column("e")?.i32()?.get(0), Some(3));
+    assert_eq!(df.column("f")?.i32()?.get(0), Some(-3));
+    Ok(())
+}
