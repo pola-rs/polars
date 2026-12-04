@@ -1629,7 +1629,7 @@ fn to_graph_rec<'a>(
 
             let unique_key_schema =
                 compute_output_schema(&left_input_schema, &unique_left_on, ctx.expr_arena)?;
-            // An anti join built from its left side keeps the left rows with null keys.
+            // The size estimates of an anti join hash its left keys with nulls as valid keys.
             let nulls_in_key = args.nulls_equal || args.how.is_anti();
             let key_encoder = KeyEncoder::new(unique_key_schema, nulls_in_key, key_ranges);
             if config::verbose()

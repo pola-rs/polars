@@ -478,6 +478,23 @@ def test_scan_csv_missing_columns_insert() -> None:
     assert_frame_equal(result, expected)
 
 
+def test_scan_csv_new_columns_missing_columns_insert() -> None:
+    # added columns are String, unless another file has them
+    options: dict[str, Any] = {
+        "separator": "|",
+        "new_columns": ["a", "b", "c", "d"],
+        "missing_columns": "insert",
+    }
+    assert_frame_equal(
+        pl.scan_csv(b"a|b\n1|2|x|7\n3|4", **options).collect(),
+        pl.DataFrame({"a": [1, 3], "b": [2, 4], "c": ["x", None], "d": ["7", None]}),
+    )
+    assert_frame_equal(
+        pl.scan_csv([b"a|b\n1|2", b"a|b|c|d\n5|6|7|8"], **options).collect(),
+        pl.DataFrame({"a": [1, 5], "b": [2, 6], "c": [None, 7], "d": [None, 8]}),
+    )
+
+
 @pytest.mark.parametrize("streaming", [True, False])
 def test_file_list_schema_supertype(tmp_path: Path, streaming: bool) -> None:
     tmp_path.mkdir(exist_ok=True)
