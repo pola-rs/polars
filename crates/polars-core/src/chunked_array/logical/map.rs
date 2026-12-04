@@ -466,7 +466,14 @@ impl MapChunked {
             // `Series::cast_with_options` only short-circuits an identity cast for
             // primitives, so a nested key or value would be rebuilt for nothing.
             let key = if cast_key {
-                key.cast_with_options(to_key, options)?
+                let cast = key.cast_with_options(to_key, options)?;
+                // A field of a struct key that overflowed (`Date` to `Datetime`) became
+                // null, which merges no keys when there is just one.
+                polars_ensure!(
+                    !widened || nested_null_count(&cast) == nested_null_count(key),
+                    ComputeError: "widening the Map keys to `{to_key}` overflowed"
+                );
+                cast
             } else {
                 key.clone()
             };
@@ -869,6 +876,20 @@ fn map_av(av: AnyValue<'_>) -> AnyValue<'_> {
 ///
 /// Entries that no live row owns are unconstrained, so only the offset window of each run
 /// of valid rows is checked. Callers must validate the dtype and child payloads separately.
+/// The nulls of `s` and of the fields of a struct `s`, to any depth.
+fn nested_null_count(s: &Series) -> usize {
+    match s.struct_() {
+        Ok(ca) => {
+            ca.fields_as_series()
+                .iter()
+                .map(nested_null_count)
+                .sum::<usize>()
+                + s.null_count()
+        },
+        Err(_) => s.null_count(),
+    }
+}
+
 pub(crate) fn ensure_live_entries_non_null(storage: &ListChunked) -> PolarsResult<()> {
     for arr in storage.downcast_iter() {
         let entries = arr.values();
@@ -1994,13 +2015,18 @@ mod test {
             key_dtype(DataType::Datetime(TimeUnit::Microseconds, None)),
             DataType::Int64,
         );
-        // Overflowing days make both keys the same null field. A strict cast of them panics
+        // Overflowing days make both keys the same null field, caught as the overflow. A strict cast of them panics
         // while formatting the failed dates, which is not what this test is about.
         let err = map_of(&[110_000_000, 110_000_001])
             .cast_with_options(&to, CastOptions::NonStrict)
             .err()
             .unwrap();
-        assert!(err.to_string().contains("merged distinct keys"), "{err}");
+        assert!(err.to_string().contains("overflowed"), "{err}");
+
+        // A single overflowing key merges nothing, but its field must not become null.
+        let one_entry = map_of(&[110_000_000, 1]).cast_with_options(&to, CastOptions::NonStrict);
+        let err = one_entry.err().unwrap();
+        assert!(err.to_string().contains("overflowed"), "{err}");
 
         for options in [CastOptions::Strict, CastOptions::NonStrict] {
             let out = map_of(&[1, 2]).cast_with_options(&to, options).unwrap();
