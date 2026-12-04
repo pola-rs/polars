@@ -16,7 +16,7 @@ use polars_io::predicates::{
     ColumnIoExpr, DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate,
 };
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
-use polars_plan::dsl::deletion::DeletionFilesList;
+use polars_plan::dsl::deletion::{DeletionFilesList, IcebergDeletionFiles};
 use polars_plan::dsl::{
     Operator, PredicateFileSkip, ScanSources, TableStatistics, UnifiedScanArgs,
 };
@@ -757,7 +757,7 @@ where
             let mut out = None;
 
             for (out_idx, source_idx) in selected_path_indices.clone().enumerate() {
-                if let Some(v) = deletions.get(&source_idx) {
+                if let Some(v) = deletions.by_source.get(&source_idx) {
                     out.get_or_insert_with(|| {
                         PlIndexMap::with_capacity(
                             selected_path_indices.size_hint().0.saturating_sub(out_idx),
@@ -767,7 +767,13 @@ where
                 }
             }
 
-            out.map(|x| DeletionFilesList::Iceberg(Arc::new(x)))
+            // Group indices stay valid: the groups are kept as they are.
+            out.map(|by_source| {
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source,
+                    equality_groups: deletions.equality_groups.clone(),
+                }))
+            })
         },
         DeletionFilesList::Delta(deletions) => {
             let out: PlIndexMap<_, _> = selected_path_indices

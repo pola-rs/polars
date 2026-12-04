@@ -440,6 +440,7 @@ impl FileReader for ParquetFileReader {
             disable_morsel_split: true,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx: _,
@@ -473,6 +474,7 @@ impl FileReader for ParquetFileReader {
             disable_morsel_split,
             maintain_order,
             last_morsel_pipelines,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx,

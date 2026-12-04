@@ -183,6 +183,20 @@ def _scan_pyarrow_dataset_impl(
         limit=n_rows,
     )
 
+    from polars.io.iceberg._planning import applies_equality_deletes
+
+    # PyIceberg's reader cannot apply equality deletes, and skips those its filter
+    # prunes by statistics.
+    filtered = (
+        scan.filter(iceberg_table_filter) if iceberg_table_filter is not None else scan
+    )
+    if applies_equality_deletes(filtered):
+        msg = (
+            "iceberg: the table has equality deletes, which the PyIceberg reader "
+            "cannot apply. Polars' native reader applies them."
+        )
+        raise NotImplementedError(msg)
+
     if with_columns is not None:
         if not with_columns:
             assert iceberg_table_filter is None

@@ -605,7 +605,10 @@ fn is_non_nan_literal(node: Node, expr_arena: &Arena<AExpr>) -> bool {
 ///   comparisons never match it, so only `>` and `>=` differ in result.
 ///   `op` is `None` for the bounds of `is_between`, whose other half is always
 ///   `<`/`<=`, which gives false for NaN in both engines;
-/// * both are datetimes of different zones, which Polars rejects.
+/// * both are datetimes of different zones, which Polars rejects;
+/// * either is nested (list, array, struct): PyArrow has no comparison kernel for it;
+/// * either is an Enum or Categorical and the comparison is an ordering: Polars orders by
+///   the category order, PyArrow by the strings. Equality is the same in both.
 fn comparison_is_exact(
     left: Node,
     right: Node,
@@ -618,6 +621,13 @@ fn comparison_is_exact(
         expr_dtype(right, expr_arena, schema),
     ) {
         (Some(l), Some(r)) => {
+            if l.is_nested() || r.is_nested() {
+                return false;
+            }
+            let ordered = !matches!(op, Some(Operator::Eq | Operator::NotEq));
+            if ordered && (l.is_enum() || l.is_categorical() || r.is_enum() || r.is_categorical()) {
+                return false;
+            }
             // PyArrow has no Float16 comparison kernels.
             if matches!(l, DataType::Float16) || matches!(r, DataType::Float16) {
                 return false;
