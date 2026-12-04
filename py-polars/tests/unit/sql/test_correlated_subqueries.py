@@ -2900,6 +2900,18 @@ def test_nested_subquery_reading_outermost_query() -> None:
             """,
             [(2, None), (3, None)],
         ),
+        (
+            "SELECT a, (SELECT b.v FROM (SELECT a * 10 AS v) AS b) AS r FROM t AS o",
+            [(1, 10), (2, 20), (3, 30), (4, 40)],
+        ),
+        (
+            """
+            SELECT a, (
+                SELECT MIN(s.y) FROM (SELECT x AS y FROM u WHERE k = a) AS s
+            ) AS r FROM t AS o
+            """,
+            [(1, 5), (2, 7), (3, 8), (4, None)],
+        ),
     ],
 )
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])

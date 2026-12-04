@@ -3274,16 +3274,21 @@ pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
     }
 }
 
-// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
-// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
-fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
-    let count = |e: &SQLExpr| match strip_nested(e) {
+/// The value of a literal row count, or `None` for another expression.
+pub(crate) fn literal_count(e: &SQLExpr) -> Option<u64> {
+    match strip_nested(e) {
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Number(n, _),
             ..
         }) => n.parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()),
         _ => None,
-    };
+    }
+}
+
+// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
+// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
+pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
+    let count = literal_count;
     let range = match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => return Some(None),
         (
