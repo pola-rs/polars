@@ -206,41 +206,6 @@ impl Visitor for OuterColumns<'_, '_> {
     }
 }
 
-/// Names the SELECT items that are one of `columns` after themselves, so that they keep their
-/// name when [`ReadDomain`] replaces them.
-struct NameItems<'a> {
-    columns: &'a [(SQLExpr, SQLExpr)],
-}
-
-impl VisitorMut for NameItems<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
-            for item in &mut select.projection {
-                let SelectItem::UnnamedExpr(expr) = item else {
-                    continue;
-                };
-                let name = match &*expr {
-                    SQLExpr::Identifier(ident) => ident.clone(),
-                    SQLExpr::CompoundIdentifier(parts) => match parts.last() {
-                        Some(name) => name.clone(),
-                        None => continue,
-                    },
-                    _ => continue,
-                };
-                if self.columns.iter().any(|(outer, _)| outer == &*expr) {
-                    *item = SelectItem::ExprWithAlias {
-                        alias: name,
-                        expr: expr.clone(),
-                    };
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }
-}
-
 /// Replaces the outer columns of the derived table by the columns of the domain table, as
 /// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
@@ -253,6 +218,27 @@ impl VisitorMut for ReadDomain<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.nested.enter(query);
+        // A SELECT item of a nested query that is replaced keeps its name, unless another
+        // item has that name.
+        if self.nested.is_nested() {
+            for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
+                let names: Vec<Option<Ident>> = select.projection.iter().map(item_name).collect();
+                for (i, item) in select.projection.iter_mut().enumerate() {
+                    let (SelectItem::UnnamedExpr(expr), Some(name)) = (&*item, &names[i]) else {
+                        continue;
+                    };
+                    if names.iter().filter(|n| n.as_ref() == Some(name)).count() > 1 {
+                        continue;
+                    }
+                    if let Some(column) = self.replacement(expr) {
+                        *item = SelectItem::ExprWithAlias {
+                            expr: column,
+                            alias: name.clone(),
+                        };
+                    }
+                }
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -262,19 +248,34 @@ impl VisitorMut for ReadDomain<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr) else {
-            return ControlFlow::Continue(());
-        };
+        if let Some(column) = self.replacement(expr) {
+            *expr = column;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl ReadDomain<'_> {
+    /// The domain column that replaces `expr` here, if it reads an outer column.
+    fn replacement(&mut self, expr: &SQLExpr) -> Option<SQLExpr> {
+        let (_, column) = self.columns.iter().find(|(outer, _)| outer == expr)?;
         let outer = match expr {
             _ if !self.nested.is_nested() => true,
             SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
             SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
             _ => false,
         };
-        if outer {
-            *expr = column.clone();
-        }
-        ControlFlow::Continue(())
+        outer.then(|| column.clone())
+    }
+}
+
+/// The name of a SELECT item that is a column or has an alias.
+fn item_name(item: &SelectItem) -> Option<Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.clone()),
+        SelectItem::UnnamedExpr(SQLExpr::Identifier(ident)) => Some(ident.clone()),
+        SelectItem::UnnamedExpr(SQLExpr::CompoundIdentifier(parts)) => parts.last().cloned(),
+        _ => None,
     }
 }
 
@@ -1142,9 +1143,6 @@ impl SQLContext {
         let mut query = subquery.clone();
         query.limit_clause = None;
         query.fetch = None;
-        for columns in &columns_per_block {
-            let _ = dyn_visit::visit_mut(&mut query, &mut NameItems { columns });
-        }
         if is_set_operation {
             let selects = query_blocks_mut(&mut query.body)?;
             for (select, columns) in selects.into_iter().zip(&columns_per_block) {

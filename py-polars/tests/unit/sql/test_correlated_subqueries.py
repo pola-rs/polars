@@ -3162,3 +3162,31 @@ def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
     assert_sql_matches(
         frames, query=query, compare_with="duckdb", check_row_order=False
     )
+
+
+def test_lateral_nested_names() -> None:
+    # A wildcard over joined relations with a column of the same name selects it
+    # renamed, which the outer row also has.
+    frames = {
+        "o": pl.DataFrame({"x": [1], "k:u": [99]}),
+        "t": pl.DataFrame({"k": [1]}),
+        "u": pl.DataFrame({"k": [7]}),
+    }
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:u" AS v FROM (SELECT * FROM t CROSS JOIN u WHERE t.k = o.x) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # An outer column read by a nested query keeps its name.
+    assert_sql_matches(
+        {"o": pl.DataFrame({"x": [1, 2]})},
+        query="SELECT l.v FROM o, LATERAL (SELECT (SELECT x) AS v) AS l ORDER BY 1",
+        compare_with="duckdb",
+    )
+    # Outer columns of the same name, named by the alias.
+    assert_sql_matches(
+        {"t": pl.DataFrame({"k": [1]}), "u": pl.DataFrame({"k": [7]})},
+        query="SELECT l.a, l.b FROM t CROSS JOIN u CROSS JOIN LATERAL (SELECT t.k, u.k) AS l(a, b)",
+        compare_with="duckdb",
+    )

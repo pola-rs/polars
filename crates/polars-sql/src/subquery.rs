@@ -3775,6 +3775,32 @@ pub(crate) fn derived_column_names(
     for tbl in &select.from {
         table_factors(tbl, &mut factors);
     }
+    // The columns of the FROM items, if a wildcard selects them. Joined relations with a
+    // column of the same name have it renamed.
+    let factor_names: Vec<Vec<PlSmallStr>> = if select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    }) {
+        let factor_names = factors
+            .iter()
+            .map(|factor| factor_column_names(ctx, factor))
+            .collect::<Option<Vec<_>>>()?;
+        let count = factor_names.iter().map(Vec::len).sum::<usize>();
+        if factor_names
+            .iter()
+            .flatten()
+            .collect::<PlHashSet<_>>()
+            .len()
+            != count
+        {
+            return None;
+        }
+        factor_names
+    } else {
+        Vec::new()
+    };
     let mut names = Vec::new();
     for item in &select.projection {
         match item {
@@ -3786,9 +3812,7 @@ pub(crate) fn derived_column_names(
                 names.push(parts.last()?.value.as_str().into())
             },
             SelectItem::Wildcard(options) if *options == WildcardAdditionalOptions::default() => {
-                for factor in &factors {
-                    names.extend(factor_column_names(ctx, factor)?);
-                }
+                names.extend(factor_names.iter().flatten().cloned());
             },
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
@@ -3799,14 +3823,14 @@ pub(crate) fn derived_column_names(
                     .iter()
                     .filter_map(|p| p.as_ident().cloned())
                     .collect();
-                let factor = factors.iter().find(|factor| {
+                let index = factors.iter().position(|factor| {
                     relation_name(factor).is_some_and(|relation| {
                         relation
                             .spelled(factor, ctx.catalog_spellings())
                             .named_by(&parts, false)
                     })
                 })?;
-                names.extend(factor_column_names(ctx, factor)?);
+                names.extend(factor_names[index].iter().cloned());
             },
             _ => return None,
         }
