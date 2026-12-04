@@ -447,6 +447,9 @@ pub trait NumericNative: TotalOrd
     + IsFloat
     + HasPrimitiveArithmeticKernel<TrueDivT = <Self::TrueDivPolarsType as PolarsNumericType>::Native>
     + FloatSum<f64>
+    + FloatSum<f32>
+    + polars_compute::sum::WrappingSum
+    + polars_compute::min_max::MinMaxSliceKernel
     + AsPrimitive<f64>
     + MinMax
     + IsNull

@@ -1,10 +1,11 @@
 use polars_arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8Array, Utf8ViewArray,
 };
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::{NativeType, Offset};
 use polars_utils::min_max::MinMax;
 
-use super::MinMaxKernel;
+use super::{MinMaxKernel, MinMaxSliceKernel};
 
 fn min_max_ignore_nan<T: NativeType>((cur_min, cur_max): (T, T), (min, max): (T, T)) -> (T, T) {
     (
@@ -103,6 +104,35 @@ impl<T: NativeType + MinMax + super::NotSimdPrimitive> MinMaxKernel for [T] {
             .copied()
             .map(|v| (v, v))
             .reduce(min_max_propagate_nan)
+    }
+}
+
+fn reduce_masked<T: NativeType>(
+    vals: &[T],
+    mask: Option<BitMask<'_>>,
+    f: impl Fn(T, T) -> T,
+) -> Option<T> {
+    match mask {
+        None => vals.iter().copied().reduce(f),
+        Some(mask) => {
+            assert_eq!(vals.len(), mask.len());
+            vals.iter()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| mask.get(*i))
+                .map(|(_, v)| v)
+                .reduce(f)
+        },
+    }
+}
+
+impl<T: NativeType + MinMax + super::NotSimdPrimitive> MinMaxSliceKernel for T {
+    fn min_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
+        reduce_masked(vals, mask, MinMax::min_ignore_nan)
+    }
+
+    fn max_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
+        reduce_masked(vals, mask, MinMax::max_ignore_nan)
     }
 }
 

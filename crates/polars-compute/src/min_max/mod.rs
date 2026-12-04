@@ -1,3 +1,4 @@
+use polars_arrow::bitmap::bitmask::BitMask;
 #[cfg(feature = "simd")]
 use polars_utils::float16::pf16;
 use polars_utils::min_max::MinMax;
@@ -27,6 +28,16 @@ pub trait MinMaxKernel {
             self.max_propagate_nan_kernel()?,
         ))
     }
+}
+
+/// Min/max kernel over a borrowed slice of values with an optional validity mask of the same
+/// length, ignoring NaN. Returns `None` if there is no valid value.
+///
+/// Unlike [`MinMaxKernel`] on arrays, this needs no `PrimitiveArray` (so no `Arc` clones) and
+/// works on any sub-range of an array's values and validity.
+pub trait MinMaxSliceKernel: Sized {
+    fn min_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self>;
+    fn max_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self>;
 }
 
 // Trait to enable the scalar blanket implementation.
