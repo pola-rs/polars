@@ -123,8 +123,9 @@ pub trait DslResolverTrait {
     /// optimizer may remove its node before it runs: it can be called more than once per query.
     ///
     /// Runs on the thread that plans: the caller's for the synchronous entry points
-    /// (`collect`, `collect_all`, sinks, the start of `collect_batches`). The asynchronous
-    /// ones and background queries plan on a worker thread of their own, where it runs too.
+    /// (`collect`, `collect_all`, sinks). The asynchronous ones and background queries plan on
+    /// a worker thread of their own, where it runs too. `collect_batches` plans on a worker,
+    /// but runs it on the thread of the first poll, before executing.
     fn after_resolve(&self) -> PolarsResult<()> {
         Ok(())
     }
