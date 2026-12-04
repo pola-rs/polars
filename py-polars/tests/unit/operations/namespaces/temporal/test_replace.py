@@ -382,6 +382,58 @@ def test_replace_multi_chunk_with_nulls_28432() -> None:
     assert_series_equal(result_date, expected_date)
 
 
+def test_replace_broadcast_literal_date_31361() -> None:
+    # `dt.replace` of a literal date by a column of years must broadcast the
+    # date to the length of the replacement arguments (gh-31361).
+    lf = pl.LazyFrame({"y": range(2001, 2101)})
+    q = lf.select(pl.lit(date(2000, 1, 1)).dt.replace(year=pl.col("y")))
+    expected = pl.DataFrame({"literal": [date(y, 1, 1) for y in range(2001, 2101)]})
+    assert_frame_equal(q.collect(engine="in-memory"), expected)
+    assert_frame_equal(q.collect(engine="streaming"), expected)
+
+    # Same for the month / day components.
+    lf = pl.LazyFrame({"m": range(1, 13)})
+    q = lf.select(pl.lit(date(2000, 1, 1)).dt.replace(month=pl.col("m")))
+    expected = pl.DataFrame({"literal": [date(2000, m, 1) for m in range(1, 13)]})
+    assert_frame_equal(q.collect(engine="in-memory"), expected)
+    assert_frame_equal(q.collect(engine="streaming"), expected)
+
+
+def test_replace_broadcast_literal_datetime_31361() -> None:
+    lf = pl.LazyFrame({"y": range(2001, 2101)})
+    q = lf.select(pl.lit(datetime(2000, 1, 1)).dt.replace(year=pl.col("y")))
+    expected = pl.DataFrame(
+        {"literal": [datetime(y, 1, 1) for y in range(2001, 2101)]}
+    )
+    assert_frame_equal(q.collect(engine="in-memory"), expected)
+    assert_frame_equal(q.collect(engine="streaming"), expected)
+
+
+def test_replace_broadcast_null_literal_31361() -> None:
+    # A null literal broadcasts to all-null (gh-31361).
+    lf = pl.LazyFrame({"y": [2001, 2002]})
+    q = lf.select(pl.lit(None, pl.Date).dt.replace(year=pl.col("y")))
+    expected = pl.DataFrame({"literal": [None, None]}, schema={"literal": pl.Date})
+    assert_frame_equal(q.collect(engine="in-memory"), expected)
+    assert_frame_equal(q.collect(engine="streaming"), expected)
+
+
+def test_replace_broadcast_literal_group_by_31361() -> None:
+    # Each group gets its own year (gh-31361).
+    lf = pl.LazyFrame({"k": [1, 2, 3], "y": [2001, 2002, 2003]})
+    q = lf.group_by("k").agg(
+        pl.lit(date(2000, 1, 1)).dt.replace(year=pl.col("y").first())
+    )
+    expected = pl.DataFrame(
+        {
+            "k": [1, 2, 3],
+            "literal": [date(2001, 1, 1), date(2002, 1, 1), date(2003, 1, 1)],
+        }
+    )
+    assert_frame_equal(q.collect(engine="in-memory").sort("k"), expected)
+    assert_frame_equal(q.collect(engine="streaming").sort("k"), expected)
+
+
 def test_replace_broadcast_self() -> None:
     df = pl.DataFrame(
         {

@@ -1,6 +1,44 @@
+use polars_arrow::bitmap::Bitmap;
 use polars_core::prelude::*;
 
 use crate::prelude::*;
+
+/// Determine the output length of `dt.replace` (the first argument length that
+/// is not 1) and validate that every argument is either that length or 1.
+fn resolve_replace_len(lengths: &[(&str, usize)]) -> PolarsResult<usize> {
+    let n = lengths
+        .iter()
+        .map(|(_, length)| *length)
+        .find(|length| *length != 1)
+        .unwrap_or(1);
+
+    for (i, (name, length)) in lengths.iter().enumerate() {
+        let length = *length;
+        polars_ensure!(
+            length == n || length == 1,
+            length_mismatch = "dt.replace",
+            length,
+            n,
+            argument = *name,
+            argument_idx = i
+        );
+    }
+
+    Ok(n)
+}
+
+/// Broadcast a validity bitmap of length `len` to length `n`. `len` is either
+/// `n` or 1; a length-1 bitmap with a null bit means the single value is null,
+/// so the whole output is null.
+fn broadcast_validity(validity: Option<Bitmap>, len: usize, n: usize) -> Option<Bitmap> {
+    let validity = validity?;
+    if len == n {
+        Some(validity)
+    } else {
+        debug_assert_eq!(len, 1);
+        Some(Bitmap::new_zeroed(n))
+    }
+}
 
 /// Resolve a single `dt.replace` component (e.g. year, month, ...):
 /// 1. No value was supplied (None)       --> Use existing component from the original array.
@@ -19,7 +57,9 @@ where
         if let Some(value) = component.get(0) {
             Ok(ChunkedArray::<T>::full(PlSmallStr::EMPTY, value, n))
         } else {
-            Ok(existing())
+            // The component was not supplied: keep the existing values, broadcast
+            // to the output length when the date itself is a single value.
+            Ok(existing().broadcast_to(n)?.into_owned())
         }
     } else {
         component.zip_with(&component.is_not_null(), &existing())
@@ -40,22 +80,7 @@ pub fn replace_datetime(
     nanosecond: &Int32Chunked,
     ambiguous: &StringChunked,
 ) -> PolarsResult<DatetimeChunked> {
-    let n = [
-        ca.len(),
-        year.len(),
-        month.len(),
-        day.len(),
-        hour.len(),
-        minute.len(),
-        second.len(),
-        nanosecond.len(),
-        ambiguous.len(),
-    ]
-    .into_iter()
-    .find(|l| *l != 1)
-    .unwrap_or(1);
-
-    for (i, (name, length)) in [
+    let n = resolve_replace_len(&[
         ("self", ca.len()),
         ("year", year.len()),
         ("month", month.len()),
@@ -65,19 +90,7 @@ pub fn replace_datetime(
         ("second", second.len()),
         ("nanosecond", nanosecond.len()),
         ("ambiguous", ambiguous.len()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        polars_ensure!(
-            length == n || length == 1,
-            length_mismatch = "dt.replace",
-            length,
-            n,
-            argument = name,
-            argument_idx = i
-        );
-    }
+    ])?;
 
     let year = &resolve_component(year, || ca.year(), n)?;
     let month = &resolve_component(month, || ca.month(), n)?;
@@ -104,8 +117,11 @@ pub fn replace_datetime(
     // Ensure nulls are propagated. A component can only end up null when `ca` is null at that
     // position, so `out`'s nulls are always a subset of `ca`'s.
     if ca.has_nulls() {
-        out.physical_mut()
-            .set_validity(ca.physical().rechunk_validity());
+        out.physical_mut().set_validity(broadcast_validity(
+            ca.physical().rechunk_validity(),
+            ca.len(),
+            n,
+        ));
     }
 
     Ok(out)
@@ -119,7 +135,12 @@ pub fn replace_date(
     month: &Int8Chunked,
     day: &Int8Chunked,
 ) -> PolarsResult<DateChunked> {
-    let n = ca.len();
+    let n = resolve_replace_len(&[
+        ("self", ca.len()),
+        ("year", year.len()),
+        ("month", month.len()),
+        ("day", day.len()),
+    ])?;
 
     let year = &resolve_component(year, || ca.year(), n)?;
     let month = &resolve_component(month, || ca.month(), n)?;
@@ -129,8 +150,11 @@ pub fn replace_date(
     // Ensure nulls are propagated. A component can only end up null when `ca` is null at that
     // position, so `out`'s nulls are always a subset of `ca`'s.
     if ca.has_nulls() {
-        out.physical_mut()
-            .set_validity(ca.physical().rechunk_validity());
+        out.physical_mut().set_validity(broadcast_validity(
+            ca.physical().rechunk_validity(),
+            ca.len(),
+            n,
+        ));
     }
 
     Ok(out)
