@@ -378,6 +378,8 @@ impl ProjectionBuilder {
             projected_schema,
             projected_iceberg_schema,
             table_has_name_mapping,
+            force_name_mapping,
+            strict_ids,
             default_values,
             field_selections,
         } = self
@@ -446,6 +448,8 @@ impl ProjectionBuilder {
                 projected_schema: Arc::new(schema),
                 projected_iceberg_schema: Arc::new(iceberg_schema),
                 table_has_name_mapping: *table_has_name_mapping,
+                force_name_mapping: *force_name_mapping,
+                strict_ids: *strict_ids,
                 default_values: default_values.clone(),
                 field_selections,
             },
