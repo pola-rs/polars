@@ -1132,6 +1132,13 @@ fn to_graph_rec<'a>(
         } => {
             let hive_parts = hive_parts.clone();
 
+            let predicate_is_fallible = predicate.as_ref().is_some_and(|pred| {
+                !polars_plan::plans::is_infallible_predicate_rec(
+                    pred.node(),
+                    ctx.expr_arena,
+                    output_schema,
+                )
+            });
             let predicate = predicate
                 .as_ref()
                 .map(|pred| {
@@ -1192,6 +1199,7 @@ fn to_graph_rec<'a>(
 
                     Ok(Some(multi_scan::components::predicate::Predicate {
                         scan_io_predicate,
+                        fallible: predicate_is_fallible,
                         #[cfg(feature = "python")]
                         py_filter_exprs,
                     }))

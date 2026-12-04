@@ -12654,3 +12654,125 @@ def test_dml_iceberg_equality_deletes_concurrent_delete(
 
     tbl = tbl.catalog.load_table(tbl.name())
     assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
+    tbl.append(pa.table({"k": [4, 5], "v": ["d", "e"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, None, 5), [1])
+    # The key is renamed, and a new column takes its old name.
+    with tbl.update_schema() as update:
+        update.rename_column("k", "key")
+    with tbl.update_schema() as update:
+        update.add_column("k", StringType())
+    tbl.append(pa.table({"key": [2, 6], "v": ["b2", "f"], "k": ["x", "y"]}))
+
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.select("key", "v").collect().rows()) == [
+        (1, "a"),
+        (2, "b2"),
+        (3, "c"),
+        (4, "d"),
+        (6, "f"),
+    ]
+    # A slice in the scan makes every file use two passes.
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q,
+        lambda q: q.select("v", "k"),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("key") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_null()).select("v"),
+    ]
+    for query in queries:
+        assert_frame_equal(
+            query(q).collect(),
+            query(q.head(10**9)).collect(),
+            check_row_order=False,
+        )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_struct_field_selection(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(
+                2,
+                "s",
+                StructType(
+                    NestedField(3, "x", LongType()), NestedField(4, "y", StringType())
+                ),
+            ),
+        ),
+    )
+    tbl.append(
+        pa.table({"k": [1, 2, 3], "s": [{"x": x, "y": str(x)} for x in [10, 20, 30]]})
+    )
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Only `x` of `s` is read, plus the key for the probe.
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.select(pl.col("s").struct.field("x"))
+
+    expect = pl.DataFrame({"x": [10, 30]})
+    assert_frame_equal(query(pl.scan_iceberg(tbl)).collect(), expect)
+    assert_frame_equal(query(pl.scan_iceberg(tbl).head(10**9)).collect(), expect)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_filter_in_reader(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    # Deleted rows hold a `v` that does not cast to an integer, and the greatest keys.
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["1", "bad", "3"]}))
+    tbl.append(pa.table({"k": [4, 5, 6], "v": ["4", "bad", "bad"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, 5, 6), [1])
+
+    q = pl.scan_iceberg(tbl)
+    live = pl.LazyFrame({"k": [1, 3, 4], "v": ["1", "3", "4"]})
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q.filter(pl.col("k") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_in([2, 3])).select(pl.len()),
+        lambda q: q.filter((pl.col("v").cast(pl.Int64) > 3) | (pl.col("k") == 1)),
+        lambda q: q.sort("k", descending=True).head(2),
+        lambda q: q.filter(pl.col("k") >= 4).head(1),
+    ]
+    for query in queries:
+        expect = query(live).collect()
+        assert_frame_equal(query(q).collect(), expect, check_row_order=False)
+        assert_frame_equal(
+            query(q.head(10**9)).collect(), expect, check_row_order=False
+        )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_join_runtime_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    # The scans here are far smaller than the probe sides worth filtering by default.
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    tbl = _equality_table(tmp_path)
+    for i in range(2):
+        ks = range(100 * i, 100 * i + 100)
+        tbl.append(pa.table({"k": pa.array(ks, pa.int64()), "v": [str(k) for k in ks]}))
+    tbl = _add_equality_deletes(tbl, _keys(150, 160), [1])
+
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.join(small_build_side(150, 160, 170, key="k"), on="k")
+
+    q = pl.scan_iceberg(tbl)
+    assert 'col("k").dynamic_predicate()' in query(q).explain(engine="streaming")
+
+    expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
+    assert_frame_equal(query(q).collect(engine="streaming"), expect)
+    assert_frame_equal(query(q.head(10**9)).collect(), expect)

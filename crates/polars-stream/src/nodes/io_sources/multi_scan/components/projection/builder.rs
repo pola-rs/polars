@@ -12,6 +12,7 @@ use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnMapping, FieldSelection, MissingColumnsPolicy, ScanFieldSelection,
 };
+use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
@@ -355,6 +356,93 @@ impl ProjectionBuilder {
                 e.wrap_msg(|msg| format!("failed to resolve Iceberg column mapping: {msg}"))
             })?,
         })
+    }
+
+    /// Also projects the `keys` that `self` does not, under names not in `used_names`. Returns the
+    /// builder, the name of each key column, and the added columns, or why they cannot be added.
+    pub fn with_key_columns(
+        &self,
+        keys: &IcebergSchema,
+        used_names: &PlHashSet<PlSmallStr>,
+    ) -> Result<(Self, Vec<PlSmallStr>, SchemaRef), &'static str> {
+        let Self::Iceberg {
+            projected_schema,
+            projected_iceberg_schema,
+            table_has_name_mapping,
+            default_values,
+            field_selections,
+        } = self
+        else {
+            return Err("no iceberg column mapping");
+        };
+
+        let mut schema = projected_schema.as_ref().clone();
+        let mut iceberg_schema = projected_iceberg_schema.as_ref().clone();
+        let mut hidden = Schema::default();
+        let mut key_names = Vec::with_capacity(keys.len());
+
+        for (id, key) in keys.iter() {
+            if let Some(column) = projected_iceberg_schema.get(id) {
+                if column.type_ != key.type_ {
+                    return Err("key projected with another type");
+                }
+                if column.mapped_names != key.mapped_names {
+                    return Err("key projected with other mapped names");
+                }
+                key_names.push(column.name.clone());
+                continue;
+            }
+
+            let mut name = format_pl_smallstr!("__polars_equality_key_{id}");
+            while used_names.contains(&name) || schema.contains(&name) {
+                name = format_pl_smallstr!("{name}_");
+            }
+            let dtype = key.type_.to_polars_dtype();
+            schema.insert(name.clone(), dtype.clone());
+            hidden.insert(name.clone(), dtype);
+            iceberg_schema.insert(
+                *id,
+                IcebergColumn {
+                    name: name.clone(),
+                    ..key.clone()
+                },
+            );
+            key_names.push(name);
+        }
+
+        if *table_has_name_mapping {
+            for id in keys.keys() {
+                let key = &iceberg_schema[id];
+                if iceberg_schema.iter().any(|(other_id, column)| {
+                    other_id != id
+                        && column
+                            .mapped_names
+                            .iter()
+                            .any(|n| key.mapped_names.contains(n))
+                }) {
+                    return Err("key name shared under name mapping");
+                }
+            }
+        }
+
+        let field_selections = field_selections.as_ref().map(|s| {
+            s.iter()
+                .cloned()
+                .chain(hidden.iter_names().map(|_| FieldSelection::All))
+                .collect()
+        });
+
+        Ok((
+            Self::Iceberg {
+                projected_schema: Arc::new(schema),
+                projected_iceberg_schema: Arc::new(iceberg_schema),
+                table_has_name_mapping: *table_has_name_mapping,
+                default_values: default_values.clone(),
+                field_selections,
+            },
+            key_names,
+            Arc::new(hidden),
+        ))
     }
 
     pub fn num_projections(&self) -> usize {
