@@ -78,14 +78,8 @@ impl Storage {
     }
 }
 
-/// PyIceberg on Windows uses `file://C:/` rather than `file:///C:/`.
+/// Turns a Windows drive path `file://C:/...` into `file:///C:/...` (`iceberg.v2` rule 12), for a
+/// path the plugin opens and for the paths it sends under `iceberg.v1`.
 pub fn normalize_path(path: &str) -> String {
-    // `file://C:/x` (as written by PyIceberg on Windows) has the drive letter as its
-    // authority; other authorities (UNC hosts, `localhost`) are kept.
-    match path.strip_prefix("file://") {
-        Some(rest) if matches!(rest.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic()) => {
-            format!("file:///{rest}")
-        },
-        _ => path.to_owned(),
-    }
+    polars_io_ext_ffi::iceberg_v2::path_to_open(path).into_owned()
 }

@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "polars-iceberg"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "polars-iceberg-python"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "polars-iceberg",
  "pyo3",

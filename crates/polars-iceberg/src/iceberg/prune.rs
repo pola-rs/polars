@@ -973,6 +973,7 @@ mod tests {
                 lower_bound: Some(lower),
                 upper_bound: Some(upper),
             }],
+            first_row_id: None,
         }
     }
 
