@@ -79,25 +79,34 @@ impl MapChunked {
         Ok(Self { dtype, storage })
     }
 
-    /// [`Self::try_from_storage`] for storage whose keys were converted from the keys of a valid
-    /// Map: they were unique, so a duplicate means the conversion merged distinct keys (a lossy
-    /// cast, an overflow to null) and is an error instead of a silent last-value win.
-    fn try_from_converted_keys(dtype: DataType, storage: Series) -> PolarsResult<Self> {
-        let live_entries = |storage: &Series| {
+    /// [`Self::try_from_storage`] for `storage` made from the live entries of `self` with its keys
+    /// converted. Converting distinct keys to equal ones (a lossy cast, an overflow to null) is an
+    /// error instead of a silent last-value win. Duplicates `self` already had (an Arrow import
+    /// may carry them) still merge.
+    fn try_from_converted_keys(&self, dtype: DataType, storage: Series) -> PolarsResult<Self> {
+        fn live_entries(storage: &Series) -> usize {
             storage
                 .list()
                 .unwrap()
                 .downcast_iter()
                 .map(|arr| arr.offsets().range() as usize)
-                .sum::<usize>()
-        };
+                .sum()
+        }
         let before = live_entries(&storage);
         let map = Self::try_from_storage(dtype, storage)?;
-        polars_ensure!(
-            live_entries(&map.storage) == before,
-            ComputeError: "converting the Map keys to `{}` merged distinct keys",
-            map.key_dtype(),
-        );
+        let after = live_entries(&map.storage);
+        if after < before {
+            let source = self.live_storage().into_owned().into_series();
+            let unique = match canonicalize_map_storage(&source)? {
+                Some(unique) => live_entries(&unique),
+                None => before,
+            };
+            polars_ensure!(
+                after == unique,
+                ComputeError: "converting the Map keys to `{}` merged distinct keys",
+                map.key_dtype(),
+            );
+        }
         Ok(map)
     }
 
@@ -359,7 +368,7 @@ impl MapChunked {
         })?
         .into_series();
 
-        Self::try_from_converted_keys(dtype, storage)
+        self.try_from_converted_keys(dtype, storage)
     }
 
     /// Propagate nulls through the storage, exactly as for a [`ListChunked`].
@@ -480,7 +489,7 @@ impl MapChunked {
 
         if widened {
             // Not injective after all if a field overflowed (`Date` to `Datetime`).
-            Ok(Self::try_from_converted_keys(dtype, storage)?.into_series())
+            Ok(self.try_from_converted_keys(dtype, storage)?.into_series())
         } else if cast_key {
             // Decimal rescaling can merge distinct keys even when schemas match.
             Ok(Self::try_from_storage(dtype, storage)?.into_series())
@@ -2014,5 +2023,25 @@ mod test {
 
         let renamed = Series::new(MAP_KEY_NAME.clone(), &[3.0f64, 4.0]);
         assert_eq!(map.with_keys(&renamed).unwrap().keys().len(), 2);
+    }
+
+    #[test]
+    fn key_cast_keeps_duplicates_the_source_already_had() {
+        // An Arrow import may hold duplicate keys; casting must not turn them into an error.
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i32, 1]);
+        let values = i64_values(&[Some(1), Some(2)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let dtype = map_dtype(DataType::Int32, DataType::Int64);
+        let map = unsafe { MapChunked::from_storage_unchecked(dtype, storage) };
+
+        let out = map
+            .cast_with_options(
+                &map_dtype(DataType::Int64, DataType::Int64),
+                CastOptions::NonStrict,
+            )
+            .unwrap();
+        let out = out.map().unwrap();
+        assert_eq!(out.keys().len(), 1);
+        assert_eq!(out.values().i64().unwrap().get(0), Some(2));
     }
 }
