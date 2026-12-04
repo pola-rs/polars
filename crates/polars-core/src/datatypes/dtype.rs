@@ -1354,6 +1354,16 @@ impl DataType {
             Float16 => Scalar::from(pf16::INFINITY),
             Float32 => Scalar::from(f32::INFINITY),
             Float64 => Scalar::from(f64::INFINITY),
+            #[cfg(feature = "dtype-decimal")]
+            Decimal(precision, scale) => match 10i128
+                .checked_pow(*precision as u32)
+                .and_then(|p| p.checked_sub(1))
+            {
+                // Largest value with `precision` digits and `scale` fractional
+                // digits, e.g. Decimal(5, 2) -> 999.99.
+                Some(v) => Scalar::new_decimal(v, *precision, *scale),
+                None => polars_bail!(ComputeError: "cannot determine upper bound for dtype `{self}`"),
+            },
             #[cfg(feature = "dtype-time")]
             Time => Scalar::new(Time, AnyValue::Time(NS_IN_DAY - 1)),
             dt => polars_bail!(ComputeError: "cannot determine upper bound for dtype `{dt}`"),
@@ -1378,6 +1388,16 @@ impl DataType {
             Float16 => Scalar::from(pf16::NEG_INFINITY),
             Float32 => Scalar::from(f32::NEG_INFINITY),
             Float64 => Scalar::from(f64::NEG_INFINITY),
+            #[cfg(feature = "dtype-decimal")]
+            Decimal(precision, scale) => match 10i128
+                .checked_pow(*precision as u32)
+                .and_then(|p| p.checked_sub(1))
+            {
+                // Smallest value with `precision` digits and `scale` fractional
+                // digits, e.g. Decimal(5, 2) -> -999.99.
+                Some(v) => Scalar::new_decimal(-v, *precision, *scale),
+                None => polars_bail!(ComputeError: "cannot determine lower bound for dtype `{self}`"),
+            },
             #[cfg(feature = "dtype-time")]
             Time => Scalar::new(Time, AnyValue::Time(0)),
             dt => polars_bail!(ComputeError: "cannot determine lower bound for dtype `{}`", dt),

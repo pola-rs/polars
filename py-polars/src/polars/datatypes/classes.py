@@ -304,10 +304,14 @@ class DataType(metaclass=DataTypeClass):
 class NumericType(DataType):
     """Base class for numeric data types."""
 
-    @classmethod
-    def max(cls) -> pl.Expr:
+    @classinstmethod
+    def max(self) -> pl.Expr:
         """
         Return a literal expression representing the maximum value of this data type.
+
+        For parameterized types such as `Decimal`, call this on an instance so
+        the precision and scale are taken into account, e.g.
+        `pl.Decimal(5, 2).max()` returns `999.99`.
 
         Examples
         --------
@@ -321,12 +325,16 @@ class NumericType(DataType):
         │ true    │
         └─────────┘
         """
-        return pl.Expr._from_pyexpr(plr._get_dtype_max(cls))
+        return pl.Expr._from_pyexpr(plr._get_dtype_max(self))
 
-    @classmethod
-    def min(cls) -> pl.Expr:
+    @classinstmethod
+    def min(self) -> pl.Expr:
         """
         Return a literal expression representing the minimum value of this data type.
+
+        For parameterized types such as `Decimal`, call this on an instance so
+        the precision and scale are taken into account, e.g.
+        `pl.Decimal(5, 2).min()` returns `-999.99`.
 
         Examples
         --------
@@ -340,7 +348,7 @@ class NumericType(DataType):
         │ true    │
         └─────────┘
         """
-        return pl.Expr._from_pyexpr(plr._get_dtype_min(cls))
+        return pl.Expr._from_pyexpr(plr._get_dtype_min(self))
 
 
 class IntegerType(NumericType):

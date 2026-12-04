@@ -247,6 +247,12 @@ def test_raise_invalid_namespace() -> None:
         (pl.Float32, float("-inf"), float("inf")),
         (pl.Float64, float("-inf"), float("inf")),
         (pl.Time, time(0, 0), time(23, 59, 59, 999999)),
+        (pl.Decimal(5, 2), D("-999.99"), D("999.99")),
+        (
+            pl.Decimal(38, 10),
+            D("-9999999999999999999999999999.9999999999"),
+            D("9999999999999999999999999999.9999999999"),
+        ),
     ],
 )
 def test_max_min(
@@ -254,13 +260,23 @@ def test_max_min(
     | datatypes.Float16
     | datatypes.Float32
     | datatypes.Float64
-    | datatypes.Time,
-    upper: int | float | time,
-    lower: int | float | time,
+    | datatypes.Time
+    | datatypes.Decimal,
+    upper: int | float | time | D,
+    lower: int | float | time | D,
 ) -> None:
     df = pl.select(min=dtype.min(), max=dtype.max())
     assert df.to_series(0).item() == lower
     assert df.to_series(1).item() == upper
+
+
+def test_max_min_decimal_without_precision_scale() -> None:
+    # `Decimal` without precision/scale set is not a valid dtype, so calling
+    # `max()`/`min()` on the bare class still raises (now accurately).
+    with pytest.raises(TypeError, match="without precision/scale"):
+        pl.Decimal.max()
+    with pytest.raises(TypeError, match="without precision/scale"):
+        pl.Decimal.min()
 
 
 def test_unknown_resolve() -> None:
