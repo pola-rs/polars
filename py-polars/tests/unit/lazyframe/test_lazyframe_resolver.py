@@ -716,6 +716,54 @@ async def _collect_async_as(name: str, r: ContextResolver) -> None:
     await r.lazy().collect_async()
 
 
+class ContextEqResolver(LazyFrameResolver):  # noqa: D101
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def schema(self) -> Any:
+        return {"x": pl.Int64}
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        return pl.LazyFrame({"x": [self.n]})
+
+    def cse_eq(self, other: object) -> bool:
+        # Equal only in the caller's context that asks for it.
+        return _CALLER.get() == "merge" and isinstance(other, ContextEqResolver)
+
+
+def _context_eq_query() -> pl.LazyFrame:
+    return pl.concat([ContextEqResolver(1).lazy(), ContextEqResolver(2).lazy()])
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
+def test_lazyframe_resolver_cse_eq_runs_in_the_callers_context() -> None:
+    results: dict[str, list[int]] = {}
+
+    async def fetch(name: str, merge: bool) -> None:
+        _CALLER.set("merge" if merge else "distinct")
+        results[f"async-{name}"] = (await _context_eq_query().collect_async())[
+            "x"
+        ].to_list()
+        results[f"all-{name}"] = (await pl.collect_all_async([_context_eq_query()]))[0][
+            "x"
+        ].to_list()
+
+    for merge in (False, True):
+        name = "merge" if merge else "distinct"
+        token = _CALLER.set(name)
+        try:
+            results[f"sync-{name}"] = _context_eq_query().collect()["x"].to_list()
+        finally:
+            _CALLER.reset(token)
+        _run(fetch(name, merge))
+    for name in ("sync", "async", "all"):
+        assert results[f"{name}-distinct"] == [1, 2]
+    for name in ("sync", "async", "all"):
+        assert len(results[f"{name}-merge"]) == 2
+    assert results["async-merge"] == results["sync-merge"]
+    assert results["all-merge"] == results["sync-merge"]
+
+
 class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
     calls: list[int]
 
