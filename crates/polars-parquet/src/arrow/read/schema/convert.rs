@@ -583,15 +583,20 @@ fn to_map(
         .map(|(i, f)| {
             let arrow_hint = kv_arrow_hints.get(i);
             let info = f.get_field_info();
-            // The key may carry neither the ID nor the name the options know it by: it is the
-            // first child, so fall back to the key's options by position, not to the default
-            // (the value's).
-            let entered = if i == 0 {
-                options
-                    .enter_nested_exact(info.name.as_str(), info.id)
-                    .or(options.map_key.as_deref())
-            } else {
-                None
+            // Writers name the key and value anything, so a map's children take the key's and
+            // the value's options by position (a field ID still wins), never by name: the value
+            // may be named `key`.
+            let entered = match options.map_key.as_deref() {
+                Some(map_key) => info
+                    .id
+                    .and_then(|id| options.nested_by_id.get(&id))
+                    .map(|options| &**options)
+                    .or(if i == 0 {
+                        Some(map_key)
+                    } else {
+                        options.default.as_deref()
+                    }),
+                None => None,
             };
             let field = match entered {
                 Some(entered) => to_field_entered(f, entered, arrow_hint)?,

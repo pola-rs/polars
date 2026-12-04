@@ -1081,4 +1081,46 @@ mod tests {
             &ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
         );
     }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
+    fn map_children_take_their_options_by_position_not_by_name() {
+        let us = DataType::Datetime(PlTimeUnit::Microseconds, None);
+        let unit_of = |key: DataType, value: DataType, message: &str, child: usize| {
+            let config = ParquetOptions {
+                schema: Some(Arc::new(Schema::from_iter([(
+                    "m".into(),
+                    DataType::Map(Box::new(key), Box::new(value)),
+                )]))),
+                ..Default::default()
+            };
+            let parquet_schema = SchemaDescriptor::try_from_message(message).unwrap();
+
+            let fields = parquet_to_arrow_schema_with_options(
+                parquet_schema.fields(),
+                &schema_inference_options(&config, None),
+                None,
+            )
+            .unwrap();
+            let ArrowDataType::Map(entries, _) = fields.iter_values().next().unwrap().dtype()
+            else {
+                panic!()
+            };
+            let ArrowDataType::Struct(kv) = entries.dtype() else {
+                panic!()
+            };
+            kv[child].dtype().clone()
+        };
+        let micro = ArrowDataType::Timestamp(TimeUnit::Microsecond, None);
+
+        // The value is named `key`, the key `k`.
+        let message = "message m { OPTIONAL GROUP m (MAP) { REPEATED GROUP key_value {
+            REQUIRED BINARY k (STRING); OPTIONAL INT96 key; } } }";
+        assert_eq!(unit_of(DataType::String, us.clone(), message, 1), micro);
+
+        // The key is named `value`, the value `key`.
+        let message = "message m { OPTIONAL GROUP m (MAP) { REPEATED GROUP key_value {
+            REQUIRED INT96 value; OPTIONAL BINARY key (STRING); } } }";
+        assert_eq!(unit_of(us, DataType::String, message, 0), micro);
+    }
 }
