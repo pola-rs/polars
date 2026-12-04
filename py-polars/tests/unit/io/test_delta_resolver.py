@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import pickle
+import shutil
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pytest
+from deltalake import DeltaTable
+
+import polars as pl
+from polars.io.delta._scan_resolver import DeltaScanResolver
+from polars.testing import assert_frame_equal
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from tests.conftest import PlMonkeyPatch
+
+
+@pytest.fixture(params=["deltalake", "pyarrow"])
+def planner(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+def test_resolver_operation_order_and_empty_projection(
+    tmp_path: Path, planner: str
+) -> None:
+    frame = pl.DataFrame({"a": range(8), "b": range(8, 16)})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path, use_pyarrow=planner == "pyarrow")
+    for query, expected in [
+        (scan.head(3).filter(pl.col("a") > 1), frame.head(3).filter(pl.col("a") > 1)),
+        (scan.filter(pl.col("a") > 1).head(3), frame.filter(pl.col("a") > 1).head(3)),
+        (scan.slice(2, 3), frame.slice(2, 3)),
+        (scan.slice(-3, 2), frame.slice(-3, 2)),
+        (
+            scan.filter(pl.col("b") > 10).select("a"),
+            frame.filter(pl.col("b") > 10).select("a"),
+        ),
+        (scan.select(pl.len()), pl.DataFrame({"len": [8]}, schema={"len": pl.UInt32})),
+        (scan.select(pl.col("b").sum()), frame.select(pl.col("b").sum())),
+    ]:
+        assert_frame_equal(query.collect(), expected)
+    assert scan.select(pl.len()).collect().item() == 8
+    assert scan.drop("*").collect().height == frame.height
+
+
+@pytest.mark.parametrize("operation", ["self_join", "concat"])
+def test_resolver_shared_frame_single_resolution(
+    tmp_path: Path, planner: str, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    frame = pl.DataFrame({"a": [1, 2, 3]})
+    frame.write_delta(tmp_path)
+    calls = []
+    original = DeltaScanResolver.resolve_lazyframe
+
+    def capture(self: DeltaScanResolver, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(DeltaScanResolver, "resolve_lazyframe", capture)
+    scan = pl.scan_delta(tmp_path, use_pyarrow=planner == "pyarrow")
+    query = (
+        scan.join(scan, on="a") if operation == "self_join" else pl.concat([scan, scan])
+    )
+    assert query.collect().height == (3 if operation == "self_join" else 6)
+    assert len(calls) == 1
+    plan = query.explain()
+    assert plan.count("CACHE[id:") == 2
+
+
+def test_resolver_live_schema_change_rejected(tmp_path: Path, planner: str) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    table = DeltaTable(tmp_path)
+    scan = pl.scan_delta(table, use_pyarrow=planner == "pyarrow")
+    assert scan.collect_schema() == {"a": pl.Int64}
+    pl.DataFrame({"a": ["changed"]}).write_delta(
+        table, mode="overwrite", delta_write_options={"schema_mode": "overwrite"}
+    )
+    with pytest.raises(pl.exceptions.SchemaError, match="schema changed"):
+        scan.collect()
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+def test_resolver_explicit_version_rejects_replaced_table(
+    tmp_path: Path, planner: str, pickled: bool
+) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    scan = pl.scan_delta(
+        DeltaTable(tmp_path), version=0, use_pyarrow=planner == "pyarrow"
+    )
+    if pickled:
+        scan = pickle.loads(pickle.dumps(scan))
+    # The scan reopens the URI for time travel: another table there is not its table.
+    shutil.rmtree(tmp_path)
+    pl.DataFrame({"a": [2]}).write_delta(tmp_path)
+    with pytest.raises(pl.exceptions.ComputeError, match="it was replaced"):
+        scan.collect()
+
+
+@pytest.mark.parametrize("pickled", [False, True])
+def test_resolver_explicit_version_of_recreated_table(
+    tmp_path: Path, planner: str, pickled: bool
+) -> None:
+    # Re-creating a table over its history gives it a new id: an older version of the
+    # same log is still the supplied table's.
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    DeltaTable.create(tmp_path, schema=pa.schema([("c", pa.int64())]), mode="overwrite")
+    table = DeltaTable(tmp_path)
+    assert table.version() == 1
+    scan = pl.scan_delta(table, version=0, use_pyarrow=planner == "pyarrow")
+    if pickled:
+        scan = pickle.loads(pickle.dumps(scan))
+    assert scan.collect().to_dict(as_series=False) == {"a": [1]}
+
+
+def test_resolver_runtime_filter_mixed_scan_and_repeated_collect(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Exercise runtime-filter attachment even though the probe scans are small.
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    frame = pl.DataFrame({"x": range(300)})
+    frame.write_delta(tmp_path / "delta")
+    frame.write_parquet(tmp_path / "data.parquet")
+    query = pl.concat(
+        [
+            pl.scan_delta(tmp_path / "delta"),
+            pl.scan_parquet(tmp_path / "data.parquet"),
+        ]
+    ).join(pl.LazyFrame({"x": [150, 160]}).filter(pl.col("x") > 0), on="x")
+    assert query.explain(engine="streaming").count("dynamic_predicate()") == 2
+    expected = pl.DataFrame({"x": [150, 150, 160, 160]})
+    for _ in range(2):
+        assert_frame_equal(query.collect(engine="streaming").sort("x"), expected)
+        assert query.explain(engine="streaming").count("dynamic_predicate()") == 2
+
+
+def test_resolver_shared_scan_independent_runtime_filters(tmp_path: Path) -> None:
+    frame = pl.DataFrame({"x": range(300)})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    left = scan.join(pl.LazyFrame({"x": [150, 160]}).filter(pl.col("x") > 0), on="x")
+    right = scan.join(pl.LazyFrame({"x": [50, 60]}).filter(pl.col("x") > 0), on="x")
+    query = pl.concat([left, right])
+    expected = pl.DataFrame({"x": [50, 60, 150, 160]})
+    for _ in range(2):
+        assert_frame_equal(query.collect(engine="streaming").sort("x"), expected)
+    assert query.explain(engine="streaming").count("CACHE[id:") == 2
+
+
+def test_resolver_metadata_count_needs_no_data_file(
+    tmp_path: Path, planner: str
+) -> None:
+    if planner == "pyarrow":
+        pytest.skip("PyArrow reads its own file metadata")
+    frame = pl.DataFrame({"a": range(8)})
+    frame.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    scan.collect_schema()
+    for path in tmp_path.glob("*.parquet"):
+        path.unlink()
+    assert scan.select(pl.len()).collect().item() == 8
+
+
+@pytest.mark.parametrize(
+    "counts", [[None], [-1], ["bad"], [True], [1 << 64], [1, None]]
+)
+def test_resolver_ignores_incomplete_or_malformed_metadata_counts(
+    counts: list[Any],
+) -> None:
+    from polars.io.delta._scan_resolver import _metadata_row_count
+
+    # Object dtype permits values outside the integer contract in this unit probe.
+    statistics = pl.DataFrame({"len": pl.Series(counts, dtype=pl.Object)})
+    assert (
+        _metadata_row_count(statistics, len(counts), None, has_deletion_vectors=False)
+        is None
+    )
+
+
+def test_resolver_metadata_count_completeness_and_deletions() -> None:
+    from polars.io.delta._scan_resolver import _metadata_row_count
+
+    assert _metadata_row_count(None, 1, None, has_deletion_vectors=False) is None
+    assert (
+        _metadata_row_count(
+            pl.DataFrame({"other": [1]}), 1, None, has_deletion_vectors=False
+        )
+        is None
+    )
+    assert (
+        _metadata_row_count(
+            pl.DataFrame({"len": [8]}), 2, None, has_deletion_vectors=False
+        )
+        is None
+    )
+    assert (
+        _metadata_row_count(
+            pl.DataFrame({"len": [None]}), 1, None, has_deletion_vectors=False
+        )
+        is None
+    )
+    assert _metadata_row_count(
+        pl.DataFrame({"len": []}), 0, None, has_deletion_vectors=False
+    ) == (0, 0)
+    assert (
+        _metadata_row_count(
+            pl.DataFrame({"len": [8]}), 1, None, has_deletion_vectors=True
+        )
+        is None
+    )

@@ -7,7 +7,7 @@ import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
 import pytest
@@ -16,15 +16,13 @@ from deltalake.exceptions import DeltaError, DeltaProtocolError, TableNotFoundEr
 from deltalake.table import TableMerger
 
 import polars as pl
-from polars._plr import PyLazyFrame
-from polars._utils.wrap import wrap_ldf
 from polars.exceptions import ArgumentRemovedError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
 )
-from polars.io.delta._dataset import (
-    DeltaDataset,
+from polars.io.delta._scan_resolver import (
+    DeltaScanResolver,
     _source_sizes,
     _table_root,
 )
@@ -32,6 +30,7 @@ from polars.io.delta._utils import (
     _extract_table_statistics_from_delta_add_actions,
     _widen_truncated_timestamp_max,
 )
+from polars.io.parquet.functions import scan_parquet
 from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_frame_not_equal
 
@@ -65,8 +64,8 @@ def _resize_delta_add_actions(root: Path) -> None:
         entry.write_text("\n".join(lines) + "\n")
 
 
-def new_pl_delta_dataset(source: str | DeltaTable) -> DeltaDataset:
-    return DeltaDataset(
+def new_pl_delta_dataset(source: str | DeltaTable) -> DeltaScanResolver:
+    return DeltaScanResolver(
         table_=NoPickleOption(source if isinstance(source, DeltaTable) else None),
         table_uri_=source if not isinstance(source, DeltaTable) else None,
         version=None,
@@ -118,6 +117,18 @@ def test_scan_delta_timestamp_version(tmp_path: Path) -> None:
 
     assert_frame_equal(df1, df_sample)
     assert_frame_equal(df2, pl.concat([df_sample, df_sample2]), check_row_order=False)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_timestamp_version_before_first_commit_clamps(
+    tmp_path: Path,
+) -> None:
+    for i in range(3):
+        pl.DataFrame({"a": [i]}).write_delta(tmp_path, mode="append")
+
+    result = pl.scan_delta(tmp_path, version=datetime(1970, 1, 2, tzinfo=UTC)).collect()
+    assert_frame_equal(result, pl.scan_delta(tmp_path, version=0).collect())
+    assert result["a"].to_list() == [0]
 
 
 def test_scan_delta_columns(delta_table_path: Path) -> None:
@@ -752,6 +763,8 @@ def test_scan_delta_nanosecond_timestamp(
         < pl.lit(datetime(2025, 1, 1), dtype=pl.Datetime("us", time_zone="UTC"))
     )
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    # The reader prunes row groups only with its capabilities.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "0")
     capfd.readouterr()
 
     assert_frame_equal(q.collect(), df.clear())
@@ -853,7 +866,7 @@ def test_scan_delta_schema_evolution_nested_struct_field_19915(tmp_path: Path) -
 def test_scan_delta_storage_options_from_delta_table(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    import polars.io.delta._dataset
+    import polars.io.delta._scan_resolver
 
     storage_options_checked = False
 
@@ -873,7 +886,9 @@ def test_scan_delta_storage_options_from_delta_table(
         return pl.scan_parquet(*a, **kw)
 
     plmonkeypatch.setattr(
-        polars.io.delta._dataset, "scan_parquet", assert_scan_parquet_storage_options
+        polars.io.delta._scan_resolver,
+        "scan_parquet",
+        assert_scan_parquet_storage_options,
     )
 
     df = pl.DataFrame({"a": ["test"], "properties": [{"property_key": {"item": 1}}]})
@@ -1046,7 +1061,7 @@ def test_scan_delta_filter_delta_log_statistics_23780(
 
 @pytest.mark.write_disk
 def test_scan_delta_extract_table_statistics_df(tmp_path: Path) -> None:
-    import datetime
+    import datetime as dt
 
     df = _df_many_types()
     root = tmp_path / "delta"
@@ -1091,11 +1106,11 @@ def test_scan_delta_extract_table_statistics_df(tmp_path: Path) -> None:
                 pl.Series('decimal_min', [Decimal('1.00'), Decimal('5.00'), Decimal('3.00')], dtype=pl.Decimal(precision=10, scale=2)),
                 pl.Series('decimal_max', [Decimal('2.00'), Decimal('5.00'), Decimal('4.00')], dtype=pl.Decimal(precision=10, scale=2)),
                 pl.Series('date_nc', [0, 0, 0], dtype=get_index_type()),
-                pl.Series('date_min', [datetime.date(2020, 1, 1), datetime.date(2020, 1, 5), datetime.date(2020, 1, 3)], dtype=pl.Date),
-                pl.Series('date_max', [datetime.date(2020, 1, 2), datetime.date(2020, 1, 6), datetime.date(2020, 1, 4)], dtype=pl.Date),
+                pl.Series('date_min', [dt.date(2020, 1, 1), dt.date(2020, 1, 5), dt.date(2020, 1, 3)], dtype=pl.Date),
+                pl.Series('date_max', [dt.date(2020, 1, 2), dt.date(2020, 1, 6), dt.date(2020, 1, 4)], dtype=pl.Date),
                 pl.Series('datetime_nc', [0, 0, 0], dtype=get_index_type()),
-                pl.Series('datetime_min', [datetime.datetime(2020, 1, 1, 0, 0), datetime.datetime(2020, 1, 5, 0, 0), datetime.datetime(2020, 1, 3, 0, 0)], dtype=pl.Datetime(time_unit='us', time_zone=None)),
-                pl.Series('datetime_max', [datetime.datetime(2020, 1, 2, 0, 0, 0, 1000), datetime.datetime(2020, 1, 6, 0, 0, 0, 1000), datetime.datetime(2020, 1, 4, 0, 0, 0, 1000)], dtype=pl.Datetime(time_unit='us', time_zone=None)),
+                pl.Series('datetime_min', [dt.datetime(2020, 1, 1, 0, 0), dt.datetime(2020, 1, 5, 0, 0), dt.datetime(2020, 1, 3, 0, 0)], dtype=pl.Datetime(time_unit='us', time_zone=None)),
+                pl.Series('datetime_max', [dt.datetime(2020, 1, 2, 0, 0, 0, 1000), dt.datetime(2020, 1, 6, 0, 0, 0, 1000), dt.datetime(2020, 1, 4, 0, 0, 0, 1000)], dtype=pl.Datetime(time_unit='us', time_zone=None)),
             ]
         ),
         check_row_order=False
@@ -1260,7 +1275,7 @@ def test_delta_dataset_does_not_pickle_table_object(tmp_path: Path) -> None:
     dataset = pickle.loads(pickle.dumps(dataset))
     assert dataset.table_.get() is None
 
-    assert_frame_equal(dataset.to_dataset_scan()[0].collect(), df)
+    assert_frame_equal(dataset.lazy().collect(), df)
 
 
 def _write_column_mapped_delta_table(root: Path, protocol: dict[str, Any]) -> None:
@@ -1356,13 +1371,12 @@ def test_scan_delta_column_mapping_raises_30179(
 
     with pytest.raises(DeltaProtocolError, match=match):
         pl.read_delta(source, use_pyarrow=use_pyarrow)
-
     with pytest.raises(DeltaProtocolError, match=match):
         pl.scan_delta(source, use_pyarrow=use_pyarrow).filter(
             pl.col("id") == 2
         ).collect()
 
-    # Pickling must not run the check; the reloaded table is checked.
+    # Pickling must not run the check.
     dataset = pickle.loads(pickle.dumps(new_pl_delta_dataset(source)))
     with pytest.raises(DeltaProtocolError, match=match):
         dataset.schema()
@@ -1425,7 +1439,8 @@ def test_scan_delta_collect_without_version_scans_latest(
     capture = capfd.readouterr().err
 
     assert (
-        "DeltaDataset: to_dataset_scan(): early return (version_key = '1')" in capture
+        "DeltaScanResolver: resolve_lazyframe(): early return (version_key = '1')"
+        in capture
     )
 
 
@@ -1666,6 +1681,16 @@ def test_scan_delta_resolves_heavy_footers(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    from functools import partial
+
+    import polars.io.delta._scan_resolver as delta_resolver
+
+    plmonkeypatch.setattr(
+        delta_resolver,
+        "scan_parquet",
+        partial(scan_parquet, _resolve_heavy_sources=4),
+    )
+
     # Heavy-footer resolution needs the file sizes recorded in the Delta log.
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
 
@@ -1680,16 +1705,22 @@ def test_scan_delta_resolves_heavy_footers(
 
     dataset = new_pl_delta_dataset(DeltaTable(tmp_path))
     capfd.readouterr()
-    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset, resolve_heavy_sources=4))
+    lf = dataset.lazy()
 
     retained = lf._ldf._retained_parquet_footers()
-    # Retain source 0 and the heavy file's eight row groups.
+    # Retain source 0 and the heavy file, regardless of planner file ordering.
     assert len(retained) == 1
-    assert retained[0][0][1] == 1
-    assert sorted(rg for _, rg in retained[0]) == [1, 8]
+    first_index, first_groups = retained[0][0]
+    assert first_index == 0
+    assert first_groups in (1, 8)
+    assert sorted(rg for _, rg in retained[0]) == ([8] if first_groups == 8 else [1, 8])
 
     assert lf.collect().height == 4040
-    assert "parquet resolve: pinned 1 / 1 heavy sources" in capfd.readouterr().err
+    pinned = 0 if first_groups == 8 else 1
+    assert (
+        f"parquet resolve: pinned {pinned} / {pinned} heavy sources"
+        in capfd.readouterr().err
+    )
 
 
 @pytest.mark.parametrize(
@@ -1749,6 +1780,16 @@ def test_scan_delta_resolves_heavy_footers_with_encoded_partition_values(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    from functools import partial
+
+    import polars.io.delta._scan_resolver as delta_resolver
+
+    plmonkeypatch.setattr(
+        delta_resolver,
+        "scan_parquet",
+        partial(scan_parquet, _resolve_heavy_sources=4),
+    )
+
     # Encoded partition values must not disable sizes or heavy-footer resolution.
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
 
@@ -1766,16 +1807,22 @@ def test_scan_delta_resolves_heavy_footers_with_encoded_partition_values(
 
     dataset = new_pl_delta_dataset(DeltaTable(tmp_path))
     capfd.readouterr()
-    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset, resolve_heavy_sources=4))
+    lf = dataset.lazy()
 
     retained = lf._ldf._retained_parquet_footers()
-    # Retain source 0 and the heavy file's eight row groups.
+    # Retain source 0 and the heavy file, regardless of planner file ordering.
     assert len(retained) == 1
-    assert retained[0][0][1] == 1
-    assert sorted(rg for _, rg in retained[0]) == [1, 8]
+    first_index, first_groups = retained[0][0]
+    assert first_index == 0
+    assert first_groups in (1, 8)
+    assert sorted(rg for _, rg in retained[0]) == ([8] if first_groups == 8 else [1, 8])
 
     assert lf.collect().height == 4040
-    assert "parquet resolve: pinned 1 / 1 heavy sources" in capfd.readouterr().err
+    pinned = 0 if first_groups == 8 else 1
+    assert (
+        f"parquet resolve: pinned {pinned} / {pinned} heavy sources"
+        in capfd.readouterr().err
+    )
 
 
 @pytest.mark.slow
@@ -1784,6 +1831,16 @@ def test_scan_delta_resolves_heavy_footers_on_object_store(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
+    from functools import partial
+
+    import polars.io.delta._scan_resolver as delta_resolver
+
+    plmonkeypatch.setattr(
+        delta_resolver,
+        "scan_parquet",
+        partial(scan_parquet, _resolve_heavy_sources=4),
+    )
+
     # Match encoded paths to sizes, then read source 0 and the heavy-file footer.
     import threading
 
@@ -1826,7 +1883,7 @@ def test_scan_delta_resolves_heavy_footers_on_object_store(
         assert sizes is not None
         assert len(sizes) == len(uris)
 
-        dataset = DeltaDataset(
+        dataset = DeltaScanResolver(
             table_=NoPickleOption(table),
             table_uri_=None,
             version=None,
@@ -1840,9 +1897,7 @@ def test_scan_delta_resolves_heavy_footers_on_object_store(
         plmonkeypatch.setenv("POLARS_VERBOSE", "1")
         capfd.readouterr()
 
-        lf = wrap_ldf(
-            PyLazyFrame.new_from_dataset_object(dataset, resolve_heavy_sources=4)
-        )
+        lf = dataset.lazy()
 
         mark = len(s3.log)
         retained = lf._ldf._retained_parquet_footers()
@@ -1896,6 +1951,7 @@ def test_scan_delta_join_order_matches_parquet(tmp_path: Path) -> None:
     delta = query(lambda name: pl.scan_delta(tmp_path / name))
     parquet = query(lambda name: pl.scan_parquet(files[name]))
 
+    assert_frame_equal(delta.collect().sort("*"), parquet.collect().sort("*"))
     structure = join_structure(delta)
     assert structure == join_structure(parquet)
 
@@ -2009,24 +2065,286 @@ def test_scan_delta_partition_values_from_log(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_delta_aggregates_do_not_load_statistics(
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_scan_delta_partition_filter_projects_data_column(
+    tmp_path: Path, engine: Literal["in-memory", "streaming"]
+) -> None:
+    # A predicate fully consumed by partition pruning must not be bound to the
+    # projected schema, which no longer holds its column.
+    df = pl.DataFrame(
+        {
+            "x": [1, 2, 3, 4, 5, 6],
+            "p": ["A", "B", "B", None, "a=b/c", "a=b/c"],
+            "y": [10, 20, 30, 40, 50, 60],
+        }
+    )
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["p"]})
+    lf = pl.scan_delta(tmp_path)
+
+    def xs(q: pl.LazyFrame) -> list[int]:
+        return sorted(q.select("x").collect(engine=engine)["x"].to_list())
+
+    b = lf.filter(pl.col("p") == "B")
+    assert xs(b) == [2, 3]
+    assert b.select(pl.len()).collect(engine=engine).item() == 2
+    assert b.select(pl.col("y").sum()).collect(engine=engine).item() == 50
+    assert xs(lf.filter(pl.col("p").is_null())) == [4]
+    assert xs(lf.filter(pl.col("p") == "a=b/c")) == [5, 6]
+    # Mixed predicates still read and filter the data column.
+    assert xs(lf.filter((pl.col("p") == "B") & (pl.col("y") > 20))) == [3]
+    assert xs(lf.filter((pl.col("p") == "B") | (pl.col("y") == 50))) == [2, 3, 5]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_scan_delta_binary_partition_values_round_trip(
+    tmp_path: Path, checkpoint: bool
+) -> None:
+    values = [b"hello", b"a/b%z", b"\x00\xff", rb"\u0061", None]
+    df = pl.DataFrame({"id": range(len(values)), "part": values})
+    write_deltalake(tmp_path, df.to_arrow(), partition_by=["part"])
+    if checkpoint:
+        DeltaTable(tmp_path).create_checkpoint()
+
+    lf = pl.scan_delta(tmp_path)
+    assert_frame_equal(lf.collect(), df, check_row_order=False)
+    for value in values[:4]:
+        out = lf.filter(pl.col("part") == pl.lit(value)).collect()
+        assert out["part"].to_list() == [value]
+    assert lf.filter(pl.col("part").is_null()).collect()["id"].to_list() == [4]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_aggregates_do_not_load_column_statistics(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    # Delta statistics are loose: aggregates neither use nor load them.
+    # Delta column statistics are loose: aggregates neither use nor load them.
+    # Physical row totals are still loaded for count and runtime planning.
     pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
     pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
     DeltaTable.create(tmp_path / "empty", pa.schema([("a", pa.int64())]))
     calls = []
-    get_add_actions = DeltaTable.get_add_actions
+    import polars.io.delta._scan_resolver as delta_resolver
 
-    def count(self: DeltaTable, *args: Any, **kwargs: Any) -> Any:
-        calls.append(self)
-        return get_add_actions(self, *args, **kwargs)
+    extract = _extract_table_statistics_from_delta_add_actions
 
-    plmonkeypatch.setattr(DeltaTable, "get_add_actions", count)
+    def count(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return extract(*args, **kwargs)
+
+    plmonkeypatch.setattr(
+        delta_resolver, "_extract_table_statistics_from_delta_add_actions", count
+    )
     for name, expected in [("t", (3, 3)), ("empty", (None, 0))]:
         q = pl.scan_delta(tmp_path / name).select(pl.col("a").max(), pl.len())
         assert q.collect().row(0) == expected
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+def _set_reader_features(root: Path, features: list[str]) -> None:
+    import json
+
+    entry = root / "_delta_log" / f"{0:020}.json"
+    lines = []
+    for line in entry.read_text().splitlines():
+        action = json.loads(line)
+        if "protocol" in action:
+            action["protocol"] = {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": features,
+                "writerFeatures": features,
+            }
+        lines.append(json.dumps(action))
+    entry.write_text("\n".join(lines) + "\n")
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        ["v2Checkpoint"],
+        ["vacuumProtocolCheck"],
+        ["vacuumProtocolCheck", "v2Checkpoint", "timestampNtz"],
+    ],
+)
+@pytest.mark.write_disk
+def test_scan_delta_log_only_reader_features(
+    tmp_path: Path, features: list[str]
+) -> None:
+    # These features change how the log is read and what vacuum checks, not the data.
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    df.write_delta(tmp_path)
+    _set_reader_features(tmp_path, features)
+    assert_frame_equal(pl.read_delta(tmp_path), df)
+    assert_frame_equal(
+        pl.scan_delta(tmp_path).filter(pl.col("a") > 1).collect(), df[1:]
+    )
+
+
+@pytest.mark.write_disk
+def test_scan_delta_unsupported_reader_feature_is_named(tmp_path: Path) -> None:
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path)
+    _set_reader_features(tmp_path, ["v2Checkpoint", "somethingNew"])
+    with pytest.raises(
+        (
+            DeltaError,
+            DeltaProtocolError,
+            pl.exceptions.ComputeError,
+            NotImplementedError,
+        )
+    ) as e:
+        pl.read_delta(tmp_path)
+    assert "somethingNew" in str(e.value)
+    assert "v2Checkpoint" not in str(e.value)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_casts_files_written_by_other_writers(tmp_path: Path) -> None:
+    # A data file whose Parquet types differ from the table's (another timezone, a
+    # categorical or a wider float) reads as the table's schema, as with deltalake.
+    ts = datetime(2024, 1, 1, 12, tzinfo=UTC)
+    expected = pl.DataFrame(
+        {
+            "ts": pl.Series([ts, ts]).dt.convert_time_zone("UTC"),
+            "c": ["a", "b"],
+            "f": pl.Series([1.5, 2.5], dtype=pl.Float32),
+        }
+    )
+    expected.write_delta(tmp_path)
+    file = next(tmp_path.rglob("*.parquet"))
+    for other in [
+        {"ts": pl.col("ts").dt.convert_time_zone("Europe/Amsterdam")},
+        {"c": pl.col("c").cast(pl.Categorical)},
+        {"f": pl.col("f").cast(pl.Float64)},
+    ]:
+        expected.with_columns(**other).write_parquet(file)
+        _resize_delta_add_actions(tmp_path)
+        assert_frame_equal(pl.scan_delta(tmp_path).collect(), expected)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pa.schema([("a", pa.int32()), ("b", pa.int64())]),
+        pa.schema([("b", pa.int64()), ("a", pa.int64())]),
+        pa.schema([("a", pa.int64())]),
+        pa.schema([("a", pa.int64()), ("b", pa.int64()), ("extra", pa.int32())]),
+    ],
+    ids=["cast", "reorder", "subset", "extra"],
+)
+def test_scan_delta_pyarrow_schema_override_matches_data(
+    tmp_path: Path, schema: pa.Schema
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [11, 22], "b": [101, 202]}))
+    dataset = DeltaTable(tmp_path).to_pyarrow_dataset(schema=schema)
+    expected = pl.scan_pyarrow_dataset(dataset).collect()
+
+    lf = pl.scan_delta(tmp_path, use_pyarrow=True, pyarrow_options={"schema": schema})
+    assert lf.collect_schema() == expected.schema
+    assert_frame_equal(lf.collect(), expected)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_supplied_table_after_log_expiry(tmp_path: Path) -> None:
+    write_deltalake(tmp_path, pa.table({"x": [0]}))
+    held = DeltaTable(tmp_path)
+    write_deltalake(tmp_path, pa.table({"x": [1]}), mode="append")
+    DeltaTable(tmp_path).create_checkpoint()
+    (tmp_path / "_delta_log" / f"{0:020}.json").unlink()
+    assert held.version() == 0
+
+    assert pl.scan_delta(held).collect().rows() == [(0,)]
+    assert pl.read_delta(held).rows() == [(0,)]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_supplied_table_serialization_keeps_loaded_version(
+    tmp_path: Path,
+) -> None:
+    write_deltalake(tmp_path, pa.table({"x": [0]}))
+    held = DeltaTable(tmp_path)
+    fresh = pl.scan_delta(held)
+    collected = pl.scan_delta(held)
+    assert collected.collect().rows() == [(0,)]
+    write_deltalake(tmp_path, pa.table({"x": [1]}), mode="append")
+    held.update_incremental()
+    write_deltalake(tmp_path, pa.table({"x": [2]}), mode="append")
+    assert held.version() == 1
+
+    for scan in (fresh, collected):
+        restored = pickle.loads(pickle.dumps(scan))
+        assert sorted(restored.collect().get_column("x")) == [0, 1]
+
+
+@pytest.mark.parametrize("table_id", [None, ""])
+def test_delta_expected_table_id_ignores_a_table_without_id(
+    table_id: str | None,
+) -> None:
+    class Metadata:
+        id = table_id
+
+    class Table:
+        def metadata(self) -> Metadata:
+            return Metadata()
+
+    dataset = new_pl_delta_dataset("s3://bucket/t")
+    dataset.table_.set(Table())  # type: ignore[arg-type]
+    assert dataset._expected_table_id() is None
+    Metadata.id = "abc"  # type: ignore[assignment]
+    assert dataset._expected_table_id() == "abc"
+
+
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_old_state_with_schema_override(tmp_path: Path) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [11, 22], "b": [101, 202]}))
+    schema = pa.schema([("b", pa.int64()), ("a", pa.int32())])
+    expected = pl.scan_pyarrow_dataset(
+        DeltaTable(tmp_path).to_pyarrow_dataset(schema=schema)
+    ).collect()
+    dataset = DeltaScanResolver(
+        table_=NoPickleOption(None),
+        table_uri_=str(tmp_path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=True,
+        pyarrow_options={"schema": schema},
+    )
+    # Older pickles kept the Delta schema in `_schema` and had no `_table_schema`.
+    state = dataset.__getstate__()
+    state["_schema"] = pl.Schema(DeltaTable(tmp_path).schema())
+    state.pop("_table_schema", None)
+    dataset.__setstate__(state)
+    restored = pickle.loads(pickle.dumps(dataset))
+
+    frame, _ = restored._resolve_scan(
+        existing_resolved_version_key=None, projection=None, filter_columns=None
+    )
+    assert frame is not None
+    assert_frame_equal(frame.collect(), expected)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_builds_one_dataset_per_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    calls = []
+    original = DeltaTable.to_pyarrow_dataset
+
+    def counting_to_pyarrow_dataset(*a: Any, **k: Any) -> Any:
+        calls.append(1)
+        return original(*a, **k)
+
+    monkeypatch.setattr(DeltaTable, "to_pyarrow_dataset", counting_to_pyarrow_dataset)
+    lf = pl.scan_delta(tmp_path, use_pyarrow=True)
+    assert lf.collect_schema() == {"a": pl.Int64}
+    assert lf.collect().rows() == [(1,)]
+    assert len(calls) == 1
+    # A newer version builds another one.
+    write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
+    assert sorted(pl.scan_delta(tmp_path, use_pyarrow=True).collect()["a"]) == [1, 2]
