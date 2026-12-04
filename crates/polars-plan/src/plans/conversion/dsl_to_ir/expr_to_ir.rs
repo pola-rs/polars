@@ -408,10 +408,10 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .collect::<PolarsResult<Vec<_>>>()?;
 
             let function = function.clone().materialize()?;
-            let output_dtype = function.get_field(ctx.schema, &fields)?.dtype;
+            let output_field = function.get_field(ctx.schema, &fields)?;
 
             assert!(
-                output_dtype.is_known(),
+                output_field.dtype().is_known(),
                 "output type of anonymous functions must be set"
             );
 
@@ -421,7 +421,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
-                    output_dtype,
+                    output_field,
                 },
                 output_name,
             )

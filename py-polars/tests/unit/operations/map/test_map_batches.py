@@ -249,3 +249,6 @@ def test_map_batches_inference_not_repeated_by_inspect() -> None:
     calls.clear()
     assert lf.select(e).collect_schema() == {"x": pl.Int64}
     assert len(calls) == base
+
+    lf = pl.LazyFrame()
+    assert lf.select(pl.lit(1).inspect()).collect_schema() == {"literal": pl.Int32}

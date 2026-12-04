@@ -165,9 +165,12 @@ impl AnonymousColumnsUdf for PythonUdfExpression {
                 let f = |s: &[Column]| func(s, None, &self.python_function);
                 try_infer_udf_output_dtype(&f as _, fields)?
             },
-            Some(output_type) => output_type
-                .clone()
-                .into_datatype_with_self(input_schema, fields[0].dtype())?,
+            Some(output_type) => {
+                let self_dtype = fields[0].dtype().clone().materialize_unknown(true)?;
+                output_type
+                    .clone()
+                    .into_datatype_with_self(input_schema, &self_dtype)?
+            },
         };
 
         // Take the name of first field, just like `map_field`.

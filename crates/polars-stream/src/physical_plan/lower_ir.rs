@@ -2152,12 +2152,13 @@ fn lower_ir_inner(
                     options: _,
                     output_name,
                     fmt_str,
-                    ctx_schema,
+                    ctx_schema: _,
                 } => {
-                    let function = function.materialize().unwrap().into_inner();
-                    let input_fields: Vec<_> = arg_map.arg_fields(&trans_schemas).collect();
-                    let output_dtype = function.get_field(&ctx_schema, &input_fields)?.dtype;
-                    let func = function.as_column_udf(&output_dtype);
+                    let func = function
+                        .materialize()
+                        .unwrap()
+                        .into_inner()
+                        .as_column_udf(output_schema.get(&output_name).unwrap());
                     let format_str = Some(format!("ANONYMOUS {fmt_str}"));
                     PhysNodeKind::ColumnarFunction {
                         inputs: trans_inputs,

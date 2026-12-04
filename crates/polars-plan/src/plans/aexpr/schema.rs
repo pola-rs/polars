@@ -270,18 +270,7 @@ impl AExpr {
                 truthy.set_dtype(st);
                 Ok(truthy)
             },
-            AnonymousFunction {
-                input,
-                fmt_str,
-                output_dtype,
-                ..
-            } => {
-                polars_ensure!(!input.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
-                Ok(Field::new(
-                    input[0].output_name().clone(),
-                    output_dtype.clone(),
-                ))
-            },
+            AnonymousFunction { output_field, .. } => Ok(output_field.clone()),
             AnonymousAgg {
                 input,
                 function,

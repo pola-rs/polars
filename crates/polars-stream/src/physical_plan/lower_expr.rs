@@ -2493,14 +2493,14 @@ fn lower_exprs_with_ctx(
                     AExpr::AnonymousFunction {
                         function,
                         fmt_str,
-                        output_dtype,
+                        output_field,
                         ..
                     } => {
                         func = function
                             .clone()
                             .materialize()?
                             .into_inner()
-                            .as_column_udf(output_dtype);
+                            .as_column_udf(output_field.dtype());
                         format_str = Some(fmt_str.to_string());
                     },
                     AExpr::Function {
