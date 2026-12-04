@@ -744,6 +744,87 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
     pl.LazyFrame({"a": [1]}).collect()
 
 
+class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    events: list[str]
+
+    def _after_resolve(self) -> None:
+        self.events.append(
+            f"warn:{threading.get_ident() == threading.main_thread().ident}"
+        )
+        warnings.warn("planning warning", UserWarning, stacklevel=2)
+
+
+def _warning_query(r: WarningResolver) -> pl.LazyFrame:
+    def execute(s: pl.Series) -> pl.Series:
+        r.events.append("execute")
+        return s
+
+    return r.lazy().select(pl.col("a").map_batches(execute, return_dtype=pl.Int64))
+
+
+def test_collect_batches_warns_on_the_first_poll_before_executing() -> None:
+    r = WarningResolver(pl.LazyFrame({"a": [1]}))
+    r.events = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        batches = _warning_query(r).collect_batches()
+        assert r.events == []
+        assert next(batches)["a"].to_list() == [1]
+        assert [str(w.message) for w in caught] == ["planning warning"]
+    assert r.events == ["warn:True", "execute"]
+
+
+def test_collect_batches_warning_as_error_stops_before_executing() -> None:
+    r = WarningResolver(pl.LazyFrame({"a": [1]}))
+    r.events = []
+    batches = _warning_query(r).collect_batches()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="planning warning"):
+            next(batches)
+    # Exhausted once the worker has exited: it did not execute.
+    assert list(batches) == []
+    assert r.events == ["warn:True"]
+
+
+def test_collect_batches_arrow_c_stream_warns_before_executing() -> None:
+    pa = pytest.importorskip("pyarrow")
+    r = WarningResolver(pl.LazyFrame({"a": [1]}))
+    r.events = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reader = pa.RecordBatchReader.from_stream(_warning_query(r).collect_batches())
+        assert reader.read_all().column("a").to_pylist() == [1]
+    assert [str(w.message) for w in caught] == ["planning warning"]
+    assert r.events == ["warn:True", "execute"]
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
+def test_collect_batches_does_not_plan_on_the_calling_thread() -> None:
+    class LoopSchemaResolver(LazyFrameResolver):
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self.loop = loop
+
+        def schema(self) -> SchemaDict:
+            # Served by the loop of the caller of `collect_batches`.
+            future = asyncio.run_coroutine_threadsafe(self._fetch(), self.loop)
+            return future.result(timeout=2)
+
+        async def _fetch(self) -> SchemaDict:
+            return {"a": pl.Int64}
+
+        def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:
+            return pl.LazyFrame({"a": [1]})
+
+    async def run() -> None:
+        lf = LoopSchemaResolver(asyncio.get_running_loop()).lazy()
+        batches = lf.collect_batches()
+        out = await asyncio.to_thread(list, batches)
+        assert [b["a"].to_list() for b in out] == [[1]]
+
+    _run(run())
+
+
 @pytest.mark.usefixtures("no_unclosed_event_loops")
 def test_lazyframe_resolver_query_in_a_udf_keeps_its_own_context() -> None:
     inner = ContextResolver(pl.LazyFrame({"a": [1]}))
