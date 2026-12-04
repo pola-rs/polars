@@ -33,6 +33,7 @@ from polars._typing import (
     ParquetMetadata,
 )
 from polars._utils.convert import negate_duration_string, parse_as_duration_string
+from polars._utils.deferred_warnings import flush_deferred_warnings_on_exit
 from polars._utils.expired import (
     RemovedParameter,
     RenamedParameter,
@@ -1365,10 +1366,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             optimizations = optimizations.__copy__()
             optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
             ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
-            if format == "tree":
-                return ldf.describe_optimized_plan_tree()
-            else:
-                return ldf.describe_optimized_plan()
+            with flush_deferred_warnings_on_exit():
+                if format == "tree":
+                    return ldf.describe_optimized_plan_tree()
+                else:
+                    return ldf.describe_optimized_plan()
 
         if format == "tree":
             return self._ldf.describe_plan_tree()
@@ -1510,16 +1512,17 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         optimizations._pyoptflags.streaming = engine_.plan_engine == "streaming"
         _ldf = self._ldf.with_optimizations(optimizations._pyoptflags)
 
-        if plan_stage == "ir":
-            dot = _ldf.to_dot(optimized)
-        elif plan_stage == "physical":
-            if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
-                dot = _ldf.to_dot_streaming_phys(optimized)
-            else:
+        with flush_deferred_warnings_on_exit():
+            if plan_stage == "ir":
                 dot = _ldf.to_dot(optimized)
-        else:
-            error_msg = f"invalid plan stage '{plan_stage}'"
-            raise TypeError(error_msg)
+            elif plan_stage == "physical":
+                if engine_.plan_engine == "streaming" or engine_.plan_engine == "auto":
+                    dot = _ldf.to_dot_streaming_phys(optimized)
+                else:
+                    dot = _ldf.to_dot(optimized)
+            else:
+                error_msg = f"invalid plan stage '{plan_stage}'"
+                raise TypeError(error_msg)
 
         return display_dot_graph(
             dot=dot,
@@ -2400,7 +2403,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         >>> schema.len()
         3
         """
-        return Schema(self._ldf.collect_schema(), check_dtypes=False)
+        with flush_deferred_warnings_on_exit():
+            return Schema(self._ldf.collect_schema(), check_dtypes=False)
 
     @overload
     def sink_parquet(
@@ -4277,7 +4281,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             (such as :func:`scan_delta`) then waits for the first batch to be
             requested before it executes, so that the warnings of its planning are
             issued on the requesting thread first; any other executes as soon as it
-            is planned.
+            is planned. Dropping the iterator before its first batch is requested
+            discards the pending warnings of the resolvers: nothing executed.
         engine
             Select the engine used to process the query (default ``"auto"``).
             A :class:`~.Engine` instance may also be passed. Supported engine

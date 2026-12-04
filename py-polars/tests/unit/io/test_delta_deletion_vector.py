@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import functools
+import gc
 import json
 import struct
 import sys
+import threading
+import time
 import uuid
 import warnings
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import quote
@@ -23,7 +28,14 @@ from polars.io.delta._scan_resolver import _extract_delta_deletion_vectors
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tests.conftest import PlMonkeyPatch
+
+# Without the polars-delta plugin, deletion vectors are read eagerly through deltalake.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:Install or upgrade polars-delta to read Delta deletion vectors:polars.exceptions.PerformanceWarning"
+)
 
 # NOTE
 # This file contains temporary homegrown logic with the sole purpose of generating
@@ -1092,15 +1104,402 @@ def test_scan_delta_dv_falls_back_without_decoder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from polars.exceptions import PerformanceWarning
+
     path = tmp_path / "delta_table"
     df = pl.DataFrame({"a": [1, 2, 3]})
     create_dv_table(path, df.to_arrow(), deleted_rows=[0])
 
     # Without the polars-delta plugin, descriptors cannot be decoded natively:
-    # use the eager DeltaTable.deletion_vectors() callback, without a warning.
+    # use the eager DeltaTable.deletion_vectors() callback.
     monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
     monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
     monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    with pytest.warns(PerformanceWarning, match="polars-delta.*lazily"):
+        out = pl.scan_delta(path).collect()
+    assert out["a"].to_list() == [2, 3]
+
+    # Choosing deltalake explicitly silences the warning.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert pl.scan_delta(path).collect()["a"].to_list() == [2, 3]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "sink",
+        "collect_batches",
+        "collect_all",
+        "collect_async",
+        "explain",
+        "explain_all",
+    ],
+)
+def test_scan_delta_dv_eager_warning_reaches_every_entry_point(
+    entry: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+
+    async def _collect_async() -> pl.DataFrame:
+        return await lf.collect_async()
+
+    lf = pl.scan_delta(path)
+    run: Callable[[], object] = {
+        "sink": lambda: lf.sink_parquet(tmp_path / "out.parquet"),
+        "collect_batches": lambda: pl.concat(lf.collect_batches()),
+        "collect_all": lambda: pl.collect_all([lf]),
+        "collect_async": lambda: asyncio.run(_collect_async()),
+        "explain": lambda: lf.explain(),
+        "explain_all": lambda: pl.explain_all([lf]),
+    }[entry]
+    with pytest.warns(PerformanceWarning, match="polars-delta.*lazily") as record:
+        run()
+    # Issued on this thread, once, not queued for a later call.
+    assert len([w for w in record if "lazily" in str(w.message)]) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        from polars._utils.deferred_warnings import flush_deferred_warnings
+
+        flush_deferred_warnings()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_warning_error_stops_a_sink_before_it_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+
+    out = tmp_path / "out.parquet"
+    seen: list[int] = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        # A retry after this failure must not find a complete output behind it.
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_parquet(out)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_batches(lambda df: seen.extend(df["a"]))
+        # The streaming `sink_delta` route commits nothing either.
+        target = tmp_path / "target"
+        pl.DataFrame({"a": [0]}).write_delta(target)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            pl.scan_delta(path).sink_delta(
+                target, mode="append", delta_write_options={"description": "x"}
+            )
+        assert DeltaTable(target).version() == 0
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            list(pl.scan_delta(path).collect_batches())
+        # Nothing was left queued for an unrelated query.
+        assert pl.LazyFrame({"a": [1]}).collect().height == 1
+    assert not out.exists()
+    assert seen == []
+
+
+def _dv_fallback_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[pl.LazyFrame, Path]:
+    """A scan that queues a planning warning, and a destination holding [99]."""
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    monkeypatch.setattr("polars.io.delta._plugin.use_plugin_planner", lambda: False)
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    out = tmp_path / "out.parquet"
+    pl.DataFrame({"a": [99]}).write_parquet(out)
+    return pl.scan_delta(path), out
+
+
+async def _await_sink(entry: str, lf: pl.LazyFrame, out: Path) -> object:
+    sink = lf.sink_parquet(out, lazy=True)
+    if entry == "collect_async":
+        return await sink.collect_async()
+    return await pl.collect_all_async([sink])
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("entry", ["collect_async", "collect_all_async"])
+def test_scan_delta_dv_warning_error_stops_an_async_sink_before_it_writes(
+    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            asyncio.run(_await_sink(entry, lf, out))
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("entry", ["collect_async", "collect_all_async", "frame"])
+def test_scan_delta_dv_async_warning_is_issued_once_and_the_query_runs(
+    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+
+    async def run() -> object:
+        if entry == "frame":
+            return await lf.collect_async()
+        return await _await_sink(entry, lf, out)
+
+    with pytest.warns(PerformanceWarning, match="polars-delta.*lazily") as record:
+        result = asyncio.run(run())
+    if entry == "frame":
+        assert result["a"].to_list() == [2, 3]  # type: ignore[index]
+    else:
+        assert pl.read_parquet(out)["a"].to_list() == [2, 3]
+    assert len([w for w in record if "lazily" in str(w.message)]) == 1
+
+
+@pytest.mark.write_disk
+def test_async_hands_off_to_the_loop_only_for_a_queued_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars._utils import async_
+
+    posted: list[int] = []
+    original = async_._AioHandle._post_warnings
+
+    def spy(self: object, issue: Callable[[], None]) -> None:
+        posted.append(1)
+        original(self, issue)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(async_._AioHandle, "_post_warnings", spy)
+    plain = tmp_path / "plain.parquet"
+    asyncio.run(_await_sink("collect_async", pl.LazyFrame({"a": [1]}), plain))
+    assert pl.read_parquet(plain)["a"].to_list() == [1]
+    assert posted == []
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    with pytest.warns(Warning, match="lazily"):
+        asyncio.run(_await_sink("collect_async", lf, out))
+    assert posted == [1]
+
+
+def _watch_worker_return(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+    from polars._utils import async_
+
+    finished = threading.Event()
+    original = async_._AioHandle._callback
+
+    def callback(self: object, obj: object) -> None:
+        finished.set()
+        original(self, obj)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(async_._AioHandle, "_callback", callback)
+    return finished
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_cancelled_async_sink_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    finished = _watch_worker_return(monkeypatch)
+    cancelled = threading.Event()
+    original = DeltaScanResolver._after_resolve
+
+    def held(self: DeltaScanResolver) -> None:
+        # Planning has queued its warning; wait until the caller was cancelled (which
+        # drains the queue) before the worker checks it.
+        assert cancelled.wait(60)
+        original(self)
+
+    monkeypatch.setattr(DeltaScanResolver, "_after_resolve", held)
+
+    async def main() -> None:
+        task = asyncio.ensure_future(_await_sink("collect_async", lf, out))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        cancelled.set()
+        # The worker returns, without executing.
+        assert await asyncio.get_running_loop().run_in_executor(None, finished.wait, 60)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        asyncio.run(main())
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+async def _wait_for_values(out: Path, expected: list[int]) -> None:
+    for _ in range(600):
+        try:
+            if pl.read_parquet(out)["a"].to_list() == expected:
+                return
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    pytest.fail("the sink did not write")
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("warned", [True, False])
+def test_async_sink_nobody_awaits_still_runs(
+    warned: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if warned:
+        lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    else:
+        lf, out = pl.LazyFrame({"a": [2, 3]}), tmp_path / "out.parquet"
+
+    async def main() -> None:
+        lf.sink_parquet(out, lazy=True).collect_async()
+        gc.collect()
+        await _wait_for_values(out, [2, 3])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        asyncio.run(main())
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("shielded", [False, True])
+def test_async_sink_kept_only_by_the_loop_survives_gc_while_planning(
+    shielded: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    release = threading.Event()
+    original = DeltaScanResolver._after_resolve
+
+    def held(self: DeltaScanResolver) -> None:
+        assert release.wait(60)
+        original(self)
+
+    monkeypatch.setattr(DeltaScanResolver, "_after_resolve", held)
+
+    async def job() -> None:
+        sink = lf.sink_parquet(out, lazy=True)
+        if shielded:
+            await asyncio.shield(sink.collect_async())
+        else:
+            await sink.collect_async()
+
+    async def main() -> None:
+        task = asyncio.ensure_future(job())
+        await asyncio.sleep(0.2)
+        if shielded:
+            task.cancel()
+        del task
+        gc.collect()
+        release.set()
+        await _wait_for_values(out, [2, 3])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        asyncio.run(main())
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_dropped_async_sink_on_an_unrun_loop_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    finished = _watch_worker_return(monkeypatch)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = lf.sink_parquet(out, lazy=True).collect_async()
+            del result
+            gc.collect()
+            # Nobody can await it any more: the worker returns, without executing.
+            assert finished.wait(60)
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_auto_streaming_async_sink_stops_before_it_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    monkeypatch.setenv("POLARS_AUTO_STREAMING", "1")
+
+    async def run() -> object:
+        return await lf.sink_parquet(out, lazy=True).collect_async(engine="in-memory")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            asyncio.run(run())
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("error", [True, False])
+def test_scan_delta_dv_gevent_polling_without_switching(
+    error: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    gevent = pytest.importorskip("gevent")
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    result = lf.sink_parquet(out, lazy=True).collect_async(gevent=True)
+    start = time.monotonic()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if error else "ignore", PerformanceWarning)
+        # A caller that never yields to the hub polls: the warnings still get issued.
+        with pytest.raises(PerformanceWarning) if error else nullcontext():
+            while time.monotonic() - start < 30:
+                try:
+                    result.get(block=False)
+                    break
+                except gevent.Timeout:
+                    time.sleep(0.01)
+            else:
+                pytest.fail("the query did not finish")
+    assert time.monotonic() - start < 30
+    assert pl.read_parquet(out)["a"].to_list() == ([99] if error else [2, 3])
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("error", [True, False])
+def test_scan_delta_dv_gevent_async_sink_handoff(
+    error: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    pytest.importorskip("gevent")
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    result = lf.sink_parquet(out, lazy=True).collect_async(gevent=True)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("error" if error else "always", PerformanceWarning)
+        if error:
+            with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+                result.get(timeout=60)
+        else:
+            result.get(timeout=60)
+    expected = [99] if error else [2, 3]
+    assert pl.read_parquet(out)["a"].to_list() == expected
+    if not error:
+        assert len([w for w in record if "lazily" in str(w.message)]) == 1

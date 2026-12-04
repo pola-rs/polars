@@ -642,18 +642,40 @@ impl LazyFrame {
     ///
     /// The query is optimized prior to execution.
     pub fn collect_with_engine(self, engine: Engine) -> PolarsResult<QueryResult> {
+        self.collect_with_engine_checked(engine, || Ok(()))
+    }
+
+    /// Like [`collect_with_engine`](Self::collect_with_engine), but calls `before_run` on this
+    /// thread once the query is resolved and optimized, and before anything executes: an error
+    /// stops the query with no effect. With `POLARS_AUTO_STREAMING=1` it is called after each
+    /// planning, so again when the query falls back to the normal engine.
+    pub fn collect_with_engine_checked(
+        self,
+        engine: Engine,
+        mut before_run: impl FnMut() -> PolarsResult<()>,
+    ) -> PolarsResult<QueryResult> {
         let engine = self.resolve_engine(engine);
 
         if engine != Engine::Streaming
             && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
         {
             feature_gated!("streaming", {
-                if let Some(r) = self.clone()._collect_with_streaming_suppress_todo_panic() {
+                if let Some(r) = self
+                    .clone()
+                    ._collect_with_streaming_suppress_todo_panic(&mut before_run)
+                {
                     return r;
                 }
             })
         }
-        self.plan_with_engine(engine)?.run()
+        let planned = self.plan_with_engine(engine)?;
+        if let Err(err) = before_run() {
+            if let Some(o) = planned.observer.as_ref() {
+                o.on_query_failed(&err)
+            }
+            return Err(err);
+        }
+        planned.run()
     }
 
     fn resolve_engine(&self, engine: Engine) -> Engine {
@@ -720,6 +742,17 @@ impl LazyFrame {
         engine: Engine,
         opt_state: OptFlags,
     ) -> PolarsResult<Vec<DataFrame>> {
+        Self::collect_all_with_engine_checked(plans, engine, opt_state, || Ok(()))
+    }
+
+    /// [`collect_all_with_engine`](Self::collect_all_with_engine) with the
+    /// [`before_run`](Self::collect_with_engine_checked) check.
+    pub fn collect_all_with_engine_checked(
+        plans: Vec<DslPlan>,
+        engine: Engine,
+        opt_state: OptFlags,
+        before_run: impl FnMut() -> PolarsResult<()>,
+    ) -> PolarsResult<Vec<DataFrame>> {
         if plans.is_empty() {
             return Ok(Vec::new());
         }
@@ -729,7 +762,7 @@ impl LazyFrame {
             opt_state,
             cached_arena: Default::default(),
         }
-        .collect_with_engine(engine)
+        .collect_with_engine_checked(engine, before_run)
         .map(|r| r.unwrap_multiple())
     }
 
@@ -807,7 +840,6 @@ impl LazyFrame {
             polars_core::runtime::ASYNC.spawn_blocking(move || {
                 let _scope = scope.as_ref().map(|s| s());
                 let engine = ldf.resolve_engine(engine);
-                // `POLARS_AUTO_STREAMING` plans as it executes.
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // `POLARS_AUTO_STREAMING` plans as it executes.
                     if engine != Engine::Streaming
@@ -923,6 +955,7 @@ impl LazyFrame {
     #[cfg(feature = "streaming")]
     fn _collect_with_streaming_suppress_todo_panic(
         mut self,
+        before_run: &mut dyn FnMut() -> PolarsResult<()>,
     ) -> Option<PolarsResult<polars_core::query_result::QueryResult>> {
         self.opt_state |= OptFlags::STREAMING;
         let mut ir_plan = match self.to_alp_optimized() {
@@ -931,6 +964,10 @@ impl LazyFrame {
         };
 
         ir_plan.ensure_root_node_is_sink();
+
+        if let Err(e) = before_run() {
+            return Some(Err(e));
+        }
 
         let f = || {
             polars_stream::run_query(
@@ -2625,6 +2662,17 @@ impl CollectBatches {
         Ok(())
     }
 
+    /// Start, wait for the planning, tell the resolvers on this thread, then let the query
+    /// execute, if the first poll has not done so yet. An error is that of planning, or of the
+    /// resolvers' notification (the query then never executes).
+    pub fn prepare(&mut self) -> PolarsResult<()> {
+        self.start()?;
+        match self.planned.take() {
+            Some(planned) => self.await_planning(planned),
+            None => Ok(()),
+        }
+    }
+
     /// Wait for the planning, tell the resolvers on this thread, then execute the query.
     fn await_planning(&mut self, planned: std::sync::mpsc::Receiver<Planned>) -> PolarsResult<()> {
         let (resolvers, held) = planned.recv().map_err(
@@ -2643,11 +2691,8 @@ impl Iterator for CollectBatches {
     type Item = PolarsResult<DataFrame>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.start().ok();
-        if let Some(planned) = self.planned.take() {
-            if let Err(e) = self.await_planning(planned) {
-                return Some(Err(e));
-            }
+        if let Err(e) = self.prepare() {
+            return Some(Err(e));
         }
         self.recv.recv().ok()
     }

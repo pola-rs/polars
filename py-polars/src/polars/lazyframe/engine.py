@@ -8,6 +8,12 @@ from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 from polars._dependencies import import_optional
 from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
+from polars._utils.deferred_warnings import (
+    collect_warnings_into,
+    flush_deferred_warnings,
+    flush_deferred_warnings_on_exit,
+    new_warning_queue,
+)
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_df
 from polars._warnings import issue_warning
@@ -403,11 +409,15 @@ class _LocalEngine(Engine):
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
         if background:
             issue_unstable_warning("background mode is considered unstable.")
-            return InProcessQuery(ldf.collect_concurrently())
+            # Planned on this thread by `collect_concurrently`: its warnings are issued
+            # (or raised) before the handle is returned, not by the next query.
+            with flush_deferred_warnings_on_exit():
+                return InProcessQuery(ldf.collect_concurrently())
 
         if post_opt_callback is not None:
             callback = post_opt_callback
-        return wrap_df(ldf.collect(self.name, callback))
+        with flush_deferred_warnings_on_exit():
+            return wrap_df(ldf.collect(self.name, callback))
 
     def collect_async(
         self,
@@ -424,7 +434,10 @@ class _LocalEngine(Engine):
         result: AsyncResult[DataFrame] = (
             _GeventDataFrameResult() if gevent else _AioDataFrameResult()
         )
-        ldf.collect_with_callback(self.name, result._callback)
+        with collect_warnings_into(result.warnings):
+            ldf.collect_with_callback(
+                self.name, result._callback, result._before_execute
+            )
         return result
 
     def collect_batches(
@@ -438,14 +451,20 @@ class _LocalEngine(Engine):
     ) -> _CollectBatches:
         optimizations = self._with_monitoring(optimizations)
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
-        return _CollectBatches(
-            ldf.collect_batches(
-                engine=self.name,
-                maintain_order=maintain_order,
-                chunk_size=chunk_size,
-                lazy=lazy,
+        # Planned on a worker, in this context: the warnings of the resolvers join this
+        # queue, and the first poll (or the arrow export) issues them before the query
+        # executes.
+        queue = new_warning_queue()
+        with collect_warnings_into(queue):
+            return _CollectBatches(
+                ldf.collect_batches(
+                    engine=self.name,
+                    maintain_order=maintain_order,
+                    chunk_size=chunk_size,
+                    lazy=lazy,
+                ),
+                queue,
             )
-        )
 
     def collect_all(
         self, lfs: Iterable[LazyFrame], *, optimizations: QueryOptFlags
@@ -453,9 +472,10 @@ class _LocalEngine(Engine):
         import polars._plr as plr
 
         optimizations = self._with_monitoring(optimizations)
-        out = plr.collect_all(
-            [lf._ldf for lf in lfs], self.name, optimizations._pyoptflags
-        )
+        with flush_deferred_warnings_on_exit():
+            out = plr.collect_all(
+                [lf._ldf for lf in lfs], self.name, optimizations._pyoptflags
+            )
         return [wrap_df(pydf) for pydf in out]
 
     def collect_all_async(
@@ -471,12 +491,14 @@ class _LocalEngine(Engine):
         result: AsyncResult[list[DataFrame]] = (
             _GeventDataFrameResult() if gevent else _AioDataFrameResult()
         )
-        plr.collect_all_with_callback(
-            [lf._ldf for lf in lfs],
-            self.name,
-            optimizations._pyoptflags,
-            result._callback_all,
-        )
+        with collect_warnings_into(result.warnings):
+            plr.collect_all_with_callback(
+                [lf._ldf for lf in lfs],
+                self.name,
+                optimizations._pyoptflags,
+                result._callback_all,
+                result._before_execute,
+            )
         return result
 
     def sink_parquet(
@@ -680,17 +702,38 @@ class _LocalEngine(Engine):
 class _CollectBatches:
     """Iterator over the batches produced by `Engine.collect_batches`."""
 
-    def __init__(self, inner: PyCollectBatches) -> None:
+    def __init__(self, inner: PyCollectBatches, queue: list[Any]) -> None:
         self._inner = inner
+        self._queue = queue
 
     def __iter__(self) -> _CollectBatches:
         return self
 
     def __next__(self) -> DataFrame:
-        return wrap_df(next(self._inner))
+        # The first poll issues the warnings of the planning (in `_after_resolve`, from
+        # this queue) before the query executes: a warning raised as an error stops it.
+        try:
+            with collect_warnings_into(self._queue):
+                return wrap_df(next(self._inner))
+        except StopIteration:
+            raise
+        except BaseException:
+            self._flush_failed()
+            raise
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
-        return self._inner.__arrow_c_stream__(requested_schema)
+        # Issued here rather than in a consumer's `get_next`, which may hold the GIL.
+        try:
+            with collect_warnings_into(self._queue):
+                return self._inner.__arrow_c_stream__(requested_schema)
+        except BaseException:
+            self._flush_failed()
+            raise
+
+    def _flush_failed(self) -> None:
+        # A planning error stops the poll before `_after_resolve` issued the queued
+        # warnings: issue them as `collect` does, ahead of the error.
+        flush_deferred_warnings(failed=True, queue=self._queue)
 
 
 class _AutoEngine(_LocalEngine):

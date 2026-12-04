@@ -174,6 +174,121 @@ def test_delta_plugin_failed_schema_attempt_is_retried(
     assert calls == [True, True]
 
 
+def test_delta_plugin_schema_warning_can_reenter_restored_scan(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    data = pl.DataFrame({"a": [1]})
+    data.write_delta(tmp_path)
+    scan = pl.scan_delta(tmp_path)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import deltalake
+import polars as pl
+import pyarrow
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+scan = pickle.loads(sys.stdin.buffer.read())
+inside = False
+
+# CPython 3.14 holds the warnings lock while it calls this hook, so the re-entered
+# resolve, on another thread, must not touch `warnings`: it must not import them
+# (above) or warn again.
+def reenter(message, category, filename, lineno, file=None, line=None):
+    global inside
+    if not inside and "Install polars-delta" in str(message):
+        inside = True
+        assert scan.collect_schema() == {"a": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = reenter
+assert pl.concat([scan.filter(pl.col("a") == i) for i in range(2)]).collect_schema() == {
+    "a": pl.Int64,
+}
+assert inside
+""",
+        ],
+        input=pickle.dumps(scan),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "2",
+        },
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
+def test_delta_plugin_resolver_warning_hook_can_collect_another_scan(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    pytest.importorskip("deltalake")
+    scans = []
+    for name in ("a", "b"):
+        pl.DataFrame({name: [1]}).write_delta(tmp_path / name)
+        scans.append(pl.scan_delta(tmp_path / name))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import pickle
+import sys
+import warnings
+
+import deltalake
+import polars as pl
+import pyarrow
+
+os.environ.pop("POLARS_DELTA_PLANNER", None)
+sys.modules["polars_delta"] = None
+a, b = pickle.loads(sys.stdin.buffer.read())
+seen = []
+
+# Resolver warnings are issued on the calling thread, not on a resolver worker: on
+# CPython 3.14 a hook that collects another scan while the warnings lock is held
+# waits for a second worker that warns too.
+def hook(message, category, filename, lineno, file=None, line=None):
+    # Two blocking threads in use at once, which depends on timing, also warns.
+    if "POLARS_MAX_BLOCKING_THREAD_COUNT" in str(message):
+        return
+    seen.append(str(message))
+    if len(seen) == 1:
+        assert b.collect_schema() == {"b": pl.Int64}
+
+warnings.simplefilter("always", pl.exceptions.PerformanceWarning)
+warnings.showwarning = hook
+assert a.collect_schema() == {"a": pl.Int64}
+assert len(seen) == 2, seen
+""",
+        ],
+        input=pickle.dumps(scans),
+        capture_output=True,
+        env={
+            **os.environ,
+            "POLARS_MAX_BLOCKING_THREAD_COUNT": "2",
+            "POLARS_PYTHON_SCAN_RESOLVE_THREADS": "1",
+        },
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def test_delta_plugin_schema_pins_snapshot(tmp_path: Path) -> None:
     path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
     scan = pl.scan_delta(path)
@@ -742,9 +857,36 @@ def test_delta_plugin_deserialization_selects_receiver_planner(
 
     monkeypatch.setitem(sys.modules, "polars_delta", None)
     restored = pickle.loads(serialized)
+    with pytest.warns(pl.exceptions.PerformanceWarning, match="Install polars-delta"):
+        assert_frame_equal(restored.collect(), expected)
+
+
+@pytest.mark.parametrize("pruned_sibling", [False, True])
+def test_delta_plugin_schema_warning_stops_a_sink_with_a_pruned_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pruned_sibling: bool
+) -> None:
+    import sys
+
+    pl.DataFrame({"a": [1]}).write_delta(tmp_path / "t")
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    serialized = pickle.dumps(pl.scan_delta(tmp_path / "t"))
+    monkeypatch.setitem(sys.modules, "polars_delta", None)
+    # The restored scan has no schema: inferring it queues the missing-plugin warning.
+    lf = pickle.loads(serialized)
+    if pruned_sibling:
+        # The scan is removed from the plan, a sibling would still write.
+        lf = pl.concat([lf.filter(pl.lit(False)), pl.LazyFrame({"a": [1]})])
+    dest = tmp_path / "out.parquet"
+    pl.DataFrame({"a": [99]}).write_parquet(dest)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert_frame_equal(restored.collect(), expected)
+        with pytest.raises(
+            pl.exceptions.PerformanceWarning, match="Install polars-delta"
+        ):
+            lf.sink_parquet(
+                dest, optimizations=pl.QueryOptFlags(predicate_pushdown=False)
+            )
+    assert_frame_equal(pl.read_parquet(dest), pl.DataFrame({"a": [99]}))
 
 
 @pytest.mark.parametrize("error", [NotImplementedError, pl.exceptions.ComputeError])
@@ -793,9 +935,36 @@ def test_delta_plugin_missing_package(
         with pytest.raises(ModuleNotFoundError, match="polars_delta"):
             pl.scan_delta(path).collect()
     else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with pytest.warns(
+            pl.exceptions.PerformanceWarning, match="Install polars-delta"
+        ):
             assert_frame_equal(pl.scan_delta(path).collect(), pl.DataFrame({"a": [1]}))
+
+
+def test_delta_plugin_missing_package_warning_points_at_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _table(tmp_path / "t", [_field("a", "long")], [pl.DataFrame({"a": [1]})])
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    original_import = importlib.import_module
+
+    def missing(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "polars_delta":
+            msg = "No module named 'polars_delta'"
+            raise ModuleNotFoundError(msg, name="polars_delta")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", missing)
+    with pytest.warns(
+        pl.exceptions.PerformanceWarning, match="Install polars-delta"
+    ) as record:
+        lf = pl.scan_delta(path)
+    assert [w.filename for w in record] == [__file__]
+    # The planner is chosen once for the scan: resolving it does not warn again.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert_frame_equal(lf.collect(), pl.DataFrame({"a": [1]}))
+        assert_frame_equal(lf.collect(), pl.DataFrame({"a": [1]}))
 
 
 def test_delta_plugin_planner_variable_read_at_collect(
@@ -831,8 +1000,9 @@ def test_delta_plugin_unsupported_contract(
             pl.scan_delta(path).collect()
     else:
         monkeypatch.delenv("POLARS_DELTA_PLANNER")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with pytest.warns(
+            pl.exceptions.PerformanceWarning, match="upgrade polars-delta"
+        ):
             assert_frame_equal(pl.scan_delta(path).collect(), pl.DataFrame({"a": [1]}))
 
 

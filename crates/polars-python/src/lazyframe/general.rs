@@ -732,12 +732,13 @@ impl PyLazyFrame {
     }
 
     #[cfg(feature = "async")]
-    #[pyo3(signature = (engine, lambda))]
+    #[pyo3(signature = (engine, lambda, before_execute))]
     fn collect_with_callback(
         &self,
         py: Python<'_>,
         engine: Wrap<Engine>,
         lambda: Py<PyAny>,
+        before_execute: Py<PyAny>,
     ) -> PyResult<()> {
         // The resolvers run on the worker, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
@@ -748,8 +749,11 @@ impl PyLazyFrame {
             // thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
                 let _caller_context = caller_context.enter();
+                // Called once the query is planned: a raised exception stops it unexecuted.
+                let before_run =
+                    || Python::attach(|py| before_execute.call0(py).map(drop)).map_err(Into::into);
                 let result = ldf
-                    .collect_with_engine(engine.0)
+                    .collect_with_engine_checked(engine.0, before_run)
                     .map(|r| match r {
                         QueryResult::Single(df) => df,
                         // TODO: Should return query results
@@ -1790,6 +1794,13 @@ impl PyCollectBatches {
         py.enter_polars(move || inner.with(|b| b.start()).and_then(|r| r))
     }
 
+    /// Wait for the planning (releasing the GIL, a resolver may need it), issue the warnings
+    /// of the resolvers, and let the query execute.
+    fn prepare(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
+        py.enter_polars(move || inner.with(|b| b.prepare()).and_then(|r| r))
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -1808,6 +1819,8 @@ impl PyCollectBatches {
         py: Python<'py>,
         requested_schema: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
+        // A warning raised as an error stops the export here, before anything executes.
+        self.prepare(py)?;
         let mut ldf = self.ldf.clone();
         // Resolving the schema can call back into Python from another thread (e.g. a
         // `PythonDataset` scan, as produced by `scan_delta` / `scan_iceberg`). Holding

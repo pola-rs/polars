@@ -9,9 +9,14 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import polars as pl
+from polars._utils.deferred_warnings import (
+    defer_warnings,
+    flush_current_query_warnings,
+    issue_deferrable_warning,
+)
 from polars._utils.logging import eprint
 from polars._utils.various import parse_version
-from polars.exceptions import ComputeError, SchemaError
+from polars.exceptions import ComputeError, PerformanceWarning, SchemaError
 from polars.io.cloud.credential_provider._providers import (
     _get_credentials_from_provider_expiry_aware,
 )
@@ -287,10 +292,11 @@ class DeltaScanResolver(
     def _plugin_scan(self, **options: Any) -> tuple[LazyFrame | None, int] | None:
         from polars.io.delta._plugin import (
             IncompatiblePluginError,
+            _choose_plugin_planner,
             _planner,
+            _warn_plugin_unusable,
             plugin_planner_required,
             plugin_scan,
-            use_plugin_planner,
         )
 
         if self.use_pyarrow:
@@ -309,7 +315,12 @@ class DeltaScanResolver(
             # The environment variable is read at collect, whatever it was at scan.
             self._plugin_enabled = None
         if self._plugin_enabled is None:
-            self._plugin_enabled = use_plugin_planner()
+            self._plugin_enabled, warn = _choose_plugin_planner()
+            if warn is not None:
+                # After recording the choice: CPython 3.14 holds a lock across a
+                # warnings hook, which can resolve this scan again on another thread
+                # that would warn too, and wait for the lock held here.
+                warn()
         if not self._plugin_enabled:
             return None
         if (
@@ -367,7 +378,7 @@ class DeltaScanResolver(
         except IncompatiblePluginError:
             if plugin_planner_required():
                 raise
-            # An installed `polars-delta` of another contract: use deltalake.
+            _warn_plugin_unusable("it is incompatible with this version of Polars")
             self._plugin_enabled = False
             return None
 
@@ -465,6 +476,10 @@ class DeltaScanResolver(
         )
 
     #
+    def _after_resolve(self) -> None:
+        # Planning is over, nothing has executed: issue the warnings it raised.
+        flush_current_query_warnings()
+
     # LazyFrameResolver interface functions
     #
 
@@ -485,6 +500,11 @@ class DeltaScanResolver(
         )
 
     def _try_shared_schema(self) -> Schema | None:
+        # The Rust side calls this and `_unshared_schema` on a worker thread.
+        with defer_warnings():
+            return self._load_shared_schema()
+
+    def _load_shared_schema(self) -> Schema | None:
         if self._schema is not None:
             return self._schema
         if self.use_pyarrow:
@@ -499,6 +519,10 @@ class DeltaScanResolver(
         return self._schema
 
     def _unshared_schema(self) -> Schema:
+        with defer_warnings():
+            return self._load_unshared_schema()
+
+    def _load_unshared_schema(self) -> Schema:
         if self._schema is None:
             table = self.table()
             if self.use_pyarrow:
@@ -548,11 +572,12 @@ class DeltaScanResolver(
         if projection is not None:
             projection = list(dict.fromkeys([*projection, *filter_columns]))
         statistics_filter_columns = filter_columns or None
-        frame, version_key = self._resolve_scan(
-            existing_resolved_version_key=existing_resolved_version_key,
-            projection=projection,
-            filter_columns=statistics_filter_columns,
-        )
+        with defer_warnings():
+            frame, version_key = self._resolve_scan(
+                existing_resolved_version_key=existing_resolved_version_key,
+                projection=projection,
+                filter_columns=statistics_filter_columns,
+            )
         return frame, ResolvedLazyFrameProps(version_key=version_key)
 
     def _resolve_scan(
@@ -742,9 +767,36 @@ class DeltaScanResolver(
                 msg = (
                     f"reading delta deletion vectors requires "
                     f"deltalake >= {'.'.join(str(v) for v in dv_min_version)}, "
-                    f"found {installed}."
+                    f"found {installed}"
                 )
-                raise ImportError(msg)
+                if not decoder_available:
+                    msg += (
+                        "; alternatively install polars-delta, which plans the "
+                        "table itself"
+                    )
+                raise ImportError(msg + ".")
+            if not decoder_available:
+                from polars.io.delta._plugin import (
+                    PLANNER_ENV_VAR,
+                    _planner,
+                    dv_decoder_supported_build,
+                )
+
+                if not dv_decoder_supported_build():
+                    reason = (
+                        "This Polars build cannot decode Delta deletion vectors "
+                        "natively (it lacks cloud and parquet support)"
+                    )
+                else:
+                    reason = "Install or upgrade polars-delta to read Delta deletion vectors lazily"
+                if _planner() != "deltalake":
+                    issue_deferrable_warning(
+                        f"{reason}. Loading them eagerly through "
+                        "DeltaTable.deletion_vectors(); set "
+                        f"{PLANNER_ENV_VAR}=deltalake to use deltalake without "
+                        "this warning.",
+                        PerformanceWarning,
+                    )
 
             def _deletion_vector_callback(
                 requested_paths: pl.DataFrame,
