@@ -1,32 +1,33 @@
+mod build;
+mod flush;
+mod probe;
+
 use std::sync::Arc;
 
-use polars_arrow::array::BooleanArray;
-use polars_arrow::array::builder::ShareStrategy;
-use polars_arrow::bitmap::{BitmapBuilder, MutableBitmap};
 use polars_async::executor::{self, TaskMetricAggregator};
 use polars_core::config;
-use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
-use polars_core::runtime::{ASYNC, RAYON};
+use polars_core::runtime::ASYNC;
 use polars_core::schema::Schema;
 use polars_defs::join::{JoinArgs, JoinBuildSide, JoinType, MaintainOrderJoin};
 use polars_expr::groups::{Grouper, new_hash_grouper};
 use polars_expr::hash_keys::{HashKeys, KeyEncoder};
-use polars_ooc::{MostRecentSpillContext, SpillFrame};
+use polars_ooc::MostRecentSpillContext;
 use polars_plan::plans::options::RuntimeFilter;
 use polars_utils::IdxSize;
-use polars_utils::cardinality_sketch::CardinalitySketch;
-use polars_utils::hashing::HashPartitioner;
 use polars_utils::itertools::Itertools;
 use polars_utils::relaxed_cell::RelaxedCell;
-use polars_utils::sparse_init_vec::SparseInitVec;
-use rayon::prelude::*;
 
-use super::runtime_filter::{KeyFilterBuilder, RuntimeFilters};
+use self::build::BuildState;
+use self::flush::SemiAntiFlushTable;
+use self::probe::ProbeState;
+use super::flush::FlushState;
+use super::runtime_filter::RuntimeFilters;
+use super::tuning::JoinTuning;
 use super::utils::{JoinSampleStats, LEFT_BUILD_MARGIN, UNIQUE_BUILD_MARGIN};
 use super::{
-    BufferedStream, LOPSIDED_ESTIMATE_FACTOR, LOPSIDED_SAMPLE_FACTOR, build_side_left,
-    emit_morsel_size, sample_sink, select_key_columns, send_frames,
+    BufferedStream, LOPSIDED_ESTIMATE_FACTOR, LOPSIDED_SAMPLE_FACTOR, build_side_left, sample_sink,
+    select_key_columns,
 };
 use crate::expression::StreamExpr;
 use crate::nodes::compute_node_prelude::*;
@@ -61,6 +62,7 @@ struct SemiAntiJoinParams {
     nulls_equal: bool,
     is_anti: bool,
     return_bool: bool,
+    preserve_order: bool,
     build_side: Option<JoinBuildSide>,
     // Key filters for the scans below the planned probe side, set once from
     // the build of the planned build side.
@@ -94,10 +96,17 @@ impl SemiAntiJoinParams {
         self.is_anti && self.left_is_build()
     }
 
-    /// Whether null keys get a group when the given side is built. The rows
-    /// of an anti join's left side must stay, whatever their keys.
+    /// Whether the rows with a null key are kept when the given side is built:
+    /// when nulls are valid keys, and for the left side of an anti join, whose
+    /// rows without a match are all output.
     fn null_is_valid_when_built(&self, left: bool) -> bool {
         self.nulls_equal || (self.is_anti && left)
+    }
+
+    /// Whether partitions can be stored and flushed: for an unordered join
+    /// that outputs rows.
+    fn can_store_partitions(&self) -> bool {
+        !self.return_bool && !self.preserve_order
     }
 
     /// Whether the join outputs nothing when no build rows came in.
@@ -111,6 +120,7 @@ pub struct SemiAntiJoinNode {
     params: SemiAntiJoinParams,
     grouper: Box<dyn Grouper>,
     spill_ctx: MostRecentSpillContext,
+    tuning: JoinTuning,
 }
 
 impl SemiAntiJoinNode {
@@ -165,6 +175,7 @@ impl SemiAntiJoinNode {
             nulls_equal: args.nulls_equal,
             return_bool,
             is_anti,
+            preserve_order: args.maintain_order != MaintainOrderJoin::None,
             build_side: args.build_side,
             runtime_filters,
             sample_limit,
@@ -172,7 +183,6 @@ impl SemiAntiJoinNode {
         };
         let state = if left_is_build.is_some() {
             SemiAntiJoinState::Build(BuildState::new(
-                num_pipelines,
                 num_pipelines,
                 &params,
                 BufferedStream::default(),
@@ -194,15 +204,17 @@ impl SemiAntiJoinNode {
             params,
             grouper,
             spill_ctx: MostRecentSpillContext::new("semi-anti-join".into(), task_metrics),
+            tuning: JoinTuning::from_env(),
         })
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SemiAntiJoinState {
     Sample(SampleState),
     Build(BuildState),
     Probe(ProbeState),
-    EmitBuild(EmitBuildState),
+    Flush(FlushState<SemiAntiFlushTable>),
     Done,
 }
 
@@ -516,13 +528,7 @@ impl SampleState {
             core::mem::swap(&mut sampled_build_morsels, &mut sampled_probe_morsels);
         }
 
-        let partitioner = HashPartitioner::new(state.num_pipelines, 0);
-        let mut build_state = BuildState::new(
-            state.num_pipelines,
-            state.num_pipelines,
-            params,
-            sampled_probe_morsels,
-        );
+        let mut build_state = BuildState::new(state.num_pipelines, params, sampled_probe_morsels);
 
         // Simulate the sample build morsels flowing into the build side.
         if !sampled_build_morsels.is_empty() {
@@ -535,14 +541,7 @@ impl SampleState {
                 for (local_builder, recv) in build_state.local_builders.iter_mut().zip(receivers) {
                     join_handles.push(scope.spawn_task(
                         TaskPriority::High,
-                        BuildState::partition_and_sink(
-                            recv,
-                            local_builder,
-                            partitioner.clone(),
-                            params,
-                            state,
-                            spill_ctx,
-                        ),
+                        BuildState::sink(recv, local_builder, params, state, spill_ctx),
                     ));
                 }
 
@@ -556,551 +555,6 @@ impl SampleState {
         }
 
         Ok(build_state)
-    }
-}
-
-#[derive(Default)]
-struct LocalBuilder {
-    // The complete list of keys as seen by this builder.
-    keys: Vec<HashKeys>,
-
-    // The output rows of each morsel, when the left side is built.
-    payload: Vec<SpillFrame>,
-
-    // A cardinality sketch per partition for the keys seen by this builder.
-    sketch_per_p: Vec<CardinalitySketch>,
-
-    // key_idxs_values_per_p[p][start..stop] contains the offsets into keys[i]
-    // for partition p, where start, stop are:
-    // let start = key_idxs_offsets[i * num_partitions + p];
-    // let stop = key_idxs_offsets[(i + 1) * num_partitions + p];
-    key_idxs_values_per_p: Vec<Vec<IdxSize>>,
-    key_idxs_offsets_per_p: Vec<usize>,
-    // The key of each runtime filter seen by this builder.
-    key_filters: Vec<KeyFilterBuilder>,
-}
-
-struct BuildState {
-    local_builders: Vec<LocalBuilder>,
-    sampled_probe_morsels: BufferedStream,
-}
-
-impl BuildState {
-    fn new(
-        num_pipelines: usize,
-        num_partitions: usize,
-        params: &SemiAntiJoinParams,
-        sampled_probe_morsels: BufferedStream,
-    ) -> Self {
-        let local_builders = (0..num_pipelines)
-            .map(|_| LocalBuilder {
-                keys: Vec::new(),
-                payload: Vec::new(),
-                sketch_per_p: vec![CardinalitySketch::default(); num_partitions],
-                key_idxs_values_per_p: vec![Vec::new(); num_partitions],
-                key_idxs_offsets_per_p: vec![0; num_partitions],
-                key_filters: if params.publishes_runtime_filters() {
-                    params.runtime_filters.new_builders()
-                } else {
-                    Vec::new()
-                },
-            })
-            .collect();
-        Self {
-            local_builders,
-            sampled_probe_morsels,
-        }
-    }
-
-    async fn partition_and_sink(
-        mut recv: PortReceiver,
-        local: &mut LocalBuilder,
-        partitioner: HashPartitioner,
-        params: &SemiAntiJoinParams,
-        state: &StreamingExecutionState,
-        spill_ctx: &MostRecentSpillContext,
-    ) -> PolarsResult<()> {
-        let key_selectors = if params.left_is_build() {
-            &params.left_key_selectors
-        } else {
-            &params.right_key_selectors
-        };
-
-        let publishes_runtime_filters = params.publishes_runtime_filters();
-        while let Ok(morsel) = recv.recv().await {
-            let df = morsel.df().await;
-            let keys = select_key_columns(&df, key_selectors, &state.in_memory_exec_state).await?;
-            if publishes_runtime_filters {
-                params
-                    .runtime_filters
-                    .extend(&keys, &mut local.key_filters)?;
-            }
-            let hash_keys = hash_keys(
-                &keys,
-                params,
-                params.null_is_valid_when_built(params.left_is_build()),
-            )?;
-
-            hash_keys.gen_idxs_per_partition(
-                &partitioner,
-                &mut local.key_idxs_values_per_p,
-                &mut local.sketch_per_p,
-                None,
-                false,
-            );
-
-            local
-                .key_idxs_offsets_per_p
-                .extend(local.key_idxs_values_per_p.iter().map(|vp| vp.len()));
-            local.keys.push(hash_keys);
-
-            if params.left_is_build() {
-                // The payload is rechunked for the gathers in the finalize.
-                let mut payload = df.select(params.output_schema.iter_names())?;
-                payload.rechunk_mut();
-                local
-                    .payload
-                    .push(SpillFrame::new(payload, spill_ctx).await);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether no key was built, sampled morsels included.
-    fn is_empty(&self) -> bool {
-        self.local_builders
-            .iter()
-            .all(|b| b.keys.iter().all(|keys| keys.is_empty()))
-    }
-
-    /// Hand every build key to the runtime filters; filters of a side that was
-    /// not built get a predicate that skips nothing.
-    fn publish_runtime_filters(&mut self, params: &SemiAntiJoinParams) {
-        if !params.publishes_runtime_filters() {
-            params.runtime_filters.publish_nothing();
-            return;
-        }
-        let locals = self
-            .local_builders
-            .iter_mut()
-            .map(|l| std::mem::take(&mut l.key_filters));
-        params.runtime_filters.publish_merged(locals);
-    }
-
-    fn finalize(
-        &mut self,
-        params: &SemiAntiJoinParams,
-        grouper: &dyn Grouper,
-        state: &StreamingExecutionState,
-    ) -> ProbeState {
-        let left_is_build = params.left_is_build();
-
-        // To reduce maximum memory usage we want to drop the original keys
-        // as soon as they're processed, so we move into Arcs. The drops might
-        // also be expensive, so instead of directly dropping we put that on
-        // a work queue.
-        let keys_per_local_builder = self
-            .local_builders
-            .iter_mut()
-            .map(|b| {
-                Arc::new((
-                    core::mem::take(&mut b.keys),
-                    core::mem::take(&mut b.payload),
-                ))
-            })
-            .collect_vec();
-        let (key_drop_q_send, key_drop_q_recv) =
-            async_channel::bounded(keys_per_local_builder.len());
-        let num_partitions = self.local_builders[0].sketch_per_p.len();
-        let local_builders = &self.local_builders;
-        let groupers: SparseInitVec<Box<dyn Grouper>> =
-            SparseInitVec::with_capacity(num_partitions);
-        let payloads: SparseInitVec<BuildPayload> = SparseInitVec::with_capacity(num_partitions);
-
-        executor::task_scope(state.task_metrics(), |s| {
-            // Wrap in outer Arc to move to each thread, performing the
-            // expensive clone on that thread.
-            let arc_keys_per_local_builder = Arc::new(keys_per_local_builder);
-            let mut join_handles = Vec::new();
-            for p in 0..num_partitions {
-                let arc_keys_per_local_builder = Arc::clone(&arc_keys_per_local_builder);
-                let key_drop_q_send = key_drop_q_send.clone();
-                let key_drop_q_recv = key_drop_q_recv.clone();
-                let groupers = &groupers;
-                let payloads = &payloads;
-                join_handles.push(s.spawn_task(TaskPriority::High, async move {
-                    // Extract from outer arc and drop outer arc.
-                    let keys_per_local_builder = Arc::unwrap_or_clone(arc_keys_per_local_builder);
-
-                    // Compute cardinality estimate and total amount of
-                    // payload for this partition.
-                    let mut sketch = CardinalitySketch::new();
-                    let mut payload_rows = 0;
-                    for l in local_builders {
-                        sketch.combine(&l.sketch_per_p[p]);
-                        let offsets_len = l.key_idxs_offsets_per_p.len();
-                        payload_rows += l.key_idxs_offsets_per_p[offsets_len - num_partitions + p];
-                    }
-
-                    // Allocate hash table and payload builder.
-                    let mut p_grouper = grouper.new_empty();
-                    p_grouper.reserve(sketch.estimate() * 5 / 4);
-                    let mut p_payload = DataFrameBuilder::new(params.output_schema.clone());
-                    let mut p_group_idxs = Vec::new();
-                    if left_is_build {
-                        p_payload.reserve(payload_rows);
-                        p_group_idxs.reserve(payload_rows);
-                    }
-
-                    // Build.
-                    let mut skip_drop_attempt = false;
-                    for (l, l_keys) in local_builders.iter().zip(keys_per_local_builder) {
-                        // Try to help with dropping the processed keys.
-                        if !skip_drop_attempt {
-                            drop(key_drop_q_recv.try_recv());
-                        }
-
-                        for (i, keys) in l_keys.0.iter().enumerate() {
-                            unsafe {
-                                let p_key_idxs_start =
-                                    l.key_idxs_offsets_per_p[i * num_partitions + p];
-                                let p_key_idxs_stop =
-                                    l.key_idxs_offsets_per_p[(i + 1) * num_partitions + p];
-                                let p_key_idxs =
-                                    &l.key_idxs_values_per_p[p][p_key_idxs_start..p_key_idxs_stop];
-                                if left_is_build {
-                                    p_grouper.insert_keys_subset(
-                                        keys,
-                                        p_key_idxs,
-                                        Some(&mut p_group_idxs),
-                                    );
-                                    let payload = l_keys.1[i].get().await;
-                                    p_payload.gather_extend(
-                                        &payload,
-                                        p_key_idxs,
-                                        ShareStrategy::Never,
-                                    );
-                                } else {
-                                    p_grouper.insert_keys_subset(keys, p_key_idxs, None);
-                                }
-                            }
-                        }
-
-                        if let Some(l) = Arc::into_inner(l_keys) {
-                            // If we're the last thread to process this set of keys we're probably
-                            // falling behind the rest, since the drop can be quite expensive we skip
-                            // a drop attempt hoping someone else will pick up the slack.
-                            drop(key_drop_q_send.try_send(l));
-                            skip_drop_attempt = true;
-                        } else {
-                            skip_drop_attempt = false;
-                        }
-                    }
-
-                    // We're done, help others out by doing drops.
-                    drop(key_drop_q_send); // So we don't deadlock trying to receive from ourselves.
-                    while let Ok(l_keys) = key_drop_q_recv.recv().await {
-                        drop(l_keys);
-                    }
-
-                    groupers.try_set(p, p_grouper).ok().unwrap();
-                    payloads
-                        .try_set(
-                            p,
-                            BuildPayload {
-                                rows: p_payload.freeze(),
-                                group_idxs: p_group_idxs,
-                            },
-                        )
-                        .ok()
-                        .unwrap();
-                }));
-            }
-
-            // Drop outer arc after spawning each thread so the inner arcs
-            // can get dropped as soon as they're processed. We also have to
-            // drop the drop queue sender so we don't deadlock waiting for it
-            // to end.
-            drop(arc_keys_per_local_builder);
-            drop(key_drop_q_send);
-
-            ASYNC.block_in_place_on(async move {
-                for handle in join_handles {
-                    handle.await;
-                }
-            });
-        });
-
-        let grouper_per_partition = groupers.try_assume_init().ok().unwrap();
-        let marks_per_pipeline = if left_is_build {
-            (0..self.local_builders.len())
-                .map(|_| {
-                    grouper_per_partition
-                        .iter()
-                        .map(|g| MutableBitmap::from_len_zeroed(g.num_groups() as usize))
-                        .collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        ProbeState {
-            grouper_per_partition,
-            payload_per_partition: payloads.try_assume_init().ok().unwrap(),
-            marks_per_pipeline,
-            sampled_probe_morsels: core::mem::take(&mut self.sampled_probe_morsels),
-        }
-    }
-}
-
-/// The rows of one partition of a built left side, and the group of each row.
-struct BuildPayload {
-    rows: DataFrame,
-    group_idxs: Vec<IdxSize>,
-}
-
-struct ProbeState {
-    grouper_per_partition: Vec<Box<dyn Grouper>>,
-    payload_per_partition: Vec<BuildPayload>,
-    // When the left side is built: per probe pipeline and partition, the
-    // groups a probed key was found for.
-    marks_per_pipeline: Vec<Vec<MutableBitmap>>,
-    sampled_probe_morsels: BufferedStream,
-}
-
-impl ProbeState {
-    async fn partition_and_probe(
-        mut recv: PortReceiver,
-        mut send: PortSender,
-        partitions: &[Box<dyn Grouper>],
-        partitioner: HashPartitioner,
-        params: &SemiAntiJoinParams,
-        state: &StreamingExecutionState,
-    ) -> PolarsResult<()> {
-        let mut probe_match = Vec::new();
-        let key_selectors = &params.left_key_selectors;
-
-        while let Ok(morsel) = recv.recv().await {
-            let (sf, in_seq, src_token, wait_token) = morsel.into_inner();
-            let df = sf.into_df().await;
-            if df.height() == 0 {
-                continue;
-            }
-
-            let hash_keys = select_keys(
-                &df,
-                key_selectors,
-                params,
-                params.nulls_equal,
-                &state.in_memory_exec_state,
-            )
-            .await?;
-
-            unsafe {
-                let out_df = if params.return_bool {
-                    let mut builder = BitmapBuilder::with_capacity(df.height());
-                    partitions[0].contains_key_partitioned_groupers(
-                        partitions,
-                        &hash_keys,
-                        &partitioner,
-                        params.is_anti,
-                        &mut builder,
-                    );
-                    let mut arr = BooleanArray::from(builder.freeze());
-                    if !params.nulls_equal {
-                        arr.set_validity(hash_keys.validity().cloned());
-                    }
-                    let s = BooleanChunked::with_chunk(df[0].name().clone(), arr).into_series();
-                    DataFrame::new_unchecked(s.len(), vec![Column::from(s)])
-                } else {
-                    probe_match.clear();
-                    partitions[0].probe_partitioned_groupers(
-                        partitions,
-                        &hash_keys,
-                        &partitioner,
-                        params.is_anti,
-                        &mut probe_match,
-                    );
-                    if probe_match.is_empty() {
-                        continue;
-                    }
-                    df.select(params.output_schema.iter_names())?
-                        .take_slice_unchecked(&probe_match)
-                };
-
-                let mut morsel = Morsel::new_unregistered(out_df, in_seq, src_token.clone());
-                if let Some(token) = wait_token {
-                    morsel.set_consume_token(token);
-                }
-                if send.send(morsel).await.is_err() {
-                    return Ok(());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Marks the groups of the built left side that the right rows match.
-    async fn partition_and_mark(
-        mut recv: PortReceiver,
-        partitions: &[Box<dyn Grouper>],
-        marks: &mut [MutableBitmap],
-        partitioner: HashPartitioner,
-        params: &SemiAntiJoinParams,
-        state: &StreamingExecutionState,
-    ) -> PolarsResult<()> {
-        let key_selectors = &params.right_key_selectors;
-
-        while let Ok(morsel) = recv.recv().await {
-            let df = morsel.into_df().await;
-            if df.height() == 0 {
-                continue;
-            }
-
-            let hash_keys = select_keys(
-                &df,
-                key_selectors,
-                params,
-                params.nulls_equal,
-                &state.in_memory_exec_state,
-            )
-            .await?;
-            unsafe {
-                partitions[0].mark_groups_partitioned_groupers(
-                    partitions,
-                    &hash_keys,
-                    &partitioner,
-                    marks,
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Marks the groups matched by the sampled right morsels, so that the
-    /// probe only has to read the right port.
-    fn mark_sampled(
-        &mut self,
-        params: &SemiAntiJoinParams,
-        state: &StreamingExecutionState,
-    ) -> PolarsResult<()> {
-        if self.sampled_probe_morsels.is_empty() {
-            return Ok(());
-        }
-        let sampled = core::mem::take(&mut self.sampled_probe_morsels);
-        let partitioner = HashPartitioner::new(state.num_pipelines, 0);
-        executor::task_scope(state.task_metrics(), |scope| {
-            let mut join_handles = Vec::new();
-            let receivers = sampled
-                .reinsert(state.num_pipelines, None, scope, &mut join_handles)
-                .unwrap();
-            for (marks, recv) in self.marks_per_pipeline.iter_mut().zip(receivers) {
-                join_handles.push(scope.spawn_task(
-                    TaskPriority::High,
-                    ProbeState::partition_and_mark(
-                        recv,
-                        &self.grouper_per_partition,
-                        marks,
-                        partitioner.clone(),
-                        params,
-                        state,
-                    ),
-                ));
-            }
-
-            ASYNC.block_in_place_on(async move {
-                for handle in join_handles {
-                    handle.await?;
-                }
-                PolarsResult::Ok(())
-            })
-        })
-    }
-
-    /// The rows of each partition whose group a probe pipeline marked, or the
-    /// other rows for `unmatched`.
-    fn output_rows(&mut self, unmatched: bool) -> Vec<Vec<IdxSize>> {
-        let payloads = &self.payload_per_partition;
-        let mut marks_per_partition: Vec<Vec<MutableBitmap>> =
-            (0..payloads.len()).map(|_| Vec::new()).collect();
-        for pipeline_marks in self.marks_per_pipeline.drain(..) {
-            for (p, marks) in pipeline_marks.into_iter().enumerate() {
-                marks_per_partition[p].push(marks);
-            }
-        }
-        RAYON.install(|| {
-            marks_per_partition
-                .into_par_iter()
-                .zip(payloads)
-                .map(|(mut marks, payload)| {
-                    let Some(mut merged) = marks.pop() else {
-                        return Vec::new();
-                    };
-                    for m in &marks {
-                        let mut merged_mut = &mut merged;
-                        merged_mut |= m;
-                    }
-                    if unmatched {
-                        merged = !merged;
-                    }
-                    payload
-                        .group_idxs
-                        .iter()
-                        .enumerate_idx()
-                        .filter(|(_, g)| unsafe { merged.get_unchecked(**g as usize) })
-                        .map(|(row, _)| row)
-                        .collect()
-                })
-                .collect()
-        })
-    }
-}
-
-impl Drop for ProbeState {
-    fn drop(&mut self) {
-        RAYON.install(|| {
-            // Parallel drop as the state might be quite big.
-            self.grouper_per_partition.par_drain(..).for_each(drop);
-            self.payload_per_partition.par_drain(..).for_each(drop);
-        })
-    }
-}
-
-struct EmitBuildState {
-    partitions: Vec<BuildPayload>,
-    rows_per_partition: Vec<Vec<IdxSize>>,
-    active_partition_idx: usize,
-    offset_in_active_p: usize,
-    morsel_seq: MorselSeq,
-}
-
-impl EmitBuildState {
-    async fn emit(&mut self, send: PortSender, num_pipelines: usize) -> PolarsResult<()> {
-        let total_len: usize = self.rows_per_partition.iter().map(|r| r.len()).sum();
-        let morsel_size = emit_morsel_size(total_len, num_pipelines);
-
-        let partitions = &self.partitions;
-        let rows_per_partition = &self.rows_per_partition;
-        let active_partition_idx = &mut self.active_partition_idx;
-        let offset_in_active_p = &mut self.offset_in_active_p;
-        send_frames(send, &mut self.morsel_seq, || {
-            while let Some(p) = partitions.get(*active_partition_idx) {
-                let rows = &rows_per_partition[*active_partition_idx];
-                if *offset_in_active_p >= rows.len() {
-                    *active_partition_idx += 1;
-                    *offset_in_active_p = 0;
-                    continue;
-                }
-                let end = (*offset_in_active_p + morsel_size).min(rows.len());
-                let idxs = &rows[*offset_in_active_p..end];
-                *offset_in_active_p = end;
-                return Some(unsafe { p.rows.take_slice_unchecked_impl(idxs, false) });
-            }
-            None
-        })
-        .await
     }
 }
 
@@ -1154,14 +608,11 @@ impl ComputeNode for SemiAntiJoinNode {
                 if self.params.empty_build_gives_empty_output() && build_state.is_empty() {
                     self.state = SemiAntiJoinState::Done;
                 } else {
-                    let mut probe_state = build_state.finalize(&self.params, &*self.grouper, state);
-                    // Null keys that can't match get no group, so without groups
-                    // nothing matches.
-                    let no_groups = probe_state
-                        .grouper_per_partition
-                        .iter()
-                        .all(|g| g.num_groups() == 0);
-                    if self.params.empty_build_gives_empty_output() && no_groups {
+                    let mut probe_state =
+                        build_state.finalize(&self.params, &*self.grouper, &self.tuning, state)?;
+                    // Null keys that can't match get no group, so the build side can be
+                    // empty now.
+                    if self.params.empty_build_gives_empty_output() && probe_state.is_empty() {
                         self.state = SemiAntiJoinState::Done;
                     } else {
                         if self.params.left_is_build() {
@@ -1173,31 +624,27 @@ impl ComputeNode for SemiAntiJoinNode {
             }
         }
 
-        // If we are probing and the probe input is done, emit the matched (or
-        // for an anti join unmatched) build rows if we built the left side,
-        // otherwise we're done.
+        // If we are probing and the probe input is done, flush the partitions: emit the matched
+        // (or for an anti join unmatched) build rows if we built the left side, and join the
+        // stored partitions. Ordered joins and `is_in` are done.
         if let SemiAntiJoinState::Probe(probe_state) = &mut self.state {
             let samples_consumed = probe_state.sampled_probe_morsels.is_empty();
             if samples_consumed && recv[probe_idx] == PortState::Done {
-                if self.params.left_is_build() {
-                    let rows_per_partition =
-                        probe_state.output_rows(self.params.emits_unmatched_build());
-                    self.state = SemiAntiJoinState::EmitBuild(EmitBuildState {
-                        partitions: core::mem::take(&mut probe_state.payload_per_partition),
-                        rows_per_partition,
-                        active_partition_idx: 0,
-                        offset_in_active_p: 0,
-                        morsel_seq: MorselSeq::default(),
-                    });
+                if self.params.can_store_partitions() {
+                    if self.params.left_is_build() {
+                        probe_state.merge_marks();
+                    }
+                    let flush = FlushState::new(probe_state.flush_input(), &self.params, state)?;
+                    self.state = SemiAntiJoinState::Flush(flush);
                 } else {
                     self.state = SemiAntiJoinState::Done;
                 }
             }
         }
 
-        // Finally, check if we are done emitting build rows.
-        if let SemiAntiJoinState::EmitBuild(emit_state) = &mut self.state {
-            if emit_state.active_partition_idx >= emit_state.partitions.len() {
+        // Finally, check if we are done flushing.
+        if let SemiAntiJoinState::Flush(flush) = &self.state {
+            if flush.is_finished() {
                 self.state = SemiAntiJoinState::Done;
             }
         }
@@ -1258,7 +705,7 @@ impl ComputeNode for SemiAntiJoinNode {
                 }
                 recv[build_idx] = PortState::Done;
             },
-            SemiAntiJoinState::EmitBuild(_) => {
+            SemiAntiJoinState::Flush(_) => {
                 send[0] = PortState::Ready;
                 recv[build_idx] = PortState::Done;
                 recv[probe_idx] = PortState::Done;
@@ -1276,9 +723,8 @@ impl ComputeNode for SemiAntiJoinNode {
         match self.state {
             SemiAntiJoinState::Sample(_) => NodeMemoryUsage::WillAccumulate,
             SemiAntiJoinState::Build(_) => NodeMemoryUsage::Accumulating,
-            SemiAntiJoinState::Probe(_) | SemiAntiJoinState::EmitBuild(_) => {
-                NodeMemoryUsage::HoldingUntilDone
-            },
+            SemiAntiJoinState::Probe(_) => NodeMemoryUsage::HoldingUntilDone,
+            SemiAntiJoinState::Flush(_) => NodeMemoryUsage::Draining,
             SemiAntiJoinState::Done => NodeMemoryUsage::Bounded,
         }
     }
@@ -1336,25 +782,26 @@ impl ComputeNode for SemiAntiJoinNode {
                 assert!(recv_ports[probe_idx].is_none());
                 let receivers = recv_ports[build_idx].take().unwrap().parallel();
 
-                let partitioner = HashPartitioner::new(state.num_pipelines, 0);
                 for (local_builder, recv) in build_state.local_builders.iter_mut().zip(receivers) {
                     join_handles.push(scope.spawn_task(
                         TaskPriority::High,
-                        BuildState::partition_and_sink(
-                            recv,
-                            local_builder,
-                            partitioner.clone(),
-                            &self.params,
-                            state,
-                            &self.spill_ctx,
-                        ),
+                        BuildState::sink(recv, local_builder, &self.params, state, &self.spill_ctx),
                     ));
                 }
             },
             SemiAntiJoinState::Probe(probe_state) => {
                 assert!(recv_ports[build_idx].is_none());
-                let receivers = probe_state
-                    .sampled_probe_morsels
+                let ProbeState {
+                    partitions,
+                    groupers,
+                    partitioner,
+                    marks_per_pipeline,
+                    writers,
+                    max_seq_sent,
+                    sampled_probe_morsels,
+                    ..
+                } = probe_state;
+                let receivers = sampled_probe_morsels
                     .reinsert(
                         state.num_pipelines,
                         recv_ports[probe_idx].take(),
@@ -1363,32 +810,60 @@ impl ComputeNode for SemiAntiJoinNode {
                     )
                     .unwrap();
 
-                let partitioner = HashPartitioner::new(state.num_pipelines, 0);
+                let (partitions, groupers, partitioner) = (&*partitions, &*groupers, &*partitioner);
+                let mut writers = writers.iter_mut();
                 if self.params.left_is_build() {
                     assert!(send_ports[0].is_none());
-                    for (marks, recv) in probe_state.marks_per_pipeline.iter_mut().zip(receivers) {
+                    for (marks, recv) in marks_per_pipeline.iter_mut().zip(receivers) {
                         join_handles.push(scope.spawn_task(
                             TaskPriority::High,
                             ProbeState::partition_and_mark(
                                 recv,
-                                &probe_state.grouper_per_partition,
+                                partitions,
                                 marks,
-                                partitioner.clone(),
+                                partitioner,
+                                writers.next(),
                                 &self.params,
                                 state,
                             ),
                         ));
                     }
+                } else if self.params.can_store_partitions() {
+                    let senders = send_ports[0].take().unwrap().parallel();
+                    let probe_tasks = receivers
+                        .into_iter()
+                        .zip(senders)
+                        .map(|(recv, send)| {
+                            scope.spawn_task(
+                                TaskPriority::High,
+                                ProbeState::partition_and_probe(
+                                    recv,
+                                    send,
+                                    partitions,
+                                    partitioner,
+                                    writers.next(),
+                                    &self.params,
+                                    state,
+                                ),
+                            )
+                        })
+                        .collect_vec();
+                    join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                        for probe_task in probe_tasks {
+                            *max_seq_sent = (*max_seq_sent).max(probe_task.await?);
+                        }
+                        Ok(())
+                    }));
                 } else {
                     let senders = send_ports[0].take().unwrap().parallel();
                     for (recv, send) in receivers.into_iter().zip(senders) {
                         join_handles.push(scope.spawn_task(
                             TaskPriority::High,
-                            ProbeState::partition_and_probe(
+                            ProbeState::partition_and_probe_in_order(
                                 recv,
                                 send,
-                                &probe_state.grouper_per_partition,
-                                partitioner.clone(),
+                                groupers,
+                                partitioner,
                                 &self.params,
                                 state,
                             ),
@@ -1396,14 +871,11 @@ impl ComputeNode for SemiAntiJoinNode {
                     }
                 }
             },
-            SemiAntiJoinState::EmitBuild(emit_state) => {
+            SemiAntiJoinState::Flush(flush) => {
                 assert!(recv_ports[build_idx].is_none());
                 assert!(recv_ports[probe_idx].is_none());
-                let send = send_ports[0].take().unwrap().serial();
-                join_handles.push(scope.spawn_task(
-                    TaskPriority::Low,
-                    emit_state.emit(send, state.num_pipelines),
-                ));
+                let senders = send_ports[0].take().unwrap().parallel();
+                flush.spawn(scope, senders, &self.params, state, join_handles);
             },
             SemiAntiJoinState::Done => unreachable!(),
         }

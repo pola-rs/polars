@@ -164,6 +164,7 @@ impl std::fmt::Display for HivePathFormatter<'_> {
                     .to_string("%T%.f")
                     .unwrap()
                     .into_column(),
+                DataType::Binary => column.strict_cast(&DataType::String).unwrap(),
                 _ => column.cast(&DataType::String).unwrap(),
             };
 

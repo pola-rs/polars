@@ -617,6 +617,11 @@ class SQLContext(Generic[FrameType]):
         """
         probes = {} if probes is None else probes
         if (stmt := self._ctxt.catalog_statement(query)) is not None:
+            if stmt["kind"] in ("show_tables", "show_schemas"):
+                if params:
+                    msg = "query parameters are not supported in a SHOW statement"
+                    raise SQLInterfaceError(msg)
+                return self._show_catalog(stmt, probes)._ldf
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
@@ -650,6 +655,25 @@ class SQLContext(Generic[FrameType]):
                 parent,
             )
         return _ref_of_probe(catalog_name, identifier, probes[key], strict=strict)
+
+    def _show_catalog(self, stmt: dict[str, Any], probes: _RefProbes) -> LazyFrame:
+        """The listing of a `SHOW TABLES IN` or `SHOW SCHEMAS` of attached catalogs."""
+        from polars.functions import col
+
+        if stmt["kind"] == "show_tables":
+            catalog = self._catalog_of(stmt["catalog"], probes)
+            listing = _list_catalog_tables(catalog, stmt)
+            column = "name"
+        else:
+            parents = [
+                (name, self._catalog_of(name, probes), tuple(namespace))
+                for name, namespace in stmt["parents"]
+            ]
+            listing = _list_catalog_schemas(parents, stmt["current"])
+            column = "schema_name"
+        if stmt["regex"] is not None:
+            listing = listing.filter(col(column).str.contains(stmt["regex"]))
+        return listing.lazy()
 
     def _catalog_of(
         self, catalog_name: str, probes: _RefProbes
@@ -685,8 +709,14 @@ class SQLContext(Generic[FrameType]):
         for read in self._ctxt.catalog_tables(query):
             catalog_name, version = read.catalog, read.version
             identifier: list[str] = read.identifier
-            ref = self._catalog_ref(
-                catalog_name, identifier, read.ref_suffix, probes, strict=True
+            # A read of the written table takes its name as is.
+            exact = target is not None and [catalog_name, *identifier] == target[0]
+            ref = (
+                None
+                if exact
+                else self._catalog_ref(
+                    catalog_name, identifier, read.ref_suffix, probes, strict=True
+                )
             )
             if ref is not None:
                 if read.ref_spellings_differ:
@@ -701,7 +731,7 @@ class SQLContext(Generic[FrameType]):
                     raise SQLInterfaceError(msg)
                 identifier, version = list(ref.parent), ref.version
             if target is not None and [catalog_name, *identifier] == target[0]:
-                # every reference to a MERGE target reads the table loaded for it
+                # every reference to the target reads the table loaded for it
                 lf = _scan_loaded_table(
                     target[1], self._catalogs[catalog_name][2], version
                 )
@@ -765,14 +795,19 @@ class SQLContext(Generic[FrameType]):
         _check_not_metadata_table(stmt)
         config, instance, storage_options = self._catalogs[stmt["catalog"]]
         catalog = instance if instance is not None else catalog_from(config)
-        ref = self._catalog_ref(
-            stmt["catalog"],
-            stmt.get("identifier", []),
-            stmt.get("ref_suffix"),
-            probes,
-            # CREATE and IF EXISTS targets may be missing, a truncated branch not.
-            strict=stmt["kind"] != "create_table"
-            and (stmt["kind"] == "truncate" or not stmt.get("if_exists")),
+        # A write that names its branch takes the table name as is.
+        ref = (
+            None
+            if stmt.get("branch") is not None
+            else self._catalog_ref(
+                stmt["catalog"],
+                stmt.get("identifier", []),
+                stmt.get("ref_suffix"),
+                probes,
+                # CREATE and IF EXISTS targets may be missing, a truncated branch not.
+                strict=stmt["kind"] != "create_table"
+                and (stmt["kind"] == "truncate" or not stmt.get("if_exists")),
+            )
         )
         if ref is not None:
             _check_ref_statement(stmt, ref)
@@ -788,12 +823,18 @@ class SQLContext(Generic[FrameType]):
         if stmt["kind"] == "drop_table":
             response = _drop_catalog_table(catalog, stmt)
         elif stmt["kind"] == "create_table":
+            full_name = [stmt["catalog"], *stmt["identifier"]]
             try:
                 response = _create_catalog_table(
                     catalog,
                     stmt,
-                    lambda query: wrap_ldf(
-                        self._execute_with_catalogs(query, None, probes)
+                    lambda query, table=None: wrap_ldf(
+                        self._execute_with_catalogs(
+                            query,
+                            None,
+                            probes,
+                            None if table is None else (full_name, table),
+                        )
                     ),
                     storage_options,
                 )
@@ -999,6 +1040,10 @@ class SQLContext(Generic[FrameType]):
         A catalog table can be read as of a snapshot, a branch or tag, or a point
         in time: `FROM <name> FOR VERSION AS OF <id or 'ref'>`, `FOR TIMESTAMP AS OF
         <timestamp>`, or `AT (VERSION => ...)`. See :ref:`FROM <from>`.
+
+        `SHOW TABLES IN <schema>` lists the tables of a catalog namespace, and
+        `SHOW SCHEMAS` the namespaces of the attached catalogs. See
+        :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>`.
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
         like the tables registered there. If that detaches the default catalog, the
@@ -1437,6 +1482,8 @@ def _call_catalog_procedure(
         return _call_rewrite_data_files(catalog, stmt, predicate_of, storage_options)
     if stmt["procedure"] == "expire_snapshots":
         return _call_expire_snapshots(catalog, stmt)
+    if stmt["procedure"] == "remove_orphan_files":
+        return _call_remove_orphan_files(catalog, stmt)
     msg = f"unsupported procedure {stmt['procedure']!r}"
     raise NotImplementedError(msg)
 
@@ -1563,6 +1610,75 @@ def _call_expire_snapshots(
     counts = dataclasses.asdict(deleted)
     return DataFrame(
         {c: [n] for c, n in counts.items()}, schema=dict.fromkeys(counts, Int64)
+    )
+
+
+def _call_remove_orphan_files(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    from polars.datatypes import String
+    from polars.io.iceberg._maintenance import remove_orphan_files
+
+    args = stmt["args"]
+    # Checked before loading the table.
+    for arg, kind in (
+        ("location", str),
+        ("dry_run", bool),
+        ("max_concurrent_deletes", int),
+        ("equal_schemes", dict),
+        ("equal_authorities", dict),
+        ("prefix_mismatch_mode", str),
+        ("prefix_listing", bool),
+        ("stream_results", bool),
+    ):
+        value = args.get(arg)
+        if value is not None and (
+            not isinstance(value, kind) or (kind is int and isinstance(value, bool))
+        ):
+            msg = (
+                f"CALL remove_orphan_files: `{arg}` must be {kind.__name__}, "
+                f"found {value!r}"
+            )
+            raise SQLInterfaceError(msg)
+    if (deletes := args.get("max_concurrent_deletes")) is not None and deletes < 1:
+        msg = (
+            "CALL remove_orphan_files: `max_concurrent_deletes` must be positive, "
+            f"found {deletes}"
+        )
+        raise SQLInterfaceError(msg)
+    if "file_list_view" in args:
+        msg = "CALL remove_orphan_files: `file_list_view` is not supported"
+        raise NotImplementedError(msg)
+    mode = args.get("prefix_mismatch_mode", "ERROR").upper()
+    if mode == "DELETE":
+        msg = (
+            "CALL remove_orphan_files: `prefix_mismatch_mode => 'DELETE'` is not "
+            "supported (it may delete referenced files); use 'IGNORE' to keep them"
+        )
+        raise NotImplementedError(msg)
+    if mode not in ("ERROR", "IGNORE"):
+        msg = (
+            "CALL remove_orphan_files: `prefix_mismatch_mode` must be 'ERROR' or "
+            f"'IGNORE', found {args['prefix_mismatch_mode']!r}"
+        )
+        raise SQLInterfaceError(msg)
+    table = _load_procedure_table(catalog, stmt)
+    # `older_than` arrives as microseconds (UTC). `max_concurrent_deletes`,
+    # `prefix_listing` and `stream_results` tune other engines' execution: no effect
+    # here.
+    older_than_us = args.get("older_than")
+    orphans = remove_orphan_files(
+        table,
+        older_than_ms=None if older_than_us is None else older_than_us // 1000,
+        location=args.get("location"),
+        dry_run=args.get("dry_run", False),
+        equal_schemes=args.get("equal_schemes", {"s3a,s3n": "s3"}),
+        equal_authorities=args.get("equal_authorities", {}),
+        prefix_mismatch_mode=mode,
+        name=stmt["name"],
+    )
+    return DataFrame(
+        {"orphan_file_location": orphans}, schema={"orphan_file_location": String}
     )
 
 
@@ -1694,14 +1810,36 @@ def _write_base(
     ref: _CatalogRef | None,
     missing: str,
 ) -> tuple[_WriteBase, tuple[str, ...]]:
-    """The base a statement writes onto (`ref`, else main), and its table's name."""
+    """The base a statement writes onto (`ref`, its branch, else main) and its table."""
+    from polars.exceptions import InvalidOperationError
     from polars.io.iceberg._delete import _WriteBase
 
     if ref is not None:
         return _WriteBase.of(ref.table, ref.name), ref.parent
     identifier = tuple(stmt["identifier"])
-    table = _load_catalog_table(catalog, identifier, missing)
-    return _WriteBase.of(table, "main"), identifier
+    branch = stmt.get("branch")
+    try:
+        table = _load_catalog_table(catalog, identifier, missing)
+    except Exception as error:
+        if branch is not None and (suffix := stmt.get("ref_suffix")) is not None:
+            parent = _display_name([stmt["catalog"], *suffix[2]])
+            error.add_note(
+                f"with FOR VERSION AS OF, '{stmt['name']}' is a table name: for "
+                f"branch '{branch}' of table '{parent}', write {parent} FOR VERSION "
+                f"AS OF '{branch}'"
+            )
+        raise
+    if branch is None or branch == "main":
+        return _WriteBase.of(table, "main"), identifier
+    found = table.metadata.refs.get(branch)
+    name = _display_name([stmt["catalog"], *identifier])
+    if found is None:
+        msg = f"table '{name}' has no branch '{branch}'"
+        raise ValueError(msg)
+    if found.snapshot_ref_type.value != "branch":
+        msg = f"tag '{branch}' of table '{name}' cannot be written: a tag names one snapshot"
+        raise InvalidOperationError(msg)
+    return _WriteBase.of(table, branch), identifier
 
 
 def _on_branch(base: _WriteBase) -> str:
@@ -2579,6 +2717,178 @@ def _create_catalog_namespace(
     return response
 
 
+def _list_catalog_tables(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    """The names of the tables in the namespace of a `SHOW TABLES IN`, sorted."""
+    from polars.datatypes import String
+
+    namespace: tuple[str, ...] = tuple(stmt["namespace"])
+    identifiers = _list_namespace(
+        catalog.list_tables,
+        catalog,
+        stmt["catalog"],
+        stmt["name"],
+        namespace,
+        "SHOW TABLES",
+    )
+    names = _listed_children(identifiers, namespace, "table", stmt["catalog"])
+    return DataFrame({"name": sorted(names)}, schema={"name": String})
+
+
+def _list_catalog_schemas(
+    parents: list[tuple[str, pyiceberg.catalog.Catalog, tuple[str, ...]]],
+    current: tuple[str, list[str]] | None,
+) -> DataFrame:
+    """The child namespaces of `parents` for a `SHOW SCHEMAS`, sorted."""
+    from polars.datatypes import Boolean, String
+
+    rows = []
+    for name, catalog, parent in parents:
+        try:
+            if parent:
+                written = _display_name([name, *parent])
+                children = _list_namespace(
+                    catalog.list_namespaces,
+                    catalog,
+                    name,
+                    written,
+                    parent,
+                    "SHOW SCHEMAS",
+                )
+            else:
+                children = catalog.list_namespaces(parent)
+            listed = _listed_children(children, parent, "schema", name)
+        except Exception as error:
+            if len(parents) > 1:
+                error.add_note(
+                    f"the schemas of catalog '{name}' could not be listed; "
+                    "`SHOW SCHEMAS IN <catalog>` lists one catalog"
+                )
+            raise
+        for child in listed:
+            full = [*parent, child]
+            is_current = current is not None and current == (name, full)
+            rows.append((name, child, is_current))
+    return DataFrame(
+        sorted(rows),
+        schema={"database_name": String, "schema_name": String, "current": Boolean},
+        orient="row",
+    )
+
+
+def _list_namespace(
+    list_children: Callable[[tuple[str, ...]], list[tuple[str, ...]]],
+    catalog: pyiceberg.catalog.Catalog,
+    catalog_name: str,
+    name: str,
+    namespace: tuple[str, ...],
+    statement: str,
+) -> list[tuple[str, ...]]:
+    """The listing of `namespace`; an error if it does not exist."""
+    # A failed listing never becomes a result: existence only picks the error.
+    try:
+        listed = list(list_children(namespace))
+    except Exception as error:
+        exists: bool | None
+        try:
+            exists = bool(catalog.namespace_exists(namespace))
+        except Exception as probe_error:
+            exists = None
+            error.add_note(
+                "whether the namespace exists could not be checked either: "
+                f"{type(probe_error).__name__}: {probe_error}"
+            )
+        if exists is None:
+            raise
+        if not exists:
+            raise _missing_namespace(catalog_name, name, namespace) from error
+        error.add_note(
+            f"catalog '{catalog_name}' has namespace "
+            f"'{_display_name(namespace)}', but could not list it"
+        )
+        raise
+    if not listed:
+        if not catalog.namespace_exists(namespace):
+            raise _missing_namespace(catalog_name, name, namespace)
+        _check_dotted_parts(catalog, catalog_name, namespace, statement)
+    return listed
+
+
+def _missing_namespace(
+    catalog_name: str, name: str, namespace: tuple[str, ...]
+) -> Exception:
+    """The error for a listed namespace that does not exist."""
+    from pyiceberg.exceptions import NoSuchNamespaceError
+
+    msg = (
+        f"schema '{name}' does not exist: catalog '{catalog_name}' has no namespace "
+        f"'{_display_name(namespace)}'; catalog identifiers are case-sensitive"
+    )
+    return NoSuchNamespaceError(msg)
+
+
+def _check_dotted_parts(
+    catalog: pyiceberg.catalog.Catalog,
+    catalog_name: str,
+    namespace: tuple[str, ...],
+    statement: str,
+) -> None:
+    """An error if a part of `namespace` holds a dot and the split form exists too."""
+    split = tuple(part for written in namespace for part in written.split("."))
+    # A catalog refuses a namespace with an empty or blank part.
+    if split == namespace or not all(part.strip() for part in split):
+        return
+    display = _display_name(namespace)
+    try:
+        ambiguous = catalog.namespace_exists(split)
+    except Exception as error:
+        error.add_note(
+            f"checking namespace '{'.'.join(split)}' of catalog '{catalog_name}', as "
+            f"namespace '{display}' holds a dot inside a part and lists empty"
+        )
+        raise
+    if ambiguous:
+        msg = (
+            f"namespace '{display}' of catalog '{catalog_name}' is ambiguous: the "
+            f"catalog also has '{'.'.join(split)}', and may not keep a dot inside a "
+            f"part; write `{statement} IN {_sql_name([catalog_name, *split])}`"
+        )
+        raise SQLInterfaceError(msg)
+
+
+def _listed_children(
+    identifiers: Sequence[Sequence[str]],
+    parent: tuple[str, ...],
+    kind: str,
+    catalog_name: str,
+) -> list[str]:
+    """The names in a listing of `parent`, each checked to be directly in it."""
+    names = []
+    for identifier in identifiers:
+        parts = tuple(identifier)
+        if len(parts) != len(parent) + 1 or parts[:-1] != parent:
+            where = f"namespace '{_display_name(parent)}'" if parent else "its root"
+            # A table's parts before its name are its namespace as the catalog has it.
+            if (
+                parent
+                and len(parts) > 1
+                and (kind == "table" or len(parts) == len(parent) + 1)
+            ):
+                statement = "SHOW TABLES" if kind == "table" else "SHOW SCHEMAS"
+                spelled = _sql_name([catalog_name, *parts[:-1]])
+                hint = f"write `{statement} IN {spelled}` for the catalog's spelling"
+            else:
+                hint = "the catalog's `list_namespaces` lists it as the catalog has it"
+            msg = (
+                f"catalog '{catalog_name}' listed {kind} {_display_name(parts)!r}, "
+                f"which is not directly in {where}; {hint}"
+            )
+            raise SQLInterfaceError(msg)
+        names.append(parts[-1])
+    return names
+
+
 def _drop_catalog_namespace(
     catalog: pyiceberg.catalog.Catalog, ddl: dict[str, Any]
 ) -> str:
@@ -2870,13 +3180,19 @@ def _check_not_sort_source(
 def _create_catalog_table(
     catalog: pyiceberg.catalog.Catalog,
     ddl: dict[str, Any],
-    query_frame: Callable[[str], LazyFrame],
+    query_frame: Callable[..., LazyFrame],
     storage_options: StorageOptionsDict | None,
 ) -> str:
-    """Create the catalog table of a `CREATE TABLE`, returning the response."""
+    """
+    Create the catalog table of a `CREATE TABLE`, returning the response.
+
+    `query_frame(query, table)` plans `query`, reading `table` (the table to replace)
+    as loaded.
+    """
     from pyiceberg.exceptions import (
         CommitStateUnknownException,
         NoSuchNamespaceError,
+        NoSuchTableError,
         TableAlreadyExistsError,
     )
 
@@ -2887,6 +3203,14 @@ def _create_catalog_table(
     identifier: tuple[str, ...] = tuple(ddl["identifier"])
     name, table_name = ddl["name"], _display_name(identifier)
     response = f"CREATE TABLE {_display_name([ddl['catalog'], *identifier])}"
+    if ddl["or_replace"]:
+        try:
+            table = catalog.load_table(identifier)
+        except NoSuchTableError:
+            pass
+        else:
+            _replace_catalog_table(table, ddl, query_frame, storage_options)
+            return response
     # a query is planned, but not run, when the table exists
     lf = None if ddl["query"] is None else query_frame(ddl["query"])
     schema, casts = _create_table_schema(
@@ -2900,6 +3224,8 @@ def _create_catalog_table(
     if catalog.table_exists(identifier):
         if ddl["if_not_exists"]:
             return response
+        if ddl["or_replace"]:
+            raise TableAlreadyExistsError(_created_meanwhile_message(name, table_name))
         msg = (
             f"table '{name}' already exists: catalog table '{table_name}' "
             "could not be created"
@@ -2926,6 +3252,9 @@ def _create_catalog_table(
         if _created_meanwhile(catalog, identifier, error):
             if ddl["if_not_exists"]:
                 return response
+            if ddl["or_replace"]:
+                msg = _created_meanwhile_message(name, table_name)
+                raise TableAlreadyExistsError(msg) from error
             msg = (
                 f"table '{name}' already exists: catalog table '{table_name}' "
                 f"could not be created ({error})"
@@ -2954,6 +3283,97 @@ def _create_catalog_table(
         # outside the create's error handling: the table exists, it is ours
         _fill_created_table(catalog, identifier, created, lf, storage_options, name)
     return response
+
+
+def _created_meanwhile_message(name: str, table_name: str) -> str:
+    return (
+        f"table '{name}' was created by another writer meanwhile: catalog table "
+        f"'{table_name}'; run the statement again to replace it"
+    )
+
+
+def _replace_catalog_table(
+    table: pyiceberg.table.Table,
+    ddl: dict[str, Any],
+    query_frame: Callable[..., LazyFrame],
+    storage_options: StorageOptionsDict | None,
+) -> None:
+    """
+    Replace `table` by the table of a `CREATE OR REPLACE TABLE`, in one commit.
+
+    The table keeps its uuid, history and other branches; `main` gets the new table's
+    snapshot. A failed query or commit leaves the table unchanged, and deletes the
+    written files.
+    """
+    from pyiceberg.exceptions import (
+        CommitFailedException,
+        CommitStateUnknownException,
+    )
+
+    from polars.io.iceberg._replace import replace_changes
+    from polars.io.iceberg._sink import (
+        IcebergSinkState,
+        _create_table_schema,
+        _rejected,
+        _replace_table_transaction,
+        _ReplaceTable,
+        raise_replace_refused,
+    )
+    from polars.io.iceberg._utils import _cast_columns
+    from polars.schema import Schema
+
+    name = ddl["name"]
+    unchanged = (
+        f"table '{name}' was not replaced: catalog table "
+        f"'{_display_name(ddl['identifier'])}'"
+    )
+    # the query reads the table as loaded: a commit meanwhile fails the replace
+    lf = None if ddl["query"] is None else query_frame(ddl["query"], table)
+    schema, casts = _create_table_schema(
+        Schema(ddl["schema"]) if lf is None else lf.collect_schema(),
+        required=ddl["required"],
+        context="CREATE TABLE",
+        with_data=lf is not None,
+    )
+    updates, requirements = replace_changes(
+        table.metadata,
+        schema,
+        ddl["partition_by"],
+        ddl["properties"],
+        ddl["location"],
+        name,
+    )
+    replace = _ReplaceTable(table, updates, requirements)
+    if lf is None:
+        try:
+            try:
+                _replace_table_transaction(table, replace).commit_transaction()
+            except CommitFailedException as error:
+                raise_replace_refused(table, error)
+        except Exception as error:
+            if not _rejected(error):
+                msg = f"table '{name}' may have been replaced: catalog table "
+                error.add_note(f"{msg}'{_display_name(ddl['identifier'])}'")
+                raise
+            error.add_note(unchanged)
+            raise
+        return
+    if casts:
+        lf = _cast_columns(lf, casts)
+    state = IcebergSinkState.new_replace(replace, storage_options=storage_options)
+    try:
+        state.attach_sink(lf).collect()
+    except CommitStateUnknownException as error:
+        location, _ = state.written_files_dir()
+        error.add_note(
+            f"the replace may have landed; data files kept under '{location}'"
+        )
+        raise
+    except Exception as error:
+        if (remaining := state.remove_written_files()) is not None:
+            error.add_note(f"data files may remain under '{remaining}'")
+        error.add_note(unchanged)
+        raise
 
 
 def _create_partition_spec(
@@ -3397,6 +3817,21 @@ def _iceberg_promotes(current: Any, target: Any) -> bool:
 def _display_name(parts: Sequence[str]) -> str:
     """A table name for messages, with parts containing dots quoted."""
     return ".".join(f'"{part}"' if "." in part else part for part in parts)
+
+
+def _sql_name(parts: Sequence[str]) -> str:
+    """A name as SQL writes it, each part quoted unless a plain lowercase identifier."""
+    # Keep in step with `sql_name` in crates/polars-sql/src/show.rs.
+    return ".".join(
+        part
+        if re.fullmatch(r"[a-z_][a-z0-9_]*", part) and part not in _PARENT_TYPES
+        else '"' + part.replace('"', '""') + '"'
+        for part in parts
+    )
+
+
+# Words the parser takes as a parent type right after `SHOW ... IN`.
+_PARENT_TYPES = {"account", "database", "schema", "table", "view"}
 
 
 def _listed(identifiers: Sequence[tuple[str, ...]], limit: int = 3) -> str:
