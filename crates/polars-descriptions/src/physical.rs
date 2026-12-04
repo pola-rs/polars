@@ -245,7 +245,7 @@ pub enum PhysicalPropsDescription {
         maintain_order: bool,
         limit: Option<u64>,
     },
-    SortedUnique {
+    PartedUnique {
         keys: Vec<String>,
     },
     IsFirstDistinct {

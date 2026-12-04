@@ -1965,6 +1965,25 @@ def test_streaming_join_memory_grant_ordered(
     assert_frame_equal(out, pl.select(f=i, a=2 * ((7 * i) % n)))
 
 
+def test_join_keys_that_move_rows_are_refused() -> None:
+    # The sortedness of several keys can't come from expressions that move values across
+    # rows; joins refuse them as keys, so the merge join never sees them.
+    df = pl.LazyFrame({"a": [1, 1, 2], "b": [1, 3, 1], "v": [1, 2, 3]}).sort("a", "b")
+    keys = [pl.col("a").reverse(), pl.col("b")]
+    q = df.join(df, left_on=keys, right_on=keys)
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="elementwise"):
+        q.collect(engine="streaming")
+
+
+def test_merge_join_row_aligned_exprs_among_several() -> None:
+    df = pl.LazyFrame({"a": [1, 1, 2], "b": [1, 3, 1], "v": [1, 2, 3]}).sort("a", "b")
+    keys = [pl.col("a").cast(pl.Int64), pl.col("b").cast(pl.Int64)]
+    q = df.join(df, left_on=keys, right_on=keys, maintain_order="left_right")
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "merge-join" in dot
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
 @pytest.mark.slow
 @_OUT_OF_CORE_MODES
 @pytest.mark.parametrize(

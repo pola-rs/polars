@@ -950,11 +950,11 @@ fn to_graph_rec<'a>(
             )
         },
 
-        SortedUnique { input, keys } => {
+        PartedUnique { input, keys } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             let input_schema = input.output_schema(ctx.phys_sm);
             ctx.graph.add_node(
-                nodes::sorted_unique::SortedUnique::new(keys, input_schema),
+                nodes::parted_unique::PartedUnique::new(keys, input_schema),
                 [(input_key, input.port)],
             )
         },

@@ -587,8 +587,8 @@ fn visualize_plan_rec(
         },
         PhysNodeKind::Rle(input) => ("rle".to_owned(), &[*input][..]),
         PhysNodeKind::RleId(input) => ("rle_id".to_owned(), &[*input][..]),
-        PhysNodeKind::SortedUnique { input, keys } => {
-            let mut out = String::from("sorted-unique\n");
+        PhysNodeKind::PartedUnique { input, keys } => {
+            let mut out = String::from("parted-unique\n");
             for key in keys.iter() {
                 writeln!(&mut out, "{key}",).unwrap();
             }
