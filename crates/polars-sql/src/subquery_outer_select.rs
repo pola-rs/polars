@@ -33,7 +33,6 @@ use sqlparser::ast::{
 };
 
 use crate::SQLContext;
-use crate::catalog::CatalogSpellings;
 use crate::context::{
     RelationName, combine_conditions, is_correlated_result_col, is_using_left_key, match_qualifier,
 };
@@ -43,7 +42,9 @@ use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, expr_references_any_column,
     has_column_selector, is_column_selector,
 };
-use crate::subquery::{declared_in_block, eligible_query_block, strip_nested};
+use crate::subquery::{
+    BlockScope, NestedBinding, eligible_query_block, nested_binding, strip_nested,
+};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
 
@@ -378,6 +379,10 @@ impl SQLContext {
         } else {
             Vec::new()
         };
+        // A query of no columns has no rows.
+        if is_wildcard && wildcard_items.is_empty() {
+            return None;
+        }
         items.extend(wildcard_items.iter().map(|(name, expr)| (*name, expr)));
         // An item may read the alias of another one, which is not kept.
         let reads_alias = items.iter().any(|(own_name, expr)| {
@@ -403,9 +408,9 @@ impl SQLContext {
         // than a field of one of its struct columns, could not be planned on its own.
         let reads_outer = |expr: &SQLExpr| {
             let mut outer = OuterReads {
+                ctx: self,
                 names: &names,
                 schema: &schema,
-                spellings: self.catalog_spellings(),
                 nested: Vec::new(),
             };
             dyn_visit::visit(expr, &mut outer).is_break()
@@ -550,19 +555,20 @@ fn is_inner_column(expr: &SQLExpr, names: &[RelationName], schema: &Schema) -> b
 /// Breaks on a column that is read outside the relations `names`, whose columns are
 /// `schema`: an unqualified name they don't have, or a qualified name of another relation
 /// that is not a field of one of their struct columns. In a nested query, only a qualified
-/// name that also names no relation of the nested queries around it counts.
+/// name that reads nothing of the nested queries around it counts.
 struct OuterReads<'a> {
+    ctx: &'a SQLContext,
     names: &'a [RelationName],
     schema: &'a Schema,
-    spellings: &'a CatalogSpellings,
-    nested: Vec<Vec<RelationName>>,
+    nested: Vec<BlockScope>,
 }
 
 impl Visitor for OuterReads<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.nested.push(declared_in_block(query, self.spellings));
+        self.nested
+            .push(BlockScope::new(query, self.ctx.catalog_spellings()));
         ControlFlow::Continue(())
     }
 
@@ -577,12 +583,9 @@ impl Visitor for OuterReads<'_> {
                 self.nested.is_empty() && !self.schema.contains(&ident.value)
             },
             SQLExpr::CompoundIdentifier(parts) => {
-                match_qualifier(parts, self.names.iter()).is_none()
+                nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
+                    && match_qualifier(parts, self.names.iter()).is_none()
                     && !self.schema.contains(&parts[0].value)
-                    && self
-                        .nested
-                        .iter()
-                        .all(|names| match_qualifier(parts, names.iter()).is_none())
             },
             _ => false,
         };

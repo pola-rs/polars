@@ -3575,7 +3575,7 @@ pub(crate) fn visit_foreign_qualifiers(
 
 /// The FROM items of the query blocks of `query`, the items of their nested joins included,
 /// without those of its nested queries.
-pub(crate) fn block_factors(query: &Query) -> Vec<&TableFactor> {
+fn block_factors(query: &Query) -> Vec<&TableFactor> {
     fn from_set_expr<'a>(body: &'a SetExpr, factors: &mut Vec<&'a TableFactor>) {
         match body {
             SetExpr::Select(select) => {
@@ -3606,12 +3606,76 @@ pub(crate) fn block_factors(query: &Query) -> Vec<&TableFactor> {
     factors
 }
 
-/// The relations the query blocks of `query` declare, without those of its nested queries.
-pub(crate) fn declared_in_block(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
-    block_factors(query)
-        .into_iter()
-        .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
-        .collect()
+/// The relations the query blocks of a nested query declare, without those of the queries
+/// nested in it, and their columns, planned when first asked for.
+pub(crate) struct BlockScope {
+    names: Vec<RelationName>,
+    factors: Vec<TableFactor>,
+    schema: Option<Option<Schema>>,
+}
+
+/// What a qualified name in nested queries reads.
+#[derive(PartialEq)]
+pub(crate) enum NestedBinding {
+    /// A relation of a nested query.
+    Relation,
+    /// Maybe a struct column of a nested query.
+    MaybeColumn,
+    /// Nothing of the nested queries.
+    Outside,
+}
+
+impl BlockScope {
+    pub(crate) fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
+        let factors = block_factors(query);
+        let names = factors
+            .iter()
+            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
+            .collect();
+        Self {
+            names,
+            factors: factors.into_iter().cloned().collect(),
+            schema: None,
+        }
+    }
+
+    /// Whether `parts` names one of the relations.
+    pub(crate) fn declares(&self, parts: &[Ident]) -> bool {
+        match_qualifier(parts, self.names.iter()).is_some()
+    }
+
+    /// Whether `name` may be a column of the relations, which it may be when one of them
+    /// can't be planned on its own.
+    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        let factors = &self.factors;
+        let schema = self.schema.get_or_insert_with(|| {
+            let mut ctx = ctx.isolated();
+            let mut schema = Schema::default();
+            for factor in factors {
+                let (_, mut frame) = ctx.get_table(factor).ok()?;
+                schema.merge((*ctx.get_frame_schema(&mut frame).ok()?).clone());
+            }
+            Some(schema)
+        });
+        schema.as_ref().is_none_or(|schema| schema.contains(name))
+    }
+}
+
+/// What the qualified name `parts` reads of the nested queries `scopes`, the innermost last.
+pub(crate) fn nested_binding(
+    ctx: &SQLContext,
+    scopes: &mut [BlockScope],
+    parts: &[Ident],
+) -> NestedBinding {
+    for scope in scopes.iter_mut().rev() {
+        if scope.declares(parts) {
+            return NestedBinding::Relation;
+        }
+        if scope.may_have_column(ctx, &parts[0].value) {
+            return NestedBinding::MaybeColumn;
+        }
+    }
+    NestedBinding::Outside
 }
 
 /// The relations declared anywhere in `query`, its subqueries included.
