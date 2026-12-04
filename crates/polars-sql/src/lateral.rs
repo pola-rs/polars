@@ -524,6 +524,35 @@ impl<'a> ReadDomain<'a> {
     }
 }
 
+/// Whether `query` reads a name of `named` outside ORDER BY, and GROUP BY, HAVING and
+/// DISTINCT ON of its query blocks.
+fn reads_outside_clauses(query: &Query, named: &[ItemsNamed]) -> bool {
+    let mut query = query.clone();
+    query.order_by = None;
+    for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
+        if let GroupByExpr::Expressions(keys, _) = &mut select.group_by {
+            keys.clear();
+        }
+        select.having = None;
+        if matches!(select.distinct, Some(Distinct::On(_))) {
+            select.distinct = None;
+        }
+    }
+    let has = |names: fn(&ItemsNamed) -> &[Ident], name: &Ident| {
+        named
+            .iter()
+            .any(|named| names(named).iter().any(|n| n.value == name.value))
+    };
+    dyn_visit::visit_expressions(&query, |e| match e {
+        SQLExpr::Identifier(ident) if has(|named| &named.names, ident) => ControlFlow::Break(()),
+        SQLExpr::CompoundIdentifier(parts) if has(|named| &named.roots, &parts[0]) => {
+            ControlFlow::Break(())
+        },
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 /// The FROM item of the derived table a visitor is in, if it is a derived table itself.
 #[derive(Default)]
 struct FromItems {
@@ -1587,27 +1616,27 @@ impl SQLContext {
                 );
             }
         }
-        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first. If
-        // the items can't be named, as a qualified name reads a field of an outer column that
-        // has none, they read the items of each name, or fail.
+        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first.
+        // The second pass reads the items by those names everywhere, so it runs only if
+        // nothing else reads the names.
         let items_named = query_blocks(&query.body)?
             .into_iter()
             .zip(&item_names_per_block)
-            .map(|(select, names)| {
-                self.items_named(&query, select, names, &domain_name, &domain)
-                    .unwrap_or_else(|_| names.named(|_| true))
-            })
-            .collect::<Vec<_>>();
+            .map(|(select, names)| self.items_named(&query, select, names, &domain_name, &domain))
+            .collect::<PolarsResult<Vec<_>>>()
+            .ok()?;
         if items_named.iter().any(|named| !named.names.is_empty()) {
-            return match item_names {
-                None => self.lateral_join_reading_items(
+            if item_names.is_some() {
+                return None;
+            }
+            if !reads_outside_clauses(subquery, &items_named) {
+                return self.lateral_join_reading_items(
                     factor,
                     join_operator,
                     input,
                     Some(&items_named),
-                ),
-                Some(_) => None,
-            };
+                );
+            }
         }
         let mut right = self
             .execute_isolated(|ctx| {

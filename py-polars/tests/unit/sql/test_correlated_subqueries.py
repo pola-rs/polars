@@ -3391,14 +3391,14 @@ def test_lateral_nested_names() -> None:
         assert (
             pl.SQLContext(struct_frames).execute(query, eager=True).rows() == expected
         )
-    # A field of an item, where the outer column of its name has no fields.
+    # WHERE reads the outer column of the name that ORDER BY reads an item of.
     query = """
-    SELECT l.v FROM (VALUES (7, 1)) AS o(stats, k), LATERAL (
-        SELECT i.s AS stats, v FROM (VALUES ({'price': 9}, 1), ({'price': 3}, 2)) AS i(s, v)
-        WHERE o.k > 0 ORDER BY stats.price, v LIMIT 1
+    SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
+        SELECT i.s.price, i.v FROM (VALUES ({'price': 1}, 5), ({'price': 0}, 9)) AS i(s, v)
+        WHERE i.v < price ORDER BY price
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(5,)]
     # ORDER BY reads an item that has the name of the outer relation.
     query = """
     SELECT o.k, l.o FROM (VALUES (1, 10), (2, 20)) AS o(k, o), LATERAL (
