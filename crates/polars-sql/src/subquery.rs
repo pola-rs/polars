@@ -20,10 +20,9 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, LimitClause, NamedWindowDefinition,
-    NamedWindowExpr, OrderBy, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
+    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
     UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
@@ -3614,7 +3613,8 @@ struct BlockScope {
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
     /// The aliases of the SELECT items of the query blocks, the names wildcards rename
-    /// columns to, and the names ORDER BY, GROUP BY or HAVING read that an item may have.
+    /// columns to, and the names ORDER BY, GROUP BY, HAVING or DISTINCT ON read that an item
+    /// may have.
     aliases: PlHashSet<PlSmallStr>,
     /// Whether a SELECT item may have any name: a wildcard of a struct column.
     any_name: bool,
@@ -3657,13 +3657,25 @@ impl BlockScope {
                 _ => Vec::new(),
             })
             .collect();
-        // ORDER BY, GROUP BY and HAVING read a SELECT item of the name first.
-        let item_names: Vec<Vec<PlSmallStr>> = items().map(possible_names).collect();
-        for name in clause_names(query.order_by.as_ref(), &selects) {
-            if item_names.iter().any(|names| may_name(names, &name)) {
-                aliases.insert(name);
+        // The columns and fields that unnamed items read, which may name them.
+        let mut read_names: PlHashSet<PlSmallStr> = PlHashSet::new();
+        for item in items() {
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let _ = dyn_visit::visit_expressions(expr, |e| {
+                    match e {
+                        SQLExpr::Identifier(ident) => {
+                            read_names.insert(PlSmallStr::from(ident.value.as_str()));
+                        },
+                        SQLExpr::CompoundIdentifier(parts) => {
+                            read_names.extend(parts.last().map(|part| part.value.as_str().into()));
+                        },
+                        _ => {},
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
             }
         }
+        let clauses = clause_names(query.order_by.as_ref(), &selects);
         let qualified_wildcards: Vec<Vec<Ident>> = selects
             .iter()
             .flat_map(|select| &select.projection)
@@ -3692,6 +3704,14 @@ impl BlockScope {
         let any_name = qualified_wildcards
             .iter()
             .any(|parts| !names.iter().any(|relation| relation.named_by(parts, false)));
+        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first,
+        // so these never read the outer row: an unqualified name, or the first part of a
+        // qualified name that an item may be named after.
+        for clause in clauses {
+            if !clause.qualified || any_name || read_names.contains(clause.name.as_str()) {
+                aliases.insert(clause.name);
+            }
+        }
         Self {
             names,
             from_clauses,
@@ -3892,9 +3912,15 @@ pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
     }
 }
 
-/// The unqualified names that `order_by`, and GROUP BY and HAVING of `selects`, read, and
-/// the first part of qualified names, which may be a SELECT item of struct type.
-pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<PlSmallStr> {
+/// A name that ORDER BY, GROUP BY, HAVING or DISTINCT ON read: an unqualified name, or the
+/// first part of a qualified name, which may be a SELECT item of struct type.
+pub(crate) struct ClauseName {
+    pub(crate) name: PlSmallStr,
+    pub(crate) qualified: bool,
+}
+
+/// The names that `order_by`, and GROUP BY, HAVING and DISTINCT ON of `selects`, read.
+pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<ClauseName> {
     let mut exprs: Vec<&SQLExpr> = Vec::new();
     if let Some(OrderBy {
         kind: OrderByKind::Expressions(order_exprs),
@@ -3908,119 +3934,26 @@ pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> V
             exprs.extend(keys);
         }
         exprs.extend(&select.having);
+        if let Some(Distinct::On(on)) = &select.distinct {
+            exprs.extend(on);
+        }
     }
     let mut names = Vec::new();
     for expr in exprs {
         let _ = dyn_visit::visit_expressions(expr, |e| {
-            match e {
-                SQLExpr::Identifier(ident) => names.push(ident.value.as_str().into()),
-                SQLExpr::CompoundIdentifier(parts) => names.push(parts[0].value.as_str().into()),
-                _ => {},
-            }
-            ControlFlow::<()>::Continue(())
+            let (ident, qualified) = match e {
+                SQLExpr::Identifier(ident) => (ident, false),
+                SQLExpr::CompoundIdentifier(parts) => (&parts[0], true),
+                _ => return ControlFlow::<()>::Continue(()),
+            };
+            names.push(ClauseName {
+                name: ident.value.as_str().into(),
+                qualified,
+            });
+            ControlFlow::Continue(())
         });
     }
     names
-}
-
-/// Whether a column the planner gives one of `names` may be `name`, as is, or as `name:n`
-/// if another column has that name.
-fn may_name(names: &[PlSmallStr], name: &str) -> bool {
-    names.iter().any(|n| n == name)
-        || name
-            .rsplit_once(':')
-            .is_some_and(|(base, n)| n.parse::<usize>().is_ok() && names.iter().any(|b| b == base))
-}
-
-/// The names the planner may give the columns of a SELECT item, other than the columns a
-/// wildcard selects. An unnamed expression is named after the first column it reads, or
-/// that an argument of a function or a result of a CASE reads, a field or function it
-/// reads, `literal` or `len`.
-fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
-    fn first_column(expr: &SQLExpr) -> Option<PlSmallStr> {
-        let mut name = None;
-        let _ = dyn_visit::visit_expressions(expr, |e| match e {
-            SQLExpr::Identifier(ident) => {
-                name = Some(ident.value.as_str().into());
-                ControlFlow::Break(())
-            },
-            SQLExpr::CompoundIdentifier(parts) => {
-                name = parts.last().map(|part| part.value.as_str().into());
-                ControlFlow::Break(())
-            },
-            _ => ControlFlow::Continue(()),
-        });
-        name
-    }
-
-    match item {
-        _ if let Some(name) = item_name(item) => vec![name.value.as_str().into()],
-        SelectItem::UnnamedExpr(expr) => {
-            let mut names = vec![PlSmallStr::from_static("literal"), "len".into()];
-            names.extend(first_column(expr));
-            let _ = dyn_visit::visit_expressions(expr, |e| {
-                match e {
-                    SQLExpr::Case {
-                        conditions,
-                        else_result,
-                        ..
-                    } => names.extend(
-                        conditions
-                            .iter()
-                            .map(|when| &when.result)
-                            .chain(else_result.as_deref())
-                            .filter_map(first_column),
-                    ),
-                    SQLExpr::Function(function) => {
-                        names.extend(
-                            function
-                                .name
-                                .0
-                                .last()
-                                .and_then(|part| part.as_ident())
-                                .map(|ident| ident.value.to_lowercase().into()),
-                        );
-                        if let FunctionArguments::List(list) = &function.args {
-                            names.extend(list.args.iter().filter_map(|arg| match arg {
-                                FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))
-                                | FunctionArg::Named {
-                                    arg: FunctionArgExpr::Expr(arg),
-                                    ..
-                                } => first_column(arg),
-                                _ => None,
-                            }));
-                        }
-                    },
-                    // A field read by name or path, as `s -> 'name'` or `s #> '{a,name}'`.
-                    SQLExpr::Value(ValueWithSpan {
-                        value: SQLValue::SingleQuotedString(field),
-                        ..
-                    }) => {
-                        names.push(field.as_str().into());
-                        // A key may hold a dot, or the dot may separate keys.
-                        for key in field
-                            .split(['{', '}', ',', '[', ']', '$'])
-                            .map(|key| key.trim().trim_matches('"'))
-                            .filter(|key| !key.is_empty())
-                        {
-                            names.push(key.into());
-                            names.extend(key.split('.').map(PlSmallStr::from));
-                        }
-                    },
-                    _ => {},
-                }
-                ControlFlow::<()>::Continue(())
-            });
-            names
-        },
-        SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-            rename_items(options)
-                .iter()
-                .map(|rename| rename.alias.value.as_str().into())
-                .collect()
-        },
-        _ => Vec::new(),
-    }
 }
 
 /// The names of the columns of `factor`, planned on its own, or named by its SELECT items

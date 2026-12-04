@@ -66,9 +66,10 @@ struct LateralBlock {
     names: Vec<RelationName>,
     schema: Schema,
     aliases: Vec<Ident>,
-    /// The names of SELECT items that ORDER BY, GROUP BY or HAVING read, also as the first
-    /// part of a qualified name.
+    /// The names of SELECT items that ORDER BY, GROUP BY, HAVING or DISTINCT ON read, and
+    /// those they read as the first part of a qualified name.
     item_names: Vec<Ident>,
+    item_roots: Vec<Ident>,
     /// Per FROM item, the number of `names` and of `schema` columns of the FROM items before
     /// it.
     preceding: Vec<(usize, usize)>,
@@ -116,6 +117,7 @@ struct Inner<'a> {
     column_count: usize,
     aliases: &'a [Ident],
     item_names: &'a [Ident],
+    item_roots: &'a [Ident],
 }
 
 impl<'a> Inner<'a> {
@@ -126,6 +128,7 @@ impl<'a> Inner<'a> {
             column_count: block.schema.len(),
             aliases: &block.aliases,
             item_names: &block.item_names,
+            item_roots: &block.item_roots,
         }
     }
 
@@ -141,6 +144,7 @@ impl<'a> Inner<'a> {
                     column_count,
                     aliases: &[],
                     item_names: &[],
+                    item_roots: &[],
                 }
             },
             None => Self::new(block),
@@ -157,6 +161,10 @@ impl<'a> Inner<'a> {
         self.item_names.iter().any(|item| item.value == name)
     }
 
+    fn is_item_root(&self, name: &str) -> bool {
+        self.item_roots.iter().any(|item| item.value == name)
+    }
+
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
             SQLExpr::Identifier(ident) => {
@@ -167,7 +175,7 @@ impl<'a> Inner<'a> {
             SQLExpr::CompoundIdentifier(parts) => {
                 match_qualifier(parts, self.names.iter()).is_some()
                     || self.has_column(&parts[0].value)
-                    || self.is_item(&parts[0].value)
+                    || self.is_item_root(&parts[0].value)
             },
             _ => false,
         }
@@ -191,13 +199,40 @@ struct OuterColumns<'a> {
     item_names: ItemNames,
 }
 
-/// The names that ORDER BY, GROUP BY or HAVING of the derived table read as outer columns,
-/// and the SELECT items that are one of those outer columns. These clauses read a SELECT
-/// item of the name first, so no other item may have the name.
+/// The names that ORDER BY, GROUP BY, HAVING or DISTINCT ON of the derived table read as
+/// outer columns, those of them they read as the first part of a qualified name, and the
+/// SELECT items that are one of those outer columns. These clauses read a SELECT item of the
+/// name first, so no other item may have the name.
 #[derive(Default)]
 struct ItemNames {
     names: Vec<PlSmallStr>,
+    roots: Vec<PlSmallStr>,
     outer_items: Vec<usize>,
+}
+
+/// The names of the SELECT items that ORDER BY, GROUP BY, HAVING or DISTINCT ON of a query
+/// block read, and those they read as the first part of a qualified name.
+#[derive(Clone, Default)]
+struct ItemsNamed {
+    names: Vec<Ident>,
+    roots: Vec<Ident>,
+}
+
+impl ItemNames {
+    /// The names for which `is_item` holds.
+    fn named(&self, is_item: impl Fn(&str) -> bool) -> ItemsNamed {
+        let idents = |names: &[PlSmallStr]| {
+            names
+                .iter()
+                .filter(|name| is_item(name))
+                .map(|name| Ident::new(name.as_str()))
+                .collect()
+        };
+        ItemsNamed {
+            names: idents(&self.names),
+            roots: idents(&self.roots),
+        }
+    }
 }
 
 impl Visitor for OuterColumns<'_> {
@@ -291,18 +326,25 @@ impl OuterColumns<'_> {
         }
     }
 
-    /// The names that `order_by`, or GROUP BY or HAVING of `selects`, read as outer
-    /// columns, and the SELECT items that are one of those outer columns.
+    /// The names that `order_by`, or GROUP BY, HAVING or DISTINCT ON of `selects`, read as
+    /// outer columns, and the SELECT items that are one of those outer columns.
     fn item_names(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> ItemNames {
         let mut item_names = ItemNames::default();
         let inner = Inner::new(self.block);
-        for name in clause_names(order_by, selects) {
+        for clause in clause_names(order_by, selects) {
+            let name = clause.name;
             // Not the aliases, which the first part of a qualified name doesn't read.
-            if self.outer_schema.contains(&name)
-                && !inner.has_column(&name)
-                && !inner.is_item(&name)
-                && !item_names.names.contains(&name)
+            if !self.outer_schema.contains(&name)
+                || inner.has_column(&name)
+                || inner.is_item(&name)
+                || inner.is_item_root(&name)
             {
+                continue;
+            }
+            if clause.qualified && !item_names.roots.contains(&name) {
+                item_names.roots.push(name.clone());
+            }
+            if !item_names.names.contains(&name) {
                 item_names.names.push(name);
             }
         }
@@ -1206,6 +1248,7 @@ impl SQLContext {
             schema,
             aliases,
             item_names: Vec::new(),
+            item_roots: Vec::new(),
             preceding,
             empty_group,
         })
@@ -1221,9 +1264,9 @@ impl SQLContext {
         item_names: &ItemNames,
         domain_name: &Ident,
         domain: &LazyFrame,
-    ) -> PolarsResult<Vec<Ident>> {
+    ) -> PolarsResult<ItemsNamed> {
         if item_names.names.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ItemsNamed::default());
         }
         let mut select = select.clone();
         for &i in &item_names.outer_items {
@@ -1244,12 +1287,7 @@ impl SQLContext {
             .insert(domain_name.value.clone(), domain.clone());
         let mut lf = ctx.execute_query(&probe)?;
         let schema = ctx.get_frame_schema(&mut lf)?;
-        Ok(item_names
-            .names
-            .iter()
-            .filter(|name| schema.contains(name))
-            .map(|name| Ident::new(name.as_str()))
-            .collect())
+        Ok(item_names.named(|name| schema.contains(name)))
     }
 
     /// The inputs of the join of `lf` with `relation`, a derived table that reads columns of
@@ -1270,7 +1308,7 @@ impl SQLContext {
         relation: &TableFactor,
         join_operator: &JoinOperator,
         lf: &LazyFrame,
-        item_names: Option<&[Vec<Ident>]>,
+        item_names: Option<&[ItemsNamed]>,
     ) -> Option<LateralJoin> {
         let (factor, input) = (relation, lf);
         let series = series_call(relation).and_then(|call| call.derived_table());
@@ -1338,8 +1376,9 @@ impl SQLContext {
             .map(|select| self.lateral_block(select, order_by, lf))
             .collect::<Option<Vec<_>>>()?;
         if let Some(item_names) = item_names {
-            for (block, names) in blocks.iter_mut().zip(item_names) {
-                block.item_names = names.clone();
+            for (block, named) in blocks.iter_mut().zip(item_names) {
+                block.item_names = named.names.clone();
+                block.item_roots = named.roots.clone();
             }
         }
         // An empty group yields a row for an outer row without inner rows.
@@ -1548,14 +1587,18 @@ impl SQLContext {
                 );
             }
         }
-        // ORDER BY, GROUP BY and HAVING read a SELECT item of the name first.
+        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first. If
+        // the items can't be named, as a qualified name reads a field of an outer column that
+        // has none, they read the items of each name, or fail.
         let items_named = query_blocks(&query.body)?
             .into_iter()
             .zip(&item_names_per_block)
-            .map(|(select, names)| self.items_named(&query, select, names, &domain_name, &domain))
-            .collect::<PolarsResult<Vec<_>>>()
-            .ok()?;
-        if items_named.iter().any(|names| !names.is_empty()) {
+            .map(|(select, names)| {
+                self.items_named(&query, select, names, &domain_name, &domain)
+                    .unwrap_or_else(|_| names.named(|_| true))
+            })
+            .collect::<Vec<_>>();
+        if items_named.iter().any(|named| !named.names.is_empty()) {
             return match item_names {
                 None => self.lateral_join_reading_items(
                     factor,

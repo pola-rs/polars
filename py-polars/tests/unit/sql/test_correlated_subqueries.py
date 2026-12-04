@@ -3371,6 +3371,42 @@ def test_lateral_nested_names() -> None:
         SELECT l.v FROM (VALUES ({{'price': 5}}, 1)) AS o(stats, k), LATERAL ({inner}) AS l
         """
         assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A nested query reads its own items by name: a field, DISTINCT ON, a wildcard.
+    struct_frames = {
+        "i": pl.DataFrame({"s": [{"x": 8}, {"x": 8}, {"x": -5}], "v": [1, 2, 3]}),
+        "w": pl.DataFrame(
+            {"s": [{"stats": {"price": 9}}, {"stats": {"price": 3}}], "v": [1, 2]}
+        ),
+    }
+    for nested, expected in [
+        ("SELECT (i.s).x, i.v FROM i ORDER BY x DESC, v DESC LIMIT 1", [(2,)]),
+        ("SELECT DISTINCT ON (x) i.s.x, i.v FROM i ORDER BY v", [(1,), (3,)]),
+        ("SELECT s.*, v FROM w ORDER BY stats.price, v LIMIT 1", [(2,)]),
+    ]:
+        query = f"""
+        SELECT l.v FROM (VALUES (5, {{'price': 5}})) AS o(x, stats), LATERAL (
+            SELECT d.v FROM ({nested}) AS d WHERE o.x > 0
+        ) AS l ORDER BY 1
+        """
+        assert (
+            pl.SQLContext(struct_frames).execute(query, eager=True).rows() == expected
+        )
+    # A field of an item, where the outer column of its name has no fields.
+    query = """
+    SELECT l.v FROM (VALUES (7, 1)) AS o(stats, k), LATERAL (
+        SELECT i.s AS stats, v FROM (VALUES ({'price': 9}, 1), ({'price': 3}, 2)) AS i(s, v)
+        WHERE o.k > 0 ORDER BY stats.price, v LIMIT 1
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY reads an item that has the name of the outer relation.
+    query = """
+    SELECT o.k, l.o FROM (VALUES (1, 10), (2, 20)) AS o(k, o), LATERAL (
+        SELECT i.v AS o FROM (VALUES (1, 10), (2, 20)) AS i(k, v)
+        WHERE i.k = o.k ORDER BY o
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 10), (2, 20)]
     # A SELECT alias doesn't hide the outer relation of its name.
     query = """
     SELECT o.k, l.o FROM (VALUES (1), (2)) AS o(k), LATERAL (
