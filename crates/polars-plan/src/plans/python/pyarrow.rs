@@ -571,13 +571,32 @@ fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> b
     )
 }
 
+/// Whether `node` is a literal that is not NaN.
+fn is_non_nan_literal(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Literal(LiteralValue::Series(_)) => false,
+        AExpr::Literal(lv) => match lv.to_any_value() {
+            Some(AnyValue::Float32(v)) => !v.is_nan(),
+            Some(AnyValue::Float64(v)) => !v.is_nan(),
+            Some(_) => true,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether PyArrow compares `left` with `right` like Polars. Not when:
-/// * either is a float: PyArrow's comparisons never match NaN, Polars orders it
-///   above all values and equal to itself;
+/// * either is a float, unless the other side is a non-NaN literal and the
+///   comparison is `X < c`, `X <= c`, `X == c` or `X != c` (or its mirror
+///   image). Polars orders NaN above all values and equal to itself; PyArrow's
+///   comparisons never match it, so only `>` and `>=` differ in result.
+///   `op` is `None` for the bounds of `is_between`, whose other half is always
+///   `<`/`<=`, which gives false for NaN in both engines;
 /// * both are datetimes of different zones, which Polars rejects.
 fn comparison_is_exact(
     left: Node,
     right: Node,
+    op: Option<Operator>,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
 ) -> bool {
@@ -587,7 +606,21 @@ fn comparison_is_exact(
     ) {
         (Some(l), Some(r)) => {
             if l.is_float() || r.is_float() {
-                return false;
+                // Whether the non-literal operand `X` is on the left.
+                let x_left = if is_non_nan_literal(right, expr_arena) {
+                    true
+                } else if is_non_nan_literal(left, expr_arena) {
+                    false
+                } else {
+                    return false;
+                };
+                return match op {
+                    None => x_left,
+                    Some(Operator::Eq | Operator::NotEq) => true,
+                    Some(Operator::Lt | Operator::LtEq) => x_left,
+                    Some(Operator::Gt | Operator::GtEq) => !x_left,
+                    Some(_) => false,
+                };
             }
             #[cfg(feature = "dtype-datetime")]
             if let (DataType::Datetime(_, l_tz), DataType::Datetime(_, r_tz)) = (&l, &r) {
@@ -739,7 +772,8 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
 fn series_to_py_list<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'py, PyList>> {
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(s.len());
     for av in s.iter() {
-        // PyArrow's `isin` never matches NaN, Polars' membership does.
+        // Polars' membership matches every NaN, PyArrow's only one of the same
+        // bit pattern, so a list with a NaN is declined.
         if matches!(av, AnyValue::Float32(v) if v.is_nan())
             || matches!(av, AnyValue::Float64(v) if v.is_nan())
         {
@@ -797,7 +831,9 @@ fn aexpr_to_pyarrow_impl<'py>(
 
             let method = binary_op_method(op)?;
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
-            if op.is_comparison() && !comparison_is_exact(*left, *right, expr_arena, schema) {
+            if op.is_comparison()
+                && !comparison_is_exact(*left, *right, Some(*op), expr_arena, schema)
+            {
                 return None;
             }
             // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
@@ -889,8 +925,8 @@ fn aexpr_to_pyarrow_impl<'py>(
 
             let (lower, upper) = (input.get(1)?.node(), input.get(2)?.node());
             let col_node = input.first()?.node();
-            if !(comparison_is_exact(col_node, lower, expr_arena, schema)
-                && comparison_is_exact(col_node, upper, expr_arena, schema))
+            if !(comparison_is_exact(col_node, lower, None, expr_arena, schema)
+                && comparison_is_exact(col_node, upper, None, expr_arena, schema))
             {
                 return None;
             }
