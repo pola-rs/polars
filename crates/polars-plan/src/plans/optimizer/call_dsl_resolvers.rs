@@ -19,7 +19,7 @@ use polars_utils::python_thread_pool::PyThreadPool;
 use polars_utils::scratch_vec::ScratchVec;
 use polars_utils::slice_enum::Slice;
 
-use crate::dsl::dsl_resolver::{DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
+use crate::dsl::dsl_resolver::{DslResolver, DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
 use crate::plans::optimizer::predicate_pushdown::combine_predicates;
 use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, to_alp};
@@ -95,6 +95,32 @@ pub(super) fn resolvers_before_join_order(
                 .all(|&(n, cache)| n != *node || !shared.contains(&cache))
     });
     Ok(selected)
+}
+
+thread_local! {
+    static DEFERRED_AFTER_RESOLVE: std::cell::RefCell<Option<Vec<Arc<DslResolver>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `plan`, collecting the resolvers that would be notified once they ran (see
+/// [`notify_resolvers`]) instead of notifying them on this thread: the caller does it, on its own.
+pub fn defer_after_resolve<T>(plan: impl FnOnce() -> T) -> (T, Vec<Arc<DslResolver>>) {
+    let previous = DEFERRED_AFTER_RESOLVE.replace(Some(vec![]));
+    let out = plan();
+    let deferred = DEFERRED_AFTER_RESOLVE.replace(previous).unwrap_or_default();
+    (out, deferred)
+}
+
+/// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
+/// query before it has any effect.
+pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let mut notified = polars_utils::aliases::PlHashSet::default();
+    for resolver in resolvers {
+        if notified.insert(Arc::as_ptr(resolver)) {
+            resolver.after_resolve()?;
+        }
+    }
+    Ok(())
 }
 
 /// Calls the resolvers. With `only`, just those nodes.
@@ -474,13 +500,17 @@ pub(super) fn call_dsl_resolvers(
     }
 
     // Let the resolvers react to what the others did (a Python one issues its queued warnings),
-    // on the planning thread and before anything executes: an error stops the query before it
-    // has any effect, such as writing a sink.
-    let mut notified = polars_utils::aliases::PlHashSet::default();
-    for resolver in resolvers_ran {
-        if notified.insert(Arc::as_ptr(&resolver)) {
-            resolver.after_resolve()?;
-        }
+    // before anything executes: an error stops the query before it has any effect, such as
+    // writing a sink. A planner that runs off the caller's thread defers this to it.
+    let deferred = DEFERRED_AFTER_RESOLVE.with_borrow_mut(|d| match d {
+        Some(d) => {
+            d.extend(resolvers_ran.iter().cloned());
+            true
+        },
+        None => false,
+    });
+    if !deferred {
+        notify_resolvers(&resolvers_ran)?;
     }
 
     Ok(())
