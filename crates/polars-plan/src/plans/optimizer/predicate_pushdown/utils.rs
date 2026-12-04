@@ -471,7 +471,7 @@ pub fn pushdown_eligibility(
 
         let is_order_keeping = is_projection && {
             let input_schema = input_schema.get_or_insert_with(|| input_ir.schema(ir_arena));
-            order_keeping_column(e.node(), expr_arena, input_schema).is_some()
+            is_order_keeping_column(e.node(), expr_arena, input_schema)
         };
         if is_order_keeping {
             order_keeping_exprs.insert(e.output_name().clone(), e.node());
