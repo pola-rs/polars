@@ -185,9 +185,10 @@ def test_deferred_warnings_belong_to_their_own_async_query() -> None:
             a = _WarningResolver("a").lazy().collect_async()
             b = _WarningResolver("b").lazy().collect_async()
             await b
-            assert issued == ["b"]
             await a
-            assert issued == ["b", "a"]
+            # Each is issued once, before its own query executes (so possibly while the
+            # other is awaited), and neither is queued for the other.
+            assert sorted(issued) == ["a", "b"]
 
     asyncio.run(run())
 

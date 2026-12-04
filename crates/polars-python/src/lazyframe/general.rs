@@ -732,12 +732,13 @@ impl PyLazyFrame {
     }
 
     #[cfg(feature = "async")]
-    #[pyo3(signature = (engine, lambda))]
+    #[pyo3(signature = (engine, lambda, before_execute))]
     fn collect_with_callback(
         &self,
         py: Python<'_>,
         engine: Wrap<Engine>,
         lambda: Py<PyAny>,
+        before_execute: Py<PyAny>,
     ) -> PyResult<()> {
         // The resolvers run on the worker, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
@@ -748,8 +749,11 @@ impl PyLazyFrame {
             // thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
                 let _caller_context = Python::attach(|py| caller_context.enter(py));
+                // Called once the query is planned: a raised exception stops it unexecuted.
+                let before_run =
+                    || Python::attach(|py| before_execute.call0(py).map(drop)).map_err(Into::into);
                 let result = ldf
-                    .collect_with_engine(engine.0)
+                    .collect_with_engine_checked(engine.0, before_run)
                     .map(|r| match r {
                         QueryResult::Single(df) => df,
                         // TODO: Should return query results

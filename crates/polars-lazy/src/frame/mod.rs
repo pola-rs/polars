@@ -640,6 +640,18 @@ impl LazyFrame {
     ///
     /// The query is optimized prior to execution.
     pub fn collect_with_engine(self, engine: Engine) -> PolarsResult<QueryResult> {
+        self.collect_with_engine_checked(engine, || Ok(()))
+    }
+
+    /// Like [`collect_with_engine`](Self::collect_with_engine), but calls `before_run` on this
+    /// thread once the query is resolved and optimized, and before anything executes: an error
+    /// stops the query with no effect. (Not called with `POLARS_AUTO_STREAMING=1`, which
+    /// plans on its own.)
+    pub fn collect_with_engine_checked(
+        self,
+        engine: Engine,
+        before_run: impl FnOnce() -> PolarsResult<()>,
+    ) -> PolarsResult<QueryResult> {
         let engine = self.resolve_engine(engine);
 
         if engine != Engine::Streaming
@@ -651,7 +663,14 @@ impl LazyFrame {
                 }
             })
         }
-        self.plan_with_engine(engine)?.run()
+        let planned = self.plan_with_engine(engine)?;
+        if let Err(err) = before_run() {
+            if let Some(o) = planned.observer.as_ref() {
+                o.on_query_failed(&err)
+            }
+            return Err(err);
+        }
+        planned.run()
     }
 
     fn resolve_engine(&self, engine: Engine) -> Engine {
@@ -718,6 +737,17 @@ impl LazyFrame {
         engine: Engine,
         opt_state: OptFlags,
     ) -> PolarsResult<Vec<DataFrame>> {
+        Self::collect_all_with_engine_checked(plans, engine, opt_state, || Ok(()))
+    }
+
+    /// [`collect_all_with_engine`](Self::collect_all_with_engine) with the
+    /// [`before_run`](Self::collect_with_engine_checked) check.
+    pub fn collect_all_with_engine_checked(
+        plans: Vec<DslPlan>,
+        engine: Engine,
+        opt_state: OptFlags,
+        before_run: impl FnOnce() -> PolarsResult<()>,
+    ) -> PolarsResult<Vec<DataFrame>> {
         if plans.is_empty() {
             return Ok(Vec::new());
         }
@@ -727,7 +757,7 @@ impl LazyFrame {
             opt_state,
             cached_arena: Default::default(),
         }
-        .collect_with_engine(engine)
+        .collect_with_engine_checked(engine, before_run)
         .map(|r| r.unwrap_multiple())
     }
 

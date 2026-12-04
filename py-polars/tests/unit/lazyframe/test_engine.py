@@ -82,9 +82,9 @@ def test_collect_all_async_honors_engine_affinity(
     seen: list[Any] = []
     original = plr.collect_all_with_callback
 
-    def spy(lfs: Any, engine: Any, optflags: Any, callback: Any) -> Any:
+    def spy(lfs: Any, engine: Any, optflags: Any, *args: Any) -> Any:
         seen.append(engine)
-        return original(lfs, engine, optflags, callback)
+        return original(lfs, engine, optflags, *args)
 
     plmonkeypatch.setattr(plr, "collect_all_with_callback", spy)
     plmonkeypatch.setenv("POLARS_ENGINE_AFFINITY", "streaming")

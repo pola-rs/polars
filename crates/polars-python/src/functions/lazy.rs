@@ -173,6 +173,7 @@ pub fn collect_all_with_callback(
     engine: Wrap<Engine>,
     optflags: PyOptFlags,
     lambda: Py<PyAny>,
+    before_execute: Py<PyAny>,
     py: Python<'_>,
 ) -> PyResult<()> {
     // The resolvers run on the worker, in the context of this caller.
@@ -187,14 +188,21 @@ pub fn collect_all_with_callback(
                 .map(|lf| lf.ldf.into_inner().logical_plan)
                 .collect();
 
-            let result =
-                LazyFrame::collect_all_with_engine(plans, engine.0, optflags.inner.into_inner())
-                    .map(|dfs| {
-                        dfs.into_iter()
-                            .map(Into::into)
-                            .collect::<Vec<PyDataFrame>>()
-                    })
-                    .map_err(PyPolarsErr::from);
+            // Called once the queries are planned: a raised exception stops them unexecuted.
+            let before_run =
+                || Python::attach(|py| before_execute.call0(py).map(drop)).map_err(Into::into);
+            let result = LazyFrame::collect_all_with_engine_checked(
+                plans,
+                engine.0,
+                optflags.inner.into_inner(),
+                before_run,
+            )
+            .map(|dfs| {
+                dfs.into_iter()
+                    .map(Into::into)
+                    .collect::<Vec<PyDataFrame>>()
+            })
+            .map_err(PyPolarsErr::from);
 
             Python::attach(|py| match result {
                 Ok(dfs) => {

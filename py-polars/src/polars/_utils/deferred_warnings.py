@@ -10,6 +10,11 @@ resolver's `_after_resolve` once the planner has run the resolvers: an exception
 stops the query before it has any effect, such as writing a sink) and again after it
 returned or failed.
 
+An asynchronous query plans and executes on one worker, which must not issue them: once
+planned, a worker with queued warnings hands them to the caller's event loop
+(`polars._utils.async_._hand_off_warnings`), which issues them in the caller's context,
+and executes only if none raised.
+
 Each query has its own queue. The entry point makes it the current one in a context
 variable, the planner runs the resolvers in a copy of the caller's context
 (`polars._utils.threading.bind_context`), and a resolver's warning joins the queue it

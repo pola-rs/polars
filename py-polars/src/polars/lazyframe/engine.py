@@ -433,7 +433,9 @@ class _LocalEngine(Engine):
             _GeventDataFrameResult() if gevent else _AioDataFrameResult()
         )
         with collect_warnings_into(result.warnings):
-            ldf.collect_with_callback(self.name, result._callback)
+            ldf.collect_with_callback(
+                self.name, result._callback, result._before_execute
+            )
         return result
 
     def collect_batches(
@@ -488,6 +490,7 @@ class _LocalEngine(Engine):
                 self.name,
                 optimizations._pyoptflags,
                 result._callback_all,
+                result._before_execute,
             )
         return result
 
