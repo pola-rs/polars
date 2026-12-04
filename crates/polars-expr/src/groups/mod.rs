@@ -77,6 +77,20 @@ pub trait Grouper: Any + Send + Sync {
         contains_key: &mut BitmapBuilder,
     );
 
+    /// Marks the group of each key found in the groupers, in the marks of
+    /// that group's partition. A null key whose nulls are not valid marks
+    /// nothing.
+    /// # Safety
+    /// All groupers must have the same schema, the schema of `keys`, and marks[p]
+    /// must have a bit for every group of groupers[p].
+    unsafe fn mark_groups_partitioned_groupers(
+        &self,
+        groupers: &[Box<dyn Grouper>],
+        keys: &HashKeys,
+        partitioner: &HashPartitioner,
+        marks: &mut [MutableBitmap],
+    );
+
     /// Pushes the indices in `subset` of the keys found in this grouper, or of
     /// those not found if `invert`. A null key whose nulls are not valid is
     /// never found.

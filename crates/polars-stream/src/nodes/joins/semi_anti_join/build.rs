@@ -335,14 +335,24 @@ impl BuildState {
         } else {
             Vec::new()
         };
-        // Ordered joins and `is_in` probe the groupers of all partitions at once.
-        let groupers = if can_store {
-            Vec::new()
-        } else {
+        // Ordered joins and `is_in` probe the groupers of all partitions at once, and so do
+        // unordered joins whose partitions are all in memory. Their tables keep an empty grouper.
+        let groupers = if !can_store {
             partitions
                 .drain(..)
                 .map(|p| p.table.unwrap().grouper)
                 .collect()
+        } else if writers.is_empty() {
+            partitions
+                .iter_mut()
+                .map(|p| {
+                    let table = p.table.as_mut().unwrap();
+                    let empty = table.grouper.new_empty();
+                    core::mem::replace(&mut table.grouper, empty)
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
         Ok(ProbeState {
             partitions,

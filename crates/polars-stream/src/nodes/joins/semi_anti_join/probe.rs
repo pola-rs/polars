@@ -31,7 +31,8 @@ pub struct SemiAntiTable {
 pub struct ProbeState {
     /// The partitions of an unordered join that outputs rows.
     pub partitions: Vec<JoinPartition<SemiAntiTable>>,
-    /// The grouper of each partition of an ordered join or `is_in`.
+    /// The grouper of each partition of an ordered join, `is_in`, or a join with all partitions
+    /// in memory. Empty otherwise.
     pub groupers: Vec<Box<dyn Grouper>>,
     pub partitioner: HashPartitioner,
     /// When the left side is built: per probe pipeline and partition, the groups of the tables in
@@ -137,11 +138,14 @@ impl ProbeState {
     }
 
     /// Probes the tables in memory with the left rows and writes the rows of the stored partitions
-    /// with `writer`. Returns the max morsel sequence sent.
+    /// with `writer`. Probes `groupers` at once if they're given. Returns the max morsel sequence
+    /// sent.
+    #[allow(clippy::too_many_arguments)]
     pub async fn partition_and_probe(
         mut recv: PortReceiver,
         mut send: PortSender,
         partitions: &[JoinPartition<SemiAntiTable>],
+        groupers: &[Box<dyn Grouper>],
         partitioner: &HashPartitioner,
         mut writer: Option<&mut PartitionedWriter>,
         params: &SemiAntiJoinParams,
@@ -179,29 +183,45 @@ impl ProbeState {
                 keys,
                 mask: None,
             };
-            frame.frame.rechunk_mut();
-            let split = split(&frame.keys, None, partitioner, nulls);
-
             probe_match.clear();
-            if params.is_anti
-                && let Some(split) = &split
-            {
-                probe_match.extend_from_slice(split.partition(partitioner.num_partitions()));
-            }
-            for p in partitions {
-                let Some(table) = &p.table else {
-                    continue;
-                };
-                let rows = split
-                    .as_ref()
-                    .map(|split| split.partition(p.stored.index()));
-                let rows = rows_or_all(rows, &mut all_rows, df_height);
+            let split = if !groupers.is_empty() {
                 unsafe {
-                    table
-                        .grouper
-                        .probe_subset(&frame.keys, rows, params.is_anti, &mut probe_match)
+                    groupers[0].probe_partitioned_groupers(
+                        groupers,
+                        &frame.keys,
+                        partitioner,
+                        params.is_anti,
+                        &mut probe_match,
+                    )
                 };
-            }
+                None
+            } else {
+                frame.frame.rechunk_mut();
+                let split = split(&frame.keys, None, partitioner, nulls);
+                if params.is_anti
+                    && let Some(split) = &split
+                {
+                    probe_match.extend_from_slice(split.partition(partitioner.num_partitions()));
+                }
+                for p in partitions {
+                    let Some(table) = &p.table else {
+                        continue;
+                    };
+                    let rows = split
+                        .as_ref()
+                        .map(|split| split.partition(p.stored.index()));
+                    let rows = rows_or_all(rows, &mut all_rows, df_height);
+                    unsafe {
+                        table.grouper.probe_subset(
+                            &frame.keys,
+                            rows,
+                            params.is_anti,
+                            &mut probe_match,
+                        )
+                    };
+                }
+                split
+            };
 
             if !probe_match.is_empty() {
                 let out_df = unsafe { frame.frame.take_slice_unchecked(&probe_match) };
@@ -226,10 +246,12 @@ impl ProbeState {
     }
 
     /// Marks the groups of the tables in memory that the right rows match, and writes the rows of
-    /// the stored partitions with `writer`.
+    /// the stored partitions with `writer`. Probes `groupers` at once if they're given.
+    #[allow(clippy::too_many_arguments)]
     pub async fn partition_and_mark(
         mut recv: PortReceiver,
         partitions: &[JoinPartition<SemiAntiTable>],
+        groupers: &[Box<dyn Grouper>],
         marks: &mut [MutableBitmap],
         partitioner: &HashPartitioner,
         mut writer: Option<&mut PartitionedWriter>,
@@ -253,6 +275,18 @@ impl ProbeState {
                 &state.in_memory_exec_state,
             )
             .await?;
+            if !groupers.is_empty() {
+                unsafe {
+                    groupers[0].mark_groups_partitioned_groupers(
+                        groupers,
+                        &keys,
+                        partitioner,
+                        marks,
+                    )
+                };
+                continue;
+            }
+
             let frame = FrameWithKeys {
                 frame: DataFrame::empty_with_height(df_height),
                 keys,
@@ -303,6 +337,7 @@ impl ProbeState {
                     ProbeState::partition_and_mark(
                         recv,
                         &self.partitions,
+                        &self.groupers,
                         marks,
                         &self.partitioner,
                         writers.next(),
