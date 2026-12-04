@@ -26,6 +26,16 @@ pub struct DslResolver {
     variant: DslResolverVariant,
 }
 
+#[cfg(feature = "python")]
+impl DslResolver {
+    pub(crate) fn python(&self) -> Option<&python::PythonDslResolver> {
+        match &self.variant {
+            DslResolverVariant::Python(resolver) => Some(resolver),
+            _ => None,
+        }
+    }
+}
+
 impl std::hash::Hash for DslResolver {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(&self.variant).hash(state);
