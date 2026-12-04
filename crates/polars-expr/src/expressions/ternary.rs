@@ -7,6 +7,15 @@ use recursive::recursive;
 use super::*;
 use crate::expressions::{AggregationContext, PhysicalExpr};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArmHeight {
+    /// A scalar that doesn't depend on the input, which can be replaced by a null.
+    Constant,
+    /// A single value.
+    Scalar,
+    Unknown,
+}
+
 pub struct TernaryExpr {
     predicate: Arc<dyn PhysicalExpr>,
     truthy: Arc<dyn PhysicalExpr>,
@@ -23,6 +32,12 @@ pub struct TernaryExpr {
     // Evaluate an arm with filter columns on only its selected rows, however
     // many rows it selects.
     always_filter: bool,
+    // Evaluate on the rows rather than per group, so that a fallible arm only
+    // sees the rows it selects.
+    flat_on_groups: bool,
+    // What is known about the height of an arm without evaluating it.
+    truthy_height: ArmHeight,
+    falsy_height: ArmHeight,
     // The dtype of this expression, which is the supertype of the arms and thus
     // can differ from the dtype of an individual arm.
     output_dtype: Option<DataType>,
@@ -40,6 +55,9 @@ impl TernaryExpr {
         truthy_filter_columns: Vec<PlSmallStr>,
         falsy_filter_columns: Vec<PlSmallStr>,
         always_filter: bool,
+        flat_on_groups: bool,
+        truthy_height: ArmHeight,
+        falsy_height: ArmHeight,
         output_dtype: Option<DataType>,
     ) -> Self {
         Self {
@@ -52,8 +70,21 @@ impl TernaryExpr {
             truthy_filter_columns,
             falsy_filter_columns,
             always_filter,
+            flat_on_groups,
+            truthy_height,
+            falsy_height,
             output_dtype,
         }
+    }
+
+    /// An empty output column, for when no arm is evaluated.
+    fn empty_output(&self, schema: &Schema) -> PolarsResult<Column> {
+        let field = self.to_field(schema)?;
+        let dtype = match &self.output_dtype {
+            Some(dtype) => dtype.clone(),
+            None => field.dtype.materialize_unknown(true)?,
+        };
+        Ok(Column::new_empty(field.name, &dtype))
     }
 
     /// Casts an arm we return directly to the output dtype of this expression.
@@ -126,6 +157,34 @@ impl PhysicalExpr for TernaryExpr {
         let true_count = mask.num_trues();
         let false_count = mask.len() - true_count;
 
+        // An elementwise arm has the height of its input columns.
+        let arm_height =
+            |names: &[PlSmallStr]| broadcast_len(names.iter().map(|n| df.column(n).unwrap()));
+
+        // An empty mask selects no row of either arm, so an arm whose height is
+        // known without evaluating it, and which may raise, is not evaluated.
+        let mut falsy_height_known = false;
+        if mask.is_empty() && self.always_filter {
+            let known_height = |height: ArmHeight, names: &[PlSmallStr]| {
+                PolarsResult::Ok(if height != ArmHeight::Unknown {
+                    Some(1)
+                } else if !names.is_empty() {
+                    Some(arm_height(names)?)
+                } else {
+                    None
+                })
+            };
+            let truthy_len = known_height(self.truthy_height, &self.truthy_filter_columns)?;
+            let falsy_len = known_height(self.falsy_height, &self.falsy_filter_columns)?;
+            for len in [truthy_len, falsy_len].into_iter().flatten() {
+                polars_ensure!(len <= 1, ShapeMismatch: "mismatch between condition height (0) and arm height ({}) in when/then/otherwise", len);
+            }
+            if truthy_len.is_some() && falsy_len.is_some() {
+                return self.empty_output(df.schema());
+            }
+            falsy_height_known = falsy_len.is_some();
+        }
+
         // An arm that selects some but not all rows is evaluated on only those
         // rows if it selects at most a quarter of them or `always_filter` is set,
         // otherwise on all rows.
@@ -177,16 +236,13 @@ impl PhysicalExpr for TernaryExpr {
             }
         };
 
-        // An elementwise arm has the height of its input columns.
-        let arm_height =
-            |names: &[PlSmallStr]| broadcast_len(names.iter().map(|n| df.column(n).unwrap()));
-
         let (truthy, falsy);
-        if true_count == 0 {
+        if true_count == 0 && !falsy_height_known {
             falsy = op_falsy()?;
             match (mask.len(), falsy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(falsy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(falsy),
+                (1, 1) if self.truthy_height != ArmHeight::Unknown => return self.cast_arm(falsy),
                 (1, 1) if !self.truthy_filter_columns.is_empty() => {
                     let height = arm_height(&self.truthy_filter_columns)?;
                     return self.cast_arm(falsy.new_from_index(0, height));
@@ -203,6 +259,7 @@ impl PhysicalExpr for TernaryExpr {
             match (mask.len(), truthy.len()) {
                 (l, 1) if l != 1 => return self.cast_arm(truthy.new_from_index(0, l)),
                 (1, r) if r != 1 => return self.cast_arm(truthy),
+                (1, 1) if self.falsy_height != ArmHeight::Unknown => return self.cast_arm(truthy),
                 (1, 1) if !self.falsy_filter_columns.is_empty() => {
                     let height = arm_height(&self.falsy_filter_columns)?;
                     return self.cast_arm(truthy.new_from_index(0, height));
@@ -238,20 +295,55 @@ impl PhysicalExpr for TernaryExpr {
         groups: &'a GroupPositions,
         state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
+        if self.flat_on_groups {
+            let out = self.evaluate(df, state)?;
+            return Ok(if self.returns_scalar {
+                AggregationContext::from_agg_state(
+                    AggState::LiteralScalar(out),
+                    Cow::Borrowed(groups),
+                )
+            } else {
+                AggregationContext::new(out, Cow::Borrowed(groups), false)
+            });
+        }
         let op_mask = || self.predicate.evaluate_on_groups(df, groups, state);
         let op_truthy = || self.truthy.evaluate_on_groups(df, groups, state);
         let op_falsy = || self.falsy.evaluate_on_groups(df, groups, state);
-        let (ac_mask, (ac_truthy, ac_falsy)) = if self.run_par {
-            RAYON.install(|| rayon::join(op_mask, || rayon::join(op_truthy, op_falsy)))
-        } else {
-            (op_mask(), (op_truthy(), op_falsy()))
-        };
-
-        let mut ac_mask = ac_mask?;
-        let mut ac_truthy = ac_truthy?;
-        let mut ac_falsy = ac_falsy?;
 
         use AggState::*;
+
+        let (mut ac_mask, mut ac_truthy, mut ac_falsy);
+        if self.always_filter
+            && (self.truthy_height == ArmHeight::Constant
+                || self.falsy_height == ArmHeight::Constant)
+        {
+            // A constant arm that no row selects is replaced by a null, as it may raise.
+            ac_mask = op_mask()?;
+            let (true_count, len) = {
+                let mask = ac_mask.flat_naive();
+                (mask.bool()?.num_trues(), mask.len())
+            };
+            let arm_ac = |arm: &dyn PhysicalExpr, height, unselected: bool| {
+                if height != ArmHeight::Constant || !unselected {
+                    return arm.evaluate_on_groups(df, groups, state);
+                }
+                let field = arm.to_field(df.schema())?;
+                let dtype = field.dtype.materialize_unknown(true)?;
+                Ok(AggregationContext::from_agg_state(
+                    LiteralScalar(Column::full_null(field.name, 1, &dtype)),
+                    Cow::Borrowed(groups),
+                ))
+            };
+            ac_truthy = arm_ac(self.truthy.as_ref(), self.truthy_height, true_count == 0)?;
+            ac_falsy = arm_ac(self.falsy.as_ref(), self.falsy_height, true_count == len)?;
+        } else {
+            let (mask, (truthy, falsy)) = if self.run_par {
+                RAYON.install(|| rayon::join(op_mask, || rayon::join(op_truthy, op_falsy)))
+            } else {
+                (op_mask(), (op_truthy(), op_falsy()))
+            };
+            (ac_mask, ac_truthy, ac_falsy) = (mask?, truthy?, falsy?);
+        }
 
         // Check if there are any:
         // - non-unit literals

@@ -169,6 +169,13 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     true
 }
 
+/// Whether any expression in the tree of `node` can fail on the data values.
+pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena
+        .iter(node)
+        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+}
+
 /// Whether `ae` runs a nested evaluation that can fail.
 ///
 /// `inputs_rev` skips these subtrees, so a walk over inputs alone never sees them.
