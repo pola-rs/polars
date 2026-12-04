@@ -292,7 +292,11 @@ impl SlicePushDown {
             ) if matches!(state, Slice::Positive { offset: 0, .. })
                 && matches!(options.predicate, PythonPredicate::None) =>
             {
-                options.n_rows = state.len();
+                // An existing limit (a retry after early resolution) only ever shrinks.
+                options.n_rows = match (options.n_rows, state.len()) {
+                    (Some(existing), Some(new)) => Some(existing.min(new)),
+                    (existing, new) => existing.or(new),
+                };
                 let lp = PythonScan { options };
                 Ok(lp)
             },
