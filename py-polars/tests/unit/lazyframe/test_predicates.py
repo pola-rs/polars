@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError
+from polars.exceptions import InvalidOperationError, OutOfBoundsError
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from polars.testing.asserts.series import assert_series_equal
@@ -987,7 +987,7 @@ def test_predicate_pushdown_pushes_past_fallible(
     base_query: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Ensure baseline fails
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         base_query.collect()
 
     q = base_query.filter(pl.col("a").list.len() > 1)
@@ -1000,7 +1000,7 @@ def test_predicate_pushdown_pushes_past_fallible(
 
     plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
 
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         q.collect()
 
 

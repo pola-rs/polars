@@ -390,7 +390,7 @@ impl AExpr {
                         ctx.arena.get(input[1].node())
                 {
                     polars_ensure!(*index < *width as i128 && *index >= -(*width as i128),
-                        ComputeError: "get index {index:?} is out of bounds for array of width {width:?}"
+                        OutOfBounds: "get index {index:?} is out of bounds for array of width {width:?}"
                     )
                 }
 

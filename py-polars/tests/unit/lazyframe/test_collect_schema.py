@@ -55,10 +55,10 @@ def test_collect_schema_unpivot_duplicate() -> None:
 def test_arr_get_oob_errors_at_schema_26088() -> None:
     lf = pl.LazyFrame({"arr": [[1, 2, 3]]}).cast({"arr": pl.Array(pl.Int64, shape=3)})
 
-    with pytest.raises(pl.exceptions.ComputeError):
+    with pytest.raises(pl.exceptions.OutOfBoundsError):
         lf.select(pl.col("arr").arr.get(5)).collect_schema()
 
-    with pytest.raises(pl.exceptions.ComputeError):
+    with pytest.raises(pl.exceptions.OutOfBoundsError):
         lf.select(pl.col("arr").arr.get(-4)).collect_schema()
 
     lf.select(pl.col("arr").arr.get(2)).collect_schema()
