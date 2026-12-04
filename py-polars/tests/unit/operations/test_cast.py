@@ -1262,8 +1262,8 @@ def test_float_to_int_cast_boundaries(from_dtype: Any, to_dtype: Any) -> None:
     # Each candidate as the float type stores it, and its neighbours on either side.
     with np.errstate(over="ignore"):
         stored = np.array(candidates, dtype=np.float64).astype(np_dtype)
-        up = np.nextafter(stored, np_dtype(np.inf))
-        down = np.nextafter(stored, np_dtype(-np.inf))
+        up = np.nextafter(stored, np.full_like(stored, np.inf))
+        down = np.nextafter(stored, np.full_like(stored, -np.inf))
     values = np.concatenate([stored, up, down]).astype(np.float64).tolist()
     expected = [_trunc_if_fits(v, t_lo, t_hi) for v in values]
 
