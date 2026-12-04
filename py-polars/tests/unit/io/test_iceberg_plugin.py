@@ -2822,14 +2822,13 @@ def test_iceberg_plugin_single_target_deletes_refused_as_java_does(
     plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (contract,))
     with pytest.raises(NotImplementedError, match=match):
         scan()
-    if case == "partition":
-        # Partition pruning skips the delete manifest of `b`, which is then not
-        # inspected (rule 11), as the PyIceberg planner skips it.
-        filtered = scan(filtered=True)
+    # Partition pruning skips the delete manifest of `b`, which is then not
+    # inspected (rule 11), as the PyIceberg planner skips it.
+    filtered = scan(filtered=True) if case == "partition" else None
     # The default planner plans the table with PyIceberg.
     plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
     expect = scan()
-    if case == "partition":
+    if filtered is not None:
         assert sorted(filtered["k"]) == [2, 3]
         assert_frame_equal(filtered, scan(filtered=True), check_row_order=False)
     plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
