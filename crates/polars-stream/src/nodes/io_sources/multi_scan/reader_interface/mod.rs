@@ -139,6 +139,16 @@ pub trait FileReader: Send + Sync {
     }
 }
 
+/// How a sequential reader (CSV, NDJSON, lines) reads ahead of its consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchStrategy {
+    /// Fill the read-ahead window from the start.
+    #[default]
+    Eager,
+    /// Start small and grow read-ahead with the bytes received. Local files only.
+    Progressive,
+}
+
 #[derive(Debug)]
 pub struct BeginReadArgs {
     /// Columns to project from the file.
@@ -172,6 +182,8 @@ pub struct BeginReadArgs {
     /// file-level parallelism already saturates the pipeline and per-file last-morsel
     /// splitting just inflates metadata overhead.
     pub last_morsel_pipelines: usize,
+    /// The read-ahead the multi-scan asks for. Only local files read with `pread` apply it.
+    pub fetch_strategy: FetchStrategy,
     pub callbacks: FileReaderCallbacks,
     // TODO
     // We could introduce dynamic `Option<Box<dyn Any>>` for the reader to use. That would help
@@ -195,6 +207,7 @@ impl Default for BeginReadArgs {
             disable_morsel_split: false,
             maintain_order: true,
             last_morsel_pipelines: 1,
+            fetch_strategy: FetchStrategy::Eager,
             callbacks: FileReaderCallbacks::default(),
         }
     }

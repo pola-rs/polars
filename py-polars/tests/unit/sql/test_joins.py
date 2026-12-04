@@ -3731,6 +3731,45 @@ def test_join_where_number_with_string_raises(condition: str) -> None:
             "ORDER BY a.x",
             [(10, 4), (20, 4), (30, 4)],
         ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT a.x + 1 AS v LIMIT 1) d "
+            "ORDER BY a.x",
+            [(10, 11), (20, 21), (30, 31)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v DESC LIMIT 1) d ORDER BY a.x",
+            [(10, 101), (20, 200)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b "
+            "WHERE b.k = a.k ORDER BY b.v LIMIT 1 OFFSET 1) d ON TRUE ORDER BY a.x",
+            [(10, 101), (20, None), (30, None)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v FETCH FIRST 1 ROW ONLY) d ORDER BY a.x",
+            [(10, 100), (20, 200)],
+        ),
+        (
+            "SELECT a.x, d.n FROM a, LATERAL (SELECT COUNT(*) AS n FROM b "
+            "WHERE b.k = a.k LIMIT 1) d ORDER BY a.x",
+            [(10, 2), (20, 1), (30, 0)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT a.x AS v LIMIT 0) d",
+            [],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v OFFSET 1) d ORDER BY a.x",
+            [(10, 101)],
+        ),
+        (
+            "SELECT a.x, d.y, d.z FROM a, LATERAL (SELECT a.x + 1, a.x * 2) d(y, z) "
+            "ORDER BY a.x",
+            [(10, 11, 20), (20, 21, 40), (30, 31, 60)],
+        ),
     ],
 )
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])

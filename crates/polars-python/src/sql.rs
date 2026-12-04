@@ -297,6 +297,34 @@ impl PySQLContext {
                 dict.set_item("namespace", namespace.namespace)?;
                 dict.set_item("if_exists", if_exists)?;
             },
+            CatalogStatement::ShowTables {
+                name,
+                namespace,
+                pattern,
+            } => {
+                dict.set_item("kind", "show_tables")?;
+                dict.set_item("name", name)?;
+                dict.set_item("catalog", namespace.catalog)?;
+                dict.set_item("namespace", namespace.namespace)?;
+                dict.set_item("regex", pattern.map(|p| p.regex()))?;
+            },
+            CatalogStatement::ShowSchemas {
+                parents,
+                current,
+                pattern,
+            } => {
+                dict.set_item("kind", "show_schemas")?;
+                let parents: Vec<(String, Vec<String>)> = parents
+                    .into_iter()
+                    .map(|parent| (parent.catalog, parent.namespace))
+                    .collect();
+                dict.set_item("parents", parents)?;
+                dict.set_item(
+                    "current",
+                    current.map(|current| (current.catalog, current.namespace)),
+                )?;
+                dict.set_item("regex", pattern.map(|p| p.regex()))?;
+            },
             CatalogStatement::Insert {
                 name,
                 table,
