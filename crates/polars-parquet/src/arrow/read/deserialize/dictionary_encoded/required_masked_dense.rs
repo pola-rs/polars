@@ -124,28 +124,45 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                         buffer_part_idx %= 4;
                     }
 
-                    let mut num_read = 0;
                     let mut num_written = 0;
                     let target_ptr = unsafe { target.as_mut_ptr().add(target.len()) };
 
-                    while f != 0 {
-                        let offset = f.trailing_zeros() as usize;
+                    if f.count_ones() as usize * 2 > len {
+                        // SAFETY: the indices are verified as below. A word whose last row is not
+                        // kept has a kept row after it (trailing filtered rows are trimmed above),
+                        // for which `target` has room.
+                        num_written = unsafe {
+                            super::write_kept_dense::<false, _, _>(
+                                values_buffer,
+                                values_offset,
+                                len,
+                                f,
+                                u64::MAX,
+                                &dict,
+                                target_ptr,
+                            )
+                        };
+                    } else {
+                        let mut num_read = 0;
+                        while f != 0 {
+                            let offset = f.trailing_zeros() as usize;
 
-                        num_read += offset;
+                            num_read += offset;
 
-                        let idx = values_buffer[(values_offset + num_read) % 128];
-                        // SAFETY:
-                        // 1. `values_buffer` starts out as only zeros, which we know is in the
-                        //    dictionary following the original `dict.is_empty` check.
-                        // 2. Each time we write to `values_buffer`, it is followed by a
-                        //    `verify_dict_indices`.
-                        let value = unsafe { dict.get_unchecked(idx) };
-                        unsafe { target_ptr.add(num_written).write(value) };
+                            let idx = values_buffer[(values_offset + num_read) % 128];
+                            // SAFETY:
+                            // 1. `values_buffer` starts out as only zeros, which we know is in the
+                            //    dictionary following the original `dict.is_empty` check.
+                            // 2. Each time we write to `values_buffer`, it is followed by a
+                            //    `verify_dict_indices`.
+                            let value = unsafe { dict.get_unchecked(idx) };
+                            unsafe { target_ptr.add(num_written).write(value) };
 
-                        num_written += 1;
-                        num_read += 1;
+                            num_written += 1;
+                            num_read += 1;
 
-                        f >>= offset + 1; // Clear least significant bit.
+                            f >>= offset + 1; // Clear least significant bit.
+                        }
                     }
 
                     values_offset += len;

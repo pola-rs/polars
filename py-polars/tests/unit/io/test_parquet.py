@@ -2130,20 +2130,32 @@ def test_read_parquet_fixed_size_list_mismatch_in_long_run_raises(
 def _assert_nested_reads(
     path: Path, expected: pl.DataFrame, *, offset: int = 1234, length: int = 1500
 ) -> None:
-    """Check a full read, a slice, and a prefiltered read with a fragmented mask."""
+    """Check a full read, a slice, and prefiltered reads with and without statistics."""
     assert_frame_equal(pl.read_parquet(path), expected)
     assert_frame_equal(
         pl.scan_parquet(path).slice(offset, length).collect(),
         expected.slice(offset, length),
     )
-    predicate = pl.col("idx") % 3 != 1
-    assert_frame_equal(
-        pl.scan_parquet(path, parallel="prefiltered").filter(predicate).collect(),
-        expected.filter(predicate),
-    )
+    idx = pl.col("idx")
+    for use_statistics in (False, True):
+        scan = pl.scan_parquet(
+            path, parallel="prefiltered", use_statistics=use_statistics
+        )
+        for predicate in (
+            idx % 3 != 1,
+            idx % 2 == 0,
+            (idx * 7919) % 1000 < 20,
+            idx.is_between(offset, offset + length),
+            idx < 0,
+        ):
+            assert_frame_equal(
+                scan.filter(predicate).collect(), expected.filter(predicate)
+            )
 
 
-def _write_small_pages(path: Path, columns: dict[str, Any], schema: pa.Schema) -> None:
+def _write_small_pages(
+    path: Path, columns: dict[str, Any], schema: pa.Schema, **options: Any
+) -> None:
     """Write pages of a few dozen values, so slice and mask edges fall inside pages."""
     pq.write_table(
         pa.table(columns, schema=schema),
@@ -2151,6 +2163,7 @@ def _write_small_pages(path: Path, columns: dict[str, Any], schema: pa.Schema) -
         data_page_size=512,
         write_batch_size=64,
         row_group_size=1000,
+        **options,
     )
 
 
@@ -2203,6 +2216,219 @@ def test_read_parquet_struct_without_list(
         {"idx": range(n), "s": rows}, schema={"idx": pl.Int32, "s": _NESTED_STRUCT}
     )
     _assert_nested_reads(path, expected)
+
+
+@pytest.mark.parametrize("use_dictionary", [False, True])
+def test_read_parquet_struct_leaf_types(use_dictionary: bool, tmp_path: Path) -> None:
+    # Each leaf type of a struct, read in full, sliced and masked.
+    n = 3000
+    rows = [
+        None
+        if i % 7 == 3
+        else {
+            "b": None if i % 5 == 1 else i % 3 == 0,
+            "f": None if i % 4 == 2 else i / 4,
+            "i": i % 50,
+            "s": None if i % 6 == 5 else str(i) * (i % 4),
+        }
+        for i in range(n)
+    ]
+    dtype = pl.Struct({"b": pl.Boolean, "f": pl.Float64, "i": pl.Int8, "s": pl.String})
+    columns = {"idx": range(n), "s": rows}
+    expected = pl.DataFrame(columns, schema={"idx": pl.Int32, "s": dtype})
+    path = tmp_path / "leaves.parquet"
+    schema = expected.to_arrow().schema
+    _write_small_pages(path, columns, schema, use_dictionary=use_dictionary)
+    _assert_nested_reads(path, expected)
+
+
+def test_read_parquet_nullable_struct_required_delta_and_bss_leaves(
+    tmp_path: Path,
+) -> None:
+    # Note: only the second half of each row group has null structs, so some
+    # pages, and some masked pages, have no nulls while later ones do.
+    n = 3000
+    rows = [
+        None
+        if i % 1000 >= 500 and i % 7 == 3
+        else {"d": i - 1500, "f": i / 4, "j": i % 50}
+        for i in range(n)
+    ]
+    struct_type = pa.struct(
+        [
+            pa.field("d", pa.int64(), nullable=False),
+            pa.field("f", pa.float64(), nullable=False),
+            pa.field("j", pa.int32(), nullable=False),
+        ]
+    )
+    schema = pa.schema([pa.field("idx", pa.int32()), pa.field("s", struct_type)])
+    path = tmp_path / "required_leaves.parquet"
+    _write_small_pages(
+        path,
+        {"idx": range(n), "s": rows},
+        schema,
+        use_dictionary=False,
+        column_encoding={
+            "idx": "PLAIN",
+            "s.d": "DELTA_BINARY_PACKED",
+            "s.f": "BYTE_STREAM_SPLIT",
+            "s.j": "BYTE_STREAM_SPLIT",
+        },
+    )
+    dtype = pl.Struct({"d": pl.Int64, "f": pl.Float64, "j": pl.Int32})
+    expected = pl.DataFrame(
+        {"idx": range(n), "s": rows}, schema={"idx": pl.Int32, "s": dtype}
+    )
+    _assert_nested_reads(path, expected)
+
+
+def _write_v1(
+    path: Path, columns: dict[str, Any], *fields: pa.Field, **options: Any
+) -> bytearray:
+    """Write `idx` and `columns` as uncompressed V1 pages without statistics."""
+    num_rows = len(next(iter(columns.values())))
+    schema = pa.schema([pa.field("idx", pa.int32(), nullable=False), *fields])
+    table = pa.table({"idx": range(num_rows), **columns}, schema=schema)
+    options = {"use_dictionary": False, "write_statistics": False, **options}
+    pq.write_table(table, path, compression="none", data_page_version="1.0", **options)
+    return bytearray(path.read_bytes())
+
+
+def _write_half_null_struct(path: Path) -> bytearray:
+    """Write a struct that is null in the first 500 of 1000 rows."""
+    rows = [None] * 500 + [{"a": i} for i in range(500)]
+    return _write_v1(path, {"s": rows}, pa.field("s", pa.struct([("a", pa.int64())])))
+
+
+def _assert_reads_raise(path: Path, match: str) -> None:
+    """Check full and prefiltered reads, keeping and discarding the last row."""
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        pl.read_parquet(path)
+    scan = pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
+    for parity in (0, 1):
+        with pytest.raises(pl.exceptions.ComputeError, match=match):
+            scan.filter(pl.col("idx") % 2 == parity).collect()
+
+
+def test_read_parquet_struct_with_missing_levels_raises(tmp_path: Path) -> None:
+    # The definition levels of `s.a` are RLE runs of 500 zeros and 500 twos. Shortening
+    # the second run to 484 leaves the page 16 levels short.
+    path = tmp_path / "missing_levels.parquet"
+    data = _write_half_null_struct(path)
+    runs = b"\xe8\x07\x00\xe8\x07\x02"
+    assert data.count(runs) == 1
+
+    data[data.index(runs) + 3] = 0xC8
+    path.write_bytes(data)
+    _assert_reads_raise(
+        path,
+        r"page of column 's\.a' has fewer definition or repetition levels than values",
+    )
+
+
+def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
+    tmp_path: Path,
+) -> None:
+    # Make `s.a` hold 999 values in a row group of 1000 rows: in its page header (the
+    # i32 `num_values`) and its column metadata (the i64 `num_values`, which follows
+    # `path_in_schema`, a list of the 2 strings "s" and "a").
+    path = tmp_path / "short_chunk.parquet"
+    data = _write_half_null_struct(path)
+    page_offset = pq.ParquetFile(path).metadata.row_group(0).column(1).data_page_offset
+    path_in_schema = b"\x28\x01s\x01a"
+    assert data.count(path_in_schema) == 1
+
+    for num_values, start in (
+        (b"\x15\xd0\x0f", page_offset),
+        (b"\x16\xd0\x0f", data.index(path_in_schema)),
+    ):
+        data[data.index(num_values, start) + 1] = 0xCE  # zigzag varint 1000 -> 999
+    path.write_bytes(data)
+    metadata = pq.ParquetFile(path).metadata
+    assert metadata.num_rows == 1000
+    assert [metadata.row_group(0).column(i).num_values for i in (0, 1)] == [1000, 999]
+    # A full read names the column, a prefiltered one the Parquet column of its field.
+    _assert_reads_raise(path, r"column 's(\.a)?' has 999 rows where 1000 were expected")
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("in_footer", [False, True])
+def test_read_parquet_negative_num_values_raises(
+    dictionary: bool, in_footer: bool, tmp_path: Path
+) -> None:
+    # Negate the i32 `num_values` in the header of the second page of a struct field or
+    # of a dictionary-encoded string column (whose page headers are read ahead to decide
+    # whether to decode it as dictionary codes), or the i64 one of its column chunk.
+    path = tmp_path / "negative_num_values.parquet"
+    values = [str(i % 4) if dictionary else {"a": i} for i in range(2000)]
+    dtype = pa.string() if dictionary else pa.struct([("a", pa.int64())])
+    data = _write_v1(
+        path,
+        {"s": values},
+        pa.field("s", dtype),
+        use_dictionary=["s"] if dictionary else False,
+        write_batch_size=1000,
+        data_page_size=1,
+    )
+    if in_footer:
+        # The i64 2000 follows `path_in_schema`, the strings "s" (and "a"), and codec 0.
+        path_in_schema = b"\x18\x01s" if dictionary else b"\x28\x01s\x01a"
+        num_values = path_in_schema + b"\x15\x00\x16\xa0\x1f"
+        assert data.count(num_values) == 1
+        data[data.index(num_values) + len(num_values) - 2] = 0x9F  # zigzag -> -2000
+    else:
+        column = pq.ParquetFile(path).metadata.row_group(0).column(1)
+        start = column.dictionary_page_offset if dictionary else column.data_page_offset
+        end = start + column.total_compressed_size
+        page_num_values = b"\x15\xd0\x0f"
+        assert data.count(page_num_values, start, end) == 2
+        data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag -> -1000
+    path.write_bytes(data)
+    name = "s" if dictionary else r"s\.a"
+    _assert_reads_raise(path, rf"column '{name}' has a negative number of values \(-")
+
+
+@pytest.mark.parametrize(
+    ("column", "message"),
+    [
+        ("v", "990 of its 1000"),
+        ("w", "989 of its 999"),
+        ("s.a", "990 of its 1000"),
+    ],
+)
+def test_read_parquet_page_with_too_few_values_raises(
+    column: str, message: str, tmp_path: Path
+) -> None:
+    # Drop 10 of the int64 values of a required, an optional (with 1 null) and a struct
+    # column, which a prefiltered read decodes without a validity, from their pages.
+    path = tmp_path / "too_few_values.parquet"
+    struct_type = pa.struct([pa.field("a", pa.int64(), nullable=False)])
+    data = _write_v1(
+        path,
+        {
+            "v": range(1000),
+            "w": [None, *range(1, 1000)],
+            "s": [{"a": i} for i in range(1000)],
+        },
+        pa.field("v", pa.int64(), nullable=False),
+        pa.field("w", pa.int64()),
+        pa.field("s", struct_type, nullable=False),
+    )
+    index = ["idx", "v", "w", "s.a"].index(column)
+    offset = pq.ParquetFile(path).metadata.row_group(0).column(index).data_page_offset
+    # The page header starts with its type and sizes: zigzag varints of 2 bytes here.
+    sizes = re.compile(rb"\x15\x00(\x15[\x80-\xff][\x00-\x7f])\1").match(data, offset)
+    assert sizes is not None
+    zigzag = (sizes[1][1] & 0x7F | sizes[1][2] << 7) - 2 * 80
+    size = bytes([0x15, zigzag & 0x7F | 0x80, zigzag >> 7])
+    data[sizes.start(1) : sizes.end()] = size * 2
+    path.write_bytes(data)
+    match = rf"column '{re.escape(column)}': a page holds {message} values"
+    _assert_reads_raise(path, match)
+    # Predicates on a flat column, specialized (==) or not (!=), run while decoding.
+    for predicate in [pl.col(column) == 5, pl.col(column) != 5] * (column != "s.a"):
+        with pytest.raises(pl.exceptions.ComputeError, match=match):
+            pl.scan_parquet(path).filter(predicate).collect()
 
 
 @pytest.mark.slow
@@ -2374,6 +2600,38 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     )
     assert_frame_equal(
         result, pl.DataFrame({"ts": [None, 6, 9]}, schema={"ts": pl.Int64})
+    )
+
+
+@pytest.mark.parametrize("keep_per_mille", [1, 300, 500, 900, 999])
+def test_prefilter_dictionary_columns(keep_per_mille: int, tmp_path: Path) -> None:
+    # Dictionary pages under sparse and dense masks, with and without nulls.
+    n = 5000
+    df = pl.DataFrame(
+        {
+            "idx": range(n),
+            "i8": [i % 7 for i in range(n)],
+            "i64": [None if i % 11 == 3 else i % 13 for i in range(n)],
+            "f64": [i % 5 / 2 for i in range(n)],
+            "s": [None if i % 9 == 4 else f"v{i % 17}" for i in range(n)],
+        },
+        schema_overrides={"i8": pl.Int8},
+    )
+    path = tmp_path / "dict.parquet"
+    pq.write_table(
+        df.to_arrow(),
+        path,
+        data_page_size=512,
+        write_batch_size=64,
+        row_group_size=2000,
+        use_dictionary=True,
+    )
+    predicate = (pl.col("idx") * 7919) % 1000 < keep_per_mille
+    assert_frame_equal(
+        pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
+        .filter(predicate)
+        .collect(),
+        df.filter(predicate),
     )
 
 
@@ -4243,6 +4501,49 @@ def test_categorical_dictionary_columns_with_plain_page_28959() -> None:
 
     assert result["cat"].dtype == pl.Categorical
     assert_frame_equal(result, df, categorical_as_str=True)
+
+
+def test_categorical_dictionary_encoded_page_without_dictionary_raises(
+    tmp_path: Path,
+) -> None:
+    # Mark the PLAIN page of a column chunk without a dictionary page as RLE_DICTIONARY.
+    path = tmp_path / "no_dictionary.parquet"
+    df = pl.DataFrame({"idx": range(1000), "cat": [str(i % 7) for i in range(1000)]})
+    df = df.cast({"idx": pl.Int32, "cat": pl.Categorical})
+    pq.write_table(df.to_arrow(), path, compression="none", use_dictionary=False)
+    offset = pq.ParquetFile(path).metadata.row_group(0).column(1).data_page_offset
+    data = bytearray(path.read_bytes())
+    encoding = b"\x2c\x15\xd0\x0f\x15\x00"  # `num_values` 1000, `encoding` PLAIN
+    data[data.index(encoding, offset) + len(encoding) - 1] = 0x10  # RLE_DICTIONARY
+    path.write_bytes(data)
+    _assert_reads_raise(path, r'"RleDictionary"-encoded optional parquet pages')
+
+
+@pytest.mark.parametrize("use_dictionary", [False, True])
+def test_required_categorical_in_nullable_struct(
+    tmp_path: Path, use_dictionary: bool
+) -> None:
+    cat_field = pl.Series("cat", ["a"], pl.Categorical).to_frame().to_arrow().schema[0]
+    struct_type = pa.struct([cat_field.with_nullable(False)])
+    rows = [None] * 64 + [{"cat": f"a{i}"} for i in range(16)]
+    rows += [None] * 16 + [{"cat": f"b{i}"} for i in range(16)] + [None] * 16
+    table = pa.table(
+        {
+            "idx": pa.array(range(len(rows)), pa.int32()),
+            "s": pa.array(rows, struct_type),
+        }
+    )
+    path = tmp_path / "required_categorical.parquet"
+    pq.write_table(
+        table,
+        path,
+        use_dictionary=use_dictionary,
+        dictionary_pagesize_limit=1,
+        row_group_size=64,
+        data_page_size=1,
+        write_batch_size=8,
+    )
+    _assert_nested_reads(path, pl.DataFrame(table), offset=3, length=12)
 
 
 @pytest.mark.parametrize("dtype", [pl.Categorical(), pl.Enum(["a", "b", "c", "d"])])
@@ -7196,10 +7497,9 @@ def test_delta_strings_invalid_utf8_in_prefix() -> None:
 def test_delta_strings_keep_only_selected_values(
     tmp_path: Path, values_per_page: int
 ) -> None:
-    # A value that repeats its predecessor is stored as just its prefix length, so a
-    # page of under 100 KB holds up to 256 MiB of values. Reading one row must not keep
-    # the others in memory, also from a list, of which a limit selects only the first
-    # values of the first page, and none of the later pages.
+    # A repeated value is stored as just its prefix length, so a page under 100 KB holds
+    # up to 256 MiB of values. Reading one row, by a limit or a filter and also from a
+    # list, must not keep the others in memory.
     tmp_path.mkdir(exist_ok=True)
     paths = {}
     for name, value in [("small", "x"), ("large", "x" * 65536)]:
@@ -7229,12 +7529,13 @@ import polars as pl
 
 lf = pl.scan_parquet(sys.argv[1], parallel="prefiltered")
 expected = [int(sys.argv[2])]
-out = lf.head(1).collect()
-assert out["s"].str.len_bytes().to_list() == expected
-assert out["l"].explode().str.len_bytes().to_list() == expected
-# Nested columns are filtered after they are decoded, so only `s` is read here.
-out = lf.filter(pl.col("i") == 7).select("s").collect()
-assert out["s"].str.len_bytes().to_list() == expected
+for out in (
+    lf.head(1).collect(),
+    lf.filter(pl.col("i") == 7).collect(),
+):
+    assert out["s"].str.len_bytes().to_list() == expected
+    assert out["l"].explode().str.len_bytes().to_list() == expected
+
 print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 """
 

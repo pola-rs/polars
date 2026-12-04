@@ -114,7 +114,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                 (current_validity, validity) =
                     unsafe { validity.split_at_unchecked(num_chunk_values) };
 
-                let mut iter = |mut f: u64, mut v: u64| {
+                let mut iter = |mut f: u64, mut v: u64, len: usize| {
                     // Skip chunk if we don't any values from here.
                     if f == 0 {
                         skip_values += v.count_ones() as usize;
@@ -156,6 +156,24 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                     let mut num_written = 0;
                     let target_ptr = unsafe { target.as_mut_ptr().add(target.len()) };
 
+                    if f.count_ones() as usize * 2 > len {
+                        // SAFETY: the indices are verified as below. A word whose last row is not
+                        // kept has a kept row after it (trailing filtered rows are trimmed above),
+                        // for which `target` has room.
+                        num_written = unsafe {
+                            super::write_kept_dense::<true, _, _>(
+                                values_buffer,
+                                values_offset,
+                                len,
+                                f,
+                                v,
+                                &dict,
+                                target_ptr,
+                            )
+                        };
+                        f = 0;
+                    }
+
                     while f != 0 {
                         let offset = f.trailing_zeros();
 
@@ -195,7 +213,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
                 let mut v_iter = current_validity.fast_iter_u56();
 
                 for (f, v) in f_iter.by_ref().zip(v_iter.by_ref()) {
-                    iter(f, v)?;
+                    iter(f, v, 56)?;
                 }
 
                 let (f, fl) = f_iter.remainder();
@@ -203,7 +221,7 @@ pub fn decode<B: AlignedBytes, D: IndexMapping<Output = B>>(
 
                 assert_eq!(fl, vl);
 
-                iter(f, v)?;
+                iter(f, v, fl)?;
             },
         }
     }
