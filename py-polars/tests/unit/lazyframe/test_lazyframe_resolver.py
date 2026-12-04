@@ -747,17 +747,17 @@ def test_after_resolve_runs_on_the_caller_before_execution(tmp_path: Path) -> No
 
 class WarningResolver(InMemoryLazyFrameResolver):  # noqa: D101
     events: list[str]
+    tag = ""
 
     def _after_resolve(self) -> None:
-        self.events.append(
-            f"warn:{threading.get_ident() == threading.main_thread().ident}"
-        )
+        on_main = threading.get_ident() == threading.main_thread().ident
+        self.events.append(f"{self.tag}warn:{on_main}")
         warnings.warn("planning warning", UserWarning, stacklevel=2)
 
 
 def _warning_query(r: WarningResolver) -> pl.LazyFrame:
     def execute(s: pl.Series) -> pl.Series:
-        r.events.append("execute")
+        r.events.append(f"{r.tag}execute")
         return s
 
     return r.lazy().select(pl.col("a").map_batches(execute, return_dtype=pl.Int64))
@@ -800,6 +800,26 @@ def test_collect_batches_arrow_c_stream_warns_before_executing() -> None:
     assert {str(w.message) for w in caught} == {"planning warning"}
     assert set(r.events[:-1]) == {"warn:True"}
     assert r.events[-1] == "execute"
+
+
+def test_collect_in_a_plan_time_callback_notifies_before_it_executes() -> None:
+    events: list[str] = []
+    inner = WarningResolver(pl.LazyFrame({"a": [1]}))
+    inner.events, inner.tag = events, "inner:"
+    outer = WarningResolver(pl.LazyFrame({"a": [1]}))
+    outer.events = events
+
+    def collect_inner(lf: pl.LazyFrame, schema: pl.Schema) -> pl.LazyFrame:
+        _warning_query(inner).collect()
+        return lf
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        batches = _warning_query(outer).pipe_with_schema(collect_inner)
+        list(batches.collect_batches())
+    # The inner query is an entry of its own, on the planning worker: it does not
+    # leave its warning to the outer one's first poll.
+    assert events == ["inner:warn:False", "inner:execute", "warn:True", "execute"]
 
 
 @pytest.mark.usefixtures("no_unclosed_event_loops")
