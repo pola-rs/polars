@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_arrow::array::builder::ShareStrategy;
+use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
 use polars_async::executor::{TaskMetricAggregator, spawn};
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::{Column, Series};
@@ -153,7 +153,8 @@ impl CrossJoinIndices {
                 })
                 .collect()
         });
-        let mut output: Option<Series> = None;
+        let mut builder = make_builder(chunks[0].dtype());
+        builder.reserve(self.build.len());
         let mut indices = self.build.as_slice();
         while let Some(&first) = indices.first() {
             let chunk_idx = chunk_ends.partition_point(|&end| end <= start + first as usize);
@@ -170,20 +171,20 @@ impl CrossJoinIndices {
             );
             // SAFETY: These are the consecutive output indices in this source chunk,
             // rebased to its start and checked against its range above.
-            let gathered = unsafe {
-                series
-                    .select_chunk(chunk_idx)
-                    .take_slice_unchecked(&self.chunk_indices)
-            };
-            if let Some(output) = &mut output {
-                output.append_owned(gathered).unwrap();
-            } else {
-                output = Some(gathered);
+            unsafe {
+                builder.gather_extend(&**chunk, &self.chunk_indices, ShareStrategy::Always);
             }
             indices = &indices[self.chunk_indices.len()..];
         }
-        // Compact only the gathered rows when they came from multiple runs.
-        output.unwrap().rechunk().into()
+        // SAFETY: The builder was created from the physical dtype of the source chunks.
+        unsafe {
+            Series::from_chunks_and_dtype_unchecked(
+                series.name().clone(),
+                vec![builder.freeze()],
+                series.dtype(),
+            )
+        }
+        .into()
     }
 }
 
