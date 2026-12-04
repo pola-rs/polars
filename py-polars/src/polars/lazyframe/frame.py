@@ -4277,7 +4277,12 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             Maintain the order in which data is processed.
             Setting this to `False` will be slightly faster.
         lazy
-            Start the query when first requesting a batch.
+            Start the query when first requesting a batch. Otherwise it starts
+            planning at once, on a background thread. A query with scan resolvers
+            (such as :func:`scan_delta`) then waits for the first batch to be
+            requested before it executes, so that the warnings of its planning are
+            issued on the requesting thread first; any other executes as soon as it
+            is planned.
         engine
             Select the engine used to process the query (default ``"auto"``).
             A :class:`~.Engine` instance may also be passed. Supported engine
