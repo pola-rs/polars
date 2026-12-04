@@ -3239,8 +3239,37 @@ def test_lateral_nested_names() -> None:
         SELECT CAST(t.k AS BIGINT), o.k FROM t ORDER BY t.k LIMIT 1
     ) AS l
     """
+    with pytest.raises(pl.exceptions.PolarsError):
+        pl.SQLContext(cast_frames).execute(query, eager=True)
+    query = """
+    SELECT l.k FROM o, LATERAL (
+        SELECT d.k FROM (SELECT CAST(o.k AS BIGINT), t.k FROM t) AS d
+    ) AS l
+    """
     with pytest.raises(pl.exceptions.SQLInterfaceError):
         pl.SQLContext(cast_frames).execute(query, eager=True)
+    # ORDER BY reads the item of the scalar subquery first.
+    query = """
+    SELECT id, (
+        SELECT d.s.x FROM (SELECT * FROM t WHERE t.v > o.id) AS d ORDER BY x LIMIT 1
+    ) AS chosen FROM o
+    """
+    frames_by_name = {
+        "o": pl.DataFrame({"id": [1]}),
+        "t": pl.DataFrame({"s": [{"x": 3}, {"x": 1}], "x": [1, 2], "v": [77, 33]}),
+    }
+    assert pl.SQLContext(frames_by_name).execute(query, eager=True).rows() == [(1, 1)]
+    # ORDER BY that names no item.
+    assert_sql_matches(
+        {},
+        query="""
+        SELECT l.id, l.v FROM (VALUES (1), (2)) AS o(id), LATERAL (
+            SELECT o.id, t.* FROM (VALUES (2), (3)) AS t(v)
+            WHERE t.v > o.id ORDER BY t.v LIMIT 1
+        ) AS l ORDER BY l.id
+        """,
+        compare_with="duckdb",
+    )
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},
