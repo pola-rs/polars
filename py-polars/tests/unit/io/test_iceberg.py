@@ -1156,8 +1156,8 @@ def test_sink_iceberg_overwrite_rejected_removes_rewritten_files(
 @pytest.mark.write_disk
 def test_sink_iceberg_overwrite_whole_files_from_metadata(tmp_path: Path) -> None:
     tbl, path = _one_file_table(tmp_path)
-    # a delete file not limited to one data file, which the native reader refuses
-    tbl = _add_position_deletes(tbl, {path: [0]}, path_bounds=False)
+    # A delete file the native reader refuses.
+    tbl = _add_position_deletes(tbl, {path: [-1]})
 
     pl.LazyFrame({"k": [9], "v": ["z"]}).sink_iceberg(
         tbl, mode="overwrite", overwrite_filter="k >= 1"

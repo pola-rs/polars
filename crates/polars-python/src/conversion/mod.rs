@@ -35,7 +35,7 @@ use polars_plan::dsl::ScanSources;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
     IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityGroup, IcebergEqualityRefs,
-    IcebergFileDeletes, IcebergPositionDeletes,
+    IcebergFileDeletes, IcebergPositionDeleteFile, IcebergPositionDeletes,
 };
 use polars_plan::dsl::dsl_resolver::ResolvedDsl;
 use polars_plan::plans::RowEncodingOutputType;
@@ -2101,21 +2101,46 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                     let k: usize = k?.extract()?;
                     let v: Bound<'_, PyAny> = v?;
 
-                    let files = v
-                        .try_iter()?
-                        .map(|x| {
-                            x.and_then(|x| {
-                                let x: Wrap<PlRefPath> = x.extract()?;
-                                Ok(x.0)
-                            })
-                        })
-                        .collect::<PyResult<Buffer<PlRefPath>>>()?;
+                    // `(data_file_path, [(path, shared), ...])` or `[path, ...]`.
+                    let (data_file_path, files) = match v.cast::<PyTuple>() {
+                        Ok(t) => {
+                            let (data_file_path, files): (PyBackedStr, Bound<'_, PyAny>) =
+                                t.extract()?;
+                            let files = files
+                                .try_iter()?
+                                .map(|x| {
+                                    let (path, shared): (Wrap<PlRefPath>, bool) = x?.extract()?;
+                                    Ok(IcebergPositionDeleteFile {
+                                        path: path.0,
+                                        shared,
+                                    })
+                                })
+                                .collect::<PyResult<Buffer<IcebergPositionDeleteFile>>>()?;
+                            (Some(PlSmallStr::from_str(&data_file_path)), files)
+                        },
+                        Err(_) => {
+                            let files = v
+                                .try_iter()?
+                                .map(|x| {
+                                    let path: Wrap<PlRefPath> = x?.extract()?;
+                                    Ok(IcebergPositionDeleteFile {
+                                        path: path.0,
+                                        shared: false,
+                                    })
+                                })
+                                .collect::<PyResult<Buffer<IcebergPositionDeleteFile>>>()?;
+                            (None, files)
+                        },
+                    };
 
                     if !files.is_empty() {
                         out.insert(
                             k,
                             IcebergFileDeletes {
-                                position: Some(IcebergPositionDeletes::PositionDeletes(files)),
+                                position: Some(IcebergPositionDeletes::PositionDeletes {
+                                    delete_files: files,
+                                    data_file_path,
+                                }),
                                 equality: None,
                             },
                         );

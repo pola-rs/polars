@@ -366,7 +366,7 @@ def delete_iceberg(
     Notes
     -----
     Not supported yet: Iceberg v3 tables, and rewriting a data file whose delete
-    files cannot be applied, such as position deletes that cover several data files.
+    files cannot be applied, such as ORC or Avro delete files.
 
     Examples
     --------
