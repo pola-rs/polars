@@ -1712,3 +1712,18 @@ def test_group_by_dynamic_per_row_with_per_group_scalar(
     x = pl.col.x
     out = df.group_by_dynamic("t", every=every, period=period).agg(sub=x - x.mean())
     assert out["sub"].to_list() == expected
+
+
+def test_group_by_having_reuse() -> None:
+    df = pl.DataFrame({"g": [10, 10, 20], "i": [1, 1, 2]})
+
+    gb = df.group_by("g").having(pl.len() == 2).having(pl.len() > 0)
+    assert_frame_equal(gb.agg(), gb.agg())
+
+    dgb = (
+        df.group_by_dynamic("i", every="1i").having(pl.len() == 2).having(pl.len() > 0)
+    )
+    assert_frame_equal(dgb.agg(), dgb.agg())
+
+    rgb = df.rolling("i", period="1i").having(pl.len() == 2).having(pl.len() > 0)
+    assert_frame_equal(rgb.agg(), rgb.agg())

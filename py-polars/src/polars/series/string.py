@@ -1741,6 +1741,31 @@ class StringNameSpace(_NamespaceSuggestMixin):
         ]
         """
 
+    def to_code_point(self) -> Series:
+        """
+        Get the Unicode code point of the first character of each string.
+
+        An empty string gives null.
+
+        See Also
+        --------
+        from_code_point
+
+        Examples
+        --------
+        >>> s = pl.Series("s", ["A", "é", "€uro", "", None])
+        >>> s.str.to_code_point()
+        shape: (5,)
+        Series: 's' [u32]
+        [
+            65
+            233
+            8364
+            null
+            null
+        ]
+        """
+
     def slice(
         self, offset: int | IntoExprColumn, length: int | IntoExprColumn | None = None
     ) -> Series:

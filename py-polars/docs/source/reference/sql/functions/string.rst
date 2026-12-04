@@ -7,6 +7,8 @@ String
 
    * - Function
      - Description
+   * - :ref:`ASCII <ascii>`
+     - Returns the Unicode code point of the first character.
    * - :ref:`BIT_LENGTH <bit_length>`
      - Returns the length of the input string in bits.
    * - :ref:`CHR <chr>`
@@ -90,8 +92,36 @@ String
      - Strips characters from the left and/or right of a string.
    * - :ref:`TRY_STRPTIME <try_strptime>`
      - Like `STRPTIME`, but returns NULL for a string that does not match the format.
+   * - :ref:`UNICODE <unicode>`
+     - Returns the Unicode code point of the first character.
    * - :ref:`UPPER <upper>`
      - Returns an uppercased column.
+
+.. _ascii:
+
+ASCII
+-----
+Returns the Unicode code point of the first character, or 0 for an empty string.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"s": ["A", "é", "€uro", ""]})
+    df.sql("""
+      SELECT s, ASCII(s) AS code FROM self
+    """)
+    # shape: (4, 2)
+    # ┌──────┬──────┐
+    # │ s    ┆ code │
+    # │ ---  ┆ ---  │
+    # │ str  ┆ i32  │
+    # ╞══════╪══════╡
+    # │ A    ┆ 65   │
+    # │ é    ┆ 233  │
+    # │ €uro ┆ 8364 │
+    # │      ┆ 0    │
+    # └──────┴──────┘
 
 .. _bit_length:
 
@@ -1323,6 +1353,32 @@ instead of raising an error.
     # │ 2023-02-29 ┆ null                │
     # │ not a date ┆ null                │
     # └────────────┴─────────────────────┘
+
+.. _unicode:
+
+UNICODE
+-------
+Returns the Unicode code point of the first character, or -1 for an empty string.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"s": ["A", "é", "€uro", ""]})
+    df.sql("""
+      SELECT s, UNICODE(s) AS code FROM self
+    """)
+    # shape: (4, 2)
+    # ┌──────┬──────┐
+    # │ s    ┆ code │
+    # │ ---  ┆ ---  │
+    # │ str  ┆ i32  │
+    # ╞══════╪══════╡
+    # │ A    ┆ 65   │
+    # │ é    ┆ 233  │
+    # │ €uro ┆ 8364 │
+    # │      ┆ -1   │
+    # └──────┴──────┘
 
 .. _upper:
 

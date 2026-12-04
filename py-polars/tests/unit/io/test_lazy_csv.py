@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ from polars.exceptions import (
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import CsvCompression
     from tests.conftest import PlMonkeyPatch
 
@@ -476,6 +479,23 @@ def test_scan_csv_missing_columns_insert() -> None:
         }
     )
     assert_frame_equal(result, expected)
+
+
+def test_scan_csv_new_columns_missing_columns_insert() -> None:
+    # added columns are String, unless another file has them
+    options: dict[str, Any] = {
+        "separator": "|",
+        "new_columns": ["a", "b", "c", "d"],
+        "missing_columns": "insert",
+    }
+    assert_frame_equal(
+        pl.scan_csv(b"a|b\n1|2|x|7\n3|4", **options).collect(),
+        pl.DataFrame({"a": [1, 3], "b": [2, 4], "c": ["x", None], "d": ["7", None]}),
+    )
+    assert_frame_equal(
+        pl.scan_csv([b"a|b\n1|2", b"a|b|c|d\n5|6|7|8"], **options).collect(),
+        pl.DataFrame({"a": [1, 5], "b": [2, 6], "c": [None, 7], "d": [None, 8]}),
+    )
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -1112,3 +1132,95 @@ print("OK", end="")
     )
 
     assert out == b"OK"
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("scan_kwargs", "query", "strategy"),
+    [
+        ({}, lambda lf: lf.head(5), "Progressive"),
+        ({}, lambda lf: lf.with_row_index().head(5), "Progressive"),
+        # Applied after the reader, which gets no slice.
+        ({"comment_prefix": "#"}, lambda lf: lf.head(5), "Progressive"),
+        # After the row count, ending before the end of the file.
+        ({}, lambda lf: lf.slice(-150, 5), "Progressive"),
+        # After the row count, reaching the end of the file.
+        ({}, lambda lf: lf.tail(5), "Eager"),
+        ({}, lambda lf: lf.slice(5), "Eager"),
+        ({}, lambda lf: lf, "Eager"),
+    ],
+)
+def test_scan_csv_fetch_strategy(
+    scan_kwargs: dict[str, Any],
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    strategy: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "a.csv"
+    df = pl.DataFrame({"a": range(200)})
+    df.write_csv(path)
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    capfd.readouterr()
+    out = query(pl.scan_csv(path, **scan_kwargs)).collect()
+    capture = capfd.readouterr().err
+
+    assert_frame_equal(out, query(df.lazy()).collect())
+    assert re.findall(r"fetch_strategy: (\w+)", capture) == [strategy]
+
+
+@pytest.mark.write_disk
+def test_scan_csv_head_reads_ahead_progressively_30352(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    chunk_size, prefetch_limit = 64 * 1024, 64
+    read_ahead_window = chunk_size * prefetch_limit
+    path = tmp_path / "a.csv"
+    df = pl.select(a=pl.int_range(150_000), b=pl.lit("x" * 50))
+    df.write_csv(path)
+    assert path.stat().st_size > 2 * read_ahead_window
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+
+    capfd.readouterr()
+    assert_frame_equal(pl.scan_csv(path).head(5).collect(), df.head(5))
+    capture = capfd.readouterr().err
+
+    [line] = (x for x in capture.splitlines() if x.startswith("multi-scan"))
+    match = re.search(r"total_bytes_requested=(\d+)", line)
+    assert match is not None
+    # Main fetches about the whole window for 5 rows.
+    assert int(match[1]) <= read_ahead_window // 2
+
+
+@pytest.mark.write_disk
+def test_scan_csv_lines_progressive_slices(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Chunks above the first read size. Size not a multiple of the chunk or of a KiB.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(1024 * 1024))
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(1024 * 1024))
+    n = 150_001
+    df = pl.select(a=pl.int_range(n), b=pl.int_range(n).cast(pl.String) + "_value")
+    paths = [tmp_path / "1.csv", tmp_path / "2.csv"]
+    for path in paths:
+        df.write_csv(path)
+    assert paths[0].stat().st_size > 2 * 1024 * 1024
+
+    both = pl.concat([df, df])
+    lines = paths[0].read_text().splitlines()
+    for offset, length in [(0, 5), (0, 60_000), (100_000, 100_000), (2 * n - 7, 50)]:
+        assert_frame_equal(
+            pl.scan_csv(paths).slice(offset, length).collect(),
+            both.slice(offset, length),
+        )
+        assert (
+            pl.scan_lines(paths[0]).slice(offset, length).collect()["line"].to_list()
+            == lines[offset : offset + length]
+        )

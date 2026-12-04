@@ -187,6 +187,7 @@ impl FileReader for BatchFnReader {
             disable_morsel_split: _,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     mut file_schema_tx,

@@ -887,6 +887,10 @@ fn lower_ir_inner(
                 && let Some((physical_rows, deleted_rows)) = unified_scan_args.row_count
                 && unified_scan_args.pre_slice.is_none()
                 && predicate.is_none()
+                && !unified_scan_args
+                    .deletion_files
+                    .as_ref()
+                    .is_some_and(DeletionFilesList::has_equality_deletes)
             {
                 // Fast-count for scan_iceberg will hit here.
                 //
@@ -1029,6 +1033,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             file_read_context: std::sync::OnceLock::new(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
@@ -1051,6 +1056,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                         },
@@ -1078,6 +1084,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                             file_read_context: std::sync::OnceLock::new(),
@@ -1649,6 +1656,7 @@ fn lower_ir_inner(
                                 descending: key_descending.unwrap(),
                                 nulls_last: key_nulls_last.unwrap(),
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1677,6 +1685,7 @@ fn lower_ir_inner(
                                 descending,
                                 args: args.clone(),
                                 options: range_options,
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1712,6 +1721,7 @@ fn lower_ir_inner(
                                 by_descending,
                                 by_nulls_last,
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1759,6 +1769,7 @@ fn lower_ir_inner(
                             input_left: phys_left,
                             input_right: phys_right,
                             args: args.clone(),
+                            fused_predicate: None,
                         },
                     )),
                     _ => unreachable!(),

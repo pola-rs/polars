@@ -2,9 +2,9 @@ use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::Mutex;
 
-use deletion::DeletionFilesList;
+use deletion::{DeletionFilesList, IcebergEqualityGroup};
 use polars_buffer::Buffer;
-use polars_core::schema::iceberg::IcebergSchemaRef;
+use polars_core::schema::iceberg::{IcebergColumn, IcebergSchemaRef};
 use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_io::cloud::CloudOptions;
 #[cfg(feature = "csv")]
@@ -767,6 +767,55 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
+    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
+    /// after reading.
+    pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
+        let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
+            return Ok(());
+        };
+        deletes.validate(Some(num_sources))?;
+        if !deletes.has_equality_deletes() {
+            return Ok(());
+        }
+        self.row_count = None;
+
+        // Keys take the names of the table's name mapping, for data files without field IDs.
+        if let Some(ColumnMapping::Iceberg { schema, .. }) = &self.column_mapping {
+            let unnamed = |c: &IcebergColumn| {
+                c.mapped_names.is_empty()
+                    && schema
+                        .get(&c.physical_id)
+                        .is_some_and(|s| !s.mapped_names.is_empty())
+            };
+            if deletes
+                .equality_groups
+                .iter()
+                .any(|g| g.key_schema.values().any(unnamed))
+            {
+                let mut deletes = deletes.as_ref().clone();
+                deletes.equality_groups = deletes
+                    .equality_groups
+                    .iter()
+                    .map(|group| {
+                        let mut key_schema = group.key_schema.as_ref().clone();
+                        for column in key_schema.values_mut() {
+                            if unnamed(column) {
+                                column.mapped_names =
+                                    schema[&column.physical_id].mapped_names.clone();
+                            }
+                        }
+                        IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: group.files.clone(),
+                        }
+                    })
+                    .collect();
+                self.deletion_files = Some(DeletionFilesList::Iceberg(Arc::new(deletes)));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_row_index_or_slice(&self) -> bool {
         self.row_index.is_some() || self.pre_slice.is_some()
     }

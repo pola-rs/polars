@@ -111,6 +111,10 @@ pub enum DslPlan {
     PipeWithSchema {
         input: Arc<[DslPlan]>,
         callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        /// Output of `callback`, so that converting this plan again does not need to convert the
+        /// inputs and call `callback` again.
+        #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+        cached_output: Arc<Mutex<Option<DslPlan>>>,
     },
     #[cfg(feature = "pivot")]
     Pivot {
@@ -233,7 +237,7 @@ impl Clone for DslPlan {
             Self::Gather { input, idxs, null_on_oob } => Self::Gather { input: input.clone(), idxs: idxs.clone(), null_on_oob: *null_on_oob },
             Self::HStack { input, exprs, options } => Self::HStack { input: input.clone(), exprs: exprs.clone(),  options: options.clone() },
             Self::MatchToSchema { input, match_schema, per_column, extra_columns } => Self::MatchToSchema { input: input.clone(), match_schema: match_schema.clone(), per_column: per_column.clone(), extra_columns: *extra_columns },
-            Self::PipeWithSchema { input, callback } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone() },
+            Self::PipeWithSchema { input, callback, cached_output } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone(), cached_output: cached_output.clone() },
             Self::Distinct { input, options } => Self::Distinct { input: input.clone(), options: options.clone() },
             Self::Sort {input,by_column, slice, sort_options } => Self::Sort { input: input.clone(), by_column: by_column.clone(), slice: slice.clone(), sort_options: sort_options.clone() },
             Self::Slice { input, slice } => Self::Slice { input: input.clone(), slice: *slice },

@@ -720,6 +720,7 @@ fn rebuild_scan_from_expanded(
     unified_scan_args.deletion_files = deletion_files.clone();
     unified_scan_args.table_statistics = table_statistics.clone();
     unified_scan_args.row_count = *row_count;
+    unified_scan_args.normalize_deletes(resolved_sources.len())?;
 
     // Without statistics (e.g. `use_metadata_statistics=False`) no files are skipped.
     if row_index_in_live_filter
