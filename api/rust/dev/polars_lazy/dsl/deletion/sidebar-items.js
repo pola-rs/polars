@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DeletionFilesList","IcebergPositionDeletes"],"static":["DELTA_DV_PROVIDER_VTABLE"],"struct":["DeltaDeletionVectorProvider","DeltaDeletionVectorProviderVTable","IcebergDeletionFiles","IcebergEqualityDeleteFile","IcebergEqualityGroup","IcebergEqualityRefs","IcebergFileDeletes","IcebergPositionDeleteFile"]};
