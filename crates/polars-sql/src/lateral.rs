@@ -38,7 +38,10 @@ use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
-use crate::subquery::{literal_count, literal_row_range, row_indexed_once, strip_nested};
+use crate::subquery::{
+    BlockScope, NestedBinding, literal_count, literal_row_range, nested_binding, row_indexed_once,
+    strip_nested,
+};
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
 use crate::subquery_pull_up::{has_aggregate, select_values};
@@ -81,30 +84,46 @@ impl Inner<'_> {
 /// The columns the derived table reads outside its own relations, or `Break` if it reads the
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
-/// `unnest` is kept.
+/// `unnest` is kept. A nested query reads an outer column by a qualified name that reads
+/// nothing of the nested queries around it, `nested`.
 struct OuterColumns<'a, 'b> {
     ctx: &'a SQLContext,
     inner: &'a Inner<'b>,
     unnest: Option<&'a SQLExpr>,
     query_depth: usize,
+    nested: Vec<BlockScope>,
     found: Vec<SQLExpr>,
 }
 
 impl Visitor for OuterColumns<'_, '_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.query_depth += 1;
+        if self.query_depth > 1 {
+            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        if self.query_depth > 1 {
+            self.nested.pop();
+        }
         self.query_depth -= 1;
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
         if self.query_depth > 1 {
+            if let SQLExpr::CompoundIdentifier(parts) = expr {
+                if nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
+                    && !self.inner.binds(expr)
+                    && !self.found.contains(expr)
+                {
+                    self.found.push(expr.clone());
+                }
+            }
             return ControlFlow::Continue(());
         }
         match expr {
@@ -146,29 +165,46 @@ impl Visitor for OuterColumns<'_, '_> {
     }
 }
 
-/// Replaces the outer columns of the derived table by the columns of the domain table.
+/// Replaces the outer columns of the derived table by the columns of the domain table, as
+/// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
+    ctx: &'a SQLContext,
     columns: &'a [(SQLExpr, SQLExpr)],
     query_depth: usize,
+    nested: Vec<BlockScope>,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.query_depth += 1;
+        if self.query_depth > 1 {
+            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        if self.query_depth > 1 {
+            self.nested.pop();
+        }
         self.query_depth -= 1;
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        if self.query_depth == 1
-            && let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr)
-        {
+        let Some((_, column)) = self.columns.iter().find(|(outer, _)| outer == expr) else {
+            return ControlFlow::Continue(());
+        };
+        let outer = match expr {
+            _ if self.query_depth == 1 => true,
+            SQLExpr::CompoundIdentifier(parts) => {
+                nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
+            },
+            _ => false,
+        };
+        if outer {
             *expr = column.clone();
         }
         ControlFlow::Continue(())
@@ -695,6 +731,7 @@ impl SQLContext {
             inner: &inner,
             unnest,
             query_depth: 0,
+            nested: Vec::new(),
             found: Vec::new(),
         };
         if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break() {
@@ -802,8 +839,10 @@ impl SQLContext {
         let _ = dyn_visit::visit_mut(
             &mut query,
             &mut ReadDomain {
+                ctx: self,
                 columns: &columns,
                 query_depth: 0,
+                nested: Vec::new(),
             },
         );
         let domain = if empty_group {

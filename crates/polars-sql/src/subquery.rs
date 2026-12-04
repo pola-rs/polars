@@ -3573,6 +3573,161 @@ pub(crate) fn visit_foreign_qualifiers(
     let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
 }
 
+/// The query blocks of `query`, without those of its nested queries.
+fn block_selects(query: &Query) -> Vec<&Select> {
+    fn from_set_expr<'a>(body: &'a SetExpr, selects: &mut Vec<&'a Select>) {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                from_set_expr(left, selects);
+                from_set_expr(right, selects);
+            },
+            _ => {},
+        }
+    }
+    let mut selects = Vec::new();
+    from_set_expr(&query.body, &mut selects);
+    selects
+}
+
+/// The FROM items of `tbl`, the items of its nested joins included.
+fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+    for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+        factors.push(factor);
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            table_factors(table_with_joins, factors);
+        }
+    }
+}
+
+/// The relations the query blocks of a nested query declare, without those of the queries
+/// nested in it, and their struct columns, found when first asked for.
+pub(crate) struct BlockScope {
+    names: Vec<RelationName>,
+    factors: Vec<TableFactor>,
+    /// The query blocks with only their FROM.
+    from_clauses: Vec<Select>,
+    /// Whether the query, or a nested query around it, has CTEs.
+    has_ctes: bool,
+    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
+}
+
+/// What a qualified name in nested queries reads.
+#[derive(PartialEq)]
+pub(crate) enum NestedBinding {
+    /// A relation of a nested query.
+    Relation,
+    /// Maybe a field of a struct column of a nested query.
+    MaybeColumn,
+    /// Nothing of the nested queries.
+    Outside,
+}
+
+impl BlockScope {
+    /// Pushes the scope of `query` onto `scopes`, the scopes of the nested queries around it.
+    pub(crate) fn push(scopes: &mut Vec<BlockScope>, query: &Query, spellings: &CatalogSpellings) {
+        let mut scope = Self::new(query, spellings);
+        // A CTE may hide the table of a name, so the columns are not known.
+        scope.has_ctes = query.with.is_some() || scopes.last().is_some_and(|p| p.has_ctes);
+        if scope.has_ctes {
+            scope.struct_columns = Some(None);
+        }
+        scopes.push(scope);
+    }
+
+    fn new(query: &Query, spellings: &CatalogSpellings) -> Self {
+        let selects = block_selects(query);
+        let mut factors = Vec::new();
+        for select in selects.iter().copied() {
+            for tbl in &select.from {
+                table_factors(tbl, &mut factors);
+            }
+        }
+        let names = factors
+            .iter()
+            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
+            .collect();
+        let from_clauses = selects
+            .into_iter()
+            .filter(|select| !select.from.is_empty())
+            .map(|select| {
+                let mut from = select.clone();
+                from.projection.clear();
+                from.selection = None;
+                from
+            })
+            .collect();
+        Self {
+            names,
+            factors: factors.into_iter().cloned().collect(),
+            from_clauses,
+            has_ctes: false,
+            struct_columns: None,
+        }
+    }
+
+    /// Whether `parts` names one of the relations.
+    pub(crate) fn declares(&self, parts: &[Ident]) -> bool {
+        match_qualifier(parts, self.names.iter()).is_some()
+    }
+
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins. It may be when one of them can't be planned on its own.
+    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        let (factors, from_clauses) = (&self.factors, &self.from_clauses);
+        let struct_columns = self.struct_columns.get_or_insert_with(|| {
+            let mut schemas = Vec::new();
+            for factor in factors {
+                let mut ctx = ctx.isolated();
+                let (_, mut frame) = ctx.get_table(factor).ok()?;
+                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
+            }
+            for from in from_clauses {
+                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                schemas.push(schema);
+            }
+            Some(
+                schemas
+                    .iter()
+                    .flat_map(|schema| schema.iter())
+                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        });
+        // A column that joined relations both have is named `name:relation` after the join,
+        // the relation depending on the join order.
+        struct_columns.as_ref().is_none_or(|columns| {
+            columns.contains(name)
+                || self.names.iter().any(|relation| {
+                    name.strip_suffix(relation.key().as_str())
+                        .and_then(|name| name.strip_suffix(':'))
+                        .is_some_and(|name| columns.contains(name))
+                })
+        })
+    }
+}
+
+/// What the qualified name `parts` reads of the nested queries `scopes`, the innermost last.
+pub(crate) fn nested_binding(
+    ctx: &SQLContext,
+    scopes: &mut [BlockScope],
+    parts: &[Ident],
+) -> NestedBinding {
+    for scope in scopes.iter_mut().rev() {
+        if scope.declares(parts) {
+            return NestedBinding::Relation;
+        }
+        if scope.may_have_column(ctx, &parts[0].value) {
+            return NestedBinding::MaybeColumn;
+        }
+    }
+    NestedBinding::Outside
+}
+
 /// The relations declared anywhere in `query`, its subqueries included.
 fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
     struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
