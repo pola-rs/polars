@@ -2386,11 +2386,6 @@ def test_subquery_unknown_qualifier(condition: str, name: str, error: str) -> No
         ) AS n
         FROM a JOIN e ON a.k = e.ek
         """,
-        """
-        SELECT a.k, e.ek FROM a JOIN e ON EXISTS (
-            SELECT 1 FROM c WHERE c.ck = a.k AND c.x > (SELECT AVG(k) FROM a)
-        )
-        """,
     ],
 )
 def test_correlated_subquery_inner_subquery_filter_reads_outer(query: str) -> None:
@@ -2929,14 +2924,6 @@ def test_scalar_subquery_derived_table_reads_outer(
 @pytest.mark.parametrize(
     "query",
     [
-        # A limit of the derived table applies per outer row.
-        """
-        SELECT a, (
-            SELECT SUM(s.x) FROM (SELECT x FROM u WHERE u.k = o.a ORDER BY x LIMIT 1) AS s
-        ) AS r FROM t AS o
-        """,
-        # The aggregate of a value of the outer row would aggregate the outer query.
-        "SELECT a, (SELECT MAX(b.v) FROM (SELECT o.a * 10 AS v FROM u) AS b) AS r FROM t AS o",
         # `u.k` reads the outer `u`, not the relation of the derived table.
         """
         SELECT o.a, (
@@ -3073,3 +3060,505 @@ def test_exists_in_derived_table_reads_outer(
     )
     res = ctx.execute(query).collect(engine=engine)
     assert sorted(res.rows(), key=str) == expected
+
+
+def test_inner_subquery_filter_of_subquery_correlated_by_unqualified_name() -> None:
+    # A conjunct with a nested subquery that reads only the inner relations, in a
+    # subquery that reads the outer row by an unqualified name.
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "g": [1, 2, 2]}),
+        "u": pl.DataFrame({"v": [1, 5]}),
+    }
+    for query in [
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE NOT EXISTS (SELECT * FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND NOT EXISTS (SELECT * FROM u WHERE v = g)) ORDER BY x",
+        "SELECT x FROM o WHERE EXISTS (SELECT * FROM t WHERE k = x AND g IN (SELECT v FROM u)) ORDER BY x",
+        "SELECT x, (SELECT COUNT(*) FROM t WHERE k = x AND EXISTS (SELECT * FROM u WHERE v = g)) AS n FROM o ORDER BY x",
+        "SELECT x, (SELECT COUNT(*) FROM t WHERE k = x AND g IN (SELECT v FROM u)) AS n FROM o ORDER BY x",
+    ]:
+        assert_sql_matches(frames, query=query, compare_with="duckdb")
+    frames = {
+        "a": pl.DataFrame({"k": [1, 2]}),
+        "c": pl.DataFrame({"ck": [1, 2], "x": [1, 2]}),
+        "e": pl.DataFrame({"ek": [1, 2]}),
+    }
+    assert_sql_matches(
+        frames,
+        query="""
+        SELECT a.k, e.ek FROM a JOIN e ON EXISTS (
+            SELECT 1 FROM c WHERE c.ck = a.k AND c.x > (SELECT AVG(k) FROM a)
+        ) ORDER BY a.k, e.ek
+        """,
+        compare_with="duckdb",
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Two derived tables.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS n FROM o",
+        "SELECT o.x, (SELECT COUNT(*) FROM (SELECT d1.a FROM (SELECT t.a FROM t WHERE t.k = o.x) AS d1) AS d2) AS n FROM o",
+        # Three derived tables.
+        "SELECT x, (SELECT SUM(d3.a) FROM (SELECT * FROM (SELECT DISTINCT a FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS d3) AS n FROM o",
+        # A UNION ALL in the derived table.
+        "SELECT o.x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE t.k = o.x UNION ALL SELECT a FROM t WHERE t.k = o.x) AS d) AS n FROM o",
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE k = x UNION SELECT a FROM t WHERE k = x + 1) AS d) AS n FROM o",
+        # A derived table with a scalar subquery of its own.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT *, (SELECT MAX(a) FROM t) AS m FROM t WHERE k = x) AS d) AS n FROM o",
+        # A derived table joined to a LATERAL.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT * FROM t WHERE k = x) AS l, LATERAL (SELECT 1 AS one) AS a) AS n FROM o",
+        # A limit of the derived table applies per outer row.
+        "SELECT x, (SELECT SUM(s.a) FROM (SELECT a FROM t WHERE t.k = o.x ORDER BY a DESC LIMIT 1) AS s) AS n FROM o",
+        # The aggregate reads a derived column that holds a value of the outer row.
+        "SELECT x, (SELECT MAX(d.v) FROM (SELECT o.x * 10 AS v FROM t) AS d) AS n FROM o",
+        # A scalar subquery in WHERE.
+        "SELECT x FROM o WHERE (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) > 0",
+        # An aggregate has one row, also with a limit; an offset skips it.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT a FROM t WHERE k = x) AS d LIMIT 2) AS n FROM o",
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT a FROM t WHERE k = x) AS d OFFSET 1) AS n FROM o",
+        # A LATERAL reads the derived table before it.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT a FROM t WHERE k = x) AS d, LATERAL (SELECT d.a AS v) AS e) AS n FROM o",
+        # Wildcards of derived tables.
+        "SELECT x, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = o.x) AS d0) AS d1) AS d2) AS n FROM o",
+        # The item keeps the name of the outer column it reads.
+        "SELECT x, (SELECT MAX(d.x) FROM (SELECT o.x FROM t WHERE t.k = o.x) AS d) AS n FROM o",
+    ],
+)
+def test_scalar_subquery_reads_outer_through_nested_derived_tables(query: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "a": [10, 20, 30]}),
+    }
+    assert_sql_matches(
+        frames, query=query, compare_with="duckdb", check_row_order=False
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT o.x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT DISTINCT t.a FROM t WHERE t.k = o.x) AS d) AS l",
+        "SELECT x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT a FROM t WHERE k = x) AS d) AS l",
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT d2.a FROM (SELECT d1.a FROM (SELECT t.a FROM t WHERE t.k = o.x) AS d1) AS d2) AS l",
+        "SELECT x, l.n FROM o LEFT JOIN LATERAL (SELECT COUNT(*) AS n FROM (SELECT DISTINCT * FROM (SELECT a FROM t WHERE k = x) AS d1) AS d2) AS l ON TRUE",
+        # A set operation as the derived table, or in it.
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT t.a FROM t WHERE t.k = o.x UNION ALL SELECT t.a FROM t WHERE t.k = o.x) AS l",
+        "SELECT o.x, l.a FROM o, LATERAL (SELECT t.a FROM t WHERE t.k = o.x EXCEPT SELECT t.a FROM t WHERE t.a > 10) AS l",
+        "SELECT o.x, l.n FROM o, LATERAL (SELECT COUNT(*) AS n FROM (SELECT a FROM t WHERE t.k = o.x UNION ALL SELECT a FROM t) AS d) AS l",
+        # The `*` of the derived table selects the columns of its relations only.
+        "SELECT o.x, l.* FROM o, LATERAL (SELECT * FROM t WHERE t.k = o.x) AS l",
+        # The item keeps the name of the outer column it reads.
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT o.x) AS d) AS l",
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT (o.x) FROM t) AS d) AS l",
+        # A derived table can't read the relations of the query it is in.
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d) AS l",
+        "SELECT o.x, l.x AS lx FROM o, LATERAL (SELECT d.x FROM (SELECT x) AS d WHERE EXISTS (SELECT 1 FROM t WHERE t.a > x * 15)) AS l",
+        "SELECT o.x, l.v FROM o, LATERAL (SELECT x AS v FROM (SELECT x + 100 AS y) AS d(x)) AS l",
+        # Unless it is read implicitly LATERAL.
+        "SELECT o.x, l.v FROM o, LATERAL (SELECT d.v FROM t CROSS JOIN (SELECT k AS v) AS d WHERE o.x > 1) AS l",
+    ],
+)
+def test_lateral_reads_outer_through_nested_derived_tables(query: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 3]}),
+        "t": pl.DataFrame({"k": [1, 1, 2], "a": [10, 20, 30]}),
+    }
+    assert_sql_matches(
+        frames, query=query, compare_with="duckdb", check_row_order=False
+    )
+
+
+def test_lateral_nested_names() -> None:
+    # A wildcard over joined relations with a column of the same name selects it
+    # renamed, which the outer row also has.
+    frames = {
+        "o": pl.DataFrame({"x": [1], "k:u": [99]}),
+        "t": pl.DataFrame({"k": [1]}),
+        "u": pl.DataFrame({"k": [7]}),
+    }
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:u" AS v FROM (SELECT * FROM t CROSS JOIN u WHERE t.k = o.x) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    query = """
+    SELECT (SELECT "k:u" FROM (SELECT k FROM t WHERE k = o.x) AS d CROSS JOIN u LIMIT 1) AS v
+    FROM o
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT (SELECT "k:u" FROM (SELECT k FROM t WHERE k = o.x) AS d CROSS JOIN u LIMIT 1) AS v
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # A semi join keeps the left columns only.
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:u" AS v FROM t SEMI JOIN u ON t.k + 6 = u.k WHERE o.x = t.k
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(99,)]
+    # The name of a replaced item binds first in ORDER BY.
+    assert_sql_matches(
+        {
+            "o": pl.DataFrame({"x": [10]}),
+            "t": pl.DataFrame({"x": [1, 4, 2], "k": [10, 40, 20]}),
+        },
+        query="SELECT l.a, l.b FROM o, LATERAL (SELECT * FROM (SELECT o.x, t.k FROM t ORDER BY x, t.k DESC LIMIT 1) AS d(a, b)) AS l",
+        compare_with="duckdb",
+    )
+    assert_sql_matches(
+        {
+            "o": pl.DataFrame({"x": [10]}),
+            "t": pl.DataFrame({"x": [1, 4], "k": [10, 40]}),
+        },
+        query="SELECT l.b FROM o, LATERAL (SELECT o.x, d.k FROM (SELECT * FROM t WHERE t.k >= o.x) AS d ORDER BY x, d.k DESC LIMIT 1) AS l(a, b)",
+        compare_with="duckdb",
+    )
+    # ORDER BY names a qualified column by its column name.
+    struct_frames = {
+        "o": pl.DataFrame({"x": [10]}),
+        "t": pl.DataFrame({"s": [{"x": 3}, {"x": 1}, {"x": 2}], "v": [77, 33, 88]}),
+    }
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (SELECT t.s.x, v FROM t ORDER BY x, v DESC LIMIT 1) AS d
+        WHERE o.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext(struct_frames).execute(query, eager=True).rows() == [(33,)]
+    # An expression is named after a column it reads, outer or not.
+    cast_frames = {"o": pl.DataFrame({"k": [9]}), "t": pl.DataFrame({"k": [1, 2]})}
+    query = """
+    SELECT l.k FROM o, LATERAL (
+        SELECT CAST(t.k AS BIGINT), o.k FROM t ORDER BY t.k LIMIT 1
+    ) AS l
+    """
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(1,)]
+    query = """
+    SELECT l.k FROM o, LATERAL (
+        SELECT d.k FROM (SELECT CAST(o.k AS BIGINT), t.k FROM t) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(9,), (9,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT CAST(o.k AS BIGINT), d.v
+        FROM (SELECT * FROM t WHERE t.k < o.k) AS d
+        ORDER BY k, d.v DESC LIMIT 1
+    ) AS l(ck, v)
+    """
+    cast_frames["t"] = pl.DataFrame({"k": [1, 2], "v": [100, 200]})
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(200,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (
+            SELECT CASE WHEN t.k > o.k THEN 1 ELSE 0 END, t.v
+            FROM t ORDER BY k, t.v DESC LIMIT 1
+        ) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(cast_frames).execute(query, eager=True).rows() == [(100,)]
+    # ORDER BY reads the item of the scalar subquery first.
+    query = """
+    SELECT id, (
+        SELECT d.s.x FROM (SELECT * FROM t WHERE t.v > o.id) AS d ORDER BY x LIMIT 1
+    ) AS chosen FROM o
+    """
+    frames_by_name = {
+        "o": pl.DataFrame({"id": [1]}),
+        "t": pl.DataFrame({"s": [{"x": 3}, {"x": 1}], "x": [1, 2], "v": [77, 33]}),
+    }
+    assert pl.SQLContext(frames_by_name).execute(query, eager=True).rows() == [(1, 1)]
+    # ORDER BY that names no item, or an item a wildcard doesn't select.
+    for order_by in ["t.v", "id, t.v DESC"]:
+        assert_sql_matches(
+            {},
+            query=f"""
+            SELECT l.id, l.v FROM (VALUES (1), (2)) AS o(id), LATERAL (
+                SELECT o.id, t.* FROM (VALUES (2), (3)) AS t(v)
+                WHERE t.v > o.id ORDER BY {order_by} LIMIT 1
+            ) AS l ORDER BY l.id
+            """,
+            compare_with="duckdb",
+        )
+    # An expression keeps the name of the outer column it reads.
+    query = """
+        SELECT l.v FROM (VALUES (9, 1)) AS o(k, z), LATERAL (
+            SELECT e.v FROM (SELECT CAST(o.k AS BIGINT), o.z) AS d
+            NATURAL JOIN (VALUES (9, 1, 'match'), (20, 1, 'extra')) AS e(k, z, v)
+        ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [("match",)]
+    # ORDER BY reads the name of an item that reads no column, or a field of a path.
+    query = """
+    SELECT l.k FROM (VALUES (10)) AS o(len), LATERAL (
+        SELECT d.k FROM (
+            SELECT k, COUNT(*) FROM (VALUES (1), (2), (2)) AS t(k)
+            GROUP BY k ORDER BY len DESC, k LIMIT 1
+        ) AS d WHERE o.len > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o(price), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,price}', v
+            FROM (VALUES ({'product': {'price': 9}}, 1), ({'product': {'price': 3}}, 2)) AS i(s, v)
+            ORDER BY price, v LIMIT 1
+        ) AS d WHERE o.price > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY repeats a GROUP BY expression that reads the outer row.
+    query = """
+        SELECT l.* FROM (VALUES (-1)) AS o(n), LATERAL (
+            SELECT i.x * o.n, COUNT(*) AS cnt FROM (VALUES (1), (2), (2)) AS i(x)
+            GROUP BY i.x * o.n ORDER BY i.x * o.n DESC LIMIT 1
+        ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(-1, 1)]
+    # ORDER BY reads a struct column by its SELECT alias, and a path field of any name.
+    query = """
+    SELECT l.v FROM (VALUES ({'price': 5}, 1)) AS o(stats, k), LATERAL (
+        SELECT d.v FROM (
+            SELECT i.details AS stats, i.v
+            FROM (VALUES ({'price': 9}, 1), ({'price': 3}, 2)) AS i(details, v)
+            ORDER BY stats.price, i.v LIMIT 1
+        ) AS d WHERE o.k > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o("unit-price"), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,unit-price}', v FROM (VALUES
+                ({'product': {'unit-price': 9}}, 1), ({'product': {'unit-price': 3}}, 2)
+            ) AS i(s, v)
+            ORDER BY "unit-price", v LIMIT 1
+        ) AS d WHERE o."unit-price" > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY reads an item named after the outer column it reads.
+    query = """
+    SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
+        SELECT IF(active, o.price, 0), v FROM (VALUES (true, 1), (false, 2)) AS i(active, v)
+        ORDER BY price, v LIMIT 1
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # ORDER BY reads a field of a struct item, nested or not.
+    for nested, item in [
+        (True, "i.details.stats"),
+        (False, "i.details.stats"),
+        (False, "i.details.stats AS stats"),
+    ]:
+        inner = f"""
+            SELECT {item}, i.v
+            FROM (VALUES ({{'stats': {{'price': 9}}}}, 1), ({{'stats': {{'price': 3}}}}, 2))
+                AS i(details, v)
+            WHERE o.k > 0 ORDER BY stats.price, i.v LIMIT 1
+        """
+        if nested:
+            inner = f"SELECT d.v FROM ({inner}) AS d"
+        query = f"""
+        SELECT l.v FROM (VALUES ({{'price': 5}}, 1)) AS o(stats, k), LATERAL ({inner}) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A nested query reads its own items by name: a field, DISTINCT ON, a wildcard.
+    struct_frames = {
+        "i": pl.DataFrame({"s": [{"x": 8}, {"x": 8}, {"x": -5}], "v": [1, 2, 3]}),
+        "w": pl.DataFrame(
+            {"s": [{"stats": {"price": 9}}, {"stats": {"price": 3}}], "v": [1, 2]}
+        ),
+    }
+    for nested, expected in [
+        ("SELECT (i.s).x, i.v FROM i ORDER BY x DESC, v DESC LIMIT 1", [(2,)]),
+        ("SELECT DISTINCT ON (x) i.s.x, i.v FROM i ORDER BY v", [(1,), (3,)]),
+        ("SELECT s.*, v FROM w ORDER BY stats.price, v LIMIT 1", [(2,)]),
+    ]:
+        query = f"""
+        SELECT l.v FROM (VALUES (5, {{'price': 5}})) AS o(x, stats), LATERAL (
+            SELECT d.v FROM ({nested}) AS d WHERE o.x > 0
+        ) AS l ORDER BY 1
+        """
+        assert (
+            pl.SQLContext(struct_frames).execute(query, eager=True).rows() == expected
+        )
+    # WHERE reads the outer column of the name that ORDER BY reads an item of.
+    query = """
+    SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
+        SELECT i.s.price, i.v FROM (VALUES ({'price': 1}, 5), ({'price': 0}, 9)) AS i(s, v)
+        WHERE i.v < price ORDER BY price
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(5,)]
+    # ORDER BY reads an item that has the name of the outer relation.
+    query = """
+    SELECT o.k, l.o FROM (VALUES (1, 10), (2, 20)) AS o(k, o), LATERAL (
+        SELECT i.v AS o FROM (VALUES (1, 10), (2, 20)) AS i(k, v)
+        WHERE i.k = o.k ORDER BY o
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 10), (2, 20)]
+    # A SELECT alias doesn't hide the outer relation of its name.
+    query = """
+    SELECT o.k, l.o FROM (VALUES (1), (2)) AS o(k), LATERAL (
+        SELECT i.v AS o FROM (VALUES (1, 10), (2, 20)) AS i(k, v) WHERE i.k = o.k
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 10), (2, 20)]
+    # A path key may hold a dot.
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o("unit.price"), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,unit.price}', v FROM (VALUES
+                ({'product': {'unit.price': 9}}, 1), ({'product': {'unit.price': 3}}, 2)
+            ) AS i(s, v)
+            ORDER BY "unit.price", v LIMIT 1
+        ) AS d WHERE o."unit.price" > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A CASE is named after its results, not its conditions.
+    for item in (
+        "CASE WHEN i.amount >= threshold THEN i.amount END",
+        "CASE WHEN threshold <= i.amount THEN i.amount END",
+        "COALESCE(i.amount, threshold)",
+    ):
+        query = f"""
+        SELECT l.* FROM (VALUES (7)) AS o(threshold), LATERAL (
+            SELECT i.k, MAX({item})
+            FROM (VALUES (1, 9), (2, 3)) AS i(k, amount)
+            GROUP BY i.k HAVING SUM(i.amount) > threshold
+        ) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 9)]
+    # An expression is named after the first column it reads.
+    query = """
+    SELECT l.* FROM (VALUES (1)) AS o(target), LATERAL (
+        SELECT i.k, AVG(i.x - o.target)
+        FROM (VALUES (3, 1), (4, 2), (4, 2)) AS i(k, x)
+        GROUP BY i.k HAVING AVG(i.x) > target
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(4, 1.0)]
+    # HAVING may read an outer column, or a RENAME of a wildcard.
+    having_frames = {
+        "o": pl.DataFrame({"k": [9], "price": [9], "min_rows": [1]}),
+        "t": pl.DataFrame({"k": [1, 2], "v": [100, 200]}),
+    }
+    query = """
+    SELECT l.k, l.n FROM o, LATERAL (
+        SELECT k, COUNT(*) FROM t WHERE k <= o.k GROUP BY k HAVING COUNT(*) >= min_rows
+    ) AS l(k, n) ORDER BY 1
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [
+        (1, 1),
+        (2, 1),
+    ]
+    query = """
+    SELECT l.price FROM o, LATERAL (
+        SELECT d.price FROM (
+            SELECT * RENAME (v AS price) FROM t ORDER BY price DESC LIMIT 1
+        ) AS d WHERE o.price > 0
+    ) AS l
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [(200,)]
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT d.v FROM (SELECT t.* RENAME (v AS price), price + 1 AS v FROM t) AS d
+        WHERE o.price > 0
+    ) AS l ORDER BY 1
+    """
+    assert pl.SQLContext(having_frames).execute(query, eager=True).rows() == [
+        (101,),
+        (201,),
+    ]
+    # GROUP BY repeats an item that reads the outer row.
+    query = """
+    SELECT d.* FROM o CROSS JOIN LATERAL (
+        SELECT i.x + o.k, COUNT(*) AS n FROM i GROUP BY i.x + o.k
+    ) AS d ORDER BY 1, 2
+    """
+    group_frames = {
+        "o": pl.DataFrame({"k": [1, 2]}),
+        "i": pl.DataFrame({"x": [1, 1, 2]}),
+    }
+    assert pl.SQLContext(group_frames).execute(query, eager=True).rows() == [
+        (2, 2),
+        (3, 1),
+        (3, 2),
+        (4, 1),
+    ]
+    # ORDER BY an item name the outer row doesn't have.
+    group_frames["i"] = pl.DataFrame({"k": [1, 1, 2], "x": [5, 6, 7]})
+    query = """
+    SELECT l.* FROM o, LATERAL (
+        SELECT i.k, COUNT(*) FROM i WHERE i.x > o.k GROUP BY i.k ORDER BY len DESC LIMIT 1
+    ) AS l
+    """
+    assert pl.SQLContext(group_frames).execute(query, eager=True).rows() == [
+        (1, 2),
+        (1, 2),
+    ]
+    # A wildcard of a struct column may name any column.
+    query = """
+    SELECT l.* FROM o, LATERAL (
+        SELECT o.k AS z, t.price FROM (SELECT s.* FROM i ORDER BY price DESC LIMIT 1) AS t
+    ) AS l ORDER BY 1
+    """
+    struct_wildcard_frames = {
+        "o": pl.DataFrame({"k": [1, 2], "price": [100, 200]}),
+        "i": pl.DataFrame({"s": [{"price": 3}, {"price": 7}]}),
+    }
+    assert pl.SQLContext(struct_wildcard_frames).execute(query, eager=True).rows() == [
+        (1, 7),
+        (2, 7),
+    ]
+    # HAVING of a set operation branch may read the name of an item.
+    query = """
+    SELECT l.val FROM (VALUES (2)) AS o(x), LATERAL (
+        SELECT t.s.x FROM (VALUES ({'x': -1}), ({'x': 1})) AS t(s)
+        GROUP BY t.s.x HAVING x > 0
+        UNION ALL SELECT o.x
+    ) AS l(val) ORDER BY 1
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,), (2,)]
+    # A derived table reads the FROM items before it first.
+    assert_sql_matches(
+        {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},
+        query="SELECT l.v FROM o, LATERAL (SELECT d.v FROM t CROSS JOIN (SELECT k AS v) AS d WHERE o.x > 0) AS l ORDER BY 1",
+        compare_with="duckdb",
+    )
+    # As do items of the same name.
+    frames["o"] = pl.DataFrame({"x": [1], "k:1": [99]})
+    query = """
+    SELECT l.v FROM o, LATERAL (
+        SELECT "k:1" AS v FROM (SELECT t.k, u.k FROM t CROSS JOIN u WHERE t.k = o.x) AS d
+    ) AS l
+    """
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
+    # The planner renames the later of the outer and inner items of the same name.
+    frames["o"] = pl.DataFrame({"k": [9]})
+    for items, expected in [("o.k, t.k", 9), ("t.k, o.k", 1), ("o.k AS k, t.k", 9)]:
+        query = f"SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT {items} FROM t) AS d) AS l"
+        assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(expected,)]
+    # An outer column read by a nested query keeps its name.
+    assert_sql_matches(
+        {"o": pl.DataFrame({"x": [1, 2]})},
+        query="SELECT l.v FROM o, LATERAL (SELECT (SELECT x) AS v) AS l ORDER BY 1",
+        compare_with="duckdb",
+    )
+    # Outer columns of the same name, named by the alias.
+    assert_sql_matches(
+        {"t": pl.DataFrame({"k": [1]}), "u": pl.DataFrame({"k": [7]})},
+        query="SELECT l.a, l.b FROM t CROSS JOIN u CROSS JOIN LATERAL (SELECT t.k, u.k) AS l(a, b)",
+        compare_with="duckdb",
+    )
