@@ -39,6 +39,7 @@ def _hand_off_warnings(
     post: Callable[[Callable[[], None]], None],
     abandoned: Callable[[], bool],
     timeout: float | None = None,
+    seen: set[tuple[str, type[Warning]]] | None = None,
 ) -> None:
     """
     Worker side of an asynchronous query that planned with queued warnings.
@@ -48,7 +49,9 @@ def _hand_off_warnings(
     the caller's context on its event loop; this waits for the outcome and raises a
     warning that became an exception, so that the query does not execute. It also
     raises when the caller gave up (`abandoned`) or `timeout` passed, before `issue`
-    started: the query must not run for a caller who is gone.
+    started: the query must not run for a caller who is gone. Warnings already issued
+    by an earlier hand-off of the same query (`seen`: a replan queues them again) are
+    dropped.
     """
     if abandoned():
         raise _gone()
@@ -71,6 +74,10 @@ def _hand_off_warnings(
             finished.set()
             return
         try:
+            if seen is not None:
+                fresh = [w for w in queue if w not in seen]
+                seen.update(queue)
+                queue[:] = fresh
             flush_deferred_warnings(queue=queue)
         except BaseException as e:
             errors.append(e)
@@ -95,6 +102,7 @@ class _GeventDataFrameResult(Generic[T]):
         "_post_watcher",
         "_posted",
         "_result",
+        "_seen",
         "_value",
         "_watcher",
         "warnings",
@@ -120,6 +128,7 @@ class _GeventDataFrameResult(Generic[T]):
         # The caller's context: the hub issues the warnings in it (`_before_execute`).
         self._context = contextvars.copy_context()
         self._posted: list[Callable[[], None]] = []
+        self._seen: set[tuple[str, type[Warning]]] = set()
         self._post_watcher = get_hub().loop.async_()
         self._post_watcher.start(self._post_callback)
 
@@ -130,6 +139,7 @@ class _GeventDataFrameResult(Generic[T]):
             self._post_warnings,
             lambda: False,
             timeout=_GEVENT_HANDOFF_TIMEOUT,
+            seen=self._seen,
         )
 
     def _post_warnings(self, issue: Callable[[], None]) -> None:
@@ -194,30 +204,45 @@ class _GeventDataFrameResult(Generic[T]):
 
 class _AioHandle:
     """
-    What the worker of an asynchronous query holds: the future only weakly.
+    What the worker of an asynchronous query holds.
 
-    A caller that dropped its result (on a loop nobody runs or closes) leaves the worker
-    nothing to wait for: it stops before executing.
+    The future, and the result object only weakly.
+
+    A caller that dropped its result on a loop nobody runs leaves the worker nothing to
+    wait for, and it stops before executing. On a running loop the query always runs
+    (a result nobody awaits, a task kept only by the loop): only a cancelled future or a
+    closed loop stops it.
     """
 
-    __slots__ = ("_context", "_future", "_loop", "_warnings")
+    __slots__ = ("_context", "_future", "_loop", "_owner", "_seen", "_warnings")
 
     def __init__(
-        self, loop: Any, future: Future[Any], warnings: list[tuple[str, type[Warning]]]
+        self,
+        loop: Any,
+        future: Future[Any],
+        warnings: list[tuple[str, type[Warning]]],
+        owner: object,
     ) -> None:
         self._loop = loop
-        self._future = weakref.ref(future)
+        self._future = future
+        self._owner = weakref.ref(owner)
         self._warnings = warnings
+        self._seen: set[tuple[str, type[Warning]]] = set()
         # The caller's context: the loop issues the warnings in it.
         self._context = contextvars.copy_context()
 
     def _abandoned(self) -> bool:
-        future = self._future()
-        return future is None or future.done() or self._loop.is_closed()
+        return (
+            self._future.done()
+            or self._loop.is_closed()
+            or (not self._loop.is_running() and self._owner() is None)
+        )
 
     def _before_execute(self) -> None:
         # On the worker, once planned: see `_hand_off_warnings`.
-        _hand_off_warnings(self._warnings, self._post_warnings, self._abandoned)
+        _hand_off_warnings(
+            self._warnings, self._post_warnings, self._abandoned, seen=self._seen
+        )
 
     def _post_warnings(self, issue: Callable[[], None]) -> None:
         try:
@@ -227,17 +252,15 @@ class _AioHandle:
             raise RuntimeError(msg) from None
 
     def _resolve(self, value: Any) -> None:
-        # A cancelled or dropped caller leaves nothing to resolve.
-        future = self._future()
-        if future is not None and not future.done():
+        # A cancelled caller leaves nothing to resolve.
+        if not self._future.done():
             if isinstance(value, Exception):
-                future.set_exception(value)
+                self._future.set_exception(value)
             else:
-                future.set_result(value)
+                self._future.set_result(value)
 
     def _post_result(self, value: Any) -> None:
-        if self._future() is not None:
-            self._loop.call_soon_threadsafe(self._resolve, value)
+        self._loop.call_soon_threadsafe(self._resolve, value)
 
     def _callback(self, obj: PyDataFrame | Exception) -> None:
         self._post_result(obj if isinstance(obj, Exception) else wrap_df(obj))
@@ -249,7 +272,7 @@ class _AioHandle:
 
 
 class _AioDataFrameResult(Awaitable[T], Generic[T]):
-    __slots__ = ("_handle", "loop", "result", "warnings")
+    __slots__ = ("__weakref__", "_handle", "loop", "result", "warnings")
 
     def __init__(self) -> None:
         from asyncio import get_event_loop
@@ -257,7 +280,7 @@ class _AioDataFrameResult(Awaitable[T], Generic[T]):
         self.warnings = new_warning_queue()
         self.loop = get_event_loop()
         self.result: Future[T] = self.loop.create_future()
-        self._handle = _AioHandle(self.loop, self.result, self.warnings)
+        self._handle = _AioHandle(self.loop, self.result, self.warnings, self)
 
     # The worker's callbacks belong to the handle, which does not keep `self` alive.
     @property

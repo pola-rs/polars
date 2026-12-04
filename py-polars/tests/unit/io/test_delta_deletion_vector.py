@@ -1344,6 +1344,76 @@ def test_scan_delta_dv_cancelled_async_sink_does_not_write(
     assert pl.read_parquet(out)["a"].to_list() == [99]
 
 
+async def _wait_for_values(out: Path, expected: list[int]) -> None:
+    for _ in range(600):
+        try:
+            if pl.read_parquet(out)["a"].to_list() == expected:
+                return
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    pytest.fail("the sink did not write")
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("warned", [True, False])
+def test_async_sink_nobody_awaits_still_runs(
+    warned: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if warned:
+        lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    else:
+        lf, out = pl.LazyFrame({"a": [2, 3]}), tmp_path / "out.parquet"
+
+    async def main() -> None:
+        lf.sink_parquet(out, lazy=True).collect_async()
+        gc.collect()
+        await _wait_for_values(out, [2, 3])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        asyncio.run(main())
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("shielded", [False, True])
+def test_async_sink_kept_only_by_the_loop_survives_gc_while_planning(
+    shielded: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    release = threading.Event()
+    original = DeltaScanResolver._after_resolve
+
+    def held(self: DeltaScanResolver) -> None:
+        assert release.wait(60)
+        original(self)
+
+    monkeypatch.setattr(DeltaScanResolver, "_after_resolve", held)
+
+    async def job() -> None:
+        sink = lf.sink_parquet(out, lazy=True)
+        if shielded:
+            await asyncio.shield(sink.collect_async())
+        else:
+            await sink.collect_async()
+
+    async def main() -> None:
+        task = asyncio.ensure_future(job())
+        await asyncio.sleep(0.2)
+        if shielded:
+            task.cancel()
+        del task
+        gc.collect()
+        release.set()
+        await _wait_for_values(out, [2, 3])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        asyncio.run(main())
+
+
 @pytest.mark.write_disk
 def test_scan_delta_dv_dropped_async_sink_on_an_unrun_loop_does_not_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
