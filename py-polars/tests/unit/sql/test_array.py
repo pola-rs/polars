@@ -476,3 +476,47 @@ def test_array_length_and_cardinality() -> None:
         df.sql("SELECT ARRAY_LENGTH(STRING_TO_ARRAY(s, ' '), 2) FROM self")
     with pytest.raises(SQLSyntaxError, match="expects 1-2 arguments"):
         df.sql("SELECT ARRAY_LENGTH(STRING_TO_ARRAY(s, ' '), 1, 2) FROM self")
+
+
+def test_array_slice() -> None:
+    df = pl.DataFrame(
+        {
+            "xs": [[10, 20, 30, 40], [1], [], None, [5, 6]],
+            "lo": [2, -1, 1, 1, None],
+            "hi": [-2, 1, 3, 1, 2],
+        }
+    )
+    assert_sql_matches(
+        df,
+        query="""
+        SELECT
+          xs[2:3] AS a, xs[:2] AS b, xs[2:] AS c, xs[-2:] AS d, xs[:-2] AS e,
+          xs[0:1] AS f, xs[3:2] AS g, xs[-10:2] AS h, xs[lo:hi] AS i,
+          [10, 20, 30][2:3] AS j
+        FROM self
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+    with pytest.raises(SQLSyntaxError, match="with a step is not supported"):
+        df.sql("SELECT xs[1:3:2] FROM self")
+
+    # A NULL bound gives NULL, and an unsigned lower bound of 0 is the start.
+    df = pl.DataFrame(
+        {
+            "xs": [[1, 2, 3]],
+            "hi": pl.Series([None], dtype=pl.Int64),
+            "lo": pl.Series([0], dtype=pl.UInt8),
+        }
+    )
+    res = df.sql("SELECT xs[1:hi] AS a, xs[lo:2] AS b FROM self")
+    assert res.rows() == [(None, [1, 2])]
+    assert df.sql("SELECT xs[:hi] FROM self").columns == ["xs"]
+    res = df.sql("SELECT [1, 2, 3][1:lo] AS s FROM self WHERE FALSE")
+    assert res.schema == {"s": pl.List(pl.Int64)}
+    empty = pl.DataFrame({"lo": pl.Series([], dtype=pl.Int64)})
+    res = empty.sql("SELECT [1, 2][lo:] AS s FROM self")
+    assert res.schema == {"s": pl.List(pl.Int64)}
+    nulls = pl.DataFrame({"lo": pl.Series([None, None], dtype=pl.Int64)})
+    res = nulls.sql("SELECT [1, 2][lo:] AS s FROM self")
+    assert res.schema == {"s": pl.List(pl.Int64)}

@@ -1386,11 +1386,20 @@ pub(super) fn parse_lines(
                                     bytes = unsafe { bytes.get_unchecked(read_sol..) };
                                 } else {
                                     if !truncate_ragged_lines && read_sol < bytes.len() {
+                                        // Every column is projected here, so `idx` is the last one.
+                                        let n_fields = idx as usize + 1 + iter.by_ref().count();
                                         // Report parse errors in this and earlier lines first.
                                         flush(batch, &mut fields, buffers)?;
-                                        polars_bail!(ComputeError: r#"found more fields than defined in 'Schema'
-
-Consider setting 'truncate_ragged_lines={}'."#, polars_error::constants::TRUE)
+                                        polars_bail!(
+                                            ComputeError:
+                                            "found more fields than defined in 'Schema': a row has \
+                                            {n_fields} fields, but the schema has {schema_len} \
+                                            columns.\n\nTo keep the extra fields, scan with a \
+                                            `schema` that lists every column and \
+                                            `missing_columns='insert'`; to drop them, set \
+                                            `truncate_ragged_lines={}`.",
+                                            polars_error::constants::TRUE
+                                        )
                                     }
                                     let bytes_rem = skip_this_line(
                                         unsafe { bytes.get_unchecked(read_sol - 1..) },

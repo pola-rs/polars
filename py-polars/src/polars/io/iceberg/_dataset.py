@@ -21,6 +21,13 @@ from polars.io.iceberg._cache import (
     load_static_table,
 )
 from polars.io.iceberg._catalog_resolver import catalog_from
+from polars.io.iceberg._planning import (
+    group_equality_deletes,
+    manifest_loader,
+    plan_files,
+    refuse_double_partition_values,
+)
+from polars.io.iceberg._planning import key_fields as equality_key_fields
 from polars.io.iceberg._plugin import (
     _data_location,
     _native_storage_options,
@@ -722,8 +729,17 @@ class IcebergScanResolver:
             and (filter_columns is not None or best_effort_statistics_columns)
             else None
         )
-        position_delete_files: dict[int, list[str]] = {}
+        position_delete_files: dict[int, list[tuple[str, bool]]] = {}
+        # By source: (data file path, [(delete file path, shared)]).
+        position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]] = {}
         deletion_vectors: dict[int, str] = {}
+        # Per group: delete file -> data sequence number, and the key fields.
+        groups: list[Any] = []
+        keys_by_ids: dict[tuple[int, ...], list[Any]] = {}
+        equality_group_files: list[dict[str, int]] = []
+        equality_group_keys: list[list[Any]] = []
+        # Source index -> (data sequence number, group indices).
+        equality_files: dict[int, tuple[int, list[int]]] = {}
         # Deleted row counts of the deletion vectors of each Puffin file, by data file.
         puffin_deletion_vectors: dict[str, dict[str, int] | None] = {}
         total_physical_rows: int = 0
@@ -731,6 +747,23 @@ class IcebergScanResolver:
         record_counts_known = True
         total_position_delete_files = 0
         total_deletion_vectors = 0
+
+        snapshot_scan = _new_pyiceberg_scan(
+            tbl,
+            snapshot_id=snapshot_id,
+            from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
+            to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
+        )
+        # The guard and the planning share one read of the manifest list.
+        load_manifests = manifest_loader(snapshot_scan)
+
+        if self.use_metadata_statistics:
+            refuse_double_partition_values(
+                snapshot_scan,
+                iceberg_schema,
+                [*(filter_columns or []), *(statistics_columns or [])],
+                load_manifests,
+            )
 
         if reader_override != "pyiceberg" and not fallback_reason:
             from pyiceberg.manifest import DataFileContent, FileFormat
@@ -753,12 +786,13 @@ class IcebergScanResolver:
                 file_infos = self.file_tasks
             elif iceberg_table_filter is not None:
                 try:
-                    file_infos = list(
+                    file_infos = plan_files(
                         scan.filter(
                             filter_with_nan_ordering(
                                 iceberg_table_filter, iceberg_schema
                             )
-                        ).plan_files()
+                        ),
+                        load_manifests,
                     )
                 except TypeError as e:
                     # PyIceberg's residual evaluator compares null partition values
@@ -769,9 +803,61 @@ class IcebergScanResolver:
                             "IcebergScanResolver: to_dataset_scan(): "
                             f"PyIceberg failed to plan with the filter, plan without: {e}"
                         )
-                    file_infos = list(scan.plan_files())
+                    file_infos = plan_files(scan, load_manifests)
             else:
-                file_infos = list(scan.plan_files())
+                file_infos = plan_files(scan, load_manifests)
+
+            # Equality delete groups: one per (equality field IDs, scope).
+            groups, equality_files = group_equality_deletes(file_infos)
+            equality_group_files = [g.files for g in groups]
+
+            for g in groups:
+                if g.equality_ids not in keys_by_ids:
+                    keys_by_ids[g.equality_ids] = equality_key_fields(
+                        tbl, iceberg_schema, g.equality_ids
+                    )
+            equality_group_keys = [keys_by_ids[g.equality_ids] for g in groups]
+            if equality_group_keys:
+                # Unprojected keys also take their defaults in files that lack them.
+                from pyiceberg.schema import Schema
+                from pyiceberg.types import NestedField
+
+                projected_ids = projected_iceberg_schema.field_ids
+                extra_keys = {
+                    f.field_id: f
+                    for keys in equality_group_keys
+                    for f in keys
+                    if f.field_id not in projected_ids
+                }
+                # Defaults are by field ID. The names only need to be distinct.
+                names = {f.name for f in projected_iceberg_schema.fields}
+
+                def unused_name(field_id: int) -> str:
+                    name = f"__polars_equality_key_{field_id}"
+                    while name in names:
+                        name += "_"
+                    names.add(name)
+                    return name
+
+                defaults_schema = Schema(
+                    *projected_iceberg_schema.fields,
+                    *(
+                        NestedField(
+                            field_id=f.field_id,
+                            name=unused_name(f.field_id),
+                            field_type=f.field_type,
+                            required=False,
+                            initial_default=f.initial_default,
+                        )
+                        for f in extra_keys.values()
+                    ),
+                )
+                missing_field_defaults = IdentityTransformedPartitionValuesBuilder(
+                    tbl, defaults_schema
+                )
+                for f in extra_keys.values():
+                    if (value := extract_field_initial_default(f)) is not None:
+                        initial_defaults[f.field_id] = value
 
             for i, file_info in enumerate(file_infos):
                 if file_info.file.file_format != FileFormat.PARQUET:
@@ -795,29 +881,24 @@ class IcebergScanResolver:
 
                         match deletion_file.file_format:
                             case FileFormat.PARQUET:
-                                # The native reader reads position delete files of
-                                # one data file only. This also keeps the deleted row
-                                # count exact: the rows of a delete file scoped to a
-                                # partition may belong to data files that are no
-                                # longer live.
                                 referenced = _referenced_data_file(deletion_file)
 
-                                if referenced is None:
-                                    fallback_reason = (
-                                        "position delete file not limited to one "
-                                        f"data file: {deletion_file.file_path}"
-                                    )
-                                    break
-
-                                if referenced != file_info.file.file_path:
-                                    # PyIceberg associates a delete file without
-                                    # `file_path` bounds with every data file of its
-                                    # partition.
+                                if (
+                                    referenced is not None
+                                    and referenced != file_info.file.file_path
+                                ):
+                                    # Limited to another data file.
                                     continue
 
+                                # Shared: the reader keeps this data file's rows.
+                                shared = referenced is None
+
                                 position_delete_files[i].append(
-                                    _normalize_windows_iceberg_file_uri(
-                                        deletion_file.file_path
+                                    (
+                                        _normalize_windows_iceberg_file_uri(
+                                            deletion_file.file_path
+                                        ),
+                                        shared,
                                     )
                                 )
 
@@ -898,6 +979,13 @@ class IcebergScanResolver:
                     else:
                         total_deleted_rows += position_delete_num_rows
                         total_position_delete_files += len(position_delete_files[i])
+                        # A shared file's record count includes other data files.
+                        if any(shared for _, shared in position_delete_files[i]):
+                            record_counts_known = False
+                        position_deletes[i] = (
+                            file_info.file.file_path,
+                            position_delete_files[i],
+                        )
 
                 if fallback_reason:
                     break
@@ -943,7 +1031,9 @@ class IcebergScanResolver:
                     f"snapshot ID: {snapshot_id}, "
                     f"schema ID: {schema_id}, "
                     f"num_position_delete_files: {total_position_delete_files}, "
-                    f"num_deletion_vectors: {total_deletion_vectors}"
+                    f"num_deletion_vectors: {total_deletion_vectors}, "
+                    f"num_equality_delete_groups: {len(equality_group_files)}, "
+                    f"num_sources_with_equality_deletes: {len(equality_files)}"
                 )
 
             # The arrow schema returned by `schema_to_pyarrow` will contain
@@ -975,12 +1065,43 @@ class IcebergScanResolver:
                 catalog_name=self.table.catalog_name(),
             )
 
+            mapped_names = name_mapping_by_field_id(tbl)
+            key_schemas = {
+                ids: _equality_key_schema(keys) for ids, keys in keys_by_ids.items()
+            }
+            equality_deletes = (
+                (
+                    [
+                        (
+                            key_schemas[group.equality_ids],
+                            None
+                            if mapped_names is None
+                            else {
+                                f.field_id: mapped_names[f.field_id]
+                                for f in keys
+                                if f.field_id in mapped_names
+                            },
+                            list(files.items()),
+                        )
+                        for group, keys, files in zip(
+                            groups,
+                            equality_group_keys,
+                            equality_group_files,
+                            strict=True,
+                        )
+                    ],
+                    equality_files,
+                )
+                if equality_files
+                else None
+            )
+
             return _NativeIcebergScanData(
                 sources=sources,
                 source_sizes=source_sizes,
                 projected_iceberg_schema=projected_iceberg_schema,
                 column_mapping=column_mapping,
-                name_mapping=name_mapping_by_field_id(tbl),
+                name_mapping=mapped_names,
                 default_values=(
                     IdentityTransformedPartitionValuesBuilder.fill_absent_with_initial_defaults(
                         identity_transformed_values,
@@ -995,8 +1116,9 @@ class IcebergScanResolver:
                         len(sources),
                     ),
                 ),
-                position_delete_files=position_delete_files,
+                position_deletes=position_deletes,
                 deletion_vectors=deletion_vectors,
+                equality_deletes=equality_deletes,
                 min_max_statistics=min_max_statistics,
                 statistics_loader=statistics_loader,
                 storage_options=storage_options or None,
@@ -1007,6 +1129,8 @@ class IcebergScanResolver:
                         self.use_metadata_statistics
                         and record_counts_known
                         and (self.fast_deletion_count or total_deleted_rows == 0)
+                        # Rows deleted by equality deletes are known after reading.
+                        and not equality_files
                     )
                     else None
                 ),
@@ -1016,6 +1140,14 @@ class IcebergScanResolver:
         elif reader_override == "native":
             msg = f"iceberg reader_override='native' failed: {fallback_reason}"
             raise ComputeError(msg)
+
+        elif equality_files:
+            msg = (
+                f"iceberg: cannot read the table with the PyIceberg reader "
+                f"({fallback_reason}): it has equality deletes, which that reader "
+                "cannot apply"
+            )
+            raise NotImplementedError(msg)
 
         if verbose:
             eprint(
@@ -1074,8 +1206,10 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     default_values: tuple[
         dict[int, pl.Series | str], dict[int, pl.Series], dict[int, pl.Series]
     ]
-    position_delete_files: dict[int, list[str]]
+    position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]]
     deletion_vectors: dict[int, str]
+    # See `polars._typing.DeletionFiles`.
+    equality_deletes: Any
     min_max_statistics: pl.DataFrame | None
     # This is here for test purposes, as the `min_max_statistics` on this
     # dataclass can contain coalesced values from `default_values`. A test may
@@ -1108,7 +1242,11 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
             _default_values=("iceberg", self.default_values),
             _deletion_files=(
                 "iceberg",
-                (self.position_delete_files, self.deletion_vectors),
+                (
+                    self.position_deletes,
+                    self.deletion_vectors,
+                    self.equality_deletes,
+                ),
             ),
             _table_statistics=self.min_max_statistics,
             _table_statistics_tight=True,
@@ -1302,3 +1440,25 @@ ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP: Final[dict[str, str]] = {
     # HuggingFace
     "hf.token": "token",
 }
+
+
+def _equality_key_schema(keys: list[Any]) -> Any:
+    """The key fields of an equality delete group as an Arrow schema with field IDs."""
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import NestedField
+
+    # Named by field ID: a dropped key may share its name with another column.
+    return schema_to_pyarrow(
+        Schema(
+            *(
+                NestedField(
+                    field_id=f.field_id,
+                    name=f"__polars_equality_key_{f.field_id}",
+                    field_type=f.field_type,
+                    required=False,
+                )
+                for f in keys
+            )
+        )
+    )

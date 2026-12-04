@@ -12,7 +12,7 @@ use polars_io::HiveOptions;
 use polars_io::cloud::CloudOptions;
 use polars_io::external_reader::ExternalReaderBuilder;
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
-use polars_plan::dsl::deletion::IcebergDeletes;
+use polars_plan::dsl::deletion::IcebergPositionDeletes;
 use polars_plan::plans::{HintIR, IR};
 use polars_plan::prelude::{
     FileScanIR, FileWriteFormat, FunctionIR, JoinTypeOptionsIR, PythonPredicate, SinkTypeIR,
@@ -25,6 +25,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
 use super::expr_nodes::PyGroupbyOptions;
+use crate::error::PyPolarsErr;
 use crate::lazyframe::visit::PyExprIR;
 use crate::series::PySeries;
 use crate::{PyDataFrame, Wrap};
@@ -180,29 +181,51 @@ impl PyFileOptions {
     /// * None
     /// * (
     ///     "iceberg",
-    ///     dict[int, list[str]],  # position deletes
-    ///     dict[int, str]         # deletion vectors
+    ///     (
+    ///         dict[int, list[str]],  # position deletes
+    ///         dict[int, str],        # deletion vectors
+    ///     ),
     /// )
+    ///
+    /// Raises for Iceberg equality deletes.
     #[getter]
     fn deletion_files(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(match &self.inner.deletion_files {
             None => py.None().into_any(),
-            Some(DeletionFilesList::Iceberg(paths)) => {
+            Some(DeletionFilesList::Iceberg(deletes)) => {
+                deletes.validate(None).map_err(PyPolarsErr::from)?;
+                if deletes.has_equality_deletes() {
+                    return Err(PyNotImplementedError::new_err(
+                        "iceberg equality deletes are not supported by the visitor",
+                    ));
+                }
+
                 let position_deletes = PyDict::new(py);
                 let deletion_vectors = PyDict::new(py);
 
-                for (k, v) in paths.iter() {
+                for (k, v) in deletes
+                    .by_source
+                    .iter()
+                    .filter_map(|(k, d)| d.position.as_ref().map(|p| (k, p)))
+                {
                     match v {
-                        IcebergDeletes::PositionDeletes(paths) => {
+                        IcebergPositionDeletes::PositionDeletes { delete_files, .. } => {
+                            // The output has no data file path to filter shared files by.
+                            if delete_files.iter().any(|f| f.shared) {
+                                return Err(PyNotImplementedError::new_err(
+                                    "iceberg position delete files of several data files",
+                                ));
+                            }
+
                             let py_paths = PyList::empty(py);
 
-                            for p in paths.iter() {
-                                py_paths.append(p.as_str())?;
+                            for f in delete_files.iter() {
+                                py_paths.append(f.path.as_str())?;
                             }
 
                             position_deletes.set_item(*k, py_paths)?;
                         },
-                        IcebergDeletes::DeletionVector { path, .. } => {
+                        IcebergPositionDeletes::DeletionVector { path, .. } => {
                             deletion_vectors.set_item(*k, path.as_str())?
                         },
                     }
