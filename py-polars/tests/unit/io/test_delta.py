@@ -2755,6 +2755,19 @@ def test_scan_delta_pyarrow_builds_one_dataset_per_version(
     assert sorted(pl.scan_delta(tmp_path, use_pyarrow=True).collect()["a"]) == [1, 2]
 
 
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_no_unstable_warning(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    plmonkeypatch.setenv("POLARS_WARN_UNSTABLE", "1")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pl.exceptions.UnstableWarning)
+        assert pl.scan_delta(tmp_path, use_pyarrow=True).collect_schema() == {
+            "a": pl.Int64
+        }
+
+
 def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
