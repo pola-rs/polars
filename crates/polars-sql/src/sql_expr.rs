@@ -157,11 +157,14 @@ impl TakenClauses {
     }
 }
 
+fn is_keyword(token: &Token, keywords: &[Keyword]) -> bool {
+    matches!(token, Token::Word(word) if keywords.contains(&word.keyword))
+}
+
 /// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
 /// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
 /// name, this is only done for a query that does not parse otherwise, in a CTE definition.
 fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
-    let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let words: Vec<usize> = (0..tokens.len())
         .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
         .collect();
@@ -295,7 +298,6 @@ pub(crate) fn parser_of(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
 /// Reads an escape string (`E'..'`) as a plain string, as the tokenizer resolved its escapes,
 /// and `TOP` as a keyword only where it starts `SELECT TOP n`.
 fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
-    let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
     let mut previous: Option<usize> = None;
     for i in 0..tokens.len() {
         match &mut tokens[i].token {
@@ -2186,10 +2188,9 @@ impl SQLExprVisitor<'_> {
             window,
             reads_rows: false,
             string_input: false,
-            order_by,
             value_order: None,
         };
-        let expr = visitor.visit_function();
+        let expr = visitor.visit_function(&order_by);
         self.ctx.group_scope.in_window = in_window;
         let expr = expr?;
 

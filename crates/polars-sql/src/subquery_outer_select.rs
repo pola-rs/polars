@@ -42,9 +42,7 @@ use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, expr_references_any_column,
     has_column_selector, is_column_selector,
 };
-use crate::subquery::{
-    BlockScope, NestedBinding, eligible_query_block, nested_binding, strip_nested,
-};
+use crate::subquery::{NestedScopes, eligible_query_block, from_only, strip_nested};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
 
@@ -359,10 +357,8 @@ impl SQLContext {
         let (names, schema) = if derived_select.from.is_empty() {
             (Vec::new(), SchemaRef::default())
         } else {
-            let mut from_only = derived_select.clone();
-            from_only.projection.clear();
-            from_only.selection = None;
-            let (names, _, schema) = self.isolated().resolve_subquery_from(&from_only).ok()??;
+            let from = from_only(derived_select);
+            let (names, _, schema) = self.isolated().resolve_subquery_from(&from).ok()??;
             (names, schema)
         };
         let wildcard_items: Vec<(&str, SQLExpr)> = if is_wildcard {
@@ -408,10 +404,9 @@ impl SQLContext {
         // than a field of one of its struct columns, could not be planned on its own.
         let reads_outer = |expr: &SQLExpr| {
             let mut outer = OuterReads {
-                ctx: self,
                 names: &names,
                 schema: &schema,
-                nested: Vec::new(),
+                nested: NestedScopes::new(self, 0),
             };
             dyn_visit::visit(expr, &mut outer).is_break()
         };
@@ -557,34 +552,33 @@ fn is_inner_column(expr: &SQLExpr, names: &[RelationName], schema: &Schema) -> b
 /// that is not a field of one of their struct columns. In a nested query, only a qualified
 /// name that reads nothing of the nested queries around it counts.
 struct OuterReads<'a> {
-    ctx: &'a SQLContext,
     names: &'a [RelationName],
     schema: &'a Schema,
-    nested: Vec<BlockScope>,
+    nested: NestedScopes<'a>,
 }
 
 impl Visitor for OuterReads<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
+        self.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.nested.pop();
+        self.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
         let outer = match expr {
             SQLExpr::Identifier(ident) => {
-                self.nested.is_empty() && !self.schema.contains(&ident.value)
+                !self.nested.is_nested() && !self.schema.contains(&ident.value)
             },
             SQLExpr::CompoundIdentifier(parts) => {
-                nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
-                    && match_qualifier(parts, self.names.iter()).is_none()
+                match_qualifier(parts, self.names.iter()).is_none()
                     && !self.schema.contains(&parts[0].value)
+                    && self.nested.is_outside(parts)
             },
             _ => false,
         };

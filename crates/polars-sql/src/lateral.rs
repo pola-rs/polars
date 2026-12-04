@@ -27,11 +27,11 @@ use polars_defs::join::{JoinCoalesce, MaintainOrderJoin};
 use polars_lazy::prelude::*;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join,
-    JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy, OrderByKind, Query, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableAliasColumnDef, TableFactor,
-    TableFunctionArgs, TableWithJoins, Value as SQLValue, ValueWithSpan, Visitor, VisitorMut,
+    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
+    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName, OrderBy,
+    OrderByKind, Query, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias,
+    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableWithJoins, Value as SQLValue,
+    ValueWithSpan, Visitor, VisitorMut,
 };
 
 use crate::context::{RelationName, match_qualifier, relation_name};
@@ -39,12 +39,11 @@ use crate::functions::PolarsSQLFunctions;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    BlockScope, NestedBinding, literal_count, literal_row_range, nested_binding, row_indexed_once,
-    strip_nested,
+    NestedScopes, literal_count, literal_row_range, row_indexed_once, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
-use crate::subquery_pull_up::{has_aggregate, select_values};
+use crate::subquery_pull_up::{has_aggregate, select_values, sql_function};
 use crate::table_functions::PolarsTableFunctions;
 use crate::{SQLContext, col, dyn_visit, unique_column_name};
 
@@ -85,13 +84,12 @@ impl Inner<'_> {
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
 /// `unnest` is kept. A nested query reads an outer column by a qualified name that reads
-/// nothing of the nested queries around it, `nested`.
+/// nothing of the nested queries around it.
 struct OuterColumns<'a, 'b> {
     ctx: &'a SQLContext,
     inner: &'a Inner<'b>,
     unnest: Option<&'a SQLExpr>,
-    query_depth: usize,
-    nested: Vec<BlockScope>,
+    nested: NestedScopes<'a>,
     found: Vec<SQLExpr>,
 }
 
@@ -99,25 +97,19 @@ impl Visitor for OuterColumns<'_, '_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.query_depth += 1;
-        if self.query_depth > 1 {
-            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
-        }
+        self.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        if self.query_depth > 1 {
-            self.nested.pop();
-        }
-        self.query_depth -= 1;
+        self.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-        if self.query_depth > 1 {
+        if self.nested.is_nested() {
             if let SQLExpr::CompoundIdentifier(parts) = expr {
-                if nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
+                if self.nested.is_outside(parts)
                     && !self.inner.binds(expr)
                     && !self.found.contains(expr)
                 {
@@ -168,28 +160,20 @@ impl Visitor for OuterColumns<'_, '_> {
 /// Replaces the outer columns of the derived table by the columns of the domain table, as
 /// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
-    ctx: &'a SQLContext,
     columns: &'a [(SQLExpr, SQLExpr)],
-    query_depth: usize,
-    nested: Vec<BlockScope>,
+    nested: NestedScopes<'a>,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.query_depth += 1;
-        if self.query_depth > 1 {
-            BlockScope::push(&mut self.nested, query, self.ctx.catalog_spellings());
-        }
+        self.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-        if self.query_depth > 1 {
-            self.nested.pop();
-        }
-        self.query_depth -= 1;
+        self.nested.leave();
         ControlFlow::Continue(())
     }
 
@@ -198,10 +182,8 @@ impl VisitorMut for ReadDomain<'_> {
             return ControlFlow::Continue(());
         };
         let outer = match expr {
-            _ if self.query_depth == 1 => true,
-            SQLExpr::CompoundIdentifier(parts) => {
-                nested_binding(self.ctx, &mut self.nested, parts) == NestedBinding::Outside
-            },
+            _ if !self.nested.is_nested() => true,
+            SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
             _ => false,
         };
         if outer {
@@ -373,27 +355,11 @@ impl SeriesCall<'_> {
     /// `UNNEST` call. Without a name, both are named after the function, as when the arguments
     /// are constant.
     fn derived_table(&self) -> Option<(TableFactor, SQLExpr)> {
-        let call = |name: &str, args: Vec<FunctionArg>| {
-            SQLExpr::Function(Function {
-                name: ObjectName::from(vec![Ident::new(name)]),
-                uses_odbc_syntax: false,
-                parameters: FunctionArguments::None,
-                args: FunctionArguments::List(FunctionArgumentList {
-                    duplicate_treatment: None,
-                    args,
-                    clauses: vec![],
-                }),
-                filter: None,
-                null_treatment: None,
-                over: None,
-                within_group: vec![],
-            })
-        };
-        let series = call(&self.function_name, self.args.to_vec());
-        let unnest = call(
+        let series = SQLExpr::Function(sql_function(&self.function_name, self.args.to_vec()));
+        let unnest = SQLExpr::Function(sql_function(
             "UNNEST",
             vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(series))],
-        );
+        ));
         // The item is renamed by the alias, so that its name doesn't hide an argument.
         let query = select_values([(unnest.clone(), "__POLARS_SERIES")]).ok()?;
         let (name, column) = match self.alias {
@@ -570,7 +536,6 @@ impl SQLContext {
             },
             _ => return None,
         };
-        // A CTE of the derived table may hide a relation whose columns would be read instead.
         let row_range = match &subquery.limit_clause {
             Some(LimitClause::LimitOffset {
                 limit: None,
@@ -581,6 +546,7 @@ impl SQLContext {
             },
             _ => literal_row_range(subquery)?,
         };
+        // A CTE of the derived table may hide a relation whose columns would be read instead.
         if alias.columns.iter().any(|c| c.data_type.is_some())
             || subquery.with.is_some()
             || !subquery.locks.is_empty()
@@ -730,8 +696,7 @@ impl SQLContext {
             ctx: self,
             inner: &inner,
             unnest,
-            query_depth: 0,
-            nested: Vec::new(),
+            nested: NestedScopes::new(self, 1),
             found: Vec::new(),
         };
         if dyn_visit::visit(subquery.as_ref(), &mut outer).is_break() {
@@ -839,10 +804,8 @@ impl SQLContext {
         let _ = dyn_visit::visit_mut(
             &mut query,
             &mut ReadDomain {
-                ctx: self,
                 columns: &columns,
-                query_depth: 0,
-                nested: Vec::new(),
+                nested: NestedScopes::new(self, 1),
             },
         );
         let domain = if empty_group {

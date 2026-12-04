@@ -67,9 +67,6 @@ pub(crate) struct SQLFunctionVisitor<'a> {
     pub(crate) reads_rows: bool,
     /// Whether the next value argument parsed is the string input of a string function.
     pub(crate) string_input: bool,
-    /// The `ORDER BY` inside the arguments of an aggregate that is not `ARRAY_AGG` or
-    /// `STRING_AGG` (see [`split_aggregate_order_by`]).
-    pub(crate) order_by: Vec<OrderByExpr>,
     /// The sort keys and options that the value arguments are sorted by.
     pub(crate) value_order: Option<(Vec<Expr>, SortMultipleOptions)>,
 }
@@ -1777,7 +1774,9 @@ impl PolarsSQLFunctions {
 }
 
 impl SQLFunctionVisitor<'_> {
-    pub(crate) fn visit_function(&mut self) -> PolarsResult<Expr> {
+    /// `order_by` is the `ORDER BY` inside the arguments of an aggregate that is not
+    /// `ARRAY_AGG` or `STRING_AGG` (see [`split_aggregate_order_by`]).
+    pub(crate) fn visit_function(&mut self, order_by: &[OrderByExpr]) -> PolarsResult<Expr> {
         use PolarsSQLFunctions::*;
         use polars_lazy::prelude::Literal;
 
@@ -1823,8 +1822,7 @@ impl SQLFunctionVisitor<'_> {
             self.filter = Some(pred);
         }
         self.reads_rows = function_name.is_builtin_aggregate();
-        let order_by = std::mem::take(&mut self.order_by);
-        if let Some(keys) = self.sort_keys(&order_by)? {
+        if let Some(keys) = self.sort_keys(order_by)? {
             self.check_sort_keys(&keys.0)?;
             if function_name.reads_values_in_order() {
                 self.value_order = Some(keys);
