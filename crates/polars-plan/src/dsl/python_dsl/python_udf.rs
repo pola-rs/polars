@@ -27,7 +27,6 @@ pub use polars_utils::python_function::{PYTHON_SERDE_MAGIC_BYTE_MARK, PYTHON3_VE
 pub struct PythonUdfExpression {
     python_function: Py<PyAny>,
     output_type: Option<DataTypeExpr>,
-    materialized_field: OnceLock<Field>,
     is_elementwise: bool,
     returns_scalar: bool,
 }
@@ -43,7 +42,6 @@ impl PythonUdfExpression {
         Self {
             python_function: lambda,
             output_type,
-            materialized_field: OnceLock::new(),
             is_elementwise,
             returns_scalar,
         }
@@ -60,7 +58,8 @@ impl PythonUdfExpression {
 
         // Load UDF metadata
         let mut reader = Cursor::new(buf);
-        let (output_type, materialized, is_elementwise, returns_scalar): (
+        // The second value is unused; it was the cached output field.
+        let (output_type, _, is_elementwise, returns_scalar): (
             Option<DataTypeExpr>,
             Option<Field>,
             bool,
@@ -70,12 +69,12 @@ impl PythonUdfExpression {
         let buf = &buf[reader.position() as usize..];
         let python_function = pl_serialize::python_object_deserialize(buf)?;
 
-        let mut udf = Self::new(python_function, output_type, is_elementwise, returns_scalar);
-        if let Some(materialized) = materialized {
-            udf.materialized_field = OnceLock::from(materialized);
-        }
-
-        Ok(Arc::new(udf))
+        Ok(Arc::new(Self::new(
+            python_function,
+            output_type,
+            is_elementwise,
+            returns_scalar,
+        )))
     }
 }
 
@@ -103,27 +102,26 @@ impl DataFrameUdf for polars_utils::python_function::PythonFunction {
     }
 }
 
-impl ColumnsUdf for PythonUdfExpression {
+/// A Python UDF with its output dtype resolved for one use.
+struct ResolvedPythonUdf {
+    udf: Arc<PythonUdfExpression>,
+    output_dtype: DataType,
+}
+
+impl ColumnsUdf for ResolvedPythonUdf {
     fn call_udf(&self, s: &mut [Column]) -> PolarsResult<Column> {
         let func = CALL_PYTHON_COLUMNS_UDF.get().unwrap();
-        let field = self
-            .materialized_field
-            .get()
-            .expect("should have been materialized at this point");
-        let mut out = func(
-            s,
-            self.materialized_field.get().map(|f| f.dtype.clone()),
-            &self.python_function,
-        )?;
+        let dtype = &self.output_dtype;
+        let mut out = func(s, Some(dtype.clone()), &self.udf.python_function)?;
 
-        let must_cast = out.dtype().matches_schema_type(field.dtype()).map_err(|_| {
+        let must_cast = out.dtype().matches_schema_type(dtype).map_err(|_| {
             polars_err!(
                 SchemaMismatch: "expected output type '{:?}', got '{:?}'; set `return_dtype` to the proper datatype",
-                field.dtype(), out.dtype(),
+                dtype, out.dtype(),
             )
         })?;
         if must_cast {
-            out = out.cast(field.dtype())?;
+            out = out.cast(dtype)?;
         }
 
         Ok(out)
@@ -131,17 +129,11 @@ impl ColumnsUdf for PythonUdfExpression {
 }
 
 impl AnonymousColumnsUdf for PythonUdfExpression {
-    fn as_column_udf(self: Arc<Self>) -> Arc<dyn ColumnsUdf> {
-        self as _
-    }
-    fn deep_clone(self: Arc<Self>) -> Arc<dyn AnonymousColumnsUdf> {
-        Arc::new(Self {
-            python_function: Python::attach(|py| self.python_function.clone_ref(py)),
-            output_type: self.output_type.clone(),
-            materialized_field: OnceLock::new(),
-            is_elementwise: self.is_elementwise,
-            returns_scalar: self.returns_scalar,
-        }) as _
+    fn as_column_udf(self: Arc<Self>, output_dtype: &DataType) -> Arc<dyn ColumnsUdf> {
+        Arc::new(ResolvedPythonUdf {
+            udf: self,
+            output_dtype: output_dtype.clone(),
+        })
     }
 
     #[cfg(feature = "serde")]
@@ -156,7 +148,7 @@ impl AnonymousColumnsUdf for PythonUdfExpression {
             &mut *buf,
             &(
                 self.output_type.clone(),
-                self.materialized_field.get().cloned(),
+                None::<Field>,
                 self.is_elementwise,
                 self.returns_scalar,
             ),
@@ -167,28 +159,19 @@ impl AnonymousColumnsUdf for PythonUdfExpression {
     }
 
     fn get_field(&self, input_schema: &Schema, fields: &[Field]) -> PolarsResult<Field> {
-        let field = match self.materialized_field.get() {
-            Some(f) => f.clone(),
+        let dtype = match self.output_type.as_ref() {
             None => {
-                let dtype = match self.output_type.as_ref() {
-                    None => {
-                        let func = CALL_PYTHON_COLUMNS_UDF.get().unwrap();
-                        let f = |s: &[Column]| func(s, None, &self.python_function);
-                        try_infer_udf_output_dtype(&f as _, fields)?
-                    },
-                    Some(output_type) => output_type
-                        .clone()
-                        .into_datatype_with_self(input_schema, fields[0].dtype())?,
-                };
-
-                // Take the name of first field, just like `map_field`.
-                let name = fields[0].name();
-                let f = Field::new(name.clone(), dtype);
-                self.materialized_field.get_or_init(|| f.clone());
-                f
+                let func = CALL_PYTHON_COLUMNS_UDF.get().unwrap();
+                let f = |s: &[Column]| func(s, None, &self.python_function);
+                try_infer_udf_output_dtype(&f as _, fields)?
             },
+            Some(output_type) => output_type
+                .clone()
+                .into_datatype_with_self(input_schema, fields[0].dtype())?,
         };
-        Ok(field)
+
+        // Take the name of first field, just like `map_field`.
+        Ok(Field::new(fields[0].name().clone(), dtype))
     }
 }
 

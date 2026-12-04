@@ -1555,7 +1555,7 @@ impl DataType {
     /// one, `Float32` to `Float64`, signed integers of at most 32 bits to `Float64`, and
     /// `Date` to a microsecond `Datetime` without time zone, and the decimal widenings
     /// of [`Self::is_lossless_decimal_widening`]. A struct widens when each field of the same
-    /// name and position does (or is unchanged).
+    /// name and position does (or is unchanged), a list when its element does.
     pub fn is_lossless_map_key_widening(&self, to: &DataType) -> bool {
         use DataType::*;
         fn bits(dtype: &DataType) -> Option<(u32, bool)> {
@@ -1586,6 +1586,8 @@ impl DataType {
                                 || l.dtype.is_lossless_map_key_widening(&r.dtype))
                     })
             },
+            // Lists of keys widen element by element.
+            (List(l), List(r)) => l == r || l.is_lossless_map_key_widening(r),
             (Float32, Float64) => true,
             (Int8 | Int16 | Int32, Float64) => true,
             #[cfg(feature = "dtype-datetime")]

@@ -1815,7 +1815,24 @@ pub async fn csv_file_info(
         },
     );
 
-    let (inferred_schema, estimated_n_rows) = merge_func(si_results.0, si_results.1)?;
+    let (mut inferred_schema, estimated_n_rows) = merge_func(si_results.0, si_results.1)?;
+
+    // An added column that no sampled file has is read as String; a Null the user gave stays.
+    if missing_columns_policy == MissingColumnsPolicy::Insert
+        && csv_options.dtype_overwrite.is_none()
+        && let Some(names) = &csv_options.column_names_overwrite
+    {
+        for name in names.iter() {
+            let given = csv_options
+                .schema_overwrite
+                .as_ref()
+                .is_some_and(|s| s.contains(name));
+            if !given && inferred_schema.get(name) == Some(&DataType::Null) {
+                inferred_schema.set_dtype(name, DataType::String);
+            }
+        }
+    }
+
     let inferred_schema_ref = Arc::new(inferred_schema);
 
     let (schema, reader_schema) = if let Some(rc) = row_index {
@@ -2069,7 +2086,7 @@ impl SourcesToFileInfo {
 
         let exact_row_count = unified_scan_args
             .row_count
-            .map(|(total, deleted)| total - deleted);
+            .map(|(total, deleted)| total.saturating_sub(deleted));
 
         let cloud_options = unified_scan_args.cloud_options.as_ref();
 
@@ -2374,6 +2391,8 @@ impl SourcesToFileInfo {
         >,
         verbose: bool,
     ) -> PolarsResult<(FileInfo, FileScanIR)> {
+        unified_scan_args.normalize_deletes(sources.len())?;
+
         // Only cache non-empty paths. Others are directly parsed.
         let paths = match sources {
             ScanSources::Paths(paths) if !paths.is_empty() => paths.clone(),

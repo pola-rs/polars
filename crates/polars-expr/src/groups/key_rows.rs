@@ -191,6 +191,30 @@ impl Grouper for KeyRowHashGrouper {
         }
     }
 
+    /// # Safety
+    /// All groupers must be a KeyRowHashGrouper for the key schema of `keys`.
+    unsafe fn mark_groups_partitioned_groupers(
+        &self,
+        groupers: &[Box<dyn Grouper>],
+        keys: &HashKeys,
+        partitioner: &HashPartitioner,
+        marks: &mut [MutableBitmap],
+    ) {
+        let HashKeys::KeyRows(keys) = keys else {
+            unreachable!()
+        };
+        assert!(marks.len() == groupers.len());
+        unsafe {
+            Self::probe_partitions(groupers, keys, partitioner, |_, found| {
+                if let Some((p, group_idx)) = found {
+                    marks
+                        .get_unchecked_mut(p)
+                        .set_unchecked(group_idx as usize, true);
+                }
+            });
+        }
+    }
+
     unsafe fn probe_subset(
         &self,
         keys: &HashKeys,

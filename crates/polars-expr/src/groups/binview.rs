@@ -370,6 +370,51 @@ impl Grouper for BinviewHashGrouper {
         }
     }
 
+    /// # Safety
+    /// All groupers must be a BinviewHashGrouper.
+    unsafe fn mark_groups_partitioned_groupers(
+        &self,
+        groupers: &[Box<dyn Grouper>],
+        hash_keys: &HashKeys,
+        partitioner: &HashPartitioner,
+        marks: &mut [MutableBitmap],
+    ) {
+        let HashKeys::Binview(hash_keys) = hash_keys else {
+            unreachable!()
+        };
+        assert!(partitioner.num_partitions() == groupers.len());
+        assert!(marks.len() == groupers.len());
+
+        unsafe {
+            let null_p = partitioner.null_partition();
+            let buffers = hash_keys.keys.data_buffers();
+            let views = hash_keys.keys.views().as_slice();
+            hash_keys.for_each_hash(|idx, opt_h| {
+                let (p, group_idx) = if let Some(h) = opt_h {
+                    let p = partitioner.hash_to_partition(h);
+                    let dyn_grouper: &dyn Grouper = &**groupers.get_unchecked(p);
+                    let grouper =
+                        &*(dyn_grouper as *const dyn Grouper as *const BinviewHashGrouper);
+                    let view = views.get_unchecked(idx as usize);
+                    (p, grouper.group_idx(h, view, buffers))
+                } else if hash_keys.null_is_valid {
+                    let dyn_grouper: &dyn Grouper = &**groupers.get_unchecked(null_p);
+                    let grouper =
+                        &*(dyn_grouper as *const dyn Grouper as *const BinviewHashGrouper);
+                    (null_p, grouper.null_group_idx())
+                } else {
+                    (null_p, None)
+                };
+
+                if let Some(group_idx) = group_idx {
+                    marks
+                        .get_unchecked_mut(p)
+                        .set_unchecked(group_idx as usize, true);
+                }
+            });
+        }
+    }
+
     unsafe fn probe_subset(
         &self,
         hash_keys: &HashKeys,
