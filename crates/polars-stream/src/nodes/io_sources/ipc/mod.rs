@@ -229,6 +229,7 @@ impl FileReader for IpcFileReader {
             disable_morsel_split,
             maintain_order,
             last_morsel_pipelines,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx,

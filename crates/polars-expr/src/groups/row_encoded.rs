@@ -233,6 +233,47 @@ impl Grouper for RowEncodedHashGrouper {
         }
     }
 
+    /// # Safety
+    /// All groupers must be a RowEncodedHashGrouper.
+    unsafe fn mark_groups_partitioned_groupers(
+        &self,
+        groupers: &[Box<dyn Grouper>],
+        keys: &HashKeys,
+        partitioner: &HashPartitioner,
+        marks: &mut [MutableBitmap],
+    ) {
+        let HashKeys::RowEncoded(keys) = keys else {
+            unreachable!()
+        };
+        assert!(partitioner.num_partitions() == groupers.len());
+        assert!(marks.len() == groupers.len());
+
+        unsafe {
+            let mut mark = |hash: u64, key: &[u8]| {
+                let p = partitioner.hash_to_partition(hash);
+                let dyn_grouper: &dyn Grouper = &**groupers.get_unchecked(p);
+                let grouper = &*(dyn_grouper as *const dyn Grouper as *const RowEncodedHashGrouper);
+                if let Some(group_idx) = grouper.group_idx(hash, key) {
+                    marks
+                        .get_unchecked_mut(p)
+                        .set_unchecked(group_idx as usize, true);
+                }
+            };
+
+            if keys.keys.has_nulls() {
+                for (idx, hash) in keys.hashes.values_iter().enumerate_idx() {
+                    if let Some(key) = keys.keys.get_unchecked(idx as usize) {
+                        mark(*hash, key);
+                    }
+                }
+            } else {
+                for (hash, key) in keys.hashes.values_iter().zip(keys.keys.values_iter()) {
+                    mark(*hash, key);
+                }
+            }
+        }
+    }
+
     unsafe fn probe_subset(
         &self,
         keys: &HashKeys,

@@ -1,3 +1,5 @@
+#[cfg(feature = "ffi_plugin")]
+use polars_plan::plans::plugin;
 use polars_plan::prelude::*;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -17,6 +19,7 @@ pub fn dtype_str_repr(dtype: Wrap<DataType>) -> PyResult<String> {
 #[pyfunction]
 pub fn register_plugin_function(
     plugin_path: &str,
+    plugin_module: Option<&str>,
     function_name: &str,
     args: Vec<PyExpr>,
     kwargs: Vec<u8>,
@@ -52,12 +55,20 @@ pub fn register_plugin_function(
         ..Default::default()
     };
 
+    let lib = match plugin_module {
+        Some(name) => {
+            plugin::register_plugin_module(name.into(), plugin_path.to_string());
+            plugin::PluginLib::Module(name.into())
+        },
+        None => plugin::PluginLib::Path(plugin_path.into()),
+    };
+
     Ok(Expr::Function {
         input: args.to_exprs(),
         function: FunctionExpr::FfiPlugin {
             flags: options,
             is_deterministic,
-            lib: plugin_path.into(),
+            lib,
             symbol: function_name.into(),
             kwargs: kwargs.into(),
         },

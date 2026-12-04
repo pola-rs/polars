@@ -677,7 +677,7 @@ def test_iceberg_plugin_partition_scoped_position_deletes(
     remove_data_file: bool,
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
-    # Delete files referencing several data files are read by PyIceberg (the plugin
+    # Delete files referencing several data files are planned by PyIceberg (the plugin
     # raises `NotImplementedError`, the PyIceberg planner falls back).
     if planner is None:
         plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
@@ -705,7 +705,9 @@ def test_iceberg_plugin_partition_scoped_position_deletes(
         assert expected.height == 2 * TEST_DF.height - 3
 
     for fast_deletion_count in [False, True]:
-        lf = pl.scan_iceberg(tbl, fast_deletion_count=fast_deletion_count)
+        lf = pl.scan_iceberg(
+            tbl, reader_override="native", fast_deletion_count=fast_deletion_count
+        )
         assert_frame_equal(lf.collect(), expected, check_row_order=False)
         assert lf.select(pl.len()).collect().item() == expected.height
 
