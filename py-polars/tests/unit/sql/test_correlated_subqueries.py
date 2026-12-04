@@ -3323,6 +3323,46 @@ def test_lateral_nested_names() -> None:
         ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(-1, 1)]
+    # ORDER BY reads a struct column by its SELECT alias, and a path field of any name.
+    query = """
+    SELECT l.v FROM (VALUES ({'price': 5}, 1)) AS o(stats, k), LATERAL (
+        SELECT d.v FROM (
+            SELECT i.details AS stats, i.v
+            FROM (VALUES ({'price': 9}, 1), ({'price': 3}, 2)) AS i(details, v)
+            ORDER BY stats.price, i.v LIMIT 1
+        ) AS d WHERE o.k > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    query = """
+    SELECT l.v FROM (VALUES (5)) AS o("unit-price"), LATERAL (
+        SELECT d.v FROM (
+            SELECT s #> '{product,unit-price}', v FROM (VALUES
+                ({'product': {'unit-price': 9}}, 1), ({'product': {'unit-price': 3}}, 2)
+            ) AS i(s, v)
+            ORDER BY "unit-price", v LIMIT 1
+        ) AS d WHERE o."unit-price" > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    # A function may be named after any of its arguments.
+    query = """
+    SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
+        SELECT IF(active, o.price, 0), v FROM (VALUES (true, 1), (false, 2)) AS i(active, v)
+        ORDER BY price, v LIMIT 1
+    ) AS l
+    """
+    with pytest.raises(pl.exceptions.SQLInterfaceError):
+        pl.SQLContext().execute(query, eager=True)
+    # A CASE is named after its results, not its conditions.
+    query = """
+    SELECT l.* FROM (VALUES (7)) AS o(threshold), LATERAL (
+        SELECT i.k, MAX(CASE WHEN i.amount >= threshold THEN i.amount END)
+        FROM (VALUES (1, 9), (2, 3)) AS i(k, amount)
+        GROUP BY i.k HAVING SUM(i.amount) > threshold
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1, 9)]
     # An expression is named after the first column it reads.
     query = """
     SELECT l.* FROM (VALUES (1)) AS o(target), LATERAL (

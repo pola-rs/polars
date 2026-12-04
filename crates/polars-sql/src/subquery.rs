@@ -20,9 +20,10 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
-    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, LimitClause, NamedWindowDefinition,
+    NamedWindowExpr, OrderBy, OrderByKind, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
     UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
@@ -3922,44 +3923,64 @@ pub(crate) fn may_name(names: &[PlSmallStr], name: &str) -> bool {
 }
 
 /// The names the planner may give the columns of a SELECT item, other than the columns a
-/// wildcard selects. An unnamed expression is named after the first column it reads, a
-/// result of a CASE, a field or function it reads, `literal` or `len`.
+/// wildcard selects. An unnamed expression is named after the first column it reads, or
+/// that an argument of a function or a result of a CASE reads, a field or function it
+/// reads, `literal` or `len`.
 pub(crate) fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
-    fn column_name(expr: &SQLExpr) -> Option<PlSmallStr> {
-        match expr {
-            SQLExpr::Identifier(ident) => Some(ident.value.as_str().into()),
-            SQLExpr::CompoundIdentifier(parts) => Some(parts.last()?.value.as_str().into()),
-            _ => None,
-        }
+    fn first_column(expr: &SQLExpr) -> Option<PlSmallStr> {
+        let mut name = None;
+        let _ = dyn_visit::visit_expressions(expr, |e| match e {
+            SQLExpr::Identifier(ident) => {
+                name = Some(ident.value.as_str().into());
+                ControlFlow::Break(())
+            },
+            SQLExpr::CompoundIdentifier(parts) => {
+                name = parts.last().map(|part| part.value.as_str().into());
+                ControlFlow::Break(())
+            },
+            _ => ControlFlow::Continue(()),
+        });
+        name
     }
 
     match item {
         _ if let Some(name) = item_name(item) => vec![name.value.as_str().into()],
         SelectItem::UnnamedExpr(expr) => {
             let mut names = vec![PlSmallStr::from_static("literal"), "len".into()];
-            let mut read_column = false;
+            names.extend(first_column(expr));
             let _ = dyn_visit::visit_expressions(expr, |e| {
                 match e {
-                    _ if let Some(name) = column_name(e) => {
-                        if !read_column {
-                            names.push(name);
-                            read_column = true;
+                    SQLExpr::Case {
+                        conditions,
+                        else_result,
+                        ..
+                    } => names.extend(
+                        conditions
+                            .iter()
+                            .map(|when| &when.result)
+                            .chain(else_result.as_deref())
+                            .filter_map(first_column),
+                    ),
+                    SQLExpr::Function(function) => {
+                        names.extend(
+                            function
+                                .name
+                                .0
+                                .last()
+                                .and_then(|part| part.as_ident())
+                                .map(|ident| ident.value.to_lowercase().into()),
+                        );
+                        if let FunctionArguments::List(list) = &function.args {
+                            names.extend(list.args.iter().filter_map(|arg| match arg {
+                                FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))
+                                | FunctionArg::Named {
+                                    arg: FunctionArgExpr::Expr(arg),
+                                    ..
+                                } => first_column(arg),
+                                _ => None,
+                            }));
                         }
                     },
-                    SQLExpr::Case { .. } => {
-                        let _ = dyn_visit::visit_expressions(e, |e| {
-                            names.extend(column_name(e));
-                            ControlFlow::<()>::Continue(())
-                        });
-                    },
-                    SQLExpr::Function(function) => names.extend(
-                        function
-                            .name
-                            .0
-                            .last()
-                            .and_then(|part| part.as_ident())
-                            .map(|ident| ident.value.to_lowercase().into()),
-                    ),
                     // A field read by name or path, as `s -> 'name'` or `s #> '{a,name}'`.
                     SQLExpr::Value(ValueWithSpan {
                         value: SQLValue::SingleQuotedString(field),
@@ -3968,9 +3989,10 @@ pub(crate) fn possible_names(item: &SelectItem) -> Vec<PlSmallStr> {
                         names.push(field.as_str().into());
                         names.extend(
                             field
-                                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                .split(['{', '}', ',', '[', ']', '.', '$'])
+                                .map(str::trim)
                                 .filter(|part| !part.is_empty())
-                                .map(PlSmallStr::from),
+                                .map(|part| part.trim_matches('"').into()),
                         );
                     },
                     _ => {},
@@ -4058,6 +4080,7 @@ impl<'a> NestedScopes<'a> {
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
         self.scopes.iter_mut().rev().all(|scope| {
             match_qualifier(parts, scope.names.iter()).is_none()
+                && !scope.aliases.contains(parts[0].value.as_str())
                 && !scope.may_have_struct_column(self.ctx, &parts[0].value)
         })
     }
