@@ -3728,6 +3728,94 @@ def test_int96_timestamps_respect_scan_schema_time_unit_29184() -> None:
     assert_frame_equal(pl.scan_parquet(f, schema=df.collect_schema()).collect(), df)
 
 
+def _int96_map_file(
+    tmp_path: Path, keys: list[datetime | int], values: list[int]
+) -> Path:
+    # `keys` are datetimes or integer nanoseconds after the epoch.
+    tbl = pa.table(
+        {
+            "m": pa.array(
+                [list(zip(keys, values, strict=True))],
+                pa.map_(pa.timestamp("ns"), pa.int64()),
+            )
+        }
+    )
+    path = tmp_path / "int96_map.parquet"
+    pq.write_table(tbl, path, use_deprecated_int96_timestamps=True, store_schema=False)
+    return path
+
+
+def _scan_int96_map(path: Path, unit: TimeUnit) -> list[dict[datetime, int]]:
+    schema = {"m": pl.Map(pl.Datetime(unit), pl.Int64)}
+    return (
+        pl.scan_parquet(path, schema=schema).collect(engine="streaming")["m"].to_list()
+    )
+
+
+@pytest.mark.parametrize("keys", [[1, 2], [1_000, 1_500]])
+def test_int96_map_key_losing_precision_in_requested_unit_errors(
+    tmp_path: Path, keys: list[int]
+) -> None:
+    path = _int96_map_file(tmp_path, keys, [10, 20])  # type: ignore[arg-type]
+    with pytest.raises(pl.exceptions.ComputeError, match="map key.*precision"):
+        _scan_int96_map(path, "us")
+
+
+def test_int96_map_key_exact_in_requested_unit(tmp_path: Path) -> None:
+    path = _int96_map_file(tmp_path, [1_000, 2_000], [10, 20])  # type: ignore[arg-type]
+    assert _scan_int96_map(path, "us") == [
+        {datetime(1970, 1, 1, 0, 0, 0, 1): 10, datetime(1970, 1, 1, 0, 0, 0, 2): 20}
+    ]
+    assert _scan_int96_map(path, "ns") == [
+        {datetime(1970, 1, 1, 0, 0, 0, 1): 10, datetime(1970, 1, 1, 0, 0, 0, 2): 20}
+    ]
+
+
+def test_int96_map_key_duplicate_in_file_keeps_last_and_ns_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    t = datetime(2020, 1, 1, 12)
+    path = _int96_map_file(tmp_path, [t, t], [10, 20])
+    assert _scan_int96_map(path, "us") == [{t: 20}]
+    # Sub-microsecond keys are fine when the requested unit is nanoseconds.
+    path = _int96_map_file(tmp_path, [1, 2], [10, 20])  # type: ignore[arg-type]
+    schema = {"m": pl.Map(pl.Datetime("ns"), pl.Int64)}
+    df = pl.scan_parquet(path, schema=schema).collect(engine="streaming")
+    # (Python datetimes are in microseconds, so count the keys in Polars.)
+    assert df.select(pl.col("m").map.keys().list.len()).to_series().to_list() == [2]
+
+
+def test_int96_map_key_beyond_2262_in_requested_unit(tmp_path: Path) -> None:
+    # In nanoseconds this saturates, so the key is decoded in the requested unit.
+    f = io.BytesIO()
+    tbl = pa.table(
+        {
+            "m": pa.array(
+                [[(datetime(3000, 1, 1), 1), (datetime(3000, 1, 2), 2)]],
+                pa.map_(pa.timestamp("us"), pa.int64()),
+            )
+        }
+    )
+    pq.write_table(tbl, f, use_deprecated_int96_timestamps=True, store_schema=False)
+    f.seek(0)
+    schema = {"m": pl.Map(pl.Datetime("us"), pl.Int64)}
+    out = pl.scan_parquet(f, schema=schema).collect(engine="streaming")["m"].to_list()
+    assert out == [{datetime(3000, 1, 1): 1, datetime(3000, 1, 2): 2}]
+
+
+def test_int96_map_value_with_sub_unit_precision_still_truncates(
+    tmp_path: Path,
+) -> None:
+    tbl = pa.table(
+        {"m": pa.array([[(1, 1_999)]], pa.map_(pa.int64(), pa.timestamp("ns")))}
+    )
+    path = tmp_path / "v.parquet"
+    pq.write_table(tbl, path, use_deprecated_int96_timestamps=True, store_schema=False)
+    schema = {"m": pl.Map(pl.Int64, pl.Datetime("us"))}
+    out = pl.scan_parquet(path, schema=schema).collect(engine="streaming")["m"]
+    assert out.to_list() == [{1: datetime(1970, 1, 1, 0, 0, 0, 1)}]
+
+
 @pytest.mark.parametrize(("unit", "microsecond"), [("ms", 456_000), ("us", 456_789)])
 def test_parquet_time_units_from_parquet_type_17440_21392(
     unit: TimeUnit, microsecond: int

@@ -1084,6 +1084,65 @@ mod tests {
 
     #[cfg(feature = "dtype-map")]
     #[test]
+    fn int96_map_key_is_flagged_exact_in_every_map_path() {
+        let us = DataType::Datetime(PlTimeUnit::Microseconds, None);
+        let flags = |message: &str, mapping: Option<ColumnMapping>, schema: Schema| {
+            let config = ParquetOptions {
+                schema: Some(Arc::new(schema)),
+                ..Default::default()
+            };
+            let options = schema_inference_options(&config, mapping.as_ref());
+            let parquet_schema = SchemaDescriptor::try_from_message(message).unwrap();
+            let fields =
+                parquet_to_arrow_schema_with_options(parquet_schema.fields(), &options, None)
+                    .unwrap();
+            let ArrowDataType::Map(entries, _) = fields.iter_values().next().unwrap().dtype()
+            else {
+                panic!()
+            };
+            let ArrowDataType::Struct(kv) = entries.dtype() else {
+                panic!()
+            };
+            [0, 1].map(|i| {
+                kv[i]
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key("_PL_MAP_KEY_EXACT"))
+            })
+        };
+        let map_dtype = DataType::Map(Box::new(us.clone()), Box::new(us.clone()));
+        let schema = Schema::from_iter([("m".into(), map_dtype)]);
+        // The key only, not the value; the standard and the legacy map layouts.
+        for annotation in ["MAP", "MAP_KEY_VALUE"] {
+            let message = format!(
+                "message m {{ OPTIONAL GROUP m ({annotation}) {{ REPEATED GROUP key_value {{
+                REQUIRED INT96 keys; OPTIONAL INT96 values; }} }} }}"
+            );
+            assert_eq!(flags(&message, None, schema.clone()), [true, false]);
+        }
+        // A mapped table: the key is found by its field ID.
+        let mut map = IcebergColumn {
+            type_: IcebergColumnType::Map(
+                Box::new(primitive("key", 2, us.clone())),
+                Box::new(primitive("value", 3, us)),
+            ),
+            ..primitive("m", 1, DataType::Null)
+        };
+        map.mapped_names = vec!["other".into()];
+        let mapping = ColumnMapping::Iceberg {
+            schema: Arc::new(IcebergSchema::from_iter([(1, map)])),
+            has_name_mapping: false,
+        };
+        let message = "message m { OPTIONAL GROUP other (MAP) = 1 { REPEATED GROUP key_value {
+            REQUIRED INT96 k = 2; OPTIONAL INT96 v = 3; } } }";
+        assert_eq!(
+            flags(message, Some(mapping), Schema::default()),
+            [true, false]
+        );
+    }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
     fn map_children_take_their_options_by_position_not_by_name() {
         let us = DataType::Datetime(PlTimeUnit::Microseconds, None);
         let unit_of = |key: DataType, value: DataType, message: &str, child: usize| {

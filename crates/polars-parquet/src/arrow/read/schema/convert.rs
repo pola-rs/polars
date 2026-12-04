@@ -602,6 +602,25 @@ fn to_map(
                 Some(entered) => to_field_entered(f, entered, arrow_hint)?,
                 None => to_field(f, options, arrow_hint)?,
             };
+            // The requested key unit drives INT96 inference; the decoder rejects a key that
+            // loses precision in it.
+            let field = field.map(|mut field| {
+                if i == 0
+                    && options.map_key.is_some()
+                    && matches!(field.dtype, ArrowDataType::Timestamp(..))
+                {
+                    let mut metadata = field
+                        .metadata
+                        .take()
+                        .map_or_else(Metadata::default, |m| (*m).clone());
+                    metadata.insert(
+                        PlSmallStr::from_static(super::MAP_KEY_EXACT),
+                        PlSmallStr::EMPTY,
+                    );
+                    field.metadata = Some(Arc::new(metadata));
+                }
+                field
+            });
             Ok(field.map(|field| match arrow_hint {
                 Some(arrow_hint) => Field {
                     name: arrow_hint.name.clone(),

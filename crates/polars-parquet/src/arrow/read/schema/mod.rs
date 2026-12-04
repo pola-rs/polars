@@ -18,6 +18,10 @@ use crate::arrow::geo::apply_geo_metadata;
 pub use crate::parquet::metadata::{FileMetadata, KeyValue, SchemaDescriptor};
 pub use crate::parquet::schema::types::ParquetType;
 
+/// Field metadata marking the key of a map whose scan schema was given: an INT96 key decoded to a
+/// unit coarser than nanoseconds must not silently drop precision (distinct keys would collapse).
+pub(crate) const MAP_KEY_EXACT: &str = "_PL_MAP_KEY_EXACT";
+
 /// Options when inferring schemas from Parquet.
 ///
 /// The structure mirrors the schema's nesting: `nested` holds the options for named child
