@@ -1040,7 +1040,8 @@ def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
             assert not _pyarrow_pushed(df, pred, capfd), pred
 
     # `is_between` with non-NaN bounds is false for NaN in every closed mode.
-    for closed in ["both", "left", "right", "none"]:
+    closed_modes: list[ClosedInterval] = ["both", "left", "right", "none"]
+    for closed in closed_modes:
         for lo, hi in [(0.0, 1.0), (-inf, inf), (1.0, inf)]:
             pred = f.is_between(lo, hi, closed=closed)
             _pyarrow_scan_matches_eager(df, pred)
