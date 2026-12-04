@@ -1066,6 +1066,30 @@ def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
         _pyarrow_scan_matches_eager(df, pred)
 
 
+def test_pyarrow_dataset_float_range_with_null_bound() -> None:
+    nan = float("nan")
+    df = pl.DataFrame({"f": [nan, -1.0, 0.0, 1.0, None]})
+    f = pl.col("f")
+    null = pl.lit(None, dtype=pl.Float64)
+    # For NaN Polars gives `true & null`, which is null; PyArrow gives false.
+    for r in [
+        f.is_between(0.0, null),
+        f.is_between(null, 1.0),
+        f.is_between(null, null),
+        f.is_between(0.0, null, closed="none"),
+        f < null,
+        f == null,
+        null > f,
+    ]:
+        for pred in [r, r.is_null(), r == False, ~r]:  # noqa: E712
+            _pyarrow_scan_matches_eager(df, pred)
+
+    # The same consumers over finite bounds.
+    r = f.is_between(0.0, 1.0)
+    for pred in [r.is_null(), r == False, ~r]:  # noqa: E712
+        _pyarrow_scan_matches_eager(df, pred)
+
+
 def test_pyarrow_dataset_is_in_nan_list() -> None:
     # PyArrow's `isin` matches only NaNs of the same bit pattern.
     stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
