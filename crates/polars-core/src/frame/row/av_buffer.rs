@@ -353,12 +353,15 @@ pub struct AnyValueBufferBatched<'a> {
     values: AnyValueBuffer<'a>,
     converted: Option<SeriesBuilder>,
     fast_explode: bool,
+    strict: bool,
 }
 
 impl<'a> AnyValueBufferBatched<'a> {
     const BATCH_SIZE: usize = 1024;
 
-    pub fn new(dtype: &DataType, capacity: usize) -> Self {
+    /// If `strict`, a nested value that does not fit `dtype` raises instead of becoming null.
+    pub fn new(dtype: &DataType, capacity: usize, strict: bool) -> Self {
+        let strict = strict && dtype.is_nested();
         if dtype.is_nested() && Self::can_batch(dtype) {
             let mut converted = SeriesBuilder::new(dtype.clone());
             converted.reserve(capacity);
@@ -366,12 +369,14 @@ impl<'a> AnyValueBufferBatched<'a> {
                 values: AnyValueBuffer::new(dtype, capacity.min(Self::BATCH_SIZE)),
                 converted: Some(converted),
                 fast_explode: dtype.is_list(),
+                strict,
             }
         } else {
             Self {
                 values: AnyValueBuffer::new(dtype, capacity),
                 converted: None,
                 fast_explode: false,
+                strict,
             }
         }
     }
@@ -403,6 +408,22 @@ impl<'a> AnyValueBufferBatched<'a> {
         self.values.add_fallible(val)
     }
 
+    /// Converts the buffered values, leaving room for `capacity` new ones.
+    fn take(
+        values: &mut AnyValueBuffer<'a>,
+        strict: bool,
+        capacity: usize,
+    ) -> PolarsResult<Series> {
+        match values {
+            AnyValueBuffer::All(dtype, vals) if strict => {
+                let out = Series::from_any_values_and_dtype_checked(vals, dtype)?;
+                *vals = Vec::with_capacity(capacity);
+                Ok(out)
+            },
+            values => values.reset(capacity, false),
+        }
+    }
+
     /// Whether a full batch of nested values is ready to [`flush`](Self::flush).
     #[inline]
     pub fn needs_flush(&self) -> bool {
@@ -414,7 +435,7 @@ impl<'a> AnyValueBufferBatched<'a> {
     /// Frees the memory used by the buffered values.
     pub fn flush(&mut self) -> PolarsResult<()> {
         if let Some(converted) = &mut self.converted {
-            let batch = self.values.reset(Self::BATCH_SIZE, false)?;
+            let batch = Self::take(&mut self.values, self.strict, Self::BATCH_SIZE)?;
             self.fast_explode &= batch.is_empty() || batch.get_flags().can_fast_explode_list();
             converted.extend(&batch, ShareStrategy::Never);
         }
@@ -423,7 +444,7 @@ impl<'a> AnyValueBufferBatched<'a> {
 
     pub fn into_series(mut self) -> PolarsResult<Series> {
         if self.converted.as_ref().is_none_or(SeriesBuilder::is_empty) {
-            return self.values.into_series();
+            return Self::take(&mut self.values, self.strict, 0);
         }
         self.flush()?;
         let mut series = self.converted.unwrap().freeze(PlSmallStr::EMPTY);

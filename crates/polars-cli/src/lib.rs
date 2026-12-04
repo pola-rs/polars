@@ -41,6 +41,8 @@ pub mod exit_code {
     /// A statement panicked, which is a bug.
     pub const INTERNAL_ERROR: u8 = 101;
     pub const INTERRUPTED: u8 = 130;
+    /// The reader closed the output, as `head` does: 128 + SIGPIPE.
+    pub const OUTPUT_CLOSED: u8 = 141;
 }
 
 /// Runs the statements of `script` in order, in one session, and reports the outcome to
@@ -163,7 +165,9 @@ where
         let (event, code) = match outcome {
             Ok(Ok(())) => continue,
             // A reader that closed the output, as `head` does, is not worth a message.
-            Ok(Err(Stop::Error(_))) if printer.output_is_closed() => return exit_code::FAILURE,
+            Ok(Err(Stop::Error(_))) if printer.output_is_closed() => {
+                return exit_code::OUTPUT_CLOSED;
+            },
             Ok(Err(Stop::Error(error))) => (
                 Event::Error(ErrorRecord::from_polars(&error, number, &statement, script)),
                 exit_code::FAILURE,
