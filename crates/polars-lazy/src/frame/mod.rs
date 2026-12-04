@@ -645,12 +645,12 @@ impl LazyFrame {
 
     /// Like [`collect_with_engine`](Self::collect_with_engine), but calls `before_run` on this
     /// thread once the query is resolved and optimized, and before anything executes: an error
-    /// stops the query with no effect. (Not called with `POLARS_AUTO_STREAMING=1`, which
-    /// plans on its own.)
+    /// stops the query with no effect. With `POLARS_AUTO_STREAMING=1` it is called after each
+    /// planning, so again when the query falls back to the normal engine.
     pub fn collect_with_engine_checked(
         self,
         engine: Engine,
-        before_run: impl FnOnce() -> PolarsResult<()>,
+        mut before_run: impl FnMut() -> PolarsResult<()>,
     ) -> PolarsResult<QueryResult> {
         let engine = self.resolve_engine(engine);
 
@@ -658,7 +658,10 @@ impl LazyFrame {
             && std::env::var("POLARS_AUTO_STREAMING").as_deref() == Ok("1")
         {
             feature_gated!("streaming", {
-                if let Some(r) = self.clone()._collect_with_streaming_suppress_todo_panic() {
+                if let Some(r) = self
+                    .clone()
+                    ._collect_with_streaming_suppress_todo_panic(&mut before_run)
+                {
                     return r;
                 }
             })
@@ -746,7 +749,7 @@ impl LazyFrame {
         plans: Vec<DslPlan>,
         engine: Engine,
         opt_state: OptFlags,
-        before_run: impl FnOnce() -> PolarsResult<()>,
+        before_run: impl FnMut() -> PolarsResult<()>,
     ) -> PolarsResult<Vec<DataFrame>> {
         if plans.is_empty() {
             return Ok(Vec::new());
@@ -874,6 +877,7 @@ impl LazyFrame {
     #[cfg(feature = "streaming")]
     fn _collect_with_streaming_suppress_todo_panic(
         mut self,
+        before_run: &mut dyn FnMut() -> PolarsResult<()>,
     ) -> Option<PolarsResult<polars_core::query_result::QueryResult>> {
         self.opt_state |= OptFlags::STREAMING;
         let mut ir_plan = match self.to_alp_optimized() {
@@ -882,6 +886,10 @@ impl LazyFrame {
         };
 
         ir_plan.ensure_root_node_is_sink();
+
+        if let Err(e) = before_run() {
+            return Some(Err(e));
+        }
 
         let f = || {
             polars_stream::run_query(

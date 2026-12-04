@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextvars
 import threading
 import time
+import weakref
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
@@ -18,7 +19,6 @@ if TYPE_CHECKING:
     from asyncio.futures import Future
     from collections.abc import Callable, Generator
 
-    from polars import DataFrame
     from polars._plr import PyDataFrame
 
 
@@ -26,6 +26,12 @@ T = TypeVar("T")
 
 # How long a gevent query waits for the hub to issue its warnings before giving up.
 _GEVENT_HANDOFF_TIMEOUT = 60.0
+
+
+def _gone() -> RuntimeError:
+    return RuntimeError(
+        "the caller stopped waiting before the query's warnings were issued"
+    )
 
 
 def _hand_off_warnings(
@@ -44,6 +50,8 @@ def _hand_off_warnings(
     raises when the caller gave up (`abandoned`) or `timeout` passed, before `issue`
     started: the query must not run for a caller who is gone.
     """
+    if abandoned():
+        raise _gone()
     if not queue:
         return
     lock = threading.Lock()
@@ -51,9 +59,7 @@ def _hand_off_warnings(
     state = {"started": False, "gave_up": False}
     errors: list[BaseException] = []
 
-    gone = RuntimeError(
-        "the caller stopped waiting before the query's warnings were issued"
-    )
+    gone = _gone()
 
     def issue() -> None:
         with lock:
@@ -71,8 +77,6 @@ def _hand_off_warnings(
         finally:
             finished.set()
 
-    if abandoned():
-        raise gone
     post(issue)
     deadline = None if timeout is None else time.monotonic() + timeout
     while not finished.wait(0.05):
@@ -135,20 +139,34 @@ class _GeventDataFrameResult(Generic[T]):
     def _post_callback(self) -> None:
         # In the hub: issue in the caller's context.
         while self._posted:
-            self._context.run(self._posted.pop())
+            try:
+                issue = self._posted.pop()
+            except IndexError:  # drained by the other of the hub and a polling caller
+                return
+            self._context.run(issue)
 
     def get(
         self,
         block: bool = True,  # noqa: FBT001
         timeout: float | int | None = None,
     ) -> T:
-        with flush_deferred_warnings_on_exit(self.warnings):
-            return self.result.get(block=block, timeout=timeout)
+        try:
+            out = self.result.get(block=block, timeout=timeout)
+        except BaseException:
+            # Not finished (a timeout): the queue still belongs to the worker's
+            # hand-off, which issues it before the query executes.
+            if self._result.ready():
+                flush_deferred_warnings(failed=True, queue=self.warnings)
+            raise
+        flush_deferred_warnings(queue=self.warnings)
+        return out  # type: ignore[no-any-return]
 
     @property
     def result(self) -> Any:
         # required if we did not make any switches and just want results later
-        # with block=False and possibly without timeout
+        # with block=False and possibly without timeout. Such a caller never lets the
+        # hub run, so issue the warnings the worker waits for here.
+        self._post_callback()
         if self._value is not None and not self._result.ready():
             self._watcher_callback()
         return self._result
@@ -174,8 +192,64 @@ class _GeventDataFrameResult(Generic[T]):
         self._watcher.send()
 
 
+class _AioHandle:
+    """
+    What the worker of an asynchronous query holds: the future only weakly.
+
+    A caller that dropped its result (on a loop nobody runs or closes) leaves the worker
+    nothing to wait for: it stops before executing.
+    """
+
+    __slots__ = ("_context", "_future", "_loop", "_warnings")
+
+    def __init__(
+        self, loop: Any, future: Future[Any], warnings: list[tuple[str, type[Warning]]]
+    ) -> None:
+        self._loop = loop
+        self._future = weakref.ref(future)
+        self._warnings = warnings
+        # The caller's context: the loop issues the warnings in it.
+        self._context = contextvars.copy_context()
+
+    def _abandoned(self) -> bool:
+        future = self._future()
+        return future is None or future.done() or self._loop.is_closed()
+
+    def _before_execute(self) -> None:
+        # On the worker, once planned: see `_hand_off_warnings`.
+        _hand_off_warnings(self._warnings, self._post_warnings, self._abandoned)
+
+    def _post_warnings(self, issue: Callable[[], None]) -> None:
+        try:
+            self._loop.call_soon_threadsafe(issue, context=self._context)
+        except RuntimeError:  # the loop is closed
+            msg = "the event loop closed before the query's warnings were issued"
+            raise RuntimeError(msg) from None
+
+    def _resolve(self, value: Any) -> None:
+        # A cancelled or dropped caller leaves nothing to resolve.
+        future = self._future()
+        if future is not None and not future.done():
+            if isinstance(value, Exception):
+                future.set_exception(value)
+            else:
+                future.set_result(value)
+
+    def _post_result(self, value: Any) -> None:
+        if self._future() is not None:
+            self._loop.call_soon_threadsafe(self._resolve, value)
+
+    def _callback(self, obj: PyDataFrame | Exception) -> None:
+        self._post_result(obj if isinstance(obj, Exception) else wrap_df(obj))
+
+    def _callback_all(self, obj: list[PyDataFrame] | Exception) -> None:
+        self._post_result(
+            obj if isinstance(obj, Exception) else [wrap_df(pydf) for pydf in obj]
+        )
+
+
 class _AioDataFrameResult(Awaitable[T], Generic[T]):
-    __slots__ = ("_context", "loop", "result", "warnings")
+    __slots__ = ("_handle", "loop", "result", "warnings")
 
     def __init__(self) -> None:
         from asyncio import get_event_loop
@@ -183,49 +257,21 @@ class _AioDataFrameResult(Awaitable[T], Generic[T]):
         self.warnings = new_warning_queue()
         self.loop = get_event_loop()
         self.result: Future[T] = self.loop.create_future()
-        # The caller's context: the loop issues the warnings in it (`_before_execute`).
-        self._context = contextvars.copy_context()
+        self._handle = _AioHandle(self.loop, self.result, self.warnings)
 
-    def _before_execute(self) -> None:
-        # On the worker, once planned: see `_hand_off_warnings`.
-        _hand_off_warnings(
-            self.warnings,
-            self._post_warnings,
-            lambda: self.result.done() or self.loop.is_closed(),
-        )
+    # The worker's callbacks belong to the handle, which does not keep `self` alive.
+    @property
+    def _callback(self) -> Callable[[Any], None]:
+        return self._handle._callback
 
-    def _post_warnings(self, issue: Callable[[], None]) -> None:
-        try:
-            self.loop.call_soon_threadsafe(issue, context=self._context)
-        except RuntimeError:  # the loop is closed
-            msg = "the event loop closed before the query's warnings were issued"
-            raise RuntimeError(msg) from None
+    @property
+    def _callback_all(self) -> Callable[[Any], None]:
+        return self._handle._callback_all
 
-    def _set(self, setter: Callable[[Any], None], value: Any) -> None:
-        # A cancelled caller leaves nothing to resolve.
-        if not self.result.done():
-            setter(value)
+    @property
+    def _before_execute(self) -> Callable[[], None]:
+        return self._handle._before_execute
 
     def __await__(self) -> Generator[Any, None, T]:
         with flush_deferred_warnings_on_exit(self.warnings):
             return (yield from self.result.__await__())
-
-    def _callback(
-        self: _AioDataFrameResult[DataFrame], obj: PyDataFrame | Exception
-    ) -> None:
-        if isinstance(obj, Exception):
-            self.loop.call_soon_threadsafe(self._set, self.result.set_exception, obj)
-        else:
-            self.loop.call_soon_threadsafe(
-                self._set, self.result.set_result, wrap_df(obj)
-            )
-
-    def _callback_all(
-        self: _AioDataFrameResult[list[DataFrame]], obj: list[PyDataFrame] | Exception
-    ) -> None:
-        if isinstance(obj, Exception):
-            self.loop.call_soon_threadsafe(self._set, self.result.set_exception, obj)
-        else:
-            self.loop.call_soon_threadsafe(
-                self._set, self.result.set_result, [wrap_df(pydf) for pydf in obj]
-            )

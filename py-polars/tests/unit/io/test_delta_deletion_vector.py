@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import json
 import struct
 import sys
+import threading
+import time
 import uuid
 import warnings
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import quote
@@ -1273,13 +1277,13 @@ def test_async_hands_off_to_the_loop_only_for_a_queued_warning(
     from polars._utils import async_
 
     posted: list[int] = []
-    original = async_._AioDataFrameResult._post_warnings
+    original = async_._AioHandle._post_warnings
 
     def spy(self: object, issue: Callable[[], None]) -> None:
         posted.append(1)
         original(self, issue)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(async_._AioDataFrameResult, "_post_warnings", spy)
+    monkeypatch.setattr(async_._AioHandle, "_post_warnings", spy)
     plain = tmp_path / "plain.parquet"
     asyncio.run(_await_sink("collect_async", pl.LazyFrame({"a": [1]}), plain))
     assert pl.read_parquet(plain)["a"].to_list() == [1]
@@ -1291,37 +1295,121 @@ def test_async_hands_off_to_the_loop_only_for_a_queued_warning(
     assert posted == [1]
 
 
-@pytest.mark.write_disk
-def test_scan_delta_dv_cancelled_async_sink_does_not_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import threading
-
+def _watch_worker_return(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
     from polars._utils import async_
 
-    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
     finished = threading.Event()
-    original = async_._AioDataFrameResult._callback
+    original = async_._AioHandle._callback
 
     def callback(self: object, obj: object) -> None:
         finished.set()
         original(self, obj)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(async_._AioDataFrameResult, "_callback", callback)
+    monkeypatch.setattr(async_._AioHandle, "_callback", callback)
+    return finished
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_cancelled_async_sink_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.delta._scan_resolver import DeltaScanResolver
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    finished = _watch_worker_return(monkeypatch)
+    cancelled = threading.Event()
+    original = DeltaScanResolver._after_resolve
+
+    def held(self: DeltaScanResolver) -> None:
+        # Planning has queued its warning; wait until the caller was cancelled (which
+        # drains the queue) before the worker checks it.
+        assert cancelled.wait(60)
+        original(self)
+
+    monkeypatch.setattr(DeltaScanResolver, "_after_resolve", held)
 
     async def main() -> None:
         task = asyncio.ensure_future(_await_sink("collect_async", lf, out))
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        # The worker returns, without executing: wait for it on the loop's thread pool.
+        cancelled.set()
+        # The worker returns, without executing.
         assert await asyncio.get_running_loop().run_in_executor(None, finished.wait, 60)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         asyncio.run(main())
     assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_dropped_async_sink_on_an_unrun_loop_does_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    finished = _watch_worker_return(monkeypatch)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = lf.sink_parquet(out, lazy=True).collect_async()
+            del result
+            gc.collect()
+            # Nobody can await it any more: the worker returns, without executing.
+            assert finished.wait(60)
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_auto_streaming_async_sink_stops_before_it_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    monkeypatch.setenv("POLARS_AUTO_STREAMING", "1")
+
+    async def run() -> object:
+        return await lf.sink_parquet(out, lazy=True).collect_async(engine="in-memory")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        with pytest.raises(PerformanceWarning, match=r"polars-delta.*lazily"):
+            asyncio.run(run())
+    assert pl.read_parquet(out)["a"].to_list() == [99]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("error", [True, False])
+def test_scan_delta_dv_gevent_polling_without_switching(
+    error: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.exceptions import PerformanceWarning
+
+    gevent = pytest.importorskip("gevent")
+    lf, out = _dv_fallback_scan(tmp_path, monkeypatch)
+    result = lf.sink_parquet(out, lazy=True).collect_async(gevent=True)
+    start = time.monotonic()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error" if error else "ignore", PerformanceWarning)
+        # A caller that never yields to the hub polls: the warnings still get issued.
+        with pytest.raises(PerformanceWarning) if error else nullcontext():
+            while time.monotonic() - start < 30:
+                try:
+                    result.get(block=False)
+                    break
+                except gevent.Timeout:
+                    time.sleep(0.01)
+            else:
+                pytest.fail("the query did not finish")
+    assert time.monotonic() - start < 30
+    assert pl.read_parquet(out)["a"].to_list() == ([99] if error else [2, 3])
 
 
 @pytest.mark.write_disk
