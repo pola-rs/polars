@@ -455,14 +455,25 @@ class DeltaScanResolver(
             table_statistics = add_actions.select(pl.col("num_records").alias("len"))
         else:
             table_statistics = None
+        # A caller-owned table can advance between the file list and the add actions.
+        from urllib.parse import unquote
+
+        paths_match = add_actions.height == len(paths) and (
+            not paths
+            or (
+                "path" in add_actions.columns
+                and all(
+                    path.endswith(unquote(add_path))
+                    for path, add_path in zip(paths, add_actions["path"], strict=True)
+                )
+            )
+        )
+        if not paths_match and not partition_columns:
+            # The counts and statistics belong to other files than those scanned.
+            table_statistics = None
         hive_partitions = None
         if partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
+            if not paths_match:
                 msg = "delta add actions are not in file_uris() order"
                 raise ComputeError(msg)
             hive_partitions = add_actions.select(

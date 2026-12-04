@@ -2418,6 +2418,49 @@ def test_scan_delta_pyarrow_concurrent_collections_keep_their_own_version(
     assert sorted(lf.collect()["a"]) == [1, 2]
 
 
+def test_scan_delta_exact_count_not_taken_from_a_newer_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt)
+
+    original = DeltaTable.file_uris
+    paused = threading.Event()
+    resume = threading.Event()
+    armed = [True]
+
+    def pausing_file_uris(self: Any, *a: Any, **k: Any) -> Any:
+        result = original(self, *a, **k)
+        if armed:
+            armed.clear()
+            paused.set()
+            assert resume.wait(timeout=60)
+        return result
+
+    monkeypatch.setattr(DeltaTable, "file_uris", pausing_file_uris)
+    first: list[int] = []
+    thread = threading.Thread(
+        target=lambda: first.append(lf.select(pl.len()).collect().item()), daemon=True
+    )
+    thread.start()
+    assert paused.wait(timeout=60)
+
+    # The file list is that of version 0; the table advances before the add actions
+    # are read.
+    write_deltalake(tmp_path, pa.table({"a": [1, 2]}), mode="overwrite")
+    dt.update_incremental()
+    resume.set()
+    thread.join(timeout=60)
+    assert not thread.is_alive()
+    assert first == [1]
+
+    dt.load_as_version(0)
+    assert lf.select(pl.len()).collect().item() == 1
+
+
 def test_scan_delta_credential_provider_may_open_its_own_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
