@@ -10,6 +10,7 @@ from polars._dependencies import import_optional
 from polars._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
 from polars._utils.deferred_warnings import (
     collect_warnings_into,
+    flush_deferred_warnings,
     flush_deferred_warnings_on_exit,
     new_warning_queue,
 )
@@ -711,13 +712,28 @@ class _CollectBatches:
     def __next__(self) -> DataFrame:
         # The first poll issues the warnings of the planning (in `_after_resolve`, from
         # this queue) before the query executes: a warning raised as an error stops it.
-        with collect_warnings_into(self._queue):
-            return wrap_df(next(self._inner))
+        try:
+            with collect_warnings_into(self._queue):
+                return wrap_df(next(self._inner))
+        except StopIteration:
+            raise
+        except BaseException:
+            self._flush_failed()
+            raise
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         # Issued here rather than in a consumer's `get_next`, which may hold the GIL.
-        with collect_warnings_into(self._queue):
-            return self._inner.__arrow_c_stream__(requested_schema)
+        try:
+            with collect_warnings_into(self._queue):
+                return self._inner.__arrow_c_stream__(requested_schema)
+        except BaseException:
+            self._flush_failed()
+            raise
+
+    def _flush_failed(self) -> None:
+        # A planning error stops the poll before `_after_resolve` issued the queued
+        # warnings: issue them as `collect` does, ahead of the error.
+        flush_deferred_warnings(failed=True, queue=self._queue)
 
 
 class _AutoEngine(_LocalEngine):

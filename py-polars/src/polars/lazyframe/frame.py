@@ -4282,7 +4282,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             (such as :func:`scan_delta`) then waits for the first batch to be
             requested before it executes, so that the warnings of its planning are
             issued on the requesting thread first; any other executes as soon as it
-            is planned.
+            is planned. Dropping the iterator before its first batch is requested
+            discards the pending warnings of the resolvers: nothing executed.
         engine
             Select the engine used to process the query (default ``"auto"``).
             A :class:`~.Engine` instance may also be passed. Supported engine

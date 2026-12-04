@@ -16,7 +16,9 @@ import pytest
 
 import polars as pl
 from polars._plr import ComputeError
-from polars.exceptions import ShapeError
+from polars._utils import deferred_warnings as dw
+from polars._utils.deferred_warnings import defer_warnings, issue_deferrable_warning
+from polars.exceptions import ColumnNotFoundError, PerformanceWarning, ShapeError
 from polars.lazyframe.resolver import LazyFrameResolver
 from polars.lazyframe.resolver._resolver import (
     ResolvedLazyFrameProps,
@@ -800,6 +802,27 @@ def test_collect_batches_arrow_c_stream_warns_before_executing() -> None:
     assert {str(w.message) for w in caught} == {"planning warning"}
     assert set(r.events[:-1]) == {"warn:True"}
     assert r.events[-1] == "execute"
+
+
+class SchemaWarningResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    def schema(self) -> SchemaDict:
+        with defer_warnings():
+            issue_deferrable_warning("schema warning", PerformanceWarning)
+        return super().schema()
+
+
+@pytest.mark.parametrize("how", ["list", "lazy", "arrow"])
+def test_collect_batches_planning_error_issues_the_queued_warnings(how: str) -> None:
+    pa = pytest.importorskip("pyarrow")
+    r = SchemaWarningResolver(pl.LazyFrame({"a": [1]}))
+    batches = r.lazy().select(pl.col("missing")).collect_batches(lazy=how == "lazy")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        consume = pa.RecordBatchReader.from_stream if how == "arrow" else list
+        with pytest.raises(ColumnNotFoundError):
+            consume(batches)
+    assert [str(w.message) for w in caught] == ["schema warning"]
+    assert not dw._shared
 
 
 def test_collect_in_a_plan_time_callback_notifies_before_it_executes() -> None:
