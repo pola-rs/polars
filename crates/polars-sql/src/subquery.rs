@@ -3700,16 +3700,13 @@ impl BlockScope {
         });
         // A column that joined relations both have is named `name:relation` after the join,
         // the relation depending on the join order.
-        let renamed = name
-            .rsplit_once(':')
-            .filter(|(_, relation)| {
-                self.names
-                    .iter()
-                    .any(|n| n.named_by(&[Ident::new(*relation)], true))
-            })
-            .map(|(name, _)| name);
         struct_columns.as_ref().is_none_or(|columns| {
-            columns.contains(name) || renamed.is_some_and(|name| columns.contains(name))
+            columns.contains(name)
+                || self.names.iter().any(|relation| {
+                    name.strip_suffix(relation.key().as_str())
+                        .and_then(|name| name.strip_suffix(':'))
+                        .is_some_and(|name| columns.contains(name))
+                })
         })
     }
 }
