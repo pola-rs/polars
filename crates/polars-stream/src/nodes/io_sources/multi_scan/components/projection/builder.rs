@@ -421,6 +421,7 @@ impl ProjectionBuilder {
         let Self::Iceberg {
             projected_schema,
             projected_iceberg_schema,
+            full_iceberg_schema,
             table_has_name_mapping,
             force_name_mapping,
             strict_ids,
@@ -491,6 +492,7 @@ impl ProjectionBuilder {
             Self::Iceberg {
                 projected_schema: Arc::new(schema),
                 projected_iceberg_schema: Arc::new(iceberg_schema),
+                full_iceberg_schema: full_iceberg_schema.clone(),
                 table_has_name_mapping: *table_has_name_mapping,
                 force_name_mapping: *force_name_mapping,
                 strict_ids: *strict_ids,
