@@ -8,7 +8,7 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BooleanChunked, DataType, NamedFrom};
+use polars_core::prelude::{BooleanChunked, DataType, NamedFrom, PlIndexMap};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
@@ -533,7 +533,9 @@ impl DeletionFilesProvider {
                 io_metrics,
             } => {
                 let files = files.clone();
-                let vector = vectors.get(&scan_source_idx)?.clone();
+                let Some(vector) = vectors.get(&scan_source_idx).cloned() else {
+                    return FileDeletesInit::default();
+                };
                 let cell = native_cache_cell(cache, &vector);
                 let io_metrics = io_metrics.clone();
                 if verbose {
@@ -608,7 +610,7 @@ impl DeletionFilesProvider {
                         .cloned()
                     },
                 ));
-                Some(RowDeletionsInit::Initializing(handle))
+                FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
             },
 
             #[cfg(feature = "python")]
@@ -1704,6 +1706,7 @@ mod tests {
         let init = |source_idx: usize| {
             provider
                 .spawn_row_deletions_init(source_idx, None, 1, false)
+                .mask
                 .unwrap()
         };
         let delete = |init: RowDeletionsInit| {
@@ -1737,6 +1740,7 @@ mod tests {
         assert!(
             provider
                 .spawn_row_deletions_init(7, None, 1, false)
+                .mask
                 .is_none()
         );
     }
