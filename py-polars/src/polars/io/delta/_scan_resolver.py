@@ -293,25 +293,27 @@ class DeltaScanResolver(
             table = self.table()
             if self.use_pyarrow:
                 self._table_schema = Schema(table.schema())
-                self._schema = self._pyarrow_scan(table).collect_schema()
+                self._schema = self._pyarrow_scan(table)[1].collect_schema()
             else:
                 self._schema = Schema(table.schema())
             self._resolved_version = table.version()
         return self._schema
 
-    def _pyarrow_scan(self, table: DeltaTable) -> LazyFrame:
+    def _pyarrow_scan(self, table: DeltaTable) -> tuple[int, LazyFrame]:
         # A caller-owned table can advance while the dataset is built, so cache the
-        # dataset only under the version the table still has afterwards.
+        # dataset only under the version the table still has afterwards. The version
+        # returned is that of the returned dataset (the shared slot may have moved on).
         for _ in range(3):
             version = table.version()
-            if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
-                return self._pyarrow_frame[1]
+            cached = self._pyarrow_frame
+            if cached is not None and cached[0] == version:
+                return cached
             frame = pl.scan_pyarrow_dataset(
                 table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
             )
             if table.version() == version:
                 self._pyarrow_frame = (version, frame)
-                return frame
+                return version, frame
         msg = "the Delta table changed while its PyArrow dataset was created"
         raise ComputeError(msg)
 
@@ -386,10 +388,8 @@ class DeltaScanResolver(
             return None, version_key
 
         if self.use_pyarrow:
-            frame = self._pyarrow_scan(table)
-            assert self._pyarrow_frame is not None
             # The dataset may be of a version newer than the one first read.
-            self._resolved_version = self._pyarrow_frame[0]
+            self._resolved_version, frame = self._pyarrow_scan(table)
             version_key = str(self._resolved_version)
             if self._table_schema is None:
                 # Saved before the Delta schema was kept apart: `_schema` may be the

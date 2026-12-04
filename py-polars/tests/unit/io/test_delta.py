@@ -2378,6 +2378,46 @@ def test_scan_delta_pyarrow_dataset_cached_under_its_own_version(
     assert lf.collect()["a"].to_list() == [1]
 
 
+def test_scan_delta_pyarrow_concurrent_collections_keep_their_own_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    write_deltalake(tmp_path, pa.table({"a": [1]}))
+    dt = DeltaTable(tmp_path)
+    lf = pl.scan_delta(dt, use_pyarrow=True)
+    assert lf.collect_schema() == {"a": pl.Int64}
+
+    original = DeltaScanResolver._pyarrow_scan
+    paused = threading.Event()
+    resume = threading.Event()
+    armed = [True]
+
+    def pausing_pyarrow_scan(self: Any, table: Any) -> Any:
+        result = original(self, table)
+        if armed:
+            armed.clear()
+            paused.set()
+            assert resume.wait(timeout=60)
+        return result
+
+    monkeypatch.setattr(DeltaScanResolver, "_pyarrow_scan", pausing_pyarrow_scan)
+    first: list[pl.DataFrame] = []
+    thread = threading.Thread(target=lambda: first.append(lf.collect()), daemon=True)
+    thread.start()
+    assert paused.wait(timeout=60)
+
+    # Collection A has its (version 0) dataset; the table advances before it returns.
+    write_deltalake(tmp_path, pa.table({"a": [2]}), mode="append")
+    dt.update_incremental()
+    assert sorted(lf.collect()["a"]) == [1, 2]
+    resume.set()
+    thread.join(timeout=60)
+    assert not thread.is_alive()
+
+    assert sorted(lf.collect()["a"]) == [1, 2]
+
+
 def test_scan_delta_credential_provider_may_open_its_own_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
