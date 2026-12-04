@@ -98,6 +98,31 @@ def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
     ).encode("latin-1")
 
 
+def _paths_match(
+    paths: list[str], add_actions: pl.DataFrame, table_root: str | None = None
+) -> bool:
+    """Check that `file_uris()` and the add actions list the same files in order."""
+    from urllib.parse import unquote
+
+    if add_actions.height != len(paths):
+        return False
+    if not paths:
+        return True
+    if "path" not in add_actions.columns:
+        return False
+    for path, add_path in zip(paths, add_actions["path"], strict=True):
+        rel = unquote(add_path)
+        if path == rel or path.endswith("/" + rel):
+            continue
+        # Cloud file_uris() keep a URL path, while a log may leave a space or a
+        # non-ASCII character in a directory name unescaped.
+        if table_root is None or path != _dv_path_key(
+            table_root + add_path, table_root
+        ):
+            return False
+    return True
+
+
 def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
@@ -293,25 +318,27 @@ class DeltaScanResolver(
             table = self.table()
             if self.use_pyarrow:
                 self._table_schema = Schema(table.schema())
-                self._schema = self._pyarrow_scan(table).collect_schema()
+                self._schema = self._pyarrow_scan(table)[1].collect_schema()
             else:
                 self._schema = Schema(table.schema())
             self._resolved_version = table.version()
         return self._schema
 
-    def _pyarrow_scan(self, table: DeltaTable) -> LazyFrame:
+    def _pyarrow_scan(self, table: DeltaTable) -> tuple[int, LazyFrame]:
         # A caller-owned table can advance while the dataset is built, so cache the
-        # dataset only under the version the table still has afterwards.
+        # dataset only under the version the table still has afterwards. The version
+        # returned is that of the returned dataset (the shared slot may have moved on).
         for _ in range(3):
             version = table.version()
-            if self._pyarrow_frame is not None and self._pyarrow_frame[0] == version:
-                return self._pyarrow_frame[1]
+            cached = self._pyarrow_frame
+            if cached is not None and cached[0] == version:
+                return cached
             frame = pl.scan_pyarrow_dataset(
                 table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
             )
             if table.version() == version:
                 self._pyarrow_frame = (version, frame)
-                return frame
+                return version, frame
         msg = "the Delta table changed while its PyArrow dataset was created"
         raise ComputeError(msg)
 
@@ -386,10 +413,8 @@ class DeltaScanResolver(
             return None, version_key
 
         if self.use_pyarrow:
-            frame = self._pyarrow_scan(table)
-            assert self._pyarrow_frame is not None
             # The dataset may be of a version newer than the one first read.
-            self._resolved_version = self._pyarrow_frame[0]
+            self._resolved_version, frame = self._pyarrow_scan(table)
             version_key = str(self._resolved_version)
             if self._table_schema is None:
                 # Saved before the Delta schema was kept apart: `_schema` may be the
@@ -443,6 +468,11 @@ class DeltaScanResolver(
         # Row totals remain useful after resolution, including for runtime join
         # filters. Only filtered columns need their three column-statistics arrays.
         add_actions = pl.DataFrame(table.get_add_actions())
+        # The table may also have advanced since `version_key` was read; the plan is
+        # then of a newer version than its key, so give it a key that is never reused.
+        end_version = table.version()
+        if str(end_version) != version_key:
+            version_key = f"{version_key}:{end_version}"
         if filter_columns is not None:
             table_statistics = _extract_table_statistics_from_delta_add_actions(
                 add_actions,
@@ -455,14 +485,14 @@ class DeltaScanResolver(
             table_statistics = add_actions.select(pl.col("num_records").alias("len"))
         else:
             table_statistics = None
+        # A caller-owned table can advance between the file list and the add actions.
+        paths_match = _paths_match(paths, add_actions, _table_root(table.table_uri))
+        if not paths_match and not partition_columns:
+            # The counts and statistics belong to other files than those scanned.
+            table_statistics = None
         hive_partitions = None
         if partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
+            if not paths_match:
                 msg = "delta add actions are not in file_uris() order"
                 raise ComputeError(msg)
             hive_partitions = add_actions.select(
