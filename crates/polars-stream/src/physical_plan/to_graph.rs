@@ -882,6 +882,33 @@ fn to_graph_rec<'a>(
             )
         },
 
+        #[cfg(feature = "range")]
+        IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => {
+            let name = node.output_schema(0).get_at_index(0).unwrap().0.clone();
+            let start_key = to_graph_rec(start.node, ctx)?;
+            let end_key = to_graph_rec(end.node, ctx)?;
+            let start_schema = start.output_schema(ctx.phys_sm).clone();
+            let end_schema = end.output_schema(ctx.phys_sm).clone();
+            ctx.add_node_with_metrics(
+                |registry| {
+                    nodes::int_range::IntRangeNode::new(
+                        name,
+                        dtype.clone(),
+                        *step,
+                        start_schema,
+                        end_schema,
+                        registry.task_metrics(),
+                    )
+                },
+                [(start_key, start.port), (end_key, end.port)],
+            )
+        },
+
         #[cfg(feature = "cum_agg")]
         CumAgg { input, kind } => {
             let input_key = to_graph_rec(input.node, ctx)?;
@@ -1607,7 +1634,7 @@ fn to_graph_rec<'a>(
 
             let unique_key_schema =
                 compute_output_schema(&left_input_schema, &unique_left_on, ctx.expr_arena)?;
-            // An anti join built from its left side keeps the left rows with null keys.
+            // The size estimates of an anti join hash its left keys with nulls as valid keys.
             let nulls_in_key = args.nulls_equal || args.how.is_anti();
             let key_encoder = KeyEncoder::new(unique_key_schema, nulls_in_key, key_ranges);
             if config::verbose()

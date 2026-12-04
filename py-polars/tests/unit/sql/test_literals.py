@@ -165,12 +165,39 @@ def test_fixed_intervals() -> None:
 
         assert_frame_equal(expected, out)
 
-        # TODO: negative intervals
+        out = ctx.execute(
+            """
+            SELECT
+              INTERVAL '-7d' AS i1,
+              INTERVAL '-1 day, -2 hours' AS i2,
+              INTERVAL '+3 minutes' AS i3,
+              INTERVAL '-2' HOUR AS i4,
+              -INTERVAL '1 day' AS i5
+            FROM df
+            """
+        )
+        expected = pl.DataFrame(
+            {
+                "i1": [timedelta(days=-7)],
+                "i2": [timedelta(days=-1, hours=-2)],
+                "i3": [timedelta(minutes=3)],
+                "i4": [timedelta(hours=-2)],
+                "i5": [timedelta(days=-1)],
+            },
+        ).cast(pl.Duration("ns"))
+        assert_frame_equal(expected, out)
+
         with pytest.raises(
             SQLInterfaceError,
-            match="minus signs are not yet supported in interval strings; found '-7d'",
+            match="interval parts with different signs are not supported; found '-1 day 2 hours'",
         ):
-            ctx.execute("SELECT INTERVAL '-7d' AS one_week_ago FROM df")
+            ctx.execute("SELECT INTERVAL '-1 day 2 hours' FROM df")
+
+        with pytest.raises(
+            SQLSyntaxError,
+            match="a sign in an interval string must come before a number",
+        ):
+            ctx.execute("SELECT INTERVAL '1 day -' FROM df")
 
         with pytest.raises(
             SQLSyntaxError,
