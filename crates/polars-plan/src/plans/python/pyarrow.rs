@@ -571,15 +571,17 @@ fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> b
     )
 }
 
-/// Whether `node` is a literal that is not NaN.
+/// Whether `node` is a literal that is neither NaN nor null.
 fn is_non_nan_literal(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     match expr_arena.get(node) {
         AExpr::Literal(LiteralValue::Series(_)) => false,
         AExpr::Literal(lv) => match lv.to_any_value() {
             Some(AnyValue::Float32(v)) => !v.is_nan(),
             Some(AnyValue::Float64(v)) => !v.is_nan(),
+            // A null bound makes the comparison null in Polars for NaN, and false in
+            // PyArrow once `&`ed with the other half of a range.
+            Some(AnyValue::Null) | None => false,
             Some(_) => true,
-            None => false,
         },
         _ => false,
     }
