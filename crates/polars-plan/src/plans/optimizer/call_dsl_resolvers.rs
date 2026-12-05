@@ -26,7 +26,7 @@ use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, 
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
-/// The unresolved resolver nodes under a join that opt in to being resolved before join ordering.
+/// The unresolved resolver nodes reached only under joins that opt in to being resolved before join ordering.
 #[expect(clippy::disallowed_types)]
 pub(super) fn resolvers_before_join_order(
     root: Node,
@@ -38,12 +38,17 @@ pub(super) fn resolvers_before_join_order(
     let mut rejected = polars_utils::aliases::PlHashSet::<Node>::default();
     let mut stack = vec![(root, false)];
     let mut inputs = vec![];
+    // Every resolver node reached, with the address of its cache of resolved plans.
+    let mut resolver_caches = vec![];
 
     while let Some((node, under_join)) = stack.pop() {
         if !visited.insert((node, under_join)) {
             continue;
         }
         let ir = ir_arena.get(node);
+        if let IR::Resolver { resolved_dsl, .. } = ir {
+            resolver_caches.push((node, Arc::as_ptr(resolved_dsl) as *const () as usize));
+        }
         if under_join
             && let IR::Resolver {
                 resolver,
@@ -65,6 +70,30 @@ pub(super) fn resolvers_before_join_order(
         stack.extend(inputs.iter().map(|&input| (input, under_join)));
     }
 
+    // A node also reached outside a join would be resolved (without projection) for that parent
+    // too, so resolve it late with the rest. So would one that shares its cache of resolved plans
+    // with such a node: they were not CSE'd, and the cache must not make them one call. Neither
+    // applies to a resolver that is CSE-equal to itself: it declares one result valid for all.
+    let mut shareable = polars_utils::aliases::PlHashSet::default();
+    for &node in selected.iter() {
+        if let IR::Resolver { resolver, .. } = ir_arena.get(node)
+            && resolver.cse_eq(resolver)?
+        {
+            shareable.insert(node);
+        }
+    }
+    selected.retain(|node| shareable.contains(node) || !visited.contains(&(*node, false)));
+    let shared: polars_utils::aliases::PlHashSet<usize> = resolver_caches
+        .iter()
+        .filter(|(node, _)| !selected.contains(node))
+        .map(|&(_, cache)| cache)
+        .collect();
+    selected.retain(|node| {
+        shareable.contains(node)
+            || resolver_caches
+                .iter()
+                .all(|&(n, cache)| n != *node || !shared.contains(&cache))
+    });
     Ok(selected)
 }
 
