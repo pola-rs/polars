@@ -7506,6 +7506,27 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         dtypes: Sequence[PolarsDataType] | None
 
         if value is not None:
+            if _check_for_numpy(value) and isinstance(value, np.generic):
+                # Convert NumPy scalars to their Python equivalents so
+                # the dtype check below sees e.g. `int` instead of
+                # `np.int64` (NumPy scalars are not instances of the
+                # corresponding Python types, so without this they fall
+                # through to the fallback branch and every column gets
+                # filled). Note: `.item()` returns an `int` for ns-unit
+                # (and year/month-unit) datetime64/timedelta64, so
+                # convert those to "us" first to get a
+                # `datetime`/`timedelta` instead.
+                item = value.item()
+                if isinstance(item, int) and value.dtype.kind in ("M", "m"):
+                    unit = (
+                        "datetime64[us]"
+                        if value.dtype.kind == "M"
+                        else "timedelta64[us]"
+                    )
+                    value = value.astype(unit).item()
+                else:
+                    value = item
+
             if isinstance(value, pl.Expr):
                 dtypes = None
             elif isinstance(value, bool):

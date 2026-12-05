@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 
+import numpy as np
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -274,3 +275,89 @@ def test_null_input_takes_fill_dtype_31073(
     )
     assert_frame_equal(out.collect(), expected)
     assert len(recwarn) == 0
+def test_fill_null_numpy_scalar_31398() -> None:
+    df = pl.DataFrame(
+        {
+            "qty": [1, None],
+            "day": [datetime.date(2024, 5, 1), datetime.date(2024, 5, 2)],
+            "ok": [True, None],
+            "name": ["a", None],
+        }
+    )
+    expected = pl.DataFrame(
+        {
+            "qty": [1, 0],
+            "day": [datetime.date(2024, 5, 1), datetime.date(2024, 5, 2)],
+            "ok": [True, None],
+            "name": ["a", None],
+        }
+    )
+    # A NumPy integer is not a Python `int`, so without the fix it falls
+    # through to the fallback branch and fills (and converts) every column.
+    assert_frame_equal(df.fill_null(np.int64(0)), expected)
+    assert_frame_equal(df.lazy().fill_null(np.int64(0)).collect(), expected)
+    # `matches_supertype=False` was ignored as well.
+    assert_frame_equal(df.fill_null(np.int64(0), matches_supertype=False), expected)
+
+    # NumPy floating scalars behave like Python `float`.
+    df_float = pl.DataFrame(
+        {
+            "a": [1.5, None],
+            "day": [datetime.date(2024, 5, 1), datetime.date(2024, 5, 2)],
+            "name": ["x", None],
+        }
+    )
+    expected_float = pl.DataFrame(
+        {
+            "a": [1.5, 0.5],
+            "day": [datetime.date(2024, 5, 1), datetime.date(2024, 5, 2)],
+            "name": ["x", None],
+        }
+    )
+    assert_frame_equal(df_float.fill_null(np.float32(0.5)), expected_float)
+
+    # NumPy bool/string scalars only fill their own dtype.
+    df_bool = pl.DataFrame({"ok": [True, None], "qty": [1, None]})
+    assert_frame_equal(
+        df_bool.fill_null(np.bool_(False)),
+        pl.DataFrame({"ok": [True, False], "qty": [1, None]}),
+    )
+    df_str = pl.DataFrame({"name": ["a", None], "qty": [1, None]})
+    assert_frame_equal(
+        df_str.fill_null(np.str_("x")),
+        pl.DataFrame({"name": ["a", "x"], "qty": [1, None]}),
+    )
+
+    # NumPy datetime64 behaves like the Python date/datetime it converts to.
+    df_date = pl.DataFrame(
+        {
+            "day": [datetime.date(2024, 5, 1), None],
+            "qty": [1, None],
+        }
+    )
+    assert_frame_equal(
+        df_date.fill_null(np.datetime64("2024-05-02")),
+        pl.DataFrame(
+            {
+                "day": [datetime.date(2024, 5, 1), datetime.date(2024, 5, 2)],
+                "qty": [1, None],
+            }
+        ),
+    )
+    # ns-unit datetime64 (whose `.item()` is an `int`) still fills Datetime.
+    df_ns = pl.DataFrame(
+        {"ts": [datetime.datetime(2024, 5, 1), None]},
+        schema={"ts": pl.Datetime("ns")},
+    )
+    assert_frame_equal(
+        df_ns.fill_null(np.datetime64("2024-05-02T00:00:00.123456789")),
+        pl.DataFrame(
+            {
+                "ts": [
+                    datetime.datetime(2024, 5, 1),
+                    datetime.datetime(2024, 5, 2, 0, 0, 0, 123456),
+                ]
+            },
+            schema={"ts": pl.Datetime("ns")},
+        ),
+    )
