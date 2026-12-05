@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import struct
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -281,14 +283,16 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
 
-    # Exactly-equivalent `Float64` arithmetic pushes fully, without a residual.
-    df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
+    # Exactly-equivalent `Float64` arithmetic under `<` / `==` pushes fully, without
+    # a residual. `>` and `>=` stay in the engine: Polars orders NaN above all
+    # values, PyArrow's comparisons never match it. Parity is required throughout.
+    df = pl.DataFrame({"a": [1.0, 2.0, 3.0, float("nan")], "b": [10.0] * 4})
     dset = ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
 
     for pred, expected_expr in [
-        (pl.col("a") * 2 > 4.0, "(multiply_checked(a, 2) > 4)"),
-        (pl.col("a") + pl.col("b") > 25.0, "(add_checked(a, b) > 25)"),
-        (pl.col("b") - pl.col("a") > 18.0, "(subtract_checked(b, a) > 18)"),
+        (pl.col("a") * 2 < 4.0, "(multiply_checked(a, 2) < 4)"),
+        (pl.col("a") + pl.col("b") == 12.0, "(add_checked(a, b) == 12)"),
+        (pl.col("b") - pl.col("a") <= 8.0, "(subtract_checked(b, a) <= 8)"),
     ]:
         q = pl.scan_pyarrow_dataset(dset).filter(pred)
 
@@ -301,6 +305,20 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
             in capture
         )
         assert "residual predicate: None" in capture
+        assert_frame_equal(result, df.filter(pred))
+
+    for pred in [
+        pl.col("a") * 2 > 4.0,
+        pl.col("a") + pl.col("b") > 25.0,
+        pl.col("b") - pl.col("a") >= 18.0,
+    ]:
+        q = pl.scan_pyarrow_dataset(dset).filter(pred)
+
+        capfd.readouterr()
+        result = q.collect()
+        capture = capfd.readouterr().err
+
+        assert "residual predicate: None" not in capture
         assert_frame_equal(result, df.filter(pred))
 
     # Anything else stays in the engine: integer overflow raises where Polars
@@ -927,3 +945,177 @@ def test_pyarrow_dataset_zero_column_batches_keep_height() -> None:
     assert dataset.drop("a").collect().height == 3
     assert dataset.select(pl.len()).collect().item() == 3
     assert dataset.drop("a").head(2).collect().height == 2
+
+
+def _pyarrow_scan_matches_eager(df: pl.DataFrame, predicate: pl.Expr) -> None:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
+    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
+def test_pyarrow_dataset_zoned_literal_is_the_same_instant() -> None:
+    ny = "America/New_York"
+    df = pl.DataFrame(
+        {
+            "ts": pl.Series(
+                [
+                    datetime(2024, 1, 2, 16),
+                    datetime(2024, 1, 2, 17),
+                    datetime(2024, 1, 2, 22),
+                    datetime(2024, 3, 10, 6),  # 01:00 EST, before the DST change
+                    datetime(2024, 3, 10, 7),  # 03:00 EDT, the next local hour
+                    datetime(2024, 7, 1, 16),
+                ]
+            )
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone(ny)
+        }
+    )
+    for literal in [
+        datetime(2024, 1, 2, 12, tzinfo=ZoneInfo(ny)),
+        datetime(2024, 3, 10, 3, tzinfo=ZoneInfo(ny)),
+        datetime(2024, 7, 1, 12, tzinfo=ZoneInfo(ny)),
+    ]:
+        _pyarrow_scan_matches_eager(df, pl.col("ts") == literal)
+        _pyarrow_scan_matches_eager(df, pl.col("ts") < literal)
+
+
+def test_pyarrow_dataset_zone_mismatch_raises_like_polars() -> None:
+    df = pl.DataFrame({"ts": pl.Series([datetime(2024, 1, 2, 17)])}).with_columns(
+        pl.col("ts").dt.replace_time_zone("UTC")
+    )
+    literal = datetime(2024, 1, 2, 12, tzinfo=ZoneInfo("America/New_York"))
+    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    with pytest.raises(pl.exceptions.SchemaError):
+        df.filter(pl.col("ts") == literal)
+    with pytest.raises(pl.exceptions.SchemaError):
+        dataset.filter(pl.col("ts") == literal).collect()
+
+
+def _pyarrow_pushed(
+    df: pl.DataFrame, predicate: pl.Expr, capfd: pytest.CaptureFixture[str]
+) -> bool:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    capfd.readouterr()
+    result = dataset.filter(predicate).collect()
+    capture = capfd.readouterr().err
+    assert_frame_equal(result, df.filter(predicate))
+    return "residual predicate: None" in capture
+
+
+def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    nan = float("nan")
+    inf = float("inf")
+    df = pl.DataFrame(
+        {"f": [nan, -0.0, 0.0, 1.0, None, inf, -inf], "i": [1, 2, 3, 4, 5, 6, 7]},
+        schema={"f": pl.Float64, "i": pl.Int64},
+    )
+    f = pl.col("f")
+
+    # `<`, `<=`, `==` and `!=` against a non-NaN literal match Polars, with the
+    # literal on either side. `>` and `>=` do not (NaN is the largest value).
+    for c in [0.0, 1.0, inf, -inf]:
+        for pred in [
+            f < c,
+            f <= c,
+            f == c,
+            f != c,
+            pl.lit(c) > f,
+            pl.lit(c) >= f,
+            pl.lit(c) == f,
+            pl.lit(c) != f,
+        ]:
+            _pyarrow_scan_matches_eager(df, pred)
+            assert _pyarrow_pushed(df, pred, capfd), pred
+        for pred in [f > c, f >= c, pl.lit(c) < f, pl.lit(c) <= f]:
+            _pyarrow_scan_matches_eager(df, pred)
+            assert not _pyarrow_pushed(df, pred, capfd), pred
+
+    # `is_between` with non-NaN bounds is false for NaN in every closed mode.
+    closed_modes: list[ClosedInterval] = ["both", "left", "right", "none"]
+    for closed in closed_modes:
+        for lo, hi in [(0.0, 1.0), (-inf, inf), (1.0, inf)]:
+            pred = f.is_between(lo, hi, closed=closed)
+            _pyarrow_scan_matches_eager(df, pred)
+            assert _pyarrow_pushed(df, pred, capfd), pred
+
+    # Everything else with a float operand stays in the engine.
+    for pred in [
+        f <= nan,
+        f == nan,
+        f != nan,
+        f < nan,
+        f.is_between(0.0, nan),
+        f.is_between(nan, 5.0),
+        f < pl.col("f"),
+        f == pl.col("f"),
+        pl.col("i") < nan,
+    ]:
+        _pyarrow_scan_matches_eager(df, pred)
+        assert not _pyarrow_pushed(df, pred, capfd), pred
+
+    # An integer column has no NaN, so a dynamic float literal compares exactly.
+    for pred in [pl.col("i") > 1.5, pl.col("i") >= 1.5, pl.col("i") < 1.5]:
+        _pyarrow_scan_matches_eager(df, pred)
+
+
+def test_pyarrow_dataset_float_range_with_null_bound() -> None:
+    nan = float("nan")
+    df = pl.DataFrame({"f": [nan, -1.0, 0.0, 1.0, None]})
+    f = pl.col("f")
+    null = pl.lit(None, dtype=pl.Float64)
+    # For NaN Polars gives `true & null`, which is null; PyArrow gives false.
+    for r in [
+        f.is_between(0.0, null),
+        f.is_between(null, 1.0),
+        f.is_between(null, null),
+        f.is_between(0.0, null, closed="none"),
+        f < null,
+        f == null,
+        null > f,
+    ]:
+        for pred in [r, r.is_null(), r == False, ~r]:  # noqa: E712
+            _pyarrow_scan_matches_eager(df, pred)
+
+    # The same consumers over finite bounds.
+    r = f.is_between(0.0, 1.0)
+    for pred in [r.is_null(), r == False, ~r]:  # noqa: E712
+        _pyarrow_scan_matches_eager(df, pred)
+
+
+def test_pyarrow_dataset_is_in_nan_list() -> None:
+    # PyArrow's `isin` matches only NaNs of the same bit pattern.
+    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
+    _pyarrow_scan_matches_eager(df, pl.col("f").is_in([float("nan"), 1.0]))
+
+
+def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
+    df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
+        {"t": pl.Datetime("ms")}
+    )
+    assert df["t"].dtype == pl.Datetime("ms")
+    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    # `2**61 + 1` ms times 1000 wraps to 1000 us, the stored value.
+    predicate = pl.col("t") == pl.lit(2**61 + 1, dtype=pl.Datetime("ms"))
+    assert (
+        dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
+    )
+
+
+def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:
+    df = pl.DataFrame({"i": [1, 2, 3, 4, 5]})
+    for predicate in [
+        (pl.col("i") & 1) == 1,
+        (pl.col("i") | 1) == 3,
+        (~pl.col("i")) == -2,
+    ]:
+        _pyarrow_scan_matches_eager(df, predicate)

@@ -5,9 +5,8 @@ import importlib.util
 from typing import TYPE_CHECKING, Any
 
 from polars._utils.expired import RemovedParameter, removed_parameters
-from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
-from polars.io.delta._dataset import DeltaDataset
+from polars.io.delta._scan_resolver import DeltaScanResolver
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -224,6 +223,12 @@ def scan_delta(
     -------
     LazyFrame
 
+    Notes
+    -----
+    URI scans keep the snapshot selected during resolution. A supplied `DeltaTable`
+    without an explicit version follows updates to that object's loaded version.
+    If its schema changes, construct a new scan. An explicit version remains fixed.
+
     Examples
     --------
     Creates a scan for a Delta table from local filesystem.
@@ -296,7 +301,6 @@ def scan_delta(
     ...     table_path, delta_table_options=delta_table_options
     ... ).collect()  # doctest: +SKIP
     """
-    from polars._plr import PyLazyFrame
     from polars.io.cloud.credential_provider._builder import (
         _init_credential_provider_builder,
     )
@@ -329,7 +333,7 @@ def scan_delta(
             **(storage_options or {}),
         }
 
-    dataset = DeltaDataset(
+    dataset = DeltaScanResolver(
         table_=NoPickleOption(table),
         table_uri_=str(source) if table is None else None,
         version=version,
@@ -340,4 +344,4 @@ def scan_delta(
         pyarrow_options=pyarrow_options,
     )
 
-    return wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+    return dataset.lazy()

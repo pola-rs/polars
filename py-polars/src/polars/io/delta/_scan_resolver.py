@@ -1,0 +1,806 @@
+from __future__ import annotations
+
+import re
+import sys
+import threading
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import TYPE_CHECKING, Any
+
+import polars as pl
+from polars._utils.logging import eprint
+from polars._utils.various import parse_version
+from polars.exceptions import ComputeError, SchemaError
+from polars.io.cloud.credential_provider._providers import (
+    _get_credentials_from_provider_expiry_aware,
+)
+from polars.io.delta._utils import (
+    _extract_table_statistics_from_delta_add_actions,
+    _resolve_delta_lake_uri,
+)
+from polars.io.parquet.functions import scan_parquet
+from polars.io.pyarrow_dataset.anonymous_scan import _scan_pyarrow_dataset
+from polars.io.scan_options.cast_options import ScanCastOptions
+from polars.lazyframe.resolver import LazyFrameResolver, ResolvedLazyFrameProps
+from polars.lazyframe.resolver._resolver import (
+    _ResolveBeforeJoinOrder,
+    _SharedSchemaResolver,
+)
+from polars.schema import Schema
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from deltalake import DeltaTable
+
+    from polars._typing import DeletionFiles, StorageOptionsDict
+    from polars.io.cloud._utils import NoPickleOption
+    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
+    from polars.lazyframe.frame import LazyFrame
+    from polars.lazyframe.resolver import FilterExpr
+
+
+# Not from `deltalake.table`: those describe deltalake's own readers.
+_MAX_READER_VERSION = 3
+# Reader version 2 tables may use column mapping (v3 lists it as a feature), which is
+# not supported: data files then store columns under physical names.
+_UNSUPPORTED_READER_VERSION = 2
+_SUPPORTED_FEATURES = frozenset(
+    {
+        "deletionVectors",
+        "timestampNtz",
+        "v2Checkpoint",
+        "vacuumProtocolCheck",
+        "variantType",
+        "variantType-preview",
+    }
+)
+
+
+def _retyped_columns(table: DeltaTable, dataset: Any) -> list[str]:
+    """The columns of a PyArrow dataset whose type is not the table's own."""
+    table_schema = Schema(table.schema())
+    dataset_schema = _scan_pyarrow_dataset(dataset).collect_schema()
+    return [
+        name
+        for name, dtype in dataset_schema.items()
+        if name in table_schema and table_schema[name] != dtype
+    ]
+
+
+def _check_reader_protocol(table: DeltaTable) -> None:
+    """Raise if polars cannot read a table with this reader protocol."""
+    from deltalake.exceptions import DeltaProtocolError
+
+    table_protocol = table.protocol()
+    min_reader_version = table_protocol.min_reader_version
+
+    if min_reader_version == _UNSUPPORTED_READER_VERSION:
+        msg = f"delta table requires reader version {min_reader_version} (column mapping), which polars does not support"
+        raise DeltaProtocolError(msg)
+    if min_reader_version > _MAX_READER_VERSION:
+        msg = f"delta table requires reader version {min_reader_version}, polars supports up to {_MAX_READER_VERSION}"
+        raise DeltaProtocolError(msg)
+    if min_reader_version >= 3 and table_protocol.reader_features is not None:
+        missing_features = {*table_protocol.reader_features}.difference(
+            _SUPPORTED_FEATURES
+        )
+        if len(missing_features) > 0:
+            msg = f"delta table requires reader features {sorted(missing_features)}, which polars does not support"
+            raise DeltaProtocolError(msg)
+
+
+def _table_id_of(table: DeltaTable) -> str | None:
+    """The table's `metaData.id`, None if it has none (or deltalake reports none)."""
+    table_id = table.metadata().id
+    return str(table_id) if table_id else None
+
+
+def _decode_binary_partition(value: str | bytes | None) -> bytes | None:
+    """Bytes of a binary partition value, with Delta byte escapes decoded once."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        # deltalake returns the escape text as bytes.
+        value = value.decode("latin-1")
+    return re.sub(
+        r"\\u00([0-9A-Fa-f]{2})",
+        lambda m: chr(int(m[1], 16)),
+        value,
+    ).encode("latin-1")
+
+
+def _paths_match(
+    paths: list[str], add_actions: pl.DataFrame, table_root: str | None = None
+) -> bool:
+    """Check that `file_uris()` and the add actions list the same files in order."""
+    from urllib.parse import unquote
+
+    if add_actions.height != len(paths):
+        return False
+    if not paths:
+        return True
+    if "path" not in add_actions.columns:
+        return False
+    for path, add_path in zip(paths, add_actions["path"], strict=True):
+        # An absolute add path, escaped or not, is the whole URI.
+        if path == unquote(add_path):
+            continue
+        # A relative one is below the table root. Compare whole URIs, never a
+        # suffix, so `archive/part.parquet` is not `part.parquet`. Cloud
+        # file_uris() keep a URL path, while a log may leave a space or a
+        # non-ASCII character in a directory name unescaped.
+        if table_root is None or path != _dv_path_key(
+            table_root + add_path, table_root
+        ):
+            return False
+    return True
+
+
+def _table_root(table_uri: str) -> str:
+    """Return the table prefix used by native scan paths."""
+    # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
+    root = table_uri.replace("lakefs://", "s3://", 1)
+    if root.startswith("file://"):
+        # table_uri escapes local paths; file_uris() gives them decoded.
+        from urllib.parse import unquote
+
+        root = unquote(root.removeprefix("file://"))
+    # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
+    if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
+        root = root[1:]
+    return root if root.endswith("/") else root + "/"
+
+
+def _source_sizes(
+    paths: list[str], root: str, sizes: dict[str, int]
+) -> list[int] | None:
+    """Return sizes in scan order using exact table-relative paths.
+
+    Return None if any path is outside the root or has no logged size.
+    """
+    out = []
+    for path in paths:
+        if not path.startswith(root):
+            return None
+        size = sizes.get(path[len(root) :])
+        if size is None:
+            return None
+        out.append(size)
+    return out
+
+
+def _metadata_row_count(
+    statistics: pl.DataFrame | None,
+    n_files: int,
+    deletion_files: DeletionFiles | None,
+    *,
+    has_deletion_vectors: bool,
+) -> tuple[int, int] | None:
+    """Use complete physical counts and known native deletion cardinalities only."""
+    if statistics is None or "len" not in statistics or statistics.height != n_files:
+        return None
+    counts = statistics["len"]
+    if any(type(count) is not int or count < 0 for count in counts):
+        return None
+    total = sum(counts)
+    if total > (1 << 64) - 1:
+        return None
+    deleted = 0
+    if has_deletion_vectors:
+        if (
+            deletion_files is None
+            or deletion_files[0] != "delta-deletion-vector-native"  # type: ignore[comparison-overlap]
+        ):
+            # Compatibility callbacks do not expose metadata-only cardinalities.
+            return None
+        for index, vector in deletion_files[1].items():
+            cardinality = vector[3]
+            if (
+                type(index) is not int
+                or not 0 <= index < n_files
+                or type(cardinality) is not int
+                or not 0 <= cardinality <= counts[index]
+            ):
+                msg = "Delta deletion cardinality exceeds physical row count"
+                raise ComputeError(msg)
+            deleted += cardinality
+    return total, deleted
+
+
+@dataclass(kw_only=True)
+class DeltaScanResolver(
+    LazyFrameResolver, _SharedSchemaResolver, _ResolveBeforeJoinOrder
+):
+    """
+    Resolve Delta snapshots into native or PyArrow scans.
+
+    Resolved before join ordering (it reads all columns either way, and the
+    consumer prunes them), so that join ordering sees the table's row count.
+    """
+
+    table_: NoPickleOption[DeltaTable]
+    table_uri_: str | None
+    version: int | str | datetime | None
+
+    storage_options: StorageOptionsDict | None
+    credential_provider_builder: CredentialProviderBuilder | None
+    delta_table_options: dict[str, Any] | None
+
+    use_pyarrow: bool
+    pyarrow_options: dict[str, Any] | None
+
+    _table_version_pinned: bool = field(default=False, init=False, repr=False)
+    _table_uri_escaped: bool | None = field(default=None, init=False, repr=False)
+    _schema: Schema | None = field(default=None, init=False, repr=False)
+    # With `use_pyarrow`, `_schema` is that of the Arrow dataset as constructed
+    # (the caller's `schema` option can reorder, retype, drop or add columns);
+    # this is the table's own Delta schema, checked when the table advances.
+    _table_schema: Schema | None = field(default=None, init=False, repr=False)
+    _resolved_version: int | None = field(default=None, init=False)
+    # The Delta table's `metaData.id` at first resolution (or the supplied object's):
+    # a table replaced at the same URI and version number has another one.
+    _resolved_table_id: str | None = field(default=None, init=False, repr=False)
+    # The supplied table's id and loaded version, with an explicit `version`.
+    _supplied_table_id: str | None = field(default=None, init=False, repr=False)
+    _supplied_version: int | None = field(default=None, init=False, repr=False)
+    # With `use_pyarrow`: the last dataset scan and its table version, so that the
+    # schema and the first resolution of a version build one dataset. Not pickled.
+    _pyarrow_frame: tuple[int, LazyFrame] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    # Serializes the first lookup of the table, so that concurrent first collections
+    # adopt one snapshot instead of the last finished lookup replacing it. Not pickled.
+    _open_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        # An explicit version reopens the URI instead of reading a supplied table, so
+        # keep its identity (in memory, no I/O) from now, not from later mutations.
+        table = self.table_.get()
+        if table is not None and self.version is not None:
+            self._supplied_table_id = _table_id_of(table)
+            self._supplied_version = table.version()
+
+    def _expected_table_id(self, scanned_version: int | None = None) -> str | None:
+        """The table identity a native expansion must match (None: not known yet)."""
+        table = self.table_.get()
+        if (
+            table is not None
+            and self.version is None
+            and not self._table_version_pinned
+        ):
+            # A supplied object holds its loaded metadata in memory.
+            return _table_id_of(table)
+        if self._resolved_table_id is not None:
+            return self._resolved_table_id
+        # The id changes when a table is re-created over its history, so the supplied
+        # table's id applies only to the version it holds. A supplied table at another
+        # version than the requested one is not checked (a log replaced wholesale goes
+        # unnoticed there).
+        if (
+            self._supplied_table_id is not None
+            and scanned_version is not None
+            and scanned_version == self._supplied_version
+        ):
+            return self._supplied_table_id
+        return None
+
+    def _check_table_id(
+        self, scanned_id: str | None, scanned_version: int | None = None
+    ) -> None:
+        """Raise if the table read is not the one this scan was created from.
+
+        Records the id when it is the first one learned. An unknown (empty) id is
+        nothing to compare, and never erases one learned earlier.
+        """
+        expected_id = self._expected_table_id(scanned_version)
+        if (
+            expected_id is not None
+            and scanned_id is not None
+            and scanned_id != expected_id
+        ):
+            msg = (
+                f"the Delta table at {self.table_uri()!r} is not the one this scan was created from "
+                f"(table id {scanned_id!r}, expected {expected_id!r}); it was replaced. "
+                "Create a new scan"
+            )
+            raise ComputeError(msg)
+        if scanned_id is not None:
+            self._resolved_table_id = scanned_id
+
+    #
+    # LazyFrameResolver interface functions
+    #
+
+    def schema(self) -> Schema:
+        """Fetch the schema of the table."""
+        schema = self._try_shared_schema()
+        return self._unshared_schema() if schema is None else schema
+
+    def _should_share_schema(self) -> bool:
+        # Only a native planner can read the schema without opening the table.
+        return False
+
+    def _try_shared_schema(self) -> Schema | None:
+        return self._schema
+
+    def _unshared_schema(self) -> Schema:
+        if self._schema is None:
+            table = self.table()
+            if self.use_pyarrow:
+                self._table_schema = Schema(table.schema())
+                self._schema = self._pyarrow_scan(table)[1].collect_schema()
+            else:
+                self._schema = Schema(table.schema())
+            self._resolved_version = table.version()
+        return self._schema
+
+    def _pyarrow_scan(self, table: DeltaTable) -> tuple[int, LazyFrame]:
+        # A caller-owned table can advance while the dataset is built, so cache the
+        # dataset only under the version the table still has afterwards. The version
+        # returned is that of the returned dataset (the shared slot may have moved on).
+        for _ in range(3):
+            version = table.version()
+            cached = self._pyarrow_frame
+            if cached is not None and cached[0] == version:
+                return cached
+            # Not the unstable public function: its warning is not the caller's.
+            dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            # The dataset trusts the table's statistics, which hold for what the table
+            # stores, so it can return a row that the predicate excludes (a file with
+            # no such column, a NaN): the engine filters its result again. A column the
+            # caller's `schema` retyped is no more what the files store, so the bounds
+            # of a predicate on it are not what the dataset compares: those stay in the
+            # engine.
+            frame = _scan_pyarrow_dataset(
+                dataset,
+                reapply_predicate=True,
+                declined_columns=_retyped_columns(table, dataset),
+            )
+            if table.version() == version:
+                self._pyarrow_frame = (version, frame)
+                return version, frame
+        msg = "the Delta table changed while its PyArrow dataset was created"
+        raise ComputeError(msg)
+
+    def cse_eq(self, other: object) -> bool:
+        return self is other
+
+    def resolve_lazyframe(
+        self,
+        *,
+        projection: list[str] | None,
+        limit: int | None,
+        filters: list[FilterExpr],
+        filter_columns: list[str],
+        filter_drop_columns_idx: int | None,
+        existing_resolved_version_key: str | None,
+    ) -> tuple[LazyFrame | None, ResolvedLazyFrameProps]:
+        """Return an unsliced scan; the consumer applies filters and projection."""
+        # Statistics can only prune filters inside the resolved subplan. Join keys
+        # and projected columns no longer need column statistics at this stage.
+        del filters, filter_drop_columns_idx, limit
+        if projection is not None:
+            projection = list(dict.fromkeys([*projection, *filter_columns]))
+        statistics_filter_columns = filter_columns or None
+        frame, version_key = self._resolve_scan(
+            existing_resolved_version_key=existing_resolved_version_key,
+            projection=projection,
+            filter_columns=statistics_filter_columns,
+        )
+        return frame, ResolvedLazyFrameProps(version_key=version_key)
+
+    def _resolve_scan(
+        self,
+        *,
+        existing_resolved_version_key: str | None,
+        projection: list[str] | None,
+        filter_columns: list[str] | None,
+    ) -> tuple[LazyFrame | None, str]:
+        import polars as pl
+        import polars._utils.logging
+
+        verbose = polars._utils.logging.verbose()
+
+        if verbose:
+            eprint(
+                "DeltaScanResolver: resolve_lazyframe(): "
+                f"version: {self.version}, "
+                f"projection: {projection}, "
+                f"filter_columns: {filter_columns}, "
+                f"use_pyarrow: {self.use_pyarrow}"
+            )
+
+        table = self.table()
+        table_version = table.version()
+        self._resolved_version = table_version
+        version_key = str(table_version)
+        expected_table_schema = self._table_schema if self.use_pyarrow else self._schema
+        if (
+            expected_table_schema is not None
+            and Schema(table.schema()) != expected_table_schema
+        ):
+            msg = "DeltaTable schema changed after scan creation; create a new scan"
+            raise SchemaError(msg)
+
+        if (
+            existing_resolved_version_key is not None
+            and existing_resolved_version_key == version_key
+        ):
+            if verbose:
+                eprint(
+                    f"DeltaScanResolver: resolve_lazyframe(): early return ({version_key = })"
+                )
+
+            return None, version_key
+
+        if self.use_pyarrow:
+            # The dataset may be of a version newer than the one first read.
+            # Keep its own version: other collections of this resolver share
+            # `_resolved_version` and can replace it meanwhile.
+            dataset_version, frame = self._pyarrow_scan(table)
+            self._resolved_version = dataset_version
+            version_key = str(dataset_version)
+            if self._table_schema is None:
+                # Saved before the Delta schema was kept apart: `_schema` may be the
+                # Delta schema rather than the dataset's (a `schema` option changes
+                # it), so it cannot be compared. Derive both again.
+                self._table_schema = Schema(table.schema())
+                self._schema = frame.collect_schema()
+            elif self._schema is not None and frame.collect_schema() != self._schema:
+                msg = "PyArrow dataset schema changed after scan creation; create a new scan"
+                raise SchemaError(msg)
+            return frame, version_key
+
+        table_md = table.metadata()
+        partition_columns = set(table_md.partition_columns)
+
+        schema = self.schema()
+        hive_schema = Schema(
+            {k: v for k, v in schema.items() if k in partition_columns}
+        )
+
+        start_time = perf_counter()
+
+        if verbose:
+            eprint("DeltaScanResolver: resolve_lazyframe(): begin path expansion")
+
+        paths = table.file_uris()
+
+        if self.table_uri().startswith("lakefs://"):
+            paths = [path.replace("lakefs://", "s3://") for path in paths]
+
+        if verbose:
+            elapsed = perf_counter() - start_time
+            eprint(
+                "DeltaScanResolver: resolve_lazyframe(): "
+                f"native scan_parquet(): "
+                f"num_files: {len(paths)}, "
+                f"path expansion time: {elapsed:.3f}s"
+            )
+
+        # Private delta-rs API: fetch sizes without materializing add-action statistics.
+        source_sizes = _source_sizes(
+            paths, _table_root(table.table_uri), table._table.get_add_file_sizes()
+        )
+
+        if source_sizes is None and verbose:
+            eprint(
+                "DeltaScanResolver: resolve_lazyframe(): "
+                "cannot pair add file sizes with file_uris(), skipping sizes"
+            )
+
+        # Row totals remain useful after resolution, including for runtime join
+        # filters. Only filtered columns need their three column-statistics arrays.
+        add_actions = pl.DataFrame(table.get_add_actions())
+        # The table may also have advanced since `version_key` was read; the plan is
+        # then of a newer version than its key, so give it a key that is never reused.
+        end_version = table.version()
+        if str(end_version) != version_key:
+            version_key = f"{version_key}:{end_version}"
+        if filter_columns is not None:
+            table_statistics = _extract_table_statistics_from_delta_add_actions(
+                add_actions,
+                filter_columns=filter_columns,
+                best_effort_columns=[],
+                schema=schema,
+                verbose=verbose,
+            )
+        elif "num_records" in add_actions:
+            table_statistics = add_actions.select(pl.col("num_records").alias("len"))
+        else:
+            table_statistics = None
+        # A caller-owned table can advance between the file list and the add actions.
+        paths_match = _paths_match(paths, add_actions, _table_root(table.table_uri))
+        if not paths_match and not partition_columns:
+            # The counts and statistics belong to other files than those scanned.
+            table_statistics = None
+        hive_partitions = None
+        if partition_columns:
+            if not paths_match:
+                msg = "delta add actions are not in file_uris() order"
+                raise ComputeError(msg)
+            hive_partitions = add_actions.select(
+                pl.col("partition").struct.field(*hive_schema)
+            )
+            # Binary partition values are `\uXXXX` escapes, one per byte.
+            hive_partitions = hive_partitions.with_columns(
+                pl.col(name).map_elements(
+                    _decode_binary_partition, return_dtype=pl.Binary
+                )
+                for name, dtype in hive_schema.items()
+                if dtype == pl.Binary
+            ).cast(hive_schema)
+
+        reader_features = table.protocol().reader_features
+        has_deletion_vectors = (
+            reader_features is not None and "deletionVectors" in reader_features
+        )
+
+        deletion_files: DeletionFiles | None = None
+        if has_deletion_vectors:
+            import deltalake
+
+            dv_min_version = (1, 4, 2)
+            installed = parse_version(deltalake.__version__)
+            if installed < dv_min_version:
+                msg = (
+                    f"reading delta deletion vectors requires "
+                    f"deltalake >= {'.'.join(str(v) for v in dv_min_version)}, "
+                    f"found {installed}."
+                )
+                raise ImportError(msg)
+
+            def _deletion_vector_callback(
+                requested_paths: pl.DataFrame,
+            ) -> pl.DataFrame:
+                delta_deletion_vectors = _fetch_deletion_vectors(table)
+                if delta_deletion_vectors is None:
+                    return pl.DataFrame(
+                        {"selection_vector": [None] * len(requested_paths)},
+                        schema={"selection_vector": pl.List(pl.Boolean)},
+                    )
+                return _extract_delta_deletion_vectors(
+                    requested_paths,
+                    delta_deletion_vectors,
+                    table_root=_table_root(table.table_uri),
+                )
+
+            deletion_files = (
+                "delta-deletion-vector",
+                _deletion_vector_callback,
+            )
+
+        row_count = _metadata_row_count(
+            table_statistics,
+            len(paths),
+            deletion_files,
+            has_deletion_vectors=has_deletion_vectors,
+        )
+
+        return scan_parquet(
+            paths,
+            schema=schema,
+            hive_schema=hive_schema if len(partition_columns) > 0 else None,
+            hive_partitioning=len(partition_columns) > 0,
+            cast_options=ScanCastOptions._default_iceberg(),
+            missing_columns="insert",
+            extra_columns="ignore",
+            storage_options=self.storage_options,
+            credential_provider=self.credential_provider_builder,  # type: ignore[arg-type]
+            _table_statistics=table_statistics,
+            _row_count=row_count,
+            _hive_partitions=hive_partitions,
+            _deletion_files=deletion_files,
+            _source_sizes=source_sizes,
+            # The table lists exact files. Expanding them would stat each one
+            # (forced async: a HEAD request) before partition pruning can skip it.
+            _expand_paths=False,
+        ), version_key
+
+    #
+    # Accessors
+    #
+
+    def table_uri(self) -> str:
+        """Fetch the table URI."""
+        if self._table_uri_escaped is None:
+            if self.table_uri_ is None:
+                table = self.table_.get()
+                assert table is not None
+                # Not via table(): pickling must not run the protocol check.
+                self.table_uri_ = table.table_uri
+                self._table_uri_escaped = True
+            else:
+                self.table_uri_ = _resolve_delta_lake_uri(self.table_uri_, strict=False)
+                self._table_uri_escaped = False
+
+        assert self.table_uri_ is not None
+        return self.table_uri_
+
+    def table(self) -> DeltaTable:
+        """Fetch the DeltaTable object."""
+        if not self._table_ready():
+            # The provider may run a scan that needs this table's schema, so call it
+            # before the lock (concurrent first opens may each call it). One lookup
+            # then publishes the snapshot; concurrent callers adopt it, so a slower,
+            # older lookup cannot replace a newer snapshot already in use.
+            credentials = self._provider_credentials()
+            with self._open_lock:
+                if not self._table_ready():
+                    self._open_table(credentials)
+        table = self.table_.get()
+        assert table is not None
+
+        # Also checks a user-supplied DeltaTable.
+        _check_reader_protocol(table)
+        return table
+
+    def _table_ready(self) -> bool:
+        table = self.table_.get()
+        # Explicit time travel must not follow mutations of a caller-owned table.
+        return table is not None and (
+            self.version is None or self._table_version_pinned
+        )
+
+    def _provider_credentials(self) -> dict[str, str]:
+        if self.credential_provider_builder and (
+            provider := self.credential_provider_builder.build_credential_provider()
+        ):
+            return _get_credentials_from_provider_expiry_aware(provider) or {}
+        return {}
+
+    def _open_table(self, credential_provider_creds: dict[str, str]) -> None:
+        if self.table_.get() is not None:
+            self.table_uri()
+        from polars.io.delta._utils import _get_delta_lake_table
+
+        table = _get_delta_lake_table(
+            table_path=self.table_uri(),
+            version=self._resolved_version
+            if self._resolved_version is not None
+            else self.version,
+            storage_options=(
+                {**(self.storage_options or {}), **credential_provider_creds}
+                if self.storage_options is not None
+                or self.credential_provider_builder is not None
+                else None
+            ),
+            delta_table_options=self.delta_table_options,
+        )
+
+        # The reopen may have found another table at the URI (replaced since the
+        # version was pinned, possibly before a pickle round trip).
+        self._check_table_id(_table_id_of(table), table.version())
+        self.table_.set(table)
+        self._table_version_pinned = True
+
+    def __getstate__(self) -> dict[str, Any]:
+        self.table_uri()
+        state = self.__dict__.copy()
+        state.pop("_open_lock", None)
+        table = self.table_.get()
+        if (
+            table is not None
+            and self.version is None
+            and not self._table_version_pinned
+        ):
+            # The caller's loaded object is dropped from the state: save the version
+            # it holds (in memory, no I/O) so the restored scan reads exactly that
+            # snapshot, not an older resolved one or the latest.
+            state["_resolved_version"] = table.version()
+            state["_resolved_table_id"] = _table_id_of(table)
+        state["_pyarrow_frame"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__ = state
+        self._open_lock = threading.Lock()
+
+
+# Characters delta-rs leaves unescaped in cloud file_uris(): printable ASCII except the
+# URL path percent-encode set (space, `"`, `<`, `>`, backtick, `{` and `}`). Its URL
+# join reads `#` and `?` as fragment and query delimiters, so these stay unescaped too.
+_URL_PATH_SAFE = "!#$%&'()*+,-./:;=?@[\\]^_|~"
+
+
+def _dv_path_key(path: str, table_root: str | None) -> str:
+    """Return the deletion vector `path` as file_uris() gives it.
+
+    Below the table root, file_uris() decodes local paths and gives cloud paths as a
+    URL path, while deletion vector paths keep the log's percent-encoding.
+    """
+    from urllib.parse import quote, unquote
+
+    root = table_root if table_root and path.startswith(table_root) else ""
+    rel = unquote(path[len(root) :])
+    if "://" in path:
+        rel = quote(rel, safe=_URL_PATH_SAFE)
+    return root + rel
+
+
+def _extract_delta_deletion_vectors(
+    requested_paths: pl.DataFrame,
+    delta_deletion_vectors: pl.DataFrame,
+    table_root: str | None = None,
+) -> pl.DataFrame:
+    """
+    Extract the deletion_vectors for the provided requested_paths.
+
+    Input requested_paths schema is "path": String.
+    Output series schema is "selection_vector": List(Boolean), maintaining order.
+
+    The selection_vector from deltalake is a keep-mask (True = keep).
+
+    `table_root` is the table prefix of the requested paths (see `_table_root`).
+    """
+    assert requested_paths.schema == {"path": pl.String}
+
+    delta_dv_schema = {"filepath": pl.String, "selection_vector": pl.List(pl.Boolean)}
+    delta_deletion_vectors = delta_deletion_vectors.select(delta_dv_schema.keys())
+    assert delta_deletion_vectors.schema == delta_dv_schema
+
+    file_prefix = "file://" if sys.platform != "win32" else "file:///"
+    delta_deletion_vectors = delta_deletion_vectors.with_columns(
+        pl.col("filepath")
+        .str.replace("^lakefs://", "s3://")
+        .str.strip_prefix(file_prefix)
+    )
+    # Only paths with a percent-escape can differ from their file_uris() form.
+    filepath = delta_deletion_vectors["filepath"]
+    escaped = filepath.str.contains("%", literal=True).fill_null(False).arg_true()
+    if len(escaped) > 0:
+        keys = [_dv_path_key(p, table_root) for p in filepath.gather(escaped).to_list()]
+        delta_deletion_vectors = delta_deletion_vectors.with_columns(
+            filepath.clone().scatter(escaped, keys)
+        )
+    joined_df = (
+        requested_paths.lazy()
+        .with_columns(
+            pl.col("path")
+            .str.replace("^lakefs://", "s3://")
+            .str.strip_prefix(file_prefix)
+        )
+        .join(
+            delta_deletion_vectors.lazy(),
+            left_on="path",
+            right_on="filepath",
+            how="left",
+            maintain_order="left",
+        )
+        .select(["selection_vector"])
+        ._collect_eager()
+    )
+
+    assert joined_df.height == len(requested_paths)
+
+    return joined_df
+
+
+def _fetch_deletion_vectors(table: DeltaTable) -> pl.DataFrame | None:
+    """
+    Fetch the deletion_vectors, mapping file_uri to "deletion_vector".
+
+    Schema: {"filepath": pl.String, "selection_vector": pl.List(pl.Boolean)}
+
+    The selection_vector from deltalake is a keep-mask (True = keep), so
+    the more accurate term would be "selection_vector".
+
+    Returns None if the table has no deletion vectors.
+    """
+    import polars._utils.logging
+
+    verbose = polars._utils.logging.verbose()
+
+    dv_table = pl.DataFrame(table.deletion_vectors())
+
+    if verbose and dv_table.height > 0:
+        eprint(f"DeltaScanResolver: has deletion_vectors, file_count: {len(dv_table)}")
+
+    if len(dv_table) == 0:
+        return None
+
+    return dv_table
