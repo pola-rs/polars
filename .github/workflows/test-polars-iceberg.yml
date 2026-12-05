@@ -1,0 +1,157 @@
+name: Test polars-iceberg compatibility
+
+# Pairs of Polars and the polars-iceberg plugin that users can install:
+# * `released-polars`: the plugin of this checkout with released Polars versions, 2.1.0 (the first
+#   with the plugin) and the latest. They must negotiate the newest plugin ID they share and plan
+#   scans as PyIceberg does. The release of polars-iceberg runs this on the wheel it publishes.
+# * `released-plugin`: this Polars with polars-iceberg 0.1.1, which provides only `iceberg.v1`.
+#   Kept while Polars supports `iceberg.v1`.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
+    paths:
+      - crates/polars-iceberg/**
+      - crates/polars-io-ext-ffi/**
+      - crates/polars-python/src/io/iceberg_plugin/**
+      - py-polars/polars-iceberg/**
+      - py-polars/src/polars/io/iceberg/**
+      - py-polars/tests/unit/io/test_iceberg*.py
+      - py-polars/tests/unit/io/files/iceberg*/**
+      - py-polars/tests/unit/sql/test_catalogs.py
+      - .github/scripts/smoke_test_polars_iceberg.py
+      - .github/workflows/test-polars-iceberg.yml
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit SHA of the plugin to test
+        type: string
+      wheel-artifact:
+        description: >
+          Name of an artifact of this run holding the linux-x64 wheel to test. If omitted, build
+          the plugin from the checkout.
+        type: string
+
+concurrency:
+  group: test-polars-iceberg-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# As `test-python.yml`, whose Rust cache `released-plugin` restores.
+env:
+  RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  released-polars:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Empty: the latest release.
+        polars-version: ['2.1.0', '']
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Build polars-iceberg
+        if: ${{ !inputs.wheel-artifact }}
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --manifest-path py-polars/polars-iceberg/Cargo.toml --out dist
+          manylinux: auto
+          maturin-version: 1.15.0
+
+      - name: Download polars-iceberg wheel
+        if: ${{ inputs.wheel-artifact }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.wheel-artifact }}
+          path: dist
+
+      # PyIceberg is pinned: the smoke test writes delete files with its manifest writers.
+      - name: Install Polars and the plugin
+        env:
+          POLARS_VERSION: ${{ matrix.polars-version }}
+        run: |
+          pip install "polars${POLARS_VERSION:+==$POLARS_VERSION}" "pyiceberg[sql-sqlite]==0.12.*" pyarrow
+          pip install --no-deps --force-reinstall dist/*.whl
+
+      - name: Run smoke test
+        run: python .github/scripts/smoke_test_polars_iceberg.py
+
+  released-plugin:
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: py-polars
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free some disk space (remove unused packages)
+        uses: jlumbroso/free-disk-space@v1.3.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Create virtual environment
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/py-polars/.venv/bin" >> $GITHUB_PATH
+          echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/py-polars/.venv" >> $GITHUB_ENV
+
+      - name: Install Python dependencies
+        run: |
+          pip install uv
+          uv pip install -U typing-extensions
+          uv pip install --compile-bytecode -r requirements-dev.txt -r requirements-ci.txt --index-strategy=unsafe-best-match
+
+      - name: Set up Rust
+        run: rustup show
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: ImageVersion
+          shared-key: test-python
+          save-if: false
+
+      - name: Install Polars
+        run: |
+          uv pip uninstall polars-runtime-32 polars-runtime-64 polars-runtime-compat
+          pip install --no-deps -e .
+          maturin develop --manifest-path runtime/polars-runtime-32/Cargo.toml --features numa
+
+      - name: Install polars-iceberg 0.1.1
+        run: |
+          uv pip install --no-deps "polars-iceberg==0.1.1"
+          python -c 'import polars_iceberg'
+
+      - name: Run Iceberg tests
+        env:
+          POLARS_TIMEOUT_MS: 60000
+        run: >
+          pytest -n auto -m "not release and not benchmark and not docs"
+          tests/unit/io/test_iceberg.py tests/unit/io/test_iceberg_plugin.py
+          tests/unit/io/test_iceberg_plugin_suite.py tests/unit/io/test_iceberg_delete.py
+          tests/unit/sql/test_catalogs.py
