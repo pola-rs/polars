@@ -984,7 +984,11 @@ def test_collect_batches_stopped_early_releases_a_request_held_by_a_context(
             lf = register_io_source(source, schema={"a": pl.Int64})
             self.batches = lf.collect_batches(chunk_size=1, lazy=True)
             if poll:
-                next(self.batches)  # Then the worker waits for the next poll.
+                try:
+                    next(self.batches)  # Then the worker waits for the next poll.
+                except ValueError:
+                    # The in-memory engine runs the whole source before any batch.
+                    assert fails
 
     def make(poll: bool) -> weakref.ref[Request]:
         return weakref.ref(Request(poll))
