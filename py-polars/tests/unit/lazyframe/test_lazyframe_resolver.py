@@ -11,6 +11,7 @@ import threading
 import time
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context, ContextVar
 from functools import reduce
 from itertools import chain, cycle
@@ -230,6 +231,69 @@ def test_lazyframe_resolver_shared_schema() -> None:
     assert q.collect_schema() == pl.Schema({"a": pl.Int64})
     assert resolver.calls == ["shared"]
     assert q.collect().height == 4
+
+
+_DECLINING_SHARED_SCHEMA_SCRIPT = """
+import os
+import sys
+import warnings
+
+# One core makes the thread that finished the first task likely to be preempted
+# before it is idle again.
+os.sched_setaffinity(0, {int(sys.argv[1])})
+
+import polars as pl
+from polars.lazyframe.resolver import LazyFrameResolver
+from polars.lazyframe.resolver._resolver import _SharedSchemaResolver
+
+class Resolver(_SharedSchemaResolver, LazyFrameResolver):
+    def schema(self):
+        return {"a": pl.Int64}
+
+    def _try_shared_schema(self):
+        return None
+
+    def _unshared_schema(self):
+        return {"a": pl.Int64}
+
+    def resolve_lazyframe(self, **kwargs):
+        return pl.LazyFrame({"a": [1]})
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    assert Resolver().lazy().collect_schema() == pl.Schema({"a": pl.Int64})
+assert [str(w.message) for w in caught] == []
+"""
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "sched_setaffinity"), reason="needs to pin the process to a core"
+)
+def test_lazyframe_resolver_schema_fallback_does_not_hit_the_blocking_limit() -> None:
+    # The shared attempt and the fallback to the unshared schema run in one blocking
+    # task: as two, the second can need a new thread while the first is not idle yet,
+    # which at a limit of 2 warned (a race: about one run in twenty on one core).
+    env = {**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "2"}
+    cpus = sorted(os.sched_getaffinity(0))
+
+    def run(i: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _DECLINING_SHARED_SCHEMA_SCRIPT,
+                str(cpus[i % len(cpus)]),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    # A subprocess per trial: the pool's size is read once, the warning given once.
+    with ThreadPoolExecutor(8) as executor:
+        failures = [r.stderr for r in executor.map(run, range(64)) if r.returncode]
+    assert failures == []
 
 
 def test_lazyframe_resolver_shared_schema_declined() -> None:
