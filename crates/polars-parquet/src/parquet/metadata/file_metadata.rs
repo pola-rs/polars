@@ -241,6 +241,10 @@ impl FileMetadata {
             footer_buf = buf;
         }
 
+        if !unrecognized.is_empty() {
+            ignore_unrecognized_bounds(&mut row_groups, &schema_descr);
+        }
+
         let mut max_row_group_height = 0;
         let row_groups = row_groups
             .into_iter()
@@ -270,6 +274,36 @@ impl FileMetadata {
     }
 }
 
+/// Drops the min/max statistics, and the sorting columns from the first one on, of the leaves
+/// whose logical type this reader doesn't recognise: they need not hold for the values it
+/// reads, which are only those of the physical type.
+fn ignore_unrecognized_bounds(row_groups: &mut [CompactRowGroup], schema_descr: &SchemaDescriptor) {
+    let is_unrecognized = |leaf: usize| {
+        schema_descr.columns().get(leaf).is_some_and(|column| {
+            column.descriptor.primitive_type.logical_type
+                == Some(PrimitiveLogicalType::Unrecognized)
+        })
+    };
+    for rg in row_groups {
+        for (leaf, chunk) in rg.columns.iter_mut().enumerate() {
+            if is_unrecognized(leaf)
+                && let Some(stats) = chunk.meta_data.as_mut().and_then(|m| m.statistics.as_mut())
+            {
+                stats.min_value = None;
+                stats.max_value = None;
+            }
+        }
+        // later sorting columns only order the ties of an earlier one
+        if let Some(sorting_columns) = &mut rg.sorting_columns
+            && let Some(end) = sorting_columns
+                .iter()
+                .position(|sorting| is_unrecognized(sorting.column_idx as usize))
+        {
+            sorting_columns.truncate(end);
+        }
+    }
+}
+
 /// Parses [`ColumnOrder`] from Thrift definition. The list must hold one order
 /// per leaf column; any other length says nothing about the leaves.
 fn parse_column_orders(
@@ -285,12 +319,6 @@ fn parse_column_orders(
             .iter()
             .zip(orders.iter())
             .map(|(column, order)| match order {
-                // column order cannot apply on a leaf whose logical type is unrecognized
-                _ if column.descriptor.primitive_type.logical_type
-                    == Some(PrimitiveLogicalType::Unrecognized) =>
-                {
-                    ColumnOrder::Unsupported
-                },
                 ColumnOrderTag::TypeDefined => {
                     let sort_order = get_sort_order(
                         &column.descriptor.primitive_type.logical_type,

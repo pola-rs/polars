@@ -1287,9 +1287,6 @@ fn chunk_int_range(
 ) -> Option<(i128, i128)> {
     use polars_parquet::parquet::schema::types::PhysicalType;
 
-    if chunk.has_unrecognized_logical_type() {
-        return None;
-    }
     let bounds = chunk.raw_bounds(footer_buf)?;
     if !(bounds.min_is_exact && bounds.max_is_exact) {
         return None;

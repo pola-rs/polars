@@ -670,7 +670,7 @@ fn read_column_order(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<C
 /// Kept as `polars_parquet_format::LogicalType` so polars's `SchemaElement`
 /// consumer (`SchemaDescriptor::try_from_thrift`) sees the same shape it
 /// always has. A variant this reader does not know is skipped and decodes as
-/// `None`; a leaf annotated with it gets `PrimitiveLogicalType::Unrecognized`.
+/// `None`; a field annotated with it gets an `Unrecognized` logical type.
 fn read_logical_type(
     prot: &mut ThriftSliceInputProtocol<'_>,
 ) -> ParquetResult<Option<polars_parquet_format::LogicalType>> {

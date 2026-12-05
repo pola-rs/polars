@@ -5,7 +5,7 @@ use super::compact::{CompactColumnChunk, CompactColumnMetaData, CompactStatistic
 use crate::parquet::compression::Compression;
 use crate::parquet::encryption::decrypt::{ColumnChunkDecryption, CryptoContext};
 use crate::parquet::error::{ParquetError, ParquetResult};
-use crate::parquet::schema::types::{PhysicalType, PrimitiveLogicalType};
+use crate::parquet::schema::types::PhysicalType;
 use crate::parquet::statistics::Statistics;
 
 /// Metadata for a column chunk.
@@ -86,12 +86,6 @@ impl ColumnChunkMetadata {
     /// The [`PhysicalType`] of this column.
     pub fn physical_type(&self) -> PhysicalType {
         self.descriptor().descriptor.primitive_type.physical_type
-    }
-
-    /// Whether this column's logical type is one this reader doesn't recognise.
-    pub fn has_unrecognized_logical_type(&self) -> bool {
-        self.descriptor().descriptor.primitive_type.logical_type
-            == Some(PrimitiveLogicalType::Unrecognized)
     }
 
     /// Decodes the raw statistics into [`Statistics`].

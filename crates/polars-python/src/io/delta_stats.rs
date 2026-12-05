@@ -80,11 +80,6 @@ pub fn delta_file_stats(buf: &[u8]) -> PolarsResult<FileStats> {
 
             let null_count = chunk.null_count();
             leaf.null_count = leaf.null_count.zip(null_count).map(|(a, b)| a + b);
-            if chunk.has_unrecognized_logical_type() {
-                leaf.min = Extreme::Unusable;
-                leaf.max = Extreme::Unusable;
-                continue;
-            }
 
             let stats = chunk
                 .statistics(&metadata.footer_buf)

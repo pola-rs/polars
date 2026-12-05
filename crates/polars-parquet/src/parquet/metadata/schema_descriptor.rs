@@ -100,30 +100,13 @@ impl SchemaDescriptor {
         &self.fields
     }
 
-    /// Errors where [`Self::into_thrift`] would (a field with a logical type that can't be
-    /// written, i.e. one the reader didn't recognise), without building the elements.
+    /// Errors where [`Self::into_thrift`] would (e.g. on a logical type the reader didn't
+    /// recognise), without cloning the schema.
     pub(crate) fn check_writable(&self) -> ParquetResult<()> {
-        fn check(type_: &ParquetType) -> ParquetResult<()> {
-            match type_ {
-                ParquetType::PrimitiveType(primitive) => {
-                    if let Some(logical_type) = primitive.logical_type {
-                        polars_parquet_format::LogicalType::try_from(logical_type)?;
-                    }
-                },
-                ParquetType::GroupType {
-                    logical_type,
-                    fields,
-                    ..
-                } => {
-                    if let Some(logical_type) = *logical_type {
-                        polars_parquet_format::LogicalType::try_from(logical_type)?;
-                    }
-                    fields.iter().try_for_each(check)?;
-                },
-            }
-            Ok(())
-        }
-        self.fields.iter().try_for_each(check)
+        // the root element that `into_thrift` adds can't fail
+        self.fields
+            .iter()
+            .try_for_each(|field| field.to_thrift().map(drop))
     }
 
     pub(crate) fn into_thrift(self) -> ParquetResult<Vec<SchemaElement>> {

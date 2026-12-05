@@ -7420,11 +7420,11 @@ def _write_patched_parquet(
     return io.BytesIO(body + footer + len(footer).to_bytes(4, "little") + b"PAR1")
 
 
-def _unrecognized_type(prev_field_id: int, fields: bytes = b"") -> bytes:
+def _unrecognized_type(prev_field_id: int) -> bytes:
     # `logical_type` (id 10) following field `prev_field_id` of a `SchemaElement`,
-    # set to a union variant (id 100) this reader doesn't know, holding `fields`
+    # set to an (empty) union variant (id 100) this reader doesn't know
     header = (10 - prev_field_id) << 4 | 0x0C  # struct field
-    return bytes([header, 0x0C, 0xC8, 0x01]) + fields + b"\x00\x00"
+    return bytes([header, 0x0C, 0xC8, 0x01, 0x00, 0x00])
 
 
 UINT64_TYPE, STRING_TYPE = b"\x4c\xac\x13\x40\x12\x00\x00", b"\x4c\x1c\x00\x00"
