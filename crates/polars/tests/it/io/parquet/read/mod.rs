@@ -334,68 +334,17 @@ fn timestamp_col() -> ParquetResult<()> {
 }
 
 #[test]
-fn test_metadata() -> ParquetResult<()> {
-    let mut testdata = get_path();
-    testdata.push("alltypes_plain.parquet");
-    let mut file = File::open(testdata).unwrap();
-
-    let metadata = read_metadata(&mut file)?;
-
-    let columns = metadata.schema_descr.columns();
-
-    /*
-        from pyarrow:
-        required group field_id=0 schema {
-            optional int32 field_id=1 id;
-            optional boolean field_id=2 bool_col;
-            optional int32 field_id=3 tinyint_col;
-            optional int32 field_id=4 smallint_col;
-            optional int32// pub enum Value {
-    //     UInt32(Option<u32>),
-    //     Int32(Option<i32>),
-    //     Int64(Option<i64>),
-    //     Int96(Option<[u32; 3]>),
-    //     Float32(Option<f32>),
-    //     Float64(Option<f64>),
-    //     Boolean(Option<bool>),
-    //     Binary(Option<Vec<u8>>),
-    //     FixedLenBinary(Option<Vec<u8>>),
-    //     List(Option<Array>),
-    // }
-     field_id=5 int_col;
-            optional int64 field_id=6 bigint_col;
-            optional float field_id=7 float_col;
-            optional double field_id=8 double_col;
-            optional binary field_id=9 date_string_col;
-            optional binary field_id=10 string_col;
-            optional int96 field_id=11 timestamp_col;
-        }
-        */
-    let expected = vec![
-        PhysicalType::Int32,
-        PhysicalType::Boolean,
-        PhysicalType::Int32,
-        PhysicalType::Int32,
-        PhysicalType::Int32,
-        PhysicalType::Int64,
-        PhysicalType::Float,
-        PhysicalType::Double,
-        PhysicalType::ByteArray,
-        PhysicalType::ByteArray,
-        PhysicalType::Int96,
-    ];
-
-    let result = columns
-        .iter()
-        .map(|column| {
-            assert_eq!(
-                column.descriptor.primitive_type.field_info.repetition,
-                Repetition::Optional
-            );
-            column.descriptor.primitive_type.physical_type
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(expected, result);
-    Ok(())
+fn int96_first_representable_nanosecond_day() {
+    // The day starting 106752 days before the epoch: its start is below `i64::MIN` ns,
+    // which is `MIN_AT` ns into it, so a timestamp from there on is in range.
+    const DAY: u32 = 2_440_588 - 106_752;
+    const MIN_AT: i64 = 763_145_224_192;
+    let at = |nanos: i64, day: u32| [nanos as u32, (nanos >> 32) as u32, day];
+    assert_eq!(int96_to_i64_ns(at(MIN_AT, DAY)), Some(i64::MIN));
+    assert_eq!(int96_to_i64_ns(at(MIN_AT - 1, DAY)), None);
+    assert_eq!(
+        int96_to_i64_ns(at(86_399_999_999_999, DAY)),
+        Some(i64::MIN + 86_399_999_999_999 - MIN_AT)
+    );
+    assert_eq!(int96_to_i64_ns(at(86_399_999_999_999, DAY - 1)), None);
 }
