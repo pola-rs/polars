@@ -97,7 +97,9 @@ impl PythonDslResolver {
         method: &str,
         extract: fn(Python<'_>, Py<PyAny>) -> PolarsResult<T>,
     ) -> PolarsResult<impl Future<Output = PolarsResult<T>> + Send + use<T>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, method))?;
+        // Bound here, on the caller's thread: the worker runs it in the caller's context.
+        let schema_fn =
+            Python::attach(|py| bind_caller_context(py, self.resolver.getattr(py, method)?))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
             Python::attach(|py| {
