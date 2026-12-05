@@ -794,28 +794,21 @@ impl LazyFrame {
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
         let blocked = scope.as_ref().map(|s| Arc::clone(&s.blocked));
+        let runner_blocked = blocked.clone();
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
-                let send_result = match send.try_send(Ok(df)) {
-                    Err(std::sync::mpsc::TrySendError::Full(df)) => {
-                        // Waiting for the consumer: the query is not reachable through this
-                        // worker meanwhile.
-                        let _blocked = blocked.as_ref().map(|b| b());
-                        send.send(df).map_err(|e| e.0)
-                    },
-                    Ok(()) => Ok(()),
-                    Err(std::sync::mpsc::TrySendError::Disconnected(df)) => Err(df),
-                };
+                let send_result = send_or_wait(&send, Ok(df), blocked.as_ref());
                 Ok(send_result.is_err())
             }),
             maintain_order,
             chunk_size,
         )?;
         let runner = move || {
+            let enter = scope.as_ref().map(|s| (s.reserve)());
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _scope = scope.as_ref().map(|s| (s.enter)());
+                let _scope = enter.map(|enter| enter());
                 let engine = ldf.resolve_engine(engine);
                 // `POLARS_AUTO_STREAMING` plans as it executes.
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -873,7 +866,7 @@ impl LazyFrame {
                         Err(ldf) => ldf.collect_with_engine(engine),
                     };
                     if let Err(e) = result {
-                        runner_send.send(Err(e)).ok();
+                        send_or_wait(&runner_send, Err(e), runner_blocked.as_ref()).ok();
                     }
                     return;
                 }
@@ -2587,11 +2580,30 @@ struct HeldQuery {
 /// Python context for resolver callbacks). What the functions return is dropped when done.
 #[derive(Clone)]
 pub struct WorkerScope {
-    /// Called on each worker thread that plans or executes the query.
-    pub enter: Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>,
+    /// Called on the thread that spawns a worker that plans or executes the query, before it
+    /// spawns it; the function it returns is called on the worker.
+    pub reserve: Arc<dyn Fn() -> Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send> + Send + Sync>,
     /// Called when a worker has to wait for the consumer to poll a batch: its scope no more
     /// keeps what it holds reachable meanwhile.
     pub blocked: Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>,
+}
+
+/// Send `item` to the consumer, waiting for it if the channel is full. While waiting, the
+/// worker's scope is marked blocked: what it holds is not reachable through this worker.
+#[cfg(feature = "async")]
+fn send_or_wait<T>(
+    send: &SyncSender<T>,
+    item: T,
+    blocked: Option<&Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>>,
+) -> Result<(), T> {
+    match send.try_send(item) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(item)) => {
+            let _blocked = blocked.map(|b| b());
+            send.send(item).map_err(|e| e.0)
+        },
+        Err(std::sync::mpsc::TrySendError::Disconnected(item)) => Err(item),
+    }
 }
 
 impl HeldQuery {
@@ -2600,10 +2612,12 @@ impl HeldQuery {
         if let Some(planned) = self.planned.take() {
             let runner_send = self.runner_send.clone();
             let scope = self.scope.take();
+            let blocked = scope.as_ref().map(|s| Arc::clone(&s.blocked));
+            let enter = scope.as_ref().map(|s| (s.reserve)());
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _scope = scope.as_ref().map(|s| (s.enter)());
+                let _scope = enter.map(|enter| enter());
                 if let Err(e) = planned.run() {
-                    runner_send.send(Err(e)).ok();
+                    send_or_wait(&runner_send, Err(e), blocked.as_ref()).ok();
                 }
             });
         }
