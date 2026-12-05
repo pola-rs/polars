@@ -140,7 +140,13 @@ impl EnterPolarsExt for Python<'_> {
         // that one is an entry of its own, whose resolvers it notifies before executing.
         let ret = self.detach(|| {
             catch_polars_abort(AssertUnwindSafe(|| {
-                polars_plan::plans::optimizer::call_dsl_resolvers::without_deferred_after_resolve(f)
+                // Likewise it binds its resolvers to the context active in Python now, not to
+                // the one a Polars worker entered for the callback this call came from.
+                polars_utils::python_thread_pool::without_entered_context(|| {
+                    polars_plan::plans::optimizer::call_dsl_resolvers::without_deferred_after_resolve(
+                        f,
+                    )
+                })
             }))
         });
         match ret {
