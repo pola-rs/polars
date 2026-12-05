@@ -318,7 +318,7 @@ impl IcebergSchema {
 
     /// The schema of a data file, as [`Self::from_arrow_schema`]. A file written without field
     /// IDs (e.g. imported with `add_files`) is read with the table's name mapping, which
-    /// `table` (the projected table columns) carries if `table_has_name_mapping`: its fields
+    /// `table` (the table columns) carries if `table_has_name_mapping`: its fields
     /// take the ID of the table field whose mapped names hold their name, as in Iceberg Java.
     ///
     /// Fields without an ID (unmapped fields, or fields of a file that has IDs on only some
