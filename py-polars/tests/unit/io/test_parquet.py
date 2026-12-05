@@ -7527,10 +7527,9 @@ def test_read_parquet_unrecognized_type_keeps_extension_28627() -> None:
 
 
 def test_read_parquet_unrecognized_type_ignores_bounds_28627() -> None:
-    # the min/max of a leaf with a logical type polars doesn't recognise need not
-    # bound its values, so they don't prune its row groups (even under
-    # IEEE_754_TOTAL_ORDER, which, unlike TYPE_ORDER, its physical type defines);
-    # those of a recognised leaf still do
+    # the min/max of a leaf with a logical type polars doesn't recognise should not
+    # be using metadata to prune rows based on bounds/ordering of the physical
+    # type - no guarantee that physical/logical values are ordered the same
     patches = {
         UNTYPED_X: UNRECOGNIZED_X,
         # `column_orders` (id 7) of `x`: TYPE_ORDER -> IEEE_754_TOTAL_ORDER
@@ -7544,9 +7543,8 @@ def test_read_parquet_unrecognized_type_ignores_bounds_28627() -> None:
 
 
 def test_read_parquet_unrecognized_type_ignores_sorting_columns_28627() -> None:
-    # rows sorted by a logical type polars doesn't recognise need not be sorted by
-    # the physical values it reads, nor by a later sorting column (which only
-    # orders their ties)
+    # rows sorted by a logical type polars doesn't recognise need not be
+    # sorted by the physical values it reads, nor by a later sorting column
     tbl = pa.table({"x": pa.array([1, 2**64 - 1], pa.uint64()), "y": [2, 1]})
     f = _write_patched_parquet(
         tbl,
