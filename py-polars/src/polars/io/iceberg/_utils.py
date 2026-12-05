@@ -1201,6 +1201,27 @@ class IcebergStatisticsLoader:
         return pl.concat(out, how="horizontal")
 
 
+def _expand_struct_null_count(
+    value: int | None, dtype: pl.DataType
+) -> dict[str, Any] | int | None:
+    """
+    Expand a scalar null count to the per-field shape of `null_count_dtype`.
+
+    `null_value_counts` for a STRUCT field counts rows where the whole struct
+    is null. A null struct implies every field is null in those rows, so the
+    parent count is a valid (conservative) per-field count: the true per-field
+    count is at least the parent count, so the skip-batch predicate can never
+    wrongly prune a file from it.
+    """
+    if value is None or not isinstance(dtype, pl.Struct):
+        return value
+
+    return {
+        field.name: _expand_struct_null_count(value, field.dtype)
+        for field in dtype.fields
+    }
+
+
 @dataclass
 class IcebergColumnStatisticsLoader:
     column_name: str
@@ -1251,7 +1272,12 @@ class IcebergColumnStatisticsLoader:
         assert len(self.null_count) == expected_height
 
         out = pl.Series(
-            f"{c}_nc", self.null_count, dtype=null_count_dtype(self.column_dtype)
+            f"{c}_nc",
+            [
+                _expand_struct_null_count(v, self.column_dtype)
+                for v in self.null_count
+            ],
+            dtype=null_count_dtype(self.column_dtype),
         ).to_frame()
 
         if self.load_from_bytes_impl is None:

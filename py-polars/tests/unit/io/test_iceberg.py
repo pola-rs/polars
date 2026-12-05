@@ -10474,6 +10474,77 @@ def test_scan_iceberg_statistics_without_metrics() -> None:
     assert loader.finish(1, None).row(0) == (None, None, None)
 
 
+def test_scan_iceberg_statistics_struct_null_value_counts() -> None:
+    from types import SimpleNamespace
+
+    from polars.io.iceberg._utils import IcebergColumnStatisticsLoader
+
+    # A STRUCT column carries a per-field null count, but `null_value_counts`
+    # for the parent STRUCT field is a single scalar per file (gh#31402).
+    loader = IcebergColumnStatisticsLoader(
+        column_name="meta",
+        column_dtype=pl.Struct({"k": pl.Int32, "v": pl.String}),
+        field_id=15,
+        load_from_bytes_impl=None,
+        null_count=[],
+        min_values=[],
+        max_values=[],
+    )
+
+    # Case 1: mixed files - one file omits the parent count, one sets it.
+    loader.push_file_statistics(
+        SimpleNamespace(  # type: ignore[arg-type]
+            null_value_counts={}, lower_bounds=None, upper_bounds=None
+        )
+    )
+    loader.push_file_statistics(
+        SimpleNamespace(  # type: ignore[arg-type]
+            null_value_counts={15: 1}, lower_bounds=None, upper_bounds=None
+        )
+    )
+
+    stats = loader.finish(2, None)
+    assert stats.schema["meta_nc"] == pl.Struct(
+        {"k": pl.UInt32, "v": pl.UInt32}
+    )
+    assert stats.row(0) == (None, None, None)
+    assert stats.row(1) == ({"k": 1, "v": 1}, None, None)
+
+    # Case 2: every file sets the parent count.
+    loader = IcebergColumnStatisticsLoader(
+        column_name="meta",
+        column_dtype=pl.Struct({"k": pl.Int32, "v": pl.String}),
+        field_id=15,
+        load_from_bytes_impl=None,
+        null_count=[],
+        min_values=[],
+        max_values=[],
+    )
+    loader.push_file_statistics(
+        SimpleNamespace(  # type: ignore[arg-type]
+            null_value_counts={15: 1}, lower_bounds=None, upper_bounds=None
+        )
+    )
+    assert loader.finish(1, None).row(0) == ({"k": 1, "v": 1}, None, None)
+
+    # Nested structs expand recursively.
+    loader = IcebergColumnStatisticsLoader(
+        column_name="meta",
+        column_dtype=pl.Struct({"a": pl.Struct({"b": pl.Int64})}),
+        field_id=15,
+        load_from_bytes_impl=None,
+        null_count=[],
+        min_values=[],
+        max_values=[],
+    )
+    loader.push_file_statistics(
+        SimpleNamespace(  # type: ignore[arg-type]
+            null_value_counts={15: 2}, lower_bounds=None, upper_bounds=None
+        )
+    )
+    assert loader.finish(1, None).row(0) == ({"a": {"b": 2}}, None, None)
+
+
 @pytest.mark.write_disk
 def test_scan_iceberg_v3_nested_field_initial_default(tmp_path: Path) -> None:
     tbl, catalog = new_iceberg_table(
