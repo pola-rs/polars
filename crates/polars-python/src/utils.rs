@@ -136,7 +136,13 @@ impl EnterPolarsExt for Python<'_> {
             std::hint::cold_path();
             schedule_polars_timeout(self)
         });
-        let ret = self.detach(|| catch_polars_abort(AssertUnwindSafe(f)));
+        // A plan-time callback of a query planning on this thread may collect another one:
+        // that one is an entry of its own, whose resolvers it notifies before executing.
+        let ret = self.detach(|| {
+            catch_polars_abort(AssertUnwindSafe(|| {
+                polars_plan::plans::optimizer::call_dsl_resolvers::without_deferred_after_resolve(f)
+            }))
+        });
         match ret {
             Ok(Ok(ret)) => Ok(ret),
             Ok(Err(err)) => Err(PyErr::from(err.into())),
