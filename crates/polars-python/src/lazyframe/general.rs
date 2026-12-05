@@ -786,9 +786,12 @@ impl PyLazyFrame {
         // The resolvers run on the workers, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
         let scope = polars_lazy::frame::WorkerScope {
-            enter: {
+            reserve: {
                 let caller_context = caller_context.clone();
-                Arc::new(move || Box::new(caller_context.enter()) as Box<dyn std::any::Any>)
+                Arc::new(move || {
+                    let reservation = caller_context.reserve();
+                    Box::new(move || Box::new(reservation.enter()) as Box<dyn std::any::Any>)
+                })
             },
             blocked: {
                 let caller_context = caller_context.clone();

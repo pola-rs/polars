@@ -22,6 +22,7 @@ import pytest
 import polars as pl
 from polars._plr import ComputeError
 from polars.exceptions import ShapeError
+from polars.io.plugins import register_io_source
 from polars.lazyframe.resolver import LazyFrameResolver
 from polars.lazyframe.resolver._resolver import (
     ResolvedLazyFrameProps,
@@ -941,13 +942,25 @@ def test_lazyframe_resolver_nested_query_keeps_an_explicitly_empty_context() -> 
     assert seen == ["gray", "gray", "gray"]
 
 
-def test_collect_batches_stopped_early_releases_a_request_held_by_a_context() -> None:
+@pytest.mark.parametrize("fails", [False, True])
+def test_collect_batches_stopped_early_releases_a_request_held_by_a_context(
+    fails: bool,
+) -> None:
     request_var: ContextVar[object] = ContextVar("request")
+
+    def source(*_: Any, **__: Any) -> Iterator[pl.DataFrame]:
+        yield pl.DataFrame({"a": [0]})
+        yield pl.DataFrame({"a": [1]})
+        if fails:
+            # The worker then waits to hand the error over: the iterator is stopped.
+            msg = "source failed"
+            raise ValueError(msg)
+        yield pl.DataFrame({"a": [2]})
 
     class Request:
         def __init__(self, poll: bool) -> None:
             request_var.set(self)  # The copy of the context Polars keeps holds it.
-            lf = pl.LazyFrame({"a": range(3)})
+            lf = register_io_source(source, schema={"a": pl.Int64})
             self.batches = lf.collect_batches(chunk_size=1, lazy=True)
             if poll:
                 next(self.batches)  # Then the worker waits for the next poll.
