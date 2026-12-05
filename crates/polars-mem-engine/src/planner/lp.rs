@@ -3,6 +3,8 @@ use polars_core::runtime::RAYON;
 use polars_expr::state::ExecutionState;
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::sink::CallbackSinkType;
+#[cfg(feature = "python")]
+use polars_utils::aliases::PlHashSet;
 use polars_utils::unique_id::UniqueId;
 use rayon::iter::{IndexedParallelIterator as _, IntoParallelIterator as _, ParallelIterator as _};
 use recursive::recursive;
@@ -177,6 +179,50 @@ pub fn create_multiple_physical_plans(
     })
 }
 
+/// What a Python scan function says about the predicates it is given.
+#[cfg(feature = "python")]
+#[derive(Default)]
+struct PyArrowPushdownPolicy {
+    /// The scan may return rows that the predicate it was given excludes: the engine applies the
+    /// whole predicate to what it returns.
+    reapply_predicate: bool,
+    /// Predicates that use any of these columns are not given to the scan.
+    declined_columns: PlHashSet<PlSmallStr>,
+}
+
+/// The policy a scan function declares with its `_polars_pyarrow_pushdown` attribute, a dict
+/// with `reapply` (bool) and `declined` (list of column names): a scan whose dataset is not
+/// exact (as `scan_delta(use_pyarrow=True)` creates).
+#[cfg(feature = "python")]
+fn pyarrow_pushdown_policy(
+    scan_fn: Option<&polars_utils::python_function::PythonFunction>,
+) -> PolarsResult<PyArrowPushdownPolicy> {
+    use pyo3::prelude::*;
+
+    let Some(scan_fn) = scan_fn else {
+        return Ok(PyArrowPushdownPolicy::default());
+    };
+    Python::attach(|py| {
+        let Ok(policy) = scan_fn.0.bind(py).getattr("_polars_pyarrow_pushdown") else {
+            return Ok(PyArrowPushdownPolicy::default());
+        };
+        let read = || -> PyResult<PyArrowPushdownPolicy> {
+            Ok(PyArrowPushdownPolicy {
+                reapply_predicate: policy.get_item("reapply")?.extract()?,
+                declined_columns: policy
+                    .get_item("declined")?
+                    .extract::<Vec<String>>()?
+                    .into_iter()
+                    .map(PlSmallStr::from)
+                    .collect(),
+            })
+        };
+        read().map_err(
+            |e| polars_err!(ComputeError: "invalid `_polars_pyarrow_pushdown` of a scan function: {e}"),
+        )
+    })
+}
+
 #[cfg(feature = "python")]
 #[allow(clippy::type_complexity)]
 pub fn python_scan_predicate(
@@ -199,6 +245,7 @@ pub fn python_scan_predicate(
             use polars_plan::plans::MintermIter;
             use polars_plan::plans::python::ArrowPredicate;
             use polars_plan::plans::python::pyarrow::aexpr_to_pyarrow;
+            use polars_plan::utils::aexpr_to_leaf_names_iter;
             use polars_utils::python_function::PythonObject;
             use pyo3::prelude::*;
 
@@ -207,6 +254,7 @@ pub fn python_scan_predicate(
             let residual_predicate_expr_ir = if options.n_rows.is_none() {
                 let mut residual_predicate_nodes: Vec<Node> = vec![];
                 let mut convertible_nodes: Vec<Node> = vec![];
+                let pushdown = pyarrow_pushdown_policy(options.scan_fn.as_ref())?;
 
                 // Try converting all the nodes arena style
                 let pyarrow_predicate: Option<PythonObject> = Python::attach(
@@ -216,7 +264,11 @@ pub fn python_scan_predicate(
                         )?;
                         let mut combined: Option<Bound<'_, PyAny>> = None;
                         for node in MintermIter::new(e.node(), expr_arena) {
-                            if let Some(pa) =
+                            if aexpr_to_leaf_names_iter(node, expr_arena)
+                                .any(|name| pushdown.declined_columns.contains(name))
+                            {
+                                residual_predicate_nodes.push(node);
+                            } else if let Some(pa) =
                                 aexpr_to_pyarrow(py, &pc, node, expr_arena, &options.schema)
                             {
                                 convertible_nodes.push(node);
@@ -250,13 +302,19 @@ pub fn python_scan_predicate(
                         .unwrap();
                     let predicate_expr_ir = ExprIR::from_node(combined_node, expr_arena);
 
-                    let has_residual = !residual_predicate_nodes.is_empty();
+                    // A scan that cannot vouch for what it returns has the whole predicate
+                    // applied again.
+                    let has_residual =
+                        pushdown.reapply_predicate || !residual_predicate_nodes.is_empty();
                     options.predicate = PythonPredicate::PyArrow(ArrowPredicate {
                         predicate: predicate_expr_ir,
                         pyarrow_predicate,
                         has_residual,
                     });
 
+                    if pushdown.reapply_predicate {
+                        residual_predicate_nodes = vec![e.node()];
+                    }
                     residual_predicate_nodes
                         .into_iter()
                         .fold(None, |acc, node| {
