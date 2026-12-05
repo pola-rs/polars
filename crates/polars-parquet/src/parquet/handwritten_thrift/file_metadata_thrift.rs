@@ -47,19 +47,40 @@ fn bool_field(f: &FieldIdentifier, name: &str) -> ParquetResult<bool> {
         .ok_or_else(|| ParquetError::oos(format!("{name} is not a boolean field")))
 }
 
-/// Decode a Thrift list by reading the prefix and invoking `read_one` for
-/// each element. Pre-sizes the `Vec` from the list header.
+/// Decode a Thrift list, calling `read_one` per element. Every element takes
+/// at least one byte, so the count can't exceed the remaining input.
 #[inline]
 fn read_list<T>(
     prot: &mut ThriftSliceInputProtocol<'_>,
     mut read_one: impl FnMut(&mut ThriftSliceInputProtocol<'_>) -> ParquetResult<T>,
 ) -> ParquetResult<Vec<T>> {
-    let list = prot.read_list_begin()?;
-    let mut v = Vec::with_capacity(list.size.max(0) as usize);
-    for _ in 0..list.size {
+    let size = prot.read_list_begin()?.size as usize;
+    let remaining = prot.as_slice().len();
+    if size > remaining {
+        return Err(ParquetError::oos(format!(
+            "list count {size} exceeds remaining input of {remaining} bytes"
+        )));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(size)?;
+    for _ in 0..size {
         v.push(read_one(prot)?);
     }
     Ok(v)
+}
+
+/// Read a Thrift `binary` as an uncopied [`ByteRange`] relative to `origin_ptr`.
+#[inline]
+fn read_byte_range(
+    prot: &mut ThriftSliceInputProtocol<'_>,
+    origin_ptr: *const u8,
+) -> ParquetResult<ByteRange> {
+    let len = prot.read_vlq()?;
+    let len = u32::try_from(len)
+        .map_err(|_| ParquetError::oos(format!("binary length {len} exceeds u32::MAX")))?;
+    let offset = prot.offset_from(origin_ptr);
+    prot.skip_bytes(len as usize)?;
+    Ok(ByteRange { offset, len })
 }
 
 /// Walk a Thrift struct's fields, dispatching on id; unmatched ids skip.
@@ -334,12 +355,7 @@ fn read_column_chunk(
         6 => column_index_offset = Some(prot.read_i64()?),
         7 => column_index_length = Some(prot.read_i32()?),
         8 => crypto_metadata = Some(read_column_crypto_metadata(prot)?),
-        9 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            encrypted_column_metadata = Some(ByteRange { offset, len });
-        },
+        9 => encrypted_column_metadata = Some(read_byte_range(prot, origin_ptr)?),
     });
 
     // Encrypted column metadata without crypto metadata is out of spec, and is ignored.
@@ -540,25 +556,13 @@ fn read_statistics(
     let mut is_min_value_exact: Option<bool> = None;
 
     // Ids 1/2 (deprecated max/min from pre-2019 writers): skip without alloc.
-    // Ids 5/6 (max_value/min_value): record (offset, len) into the shared
-    // footer; skip the bytes themselves.
     read_struct_fields!(prot, |f| {
         1 => prot.skip_binary()?,
         2 => prot.skip_binary()?,
         3 => null_count = Some(prot.read_i64()?),
         4 => distinct_count = Some(prot.read_i64()?),
-        5 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            max_value = Some(ByteRange { offset, len });
-        },
-        6 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            min_value = Some(ByteRange { offset, len });
-        },
+        5 => max_value = Some(read_byte_range(prot, origin_ptr)?),
+        6 => min_value = Some(read_byte_range(prot, origin_ptr)?),
         7 => is_max_value_exact = Some(bool_field(&f, "is_max_value_exact")?),
         8 => is_min_value_exact = Some(bool_field(&f, "is_min_value_exact")?),
     });
