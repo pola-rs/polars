@@ -2593,7 +2593,6 @@ pub struct WorkerScope {
 
 /// Send `item` to the consumer, waiting for it if the channel is full. While waiting, the
 /// worker's scope is marked blocked: what it holds is not reachable through this worker.
-#[cfg(feature = "async")]
 fn send_or_wait<T>(
     send: &SyncSender<T>,
     item: T,
