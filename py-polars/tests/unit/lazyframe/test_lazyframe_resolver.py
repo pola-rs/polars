@@ -662,6 +662,27 @@ print("rc", get_next(p.contents.get_next)(p, ctypes.cast(buf, ctypes.c_void_p)))
     assert out.stdout.strip() == "rc 0", out.stderr
 
 
+def test_collect_batches_polled_while_holding_the_gil_does_not_hang() -> None:
+    # A consumer that holds the GIL between polls (as `PyArrowCStreamReader` does) takes
+    # a batch and polls for the next one: the worker that produced it must not wait for
+    # the GIL meanwhile, or the two wait for each other.
+    code = """
+import polars as pl
+import polars._plr as plr
+
+lf = pl.LazyFrame({"a": range(300)})
+reader = plr.PyArrowCStreamReader(lf.collect_batches(chunk_size=1))
+n = 0
+while reader.next_batch(None) is not None:
+    n += 1
+print("batches", n)
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+    assert out.stdout.strip() == "batches 300", out.stderr
+
+
 class AfterResolveResolver(InMemoryLazyFrameResolver):  # noqa: D101
     calls: list[int]
 
@@ -712,7 +733,7 @@ def test_collect_batches_hook_polling_its_own_iterator_raises() -> None:
     # A daemon thread: a deadlock must fail the test, not hang the run.
     thread = threading.Thread(target=poll, daemon=True)
     thread.start()
-    thread.join(timeout=60)
+    thread.join(timeout=30)
     assert not thread.is_alive(), "polling the iterator from its own hook hung"
     assert len(errors) == 1
     assert re.search("cannot poll a `collect_batches` iterator", str(errors[0]))
@@ -753,7 +774,7 @@ def test_unpolled_collect_batches_does_not_hold_a_blocking_worker() -> None:
             env=env,
             check=True,
             capture_output=True,
-            timeout=60,
+            timeout=30,
         )
     except subprocess.TimeoutExpired:
         pytest.fail("a second query hung behind an unpolled collect_batches")

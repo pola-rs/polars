@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use either::Either;
 use parking_lot::Mutex;
@@ -807,7 +808,7 @@ impl PyLazyFrame {
                 .map_err(PyPolarsErr::from)?;
 
             PyResult::Ok(PyCollectBatches {
-                inner: Arc::new(SharedBatches::new(collect_batches)),
+                inner: Arc::new(SharedBatches::new(collect_batches, caller_context.clone())),
                 ldf,
                 caller_context,
             })
@@ -1758,14 +1759,30 @@ impl PyLazyFrame {
 struct SharedBatches {
     batches: Mutex<CollectBatches>,
     owner: Mutex<Option<std::thread::ThreadId>>,
+    caller_context: polars_utils::python_thread_pool::CallerContext,
+    /// A poll has returned, so the workers that the first poll may start are running.
+    started: AtomicBool,
 }
 
 impl SharedBatches {
-    fn new(batches: CollectBatches) -> Self {
+    fn new(
+        batches: CollectBatches,
+        caller_context: polars_utils::python_thread_pool::CallerContext,
+    ) -> Self {
         Self {
             batches: Mutex::new(batches),
             owner: Mutex::new(None),
+            caller_context,
+            started: AtomicBool::new(false),
         }
+    }
+
+    fn next(&self) -> PolarsResult<Option<PolarsResult<DataFrame>>> {
+        let next = self.with(|b| b.next());
+        if next.is_ok() {
+            self.started.store(true, Ordering::Release);
+        }
+        next
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut CollectBatches) -> T) -> PolarsResult<T> {
@@ -1776,6 +1793,16 @@ impl SharedBatches {
             }
         }
 
+        // The first poll may start two workers (the planner, then the query). The GIL is taken
+        // here, before the lock: a thread that waits for the GIL while it holds the lock can
+        // deadlock with one that holds the GIL and polls the same iterator.
+        let _poll = self
+            .caller_context
+            .poll(if self.started.load(Ordering::Acquire) {
+                0
+            } else {
+                2
+            });
         let me = std::thread::current().id();
         polars_ensure!(
             *self.owner.lock() != Some(me),
@@ -1820,9 +1847,7 @@ impl PyCollectBatches {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<PyDataFrame>> {
         let inner = Arc::clone(&slf.inner);
-        py.enter_polars(|| {
-            PolarsResult::Ok(inner.with(|b| b.next())?.transpose()?.map(PyDataFrame::new))
-        })
+        py.enter_polars(|| PolarsResult::Ok(inner.next()?.transpose()?.map(PyDataFrame::new)))
     }
 
     #[allow(unused_variables)]
@@ -1876,7 +1901,7 @@ impl Iterator for ArrowStreamIterator {
             }
             // Release the exhausted frame before waiting on the next one.
             self.arrays = None;
-            let next = match self.inner.with(|b| b.next()) {
+            let next = match self.inner.next() {
                 Ok(next) => next,
                 Err(err) => return Some(Err(err)),
             };
