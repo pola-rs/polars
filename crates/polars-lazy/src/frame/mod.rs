@@ -2576,13 +2576,16 @@ struct HeldQuery {
     scope: Option<WorkerScope>,
 }
 
+/// What a worker enters its scope with, on its own thread (see [`WorkerScope::reserve`]).
+pub type EnterScope = Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send>;
+
 /// What the worker threads of a batch collection hold around their work (e.g. the caller's
 /// Python context for resolver callbacks). What the functions return is dropped when done.
 #[derive(Clone)]
 pub struct WorkerScope {
     /// Called on the thread that spawns a worker that plans or executes the query, before it
     /// spawns it; the function it returns is called on the worker.
-    pub reserve: Arc<dyn Fn() -> Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send> + Send + Sync>,
+    pub reserve: Arc<dyn Fn() -> EnterScope + Send + Sync>,
     /// Called when a worker has to wait for the consumer to poll a batch: its scope no more
     /// keeps what it holds reachable meanwhile.
     pub blocked: Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>,
