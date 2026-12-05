@@ -778,7 +778,7 @@ impl LazyFrame {
         self.collect_batches_in_scope(engine, maintain_order, chunk_size, lazy, None)
     }
 
-    /// Like [`Self::collect_batches`], with `scope` called on each worker thread that plans or
+    /// Like [`Self::collect_batches`], with `scope` entered on each worker thread that plans or
     /// executes the query, the guard it returns held while that thread works (e.g. to enter the
     /// caller's Python context for resolver callbacks).
     #[cfg(feature = "async")]
@@ -793,10 +793,20 @@ impl LazyFrame {
         let (send, recv) = sync_channel(1);
         let runner_send = send.clone();
         let (planned_send, planned_recv) = std::sync::mpsc::channel();
+        let blocked = scope.as_ref().map(|s| Arc::clone(&s.blocked));
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
-                let send_result = send.send(Ok(df));
+                let send_result = match send.try_send(Ok(df)) {
+                    Err(std::sync::mpsc::TrySendError::Full(df)) => {
+                        // Waiting for the consumer: the query is not reachable through this
+                        // worker meanwhile.
+                        let _blocked = blocked.as_ref().map(|b| b());
+                        send.send(df).map_err(|e| e.0)
+                    },
+                    Ok(()) => Ok(()),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(df)) => Err(df),
+                };
                 Ok(send_result.is_err())
             }),
             maintain_order,
@@ -805,7 +815,7 @@ impl LazyFrame {
         let runner = move || {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _scope = scope.as_ref().map(|s| s());
+                let _scope = scope.as_ref().map(|s| (s.enter)());
                 let engine = ldf.resolve_engine(engine);
                 // `POLARS_AUTO_STREAMING` plans as it executes.
                 let planning = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2573,8 +2583,16 @@ struct HeldQuery {
     scope: Option<WorkerScope>,
 }
 
-/// Called on a worker thread; what it returns is dropped when the worker is done.
-pub type WorkerScope = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
+/// What the worker threads of a batch collection hold around their work (e.g. the caller's
+/// Python context for resolver callbacks). What the functions return is dropped when done.
+#[derive(Clone)]
+pub struct WorkerScope {
+    /// Called on each worker thread that plans or executes the query.
+    pub enter: Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>,
+    /// Called when a worker has to wait for the consumer to poll a batch: its scope no more
+    /// keeps what it holds reachable meanwhile.
+    pub blocked: Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>,
+}
 
 impl HeldQuery {
     /// Execute on a blocking worker, which a held query does not take until now.
@@ -2583,7 +2601,7 @@ impl HeldQuery {
             let runner_send = self.runner_send.clone();
             let scope = self.scope.take();
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                let _scope = scope.as_ref().map(|s| s());
+                let _scope = scope.as_ref().map(|s| (s.enter)());
                 if let Err(e) = planned.run() {
                     runner_send.send(Err(e)).ok();
                 }

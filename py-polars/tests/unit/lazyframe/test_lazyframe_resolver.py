@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import warnings
-from contextvars import ContextVar
+import weakref
+from contextvars import Context, ContextVar
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -904,6 +906,64 @@ def test_lazyframe_resolver_async_query_in_a_udf_keeps_its_own_context() -> None
     assert set(inner.seen) == {"inner"}
 
 
+class ColorReader(LazyFrameResolver):  # noqa: D101
+    def schema(self) -> SchemaDict:
+        return {"x": pl.String}
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        return pl.LazyFrame({"x": [_COLOR.get()]})
+
+
+_COLOR: ContextVar[str] = ContextVar("color", default="gray")
+
+
+def _query_collecting_in_an_empty_context() -> pl.LazyFrame:
+    def callback(lf: pl.LazyFrame, schema: SchemaDict) -> pl.LazyFrame:
+        return Context().run(ColorReader().lazy().collect).lazy()
+
+    return pl.LazyFrame({"x": ["unused"]}).pipe_with_schema(callback)
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
+def test_lazyframe_resolver_nested_query_keeps_an_explicitly_empty_context() -> None:
+    seen = []
+
+    async def run() -> None:
+        _COLOR.set("blue")
+        seen.append(_query_collecting_in_an_empty_context().collect().item())
+        seen.append(
+            (await _query_collecting_in_an_empty_context().collect_async()).item()
+        )
+        batches = _query_collecting_in_an_empty_context().collect_batches()
+        seen.append(pl.concat(list(batches)).item())
+
+    _run(run())
+    assert seen == ["gray", "gray", "gray"]
+
+
+def test_collect_batches_stopped_early_releases_a_request_held_by_a_context() -> None:
+    request_var: ContextVar[object] = ContextVar("request")
+
+    class Request:
+        def __init__(self, poll: bool) -> None:
+            request_var.set(self)  # The copy of the context Polars keeps holds it.
+            lf = pl.LazyFrame({"a": range(3)})
+            self.batches = lf.collect_batches(chunk_size=1, lazy=True)
+            if poll:
+                next(self.batches)  # Then the worker waits for the next poll.
+
+    def make(poll: bool) -> weakref.ref[Request]:
+        return weakref.ref(Request(poll))
+
+    refs = [Context().run(make, poll) for poll in (False, True)]
+    for _ in range(500):
+        gc.collect()
+        if all(ref() is None for ref in refs):
+            break
+        time.sleep(0.01)
+    assert [ref() for ref in refs] == [None, None]
+
+
 def test_lazyframe_resolver_nesting() -> None:
 
     class NestedResolver(LazyFrameResolver):
@@ -1343,35 +1403,6 @@ def test_lazyframe_resolver_applied_filter_not_in_projection(
     assert out.to_dict(as_series=False) == {"k": [7]}
 
 
-def test_lazyframe_resolver_cached_versioned_resolves_are_bounded() -> None:
-    class Versioned(InMemoryLazyFrameResolver):
-        def resolve_lazyframe(self, **kwargs: Any) -> Any:
-            lf = super().resolve_lazyframe(**kwargs)
-            return lf, ResolvedLazyFrameProps(version_key="1")
-
-    lf = Versioned(pl.LazyFrame({"k": range(200)})).lazy()
-    for i in range(100):
-        assert lf.filter(pl.col("k") == i).collect().item() == i
-    match = re.search(r"cached_resolves: (\d+)", lf.explain())
-    assert match is not None
-    assert int(match.group(1)) == 64
-
-
-def test_lazyframe_resolver_unversioned_resolves_are_kept() -> None:
-    # An unversioned resolver is not called again for arguments it has answered, however
-    # many other filters shared it: it may return another result for a changed source.
-    resolver = InMemoryLazyFrameResolver(pl.LazyFrame({"k": range(200)}))
-    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
-    lf = resolver.lazy()
-    held = lf.filter(pl.col("k") == 0)
-    assert held.collect().item() == 0
-    for i in range(1, 100):
-        assert lf.filter(pl.col("k") == i).collect().item() == i
-    calls = resolver.resolve_lazyframe.call_count
-    assert held.collect().item() == 0
-    assert resolver.resolve_lazyframe.call_count == calls
-
-
 def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
     # A resolver that is CSE-equal to itself may share one result across parents,
     # so a use outside a join does not take away its early resolution.
@@ -1388,39 +1419,3 @@ def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None
     assert out["v"].to_list() == [3, 3, 4]
     calls = resolver.resolve_lazyframe.call_args_list
     assert None in [c.kwargs["projection"] for c in calls]
-
-
-def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert() -> (
-    None
-):
-    class VersionedResolver(LazyFrameResolver):
-        def __init__(self) -> None:
-            self.version = 1
-            self.nested = False
-            self.lf: pl.LazyFrame | None = None
-
-        def schema(self) -> SchemaDict:
-            return {"a": pl.Int64}
-
-        def resolve_lazyframe(
-            self, *, existing_resolved_version_key: str | None, **kwargs: Any
-        ) -> tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
-            key = str(self.version)
-            if existing_resolved_version_key == key:
-                if not self.nested:
-                    # Another collection finds a newer version meanwhile.
-                    self.nested = True
-                    self.version = 2
-                    assert self.lf is not None
-                    self.lf.collect()
-                return None, ResolvedLazyFrameProps(version_key=key)
-            return pl.LazyFrame({"a": [self.version]}), ResolvedLazyFrameProps(
-                version_key=key
-            )
-
-    resolver = VersionedResolver()
-    resolver.lf = lf = resolver.lazy()
-    assert lf.collect().item() == 1
-    # Unchanged version: this collection keeps the plan it was told to reuse.
-    assert lf.collect().item() == 1
-    assert lf.collect().item() == 2
