@@ -19,19 +19,152 @@ use polars_utils::python_thread_pool::PyThreadPool;
 use polars_utils::scratch_vec::ScratchVec;
 use polars_utils::slice_enum::Slice;
 
-use crate::dsl::dsl_resolver::{DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
+use crate::dsl::dsl_resolver::{DslResolver, DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
 use crate::plans::optimizer::predicate_pushdown::combine_predicates;
 use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, to_alp};
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
+/// The unresolved resolver nodes reached only under joins that opt in to being resolved before join ordering.
+#[expect(clippy::disallowed_types)]
+pub(super) fn resolvers_before_join_order(
+    root: Node,
+    ir_arena: &Arena<IR>,
+) -> PolarsResult<polars_utils::aliases::PlHashSet<Node>> {
+    #[expect(clippy::disallowed_types)]
+    let mut visited = polars_utils::aliases::PlHashSet::<(Node, bool)>::default();
+    let mut selected = polars_utils::aliases::PlHashSet::default();
+    let mut rejected = polars_utils::aliases::PlHashSet::<Node>::default();
+    let mut stack = vec![(root, false)];
+    let mut inputs = vec![];
+    // Every resolver node reached, with the address of its cache of resolved plans.
+    let mut resolver_caches = vec![];
+
+    while let Some((node, under_join)) = stack.pop() {
+        if !visited.insert((node, under_join)) {
+            continue;
+        }
+        let ir = ir_arena.get(node);
+        if let IR::Resolver { resolved_dsl, .. } = ir {
+            resolver_caches.push((node, Arc::as_ptr(resolved_dsl) as *const () as usize));
+        }
+        if under_join
+            && let IR::Resolver {
+                resolver,
+                resolved_ir: None,
+                ..
+            } = ir
+            && !selected.contains(&node)
+            && !rejected.contains(&node)
+        {
+            if resolver.resolve_before_join_order()? {
+                selected.insert(node);
+            } else {
+                rejected.insert(node);
+            }
+        }
+        let under_join = under_join || matches!(ir, IR::Join { .. });
+        inputs.clear();
+        ir.copy_inputs(&mut inputs);
+        stack.extend(inputs.iter().map(|&input| (input, under_join)));
+    }
+
+    // A node also reached outside a join would be resolved (without projection) for that parent
+    // too, so resolve it late with the rest. So would one that shares its cache of resolved plans
+    // with such a node: they were not CSE'd, and the cache must not make them one call. Neither
+    // applies to a resolver that is CSE-equal to itself: it declares one result valid for all.
+    let mut shareable = polars_utils::aliases::PlHashSet::default();
+    for &node in selected.iter() {
+        if let IR::Resolver { resolver, .. } = ir_arena.get(node)
+            && resolver.cse_eq(resolver)?
+        {
+            shareable.insert(node);
+        }
+    }
+    selected.retain(|node| shareable.contains(node) || !visited.contains(&(*node, false)));
+    let shared: polars_utils::aliases::PlHashSet<usize> = resolver_caches
+        .iter()
+        .filter(|(node, _)| !selected.contains(node))
+        .map(|&(_, cache)| cache)
+        .collect();
+    selected.retain(|node| {
+        shareable.contains(node)
+            || resolver_caches
+                .iter()
+                .all(|&(n, cache)| n != *node || !shared.contains(&cache))
+    });
+    Ok(selected)
+}
+
+thread_local! {
+    static DEFERRED_AFTER_RESOLVE: std::cell::RefCell<Option<Vec<Arc<DslResolver>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the deferred resolvers of a thread back, also when unwinding.
+struct RestoreDeferred(Option<Vec<Arc<DslResolver>>>);
+
+impl Drop for RestoreDeferred {
+    fn drop(&mut self) {
+        DEFERRED_AFTER_RESOLVE.set(self.0.take());
+    }
+}
+
+/// Runs `plan`, collecting the resolvers that would be notified once they ran (see
+/// [`notify_resolvers`]) instead of notifying them on this thread: the caller does it, on its own.
+pub fn defer_after_resolve<T>(plan: impl FnOnce() -> T) -> (T, Vec<Arc<DslResolver>>) {
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.replace(Some(vec![])));
+    let out = plan();
+    let deferred = DEFERRED_AFTER_RESOLVE.take().unwrap_or_default();
+    (out, deferred)
+}
+
+/// Runs `f` as a planning entry of its own: what it plans notifies its resolvers itself, not
+/// through the deferral of a query that is planning on this thread (a plan-time callback that
+/// collects another query).
+pub fn without_deferred_after_resolve<T>(f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.take());
+    f()
+}
+
+/// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
+/// query before it has any effect.
+pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let mut notified = PlIndexSet::default();
+    for resolver in resolvers {
+        if notified.insert(Arc::as_ptr(resolver)) {
+            resolver.after_resolve()?;
+        }
+    }
+    Ok(())
+}
+
+/// [`notify_resolvers`] on this thread, or, inside [`defer_after_resolve`], at its caller's.
+pub fn notify_or_defer_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let deferred = DEFERRED_AFTER_RESOLVE.with_borrow_mut(|d| match d {
+        Some(d) => {
+            d.extend(resolvers.iter().cloned());
+            true
+        },
+        None => false,
+    });
+    if deferred {
+        Ok(())
+    } else {
+        notify_resolvers(resolvers)
+    }
+}
+
+/// Calls the resolvers. With `only`, just those nodes.
+#[expect(clippy::disallowed_types)]
 pub(super) fn call_dsl_resolvers(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: OptFlags,
     hooks: ExecutionHooks,
+    only: Option<&polars_utils::aliases::PlHashSet<Node>>,
 ) -> PolarsResult<()> {
     let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
         FuturesUnordered::new();
@@ -45,6 +178,8 @@ pub(super) fn call_dsl_resolvers(
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
         LazyCell::new(|| Arc::new(PyThreadPool::new_scan_resolve_thread_pool()));
 
+    let mut resolvers_ran = vec![];
+
     let expr_arena_ref = &*expr_arena;
 
     match ir_graph_traversal(
@@ -55,6 +190,10 @@ pub(super) fn call_dsl_resolvers(
                 let expr_arena = expr_arena_ref;
 
                 match (|| {
+                    if only.is_some_and(|only| !only.contains(&key)) {
+                        return Ok(());
+                    }
+
                     let IR::Resolver {
                         resolver,
                         resolver_schema,
@@ -69,7 +208,14 @@ pub(super) fn call_dsl_resolvers(
                         return Ok(());
                     };
 
+                    // Resolved by the pass before join ordering.
+                    if resolved_ir.is_some() {
+                        return Ok(());
+                    }
+
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
+
+                    resolvers_ran.push(Arc::clone(resolver));
 
                     let args = ResolveDslArgs {
                         projection: projection.clone(),
@@ -343,11 +489,28 @@ pub(super) fn call_dsl_resolvers(
                             (resolver_schema: {resolver_schema:?})"
                         )
                     }
+
+                    // Parents have cached the schema of the resolver, which a plan that
+                    // orders the columns differently must not change.
+                    if !ir_node_schema.iter_names().eq(resolver_schema.iter_names()) {
+                        let columns = ir_node_schema.try_project(resolver_schema.iter_names())?;
+                        ir_node = ir_arena.add(IR::SimpleProjection {
+                            input: ir_node,
+                            columns: Arc::new(columns),
+                        });
+                    }
                 }
+
+                // Common subexpression elimination must run once, in the outermost `optimize`,
+                // after the late projection pushdown. Run here, it would leave CSE temporaries in
+                // the resolved plan, which that pass treats as frame-height columns (`len()`
+                // pushed to the scan). The outer pass descends into `resolved_ir`. Clearing it
+                // here also covers nested resolvers and keeps the temporary names unique.
+                let nested_opt_flags = opt_flags & !OptFlags::COMM_SUBEXPR_ELIM;
 
                 ir_node = optimize(
                     ir_node,
-                    opt_flags,
+                    nested_opt_flags,
                     ir_arena,
                     expr_arena,
                     optimize_scratch.get(),
@@ -369,6 +532,11 @@ pub(super) fn call_dsl_resolvers(
         out?;
     }
 
+    // Let the resolvers react to what the others did (a Python one issues its queued warnings),
+    // before anything executes: an error stops the query before it has any effect, such as
+    // writing a sink. A planner that runs off the caller's thread defers this to it.
+    notify_or_defer_resolvers(&resolvers_ran)?;
+
     Ok(())
 }
 
@@ -382,5 +550,25 @@ fn drain_resolve_tasks<T>(resolve_tasks: &mut FuturesUnordered<Pin<Box<dyn Futur
         && verbose()
     {
         eprintln!("call_dsl_resolvers: gave up waiting for resolvers still running after an error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferral_is_restored_after_a_panic_and_a_nested_entry() {
+        let panicked = std::panic::catch_unwind(|| defer_after_resolve(|| panic!("planning")));
+        assert!(panicked.is_err());
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
+
+        defer_after_resolve(|| {
+            without_deferred_after_resolve(|| {
+                assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()))
+            });
+            assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_some()));
+        });
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
     }
 }

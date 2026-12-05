@@ -95,6 +95,30 @@ pub trait DslResolverTrait {
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>>;
 
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool>;
+
+    /// Whether the resolver is called before join ordering when it sits under a join, so that
+    /// join ordering sees the statistics of its resolved plan.
+    ///
+    /// The resolver is then called without the projection, which projection pushdown only
+    /// determines after join ordering. Only a resolver that does not depend on it opts in.
+    /// Must not do I/O. Default: `false`.
+    fn resolve_before_join_order(&self) -> PolarsResult<bool> {
+        Ok(false)
+    }
+
+    /// Called once the resolvers of a plan have run, before the plan is optimized further and
+    /// executed. An error stops the query before it has any effect.
+    ///
+    /// A Python resolver whose schema was inferred is also called right after that, since the
+    /// optimizer may remove its node before it runs: it can be called more than once per query.
+    ///
+    /// Runs on the thread that plans: the caller's for the synchronous entry points
+    /// (`collect`, `collect_all`, sinks). The asynchronous ones and background queries plan on
+    /// a worker thread of their own, where it runs too. `collect_batches` plans on a worker,
+    /// but runs it on the thread of the first poll, before executing.
+    fn after_resolve(&self) -> PolarsResult<()> {
+        Ok(())
+    }
 }
 
 impl DslResolverTrait for DslResolver {
@@ -166,6 +190,26 @@ impl DslResolverTrait for DslResolver {
             (DslResolverVariant::Ffi(l), DslResolverVariant::Ffi(r)) => l.cse_eq(r),
             (DslResolverVariant::Rust(()), DslResolverVariant::Rust(())) => unimplemented!(),
             _ => Ok(false),
+        }
+    }
+
+    fn resolve_before_join_order(&self) -> PolarsResult<bool> {
+        match &self.variant {
+            #[cfg(feature = "python")]
+            DslResolverVariant::Python(py_resolver) => py_resolver.resolve_before_join_order(),
+            #[cfg(feature = "io_plugin_ffi")]
+            DslResolverVariant::Ffi(_) => Ok(false),
+            DslResolverVariant::Rust(()) => Ok(false),
+        }
+    }
+
+    fn after_resolve(&self) -> PolarsResult<()> {
+        match &self.variant {
+            #[cfg(feature = "python")]
+            DslResolverVariant::Python(py_resolver) => py_resolver.after_resolve(),
+            #[cfg(feature = "io_plugin_ffi")]
+            DslResolverVariant::Ffi(_) => Ok(()),
+            DslResolverVariant::Rust(()) => Ok(()),
         }
     }
 }

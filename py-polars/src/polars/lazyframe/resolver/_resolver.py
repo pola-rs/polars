@@ -28,6 +28,16 @@ class LazyFrameResolver(abc.ABC):
 
         return pl.LazyFrame.from_lazyframe_resolver(self)
 
+    def _after_resolve(self) -> None:  # noqa: B027
+        """
+        Called once the resolvers of a plan have run, before it executes.
+
+        Runs on the thread that plans: the caller's for `collect`, `collect_all` and
+        sinks; for an asynchronous or background query a worker's. For
+        `collect_batches` it runs on the thread that first polls or exports the batches.
+        An exception stops the query before it has any effect.
+        """
+
     @abc.abstractmethod
     def schema(self) -> SchemaDict:
         """Fetch the schema of the table."""
@@ -80,6 +90,20 @@ class LazyFrameResolver(abc.ABC):
         for `other`.
         """
         return False
+
+
+class _ResolveBeforeJoinOrder:
+    """
+    Opt in to being resolved before join ordering, when under a join.
+
+    Join ordering then sees the statistics of the resolved plan. The resolver is
+    called without a projection (which is only pushed down after join ordering),
+    so only a resolver that reads the same data either way should opt in.
+    """
+
+    def _should_resolve_before_join_order(self) -> bool:
+        """Check eligibility without doing any I/O."""
+        return True
 
 
 @dataclass(kw_only=True)

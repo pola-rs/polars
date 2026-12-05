@@ -13,9 +13,10 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
+use polars_utils::python_thread_pool::bind_caller_context;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule};
+use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyTypeMethods};
 use pyo3::{Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python, intern};
 
 use crate::dsl::Expr;
@@ -201,8 +202,12 @@ impl DslResolverTrait for PythonDslResolver {
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
         let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
             PolarsResult::Ok((
-                self.resolver
-                    .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                // Bound here, on the caller's thread: the worker runs it in the caller's context.
+                bind_caller_context(
+                    py,
+                    self.resolver
+                        .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                )?,
                 to_py_resolve_dsl_args(
                     py,
                     &args,
@@ -231,14 +236,40 @@ impl DslResolverTrait for PythonDslResolver {
         Ok(Box::pin(async move { fut.await.unwrap() }))
     }
 
+    fn resolve_before_join_order(&self) -> PolarsResult<bool> {
+        static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        Python::attach(|py| {
+            let cls = CLS.get_or_try_init(py, || {
+                py.import("polars.lazyframe.resolver._resolver")?
+                    .getattr("_ResolveBeforeJoinOrder")
+                    .map(Bound::unbind)
+            })?;
+            let resolver = self.resolver.bind(py);
+            // An explicit opt-in through the mixin: no lookup of the method by name.
+            if !resolver.get_type().is_subclass(cls.bind(py))? {
+                return Ok(false);
+            }
+            Ok(resolver
+                .call_method0(intern!(py, "_should_resolve_before_join_order"))?
+                .extract::<bool>()?)
+        })
+    }
+
+    fn after_resolve(&self) -> PolarsResult<()> {
+        Python::attach(|py| {
+            self.resolver
+                .call_method0(py, intern!(py, "_after_resolve"))
+                .map(drop)
+        })
+        .map_err(Into::into)
+    }
+
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
         Python::attach(|py| {
-            PolarsResult::Ok(
-                self.resolver
-                    .getattr(py, intern!(py, "cse_eq"))?
-                    .call1(py, (&other.resolver,))?
-                    .extract::<bool>(py)?,
-            )
+            // Run in the caller's context, as the schema and resolution callbacks do.
+            let eq = bind_caller_context(py, self.resolver.getattr(py, intern!(py, "cse_eq"))?)?;
+            PolarsResult::Ok(eq.call1(py, (&other.resolver,))?.extract::<bool>(py)?)
         })
     }
 }

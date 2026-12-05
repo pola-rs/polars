@@ -1133,15 +1133,25 @@ fn to_graph_rec<'a>(
         } => {
             let hive_parts = hive_parts.clone();
 
-            let predicate_is_fallible = predicate.as_ref().is_some_and(|pred| {
-                !polars_plan::plans::is_infallible_predicate_rec(
-                    pred.node(),
-                    ctx.expr_arena,
-                    output_schema,
-                )
-            });
+            // A predicate fully consumed by file skipping may reference columns that
+            // projection pushdown removed from the schema, so it must not be bound.
+            let predicate_is_fallible = predicate
+                .as_ref()
+                .filter(|_| {
+                    !predicate_file_skip_applied.is_some_and(|skip| skip.no_residual_predicate)
+                })
+                .is_some_and(|pred| {
+                    !polars_plan::plans::is_infallible_predicate_rec(
+                        pred.node(),
+                        ctx.expr_arena,
+                        output_schema,
+                    )
+                });
             let predicate = predicate
                 .as_ref()
+                .filter(|_| {
+                    !predicate_file_skip_applied.is_some_and(|skip| skip.no_residual_predicate)
+                })
                 .map(|pred| {
                     create_scan_predicate(
                         pred,
