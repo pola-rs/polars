@@ -115,8 +115,29 @@ pub fn without_entered_context<T>(f: impl FnOnce() -> T) -> T {
 struct ContextHolds {
     /// Workers running with the context entered.
     entered: AtomicUsize,
-    /// Of those, the ones waiting on output that nobody has consumed.
+    /// Of those, the ones waiting on output that nobody has consumed, until the polling side
+    /// has seen them stop waiting (see `unblocked`).
     blocked: AtomicUsize,
+    /// Waits on output that have ended and are not yet taken off `blocked`: that needs the GIL,
+    /// a worker must not wait for it, so the polling side does it (see [`PollGuard`]).
+    unblocked: AtomicUsize,
+}
+
+thread_local! {
+    /// Workers counted by [`CallerContext::poll`] for the poll that this thread runs, and
+    /// not yet spawned: the context they belong to, and how many.
+    static POLL_RESERVED: RefCell<Option<(Arc<ContextHolds>, usize)>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with the GIL, or without it if there is no interpreter (it is shutting down and
+/// nothing collects).
+fn with_gil_if_any(f: impl FnOnce()) {
+    let mut f = Some(f);
+    if Python::try_attach(|_| f.take().map(|f| f())).is_none()
+        && let Some(f) = f.take()
+    {
+        f()
+    }
 }
 
 /// The Python `contextvars` context of the caller of a query.
@@ -125,6 +146,13 @@ struct ContextHolds {
 /// resolver called there runs in the context captured on the caller's thread instead (see
 /// [`bind_caller_context`]), so the caller's variables, such as the one that keys its warnings,
 /// are visible to it.
+///
+/// The collector asks [`Self::visible_to_gc`] twice in a pass (to count references, then to find
+/// what is reachable) and must get the same answer. A change from visible to hidden in between
+/// (a worker starts, or stops waiting) can make it clear a context that is in use, so those two
+/// changes happen only with the GIL held, on the polling thread (see [`Self::poll`]); a worker
+/// never waits for the GIL. The changes to visible (a worker ends or starts waiting) are safe on
+/// any thread, and the context stays visible a little longer than needed.
 ///
 /// Clones share the context. While no worker runs with it (or all of them wait on output), the
 /// holder that exposes the query to Python must report it to the garbage collector with
@@ -147,7 +175,9 @@ impl CallerContext {
 
     /// Make [`bind_caller_context`] on this thread use this context until the guard drops.
     ///
-    /// Does not take the GIL: a caller may poll this query's results while holding it.
+    /// Does not take the GIL: a caller may poll this query's results while holding it. Only for
+    /// a thread that runs while no collection can see a change of what it counts (see
+    /// [`Self::reserve`] for the others).
     pub fn enter(&self) -> CallerContextGuard {
         self.holds.entered.fetch_add(1, Ordering::AcqRel);
         CallerContextGuard {
@@ -158,17 +188,22 @@ impl CallerContext {
 
     /// Count a worker that is about to run with this context, before it is spawned.
     ///
-    /// The garbage collector decides from [`Self::visible_to_gc`] with the GIL held, so a count
-    /// that makes the context invisible (a running worker holds it) must change with the GIL
-    /// held too: else the context can be reported visible when a collection counts the
-    /// references (so it is judged unreachable) and invisible when it looks for what is
-    /// reachable, and be cleared while the query is alive. Call this on the thread that spawns
-    /// the worker, which takes the GIL for an instant; enter the context on the worker with
-    /// [`Reservation::enter`].
+    /// This makes the context hidden, so it needs the GIL (see the type's documentation). Inside
+    /// a [`Self::poll`] the polling thread has taken it already; else this takes it for an
+    /// instant, so call this on a thread that holds no lock that a GIL holder may wait for.
+    /// Enter the context on the worker with [`Reservation::enter`].
     pub fn reserve(&self) -> Reservation {
-        // Without an interpreter (it is shutting down) nothing collects.
-        if Python::try_attach(|_| self.holds.entered.fetch_add(1, Ordering::AcqRel)).is_none() {
-            self.holds.entered.fetch_add(1, Ordering::AcqRel);
+        let counted = POLL_RESERVED.with_borrow_mut(|r| match r {
+            Some((holds, left)) if *left > 0 && Arc::ptr_eq(holds, &self.holds) => {
+                *left -= 1;
+                true
+            },
+            _ => false,
+        });
+        if !counted {
+            with_gil_if_any(|| {
+                self.holds.entered.fetch_add(1, Ordering::AcqRel);
+            });
         }
         Reservation {
             context: self.context.clone(),
@@ -177,8 +212,34 @@ impl CallerContext {
         }
     }
 
+    /// Call on the thread that polls this query's results, before it takes any lock that the
+    /// poll holds, and keep the guard until the poll is done (and the lock released).
+    ///
+    /// `may_spawn` is whether the poll may spawn workers (`workers` of them at most): they are
+    /// counted now, with the GIL taken here, and [`Self::reserve`] in the poll takes them. The
+    /// guard also takes the waits that ended off the blocked count, with the GIL, if there are
+    /// any. Taking the GIL here is safe where a worker's wait for it is not: this thread holds
+    /// no lock yet, and a consumer that holds the GIL while polling already has it.
+    pub fn poll(&self, may_spawn: usize) -> PollGuard {
+        let mut previous = None;
+        if may_spawn > 0 {
+            with_gil_if_any(|| {
+                self.holds.entered.fetch_add(may_spawn, Ordering::AcqRel);
+            });
+            previous = POLL_RESERVED.replace(Some((self.holds.clone(), may_spawn)));
+        }
+        let guard = PollGuard {
+            holds: self.holds.clone(),
+            counted: may_spawn > 0,
+            previous,
+        };
+        guard.release_unblocked();
+        guard
+    }
+
     /// Marks a worker that runs with the context entered as waiting on output nobody has
-    /// consumed, until the guard drops: the query is then no more reachable through it.
+    /// consumed, until the guard drops: the query is then no more reachable through it. The
+    /// context stays visible until the next poll sees that the worker has stopped waiting.
     pub fn blocked(&self) -> BlockedContextGuard {
         self.holds.blocked.fetch_add(1, Ordering::AcqRel);
         BlockedContextGuard(self.holds.clone())
@@ -233,14 +294,47 @@ impl Drop for Reservation {
     }
 }
 
+/// Held by the thread that polls a query's results for one poll: see [`CallerContext::poll`].
+pub struct PollGuard {
+    holds: Arc<ContextHolds>,
+    counted: bool,
+    previous: Option<(Arc<ContextHolds>, usize)>,
+}
+
+impl PollGuard {
+    /// Take the waits that ended off the blocked count (this makes the context hidden again if
+    /// no worker waits now: the GIL is needed).
+    fn release_unblocked(&self) {
+        if self.holds.unblocked.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let ended = self.holds.unblocked.swap(0, Ordering::AcqRel);
+        with_gil_if_any(|| {
+            self.holds.blocked.fetch_sub(ended, Ordering::AcqRel);
+        });
+    }
+}
+
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            // The workers not spawned do not hold the context: it becomes visible, which
+            // needs no GIL.
+            if let Some((_, left)) = POLL_RESERVED.replace(self.previous.take()) {
+                self.holds.entered.fetch_sub(left, Ordering::AcqRel);
+            }
+        }
+        self.release_unblocked();
+    }
+}
+
 pub struct BlockedContextGuard(Arc<ContextHolds>);
 
 impl Drop for BlockedContextGuard {
     fn drop(&mut self) {
-        // The worker holds the context again: see [`CallerContext::reserve`] for the GIL.
-        if Python::try_attach(|_| self.0.blocked.fetch_sub(1, Ordering::AcqRel)).is_none() {
-            self.0.blocked.fetch_sub(1, Ordering::AcqRel);
-        }
+        // Not taken off `blocked` here: that needs the GIL, which a consumer polling with it
+        // held would never give up while it waits for this worker. See [`PollGuard`].
+        self.0.unblocked.fetch_add(1, Ordering::AcqRel);
     }
 }
 
