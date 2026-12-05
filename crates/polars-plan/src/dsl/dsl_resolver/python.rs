@@ -13,7 +13,7 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
-use polars_utils::python_thread_pool::PyThreadPool;
+use polars_utils::python_thread_pool::{PyThreadPool, bind_caller_context};
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyTypeMethods};
@@ -68,18 +68,34 @@ impl PythonDslResolver {
         })
     }
 
-    pub(crate) async fn try_shared_schema(
+    /// The shared schema, if the resolver has one. If it has none, also the unshared one, got in
+    /// the same blocking task: a second one started right after the first can need a new thread
+    /// while that one is not idle yet, and so hit the limit of blocking threads.
+    pub(crate) async fn shared_or_unshared_schema(
         &self,
         pool: Arc<PyThreadPool>,
-    ) -> PolarsResult<Option<SchemaRef>> {
-        self.call_schema(pool, "_try_shared_schema", |py, schema| {
-            if schema.is_none(py) {
-                Ok(None)
-            } else {
-                (py_dsl_resolver_vtable().extract_schema)(py, schema).map(Some)
-            }
-        })?
+    ) -> PolarsResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+        // Bound here, on the caller's thread: the worker runs them in the caller's context.
+        let (shared_fn, unshared_fn) = Python::attach(|py| {
+            PolarsResult::Ok((
+                bind_caller_context(py, self.resolver.getattr(py, "_try_shared_schema")?)?,
+                bind_caller_context(py, self.resolver.getattr(py, "_unshared_schema")?)?,
+            ))
+        })?;
+        let extract = py_dsl_resolver_vtable().extract_schema;
+
+        AbortOnDropHandle(ASYNC.spawn_blocking(move || {
+            Python::attach(|py| {
+                let shared = pool.spawn_call(py, &shared_fn, (), None)?;
+                if !shared.is_none(py) {
+                    return Ok((Some(extract(py, shared)?), None));
+                }
+                let unshared = pool.spawn_call(py, &unshared_fn, (), None)?;
+                Ok((None, Some(extract(py, unshared)?)))
+            })
+        }))
         .await
+        .unwrap()
     }
 
     pub(crate) async fn unshared_schema(&self, pool: Arc<PyThreadPool>) -> PolarsResult<SchemaRef> {
@@ -97,7 +113,9 @@ impl PythonDslResolver {
         method: &str,
         extract: fn(Python<'_>, Py<PyAny>) -> PolarsResult<T>,
     ) -> PolarsResult<impl Future<Output = PolarsResult<T>> + Send + use<T>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, method))?;
+        // Bound here, on the caller's thread: the worker runs it in the caller's context.
+        let schema_fn =
+            Python::attach(|py| bind_caller_context(py, self.resolver.getattr(py, method)?))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
             Python::attach(|py| {
@@ -255,8 +273,12 @@ impl DslResolverTrait for PythonDslResolver {
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
         let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
             PolarsResult::Ok((
-                self.resolver
-                    .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                // Bound here, on the caller's thread: the worker runs it in the caller's context.
+                bind_caller_context(
+                    py,
+                    self.resolver
+                        .getattr(py, intern!(py, "resolve_lazyframe"))?,
+                )?,
                 to_py_resolve_dsl_args(
                     py,
                     &args,
@@ -305,14 +327,20 @@ impl DslResolverTrait for PythonDslResolver {
         })
     }
 
+    fn after_resolve(&self) -> PolarsResult<()> {
+        Python::attach(|py| {
+            self.resolver
+                .call_method0(py, intern!(py, "_after_resolve"))
+                .map(drop)
+        })
+        .map_err(Into::into)
+    }
+
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
         Python::attach(|py| {
-            PolarsResult::Ok(
-                self.resolver
-                    .getattr(py, intern!(py, "cse_eq"))?
-                    .call1(py, (&other.resolver,))?
-                    .extract::<bool>(py)?,
-            )
+            // Run in the caller's context, as the schema and resolution callbacks do.
+            let eq = bind_caller_context(py, self.resolver.getattr(py, intern!(py, "cse_eq"))?)?;
+            PolarsResult::Ok(eq.call1(py, (&other.resolver,))?.extract::<bool>(py)?)
         })
     }
 }

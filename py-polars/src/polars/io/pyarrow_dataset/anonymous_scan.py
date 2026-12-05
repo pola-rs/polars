@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from polars import DataFrame, LazyFrame
     from polars._dependencies import pyarrow as pa
@@ -17,6 +17,8 @@ def _scan_pyarrow_dataset(
     *,
     allow_pyarrow_filter: bool = True,
     batch_size: int | None = None,
+    reapply_predicate: bool = False,
+    declined_columns: Sequence[str] = (),
 ) -> LazyFrame:
     """
     Pickle the partially applied function `_scan_pyarrow_dataset_impl`.
@@ -34,6 +36,12 @@ def _scan_pyarrow_dataset(
         different than polars does.
     batch_size
         The maximum row count for scanned pyarrow record batches.
+    reapply_predicate
+        The dataset may return rows that the predicate pushed to it excludes (it
+        trusts statistics): apply the whole predicate to what it returns as well.
+    declined_columns
+        Do not push predicates that use any of these columns (those whose dataset
+        type is not that of the stored data).
     """
     # when `allow_pyarrow_filter=False`, the Rust side passes `batch_size`
     # positionally, so we set as `user_batch_size` to avoid collision
@@ -43,6 +51,12 @@ def _scan_pyarrow_dataset(
         allow_pyarrow_filter=allow_pyarrow_filter,
         user_batch_size=batch_size,
     )
+    if reapply_predicate or declined_columns:
+        # Read by the planner, when it hands a predicate to this function.
+        func._polars_pyarrow_pushdown = {  # type: ignore[attr-defined]
+            "reapply": reapply_predicate,
+            "declined": list(declined_columns),
+        }
     return pl.LazyFrame._scan_python_function(
         ds.schema, func, pyarrow=allow_pyarrow_filter
     )

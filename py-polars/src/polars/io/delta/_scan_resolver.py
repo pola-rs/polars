@@ -57,6 +57,17 @@ _SUPPORTED_FEATURES = frozenset(
 )
 
 
+def _retyped_columns(table: DeltaTable, dataset: Any) -> list[str]:
+    """The columns of a PyArrow dataset whose type is not the table's own."""
+    table_schema = Schema(table.schema())
+    dataset_schema = _scan_pyarrow_dataset(dataset).collect_schema()
+    return [
+        name
+        for name, dtype in dataset_schema.items()
+        if name in table_schema and table_schema[name] != dtype
+    ]
+
+
 def _check_reader_protocol(table: DeltaTable) -> None:
     """Raise if polars cannot read a table with this reader protocol."""
     from deltalake.exceptions import DeltaProtocolError
@@ -337,8 +348,17 @@ class DeltaScanResolver(
             if cached is not None and cached[0] == version:
                 return cached
             # Not the unstable public function: its warning is not the caller's.
+            dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            # The dataset trusts the table's statistics, which hold for what the table
+            # stores, so it can return a row that the predicate excludes (a file with
+            # no such column, a NaN): the engine filters its result again. A column the
+            # caller's `schema` retyped is no more what the files store, so the bounds
+            # of a predicate on it are not what the dataset compares: those stay in the
+            # engine.
             frame = _scan_pyarrow_dataset(
-                table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+                dataset,
+                reapply_predicate=True,
+                declined_columns=_retyped_columns(table, dataset),
             )
             if table.version() == version:
                 self._pyarrow_frame = (version, frame)
@@ -395,8 +415,9 @@ class DeltaScanResolver(
             )
 
         table = self.table()
-        self._resolved_version = table.version()
-        version_key = str(self._resolved_version)
+        table_version = table.version()
+        self._resolved_version = table_version
+        version_key = str(table_version)
         expected_table_schema = self._table_schema if self.use_pyarrow else self._schema
         if (
             expected_table_schema is not None
@@ -418,8 +439,11 @@ class DeltaScanResolver(
 
         if self.use_pyarrow:
             # The dataset may be of a version newer than the one first read.
-            self._resolved_version, frame = self._pyarrow_scan(table)
-            version_key = str(self._resolved_version)
+            # Keep its own version: other collections of this resolver share
+            # `_resolved_version` and can replace it meanwhile.
+            dataset_version, frame = self._pyarrow_scan(table)
+            self._resolved_version = dataset_version
+            version_key = str(dataset_version)
             if self._table_schema is None:
                 # Saved before the Delta schema was kept apart: `_schema` may be the
                 # Delta schema rather than the dataset's (a `schema` option changes
