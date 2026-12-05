@@ -92,6 +92,22 @@ class LazyFrameResolver(abc.ABC):
         return False
 
 
+class _SharedSchemaResolver:
+    """Opt in to one schema attempt for cloned scans within a traversal."""
+
+    def _should_share_schema(self) -> bool:
+        """Check eligibility without doing any I/O."""
+        return True
+
+    def _try_shared_schema(self) -> SchemaDict | None:
+        """Return None to let each visit fetch its own schema."""
+        raise NotImplementedError
+
+    def _unshared_schema(self) -> SchemaDict:
+        """Fetch the schema after a shared attempt declined."""
+        raise NotImplementedError
+
+
 class _ResolveBeforeJoinOrder:
     """
     Opt in to being resolved before join ordering, when under a join.

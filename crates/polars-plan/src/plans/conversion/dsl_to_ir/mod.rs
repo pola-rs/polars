@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 
 use either::Either;
 use expr_expansion::rewrite_projections;
+#[cfg(feature = "python")]
+use futures::FutureExt;
 use futures::stream::FuturesUnordered;
 use hive::{HivePartitionsDf, hive_partitions_from_paths};
 use polars_arrow::datatypes::ArrowSchemaRef;
@@ -13,6 +15,8 @@ use polars_core::runtime::ASYNC;
 use polars_defs::time::group_by::dynamic_boundary_dtype;
 use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
+#[cfg(feature = "python")]
+use polars_utils::aliases::PlIndexMap;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_path::PlRefPath;
@@ -24,6 +28,8 @@ use super::stack_opt::ConversionOptimizer;
 use super::*;
 use crate::constants::get_pl_element_name;
 use crate::dsl::PartitionedSinkOptions;
+#[cfg(feature = "python")]
+use crate::dsl::dsl_resolver::DslResolver;
 use crate::dsl::dsl_resolver::DslResolverTrait;
 use crate::dsl::file_provider::{FileProviderType, HivePathProvider};
 use crate::dsl::functions::{all_horizontal, col};
@@ -145,6 +151,20 @@ async fn fetch_metadata(
     let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
     let mut resolver_futures =
         FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+    #[cfg(feature = "python")]
+    let mut shared_schema_attempts = PlIndexMap::<_, futures::future::Shared<_>>::default();
+    // Schemas fetched per branch after a shared attempt declined. They are written to the shared
+    // slot only once every branch has succeeded, so that a partial failure isn't cached.
+    #[cfg(feature = "python")]
+    let deferred_schemas = Arc::new(std::sync::Mutex::new(Vec::<(
+        Arc<std::sync::Mutex<Option<SchemaRef>>>,
+        SchemaRef,
+    )>::new()));
+
+    // The Python resolvers whose schema is fetched here. An optimizer pass can still remove their
+    // node, and `call_dsl_resolvers` only notifies the resolvers that survive it.
+    #[cfg(feature = "python")]
+    let mut schema_resolvers = PlIndexMap::<*const DslResolver, Arc<DslResolver>>::default();
 
     for dsl in lp.into_iter() {
         match dsl {
@@ -173,24 +193,85 @@ async fn fetch_metadata(
                 resolver_schema,
                 resolved_cache: _,
             } => {
-                let resolver = Arc::clone(resolver);
-                let resolver_schema = Arc::clone(resolver_schema);
-
-                if resolver_schema.lock().unwrap().is_none() {
-                    resolver_futures.push(
-                        match resolver.schema(
-                            #[cfg(feature = "python")]
-                            Arc::clone(&*py_scan_resolve_threadpool),
-                        ) {
-                            Ok(fut) => Box::pin(async move {
-                                let schema = fut.await?;
-                                *resolver_schema.lock().unwrap() = Some(schema);
-                                Ok(())
-                            }),
-                            Err(e) => Box::pin(std::future::ready(Err(e))),
-                        },
-                    )
+                if resolver_schema.lock().unwrap().is_some() {
+                    continue;
                 }
+
+                let resolver_schema = Arc::clone(resolver_schema);
+                #[cfg(feature = "python")]
+                if let Some(python) = resolver.python() {
+                    use indexmap::map::Entry;
+
+                    schema_resolvers.insert(Arc::as_ptr(resolver), Arc::clone(resolver));
+
+                    // Cloned scan nodes share this schema slot. Keep waiters on the
+                    // async side so they don't occupy blocking workers.
+                    // The unshared schema of the branch that makes the attempt is fetched with it.
+                    let mut own_unshared = None;
+                    let attempt = match shared_schema_attempts.entry(Arc::as_ptr(&resolver_schema))
+                    {
+                        Entry::Occupied(entry) => Some(entry.get().clone()),
+                        Entry::Vacant(entry) => match python.shares_schema() {
+                            Ok(false) => None,
+                            Ok(true) => {
+                                let pool = Arc::clone(&*py_scan_resolve_threadpool);
+                                let cache = Arc::clone(&resolver_schema);
+                                let unshared = Arc::new(std::sync::Mutex::new(None));
+                                own_unshared = Some(Arc::clone(&unshared));
+                                let attempt = async move {
+                                    let (shared, fallback) =
+                                        python.shared_or_unshared_schema(pool).await?;
+                                    let Some(schema) = shared else {
+                                        *unshared.lock().unwrap() = fallback;
+                                        return PolarsResult::Ok(false);
+                                    };
+                                    *cache.lock().unwrap() = Some(schema);
+                                    Ok(true)
+                                }
+                                .shared();
+                                Some(entry.insert(attempt).clone())
+                            },
+                            Err(e) => {
+                                resolver_futures.push(Box::pin(std::future::ready(Err(e))));
+                                continue;
+                            },
+                        },
+                    };
+
+                    if let Some(attempt) = attempt {
+                        let pool = Arc::clone(&*py_scan_resolve_threadpool);
+                        let deferred_schemas = Arc::clone(&deferred_schemas);
+                        resolver_futures.push(Box::pin(async move {
+                            if !attempt.await? {
+                                let schema =
+                                    match own_unshared.and_then(|s| s.lock().unwrap().take()) {
+                                        Some(schema) => schema,
+                                        None => python.unshared_schema(pool).await?,
+                                    };
+                                deferred_schemas
+                                    .lock()
+                                    .unwrap()
+                                    .push((resolver_schema, schema));
+                            }
+                            Ok(())
+                        }));
+                        continue;
+                    }
+                }
+
+                resolver_futures.push(
+                    match resolver.schema(
+                        #[cfg(feature = "python")]
+                        Arc::clone(&*py_scan_resolve_threadpool),
+                    ) {
+                        Ok(fut) => Box::pin(async move {
+                            let schema = fut.await?;
+                            *resolver_schema.lock().unwrap() = Some(schema);
+                            Ok(())
+                        }),
+                        Err(e) => Box::pin(std::future::ready(Err(e))),
+                    },
+                );
             },
             _ => {},
         }
@@ -199,6 +280,16 @@ async fn fetch_metadata(
     let out = futures::future::try_join(run_all(&mut futures), run_all(&mut resolver_futures))
         .await
         .map(|_| ());
+    #[cfg(feature = "python")]
+    if out.is_ok() {
+        for (slot, schema) in deferred_schemas.lock().unwrap().drain(..) {
+            *slot.lock().unwrap() = Some(schema);
+        }
+        // Schema inference may have queued warnings: issue them before anything executes, also
+        // for a resolver the optimizer removes later. No Python call without a Python resolver.
+        let resolvers: Vec<_> = schema_resolvers.values().cloned().collect();
+        crate::plans::optimizer::call_dsl_resolvers::notify_or_defer_resolvers(&resolvers)?;
+    }
     if out.is_err() {
         drop(futures);
         // bounded: a plugin call that never returns must not hang the error
@@ -211,7 +302,7 @@ async fn fetch_metadata(
 
 /// Runs the futures until the first error.
 async fn run_all(
-    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>,
+    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>> + '_>>>,
 ) -> PolarsResult<()> {
     use futures::stream::StreamExt;
     while let Some(result) = futures.next().await {

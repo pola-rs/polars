@@ -13,7 +13,7 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
-use polars_utils::python_thread_pool::bind_caller_context;
+use polars_utils::python_thread_pool::{PyThreadPool, bind_caller_context};
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyTypeMethods};
@@ -46,6 +46,86 @@ pub struct PyDslResolverVTable {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct PythonDslResolver {
     resolver: PythonObject,
+}
+
+impl PythonDslResolver {
+    pub(crate) fn shares_schema(&self) -> PolarsResult<bool> {
+        static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        Python::attach(|py| {
+            let cls = CLS.get_or_try_init(py, || {
+                py.import("polars.lazyframe.resolver._resolver")?
+                    .getattr("_SharedSchemaResolver")
+                    .map(Bound::unbind)
+            })?;
+            let resolver = self.resolver.bind(py);
+            if !resolver.get_type().is_subclass(cls.bind(py))? {
+                return Ok(false);
+            }
+            Ok(resolver
+                .call_method0(intern!(py, "_should_share_schema"))?
+                .extract::<bool>()?)
+        })
+    }
+
+    /// The shared schema, if the resolver has one. If it has none, also the unshared one, got in
+    /// the same blocking task: a second one started right after the first can need a new thread
+    /// while that one is not idle yet, and so hit the limit of blocking threads.
+    pub(crate) async fn shared_or_unshared_schema(
+        &self,
+        pool: Arc<PyThreadPool>,
+    ) -> PolarsResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+        // Bound here, on the caller's thread: the worker runs them in the caller's context.
+        let (shared_fn, unshared_fn) = Python::attach(|py| {
+            PolarsResult::Ok((
+                bind_caller_context(py, self.resolver.getattr(py, "_try_shared_schema")?)?,
+                bind_caller_context(py, self.resolver.getattr(py, "_unshared_schema")?)?,
+            ))
+        })?;
+        let extract = py_dsl_resolver_vtable().extract_schema;
+
+        AbortOnDropHandle(ASYNC.spawn_blocking(move || {
+            Python::attach(|py| {
+                let shared = pool.spawn_call(py, &shared_fn, (), None)?;
+                if !shared.is_none(py) {
+                    return Ok((Some(extract(py, shared)?), None));
+                }
+                let unshared = pool.spawn_call(py, &unshared_fn, (), None)?;
+                Ok((None, Some(extract(py, unshared)?)))
+            })
+        }))
+        .await
+        .unwrap()
+    }
+
+    pub(crate) async fn unshared_schema(&self, pool: Arc<PyThreadPool>) -> PolarsResult<SchemaRef> {
+        self.call_schema(
+            pool,
+            "_unshared_schema",
+            py_dsl_resolver_vtable().extract_schema,
+        )?
+        .await
+    }
+
+    fn call_schema<T: Send + 'static>(
+        &self,
+        pool: Arc<PyThreadPool>,
+        method: &str,
+        extract: fn(Python<'_>, Py<PyAny>) -> PolarsResult<T>,
+    ) -> PolarsResult<impl Future<Output = PolarsResult<T>> + Send + use<T>> {
+        // Bound here, on the caller's thread: the worker runs it in the caller's context.
+        let schema_fn =
+            Python::attach(|py| bind_caller_context(py, self.resolver.getattr(py, method)?))?;
+
+        let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
+            Python::attach(|py| {
+                let schema = pool.spawn_call(py, &schema_fn, (), None)?;
+                extract(py, schema)
+            })
+        }));
+
+        Ok(async move { fut.await.unwrap() })
+    }
 }
 
 impl std::hash::Hash for PythonDslResolver {
@@ -171,22 +251,13 @@ impl DslResolverTrait for PythonDslResolver {
 
     fn schema(
         &self,
-        #[cfg(feature = "python")] py_dsl_resolve_threadpool: Arc<
-            polars_utils::python_thread_pool::PyThreadPool,
-        >,
+        py_dsl_resolve_threadpool: Arc<PyThreadPool>,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, "schema"))?;
-
-        let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-            Python::attach(|py| {
-                (py_dsl_resolver_vtable().extract_schema)(
-                    py,
-                    py_dsl_resolve_threadpool.spawn_call(py, &schema_fn, (), None)?,
-                )
-            })
-        }));
-
-        Ok(Box::pin(async move { fut.await.unwrap() }))
+        Ok(Box::pin(self.call_schema(
+            py_dsl_resolve_threadpool,
+            "schema",
+            py_dsl_resolver_vtable().extract_schema,
+        )?))
     }
 
     fn resolve_dsl(
