@@ -234,6 +234,8 @@ def test_df_getitem_row_invalid_inputs(input: Any, match: str) -> None:
         range(-4, 0),
         range(-1, -5, -1),
         range(0, 6, 3),
+        range(0, 10**100, 10**100),
+        range(-1, -(10**100), -(10**100)),
         range(0),
         range(3, 0),
     ],

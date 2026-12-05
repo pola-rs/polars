@@ -220,6 +220,8 @@ def range_to_slice(rng: range, size: int) -> slice | None:
     if start < 0:
         start += size
         last += size
+    if start == last:
+        return slice(start, start + 1)
     stop = last + step
     return slice(start, None if step < 0 and stop < 0 else stop, step)
 
