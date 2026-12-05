@@ -222,11 +222,48 @@ def test_df_getitem_row_invalid_inputs(input: Any, match: str) -> None:
         df[input, :]
 
 
-def test_df_getitem_row_range() -> None:
+@pytest.mark.parametrize(
+    "rng",
+    [
+        range(3, 0, -2),
+        range(3, -1, -1),
+        range(3, -2, -2),
+        range(-2, 0),
+        range(-2, 2),
+        range(2, -3, -1),
+        range(-4, 0),
+        range(-1, -5, -1),
+        range(0, 6, 3),
+        range(0, 10**100, 10**100),
+        range(-1, -(10**100), -(10**100)),
+        range(0),
+        range(3, 0),
+    ],
+)
+def test_df_getitem_row_range(rng: range) -> None:
     df = pl.DataFrame({"a": [1, 2, 3, 4], "b": [5.0, 6.0, 7.0, 8.0]})
-    result = df[range(3, 0, -2), :]
-    expected = pl.DataFrame({"a": [4, 2], "b": [8.0, 6.0]})
-    assert_frame_equal(result, expected)
+    expected = df[list(rng)]
+    assert_frame_equal(df[rng], expected)
+    assert_frame_equal(df[rng, :], expected)
+    assert_series_equal(df[rng, "a"], expected["a"])
+
+
+@pytest.mark.parametrize(
+    ("rng", "error"),
+    [
+        (range(4, 6), pl.exceptions.OutOfBoundsError),
+        (range(5), pl.exceptions.OutOfBoundsError),
+        (range(-5, -4), pl.exceptions.InvalidOperationError),
+    ],
+)
+def test_df_getitem_row_range_out_of_bounds(rng: range, error: type[Exception]) -> None:
+    df = pl.DataFrame({"a": [1, 2, 3, 4]})
+    with pytest.raises(error):
+        df[rng]
+    with pytest.raises(error):
+        df[rng, :]
+    with pytest.raises(error):
+        df[rng, "a"]
 
 
 def test_df_getitem_row_range_single_input() -> None:
