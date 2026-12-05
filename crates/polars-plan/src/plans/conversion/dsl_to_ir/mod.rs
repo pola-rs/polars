@@ -206,6 +206,8 @@ async fn fetch_metadata(
 
                     // Cloned scan nodes share this schema slot. Keep waiters on the
                     // async side so they don't occupy blocking workers.
+                    // The unshared schema of the branch that makes the attempt is fetched with it.
+                    let mut own_unshared = None;
                     let attempt = match shared_schema_attempts.entry(Arc::as_ptr(&resolver_schema))
                     {
                         Entry::Occupied(entry) => Some(entry.get().clone()),
@@ -214,8 +216,13 @@ async fn fetch_metadata(
                             Ok(true) => {
                                 let pool = Arc::clone(&*py_scan_resolve_threadpool);
                                 let cache = Arc::clone(&resolver_schema);
+                                let unshared = Arc::new(std::sync::Mutex::new(None));
+                                own_unshared = Some(Arc::clone(&unshared));
                                 let attempt = async move {
-                                    let Some(schema) = python.try_shared_schema(pool).await? else {
+                                    let (shared, fallback) =
+                                        python.shared_or_unshared_schema(pool).await?;
+                                    let Some(schema) = shared else {
+                                        *unshared.lock().unwrap() = fallback;
                                         return PolarsResult::Ok(false);
                                     };
                                     *cache.lock().unwrap() = Some(schema);
@@ -236,7 +243,11 @@ async fn fetch_metadata(
                         let deferred_schemas = Arc::clone(&deferred_schemas);
                         resolver_futures.push(Box::pin(async move {
                             if !attempt.await? {
-                                let schema = python.unshared_schema(pool).await?;
+                                let schema =
+                                    match own_unshared.and_then(|s| s.lock().unwrap().take()) {
+                                        Some(schema) => schema,
+                                        None => python.unshared_schema(pool).await?,
+                                    };
                                 deferred_schemas
                                     .lock()
                                     .unwrap()

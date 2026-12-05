@@ -68,18 +68,34 @@ impl PythonDslResolver {
         })
     }
 
-    pub(crate) async fn try_shared_schema(
+    /// The shared schema, if the resolver has one. If it has none, also the unshared one, got in
+    /// the same blocking task: a second one started right after the first can need a new thread
+    /// while that one is not idle yet, and so hit the limit of blocking threads.
+    pub(crate) async fn shared_or_unshared_schema(
         &self,
         pool: Arc<PyThreadPool>,
-    ) -> PolarsResult<Option<SchemaRef>> {
-        self.call_schema(pool, "_try_shared_schema", |py, schema| {
-            if schema.is_none(py) {
-                Ok(None)
-            } else {
-                (py_dsl_resolver_vtable().extract_schema)(py, schema).map(Some)
-            }
-        })?
+    ) -> PolarsResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+        // Bound here, on the caller's thread: the worker runs them in the caller's context.
+        let (shared_fn, unshared_fn) = Python::attach(|py| {
+            PolarsResult::Ok((
+                bind_caller_context(py, self.resolver.getattr(py, "_try_shared_schema")?)?,
+                bind_caller_context(py, self.resolver.getattr(py, "_unshared_schema")?)?,
+            ))
+        })?;
+        let extract = py_dsl_resolver_vtable().extract_schema;
+
+        AbortOnDropHandle(ASYNC.spawn_blocking(move || {
+            Python::attach(|py| {
+                let shared = pool.spawn_call(py, &shared_fn, (), None)?;
+                if !shared.is_none(py) {
+                    return Ok((Some(extract(py, shared)?), None));
+                }
+                let unshared = pool.spawn_call(py, &unshared_fn, (), None)?;
+                Ok((None, Some(extract(py, unshared)?)))
+            })
+        }))
         .await
+        .unwrap()
     }
 
     pub(crate) async fn unshared_schema(&self, pool: Arc<PyThreadPool>) -> PolarsResult<SchemaRef> {
