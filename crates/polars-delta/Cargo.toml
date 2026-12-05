@@ -1,0 +1,30 @@
+[package]
+name = "polars-delta"
+# Released independently of Polars; plugin IDs determine compatibility.
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+repository = "https://github.com/pola-rs/polars"
+description = "Native Delta Lake I/O plugin for Polars."
+
+# The Python package `polars-delta` is built from `py-polars/polars-delta`.
+[lib]
+name = "polars_delta"
+crate-type = ["rlib"]
+
+[dependencies]
+crc32fast = "1"
+polars-io-ext-ffi = { workspace = true, optional = true, features = ["delta"] }
+
+pyo3 = { workspace = true, optional = true, features = ["abi3-py310", "extension-module"] }
+
+[features]
+default = []
+planner = ["dep:polars-io-ext-ffi"]
+python = ["planner", "dep:pyo3"]
+
+[lints]
+workspace = true

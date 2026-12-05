@@ -102,6 +102,13 @@ jobs:
           -p polars-time
           -p polars-utils
 
+      - name: Compile polars-delta codec tests
+        run: cargo test -p polars-delta --no-default-features --no-run
+
+      - name: Run polars-delta codec tests
+        if: github.event_name == 'pull_request'
+        run: cargo test -p polars-delta --no-default-features
+
   integration-test:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}

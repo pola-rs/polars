@@ -190,7 +190,7 @@ def _metadata_row_count(
     if has_deletion_vectors:
         if (
             deletion_files is None
-            or deletion_files[0] != "delta-deletion-vector-native"  # type: ignore[comparison-overlap]
+            or deletion_files[0] != "delta-deletion-vector-native"
         ):
             # Compatibility callbacks do not expose metadata-only cardinalities.
             return None
@@ -541,7 +541,21 @@ class DeltaScanResolver(
         )
 
         deletion_files: DeletionFiles | None = None
+        decoder_available = False
         if has_deletion_vectors:
+            from polars.io.delta._deletion_vectors import _native_deletion_vectors
+
+            if add_actions is None:
+                add_actions = pl.DataFrame(table.get_add_actions())
+            from polars.io.delta._plugin import dv_decoder_available
+
+            # Native descriptors are decoded by the `polars-delta` plugin.
+            decoder_available = dv_decoder_available()
+            if decoder_available:
+                deletion_files = _native_deletion_vectors(
+                    add_actions, paths, _table_root(table.table_uri)
+                )
+        if has_deletion_vectors and deletion_files is None:
             import deltalake
 
             dv_min_version = (1, 4, 2)
