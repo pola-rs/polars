@@ -10,7 +10,7 @@ use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::prelude::{FileMetadata, ParallelStrategy, ParquetOptions};
 use polars_io::utils::byte_source::{DynByteSourceBuilder, FileReadContext};
-use polars_plan::dsl::{ScanFieldSelection, ScanSource};
+use polars_plan::dsl::{ColumnMapping, ScanFieldSelection, ScanSource};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::super::shared::pipeline_budget::{ActiveScan, PipelineBudget, env_nonzero_usize};
@@ -24,6 +24,8 @@ pub struct ParquetReaderBuilder {
     pub first_metadata: Option<Arc<FileMetadata>>,
     pub bytes_per_source: Option<Buffer<u64>>,
     pub options: Arc<ParquetOptions>,
+    /// The scan's column mapping (a mapped table's files name columns differently).
+    pub column_mapping: Option<Arc<ColumnMapping>>,
     /// Struct fields to read of the columns not read whole.
     pub field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`. The
@@ -48,6 +50,7 @@ impl std::fmt::Debug for ParquetReaderBuilder {
             .field("first_metadata", &self.first_metadata)
             .field("bytes_per_source", &self.bytes_per_source)
             .field("options", &self.options)
+            .field("column_mapping", &self.column_mapping)
             .field("field_selection", &self.field_selection)
             .field("scan_schema", &self.scan_schema)
             .field("prune_to_scan_schema", &self.prune_to_scan_schema)
@@ -147,6 +150,7 @@ impl FileReaderBuilder for ParquetReaderBuilder {
             scan_source,
             cloud_options,
             config,
+            column_mapping: self.column_mapping.clone(),
             field_selection: self.field_selection.clone(),
             scan_schema: self.scan_schema.clone(),
             prune_to_scan_schema: self.prune_to_scan_schema,

@@ -129,6 +129,9 @@ impl ColumnSelector {
                     #[cfg(feature = "dtype-map")]
                     TF::MapValuesMapping { .. } => input,
 
+                    #[cfg(feature = "dtype-map")]
+                    TF::MapKeysMapping { .. } => input,
+
                     TF::FullNull { dtype } => TF::FullNull {
                         dtype: null_count_dtype(dtype),
                     }
@@ -238,5 +241,141 @@ mod tests {
             full_null(ColumnSelector::Position(1), &struct_dtype()),
         ]);
         assert_eq!(s.null_count_transform(), expect);
+    }
+
+    #[cfg(feature = "dtype-map")]
+    #[test]
+    fn test_widened_map_key_is_cast_with_the_delta_policy() {
+        use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy};
+
+        let map = |key| DataType::Map(Box::new(key), Box::new(DataType::Int64));
+        let (incoming, target) = (map(DataType::Int32), map(DataType::Float64));
+        let build = |delta_type_widening| {
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: CastColumnsPolicy {
+                    delta_type_widening,
+                    ..CastColumnsPolicy::ERROR_ON_MISMATCH
+                },
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), &incoming, &target, "m")
+        };
+
+        build(false).expect_err("a widened key without the policy");
+        // The same decision for scans that do not use these selectors.
+        let policy = |delta_type_widening| CastColumnsPolicy {
+            delta_type_widening,
+            ..CastColumnsPolicy::ERROR_ON_MISMATCH
+        };
+        policy(false)
+            .should_cast_column("m", &target, &incoming)
+            .expect_err("a widened key without the policy");
+        assert!(
+            policy(true)
+                .should_cast_column("m", &target, &incoming)
+                .unwrap()
+        );
+        policy(true)
+            .should_cast_column("m", &incoming, &target)
+            .expect_err("a narrowed key");
+        // Lossy key casts stay refused even with the Delta policy.
+        for (from, to) in [
+            (DataType::Float64, DataType::Float32),
+            (DataType::Int64, DataType::Int32),
+        ] {
+            let (from, to) = (map(from), map(to));
+            policy(true)
+                .should_cast_column("m", &to, &from)
+                .expect_err("a narrowed key");
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: policy(true),
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), &from, &to, "m")
+            .expect_err("a narrowed key");
+        }
+        assert_eq!(
+            build(true).unwrap(),
+            ColumnTransform::Cast {
+                dtype: target.clone(),
+                options: CastOptions::NonStrict,
+                preserves_null_count: false,
+            }
+            .into_selector(ColumnSelector::Position(0))
+        );
+    }
+
+    /// Widening a `Date` outside the range `Datetime` can hold errors, instead of
+    /// panicking while the strict cast formats its own error.
+    #[cfg(all(
+        feature = "dtype-map",
+        feature = "dtype-datetime",
+        feature = "dtype-date"
+    ))]
+    #[test]
+    fn test_overflowing_date_widening_is_an_error() {
+        use polars_core::prelude::{Column, IntoSeries, NamedFrom, Series, TimeUnit};
+        use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy};
+
+        let widened = DataType::Datetime(TimeUnit::Microseconds, None);
+        let build = |incoming: &DataType, target: &DataType| {
+            builder::ColumnSelectorBuilder {
+                cast_columns_policy: CastColumnsPolicy {
+                    delta_type_widening: true,
+                    ..CastColumnsPolicy::ERROR_ON_MISMATCH
+                },
+                missing_columns_policy: MissingColumnsPolicy::Raise,
+            }
+            .attach_transforms(ColumnSelector::Position(0), incoming, target, "d")
+            .unwrap()
+        };
+        // Days since the epoch; `i32::MAX` days times 86_400_000_000 overflows `i64`.
+        let dates = |values: &[Option<i32>]| {
+            Series::new("d".into(), values)
+                .cast(&DataType::Date)
+                .unwrap()
+        };
+
+        let selector = build(&DataType::Date, &widened);
+        let ok = Column::from(dates(&[Some(1), None]));
+        assert_eq!(selector.select_from_columns(&[ok], 2).unwrap().len(), 2);
+        let bad = Column::from(dates(&[Some(1), Some(i32::MAX)]));
+        let err = selector.select_from_columns(&[bad], 2).unwrap_err();
+        assert!(err.to_string().contains("overflowed"), "{err}");
+
+        // The same cast on the values of a map.
+        let map =
+            |value: &DataType| DataType::Map(Box::new(DataType::Int64), Box::new(value.clone()));
+        let selector = build(&map(&DataType::Date), &map(&widened));
+        let map_column = |days: i32| {
+            let entries = polars_core::prelude::StructChunked::from_series(
+                "entries".into(),
+                2,
+                [
+                    Series::new("key".into(), [1i64, 2]),
+                    dates(&[Some(1), Some(days)]).with_name("value".into()),
+                ]
+                .iter(),
+            )
+            .unwrap()
+            .into_series();
+            let storage = Series::new("d".into(), [entries]);
+            Column::from(
+                polars_core::prelude::MapChunked::try_from_storage(map(&DataType::Date), storage)
+                    .unwrap()
+                    .into_series(),
+            )
+        };
+        assert_eq!(
+            selector
+                .select_from_columns(&[map_column(2)], 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        let err = selector
+            .select_from_columns(&[map_column(i32::MAX)], 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("overflowed"), "{err}");
     }
 }

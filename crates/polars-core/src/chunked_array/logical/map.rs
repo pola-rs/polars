@@ -79,6 +79,52 @@ impl MapChunked {
         Ok(Self { dtype, storage })
     }
 
+    /// [`Self::try_from_storage`] for `storage` made from the live entries of `self` with its keys
+    /// converted. Converting distinct keys to equal ones (a lossy cast, an overflow to null) is an
+    /// error instead of a silent last-value win. Duplicates `self` already had (an Arrow import
+    /// may carry them) still merge.
+    fn try_from_converted_keys(&self, dtype: DataType, storage: Series) -> PolarsResult<Self> {
+        fn live_entries(storage: &Series) -> usize {
+            storage
+                .list()
+                .unwrap()
+                .downcast_iter()
+                .map(|arr| arr.offsets().range() as usize)
+                .sum()
+        }
+        let before = live_entries(&storage);
+        let map_storage_before = storage.clone();
+        let map = Self::try_from_storage(dtype, storage)?;
+        let after = live_entries(&map.storage);
+        if after < before {
+            // Keys merged. That is fine only where the entries merged had equal original keys
+            // (an Arrow import's duplicates), so pair each entry's new key with its old one:
+            // the pairs must merge no further than the new keys did.
+            let paired =
+                try_apply_map_entries(map_storage_before.list().unwrap(), |new, values| {
+                    let old = self.keys().with_name(PlSmallStr::from_static("old"));
+                    let new = new.clone().with_name(PlSmallStr::from_static("new"));
+                    let pair = StructChunked::from_series(
+                        MAP_KEY_NAME.clone(),
+                        new.len(),
+                        [&new, &old].into_iter(),
+                    )?;
+                    Ok((pair.into_series(), values.clone()))
+                })?
+                .into_series();
+            let pairs = match canonicalize_map_storage(&paired)? {
+                Some(unique) => live_entries(&unique),
+                None => before,
+            };
+            polars_ensure!(
+                after == pairs,
+                ComputeError: "converting the Map keys to `{}` merged distinct keys",
+                map.key_dtype(),
+            );
+        }
+        Ok(map)
+    }
+
     /// One row from its entries, trusting key uniqueness like an Arrow import; `None` if the
     /// entries do not satisfy the storage safety contract for `dtype`.
     pub(crate) fn from_row_entries(
@@ -313,6 +359,33 @@ impl MapChunked {
         Ok(unsafe { Self::from_storage_unchecked(dtype, storage) })
     }
 
+    /// Replace live entry keys.
+    ///
+    /// Requires one key per live entry, in [`Self::keys`] order, and a valid Map key dtype.
+    /// Keys are validated again, as for [`Self::try_from_storage`], because a replacement may make
+    /// distinct keys equal; that is an error, as the keys of a Map are unique.
+    pub fn with_keys(&self, keys: &Series) -> PolarsResult<Self> {
+        let dtype = DataType::Map(
+            Box::new(keys.dtype().clone()),
+            Box::new(self.value_dtype().clone()),
+        );
+        dtype.ensure_valid_map_dtype()?;
+
+        let storage = try_apply_map_entries(&self.live_storage(), |old_keys, _| {
+            polars_ensure!(
+                keys.len() == old_keys.len(),
+                ShapeMismatch:
+                "Map keys must have one element per entry: expected {}, got {}",
+                old_keys.len(),
+                keys.len(),
+            );
+            Ok((keys.clone(), self.values()))
+        })?
+        .into_series();
+
+        self.try_from_converted_keys(dtype, storage)
+    }
+
     /// Propagate nulls through the storage, exactly as for a [`ListChunked`].
     ///
     /// Entries under null rows may end up null, which the contract allows.
@@ -381,20 +454,26 @@ impl MapChunked {
 
     /// Cast the live entry children, preserving row count and outer validity.
     ///
-    /// Drops entries that no live row owns and may rebase offsets. Key casts may merge
-    /// duplicate keys.
+    /// Drops entries that no live row owns and may rebase offsets. A widened key that merges
+    /// distinct keys is an error; a Decimal rescale merges them, as `try_from_storage` does.
     fn cast_entries(
         &self,
         to_key: &DataType,
         to_value: &DataType,
         options: CastOptions,
     ) -> PolarsResult<Series> {
-        let cast_key = self
-            .key_dtype()
-            .matches_schema_type(to_key)
-            .map_err(|_| {
-                polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
-            })?;
+        let mut widened = false;
+        let cast_key = match self.key_dtype().matches_schema_type(to_key) {
+            Ok(cast_key) => cast_key,
+            // Only widenings that cannot merge keys; the rest could break key uniqueness.
+            Err(_) if self.key_dtype().is_lossless_map_key_widening(to_key) => {
+                widened = true;
+                true
+            },
+            Err(_) => {
+                polars_bail!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
+            },
+        };
 
         let dtype = DataType::Map(Box::new(to_key.clone()), Box::new(to_value.clone()));
         dtype.ensure_valid_map_dtype()?;
@@ -402,7 +481,14 @@ impl MapChunked {
             // `Series::cast_with_options` only short-circuits an identity cast for
             // primitives, so a nested key or value would be rebuilt for nothing.
             let key = if cast_key {
-                key.cast_with_options(to_key, options)?
+                let cast = key.cast_with_options(to_key, options)?;
+                // A field of a struct key that overflowed (`Date` to `Datetime`) became
+                // null, which merges no keys when there is just one.
+                polars_ensure!(
+                    !widened || nested_null_count(&cast) == nested_null_count(key),
+                    ComputeError: "widening the Map keys to `{to_key}` overflowed"
+                );
+                cast
             } else {
                 key.clone()
             };
@@ -423,7 +509,10 @@ impl MapChunked {
         );
         let dtype = map_dtype_of_storage(storage.dtype());
 
-        if cast_key {
+        if widened {
+            // Not injective after all if a field overflowed (`Date` to `Datetime`).
+            Ok(self.try_from_converted_keys(dtype, storage)?.into_series())
+        } else if cast_key {
             // Decimal rescaling can merge distinct keys even when schemas match.
             Ok(Self::try_from_storage(dtype, storage)?.into_series())
         } else {
@@ -798,6 +887,23 @@ fn map_av(av: AnyValue<'_>) -> AnyValue<'_> {
     }
 }
 
+/// The nulls of `s` and of the fields of a struct or elements of a list `s`, to any depth.
+fn nested_null_count(s: &Series) -> usize {
+    match s.dtype() {
+        DataType::Struct(_) => {
+            s.struct_()
+                .unwrap()
+                .fields_as_series()
+                .iter()
+                .map(nested_null_count)
+                .sum::<usize>()
+                + s.null_count()
+        },
+        DataType::List(_) => nested_null_count(&s.list().unwrap().get_inner()) + s.null_count(),
+        _ => s.null_count(),
+    }
+}
+
 /// Reject null entries or keys under live rows.
 ///
 /// Entries that no live row owns are unconstrained, so only the offset window of each run
@@ -1108,6 +1214,119 @@ mod test {
             .collect()
     }
 
+    #[test]
+    fn key_cast_allows_only_lossless_widenings() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1.5f32, 2.5, 3.0]);
+        let values = i64_values(&[Some(1), Some(2), Some(3)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2, 3], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Float32, DataType::Int64), storage)
+                .unwrap();
+        let cast = |map: &MapChunked, key: DataType| {
+            map.cast_with_options(&map_dtype(key, DataType::Int64), CastOptions::NonStrict)
+        };
+
+        let out = cast(&map, DataType::Float64).unwrap();
+        let out = out.map().unwrap();
+        assert_eq!(
+            out.keys().f64().unwrap().iter().collect::<Vec<_>>(),
+            [Some(1.5), Some(2.5), Some(3.0)]
+        );
+
+        // Narrowing, a lossy or an unrelated key cast is refused.
+        let wide = cast(&map, DataType::Float64).unwrap();
+        let wide = wide.map().unwrap();
+        for to in [DataType::Float32, DataType::Int32, DataType::String] {
+            let err = cast(wide, to).err().unwrap();
+            assert!(err.to_string().contains("cannot cast Map key"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    #[test]
+    fn integer_key_casts_to_a_wide_enough_decimal() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i32, 2]);
+        let values = i64_values(&[Some(1), Some(2)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Int32, DataType::Int64), storage)
+                .unwrap();
+        let to = |p| map_dtype(DataType::Decimal(p, 0), DataType::Int64);
+        let out = map
+            .cast_with_options(&to(12), CastOptions::NonStrict)
+            .unwrap();
+        assert_eq!(out.dtype(), &to(12));
+        let err = map
+            .cast_with_options(&to(9), CastOptions::NonStrict)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("cannot cast Map key"), "{err}");
+    }
+
+    #[test]
+    fn lossless_map_key_widenings() {
+        use DataType::*;
+        for (from, to) in [
+            (Int8, Int64),
+            (List(Box::new(Int32)), List(Box::new(Int64))),
+            (UInt8, Int16),
+            (UInt32, Int64),
+            (UInt16, UInt32),
+            (Float32, Float64),
+            (Int32, Float64),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(12, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(12, 2)),
+            (
+                Struct(vec![
+                    Field::new("k".into(), Int32),
+                    Field::new("s".into(), String),
+                ]),
+                Struct(vec![
+                    Field::new("k".into(), Int64),
+                    Field::new("s".into(), String),
+                ]),
+            ),
+        ] {
+            assert!(from.is_lossless_map_key_widening(&to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            (Int64, Int32),
+            (List(Box::new(Int64)), List(Box::new(Int32))),
+            (List(Box::new(Int32)), Int64),
+            (Int32, Int32),
+            (UInt32, Int32),
+            (Int32, UInt64),
+            (Float64, Float32),
+            (Int64, Float64),
+            (UInt16, Float64),
+            (Float64, Int64),
+            (String, Binary),
+            #[cfg(feature = "dtype-decimal")]
+            (Int32, Decimal(9, 0)),
+            #[cfg(feature = "dtype-decimal")]
+            (Decimal(10, 2), Decimal(10, 1)),
+            (
+                Struct(vec![Field::new("k".into(), Int64)]),
+                Struct(vec![Field::new("k".into(), Int32)]),
+            ),
+            (
+                Struct(vec![Field::new("k".into(), Int32)]),
+                Struct(vec![Field::new("j".into(), Int64)]),
+            ),
+            (
+                Struct(vec![Field::new("k".into(), Int32)]),
+                Struct(vec![
+                    Field::new("k".into(), Int64),
+                    Field::new("j".into(), Int64),
+                ]),
+            ),
+        ] {
+            assert!(!from.is_lossless_map_key_widening(&to), "{from} -> {to}");
+        }
+    }
+
     #[cfg(feature = "dtype-categorical")]
     #[test]
     fn hidden_null_enum_key_is_masked_not_fabricated() {
@@ -1279,6 +1498,41 @@ mod test {
         assert_no_live_null_entries_or_keys(back);
         assert_eq!(back.storage().null_count(), 2);
         assert_eq!(str_values(&back.keys()), [Some("c".to_owned())]);
+    }
+
+    #[test]
+    fn with_keys_replaces_keys_and_rejects_merged_keys() {
+        let map = three_row_map();
+
+        let out = map
+            .with_keys(&str_keys(&[
+                Some("w"),
+                Some("x"),
+                Some("y"),
+                Some("z"),
+                Some("u"),
+            ]))
+            .unwrap();
+        assert_eq!(
+            str_values(&out.keys()),
+            ["w", "x", "y", "z", "u"].map(|s| Some(s.to_owned()))
+        );
+
+        // Row 2 would hold two entries that share a key.
+        let err = map
+            .with_keys(&str_keys(&[
+                Some("w"),
+                Some("x"),
+                Some("y"),
+                Some("z"),
+                Some("z"),
+            ]))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("merged distinct keys"), "{err}");
+
+        let err = map.with_keys(&str_keys(&[Some("w")])).err().unwrap();
+        assert!(err.to_string().contains("expected 5, got 1"), "{err}");
     }
 
     #[test]
@@ -1754,5 +2008,107 @@ mod test {
             panic!("expected a Categorical key")
         };
         assert!(Arc::ptr_eq(mapping, &cats.mapping()));
+    }
+
+    #[cfg(all(
+        feature = "dtype-struct",
+        feature = "dtype-date",
+        feature = "dtype-datetime"
+    ))]
+    #[test]
+    fn key_cast_that_merges_struct_keys_is_an_error() {
+        let key_dtype = |inner| DataType::Struct(vec![Field::new("d".into(), inner)]);
+        let map_of = |days: &[i32]| {
+            let d = Series::new("d".into(), days).cast(&DataType::Date).unwrap();
+            let keys =
+                StructChunked::from_series(MAP_KEY_NAME.clone(), days.len(), [&d].into_iter())
+                    .unwrap()
+                    .into_series();
+            let values = i64_values(&[Some(1), Some(2)]);
+            let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+            MapChunked::try_from_storage(
+                map_dtype(key_dtype(DataType::Date), DataType::Int64),
+                storage,
+            )
+            .unwrap()
+        };
+        let to = map_dtype(
+            key_dtype(DataType::Datetime(TimeUnit::Microseconds, None)),
+            DataType::Int64,
+        );
+        // Overflowing days make both keys the same null field, caught as the overflow. A strict cast of them panics
+        // while formatting the failed dates, which is not what this test is about.
+        let err = map_of(&[110_000_000, 110_000_001])
+            .cast_with_options(&to, CastOptions::NonStrict)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("overflowed"), "{err}");
+
+        // A single overflowing key merges nothing, but its field must not become null.
+        let one_entry = map_of(&[110_000_000, 1]).cast_with_options(&to, CastOptions::NonStrict);
+        let err = one_entry.err().unwrap();
+        assert!(err.to_string().contains("overflowed"), "{err}");
+
+        for options in [CastOptions::Strict, CastOptions::NonStrict] {
+            let out = map_of(&[1, 2]).cast_with_options(&to, options).unwrap();
+            assert_eq!(out.map().unwrap().keys().len(), 2);
+        }
+    }
+
+    #[test]
+    fn with_keys_rejects_keys_that_become_equal() {
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1.0f64, 1.00000001]);
+        let values = i64_values(&[Some(10), Some(20)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let map =
+            MapChunked::try_from_storage(map_dtype(DataType::Float64, DataType::Int64), storage)
+                .unwrap();
+
+        let narrowed = keys.cast(&DataType::Float32).unwrap();
+        let err = map.with_keys(&narrowed).err().unwrap();
+        assert!(err.to_string().contains("merged distinct keys"), "{err}");
+
+        let renamed = Series::new(MAP_KEY_NAME.clone(), &[3.0f64, 4.0]);
+        assert_eq!(map.with_keys(&renamed).unwrap().keys().len(), 2);
+    }
+
+    #[test]
+    fn with_keys_rejects_a_collision_hidden_by_source_duplicates() {
+        // Keys [1, 1, 2] (an Arrow import may hold duplicates) become [8, 9, 9]: the second
+        // `1` and the `2` are distinct keys that merge, though the distinct counts match.
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i64, 1, 2]);
+        let values = i64_values(&[Some(1), Some(2), Some(3)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 3], None);
+        let map = unsafe {
+            MapChunked::from_storage_unchecked(map_dtype(DataType::Int64, DataType::Int64), storage)
+        };
+
+        let new = Series::new(MAP_KEY_NAME.clone(), &[8i64, 9, 9]);
+        let err = map.with_keys(&new).err().unwrap();
+        assert!(err.to_string().contains("merged distinct keys"), "{err}");
+
+        // Duplicates that stay duplicates still merge.
+        let same = Series::new(MAP_KEY_NAME.clone(), &[8i64, 8, 9]);
+        assert_eq!(map.with_keys(&same).unwrap().keys().len(), 2);
+    }
+
+    #[test]
+    fn key_cast_keeps_duplicates_the_source_already_had() {
+        // An Arrow import may hold duplicate keys; casting must not turn them into an error.
+        let keys = Series::new(MAP_KEY_NAME.clone(), &[1i32, 1]);
+        let values = i64_values(&[Some(1), Some(2)]);
+        let storage = storage(&pack_map_entries(&keys, &values), &[0, 2], None);
+        let dtype = map_dtype(DataType::Int32, DataType::Int64);
+        let map = unsafe { MapChunked::from_storage_unchecked(dtype, storage) };
+
+        let out = map
+            .cast_with_options(
+                &map_dtype(DataType::Int64, DataType::Int64),
+                CastOptions::NonStrict,
+            )
+            .unwrap();
+        let out = out.map().unwrap();
+        assert_eq!(out.keys().len(), 1);
+        assert_eq!(out.values().i64().unwrap().get(0), Some(2));
     }
 }

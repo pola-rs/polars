@@ -4,7 +4,7 @@ use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::flags::StatisticsFlags;
 use polars_core::prelude::{Column, DataType, IntoColumn};
 use polars_core::series::{IntoSeries, Series};
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
@@ -33,6 +33,9 @@ pub enum ColumnTransform {
     /// Construct a map column by applying a column selector onto the value child.
     #[cfg(feature = "dtype-map")]
     MapValuesMapping { value_selector: ColumnSelector },
+    /// Construct a map column by applying a column selector onto the key child.
+    #[cfg(feature = "dtype-map")]
+    MapKeysMapping { key_selector: ColumnSelector },
 }
 
 impl ColumnTransform {
@@ -54,6 +57,13 @@ impl ColumnTransform {
                 debug_assert!(!matches!(options, CastOptions::Strict) || !dtype.is_nested());
 
                 let out = input.cast_with_options(dtype, *options)?;
+                // A non-strict cast nulls a value it cannot represent (a `Date` beyond
+                // what `Datetime` holds), which a lossless widening must report.
+                polars_ensure!(
+                    !(*preserves_null_count && matches!(options, CastOptions::NonStrict))
+                        || out.null_count() == input.null_count(),
+                    ComputeError: "casting `{}` to `{dtype}` overflowed", input.dtype()
+                );
                 debug_assert!(!preserves_null_count || out.null_count() == input.null_count());
                 out
             },
@@ -97,6 +107,22 @@ impl ColumnTransform {
                 input._to_new_from_backing(
                     map_ca
                         .with_values(values.as_materialized_series())?
+                        .into_series(),
+                )
+            },
+
+            #[cfg(feature = "dtype-map")]
+            TF::MapKeysMapping { key_selector } => {
+                let input_s = input._get_backing_series();
+                let map_ca = input_s.map().unwrap();
+
+                let keys: Column = map_ca.keys().into_column();
+                let len = keys.len();
+                let keys = key_selector.select_from_columns(&[keys], len)?;
+
+                input._to_new_from_backing(
+                    map_ca
+                        .with_keys(keys.as_materialized_series())?
                         .into_series(),
                 )
             },
