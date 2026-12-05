@@ -363,7 +363,8 @@ async fn plan_manifests(
     let mut equality_index = EqualityIndex::default();
 
     for (manifest, mut decoded) in decoded {
-        assign_first_row_ids(manifest.first_row_id, &mut decoded.entries);
+        assign_first_row_ids(manifest.first_row_id, &mut decoded.entries)
+            .map_err(|e| with_context(e, format_args!("manifest {}", manifest.path)))?;
         let spec = table.specs.get(&manifest.spec_id).ok_or_else(|| {
             err_invalid_data(format!("partition spec {} not found", manifest.spec_id))
         })?;
@@ -531,21 +532,38 @@ async fn plan_manifests(
 /// First row IDs (Iceberg spec, "First Row ID Inheritance", as Iceberg Java's `ManifestReader`):
 /// a data file without one takes the manifest's, plus the record counts of the files before it in
 /// the manifest that took one. Without a manifest first row ID, no file has one. `entries` are the
-/// live entries of one manifest as written, before any is filtered or pruned.
-fn assign_first_row_ids(first_row_id: Option<i64>, entries: &mut [ManifestEntry]) {
+/// live entries of one manifest as written, before any is filtered or pruned. A negative record
+/// count, or a range of row IDs that does not fit in an `i64`, is refused as not implemented.
+fn assign_first_row_ids(
+    first_row_id: Option<i64>,
+    entries: &mut [ManifestEntry],
+) -> IcebergResult<()> {
     let Some(mut next) = first_row_id else {
         for entry in entries {
             entry.file.first_row_id = None;
         }
-        return;
+        return Ok(());
     };
     for entry in entries {
         let file = &mut entry.file;
         if file.content == CONTENT_DATA && file.first_row_id.is_none() {
             file.first_row_id = Some(next);
-            next = next.wrapping_add(file.record_count);
+            let count = file.record_count;
+            if count < 0 {
+                return Err(err_not_implemented(format!(
+                    "negative manifest record_count {count} ({})",
+                    file.file_path
+                )));
+            }
+            next = next.checked_add(count).ok_or_else(|| {
+                err_not_implemented(format!(
+                    "row IDs past i64::MAX: {count} rows from first row ID {next} ({})",
+                    file.file_path
+                ))
+            })?;
         }
     }
+    Ok(())
 }
 
 /// For each field of `spec`, the index of its value in the decoded partition tuple. Matches by
@@ -1383,7 +1401,7 @@ mod tests {
             },
         };
         let ids = |first_row_id, mut entries: Vec<ManifestEntry>| {
-            assign_first_row_ids(first_row_id, &mut entries);
+            assign_first_row_ids(first_row_id, &mut entries).unwrap();
             entries
                 .iter()
                 .map(|e| e.file.first_row_id)
@@ -1403,6 +1421,11 @@ mod tests {
         );
         // A manifest without a first row ID: no file has one.
         assert_eq!(ids(None, vec![entry(2, Some(100))]), [None]);
+        // A negative record count, or row IDs past `i64::MAX`, is refused as not implemented.
+        for (first_row_id, record_count) in [(10, -1), (i64::MAX, 1)] {
+            let err = assign_first_row_ids(Some(first_row_id), &mut [entry(record_count, None)]);
+            assert_eq!(err.unwrap_err().kind(), FfiErrorKind::NOT_IMPLEMENTED);
+        }
     }
 
     #[test]
