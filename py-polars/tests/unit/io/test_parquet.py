@@ -7420,11 +7420,11 @@ def _write_patched_parquet(
     return io.BytesIO(body + footer + len(footer).to_bytes(4, "little") + b"PAR1")
 
 
-def _unrecognized_type(prev_field_id: int) -> bytes:
+def _unrecognized_type(prev_field_id: int, payload: bytes = b"") -> bytes:
     # `logical_type` (id 10) following field `prev_field_id` of a `SchemaElement`,
-    # set to an (empty) union variant (id 100) this reader doesn't know
+    # set to a union variant (id 100) this reader doesn't know, with fields `payload`
     header = (10 - prev_field_id) << 4 | 0x0C  # struct field
-    return bytes([header, 0x0C, 0xC8, 0x01, 0x00, 0x00])
+    return bytes([header, 0x0C, 0xC8, 0x01]) + payload + b"\x00\x00"
 
 
 UINT64_TYPE, STRING_TYPE = b"\x4c\xac\x13\x40\x12\x00\x00", b"\x4c\x1c\x00\x00"
@@ -7554,3 +7554,107 @@ def test_read_parquet_unrecognized_type_ignores_sorting_columns_28627() -> None:
     df = pl.read_parquet(f)
     assert not df["x"].flags["SORTED_ASC"]
     assert not df["y"].flags["SORTED_ASC"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        # list<bool> of one out-of-spec byte (3), skipped as a raw byte
+        pytest.param(b"\xb9\x11\x03", id="bool-list"),
+        pytest.param(b"\xbb\x00", id="empty-map"),
+        # list<map<i32, set<i32>>> of [{1: {1}}]
+        pytest.param(b"\xb9\x1b\x01\x5a\x02\x15\x02", id="nested-collections"),
+    ],
+)
+@pytest.mark.parametrize("in_logical_type", [False, True])
+def test_read_parquet_skips_unknown_collection_field(
+    field: bytes, in_logical_type: bool
+) -> None:
+    # insert an unknown field into the leaf's `SchemaElement` (id 15, delta 0xb from
+    # its `name`), or into a logical type variant polars doesn't know (id 11)
+    if in_logical_type:
+        field = _unrecognized_type(4, payload=field)
+    tbl = pa.table({"x": [2.5]})
+    f = _write_patched_parquet(tbl, {UNTYPED_X: b"\x18\x01x" + field + b"\x00"})
+    assert pq.read_table(f)["x"].to_pylist() == [2.5]  # the bytes are valid Thrift
+    f.seek(0)
+    assert pl.read_parquet(f)["x"].to_list() == [2.5]
+
+
+@pytest.mark.parametrize(
+    ("field", "match"),
+    [
+        # 64 nested lists or maps, the innermost holding values past the skip depth
+        pytest.param(
+            b"\xb9" + b"\x19" * 63 + b"\x11\x01",
+            "cannot parse past Byte",
+            id="bool-too-deep",
+        ),
+        pytest.param(
+            b"\xbb" + b"\x01\x5b\x02" * 63 + b"\x01\x51\x02\x01",
+            "cannot parse past I32",
+            id="map-too-deep",
+        ),
+        # a set or map of 2^31 elements (collection sizes are i32)
+        pytest.param(
+            b"\xba\xf5\x80\x80\x80\x80\x08",
+            "Collection size 2147483648",
+            id="set-too-large",
+        ),
+        pytest.param(
+            b"\xbb\x80\x80\x80\x80\x08",
+            "Collection size 2147483648",
+            id="map-too-large",
+        ),
+        # a map whose key type is 0
+        pytest.param(b"\xbb\x01\x05", "map element type 0", id="map-key-type"),
+        # a list<i32> count padded to 11 bytes, or with bit 64 set
+        pytest.param(
+            b"\xb9\xf5\x81" + b"\x80" * 9 + b"\x00\x02",
+            "Invalid varint",
+            id="varint-too-long",
+        ),
+        pytest.param(
+            b"\xb9\xf5\x81" + b"\x80" * 8 + b"\x02\x02",
+            "Invalid varint",
+            id="varint-overflow",
+        ),
+        # bit 63 set: a valid varint, but too large a count
+        pytest.param(
+            b"\xb9\xf5\x81" + b"\x80" * 8 + b"\x01",
+            "Collection size 9223372036854775809",
+            id="varint-bit-63",
+        ),
+    ],
+)
+def test_read_parquet_rejects_malformed_unknown_field(field: bytes, match: str) -> None:
+    tbl = pa.table({"x": [2.5]})
+    f = _write_patched_parquet(tbl, {UNTYPED_X: b"\x18\x01x" + field + b"\x00"})
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        pl.read_parquet(f)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        # more schema elements than remaining footer bytes
+        pytest.param(
+            b"\x15\x04\x19\x2c",
+            b"\x15\x04\x19\xfc\xff\xff\xff\xff\x07",
+            "list count 2147483647 exceeds remaining input",
+            id="schema-count",
+        ),
+        # a `max_value` length of 2^32 + 8 (must not be truncated to 8)
+        pytest.param(
+            b"\x28\x08",
+            b"\x28\x88\x80\x80\x80\x10",
+            "binary length 4294967304 exceeds u32::MAX",
+            id="statistics-length",
+        ),
+    ],
+)
+def test_read_parquet_rejects_oversized_footer_length(
+    old: bytes, new: bytes, match: str
+) -> None:
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        pl.read_parquet(_write_patched_parquet(pa.table({"x": [2.5]}), {old: new}))
