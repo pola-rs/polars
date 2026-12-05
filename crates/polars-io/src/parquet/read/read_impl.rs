@@ -361,7 +361,7 @@ fn rg_to_dfs_par_over_rg(
                         let Some(iter) = md.columns_under_root_iter(name) else {
                             return Ok(Column::full_null(
                                 name.clone(),
-                                md.num_rows(),
+                                slice.1,
                                 &DataType::from_arrow_field(field),
                             ));
                         };
