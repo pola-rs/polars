@@ -148,7 +148,7 @@ fn read_file_metadata(
     read_struct_fields!(prot, |f| {
         1 => version = Some(prot.read_i32()?),
         2 => {
-            // a repeated `schema` replaces the earlier one, so do its unrecognized indices
+            // a repeated `schema` replaces the earlier one, and so do its unrecognized indices
             unrecognized.clear();
             let mut index = 0;
             schema = Some(read_list(prot, |p| {
@@ -246,8 +246,8 @@ fn read_aes_gcm_v1(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<Aes
     })
 }
 
-/// Decode a `SchemaElement`, and whether its `logical_type` holds a variant
-/// this reader doesn't know (which the format type has no way to hold).
+/// Decode a `SchemaElement`, and whether its `logical_type` holds a variant this
+/// reader doesn't know (which `polars_parquet_format::LogicalType` can't hold).
 ///
 /// Same shape as `polars_parquet_format::SchemaElement`. We keep the format
 /// type because polars's `SchemaDescriptor::try_from_thrift` consumes it

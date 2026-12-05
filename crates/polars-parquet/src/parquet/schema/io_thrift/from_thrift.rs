@@ -7,12 +7,18 @@ use crate::parquet::schema::types::{FieldInfo, GroupLogicalType, PrimitiveLogica
 
 impl ParquetType {
     /// Method to convert from Thrift. `unrecognized` holds the ascending `elements`
-    /// indices whose logical type the footer reader didn't recognise.
+    /// indices whose logical type the footer reader didn't recognise; it errors if
+    /// they aren't ascending.
     pub fn try_from_thrift(
         elements: &[SchemaElement],
         unrecognized: &[usize],
     ) -> ParquetResult<ParquetType> {
-        debug_assert!(unrecognized.is_sorted(), "looked up by binary search");
+        // looked up by binary search, which misses indices that are out of order
+        if !unrecognized.is_sorted() {
+            return Err(ParquetError::InvalidParameter(
+                "unrecognized logical type indices must be ascending".to_string(),
+            ));
+        }
         let mut index = 0;
         let mut schema_nodes = Vec::new();
         while index < elements.len() {
@@ -48,7 +54,8 @@ fn from_thrift_helper(
         .get(index)
         .ok_or_else(|| ParquetError::oos(format!("index {index} on SchemaElement is not valid")))?;
 
-    // A logical type this reader doesn't know leaves only the physical type
+    // A logical type this reader doesn't know voids the converted type too;
+    // a leaf is read by its physical type alone, a group as a plain struct
     let is_unrecognized = unrecognized.binary_search(&index).is_ok();
     let converted_type = element.converted_type.filter(|_| !is_unrecognized);
 

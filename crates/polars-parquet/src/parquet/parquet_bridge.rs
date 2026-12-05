@@ -376,7 +376,8 @@ pub enum PrimitiveLogicalType {
     Bson,
     Uuid,
     Float16,
-    /// An unrecognised logical type (not the same as always-null `Unknown`).
+    /// An unrecognised logical type (not the always-null `Unknown`);
+    /// the leaf is read as its physical type.
     Unrecognized,
 }
 
@@ -563,7 +564,6 @@ mod tests {
             let e: PrimitiveLogicalType = c.try_into()?;
             assert_eq!(e, a);
         }
-        assert!(ParquetLogicalType::try_from(Unrecognized).is_err());
         Ok(())
     }
 

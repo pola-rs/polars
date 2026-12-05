@@ -315,7 +315,8 @@ fn test_writers_reject_unrecognized_logical_type() {
     };
 
     let writer = FileWriter::try_new(Cursor::new(vec![]), schema.clone(), options, None, None);
-    assert!(writer.is_err());
+    let err = writer.err().unwrap().to_string();
+    assert!(err.contains("parquet column 'col'"), "{err}");
 
     #[cfg(feature = "async")]
     {
@@ -326,4 +327,25 @@ fn test_writers_reject_unrecognized_logical_type() {
         assert!(futures::executor::block_on(streamer.end(None)).is_err());
         assert!(buf.into_inner().is_empty());
     }
+}
+
+#[test]
+fn test_thrift_schema_ascending_unrecognized_indices() {
+    // they're binary searched, so *must* be ordered
+    let leaves =
+        ["a", "b"].map(|name| ParquetType::from_physical(name.into(), PhysicalType::Int64));
+    let schema = SchemaDescriptor::new("schema".into(), leaves.to_vec());
+    let options = WriteOptions {
+        write_statistics: true,
+        version: Version::V1,
+    };
+    let mut writer = FileWriter::try_new(Cursor::new(vec![]), schema, options, None, None).unwrap();
+    writer.end(None).unwrap();
+    let elements = &writer.metadata().unwrap().schema;
+
+    assert!(ParquetType::try_from_thrift(elements, &[1, 2]).is_ok());
+    let err = ParquetType::try_from_thrift(elements, &[2, 1])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must be ascending"), "{err}");
 }

@@ -274,9 +274,9 @@ impl FileMetadata {
     }
 }
 
-/// Drops the min/max statistics, and the sorting columns from the first one on, of the leaves
-/// whose logical type this reader doesn't recognise: they need not hold for the values it
-/// reads, which are only those of the physical type.
+/// Drops the min/max statistics of the leaves whose logical type this reader doesn't
+/// recognise, and truncates each row group's sorting columns at the first such leaf: they
+/// need not hold for the values it reads, which are only those of the physical type.
 fn ignore_unrecognized_bounds(row_groups: &mut [CompactRowGroup], schema_descr: &SchemaDescriptor) {
     let is_unrecognized = |leaf: usize| {
         schema_descr.columns().get(leaf).is_some_and(|column| {

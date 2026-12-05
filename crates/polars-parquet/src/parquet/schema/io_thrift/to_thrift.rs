@@ -1,8 +1,8 @@
 use polars_parquet_format::{ConvertedType, SchemaElement};
 
 use super::super::types::ParquetType;
-use crate::parquet::error::ParquetResult;
-use crate::parquet::schema::types::PrimitiveType;
+use crate::parquet::error::{ParquetError, ParquetResult};
+use crate::parquet::schema::types::{FieldInfo, PrimitiveType};
 
 impl ParquetType {
     /// Method to convert to Thrift.
@@ -43,7 +43,10 @@ fn to_thrift_helper(
                 precision: maybe_decimal.map(|x| x.0),
                 scale: maybe_decimal.map(|x| x.1),
                 field_id: field_info.id,
-                logical_type: logical_type.map(|x| x.try_into()).transpose()?,
+                logical_type: logical_type
+                    .map(|x| x.try_into())
+                    .transpose()
+                    .map_err(|e| in_column(e, field_info))?,
             };
 
             elements.push(element);
@@ -73,7 +76,10 @@ fn to_thrift_helper(
                 scale: None,
                 precision: None,
                 field_id: field_info.id,
-                logical_type: logical_type.map(|x| x.try_into()).transpose()?,
+                logical_type: logical_type
+                    .map(|x| x.try_into())
+                    .transpose()
+                    .map_err(|e| in_column(e, field_info))?,
             };
 
             elements.push(element);
@@ -85,4 +91,14 @@ fn to_thrift_helper(
         },
     }
     Ok(())
+}
+
+/// Names the column in an error converting its logical type (e.g. an unrecognized one).
+fn in_column(error: ParquetError, field_info: &FieldInfo) -> ParquetError {
+    match error {
+        ParquetError::FeatureNotSupported(message) => {
+            ParquetError::not_supported(format!("{message} (parquet column '{}')", field_info.name))
+        },
+        error => error,
+    }
 }
