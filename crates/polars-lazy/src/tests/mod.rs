@@ -1,5 +1,7 @@
 mod aggregations;
 mod arity;
+#[cfg(all(feature = "async", feature = "streaming"))]
+mod collect_batches;
 #[cfg(all(feature = "strings", feature = "cse"))]
 mod cse;
 #[cfg(all(
