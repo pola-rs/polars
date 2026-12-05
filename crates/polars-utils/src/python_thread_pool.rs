@@ -156,6 +156,27 @@ impl CallerContext {
         }
     }
 
+    /// Count a worker that is about to run with this context, before it is spawned.
+    ///
+    /// The garbage collector decides from [`Self::visible_to_gc`] with the GIL held, so a count
+    /// that makes the context invisible (a running worker holds it) must change with the GIL
+    /// held too: else the context can be reported visible when a collection counts the
+    /// references (so it is judged unreachable) and invisible when it looks for what is
+    /// reachable, and be cleared while the query is alive. Call this on the thread that spawns
+    /// the worker, which takes the GIL for an instant; enter the context on the worker with
+    /// [`Reservation::enter`].
+    pub fn reserve(&self) -> Reservation {
+        // Without an interpreter (it is shutting down) nothing collects.
+        if Python::try_attach(|_| self.holds.entered.fetch_add(1, Ordering::AcqRel)).is_none() {
+            self.holds.entered.fetch_add(1, Ordering::AcqRel);
+        }
+        Reservation {
+            context: self.context.clone(),
+            holds: self.holds.clone(),
+            entered: false,
+        }
+    }
+
     /// Marks a worker that runs with the context entered as waiting on output nobody has
     /// consumed, until the guard drops: the query is then no more reachable through it.
     pub fn blocked(&self) -> BlockedContextGuard {
@@ -184,11 +205,42 @@ impl Drop for CallerContextGuard {
     }
 }
 
+/// A worker's count in [`CallerContext::reserve`], until it enters the context.
+pub struct Reservation {
+    context: Arc<Py<PyAny>>,
+    holds: Arc<ContextHolds>,
+    entered: bool,
+}
+
+impl Reservation {
+    /// Make [`bind_caller_context`] on this (the worker's) thread use the context until the
+    /// guard drops.
+    pub fn enter(mut self) -> CallerContextGuard {
+        self.entered = true;
+        CallerContextGuard {
+            previous: ENTERED_CONTEXT.replace(Some(self.context.clone())),
+            holds: self.holds.clone(),
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Never entered: the worker did not run (the count only makes the context visible).
+        if !self.entered {
+            self.holds.entered.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 pub struct BlockedContextGuard(Arc<ContextHolds>);
 
 impl Drop for BlockedContextGuard {
     fn drop(&mut self) {
-        self.0.blocked.fetch_sub(1, Ordering::AcqRel);
+        // The worker holds the context again: see [`CallerContext::reserve`] for the GIL.
+        if Python::try_attach(|_| self.0.blocked.fetch_sub(1, Ordering::AcqRel)).is_none() {
+            self.0.blocked.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
