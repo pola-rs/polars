@@ -16,14 +16,38 @@ name = "polars_delta"
 crate-type = ["rlib"]
 
 [dependencies]
+chrono = { workspace = true, optional = true }
 crc32fast = "1"
+futures = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+polars-arrow = { workspace = true, optional = true }
+polars-buffer = { workspace = true, optional = true }
 polars-io-ext-ffi = { workspace = true, optional = true, features = ["delta"] }
+polars-parquet = { workspace = true, optional = true, features = ["compression"] }
+polars-utils = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+url = { version = "2", optional = true }
 
 pyo3 = { workspace = true, optional = true, features = ["abi3-py310", "extension-module"] }
 
 [features]
 default = []
-planner = ["dep:polars-io-ext-ffi"]
+planner = [
+  "dep:chrono",
+  "dep:futures",
+  "dep:polars-arrow",
+  "dep:polars-buffer",
+  "dep:polars-io-ext-ffi",
+  "dep:polars-parquet",
+  "dep:polars-utils",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:tokio",
+  "dep:percent-encoding",
+  "dep:url",
+]
 python = ["planner", "dep:pyo3"]
 
 [lints]
