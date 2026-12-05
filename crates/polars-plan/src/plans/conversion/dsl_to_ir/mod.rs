@@ -28,6 +28,8 @@ use super::stack_opt::ConversionOptimizer;
 use super::*;
 use crate::constants::get_pl_element_name;
 use crate::dsl::PartitionedSinkOptions;
+#[cfg(feature = "python")]
+use crate::dsl::dsl_resolver::DslResolver;
 use crate::dsl::dsl_resolver::DslResolverTrait;
 use crate::dsl::file_provider::{FileProviderType, HivePathProvider};
 use crate::dsl::functions::{all_horizontal, col};
@@ -159,6 +161,11 @@ async fn fetch_metadata(
         SchemaRef,
     )>::new()));
 
+    // The Python resolvers whose schema is fetched here. An optimizer pass can still remove their
+    // node, and `call_dsl_resolvers` only notifies the resolvers that survive it.
+    #[cfg(feature = "python")]
+    let mut schema_resolvers = PlIndexMap::<*const DslResolver, Arc<DslResolver>>::default();
+
     for dsl in lp.into_iter() {
         match dsl {
             DslPlan::Scan {
@@ -195,8 +202,12 @@ async fn fetch_metadata(
                 if let Some(python) = resolver.python() {
                     use indexmap::map::Entry;
 
+                    schema_resolvers.insert(Arc::as_ptr(resolver), Arc::clone(resolver));
+
                     // Cloned scan nodes share this schema slot. Keep waiters on the
                     // async side so they don't occupy blocking workers.
+                    // The unshared schema of the branch that makes the attempt is fetched with it.
+                    let mut own_unshared = None;
                     let attempt = match shared_schema_attempts.entry(Arc::as_ptr(&resolver_schema))
                     {
                         Entry::Occupied(entry) => Some(entry.get().clone()),
@@ -205,8 +216,13 @@ async fn fetch_metadata(
                             Ok(true) => {
                                 let pool = Arc::clone(&*py_scan_resolve_threadpool);
                                 let cache = Arc::clone(&resolver_schema);
+                                let unshared = Arc::new(std::sync::Mutex::new(None));
+                                own_unshared = Some(Arc::clone(&unshared));
                                 let attempt = async move {
-                                    let Some(schema) = python.try_shared_schema(pool).await? else {
+                                    let (shared, fallback) =
+                                        python.shared_or_unshared_schema(pool).await?;
+                                    let Some(schema) = shared else {
+                                        *unshared.lock().unwrap() = fallback;
                                         return PolarsResult::Ok(false);
                                     };
                                     *cache.lock().unwrap() = Some(schema);
@@ -227,7 +243,11 @@ async fn fetch_metadata(
                         let deferred_schemas = Arc::clone(&deferred_schemas);
                         resolver_futures.push(Box::pin(async move {
                             if !attempt.await? {
-                                let schema = python.unshared_schema(pool).await?;
+                                let schema =
+                                    match own_unshared.and_then(|s| s.lock().unwrap().take()) {
+                                        Some(schema) => schema,
+                                        None => python.unshared_schema(pool).await?,
+                                    };
                                 deferred_schemas
                                     .lock()
                                     .unwrap()
@@ -265,6 +285,10 @@ async fn fetch_metadata(
         for (slot, schema) in deferred_schemas.lock().unwrap().drain(..) {
             *slot.lock().unwrap() = Some(schema);
         }
+        // Schema inference may have queued warnings: issue them before anything executes, also
+        // for a resolver the optimizer removes later. No Python call without a Python resolver.
+        let resolvers: Vec<_> = schema_resolvers.values().cloned().collect();
+        crate::plans::optimizer::call_dsl_resolvers::notify_or_defer_resolvers(&resolvers)?;
     }
     if out.is_err() {
         drop(futures);

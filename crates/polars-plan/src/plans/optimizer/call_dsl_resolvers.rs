@@ -19,7 +19,7 @@ use polars_utils::python_thread_pool::PyThreadPool;
 use polars_utils::scratch_vec::ScratchVec;
 use polars_utils::slice_enum::Slice;
 
-use crate::dsl::dsl_resolver::{DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
+use crate::dsl::dsl_resolver::{DslResolver, DslResolverTrait as _, ResolveDslArgs, ResolvedDsl};
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
 use crate::plans::optimizer::predicate_pushdown::combine_predicates;
 use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, to_alp};
@@ -97,6 +97,65 @@ pub(super) fn resolvers_before_join_order(
     Ok(selected)
 }
 
+thread_local! {
+    static DEFERRED_AFTER_RESOLVE: std::cell::RefCell<Option<Vec<Arc<DslResolver>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the deferred resolvers of a thread back, also when unwinding.
+struct RestoreDeferred(Option<Vec<Arc<DslResolver>>>);
+
+impl Drop for RestoreDeferred {
+    fn drop(&mut self) {
+        DEFERRED_AFTER_RESOLVE.set(self.0.take());
+    }
+}
+
+/// Runs `plan`, collecting the resolvers that would be notified once they ran (see
+/// [`notify_resolvers`]) instead of notifying them on this thread: the caller does it, on its own.
+pub fn defer_after_resolve<T>(plan: impl FnOnce() -> T) -> (T, Vec<Arc<DslResolver>>) {
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.replace(Some(vec![])));
+    let out = plan();
+    let deferred = DEFERRED_AFTER_RESOLVE.take().unwrap_or_default();
+    (out, deferred)
+}
+
+/// Runs `f` as a planning entry of its own: what it plans notifies its resolvers itself, not
+/// through the deferral of a query that is planning on this thread (a plan-time callback that
+/// collects another query).
+pub fn without_deferred_after_resolve<T>(f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreDeferred(DEFERRED_AFTER_RESOLVE.take());
+    f()
+}
+
+/// Tells the resolvers that the resolvers of a plan have run, on this thread. An error stops the
+/// query before it has any effect.
+pub fn notify_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let mut notified = PlIndexSet::default();
+    for resolver in resolvers {
+        if notified.insert(Arc::as_ptr(resolver)) {
+            resolver.after_resolve()?;
+        }
+    }
+    Ok(())
+}
+
+/// [`notify_resolvers`] on this thread, or, inside [`defer_after_resolve`], at its caller's.
+pub fn notify_or_defer_resolvers(resolvers: &[Arc<DslResolver>]) -> PolarsResult<()> {
+    let deferred = DEFERRED_AFTER_RESOLVE.with_borrow_mut(|d| match d {
+        Some(d) => {
+            d.extend(resolvers.iter().cloned());
+            true
+        },
+        None => false,
+    });
+    if deferred {
+        Ok(())
+    } else {
+        notify_resolvers(resolvers)
+    }
+}
+
 /// Calls the resolvers. With `only`, just those nodes.
 #[expect(clippy::disallowed_types)]
 pub(super) fn call_dsl_resolvers(
@@ -118,6 +177,8 @@ pub(super) fn call_dsl_resolvers(
     #[cfg(feature = "python")]
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
         LazyCell::new(|| Arc::new(PyThreadPool::new_scan_resolve_thread_pool()));
+
+    let mut resolvers_ran = vec![];
 
     let expr_arena_ref = &*expr_arena;
 
@@ -153,6 +214,8 @@ pub(super) fn call_dsl_resolvers(
                     }
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
+
+                    resolvers_ran.push(Arc::clone(resolver));
 
                     let args = ResolveDslArgs {
                         projection: projection.clone(),
@@ -469,6 +532,11 @@ pub(super) fn call_dsl_resolvers(
         out?;
     }
 
+    // Let the resolvers react to what the others did (a Python one issues its queued warnings),
+    // before anything executes: an error stops the query before it has any effect, such as
+    // writing a sink. A planner that runs off the caller's thread defers this to it.
+    notify_or_defer_resolvers(&resolvers_ran)?;
+
     Ok(())
 }
 
@@ -482,5 +550,25 @@ fn drain_resolve_tasks<T>(resolve_tasks: &mut FuturesUnordered<Pin<Box<dyn Futur
         && verbose()
     {
         eprintln!("call_dsl_resolvers: gave up waiting for resolvers still running after an error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferral_is_restored_after_a_panic_and_a_nested_entry() {
+        let panicked = std::panic::catch_unwind(|| defer_after_resolve(|| panic!("planning")));
+        assert!(panicked.is_err());
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
+
+        defer_after_resolve(|| {
+            without_deferred_after_resolve(|| {
+                assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()))
+            });
+            assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_some()));
+        });
+        assert!(DEFERRED_AFTER_RESOLVE.with_borrow(|d| d.is_none()));
     }
 }
