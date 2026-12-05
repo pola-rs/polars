@@ -296,3 +296,94 @@ def test_pyarrow_filter_compares_nested_columns_in_polars(
     scan = pl.scan_delta(tmp_path, use_pyarrow=True)
     for predicate in [pl.col("x") == pl.col("y"), pl.col("x") != pl.col("y")]:
         assert_frame_equal(scan.filter(predicate).collect(), frame.filter(predicate))
+
+
+def test_pyarrow_scan_is_keyed_by_the_version_of_its_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path)
+    resolver = DeltaScanResolver(
+        table_=NoPickleOption(DeltaTable(tmp_path)),
+        table_uri_=str(tmp_path),
+        use_pyarrow=True,
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        pyarrow_options=None,
+    )
+    # Another collection of the same scan replaces the shared slot right after this
+    # one stored the version of its dataset: the key must not be read back from it.
+    stored: list[int | None] = []
+
+    def get(self: DeltaScanResolver) -> int | None:
+        return 999 if len(stored) >= 2 else stored[-1]
+
+    def set_(self: DeltaScanResolver, value: int | None) -> None:
+        stored.append(value)
+
+    monkeypatch.setattr(DeltaScanResolver, "_resolved_version", property(get, set_))
+    _, props = resolver.resolve_lazyframe(
+        projection=None,
+        limit=None,
+        filters=[],
+        filter_columns=[],
+        filter_drop_columns_idx=None,
+        existing_resolved_version_key=None,
+    )
+    assert props.version_key == "0"
+
+
+def test_pyarrow_filter_is_applied_again_to_what_the_dataset_returns(
+    tmp_path: Path,
+) -> None:
+    pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path)
+    appended = pl.DataFrame({"a": [3, 4], "b": [1.0, None]})
+    appended.write_delta(
+        tmp_path, mode="append", delta_write_options={"schema_mode": "merge"}
+    )
+    scan = pl.scan_delta(tmp_path, use_pyarrow=True)
+    eager = scan.collect()
+    for predicate in [
+        pl.col("b").is_not_null(),
+        pl.col("b") < 5,
+    ]:
+        assert_frame_equal(
+            scan.filter(predicate).collect(),
+            eager.filter(predicate),
+            check_row_order=False,
+        )
+
+
+def test_pyarrow_filter_on_a_retyped_column_is_applied_in_polars(
+    tmp_path: Path,
+) -> None:
+    pl.DataFrame({"s": ["1", "2", "10"]}).write_delta(tmp_path)
+    scan = pl.scan_delta(
+        tmp_path,
+        use_pyarrow=True,
+        pyarrow_options={"schema": pa.schema([pa.field("s", pa.int64())])},
+    )
+    eager = scan.collect()
+    for predicate in [pl.col("s") > 5, pl.col("s") < 5, pl.col("s").is_in([2, 10])]:
+        assert_frame_equal(
+            scan.filter(predicate).collect(),
+            eager.filter(predicate),
+            check_row_order=False,
+        )
+
+
+def test_pyarrow_filter_date_membership_with_a_time_of_day_literal(
+    tmp_path: Path,
+) -> None:
+    from datetime import date, datetime
+
+    pl.DataFrame({"d": [date(2024, 1, 1), date(2024, 1, 2)]}).write_delta(tmp_path)
+    scan = pl.scan_delta(
+        tmp_path,
+        use_pyarrow=True,
+        pyarrow_options={"schema": pa.schema([pa.field("d", pa.date64())])},
+    )
+    eager = scan.collect()
+    predicate = pl.col("d").is_in([datetime(2024, 1, 1, 12)])
+    assert_frame_equal(scan.filter(predicate).collect(), eager.filter(predicate))

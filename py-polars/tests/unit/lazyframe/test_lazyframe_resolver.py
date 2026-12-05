@@ -8,8 +8,11 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import warnings
-from contextvars import ContextVar
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context, ContextVar
 from functools import reduce
 from itertools import chain, cycle
 from typing import TYPE_CHECKING, Any
@@ -228,6 +231,69 @@ def test_lazyframe_resolver_shared_schema() -> None:
     assert q.collect_schema() == pl.Schema({"a": pl.Int64})
     assert resolver.calls == ["shared"]
     assert q.collect().height == 4
+
+
+_DECLINING_SHARED_SCHEMA_SCRIPT = """
+import os
+import sys
+import warnings
+
+# One core makes the thread that finished the first task likely to be preempted
+# before it is idle again.
+os.sched_setaffinity(0, {int(sys.argv[1])})
+
+import polars as pl
+from polars.lazyframe.resolver import LazyFrameResolver
+from polars.lazyframe.resolver._resolver import _SharedSchemaResolver
+
+class Resolver(_SharedSchemaResolver, LazyFrameResolver):
+    def schema(self):
+        return {"a": pl.Int64}
+
+    def _try_shared_schema(self):
+        return None
+
+    def _unshared_schema(self):
+        return {"a": pl.Int64}
+
+    def resolve_lazyframe(self, **kwargs):
+        return pl.LazyFrame({"a": [1]})
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    assert Resolver().lazy().collect_schema() == pl.Schema({"a": pl.Int64})
+assert [str(w.message) for w in caught] == []
+"""
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "sched_setaffinity"), reason="needs to pin the process to a core"
+)
+def test_lazyframe_resolver_schema_fallback_does_not_hit_the_blocking_limit() -> None:
+    # The shared attempt and the fallback to the unshared schema run in one blocking
+    # task: as two, the second can need a new thread while the first is not idle yet,
+    # which at a limit of 2 warned (a race: about one run in twenty on one core).
+    env = {**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "2"}
+    cpus = sorted(os.sched_getaffinity(0))
+
+    def run(i: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _DECLINING_SHARED_SCHEMA_SCRIPT,
+                str(cpus[i % len(cpus)]),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    # A subprocess per trial: the pool's size is read once, the warning given once.
+    with ThreadPoolExecutor(8) as executor:
+        failures = [r.stderr for r in executor.map(run, range(64)) if r.returncode]
+    assert failures == []
 
 
 def test_lazyframe_resolver_shared_schema_declined() -> None:
@@ -1051,6 +1117,64 @@ def test_lazyframe_resolver_async_query_in_a_udf_keeps_its_own_context() -> None
     assert set(inner.seen) == {"inner"}
 
 
+class ColorReader(LazyFrameResolver):  # noqa: D101
+    def schema(self) -> SchemaDict:
+        return {"x": pl.String}
+
+    def resolve_lazyframe(self, **kwargs: Any) -> Any:
+        return pl.LazyFrame({"x": [_COLOR.get()]})
+
+
+_COLOR: ContextVar[str] = ContextVar("color", default="gray")
+
+
+def _query_collecting_in_an_empty_context() -> pl.LazyFrame:
+    def callback(lf: pl.LazyFrame, schema: SchemaDict) -> pl.LazyFrame:
+        return Context().run(ColorReader().lazy().collect).lazy()
+
+    return pl.LazyFrame({"x": ["unused"]}).pipe_with_schema(callback)
+
+
+@pytest.mark.usefixtures("no_unclosed_event_loops")
+def test_lazyframe_resolver_nested_query_keeps_an_explicitly_empty_context() -> None:
+    seen = []
+
+    async def run() -> None:
+        _COLOR.set("blue")
+        seen.append(_query_collecting_in_an_empty_context().collect().item())
+        seen.append(
+            (await _query_collecting_in_an_empty_context().collect_async()).item()
+        )
+        batches = _query_collecting_in_an_empty_context().collect_batches()
+        seen.append(pl.concat(list(batches)).item())
+
+    _run(run())
+    assert seen == ["gray", "gray", "gray"]
+
+
+def test_collect_batches_stopped_early_releases_a_request_held_by_a_context() -> None:
+    request_var: ContextVar[object] = ContextVar("request")
+
+    class Request:
+        def __init__(self, poll: bool) -> None:
+            request_var.set(self)  # The copy of the context Polars keeps holds it.
+            lf = pl.LazyFrame({"a": range(3)})
+            self.batches = lf.collect_batches(chunk_size=1, lazy=True)
+            if poll:
+                next(self.batches)  # Then the worker waits for the next poll.
+
+    def make(poll: bool) -> weakref.ref[Request]:
+        return weakref.ref(Request(poll))
+
+    refs = [Context().run(make, poll) for poll in (False, True)]
+    for _ in range(500):
+        gc.collect()
+        if all(ref() is None for ref in refs):
+            break
+        time.sleep(0.01)
+    assert [ref() for ref in refs] == [None, None]
+
+
 def test_lazyframe_resolver_nesting() -> None:
 
     class NestedResolver(LazyFrameResolver):
@@ -1490,6 +1614,24 @@ def test_lazyframe_resolver_applied_filter_not_in_projection(
     assert out.to_dict(as_series=False) == {"k": [7]}
 
 
+def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
+    # A resolver that is CSE-equal to itself may share one result across parents,
+    # so a use outside a join does not take away its early resolution.
+    resolver = JoinOrderResolver(
+        pl.LazyFrame({"k": [1, 2], "v": [3, 4]}),
+        cse_eq=lambda a, b: a is b,
+    )
+    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
+    lf = resolver.lazy()
+    keys = pl.LazyFrame({"k": [1]})
+    q = pl.concat([lf.join(keys, on="k").select("v"), lf.select("v")])
+    # Without CSE the uses are separate nodes sharing one cache.
+    out = q.collect(optimizations=pl.QueryOptFlags(comm_subplan_elim=False))
+    assert out["v"].to_list() == [3, 3, 4]
+    calls = resolver.resolve_lazyframe.call_args_list
+    assert None in [c.kwargs["projection"] for c in calls]
+
+
 def test_lazyframe_resolver_cached_versioned_resolves_are_bounded() -> None:
     class Versioned(InMemoryLazyFrameResolver):
         def resolve_lazyframe(self, **kwargs: Any) -> Any:
@@ -1517,24 +1659,6 @@ def test_lazyframe_resolver_unversioned_resolves_are_kept() -> None:
     calls = resolver.resolve_lazyframe.call_count
     assert held.collect().item() == 0
     assert resolver.resolve_lazyframe.call_count == calls
-
-
-def test_lazyframe_resolver_shared_cse_equal_node_still_resolved_early() -> None:
-    # A resolver that is CSE-equal to itself may share one result across parents,
-    # so a use outside a join does not take away its early resolution.
-    resolver = JoinOrderResolver(
-        pl.LazyFrame({"k": [1, 2], "v": [3, 4]}),
-        cse_eq=lambda a, b: a is b,
-    )
-    resolver.resolve_lazyframe = Mock(wraps=resolver.resolve_lazyframe)  # type: ignore[method-assign]
-    lf = resolver.lazy()
-    keys = pl.LazyFrame({"k": [1]})
-    q = pl.concat([lf.join(keys, on="k").select("v"), lf.select("v")])
-    # Without CSE the uses are separate nodes sharing one cache.
-    out = q.collect(optimizations=pl.QueryOptFlags(comm_subplan_elim=False))
-    assert out["v"].to_list() == [3, 3, 4]
-    calls = resolver.resolve_lazyframe.call_args_list
-    assert None in [c.kwargs["projection"] for c in calls]
 
 
 def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert() -> (

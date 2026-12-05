@@ -26,6 +26,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyCapsule, PyDict, PyDictMethods, PyList, PyMapping};
+use pyo3::{PyTraverseError, PyVisit};
 
 use super::{PyLazyFrame, PyOptFlags};
 use crate::error::PyPolarsErr;
@@ -784,8 +785,16 @@ impl PyLazyFrame {
     ) -> PyResult<PyCollectBatches> {
         // The resolvers run on the workers, in the context of this caller.
         let caller_context = polars_utils::python_thread_pool::CallerContext::capture(py)?;
-        let scope: polars_lazy::frame::WorkerScope =
-            Arc::new(move || Box::new(caller_context.enter()) as Box<dyn std::any::Any>);
+        let scope = polars_lazy::frame::WorkerScope {
+            enter: {
+                let caller_context = caller_context.clone();
+                Arc::new(move || Box::new(caller_context.enter()) as Box<dyn std::any::Any>)
+            },
+            blocked: {
+                let caller_context = caller_context.clone();
+                Arc::new(move || Box::new(caller_context.blocked()) as Box<dyn std::any::Any>)
+            },
+        };
         py.enter_polars(|| {
             let ldf = self.ldf.read().clone();
 
@@ -797,6 +806,7 @@ impl PyLazyFrame {
             PyResult::Ok(PyCollectBatches {
                 inner: Arc::new(SharedBatches::new(collect_batches)),
                 ldf,
+                caller_context,
             })
         })
     }
@@ -1780,10 +1790,21 @@ impl SharedBatches {
 struct PyCollectBatches {
     inner: Arc<SharedBatches>,
     ldf: LazyFrame,
+    /// The caller's context, which the workers and the unstarted query hold on to as well.
+    caller_context: polars_utils::python_thread_pool::CallerContext,
 }
 
 #[pymethods]
 impl PyCollectBatches {
+    /// A context variable of the caller may hold something that owns this iterator: while no
+    /// running worker holds the context, tell the garbage collector this iterator owns it.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(context) = self.caller_context.visible_to_gc() {
+            visit.call(context)?;
+        }
+        Ok(())
+    }
+
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         // Waiting for the lock may block on a poll.
         let inner = Arc::clone(&self.inner);
