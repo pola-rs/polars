@@ -918,3 +918,12 @@ def test_pyarrow_dataset_categorical_literal() -> None:
             pl.col("s") < pl.lit("b", dtype),
         ]:
             assert_frame_equal(dataset.filter(predicate).collect(), df.head(1))
+
+
+def test_pyarrow_dataset_zero_column_batches_keep_height() -> None:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(pl.DataFrame({"a": [1, 2, 3]}).to_arrow())
+    )
+    assert dataset.drop("a").collect().height == 3
+    assert dataset.select(pl.len()).collect().item() == 3
+    assert dataset.drop("a").head(2).collect().height == 2

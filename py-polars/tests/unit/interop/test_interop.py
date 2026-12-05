@@ -43,6 +43,24 @@ def test_arrow_list_roundtrip() -> None:
         assert c1.to_pylist() == c2.to_pylist()
 
 
+def test_from_arrow_zero_columns_keeps_height() -> None:
+    batch = pa.RecordBatch.from_pydict({"a": [1, 2, 3]}).select([])
+    assert batch.num_rows == 3
+    for data in (batch, pa.Table.from_batches([batch])):
+        assert cast("pl.DataFrame", pl.from_arrow(data)).shape == (3, 0)
+
+
+def test_lazy_hconcat_zero_column_input_keeps_padding_height() -> None:
+    batch = pa.RecordBatch.from_pydict({"a": [1, 2, 3]}).select([])
+    zero = cast("pl.DataFrame", pl.from_arrow(batch))
+    lf = pl.concat(
+        [pl.LazyFrame({"x": [1], "y": [2]}), zero.lazy()], how="horizontal_extend"
+    )
+    assert lf.collect().shape == (3, 2)
+    assert lf.select("x").collect().shape == (3, 1)
+    assert lf.select(pl.len()).collect().item() == 3
+
+
 def test_arrow_null_roundtrip() -> None:
     tbl = pa.table({"a": [None, None], "b": [[None, None], [None, None]]})
     df = pl.from_arrow(tbl)
