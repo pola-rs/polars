@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -918,3 +919,35 @@ def test_pyarrow_dataset_categorical_literal() -> None:
             pl.col("s") < pl.lit("b", dtype),
         ]:
             assert_frame_equal(dataset.filter(predicate).collect(), df.head(1))
+
+
+def _pyarrow_scan_matches_eager(df: pl.DataFrame, predicate: pl.Expr) -> None:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
+    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
+def test_pyarrow_dataset_zoned_literal_is_the_same_instant() -> None:
+    ny = "America/New_York"
+    df = pl.DataFrame(
+        {
+            "ts": pl.Series(
+                [
+                    datetime(2024, 1, 2, 16),
+                    datetime(2024, 1, 2, 17),
+                    datetime(2024, 3, 10, 6),  # 01:00 EST, before the DST change
+                    datetime(2024, 3, 10, 7),  # 03:00 EDT, the next local hour
+                ]
+            )
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone(ny)
+        }
+    )
+    for literal in [
+        datetime(2024, 1, 2, 12, tzinfo=ZoneInfo(ny)),
+        datetime(2024, 3, 10, 3, tzinfo=ZoneInfo(ny)),
+    ]:
+        _pyarrow_scan_matches_eager(df, pl.col("ts") == literal)
+        _pyarrow_scan_matches_eager(df, pl.col("ts") < literal)
