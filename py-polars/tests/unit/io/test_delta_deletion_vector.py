@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 import struct
 import sys
 import uuid
@@ -1088,6 +1089,42 @@ def test_scan_delta_dv_native_decoder_end_to_end(tmp_path: Path, dirname: str) -
     # Without the decoder this would pass on the callback route.
     assert "delta-deletion-vector: 1 sources" in lf.explain()
     assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_native_table_path_is_not_a_glob(tmp_path: Path) -> None:
+    from polars.io.cloud._utils import NoPickleOption
+    from polars.io.delta._dataset import DeltaDataset
+
+    pytest.importorskip("polars_delta")
+    df = pl.DataFrame({"a": range(5)})
+    path = tmp_path / "t[12]*" / "delta_table"
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+    # A sibling the path would match as a pattern, holding other rows.
+    decoy = tmp_path / "t1" / "delta_table"
+    shutil.copytree(path, decoy)
+    pl.DataFrame({"a": range(100, 105)}).write_parquet(
+        decoy / "part-00000-test.snappy.parquet"
+    )
+
+    # The scan the dataset returns, read on its own (a scan of a dataset takes the
+    # dataset's sources as they are).
+    dataset = DeltaDataset(
+        table_=NoPickleOption(None),
+        table_uri_=str(path),
+        version=None,
+        storage_options=None,
+        credential_provider_builder=None,
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    scan = dataset.to_dataset_scan()
+    assert scan is not None
+    lf, _ = scan
+    assert "delta-deletion-vector: 1 sources" in lf.explain()
+    assert_frame_equal(lf.collect(), df.filter(~pl.col.a.is_in([1, 3])))
+    assert_frame_equal(pl.scan_delta(path).collect(), lf.collect())
 
 
 @pytest.mark.write_disk

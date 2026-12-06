@@ -476,6 +476,9 @@ def test_native_file_vector_errors(tmp_path: Path, plugin_decoder: None) -> None
     # Unsupported version byte.
     with pytest.raises(ComputeError, match="version"):
         _scan_dv(tmp_path, b"\x02" + good, 1, size).collect()
+    # A frame cannot start at the version byte.
+    with pytest.raises(ComputeError, match="offset must follow"):
+        _scan_dv(tmp_path, b"\x01" + good, 0, size).collect()
 
 
 def test_native_bad_vector_does_not_fail_its_file_mates(
@@ -502,3 +505,43 @@ def test_native_bad_vector_does_not_fail_its_file_mates(
     assert lf.head(2).collect()["a"].to_list() == [0, 2]
     with pytest.raises((ComputeError, OSError), match=r"shorter than the vector|range"):
         lf.collect()
+
+
+_COLLECT_PICKLE = """
+import pickle, sys
+if sys.argv[2] == "uninstalled":
+    sys.modules["polars_delta"] = None
+lf = pickle.load(open(sys.argv[1], "rb"))
+print(lf.collect()["a"].to_list())
+"""
+
+
+@pytest.mark.parametrize("plugin", ["installed", "uninstalled"])
+def test_native_pickled_plan_loads_decoder_in_fresh_process(
+    tmp_path: Path, plugin: str, plugin_decoder: None
+) -> None:
+    import pickle
+    import subprocess
+    import sys
+
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"a": range(5)}).write_parquet(path)
+    body = bitmap([1, 3])
+    lf = pl.scan_parquet(path, _deletion_files=_native({0: (body, 0, len(body), 2)}))
+    pickled = tmp_path / "lf.pkl"
+    pickled.write_bytes(pickle.dumps(lf))
+
+    # The child never scans a Delta table: only the engine's on-demand load can register
+    # the decoder.
+    child = subprocess.run(
+        [sys.executable, "-c", _COLLECT_PICKLE, str(pickled), plugin],
+        capture_output=True,
+        text=True,
+    )
+    if plugin == "installed":
+        assert child.returncode == 0, child.stderr
+        assert child.stdout.strip() == "[0, 2, 4]"
+    else:
+        assert child.returncode != 0
+        assert "polars-delta" in child.stderr
+        assert "not installed" in child.stderr
