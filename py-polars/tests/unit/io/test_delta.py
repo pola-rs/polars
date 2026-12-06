@@ -2030,3 +2030,21 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
+    tmp_path: Path,
+) -> None:
+    # A file written before the column existed has no statistics for it, which
+    # deltalake turns into the guarantee `new >= null`: PyArrow would skip the file.
+    pl.DataFrame({"a": [0, 1, 2]}).write_delta(tmp_path)
+    pl.DataFrame({"a": [3, 4], "new": [1, 2]}).write_delta(
+        tmp_path, mode="append", delta_write_options={"schema_mode": "merge"}
+    )
+    df = pl.read_delta(tmp_path)
+    assert df.height == 5
+
+    for predicate in [pl.col("new").is_null(), pl.col("new") > 1]:
+        out = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(out, df.filter(predicate), check_row_order=False)
