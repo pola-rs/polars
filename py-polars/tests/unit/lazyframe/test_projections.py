@@ -1123,3 +1123,14 @@ def test_projection_pushdown_select_non_column_height_27807() -> None:
     )
 
     assert_frame_equal(q.collect(), pl.Series("y", [10, 10, 10]).to_frame())
+
+
+def test_strict_hconcat_zero_column_input_keeps_height_check() -> None:
+    lf = pl.concat(
+        [pl.LazyFrame({"x": [1, 2]}), pl.DataFrame(height=3).lazy()],
+        how="horizontal",
+    )
+    with pytest.raises(pl.exceptions.ShapeError):
+        lf.collect()
+    with pytest.raises(pl.exceptions.ShapeError):
+        lf.select("x").collect()
