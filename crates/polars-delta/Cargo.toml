@@ -16,6 +16,12 @@ crate-type = ["rlib"]
 
 [dependencies]
 crc32fast = "1"
+polars-io-ext-ffi = { workspace = true, optional = true }
+
+[features]
+default = []
+# C ABI entry points over the codec.
+ffi = ["dep:polars-io-ext-ffi"]
 
 [lints]
 workspace = true
