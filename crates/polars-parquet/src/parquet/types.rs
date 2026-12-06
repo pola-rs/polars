@@ -238,17 +238,14 @@ impl NativeType for [u32; 3] {
 
 #[inline]
 pub fn int96_to_i64_ns(value: [u32; 3]) -> Option<i64> {
-    const JULIAN_DAY_OF_EPOCH: i64 = 2_440_588;
-    const SECONDS_PER_DAY: i64 = 86_400;
-    const NANOS_PER_SECOND: i64 = 1_000_000_000;
+    const JULIAN_DAY_OF_EPOCH: i128 = 2_440_588;
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
 
-    let day = value[2] as i64;
-    let nanoseconds = ((value[1] as i64) << 32) + value[0] as i64;
-    let seconds = (day - JULIAN_DAY_OF_EPOCH) * SECONDS_PER_DAY;
-
-    seconds
-        .checked_mul(NANOS_PER_SECOND)
-        .and_then(|ns| ns.checked_add(nanoseconds))
+    // Whole timestamp first: the start of the first representable day can lie below
+    // `i64::MIN` while the timestamp itself is in range.
+    let nanoseconds = (((value[1] as i64) << 32) + value[0] as i64) as i128;
+    let total = (value[2] as i128 - JULIAN_DAY_OF_EPOCH) * NANOS_PER_DAY + nanoseconds;
+    i64::try_from(total).ok()
 }
 
 #[inline]
