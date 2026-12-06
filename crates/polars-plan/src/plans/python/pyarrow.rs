@@ -641,14 +641,16 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
                 TimeUnit::Milliseconds => value * 1000,
             };
             let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)?.naive_utc();
-            let tzinfo: Option<Bound<'py, PyTzInfo>> = if let Some(tz) = time_zone {
+            // The clock fields are UTC, so build the instant in UTC and convert it
+            // to the zone: attaching the zone to them would shift the instant.
+            let zone: Option<Bound<'py, PyAny>> = if let Some(tz) = time_zone {
                 let zi = py.import("zoneinfo").ok()?;
-                let obj = zi.getattr("ZoneInfo").ok()?.call1((tz.to_string(),)).ok()?;
-                Some(obj.cast_into().ok()?)
+                Some(zi.getattr("ZoneInfo").ok()?.call1((tz.to_string(),)).ok()?)
             } else {
                 None
             };
-            PyDateTime::new(
+            let utc = PyTzInfo::utc(py).ok()?;
+            let dt = PyDateTime::new(
                 py,
                 dt.year(),
                 dt.month() as u8,
@@ -657,10 +659,13 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
                 dt.minute() as u8,
                 dt.second() as u8,
                 dt.nanosecond() / 1000,
-                tzinfo.as_ref(),
+                zone.is_some().then_some(&utc),
             )
-            .ok()
-            .map(|b| b.into_any())
+            .ok()?;
+            match zone {
+                Some(zone) => dt.call_method1("astimezone", (zone,)).ok(),
+                None => Some(dt.into_any()),
+            }
         },
         // TODO: Worth supporting?
         AnyValue::Binary(_) | AnyValue::List(_) => None,
