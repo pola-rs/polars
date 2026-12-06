@@ -1045,6 +1045,17 @@ def test_pyarrow_dataset_nan_decimal_rejected(method: str) -> None:
         pl.scan_pyarrow_dataset(dset).filter(predicate).collect()
 
 
+def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
+    df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
+        {"t": pl.Datetime("ms")}
+    )
+    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    # `2**61 + 1` ms times 1000 wraps to 1000 us, the stored value.
+    predicate = pl.col("t") == pl.lit(2**61 + 1, dtype=pl.Datetime("ms"))
+    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
+    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
 def test_pyarrow_dataset_streaming_source() -> None:
     df = pl.DataFrame({"item": ["foo", "bar", "baz"], "price": [10.0, 20.0, 30.0]})
     dataset = pl.scan_pyarrow_dataset(
