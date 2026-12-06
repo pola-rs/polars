@@ -15,9 +15,6 @@ def _decode_z85(value: str) -> bytes:
     if len(value) % 5:
         msg = "invalid Delta deletion vector Z85 length"
         raise ComputeError(msg)
-    if len(value) // 5 * 4 > 512 * 1024 * 1024:
-        msg = "deletion vector exceeds 512 MiB serialized size resource limit"
-        raise ComputeError(msg)
     out = bytearray()
     try:
         for offset in range(0, len(value), 5):
@@ -37,6 +34,7 @@ def _native_deletion_vectors(
     """Use descriptor-capable delta-rs; None requests the older callback fallback."""
     if "deletion_vector" not in add_actions:
         return None
+    # Other fields are ignored, and the integer widths may differ (delta-rs versions).
     expected = {
         "storageType": pl.String,
         "pathOrInlineDv": pl.String,
@@ -45,9 +43,21 @@ def _native_deletion_vectors(
         "cardinality": pl.Int64,
     }
     dtype = add_actions.schema["deletion_vector"]
-    if not isinstance(dtype, pl.Struct) or dict(dtype.to_schema()) != expected:
+    if not isinstance(dtype, pl.Struct) or not expected.keys() <= {
+        f.name for f in dtype.fields
+    }:
         msg = f"invalid Delta deletion_vector descriptor schema: {dtype}"
         raise ComputeError(msg)
+    try:
+        descriptors = (
+            add_actions["deletion_vector"]
+            .struct.unnest()
+            .select(pl.col(name).cast(dt, strict=True) for name, dt in expected.items())
+        )
+    except pl.exceptions.PolarsError as e:
+        msg = f"invalid Delta deletion_vector descriptor: {e}"
+        raise ComputeError(msg) from e
+    has_descriptor = add_actions["deletion_vector"].is_not_null()
 
     from urllib.parse import unquote, urlsplit
     from uuid import UUID
@@ -56,33 +66,40 @@ def _native_deletion_vectors(
         # `_table_root` keeps the escapes of a local `table_uri`, file_uris() decodes.
         table_root = unquote(table_root)
 
-    # Normalize local URI schemes before applying delta-rs's file_uris escaping:
-    # file:/// paths are local paths and must be decoded, rather than URL-quoted.
-    from polars.io.delta._dataset import _dv_path_key
-
     def normalize_path(path: str) -> str:
         path = path.removeprefix("file://").replace("lakefs://", "s3://", 1)
         if len(path) > 2 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
             path = path[1:]
         return path
 
-    # Matching uses delta-rs's escaped cloud file_uris(); the reader uses raw keys.
     storage_root = unquote(table_root) if "://" in table_root else table_root
 
-    indices = {path: i for i, path in enumerate(paths)}
+    # `file_uris()` lists the add actions in order: pair them by position.
+    if len(paths) != add_actions.height:
+        msg = "delta add actions are not in file_uris() order"
+        raise ComputeError(msg)
+
     out: dict[int, tuple[str | bytes, int, int, int]] = {}
-    for path, dv in add_actions.select("path", "deletion_vector").iter_rows():
-        if dv is None:
-            continue
-        source_path = _dv_path_key(
-            normalize_path(
-                path
-                if urlsplit(path).scheme or path.startswith("/")
-                else table_root + path
-            ),
-            table_root,
+    for index, (path, uri, is_dv, dv) in enumerate(
+        zip(
+            add_actions["path"],
+            paths,
+            has_descriptor,
+            descriptors.iter_rows(named=True),
+            strict=True,
         )
-        if source_path not in indices:
+    ):
+        if not is_dv:
+            continue
+        # file_uris() unescapes local paths and keeps the log's escapes for cloud ones.
+        if not any(
+            uri.endswith(candidate)
+            for candidate in (
+                path,
+                unquote(path),
+                unquote(normalize_path(path)),
+            )
+        ):
             msg = f"cannot match Delta deletion vector data file: {path}"
             raise ComputeError(msg)
         storage, location = dv["storageType"], dv["pathOrInlineDv"]
@@ -97,9 +114,6 @@ def _native_deletion_vectors(
             or (offset is not None and offset < 0)
         ):
             msg = "invalid Delta deletion vector descriptor"
-            raise ComputeError(msg)
-        if size > 512 * 1024 * 1024:
-            msg = "deletion vector exceeds 512 MiB serialized size resource limit"
             raise ComputeError(msg)
         if storage == "i":
             if offset is not None:
@@ -134,12 +148,12 @@ def _native_deletion_vectors(
                 msg = "Delta deletion vector p path must be absolute"
                 raise ComputeError(msg)
             parts = urlsplit(location)
-            # A signed HTTP(S) URL keeps its escaped query: decoding `%26` would
-            # turn it into a separator and break the signature.
-            value = (
-                location
-                if parts.scheme in ("http", "https") and parts.query
-                else unquote(normalize_path(location))
-            )
-        out[indices[source_path]] = (value, offset or 0, size, cardinality)
+            if parts.scheme in ("http", "https") and parts.query:
+                msg = (
+                    "Delta deletion vector URLs with a query string "
+                    "(signed URLs) are not supported"
+                )
+                raise ComputeError(msg)
+            value = unquote(normalize_path(location))
+        out[index] = (value, offset or 0, size, cardinality)
     return "delta-deletion-vector-native", out

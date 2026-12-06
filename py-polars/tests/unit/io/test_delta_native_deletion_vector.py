@@ -199,19 +199,87 @@ def test_native_descriptor_uses_raw_cloud_key(
     )
 
 
-def test_native_signed_http_descriptor_keeps_query() -> None:
+def test_native_signed_http_descriptor_is_rejected() -> None:
     root = "https://host/table/"
-    url = "https://host/table/dv%20x.bin?sig=a%26b%3Dc&x=1"
     add_actions = actions(
         {
             "storageType": "p",
-            "pathOrInlineDv": url,
+            "pathOrInlineDv": "https://host/table/dv%20x.bin?sig=a%26b%3Dc&x=1",
             "offset": 1,
             "sizeInBytes": 44,
             "cardinality": 6,
         }
     )
-    assert _native_deletion_vectors(add_actions, [root + "a%20b.parquet"], root) == (
+    with pytest.raises(ComputeError, match="signed URLs") as e:
+        _native_deletion_vectors(add_actions, [root + "a%20b.parquet"], root)
+    assert "sig=" not in str(e.value)
+
+
+def test_native_descriptor_fields_and_widths() -> None:
+    dv: dict[str, object] = {
+        "storageType": "p",
+        "pathOrInlineDv": "/table/dv.bin",
+        "offset": 1,
+        "sizeInBytes": 44,
+        "cardinality": 6,
+        "extra": "ignored",
+    }
+    wide = {"offset": pl.Int64, "sizeInBytes": pl.Int64, "extra": pl.String}
+    schema = {
+        "storageType": pl.String,
+        "pathOrInlineDv": pl.String,
+        "cardinality": pl.Int64,
+        **wide,
+    }
+    paths = ["/table/a b.parquet"]
+
+    def widened(dv: dict[str, object]) -> pl.DataFrame:
+        return actions(None).with_columns(
+            pl.Series("deletion_vector", [dv], dtype=pl.Struct(schema))
+        )
+
+    assert _native_deletion_vectors(widened(dv), paths, "/table/") == (
         "delta-deletion-vector-native",
-        {0: (url, 1, 44, 6)},
+        {0: ("/table/dv.bin", 1, 44, 6)},
     )
+    # Values that do not fit the widths the reader needs are errors, not wraparound.
+    with pytest.raises(ComputeError, match="descriptor"):
+        _native_deletion_vectors(
+            widened({**dv, "sizeInBytes": 2**40}), paths, "/table/"
+        )
+    # A needed field is missing.
+    del dv["offset"]
+    with pytest.raises(ComputeError, match="schema"):
+        _native_deletion_vectors(
+            actions(None).with_columns(
+                pl.Series(
+                    "deletion_vector",
+                    [dv],
+                    dtype=pl.Struct({k: v for k, v in schema.items() if k != "offset"}),
+                )
+            ),
+            paths,
+            "/table/",
+        )
+
+
+def test_native_descriptors_pair_by_position() -> None:
+    dv: dict[str, object] = {
+        "storageType": "p",
+        "pathOrInlineDv": "/table/dv.bin",
+        "offset": 1,
+        "sizeInBytes": 44,
+        "cardinality": 6,
+    }
+    # The log's escapes need not be what the URI shows: pairing is by order.
+    for root, uri in [
+        ("/table/", "/table/a b.parquet"),
+        ("s3://b/t/", "s3://b/t/a%20b.parquet"),
+    ]:
+        result = _native_deletion_vectors(actions(dv), [uri], root)
+        assert result is not None
+        assert list(result[1]) == [0]
+    with pytest.raises(ComputeError, match="cannot match"):
+        _native_deletion_vectors(actions(dv), ["/table/other.parquet"], "/table/")
+    with pytest.raises(ComputeError, match="file_uris"):
+        _native_deletion_vectors(actions(dv), [], "/table/")
