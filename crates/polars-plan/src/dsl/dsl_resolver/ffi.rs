@@ -102,6 +102,7 @@ impl FfiDslResolver {
             filters: _,
             filter_columns,
             filter_drop_columns_idx,
+            branch: _,
         } = args;
 
         let request = Resolve {
