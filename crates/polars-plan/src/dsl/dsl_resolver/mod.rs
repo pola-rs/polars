@@ -178,6 +178,9 @@ pub struct ResolveDslArgs {
     pub filters: Buffer<Expr>,
     pub filter_columns: Buffer<PlSmallStr>,
     pub filter_drop_columns_idx: Option<usize>,
+    /// Which of the nodes sharing one cache (same resolver referenced several times in a plan
+    /// without being CSE'd) this is, in plan order. Each keeps its own entries.
+    pub branch: usize,
 }
 
 #[derive(Debug, Default, Clone)]

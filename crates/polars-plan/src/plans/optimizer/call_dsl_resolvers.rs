@@ -36,10 +36,10 @@ pub(super) fn call_dsl_resolvers(
     let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
         FuturesUnordered::new();
     // We can have same args pointing to same cache. This means the same resolver was referenced
-    // multiple times in the plan, but were not CSE'd, so we must split the caches.
+    // multiple times in the plan, but were not CSE'd, so each gets its own entries (`branch`).
     #[expect(clippy::disallowed_types)]
-    let mut deshare_caches = polars_utils::aliases::PlHashSet::default();
-    let mut deshared_cache_count: usize = 0;
+    let mut branch_counts =
+        polars_utils::aliases::PlHashMap::<(usize, ResolveDslArgs), usize>::default();
 
     #[cfg(feature = "python")]
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
@@ -71,7 +71,7 @@ pub(super) fn call_dsl_resolvers(
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
 
-                    let args = ResolveDslArgs {
+                    let mut args = ResolveDslArgs {
                         projection: projection.clone(),
                         slice: *slice,
                         filters: filters
@@ -86,7 +86,17 @@ pub(super) fn call_dsl_resolvers(
                             .cloned()
                             .collect(),
                         filter_drop_columns_idx,
+                        branch: 0,
                     };
+
+                    let branch_count = branch_counts
+                        .entry((
+                            Arc::as_ptr(resolved_dsl) as *const () as usize,
+                            args.clone(),
+                        ))
+                        .or_default();
+                    args.branch = *branch_count;
+                    *branch_count += 1;
 
                     let resolved_dsl_guard = resolved_dsl.lock().unwrap();
                     let prev_resolved_dsl = resolved_dsl_guard.get(&args);
@@ -108,21 +118,10 @@ pub(super) fn call_dsl_resolvers(
                         return Ok(());
                     }
 
-                    let mut existing_resolved_version_key: Option<PlSmallStr> =
+                    let existing_resolved_version_key: Option<PlSmallStr> =
                         prev_resolved_dsl.and_then(|x| x.version_key.clone());
 
                     drop(resolved_dsl_guard);
-
-                    if !deshare_caches
-                        .insert((Arc::as_ptr(resolved_dsl) as *const _ as usize, args.clone()))
-                    {
-                        deshared_cache_count += 1;
-                        existing_resolved_version_key = None;
-                        *resolved_dsl = Default::default();
-
-                        deshare_caches
-                            .insert((Arc::as_ptr(resolved_dsl) as *const _ as usize, args.clone()));
-                    }
 
                     let resolver = Arc::clone(resolver);
 
@@ -162,10 +161,6 @@ pub(super) fn call_dsl_resolvers(
     }
 
     let verbose = verbose();
-
-    if verbose && deshared_cache_count > 0 {
-        eprintln!("call_dsl_resolvers: split shared memory caches (n = {deshared_cache_count})")
-    }
 
     if !resolve_tasks.is_empty() {
         if verbose {
