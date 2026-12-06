@@ -266,6 +266,13 @@ fn to_pa(
                 {
                     return None;
                 }
+                // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
+                if matches!(op, Operator::And | Operator::Or)
+                    && !(is_boolean_dtype(*left, expr_arena, schema)
+                        && is_boolean_dtype(*right, expr_arena, schema))
+                {
+                    return None;
+                }
 
                 let mut lhs = to_pa(*left, expr_arena, schema, list_limit)?;
                 let rhs = to_pa(*right, expr_arena, schema, list_limit)?;
@@ -427,6 +434,12 @@ fn to_pa(
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
+            }
+            // `Not` is also the bitwise complement of an integer.
+            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
+                && !is_boolean_dtype(input.node(), expr_arena, schema)
+            {
+                return None;
             }
             let input = to_pa(input.node(), expr_arena, schema, list_limit)?;
 

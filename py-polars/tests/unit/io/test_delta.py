@@ -1586,6 +1586,21 @@ def test_scan_delta_use_pyarrow_float_column_comparison(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_integer_bitwise(tmp_path: Path) -> None:
+    df = pl.DataFrame({"k": [1, 2, 3, 4]})
+    df.write_delta(tmp_path)
+
+    # `&`, `|` and `~` are bitwise on integers, which PyArrow's boolean kernels reject.
+    k = pl.col("k")
+    for predicate in [(k & 1) == 1, (k | 0) > 2, ~k == -2]:
+        assert_frame_equal(
+            pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect(),
+            df.filter(predicate),
+            check_row_order=False,
+        )
+
+
 def test_scan_delta_predicate_pushdown_struct_column_27857(tmp_path: Path) -> None:
     df = pl.DataFrame(
         {
