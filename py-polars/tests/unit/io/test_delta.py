@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import re
@@ -2048,3 +2049,35 @@ def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
     for predicate in [pl.col("new").is_null(), pl.col("new") > 1]:
         out = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
         assert_frame_equal(out, df.filter(predicate), check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    "features",
+    [["v2Checkpoint"], ["vacuumProtocolCheck"]],
+)
+@pytest.mark.write_disk
+def test_scan_delta_log_only_reader_features(
+    tmp_path: Path, features: list[str]
+) -> None:
+    # These features change how the log is read and what vacuum checks, not the data.
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    df.write_delta(tmp_path)
+
+    entry = tmp_path / "_delta_log" / f"{0:020}.json"
+    lines = []
+    for line in entry.read_text().splitlines():
+        action = json.loads(line)
+        if "protocol" in action:
+            action["protocol"] = {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": features,
+                "writerFeatures": features,
+            }
+        lines.append(json.dumps(action))
+    entry.write_text("\n".join(lines) + "\n")
+
+    assert_frame_equal(pl.read_delta(tmp_path), df)
+    assert_frame_equal(
+        pl.scan_delta(tmp_path).filter(pl.col("a") > 1).collect(), df[1:]
+    )
