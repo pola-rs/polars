@@ -951,3 +951,16 @@ def test_pyarrow_dataset_zoned_literal_is_the_same_instant() -> None:
     ]:
         _pyarrow_scan_matches_eager(df, pl.col("ts") == literal)
         _pyarrow_scan_matches_eager(df, pl.col("ts") < literal)
+
+
+def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
+    df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
+        {"t": pl.Datetime("ms")}
+    )
+    assert df["t"].dtype == pl.Datetime("ms")
+    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    # `2**61 + 1` ms times 1000 wraps to 1000 us, the stored value.
+    predicate = pl.col("t") == pl.lit(2**61 + 1, dtype=pl.Datetime("ms"))
+    assert (
+        dataset.filter(predicate).collect().height == df.filter(predicate).height == 0
+    )
