@@ -25,94 +25,25 @@ pub struct PostApplyExtraOps {
 
 impl PostApplyExtraOps {
     pub fn run(self) -> (MorselLinearizer, AbortOnDropHandle<PolarsResult<()>>) {
-        let PostApplyExtraOps {
-            mut reader_output_port,
-            ops_applier,
-            first_morsel,
-            first_morsel_position,
-            num_pipelines,
-            max_concurrent_scans,
-            task_metrics,
-        } = self;
+        let num_pipelines = self.num_pipelines;
+        let max_concurrent_scans = self.max_concurrent_scans;
+        let task_metrics = self.task_metrics.clone();
         let metrics = task_metrics.as_deref();
-
-        let verbose = polars_core::config::verbose();
-        let rows_before = Arc::new(RelaxedCell::new_u64(0));
-        let rows_after = Arc::new(RelaxedCell::new_u64(0));
+        let ops_applier = self.ops_applier.clone();
+        let (mut morsels, log) = self.into_morsels();
 
         // Avoid O(n^2) memory for concurrent scans, with n being the number of threads.
         let stage_pipelines = num_pipelines.div_ceil(max_concurrent_scans).max(1);
         let (mut distr_tx, distr_receivers) = distributor_channel(stage_pipelines, 1);
 
         // Distributor
-        {
-            let ops_applier = ops_applier.clone();
-            executor::spawn(TaskPriority::Low, metrics, async move {
-                // Position tracking
-                let mut row_counter: RowCounter = first_morsel_position;
-
-                let mut morsel = first_morsel;
-
-                // Should only run the pipeline if we have an operation we need to apply.
-                let ApplyExtraOps::Initialized {
-                    physical_pre_slice,
-                    external_filter_mask,
-                    ..
-                } = ops_applier.as_ref()
-                else {
-                    unreachable!();
-                };
-
-                assert!(physical_pre_slice.is_none_or(|x| !x.is_negative()));
-
-                loop {
-                    let row_count_this_morsel = {
-                        let physical_rows = morsel.height();
-                        // # Multiple cases
-                        // * If row deletions are being done in post-apply, we'll have the deleted row count here.
-                        // * If row deletions were pushed to the reader, `external_filter_mask` here is `None`, so we'll
-                        //   have 0 deleted rows in the `deleted_rows` counter.
-                        //   * Instead, `physical_rows` will be a counter that has the `deleted_rows` count subtracted
-                        //     from it (because we are taking the height of the morsels after the rows are deleted).
-                        let deleted_rows = external_filter_mask.as_ref().map_or(0, |mask| {
-                            let range = Slice::Positive {
-                                offset: row_counter.num_physical_rows(),
-                                len: morsel.height(),
-                            }
-                            .resolve(mask.len());
-
-                            mask.slice(range.start, range.len())
-                                .num_deleted_rows(range.len())
-                        });
-
-                        RowCounter::new(physical_rows, deleted_rows)
-                    };
-
-                    // We hit this if a reader does not support PRE_SLICE.
-                    if physical_pre_slice
-                        .and_then(|x| x.offsetted(row_counter.num_physical_rows()))
-                        .is_some_and(|x| x.is_empty())
-                    {
-                        // Note: We do not return any flag indicating that we have reached end of slice
-                        // from this context. The read should be stopped on a higher level by using
-                        // the `row_position_on_end_tx` callback from the reader.
-                        break;
-                    }
-
-                    if distr_tx.send((morsel, row_counter)).await.is_err() {
-                        break;
-                    }
-
-                    row_counter = row_counter.add(row_count_this_morsel);
-
-                    let Ok(v) = reader_output_port.recv().await else {
-                        break;
-                    };
-
-                    morsel = v;
+        executor::spawn(TaskPriority::Low, metrics, async move {
+            while let Some(v) = morsels.next().await {
+                if distr_tx.send(v).await.is_err() {
+                    break;
                 }
-            })
-        };
+            }
+        });
 
         let (rx, senders) = MorselLinearizer::new(stage_pipelines, 4);
 
@@ -121,16 +52,11 @@ impl PostApplyExtraOps {
             .zip(senders)
             .map(|(mut morsel_rx, mut morsel_tx)| {
                 let ops_applier = ops_applier.clone();
-                let rows_before = rows_before.clone();
-                let rows_after = rows_after.clone();
+                let log = log.clone();
 
                 AbortOnDropHandle::new(executor::spawn(TaskPriority::Low, metrics, async move {
                     while let Ok((mut morsel, row_offset)) = morsel_rx.recv().await {
-                        rows_before.fetch_add(morsel.height() as u64);
-                        let mut df = morsel.df_mut().await;
-                        ops_applier.apply_to_df(&mut df, row_offset)?;
-                        drop(df);
-                        rows_after.fetch_add(morsel.height() as u64);
+                        apply_ops(&ops_applier, &mut morsel, row_offset, log.as_deref()).await?;
                         if morsel_tx.insert(morsel).await.is_err() {
                             break;
                         }
@@ -141,39 +67,132 @@ impl PostApplyExtraOps {
             })
             .collect::<Vec<_>>();
 
-        // Logs the counts when the task below ends, also when it is aborted.
-        let probe_counts = verbose.then(|| ProbeCountsLog(ops_applier.clone()));
         let handle = executor::spawn(TaskPriority::Low, metrics, async move {
             for handle in worker_handles {
                 handle.await?;
             }
-
-            //@TODO: known issue: we never get here when the returned df is empty
-            if verbose {
-                eprintln!(
-                    "[PostApplyExtraOps]: rows_before: {}, rows_after: {}",
-                    rows_before.load(),
-                    rows_after.load(),
-                );
-            }
-            drop(probe_counts);
+            drop(log);
 
             Ok(())
         });
 
         (rx, AbortOnDropHandle::new(handle))
     }
+
+    pub(super) fn into_morsels(self) -> (PositionedMorsels, Option<Arc<PostApplyLog>>) {
+        let ApplyExtraOps::Initialized {
+            physical_pre_slice, ..
+        } = self.ops_applier.as_ref()
+        else {
+            unreachable!();
+        };
+        assert!(physical_pre_slice.is_none_or(|x| !x.is_negative()));
+
+        let log = polars_core::config::verbose().then(|| {
+            Arc::new(PostApplyLog {
+                ops_applier: self.ops_applier.clone(),
+                rows_before: RelaxedCell::new_u64(0),
+                rows_after: RelaxedCell::new_u64(0),
+            })
+        });
+        let morsels = PositionedMorsels {
+            rx: self.reader_output_port,
+            ops_applier: self.ops_applier,
+            first_morsel: Some(self.first_morsel),
+            row_counter: self.first_morsel_position,
+        };
+        (morsels, log)
+    }
 }
 
-/// Logs the equality probe counts of a file on drop.
-struct ProbeCountsLog(Arc<ApplyExtraOps>);
+pub(super) async fn apply_ops(
+    ops_applier: &ApplyExtraOps,
+    morsel: &mut Morsel,
+    row_offset: RowCounter,
+    log: Option<&PostApplyLog>,
+) -> PolarsResult<()> {
+    if let Some(log) = log {
+        log.rows_before.fetch_add(morsel.height() as u64);
+    }
+    let mut df = morsel.df_mut().await;
+    ops_applier.apply_to_df(&mut df, row_offset)?;
+    drop(df);
+    if let Some(log) = log {
+        log.rows_after.fetch_add(morsel.height() as u64);
+    }
+    Ok(())
+}
 
-impl Drop for ProbeCountsLog {
+/// Tracks each morsel's starting row before workers process it.
+pub(super) struct PositionedMorsels {
+    rx: FileReaderOutputRecv,
+    ops_applier: Arc<ApplyExtraOps>,
+    first_morsel: Option<Morsel>,
+    row_counter: RowCounter,
+}
+
+impl PositionedMorsels {
+    pub(super) async fn next(&mut self) -> Option<(Morsel, RowCounter)> {
+        let morsel = match self.first_morsel.take() {
+            Some(morsel) => morsel,
+            None => self.rx.recv().await.ok()?,
+        };
+
+        let ApplyExtraOps::Initialized {
+            physical_pre_slice,
+            external_filter_mask,
+            ..
+        } = self.ops_applier.as_ref()
+        else {
+            unreachable!();
+        };
+
+        let row_counter = self.row_counter;
+
+        if physical_pre_slice
+            .and_then(|x| x.offsetted(row_counter.num_physical_rows()))
+            .is_some_and(|x| x.is_empty())
+        {
+            // The caller handles early stop via the reader's row_position_on_end_tx.
+            return None;
+        }
+
+        let physical_rows = morsel.height();
+        // The morsel height already excludes rows deleted by the reader.
+        // Count only the deletes we still have to apply.
+        let deleted_rows = external_filter_mask.as_ref().map_or(0, |mask| {
+            let range = Slice::Positive {
+                offset: row_counter.num_physical_rows(),
+                len: physical_rows,
+            }
+            .resolve(mask.len());
+
+            mask.slice(range.start, range.len())
+                .num_deleted_rows(range.len())
+        });
+
+        self.row_counter = row_counter.add(RowCounter::new(physical_rows, deleted_rows));
+        Some((morsel, row_counter))
+    }
+}
+
+pub(super) struct PostApplyLog {
+    ops_applier: Arc<ApplyExtraOps>,
+    rows_before: RelaxedCell<u64>,
+    rows_after: RelaxedCell<u64>,
+}
+
+impl Drop for PostApplyLog {
     fn drop(&mut self) {
+        eprintln!(
+            "[PostApplyExtraOps]: rows_before: {}, rows_after: {}",
+            self.rows_before.load(),
+            self.rows_after.load(),
+        );
         if let ApplyExtraOps::Initialized {
             equality_probe: Some(step),
             ..
-        } = self.0.as_ref()
+        } = self.ops_applier.as_ref()
         {
             step.probe.log_counts();
         }

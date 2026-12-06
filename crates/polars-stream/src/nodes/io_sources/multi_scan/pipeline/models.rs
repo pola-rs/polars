@@ -24,6 +24,7 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
     FetchStrategy, FileReader, FileReaderCallbacks,
@@ -92,6 +93,7 @@ pub(super) struct StartReaderArgsConstant {
     pub(super) num_pipelines: usize,
     pub(super) disable_morsel_split: bool,
     pub(super) maintain_order: bool,
+    pub(super) ordered_files: bool,
     /// Precomputed last-morsel split factor; see `BeginReadArgs::last_morsel_pipelines`.
     pub(super) last_morsel_pipelines: usize,
     pub(super) verbose: bool,
@@ -173,7 +175,15 @@ pub(super) struct StartedReader {
 
 /// State for a reader that has been started.
 pub(super) struct StartedReaderState {
-    pub(super) bridge_recv_port: BridgeRecvPort,
-    pub(super) post_apply_pipeline_handle: Option<AbortOnDropHandle<PolarsResult<()>>>,
+    pub(super) output: StartedReaderOutput,
     pub(super) reader_handle: AbortOnDropHandle<PolarsResult<()>>,
+}
+
+pub(super) enum StartedReaderOutput {
+    Bridge {
+        bridge_recv_port: BridgeRecvPort,
+        post_apply_pipeline_handle: Option<AbortOnDropHandle<PolarsResult<()>>>,
+    },
+    /// The attach loop submits this file's work to the ordered pool.
+    Pool(PostApplyExtraOps),
 }

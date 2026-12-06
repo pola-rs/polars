@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime
 from functools import partial
@@ -2019,24 +2020,26 @@ def test_multiscan_max_concurrent_scan_bytes(
     assert_frame_equal(lf.slice(15, 20).collect(engine="streaming"), df.slice(15, 20))
     assert lf.select(pl.len()).collect(engine="streaming").item() == 50
 
-    capfd.readouterr()
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
-    assert_frame_equal(lf.collect(engine="streaming"), df)
-    log = capfd.readouterr().err.splitlines()
+    # The filter runs in the post pool.
+    pred = pl.col("a") % 3 == 0
+    for q, expected in [(lf, df), (lf.filter(pred), df.filter(pred))]:
+        capfd.readouterr()
+        assert_frame_equal(q.collect(engine="streaming"), expected)
+        log = capfd.readouterr().err.splitlines()
 
-    # Each file takes its bytes before it starts and gives them back once it is done.
-    acquired = [line for line in log if "acquired read bytes" in line]
-    assert len(acquired) == 5
-    assert len([line for line in log if "releasing read bytes" in line]) == 5
-    if max_bytes == "1":
-        # A limit below one file reads the files one at a time.
-        active = 0
-        for line in log:
-            if "acquired read bytes" in line:
-                active += 1
-                assert active == 1
-            elif "releasing read bytes" in line:
-                active -= 1
+        acquired = [line for line in log if "acquired read bytes" in line]
+        assert len(acquired) == 5
+        assert len([line for line in log if "releasing read bytes" in line]) == 5
+        if max_bytes == "1":
+            # With one permit, the next file must wait for the current one to finish.
+            active = 0
+            for line in log:
+                if "acquired read bytes" in line:
+                    active += 1
+                    assert active == 1
+                elif "releasing read bytes" in line:
+                    active -= 1
 
 
 @pytest.mark.write_disk
@@ -2593,3 +2596,218 @@ def test_multiscan_post_column_only_ops_unordered(
         .agg(pl.col("a").sum(), pl.col("f").max())
     )
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+def _write_files(
+    tmp_path: Path, dfs: list[pl.DataFrame], write: Any, row_group_size: int = 7
+) -> list[Path]:
+    paths = [tmp_path / f"{i}" for i in range(len(dfs))]
+    for df, path in zip(dfs, paths, strict=True):
+        if write is pl.DataFrame.write_parquet:
+            df.write_parquet(path, row_group_size=row_group_size)
+        else:
+            write(df, path)
+    return paths
+
+
+def _pool_frames(sizes: list[int]) -> list[pl.DataFrame]:
+    starts = [sum(sizes[:i]) for i in range(len(sizes))]
+    return [
+        pl.DataFrame(
+            {"a": range(s, s + n), "b": [x % 5 for x in range(n)]},
+            schema={"a": pl.Int64, "b": pl.Int64},
+        )
+        for s, n in zip(starts, sizes, strict=True)
+    ]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+@pytest.mark.parametrize("max_concurrent_scans", ["1", "2", "8"])
+def test_multiscan_ordered_post_pool(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    max_concurrent_scans: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_MAX_CONCURRENT_SCANS", max_concurrent_scans)
+    # Predicate, row index and slice run in post.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    dfs = _pool_frames([40, 1, 0, 95, 3, 61])
+    paths = _write_files(tmp_path, dfs, write)
+    if scan in (pl.scan_csv, pl.scan_ndjson):
+        lf = scan(paths, schema=dfs[0].schema)
+    else:
+        lf = scan(paths)
+    df = pl.concat(dfs)
+
+    pred = pl.col("b") != 2
+    for q, expected in [
+        (lf.filter(pred), df.filter(pred)),
+        (lf.with_row_index().filter(pred), df.with_row_index().filter(pred)),
+        (lf.slice(30, 120), df.slice(30, 120)),
+        (lf.filter(pred).head(50), df.filter(pred).head(50)),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, expected)
+        assert capture.count("[OrderedPostPool]: started") == 1
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_pool_mixed_files(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    dfs = _pool_frames([30, 25, 0, 41, 12])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_parquet, row_group_size=5)
+
+    # File 1 starts the pool. Later files must stay in order even without deletes.
+    deletes = {1: [3, 4, 5, 6, 24], 3: [0, 9, 10, 11, 40]}
+    delete_paths = {}
+    for i, positions in deletes.items():
+        delete_paths[i] = [str(tmp_path / f"delete_{i}")]
+        pl.DataFrame({"file_path": "", "pos": positions}).write_parquet(
+            delete_paths[i][0]
+        )
+    lf = pl.scan_parquet(
+        paths,
+        _deletion_files=("iceberg", (delete_paths, {})),  # type: ignore[arg-type]
+    )
+    expected = pl.concat(
+        [
+            df.with_row_index("i")
+            .filter(~pl.col("i").is_in(deletes.get(i, [])))
+            .drop("i")
+            for i, df in enumerate(dfs)
+        ]
+    )
+
+    for q, exp in [
+        (lf.select("b", "a"), expected.select("b", "a")),
+        (lf.with_row_index(), expected.with_row_index()),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, exp)
+        assert "Initialized" in _post_ops_variants(capture)
+        assert capture.count("[OrderedPostPool]: started") == 1
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("with_row_index", [False, True])
+def test_multiscan_ordered_post_pool_errors(
+    tmp_path: Path, with_row_index: bool, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_MAX_CONCURRENT_SCANS", "2")
+
+    def scan_csv(dfs: list[pl.DataFrame], ragged: int | None = None) -> pl.LazyFrame:
+        paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+        if ragged is not None:
+            paths[ragged].write_text("a,s\n1,1,1\n")
+        lf = pl.scan_csv(paths, schema={"a": pl.Int64, "s": pl.String})
+        return lf.with_row_index() if with_row_index else lf
+
+    dfs = [pl.DataFrame({"a": range(100), "s": ["1"] * 100}) for _ in range(6)]
+
+    dfs_bad = [*dfs[:3], dfs[3].with_columns(s=pl.lit("x")), *dfs[4:]]
+    q = scan_csv(dfs_bad).filter(pl.col("s").cast(pl.Int64) > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="streaming")
+
+    # The ragged file fails before its first morsel.
+    q = scan_csv(dfs, ragged=3).filter(pl.col("a") > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.ComputeError):
+            q.collect(engine="streaming")
+
+    # The cast in file 3 should surface before the reader error in file 4.
+    q = scan_csv(dfs_bad, ragged=4).filter(pl.col("s").cast(pl.Int64) > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="streaming")
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_pool_start_error(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+    dfs = _pool_frames([20] * 6)
+    dfs[4] = dfs[4].drop("b")
+    lf = pl.scan_parquet(_write_files(tmp_path, dfs, pl.DataFrame.write_parquet))
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            lf.filter(pl.col("b") != 2).collect(engine="streaming")
+
+    # File 1's cast error should win over file 4's missing column.
+    dfs[1] = dfs[1].with_columns(b=-pl.col("b") - 1)
+    lf = pl.scan_parquet(_write_files(tmp_path, dfs, pl.DataFrame.write_parquet))
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            lf.filter(pl.col("b").cast(pl.UInt8) != 2).collect(engine="streaming")
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_pool_phases(tmp_path: Path) -> None:
+    dfs = _pool_frames([60, 0, 45, 80, 7])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+    lf = pl.scan_csv(paths, schema=dfs[0].schema)
+    df = pl.concat(dfs)
+
+    # Predicates on CSV files run in post.
+    pred = pl.col("b") != 2
+    lf, df = lf.filter(pred), df.filter(pred)
+    lf2 = lf.select(pl.col("a") * 10, "b")
+    df2 = df.select(pl.col("a") * 10, "b")
+
+    assert_frame_equal(
+        pl.concat([lf, lf2]).collect(engine="streaming"), pl.concat([df, df2])
+    )
+    assert_frame_equal(
+        lf.merge_sorted(lf2, key="a").collect(engine="streaming"),
+        df.merge_sorted(df2, key="a"),
+    )
+    assert_frame_equal(
+        lf.join(lf2, on="b").collect(engine="streaming"),
+        df.join(df2, on="b"),
+        check_row_order=False,
+    )
+    q = lf.select(pl.col("a").cum_sum()).head(5)
+    assert_frame_equal(
+        q.collect(engine="streaming"), df.select(pl.col("a").cum_sum()).head(5)
+    )
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_pool_one_thread(tmp_path: Path) -> None:
+    dfs = _pool_frames([60, 0, 45, 80, 7])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+    df = pl.concat(dfs)
+    df.filter(pl.col("b") != 2).write_parquet(tmp_path / "expected")
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            f"""\
+import os
+os.environ["POLARS_MAX_THREADS"] = "1"
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+assert pl.thread_pool_size() == 1
+paths = {[str(p) for p in paths]!r}
+expected = pl.read_parquet({str(tmp_path / "expected")!r})
+schema = {{"a": pl.Int64, "b": pl.Int64}}
+out = pl.scan_csv(paths, schema=schema).filter(pl.col("b") != 2).collect(engine="streaming")
+assert_frame_equal(out, expected)
+print("OK", end="")
+""",
+        ],
+    )
+    assert out == b"OK"
