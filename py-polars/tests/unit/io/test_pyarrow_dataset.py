@@ -1468,3 +1468,13 @@ def test_pyarrow_predicate_string_float_comparisons_match_polars() -> None:
     # A NaN bound is not a Python literal.
     pred = f.is_between(0.0, nan)
     assert pred._pyexpr.to_pyarrow_predicate(df.schema, list_limit=None) is None
+
+
+def test_pyarrow_predicate_string_float_column_comparison_declined() -> None:
+    schema = {"a": pl.Float64, "b": pl.Float64}
+    a, b = pl.col("a"), pl.col("b")
+
+    # PyArrow never matches NaN, so neither side can be pushed down unless the
+    # other is a non-NaN literal.
+    for pred in [a > b, a >= b, b < a, a == b, a != b]:
+        assert pred._pyexpr.to_pyarrow_predicate(schema, list_limit=None) is None

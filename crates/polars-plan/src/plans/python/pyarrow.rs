@@ -261,6 +261,12 @@ fn to_pa(
                     });
                 }
 
+                if op.is_comparison()
+                    && !comparison_is_exact(*left, *right, Some(*op), expr_arena, schema)
+                {
+                    return None;
+                }
+
                 let mut lhs = to_pa(*left, expr_arena, schema, list_limit)?;
                 let rhs = to_pa(*right, expr_arena, schema, list_limit)?;
 
