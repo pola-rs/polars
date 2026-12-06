@@ -43,37 +43,6 @@ pub fn decode_inline(
 }
 
 const MAGIC: u32 = 1681511377;
-const Z85: &[u8] =
-    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
-
-pub fn decode_z85(value: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    ensure!(
-        value.len().is_multiple_of(5),
-        "invalid deletion vector Z85 length"
-    );
-    ensure!(
-        value.len() / 5 * 4 <= max_bytes,
-        "deletion vector exceeds the serialized size resource limit ({max_bytes} bytes)"
-    );
-    let mut out = Vec::with_capacity(value.len() / 5 * 4);
-    for chunk in value.as_bytes().as_chunks::<5>().0 {
-        let mut n = 0u32;
-        for c in chunk {
-            let digit = Z85
-                .iter()
-                .position(|v| v == c)
-                .ok_or_else(|| error!("invalid deletion vector Z85 character"))?
-                as u32;
-            n = n
-                .checked_mul(85)
-                .and_then(|n| n.checked_add(digit))
-                .ok_or_else(|| error!("deletion vector Z85 overflow"))?;
-        }
-        out.extend_from_slice(&n.to_be_bytes());
-    }
-    Ok(out)
-}
-
 pub fn decode_framed(
     data: &[u8],
     expected_size: Option<u32>,
@@ -337,21 +306,21 @@ mod tests {
 
     fn example_bitmap() -> Vec<u8> {
         // The corrected portable example in delta-kernel's deletion_vector.rs.
-        decode_z85(
-            "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
-            MAX_BYTES,
-        )
-        .unwrap()
+        // Z85 `^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L`, decoded.
+        vec![
+            209, 211, 57, 100, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 58, 48, 0, 0, 1, 0, 0, 0, 0, 0,
+            5, 0, 16, 0, 0, 0, 3, 0, 4, 0, 7, 0, 11, 0, 18, 0, 29, 0,
+        ]
     }
     #[test]
     fn protocol_literal_uses_unsupported_magic() {
         // PROTOCOL.md's literal predates the portable format. Keep it visible as an
         // explicit rejection, rather than treating its undocumented byte order as portable.
-        let data = decode_z85(
-            "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
-            MAX_BYTES,
-        )
-        .unwrap();
+        // Z85 `wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L`, decoded.
+        let data = [
+            100u8, 57, 211, 208, 0, 0, 0, 1, 0, 0, 0, 28, 58, 48, 0, 0, 1, 0, 0, 0, 0, 0, 5, 0, 16,
+            0, 0, 0, 3, 0, 4, 0, 7, 0, 11, 0, 18, 0, 29, 0,
+        ];
         assert_eq!(&data[..4], &[0x64, 0x39, 0xd3, 0xd0]);
         assert!(
             decode_bitmap(&data, Some(6), 30, MAX_BYTES)
@@ -431,12 +400,6 @@ mod tests {
         );
         bits[32] = 0;
         assert!(decode_bitmap(&bits, None, 65536, MAX_BYTES).is_err());
-    }
-    #[test]
-    fn z85_rejects_invalid_input() {
-        for s in ["0000", "~~~~~", "#####"] {
-            assert!(decode_z85(s, MAX_BYTES).is_err());
-        }
     }
     #[test]
     fn packed_bitmap_orientation_and_work_bound() {
