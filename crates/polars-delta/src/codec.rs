@@ -28,51 +28,32 @@ pub struct KeepMask {
     pub len: usize,
 }
 
-/// A frame follows the file's version byte, so it cannot start at offset 0.
-pub fn validate_frame_offset(offset: u64) -> Result<()> {
-    ensure!(
-        offset >= 1,
-        "Delta deletion vector offset must follow version byte"
-    );
-    Ok(())
-}
-
-/// Validate the first byte of a deletion vector file.
-pub fn validate_file_version(header: &[u8]) -> Result<()> {
-    ensure!(
-        header == [1],
-        "unsupported Delta deletion vector file version"
-    );
-    Ok(())
-}
-
 pub fn decode_inline(
     data: &[u8],
     size: u32,
     cardinality: u64,
     max_rows: usize,
+    max_bytes: usize,
 ) -> Result<KeepMask> {
     ensure!(
         data.len() == size as usize,
         "inline deletion vector size mismatch"
     );
-    decode_bitmap(data, Some(cardinality), max_rows)
+    decode_bitmap(data, Some(cardinality), max_rows, max_bytes)
 }
-
-pub const MAX_SERIALIZED_BYTES: usize = 512 * 1024 * 1024;
 
 const MAGIC: u32 = 1681511377;
 const Z85: &[u8] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
 
-pub fn decode_z85(value: &str) -> Result<Vec<u8>> {
+pub fn decode_z85(value: &str, max_bytes: usize) -> Result<Vec<u8>> {
     ensure!(
         value.len().is_multiple_of(5),
         "invalid deletion vector Z85 length"
     );
     ensure!(
-        value.len() / 5 * 4 <= MAX_SERIALIZED_BYTES,
-        "deletion vector exceeds 512 MiB serialized size resource limit"
+        value.len() / 5 * 4 <= max_bytes,
+        "deletion vector exceeds the serialized size resource limit ({max_bytes} bytes)"
     );
     let mut out = Vec::with_capacity(value.len() / 5 * 4);
     for chunk in value.as_bytes().as_chunks::<5>().0 {
@@ -98,6 +79,7 @@ pub fn decode_framed(
     expected_size: Option<u32>,
     cardinality: Option<u64>,
     max_rows: usize,
+    max_bytes: usize,
 ) -> Result<KeepMask> {
     ensure!(data.len() >= 8, "truncated deletion vector frame");
     let size = u32::from_be_bytes(data[..4].try_into().unwrap());
@@ -108,13 +90,18 @@ pub fn decode_framed(
     let body = &data[4..data.len() - 4];
     let crc = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
     ensure!(crc32fast::hash(body) == crc, "deletion vector CRC mismatch");
-    decode_bitmap(body, cardinality, max_rows)
+    decode_bitmap(body, cardinality, max_rows, max_bytes)
 }
 
-pub fn decode_bitmap(data: &[u8], cardinality: Option<u64>, max_rows: usize) -> Result<KeepMask> {
+pub fn decode_bitmap(
+    data: &[u8],
+    cardinality: Option<u64>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<KeepMask> {
     ensure!(
-        data.len() <= MAX_SERIALIZED_BYTES,
-        "deletion vector exceeds 512 MiB serialized size resource limit"
+        data.len() <= max_bytes,
+        "deletion vector exceeds the serialized size resource limit ({max_bytes} bytes)"
     );
     let mut max = None;
     let count = visit(data, |span| {
@@ -321,6 +308,8 @@ fn visit(data: &[u8], mut emit: impl FnMut(DeletedSpan) -> Result<()>) -> Result
 mod tests {
     use super::*;
 
+    const MAX_BYTES: usize = 512 * 1024 * 1024;
+
     impl KeepMask {
         fn len(&self) -> usize {
             self.len
@@ -337,35 +326,35 @@ mod tests {
     }
 
     #[test]
-    fn frame_offset_and_version() {
-        assert!(validate_frame_offset(1).is_ok());
-        assert!(validate_frame_offset(0).is_err());
-        assert!(validate_file_version(&[1]).is_ok());
-        for header in [vec![], vec![0], vec![2], vec![1, 1]] {
-            assert!(validate_file_version(&header).is_err());
-        }
-    }
-
-    #[test]
     fn inline_declared_size() {
         let data = example_bitmap();
-        assert!(decode_inline(&data, data.len() as u32, 6, 30).is_ok());
-        assert!(decode_inline(&data, data.len() as u32 + 1, 6, 30).is_err());
-        assert!(decode_inline(&data, data.len() as u32 - 1, 6, 30).is_err());
+        assert!(decode_inline(&data, data.len() as u32, 6, 30, MAX_BYTES).is_ok());
+        assert!(decode_inline(&data, data.len() as u32 + 1, 6, 30, MAX_BYTES).is_err());
+        assert!(decode_inline(&data, data.len() as u32 - 1, 6, 30, MAX_BYTES).is_err());
+        // The byte limit is the caller's.
+        assert!(decode_inline(&data, data.len() as u32, 6, 30, data.len() - 1).is_err());
     }
 
     fn example_bitmap() -> Vec<u8> {
         // The corrected portable example in delta-kernel's deletion_vector.rs.
-        decode_z85("^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L").unwrap()
+        decode_z85(
+            "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            MAX_BYTES,
+        )
+        .unwrap()
     }
     #[test]
     fn protocol_literal_uses_unsupported_magic() {
         // PROTOCOL.md's literal predates the portable format. Keep it visible as an
         // explicit rejection, rather than treating its undocumented byte order as portable.
-        let data = decode_z85("wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L").unwrap();
+        let data = decode_z85(
+            "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            MAX_BYTES,
+        )
+        .unwrap();
         assert_eq!(&data[..4], &[0x64, 0x39, 0xd3, 0xd0]);
         assert!(
-            decode_bitmap(&data, Some(6), 30)
+            decode_bitmap(&data, Some(6), 30, MAX_BYTES)
                 .unwrap_err()
                 .to_string()
                 .contains("magic")
@@ -374,36 +363,40 @@ mod tests {
     #[test]
     fn portable_protocol_positions() {
         let data = example_bitmap();
-        let mask = decode_bitmap(&data, Some(6), 30).unwrap();
+        let mask = decode_bitmap(&data, Some(6), 30, MAX_BYTES).unwrap();
         assert_eq!(
             (0..mask.len())
                 .filter(|i| !mask.get_bit(*i))
                 .collect::<Vec<_>>(),
             [3, 4, 7, 11, 18, 29]
         );
-        assert!(decode_bitmap(&data, Some(5), 30).is_err());
-        assert!(decode_bitmap(&data, Some(6), 29).is_err());
+        assert!(decode_bitmap(&data, Some(5), 30, MAX_BYTES).is_err());
+        assert!(decode_bitmap(&data, Some(6), 29, MAX_BYTES).is_err());
         for n in 0..data.len() {
-            assert!(decode_bitmap(&data[..n], None, 30).is_err());
+            assert!(decode_bitmap(&data[..n], None, 30, MAX_BYTES).is_err());
         }
     }
     #[test]
     fn empty_and_invalid_metadata() {
         let mut empty = MAGIC.to_le_bytes().to_vec();
         empty.extend_from_slice(&0u64.to_le_bytes());
-        assert!(decode_bitmap(&empty, Some(0), 0).unwrap().is_empty());
-        assert!(decode_bitmap(&empty, Some(u64::MAX), 0).is_err());
+        assert!(
+            decode_bitmap(&empty, Some(0), 0, MAX_BYTES)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(decode_bitmap(&empty, Some(u64::MAX), 0, MAX_BYTES).is_err());
         let data = example_bitmap();
         let mut invalid = data.clone();
         invalid[12..16].copy_from_slice(&0x80000000u32.to_le_bytes());
-        assert!(decode_bitmap(&invalid, None, 30).is_err());
+        assert!(decode_bitmap(&invalid, None, 30, MAX_BYTES).is_err());
         let mut invalid = data.clone();
         invalid[28..32].copy_from_slice(&999u32.to_le_bytes());
-        assert!(decode_bitmap(&invalid, None, 30).is_err());
+        assert!(decode_bitmap(&invalid, None, 30, MAX_BYTES).is_err());
         let mut invalid = data.clone();
         invalid[34..36].copy_from_slice(&3u16.to_le_bytes());
-        assert!(decode_bitmap(&invalid, None, 30).is_err());
-        assert!(decode_framed(&[0; 8], Some(0), None, 0).is_err());
+        assert!(decode_bitmap(&invalid, None, 30, MAX_BYTES).is_err());
+        assert!(decode_framed(&[0; 8], Some(0), None, 0, MAX_BYTES).is_err());
     }
     #[test]
     fn run_and_bitmap_containers() {
@@ -417,10 +410,10 @@ mod tests {
         run.extend_from_slice(&1u16.to_le_bytes());
         run.extend_from_slice(&10u16.to_le_bytes());
         run.extend_from_slice(&4u16.to_le_bytes());
-        let mask = decode_bitmap(&run, Some(5), 15).unwrap();
+        let mask = decode_bitmap(&run, Some(5), 15, MAX_BYTES).unwrap();
         assert_eq!(mask.unset_bits(), 5);
         // A 65k-row run is validated without expanding its rows on the first pass.
-        assert!(decode_bitmap(&run, Some(5), 14).is_err());
+        assert!(decode_bitmap(&run, Some(5), 14, MAX_BYTES).is_err());
         let mut bits = MAGIC.to_le_bytes().to_vec();
         bits.extend_from_slice(&1u64.to_le_bytes());
         bits.extend_from_slice(&0u32.to_le_bytes());
@@ -431,18 +424,18 @@ mod tests {
         bits.extend_from_slice(&16u32.to_le_bytes());
         bits.extend_from_slice(&[255; 8192]);
         assert_eq!(
-            decode_bitmap(&bits, Some(65536), 65536)
+            decode_bitmap(&bits, Some(65536), 65536, MAX_BYTES)
                 .unwrap()
                 .unset_bits(),
             65536
         );
         bits[32] = 0;
-        assert!(decode_bitmap(&bits, None, 65536).is_err());
+        assert!(decode_bitmap(&bits, None, 65536, MAX_BYTES).is_err());
     }
     #[test]
     fn z85_rejects_invalid_input() {
         for s in ["0000", "~~~~~", "#####"] {
-            assert!(decode_z85(s).is_err());
+            assert!(decode_z85(s, MAX_BYTES).is_err());
         }
     }
     #[test]
@@ -474,7 +467,7 @@ mod tests {
             cardinality
         );
         assert_eq!(spans, 1024); // one operation per packed word, not per deleted row
-        let mask = decode_bitmap(&data, Some(cardinality), 65536).unwrap();
+        let mask = decode_bitmap(&data, Some(cardinality), 65536, MAX_BYTES).unwrap();
         assert_eq!(mask.len(), 1023 * 64 + 61);
         for i in 0..mask.len() {
             assert_eq!(
@@ -514,7 +507,7 @@ mod tests {
             cardinality
         );
         assert_eq!(spans, runs.len());
-        let mask = decode_bitmap(&data, Some(cardinality), 65536).unwrap();
+        let mask = decode_bitmap(&data, Some(cardinality), 65536, MAX_BYTES).unwrap();
         for i in 0..mask.len() {
             assert_eq!(
                 mask.get_bit(i),
@@ -532,10 +525,10 @@ mod tests {
         let mut data = (body.len() as u32).to_be_bytes().to_vec();
         data.extend_from_slice(&body);
         data.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
-        assert!(decode_framed(&data, Some(body.len() as u32), Some(6), 30).is_ok());
+        assert!(decode_framed(&data, Some(body.len() as u32), Some(6), 30, MAX_BYTES).is_ok());
         data[5] ^= 1;
         assert!(
-            decode_framed(&data, None, None, 30)
+            decode_framed(&data, None, None, 30, MAX_BYTES)
                 .unwrap_err()
                 .to_string()
                 .contains("CRC")
