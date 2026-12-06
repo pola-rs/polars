@@ -767,9 +767,18 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
-    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
-    /// after reading.
+    /// Validates Iceberg and Delta deletes. Equality deletes drop `row_count`: live rows are known
+    /// only after reading.
     pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
+        if let Some(DeletionFilesList::Delta(vectors)) = &self.deletion_files {
+            if let Some(source_idx) = vectors.keys().find(|i| **i >= num_sources) {
+                polars_bail!(
+                    ComputeError:
+                    "delta deletion vector of source {source_idx}: only {num_sources} sources"
+                );
+            }
+            return Ok(());
+        }
         let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
             return Ok(());
         };
@@ -1420,5 +1429,30 @@ impl CastColumnsPolicy {
         }
 
         mismatch_err("")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deletion::{DeltaDeletionVector, DeltaDeletionVectorLocation};
+
+    use super::*;
+
+    #[test]
+    fn delta_deletes_are_checked_against_the_sources() {
+        let vector = DeltaDeletionVector {
+            location: DeltaDeletionVectorLocation::Inline(Buffer::from(vec![])),
+            size_in_bytes: 0,
+            cardinality: 0,
+        };
+        let mut args = UnifiedScanArgs {
+            deletion_files: Some(DeletionFilesList::Delta(Arc::new(
+                [(1, vector)].into_iter().collect(),
+            ))),
+            ..Default::default()
+        };
+        args.normalize_deletes(2).unwrap();
+        let err = args.normalize_deletes(1).unwrap_err();
+        assert!(err.to_string().contains("source 1"), "{err}");
     }
 }
