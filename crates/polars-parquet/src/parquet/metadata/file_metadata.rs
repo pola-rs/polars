@@ -1,6 +1,8 @@
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
+use polars_parquet_format::SortingColumn;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
 
 use super::RowGroupMetadata;
@@ -96,7 +98,8 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves.
+    /// path); `column_orders` is kept for the remaining leaves. Sorting columns
+    /// are renumbered to the remaining leaves and cut at the first pruned one.
     ///
     /// Metadata for encrypted files is returned unpruned, as decrypting column
     /// chunks relies on each column's position in the full file schema.
@@ -154,8 +157,25 @@ impl FileMetadata {
                 .is_none_or(|o| o.len() == pruned_schema.columns().len())
         );
 
-        // 3. Per row group: pick chunks whose top-level field is in `keep`,
-        //    drop stats from non-predicate columns.
+        // Sorting columns index the source leaves: map each to its index among the
+        // kept leaves, or `None` if pruned. Built only if a row group has any.
+        let kept_leaf_idx = LazyCell::new(|| {
+            let mut num_kept = 0;
+            self.schema_descr
+                .columns()
+                .iter()
+                .map(|column| {
+                    keep.contains_key(column.path_in_schema[0].as_str())
+                        .then(|| {
+                            num_kept += 1;
+                            num_kept - 1
+                        })
+                })
+                .collect::<Vec<Option<i32>>>()
+        });
+
+        // 3. Per row group: pick chunks whose top-level field is in `keep`, drop
+        //    stats from non-predicate columns, and renumber the sorting columns.
         let mut max_row_group_height = 0;
         let row_groups: Vec<RowGroupMetadata> = self
             .row_groups
@@ -178,7 +198,20 @@ impl FileMetadata {
                     columns: kept_chunks,
                     total_byte_size: rg.total_byte_size() as i64,
                     num_rows: rg.num_rows() as i64,
-                    sorting_columns: rg.sorting_columns().map(|sc| sc.to_vec()),
+                    // Later sorting columns only order the ties of earlier ones, so the
+                    // list stops before the first pruned (or out-of-range) one.
+                    sorting_columns: rg.sorting_columns().map(|sorting_columns| {
+                        sorting_columns
+                            .iter()
+                            .map_while(|s| {
+                                let column_idx = (*kept_leaf_idx.get(s.column_idx as usize)?)?;
+                                Some(SortingColumn {
+                                    column_idx,
+                                    ..s.clone()
+                                })
+                            })
+                            .collect()
+                    }),
                 };
 
                 let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg, None)?;

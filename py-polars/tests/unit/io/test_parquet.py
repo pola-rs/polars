@@ -7401,3 +7401,31 @@ def test_is_in_null_needle_page_without_validity(
     assert (
         pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
     )
+
+
+@pytest.mark.may_fail_cloud  # reason: sortedness flag
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("prune_metadata", [False, True])
+def test_read_parquet_sorting_column_leaf(
+    prune_metadata: bool, descending: bool, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # sorting columns are leaf indices: "x" is leaf 2 (field 1) after the two leaves
+    # of "s". pruned metadata must renumber x's sorting column when "x" is selected,
+    # and drop it (and y's, which only orders x's ties) when "x" is not
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", str(int(prune_metadata)))
+    s = [{"a": 1, "b": 3}, {"a": 2, "b": 1}, {"a": 3, "b": 2}]
+    x = [3, 2, 1] if descending else [1, 2, 3]
+    tbl = pa.table({"s": s, "x": x, "y": [3, 1, 2]})
+    f = io.BytesIO()
+    sorting_columns = [pq.SortingColumn(2, descending), pq.SortingColumn(3)]
+    pq.write_table(tbl, f, sorting_columns=sorting_columns)
+    f.seek(0)
+    lf = pl.scan_parquet(f)
+    flag = "SORTED_DESC" if descending else "SORTED_ASC"
+
+    assert lf.select("x").collect()["x"].flags[flag]
+    assert lf.select("s", "x").collect()["x"].flags[flag]
+
+    # dropping a row on "y" decodes "x" prefiltered
+    assert lf.filter(pl.col("y") > 1).select("x").collect()["x"].flags[flag]
+    assert not lf.select("s", "y").collect()["y"].flags["SORTED_ASC"]
