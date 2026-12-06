@@ -1134,3 +1134,13 @@ def test_strict_hconcat_zero_column_input_keeps_height_check() -> None:
         lf.collect()
     with pytest.raises(pl.exceptions.ShapeError):
         lf.select("x").collect()
+
+
+def test_hconcat_zero_column_input_keeps_padding_height() -> None:
+    lf = pl.concat(
+        [pl.LazyFrame({"x": [1], "y": [2]}), pl.DataFrame(height=3).lazy()],
+        how="horizontal_extend",
+    )
+    assert lf.collect().shape == (3, 2)
+    assert lf.select("x").collect().shape == (3, 1)
+    assert lf.select(pl.len()).collect().item() == 3
