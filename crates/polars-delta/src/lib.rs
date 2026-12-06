@@ -1,6 +1,8 @@
 //! Delta Lake deletion-vector decoding.
 
 pub mod codec;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 
 /// Run an FFI entry point, turning a panic into an `FfiError` instead of unwinding across the ABI.
 #[cfg(feature = "ffi")]
