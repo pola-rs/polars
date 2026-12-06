@@ -2232,7 +2232,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
 
             "delta-deletion-vector" => {
                 let callback: Py<PyAny> = ob.extract()?;
-                DeletionFilesList::Delta(DeltaDeletionVectorProvider::new(PythonObject(callback)))
+                DeletionFilesList::DeltaPythonCallback(DeltaDeletionVectorProvider::new(
+                    PythonObject(callback),
+                ))
             },
 
             v => {
