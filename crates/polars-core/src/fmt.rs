@@ -1187,8 +1187,12 @@ impl Display for AnyValue<'_> {
             AnyValue::StringOwned(v) => write!(f, "{}", format_args!("\"{v}\"")),
             AnyValue::Binary(d) => format_blob(f, d),
             AnyValue::BinaryOwned(d) => format_blob(f, d),
+            // (dates beyond chrono's range have no calendar form, so show the raw days)
             #[cfg(feature = "dtype-date")]
-            AnyValue::Date(v) => write!(f, "{}", date32_to_date(*v)),
+            AnyValue::Date(v) => match date32_to_date_opt(*v) {
+                Some(date) => write!(f, "{date}"),
+                None => write!(f, "{v}d"),
+            },
             #[cfg(feature = "dtype-datetime")]
             AnyValue::Datetime(v, tu, tz) => fmt_datetime(f, *v, *tu, *tz),
             #[cfg(feature = "dtype-datetime")]
