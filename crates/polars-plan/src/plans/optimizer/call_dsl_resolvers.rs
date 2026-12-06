@@ -44,6 +44,7 @@ pub(super) fn call_dsl_resolvers(
     #[expect(clippy::disallowed_types)]
     let mut branch_counts =
         polars_utils::aliases::PlHashMap::<(usize, ResolveDslArgs), usize>::default();
+    let mut deshared_cache_count: usize = 0;
 
     #[cfg(feature = "python")]
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
@@ -100,6 +101,9 @@ pub(super) fn call_dsl_resolvers(
                         ))
                         .or_default();
                     args.branch = *branch_count;
+                    if *branch_count > 0 {
+                        deshared_cache_count += 1;
+                    }
                     *branch_count += 1;
 
                     let resolved_dsl_guard = resolved_dsl.lock().unwrap();
@@ -170,6 +174,10 @@ pub(super) fn call_dsl_resolvers(
     }
 
     let verbose = verbose();
+
+    if verbose && deshared_cache_count > 0 {
+        eprintln!("call_dsl_resolvers: split shared memory caches (n = {deshared_cache_count})")
+    }
 
     if !resolve_tasks.is_empty() {
         if verbose {
