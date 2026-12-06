@@ -597,3 +597,21 @@ def test_lazyframe_resolver_row_index_then_projection(engine: Any) -> None:
     ]
     for q in queries:
         assert_frame_equal(q(lf).collect(engine=engine), q(df.lazy()).collect())
+
+
+def test_lazyframe_resolver_branches_sharing_a_cache_keep_their_own_answers() -> None:
+    # A resolver that is not CSE-equal to itself, referenced twice, answers once per
+    # branch: a second collection must give each branch the answer it had.
+    calls = 0
+
+    class Counting(InMemoryLazyFrameResolver):
+        def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:  # type: ignore[override]
+            nonlocal calls
+            calls += 1
+            return pl.LazyFrame({"a": [calls]})
+
+    lf = Counting(pl.LazyFrame({"a": [0]}), cse_eq=lambda _a, _b: False).lazy()
+    q = pl.concat([lf.select("a"), lf.select("a")])
+    first = q.collect()["a"].to_list()
+    assert sorted(first) == [1, 2]
+    assert q.collect()["a"].to_list() == first
