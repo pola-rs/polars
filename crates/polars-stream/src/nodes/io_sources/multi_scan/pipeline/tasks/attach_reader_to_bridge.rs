@@ -8,8 +8,9 @@ use polars_error::PolarsResult;
 
 use crate::nodes::io_sources::multi_scan::components::bridge::BridgeRecvPort;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
-    StartedReader, StartedReaderState, UnorderedFiles,
+    StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::OrderedPostPool;
 
 pub struct AttachReaderToBridge {
     /// Its capacity bounds concurrent readers when they carry no slot.
@@ -18,6 +19,7 @@ pub struct AttachReaderToBridge {
     pub reader_starter_handle: AbortOnDropHandle<PolarsResult<()>>,
     pub bridge_recv_port_tx: connector::Sender<BridgeRecvPort>,
     pub unordered_files: Option<UnorderedFiles>,
+    pub num_pipelines: usize,
     pub verbose: bool,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
 }
@@ -29,6 +31,7 @@ impl AttachReaderToBridge {
             reader_starter_handle,
             mut bridge_recv_port_tx,
             unordered_files,
+            num_pipelines,
             verbose,
             task_metrics,
         } = self;
@@ -45,46 +48,120 @@ impl AttachReaderToBridge {
             .await;
         }
 
-        let mut n_readers_received: usize = 0;
+        let mut pool: Option<OrderedPostPool> = None;
+        let result = run_ordered(
+            &mut started_reader_rx,
+            &mut bridge_recv_port_tx,
+            &mut pool,
+            num_pipelines,
+            verbose,
+            task_metrics,
+        )
+        .await;
 
-        while let Some(StartedReader {
+        // Unblock the starter's send.
+        drop(started_reader_rx);
+        match (result, pool) {
+            (Err(err), Some(pool)) => return Err(pool.first_error(err).await),
+            (result, pool) => {
+                drop(pool);
+                result?;
+            },
+        }
+        reader_starter_handle.await
+    }
+}
+
+async fn run_ordered(
+    started_reader_rx: &mut tokio::sync::mpsc::Receiver<StartedReader>,
+    bridge_recv_port_tx: &mut connector::Sender<BridgeRecvPort>,
+    pool: &mut Option<OrderedPostPool>,
+    num_pipelines: usize,
+    verbose: bool,
+    task_metrics: Option<Arc<TaskMetricAggregator>>,
+) -> PolarsResult<()> {
+    let mut n_readers_received: usize = 0;
+
+    loop {
+        let started_reader = match pool {
+            Some(pool) => pool.wait(started_reader_rx.recv()).await?,
+            None => Some(started_reader_rx.recv().await),
+        };
+        let Some(started_reader) = started_reader else {
+            return Ok(());
+        };
+        let Some(StartedReader {
             handle,
             wait_token,
             slot,
             read_bytes,
-        }) = started_reader_rx.recv().await
-        {
-            n_readers_received = n_readers_received.saturating_add(1);
-
-            if verbose {
-                eprintln!(
-                    "[AttachReaderToBridge]: received reader (n_readers_received: {n_readers_received})"
-                );
+        }) = started_reader
+        else {
+            if let Some(pool) = pool.take() {
+                pool.finish().await?;
             }
+            return Ok(());
+        };
 
-            let StartedReaderState {
-                bridge_recv_port,
-                post_apply_pipeline_handle,
-                reader_handle,
-            } = handle.await?;
+        n_readers_received = n_readers_received.saturating_add(1);
 
-            if bridge_recv_port_tx.send(bridge_recv_port).await.is_err() {
-                break;
-            }
-
-            drop(wait_token);
-            join_reader(reader_handle, post_apply_pipeline_handle).await?;
-            // the next reader may start only now (`ordered_reader_slots`)
-            drop(slot);
-            if verbose && read_bytes.is_some() {
-                eprintln!("[AttachReaderToBridge]: releasing read bytes");
-            }
-            drop(read_bytes);
+        if verbose {
+            eprintln!(
+                "[AttachReaderToBridge]: received reader (n_readers_received: {n_readers_received})"
+            );
         }
 
-        // Unblock the starter's send before waiting for it.
-        drop(started_reader_rx);
-        reader_starter_handle.await
+        let state = match pool {
+            Some(pool) => pool.wait(handle).await?.transpose()?,
+            None => Some(handle.await?),
+        };
+        let Some(StartedReaderState {
+            output,
+            reader_handle,
+        }) = state
+        else {
+            return Ok(());
+        };
+
+        // Once a file needs the pool, later files use it too so they can't overtake it.
+        if pool.is_none() && matches!(output, StartedReaderOutput::Pool(_)) {
+            let (new_pool, port) =
+                OrderedPostPool::new(num_pipelines, verbose, task_metrics.clone());
+            if bridge_recv_port_tx.send(port).await.is_err() {
+                return Ok(());
+            }
+            *pool = Some(new_pool);
+        }
+
+        match pool {
+            Some(pool) => {
+                drop(wait_token);
+                if !pool.run_file(output, reader_handle).await? {
+                    return Ok(());
+                }
+            },
+            None => {
+                let StartedReaderOutput::Bridge {
+                    bridge_recv_port,
+                    post_apply_pipeline_handle,
+                } = output
+                else {
+                    unreachable!()
+                };
+                if bridge_recv_port_tx.send(bridge_recv_port).await.is_err() {
+                    return Ok(());
+                }
+                drop(wait_token);
+                join_reader(reader_handle, post_apply_pipeline_handle).await?;
+            },
+        }
+
+        // A waiting reader can take this slot once the current reader has finished.
+        drop(slot);
+        if verbose && read_bytes.is_some() {
+            eprintln!("[AttachReaderToBridge]: releasing read bytes");
+        }
+        drop(read_bytes);
     }
 }
 
@@ -156,10 +233,16 @@ async fn run_unordered(
                 // Forwarding runs in its own task, so readers don't share one poller.
                 let forward_handle = executor::spawn(TaskPriority::High, task_metrics, async move {
                     let StartedReaderState {
-                        mut bridge_recv_port,
-                        post_apply_pipeline_handle,
+                        output:
+                            StartedReaderOutput::Bridge {
+                                mut bridge_recv_port,
+                                post_apply_pipeline_handle,
+                            },
                         reader_handle,
-                    } = handle.await?;
+                    } = handle.await?
+                    else {
+                        unreachable!("unordered files have a post stage per file")
+                    };
 
                     while let Ok(morsel) = bridge_recv_port.recv().await {
                         if tx.send(morsel).await.is_err() {
