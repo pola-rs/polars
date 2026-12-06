@@ -1,17 +1,34 @@
 use chrono::NaiveTime;
 use polars_compute::decimal::DecimalFmtBuffer;
-use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date;
 use pyo3::BoundObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyNone};
 
 use super::datetime::{
-    datetime_to_py_object, elapsed_offset_to_timedelta, nanos_since_midnight_to_naivetime,
+    datetime_to_py_object, days_to_naive_date, elapsed_offset_to_timedelta,
+    nanos_since_midnight_to_naivetime,
 };
 use super::struct_dict;
 use crate::interned;
 use crate::prelude::*;
 use crate::py_modules::pl_utils;
+
+/// A list item whose conversion to Python can fail.
+struct TryIntoPy<T>(PyResult<T>);
+
+impl<'py, T> IntoPyObject<'py> for TryIntoPy<T>
+where
+    T: IntoPyObject<'py>,
+    T::Error: Into<PyErr>,
+{
+    type Target = T::Target;
+    type Output = T::Output;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        self.0?.into_pyobject(py).map_err(Into::into)
+    }
+}
 
 impl<'py> IntoPyObject<'py> for &Wrap<&StringChunked> {
     type Target = PyList;
@@ -70,7 +87,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DurationChunked> {
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(|v| elapsed_offset_to_timedelta(v, time_unit)));
+            .map(|opt_v| opt_v.map(|v| TryIntoPy(elapsed_offset_to_timedelta(v, time_unit))));
         PyList::new(py, iter)
     }
 }
@@ -83,17 +100,10 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DatetimeChunked> {
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let time_zone = self.0.time_zone().as_ref();
         let time_unit = self.0.time_unit();
-        let objects = self
-            .0
-            .physical()
-            .iter()
-            .map(|opt_v| {
-                opt_v
-                    .map(|v| datetime_to_py_object(py, v, time_unit, time_zone))
-                    .transpose()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        PyList::new(py, objects)
+        let iter = self.0.physical().iter().map(|opt_v| {
+            opt_v.map(|v| TryIntoPy(datetime_to_py_object(py, v, time_unit, time_zone)))
+        });
+        PyList::new(py, iter)
     }
 }
 
@@ -126,7 +136,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DateChunked> {
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(date32_to_date));
+            .map(|opt_v| opt_v.map(|v| TryIntoPy(days_to_naive_date(v))));
         PyList::new(py, iter)
     }
 }
