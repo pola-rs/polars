@@ -4,7 +4,11 @@ import pytest
 
 import polars as pl
 from polars.exceptions import ComputeError
-from polars.io.delta._deletion_vectors import _decode_z85, _native_deletion_vectors
+from polars.io.delta._deletion_vectors import (
+    _data_file_candidates,
+    _decode_z85,
+    _native_deletion_vectors,
+)
 
 
 def actions(dv: dict[str, object] | None) -> pl.DataFrame:
@@ -199,12 +203,19 @@ def test_native_descriptor_uses_raw_cloud_key(
     )
 
 
-def test_native_signed_http_descriptor_is_rejected() -> None:
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://host/table/dv%20x.bin?sig=a%26b%3Dc&x=1",
+        "https://host/table/dv.bin?",
+    ],
+)
+def test_native_signed_http_descriptor_is_rejected(location: str) -> None:
     root = "https://host/table/"
     add_actions = actions(
         {
             "storageType": "p",
-            "pathOrInlineDv": "https://host/table/dv%20x.bin?sig=a%26b%3Dc&x=1",
+            "pathOrInlineDv": location,
             "offset": 1,
             "sizeInBytes": 44,
             "cardinality": 6,
@@ -213,6 +224,22 @@ def test_native_signed_http_descriptor_is_rejected() -> None:
     with pytest.raises(ComputeError, match="signed URLs") as e:
         _native_deletion_vectors(add_actions, [root + "a%20b.parquet"], root)
     assert "sig=" not in str(e.value)
+
+
+def test_native_encoded_question_mark_is_not_a_query() -> None:
+    root = "https://host/table/"
+    add_actions = actions(
+        {
+            "storageType": "p",
+            "pathOrInlineDv": "https://host/table/dv%3Fx.bin",
+            "offset": 1,
+            "sizeInBytes": 44,
+            "cardinality": 6,
+        }
+    )
+    result = _native_deletion_vectors(add_actions, [root + "a%20b.parquet"], root)
+    assert result is not None
+    assert list(result[1]) == [0]
 
 
 def test_native_descriptor_fields_and_widths() -> None:
@@ -283,3 +310,24 @@ def test_native_descriptors_pair_by_position() -> None:
         _native_deletion_vectors(actions(dv), ["/table/other.parquet"], "/table/")
     with pytest.raises(ComputeError, match="file_uris"):
         _native_deletion_vectors(actions(dv), [], "/table/")
+
+
+def test_native_pairing_requires_a_path_boundary() -> None:
+    dv: dict[str, object] = {
+        "storageType": "p",
+        "pathOrInlineDv": "/table/dv.bin",
+        "offset": 1,
+        "sizeInBytes": 44,
+        "cardinality": 6,
+    }
+    add_actions = actions(dv).with_columns(pl.lit("a.parquet").alias("path"))
+    with pytest.raises(ComputeError, match="cannot match"):
+        _native_deletion_vectors(add_actions, ["/table/xa.parquet"], "/table/")
+    assert _native_deletion_vectors(add_actions, ["/table/a.parquet"], "/table/")
+
+
+def test_data_file_candidates_reescape_cloud_paths() -> None:
+    # delta-rs re-escapes the space but keeps the `%25` of the log's `%253A`.
+    assert "ts=2024-01-01%2000%3A00/a.parquet" in _data_file_candidates(
+        "ts=2024-01-01%2000%253A00/a.parquet"
+    )

@@ -28,6 +28,28 @@ def _decode_z85(value: str) -> bytes:
     return bytes(out)
 
 
+def _normalize_path(path: str) -> str:
+    path = path.removeprefix("file://").replace("lakefs://", "s3://", 1)
+    if len(path) > 2 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
+        path = path[1:]
+    return path
+
+
+def _data_file_candidates(path: str) -> tuple[str, ...]:
+    """The forms of an add action's `path` that `file_uris()` may show for it."""
+    from urllib.parse import quote, unquote
+
+    from polars.io.delta._dataset import _URL_PATH_SAFE
+
+    return (
+        path,
+        unquote(path),
+        unquote(_normalize_path(path)),
+        # delta-rs re-escapes what its URL join escapes (space), keeps the rest (`%25`).
+        quote(unquote(path), safe=_URL_PATH_SAFE),
+    )
+
+
 def _native_deletion_vectors(
     add_actions: pl.DataFrame, paths: list[str], table_root: str
 ) -> DeletionFiles | None:
@@ -66,12 +88,6 @@ def _native_deletion_vectors(
         # `_table_root` keeps the escapes of a local `table_uri`, file_uris() decodes.
         table_root = unquote(table_root)
 
-    def normalize_path(path: str) -> str:
-        path = path.removeprefix("file://").replace("lakefs://", "s3://", 1)
-        if len(path) > 2 and path[0] == "/" and path[2] == ":" and path[1].isalpha():
-            path = path[1:]
-        return path
-
     storage_root = unquote(table_root) if "://" in table_root else table_root
 
     # `file_uris()` lists the add actions in order: pair them by position.
@@ -92,13 +108,10 @@ def _native_deletion_vectors(
         if not is_dv:
             continue
         # file_uris() unescapes local paths and keeps the log's escapes for cloud ones.
+        # A candidate is the whole URI or its trailing path segments, not `xa.parquet`.
         if not any(
-            uri.endswith(candidate)
-            for candidate in (
-                path,
-                unquote(path),
-                unquote(normalize_path(path)),
-            )
+            uri == candidate or uri.endswith("/" + candidate)
+            for candidate in _data_file_candidates(path)
         ):
             msg = f"cannot match Delta deletion vector data file: {path}"
             raise ComputeError(msg)
@@ -144,16 +157,18 @@ def _native_deletion_vectors(
                 + f"deletion_vector_{UUID(bytes=_decode_z85(encoded))}.bin"
             )
         else:
-            if not urlsplit(location).scheme and not location.startswith("/"):
+            parts = urlsplit(location)
+            if not parts.scheme and not location.startswith("/"):
                 msg = "Delta deletion vector p path must be absolute"
                 raise ComputeError(msg)
-            parts = urlsplit(location)
-            if parts.scheme in ("http", "https") and parts.query:
+            # The only gate on signed URLs, on the raw path: any `?`, even an empty
+            # query. A `%3F` is part of the path.
+            if parts.scheme in ("http", "https") and "?" in location:
                 msg = (
                     "Delta deletion vector URLs with a query string "
                     "(signed URLs) are not supported"
                 )
                 raise ComputeError(msg)
-            value = unquote(normalize_path(location))
+            value = unquote(_normalize_path(location))
         out[index] = (value, offset or 0, size, cardinality)
     return "delta-deletion-vector-native", out
