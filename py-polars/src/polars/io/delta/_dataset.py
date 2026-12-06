@@ -451,6 +451,9 @@ class DeltaDataset:
 
         return scan_parquet(
             paths,
+            # Table paths are not patterns: expanding `[`, `*` or `?` would shift the
+            # source indices the deletion files and statistics are keyed by.
+            glob=False,
             hive_schema=hive_schema if len(partition_columns) > 0 else None,
             hive_partitioning=len(partition_columns) > 0,
             cast_options=ScanCastOptions._default_iceberg(),
