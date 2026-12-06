@@ -942,6 +942,24 @@ def test_projection_pushdown_horizontal_extend_select_len() -> None:
     )
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_hconcat_zero_column_input_keeps_padding_height(
+    engine: Literal["in-memory", "streaming"],
+) -> None:
+    lf = pl.concat(
+        [pl.LazyFrame({"x": [1], "y": [2]}), pl.DataFrame(height=3).lazy()],
+        how="horizontal_extend",
+    )
+    assert lf.collect(engine=engine).shape == (3, 2)
+    assert_frame_equal(
+        lf.select("x").collect(engine=engine), pl.DataFrame({"x": [1, None, None]})
+    )
+    assert_frame_equal(
+        lf.head(2).select("x").collect(engine=engine), pl.DataFrame({"x": [1, None]})
+    )
+    assert lf.select(pl.len()).collect(engine=engine).item() == 3
+
+
 def test_projection_pushdown_non_projected_sort_column() -> None:
     lf = pl.LazyFrame({"a": [0, 1, 2], "b": [1, 2, 3]})
     q = lf.sort("a", descending=True).unique("b", maintain_order=True).drop("a")
