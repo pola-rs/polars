@@ -3255,6 +3255,7 @@ name = "polars-delta"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "polars-io-ext-ffi",
 ]
 
 [[package]]
