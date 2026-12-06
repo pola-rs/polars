@@ -2242,13 +2242,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                         u32,
                         u64,
                     ) = value.extract()?;
-                    if size_in_bytes as usize
-                        > polars::prelude::deletion::DELTA_DV_MAX_SERIALIZED_BYTES
-                    {
-                        return Err(PyValueError::new_err(
-                            "deletion vector exceeds 512 MiB serialized size resource limit",
-                        ));
-                    }
                     let location = if let Ok(bytes) = location.cast::<pyo3::types::PyBytes>() {
                         let bytes = bytes.as_bytes();
                         if bytes.len() != size_in_bytes as usize {
