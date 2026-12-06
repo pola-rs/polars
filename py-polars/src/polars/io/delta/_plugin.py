@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 from typing import Any
 
 from polars.exceptions import ComputeError
+
+_NOT_INSTALLED = "it is not installed"
+_UNSUPPORTED_BUILD = "this Polars build cannot use a deletion vector decoder plugin"
+_warned = False
 
 
 class IncompatiblePluginError(ComputeError):
@@ -38,13 +43,13 @@ def dv_decoder_load_error() -> str | None:
     import polars._plr as plr
 
     if not dv_decoder_supported_build():
-        return "this Polars build cannot use a deletion vector decoder plugin"
+        return _UNSUPPORTED_BUILD
     try:
         if not plr._delta_plugin_decoder_registered():
             plr._delta_plugin_register_decoder(_plugin_capsule(plr._IO_PLUGIN_IDS))
     except ModuleNotFoundError as e:
         if e.name == "polars_delta":
-            return "it is not installed"
+            return _NOT_INSTALLED
         return f"failed to load: {e}"
     except IncompatiblePluginError:
         return "the installed version is incompatible with this version of Polars, upgrade it"
@@ -57,7 +62,19 @@ def dv_decoder_available() -> bool:
     """
     Whether the `polars-delta` plugin's deletion-vector decoder is registered.
 
-    Registers it if the plugin is installed and compatible. Any failure to load or
-    register the plugin means unavailable.
+    Registers it if the plugin is installed and compatible. A plugin that is not
+    installed means unavailable silently; one that is installed but cannot be used
+    warns once per process, with the reason.
     """
-    return dv_decoder_load_error() is None
+    global _warned
+    reason = dv_decoder_load_error()
+    if reason is None:
+        return True
+    if reason not in (_NOT_INSTALLED, _UNSUPPORTED_BUILD) and not _warned:
+        _warned = True
+        msg = (
+            "not reading Delta deletion vectors with the `polars-delta` package, "
+            f"which cannot be used: {reason}"
+        )
+        warnings.warn(msg, UserWarning, stacklevel=2)
+    return False
