@@ -562,15 +562,88 @@ fn is_float64_arithmetic(
 }
 
 /// The dtype of the expression at `node`, `None` if it cannot be determined.
-#[expect(
-    dead_code,
-    reason = "used by the exactness checks of the predicate translation"
-)]
 fn expr_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<DataType> {
     expr_arena
         .get(node)
         .to_dtype(&ToFieldContext::new(expr_arena, schema))
         .ok()
+}
+
+/// Whether `node` is a literal that is neither NaN nor null.
+fn is_non_nan_literal(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Literal(LiteralValue::Series(_)) => false,
+        AExpr::Literal(lv) => match lv.to_any_value() {
+            Some(AnyValue::Float32(v)) => !v.is_nan(),
+            Some(AnyValue::Float64(v)) => !v.is_nan(),
+            // A null bound makes the comparison null in Polars for NaN, and false in
+            // PyArrow once `&`ed with the other half of a range.
+            Some(AnyValue::Null) | None => false,
+            Some(_) => true,
+        },
+        _ => false,
+    }
+}
+
+/// Whether PyArrow compares `left` with `right` like Polars. Not when:
+/// * either is a float, unless the other side is a non-NaN literal and the
+///   comparison is `X < c`, `X <= c`, `X == c` or `X != c` (or its mirror
+///   image). Polars orders NaN above all values and equal to itself; PyArrow's
+///   comparisons never match it, so only `>` and `>=` differ in result.
+///   `op` is `None` for the bounds of `is_between`, whose other half is always
+///   `<`/`<=`, which gives false for NaN in both engines;
+/// * both are datetimes of different zones, which Polars rejects;
+/// * either is nested (list, array, struct): PyArrow has no comparison kernel for it;
+/// * either is an Enum or Categorical and the comparison is an ordering: Polars orders by
+///   the category order, PyArrow by the strings. Equality is the same in both.
+fn comparison_is_exact(
+    left: Node,
+    right: Node,
+    op: Option<Operator>,
+    expr_arena: &Arena<AExpr>,
+    schema: &Schema,
+) -> bool {
+    match (
+        expr_dtype(left, expr_arena, schema),
+        expr_dtype(right, expr_arena, schema),
+    ) {
+        (Some(l), Some(r)) => {
+            if l.is_nested() || r.is_nested() {
+                return false;
+            }
+            let ordered = !matches!(op, Some(Operator::Eq | Operator::NotEq));
+            if ordered && (l.is_enum() || l.is_categorical() || r.is_enum() || r.is_categorical()) {
+                return false;
+            }
+            // PyArrow has no Float16 comparison kernels.
+            if matches!(l, DataType::Float16) || matches!(r, DataType::Float16) {
+                return false;
+            }
+            if l.is_float() || r.is_float() {
+                // Whether the non-literal operand `X` is on the left.
+                let x_left = if is_non_nan_literal(right, expr_arena) {
+                    true
+                } else if is_non_nan_literal(left, expr_arena) {
+                    false
+                } else {
+                    return false;
+                };
+                return match op {
+                    None => x_left,
+                    Some(Operator::Eq | Operator::NotEq) => true,
+                    Some(Operator::Lt | Operator::LtEq) => x_left,
+                    Some(Operator::Gt | Operator::GtEq) => !x_left,
+                    Some(_) => false,
+                };
+            }
+            #[cfg(feature = "dtype-datetime")]
+            if let (DataType::Datetime(_, l_tz), DataType::Datetime(_, r_tz)) = (&l, &r) {
+                return l_tz == r_tz;
+            }
+            true
+        },
+        _ => false,
+    }
 }
 
 /// `None` if `op` is arithmetic that PyArrow may evaluate differently than
@@ -837,6 +910,11 @@ fn aexpr_to_pyarrow_impl<'py>(
                 return None;
             }
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
+            if op.is_comparison()
+                && !comparison_is_exact(*left, *right, Some(*op), expr_arena, schema)
+            {
+                return None;
+            }
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
@@ -926,8 +1004,15 @@ fn aexpr_to_pyarrow_impl<'py>(
                 ClosedInterval::Both | ClosedInterval::Right => "__le__",
             };
 
-            let lower = convert(input.get(1)?.node())?;
-            let upper = convert(input.get(2)?.node())?;
+            let (lower, upper) = (input.get(1)?.node(), input.get(2)?.node());
+            let col_node = input.first()?.node();
+            if !(comparison_is_exact(col_node, lower, None, expr_arena, schema)
+                && comparison_is_exact(col_node, upper, None, expr_arena, schema))
+            {
+                return None;
+            }
+            let lower = convert(lower)?;
+            let upper = convert(upper)?;
 
             let lower_cmp = col.call_method1(left_method, (lower,)).ok()?;
             let upper_cmp = col.call_method1(right_method, (upper,)).ok()?;
