@@ -26,6 +26,10 @@ use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, 
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
+/// The versioned resolved plans kept per resolver cache (one per distinct set of arguments).
+/// Unversioned ones are never evicted: the resolver returned them once and is not called again.
+const MAX_CACHED_RESOLVES: usize = 64;
+
 pub(super) fn call_dsl_resolvers(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -36,10 +40,10 @@ pub(super) fn call_dsl_resolvers(
     let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
         FuturesUnordered::new();
     // We can have same args pointing to same cache. This means the same resolver was referenced
-    // multiple times in the plan, but were not CSE'd, so we must split the caches.
+    // multiple times in the plan, but were not CSE'd, so each gets its own entries (`branch`).
     #[expect(clippy::disallowed_types)]
-    let mut deshare_caches = polars_utils::aliases::PlHashSet::default();
-    let mut deshared_cache_count: usize = 0;
+    let mut branch_counts =
+        polars_utils::aliases::PlHashMap::<(usize, ResolveDslArgs), usize>::default();
 
     #[cfg(feature = "python")]
     let py_lazyframe_resolve_threadpool: LazyCell<Arc<PyThreadPool>> =
@@ -71,7 +75,7 @@ pub(super) fn call_dsl_resolvers(
 
                     let filter_drop_columns_idx = *filter_drop_columns_idx;
 
-                    let args = ResolveDslArgs {
+                    let mut args = ResolveDslArgs {
                         projection: projection.clone(),
                         slice: *slice,
                         filters: filters
@@ -86,7 +90,17 @@ pub(super) fn call_dsl_resolvers(
                             .cloned()
                             .collect(),
                         filter_drop_columns_idx,
+                        branch: 0,
                     };
+
+                    let branch_count = branch_counts
+                        .entry((
+                            Arc::as_ptr(resolved_dsl) as *const () as usize,
+                            args.clone(),
+                        ))
+                        .or_default();
+                    args.branch = *branch_count;
+                    *branch_count += 1;
 
                     let resolved_dsl_guard = resolved_dsl.lock().unwrap();
                     let prev_resolved_dsl = resolved_dsl_guard.get(&args);
@@ -102,27 +116,20 @@ pub(super) fn call_dsl_resolvers(
                                 key,
                                 args,
                                 Ok(prev_resolved_dsl.clone()),
+                                None,
                             ))))
                         }
 
                         return Ok(());
                     }
 
-                    let mut existing_resolved_version_key: Option<PlSmallStr> =
+                    let existing_resolved_version_key: Option<PlSmallStr> =
                         prev_resolved_dsl.and_then(|x| x.version_key.clone());
 
+                    // Kept for the completion below: the cache may evict it meanwhile.
+                    let prior_resolved_dsl = prev_resolved_dsl.cloned();
+
                     drop(resolved_dsl_guard);
-
-                    if !deshare_caches
-                        .insert((Arc::as_ptr(resolved_dsl) as *const _ as usize, args.clone()))
-                    {
-                        deshared_cache_count += 1;
-                        existing_resolved_version_key = None;
-                        *resolved_dsl = Default::default();
-
-                        deshare_caches
-                            .insert((Arc::as_ptr(resolved_dsl) as *const _ as usize, args.clone()));
-                    }
 
                     let resolver = Arc::clone(resolver);
 
@@ -137,8 +144,9 @@ pub(super) fn call_dsl_resolvers(
                     )?;
 
                     let resolve_fut = AbortOnDropHandle(ASYNC.spawn(resolve_fut));
-                    let resolve_fut =
-                        Box::pin(async move { (key, args, resolve_fut.await.unwrap()) });
+                    let resolve_fut = Box::pin(async move {
+                        (key, args, resolve_fut.await.unwrap(), prior_resolved_dsl)
+                    });
 
                     resolve_tasks.push(resolve_fut);
 
@@ -163,10 +171,6 @@ pub(super) fn call_dsl_resolvers(
 
     let verbose = verbose();
 
-    if verbose && deshared_cache_count > 0 {
-        eprintln!("call_dsl_resolvers: split shared memory caches (n = {deshared_cache_count})")
-    }
-
     if !resolve_tasks.is_empty() {
         if verbose {
             let n = resolve_tasks.len();
@@ -176,7 +180,8 @@ pub(super) fn call_dsl_resolvers(
         let out = ASYNC.block_in_place_on(async {
             let mut optimize_scratch = ScratchVec::default();
 
-            while let Some((node, args, resolved)) = resolve_tasks.next().await {
+            while let Some((node, args, resolved, prior_resolved_dsl)) = resolve_tasks.next().await
+            {
                 let resolved = resolved?;
 
                 let IR::Resolver {
@@ -204,15 +209,32 @@ pub(super) fn call_dsl_resolvers(
                     applied_filters,
                     slice_offset_applied,
                 } = (if resolved.dsl.is_some() {
-                    resolved_dsl
-                        .lock()
-                        .unwrap()
-                        .insert(args.clone(), resolved.clone());
+                    let mut cache = resolved_dsl.lock().unwrap();
+                    // Re-insert to make it the newest, then drop the oldest versioned ones: a
+                    // scan reused for many filter values must not retain all their plans.
+                    cache.shift_remove(&args);
+                    let inserted_versioned = resolved.version_key.is_some();
+                    cache.insert(args.clone(), resolved.clone());
+                    // Eviction keeps at most `MAX_CACHED_RESOLVES` versioned entries, so only
+                    // inserting a versioned one can exceed it, by one: count only then (an
+                    // unversioned resolver inserts without scanning the cache).
+                    if inserted_versioned && cache.len() > MAX_CACHED_RESOLVES {
+                        let n_versioned =
+                            cache.values().filter(|x| x.version_key.is_some()).count();
+                        if n_versioned > MAX_CACHED_RESOLVES {
+                            let idx = cache
+                                .values()
+                                .position(|x| x.version_key.is_some())
+                                .unwrap();
+                            cache.shift_remove_index(idx);
+                        }
+                    }
+                    drop(cache);
                     resolved
                 } else {
                     let version_key = resolved.version_key.as_ref();
                     let guard = resolved_dsl.lock().unwrap();
-                    let existing_resolved_dsl = guard.get(&args);
+                    let existing_resolved_dsl = prior_resolved_dsl.as_ref().or(guard.get(&args));
                     let existing_resolved_version_keys: PlIndexSet<PlSmallStr> = {
                         guard
                             .values()
