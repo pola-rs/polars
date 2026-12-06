@@ -26,6 +26,10 @@ use crate::plans::{AExpr, ExecutionHooks, IR, OptFlags, node_to_expr, optimize, 
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
 use crate::utils::aexpr_to_leaf_names_iter;
 
+/// The versioned resolved plans kept per resolver cache (one per distinct set of arguments).
+/// Unversioned ones are never evicted: the resolver returned them once and is not called again.
+const MAX_CACHED_RESOLVES: usize = 64;
+
 pub(super) fn call_dsl_resolvers(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -112,6 +116,7 @@ pub(super) fn call_dsl_resolvers(
                                 key,
                                 args,
                                 Ok(prev_resolved_dsl.clone()),
+                                None,
                             ))))
                         }
 
@@ -120,6 +125,9 @@ pub(super) fn call_dsl_resolvers(
 
                     let existing_resolved_version_key: Option<PlSmallStr> =
                         prev_resolved_dsl.and_then(|x| x.version_key.clone());
+
+                    // Kept for the completion below: the cache may evict it meanwhile.
+                    let prior_resolved_dsl = prev_resolved_dsl.cloned();
 
                     drop(resolved_dsl_guard);
 
@@ -136,8 +144,9 @@ pub(super) fn call_dsl_resolvers(
                     )?;
 
                     let resolve_fut = AbortOnDropHandle(ASYNC.spawn(resolve_fut));
-                    let resolve_fut =
-                        Box::pin(async move { (key, args, resolve_fut.await.unwrap()) });
+                    let resolve_fut = Box::pin(async move {
+                        (key, args, resolve_fut.await.unwrap(), prior_resolved_dsl)
+                    });
 
                     resolve_tasks.push(resolve_fut);
 
@@ -171,7 +180,8 @@ pub(super) fn call_dsl_resolvers(
         let out = ASYNC.block_in_place_on(async {
             let mut optimize_scratch = ScratchVec::default();
 
-            while let Some((node, args, resolved)) = resolve_tasks.next().await {
+            while let Some((node, args, resolved, prior_resolved_dsl)) = resolve_tasks.next().await
+            {
                 let resolved = resolved?;
 
                 let IR::Resolver {
@@ -199,15 +209,32 @@ pub(super) fn call_dsl_resolvers(
                     applied_filters,
                     slice_offset_applied,
                 } = (if resolved.dsl.is_some() {
-                    resolved_dsl
-                        .lock()
-                        .unwrap()
-                        .insert(args.clone(), resolved.clone());
+                    let mut cache = resolved_dsl.lock().unwrap();
+                    // Re-insert to make it the newest, then drop the oldest versioned ones: a
+                    // scan reused for many filter values must not retain all their plans.
+                    cache.shift_remove(&args);
+                    let inserted_versioned = resolved.version_key.is_some();
+                    cache.insert(args.clone(), resolved.clone());
+                    // Eviction keeps at most `MAX_CACHED_RESOLVES` versioned entries, so only
+                    // inserting a versioned one can exceed it, by one: count only then (an
+                    // unversioned resolver inserts without scanning the cache).
+                    if inserted_versioned && cache.len() > MAX_CACHED_RESOLVES {
+                        let n_versioned =
+                            cache.values().filter(|x| x.version_key.is_some()).count();
+                        if n_versioned > MAX_CACHED_RESOLVES {
+                            let idx = cache
+                                .values()
+                                .position(|x| x.version_key.is_some())
+                                .unwrap();
+                            cache.shift_remove_index(idx);
+                        }
+                    }
+                    drop(cache);
                     resolved
                 } else {
                     let version_key = resolved.version_key.as_ref();
                     let guard = resolved_dsl.lock().unwrap();
-                    let existing_resolved_dsl = guard.get(&args);
+                    let existing_resolved_dsl = prior_resolved_dsl.as_ref().or(guard.get(&args));
                     let existing_resolved_version_keys: PlIndexSet<PlSmallStr> = {
                         guard
                             .values()
