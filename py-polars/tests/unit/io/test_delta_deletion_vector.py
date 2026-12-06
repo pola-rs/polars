@@ -1076,6 +1076,21 @@ def test_scan_delta_dv_requires_deltalake_version(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("dirname", ["sp ace", "pct%zz"])
+def test_scan_delta_dv_native_decoder_end_to_end(tmp_path: Path, dirname: str) -> None:
+    pytest.importorskip("polars_delta")
+    path = tmp_path / dirname / "delta_table"
+    df = pl.DataFrame({"a": range(5)})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+
+    lf = pl.scan_delta(path)
+    out = lf.collect()
+    # Without the decoder this would pass on the callback route.
+    assert "delta-deletion-vector: 1 sources" in lf.explain()
+    assert_frame_equal(out, df.filter(~pl.col.a.is_in([1, 3])))
+
+
+@pytest.mark.write_disk
 def test_scan_delta_dv_native_descriptors_with_decoder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

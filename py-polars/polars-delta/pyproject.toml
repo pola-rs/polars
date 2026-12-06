@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.15.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "polars-delta"
+description = "Native Delta Lake deletion-vector decoder plugin for Polars"
+readme = "README.pypi.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+# From `package.version` in the wrapper crate `Cargo.toml`.
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://www.pola.rs/"
+Polars = "https://pypi.org/project/polars/"
+Repository = "https://github.com/pola-rs/polars"
+
+[tool.maturin]
+module-name = "polars_delta"
+# Keep the license at the sdist root for Python package metadata.
+include = [{ path = "LICENSE", format = "sdist" }]

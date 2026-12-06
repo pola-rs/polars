@@ -3,6 +3,8 @@
 pub mod codec;
 #[cfg(feature = "ffi")]
 pub mod ffi;
+#[cfg(feature = "python")]
+pub mod python;
 
 /// Run an FFI entry point, turning a panic into an `FfiError` instead of unwinding across the ABI.
 #[cfg(feature = "ffi")]
