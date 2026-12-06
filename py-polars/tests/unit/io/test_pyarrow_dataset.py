@@ -1049,3 +1049,13 @@ def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
     for pred in [f <= nan, f == nan, f.is_between(0.0, nan), f < pl.col("f")]:
         _pyarrow_scan_matches_eager(df, pred)
         assert not _pyarrow_pushed(df, pred, capfd), pred
+
+
+def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:
+    df = pl.DataFrame({"i": [1, 2, 3, 4, 5]})
+    for predicate in [
+        (pl.col("i") & 1) == 1,
+        (pl.col("i") | 1) == 3,
+        (~pl.col("i")) == -2,
+    ]:
+        _pyarrow_scan_matches_eager(df, predicate)
