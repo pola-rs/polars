@@ -1661,6 +1661,66 @@ def test_scan_delta_predicate_pushdown_struct_is_not_null(
 
 
 @pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import polars.io.delta._dataset
+
+    # A file without statistics for a column gets the guarantee `column >= null`
+    # from deltalake, so PyArrow would skip it for any filter on that column.
+    # The first file has statistics for `a` only, the second for `a` and `b`.
+    path = tmp_path / "partial"
+    write_deltalake(
+        path,
+        pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    DeltaTable(path).alter.set_table_properties(
+        {"delta.dataSkippingNumIndexedCols": "2"}
+    )
+    write_deltalake(path, pa.table({"a": [4], "b": [40]}), mode="append")
+
+    # A column added later has no statistics in the earlier file.
+    merged = tmp_path / "merged"
+    pl.DataFrame({"a": [0, 1, 2]}).write_delta(merged)
+    pl.DataFrame({"a": [3, 4], "new": [1, 2]}).write_delta(
+        merged, mode="append", delta_write_options={"schema_mode": "merge"}
+    )
+
+    skips = []
+    original = polars.io.delta._dataset._pyarrow_predicate_skips_files
+
+    def spy(table: DeltaTable, predicate: str) -> bool:
+        skips.append(original(table, predicate))
+        return skips[-1]
+
+    plmonkeypatch.setattr(
+        polars.io.delta._dataset, "_pyarrow_predicate_skips_files", spy
+    )
+
+    for table, predicate in [
+        (path, pl.col("b") > 15),
+        (path, pl.col("b") == 20),
+        (path, (pl.col("b") == 20) & (pl.col("a") > 0)),
+        (merged, pl.col("new").is_null()),
+        (merged, pl.col("new") > 1),
+    ]:
+        df = pl.read_delta(table)
+        out = pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(out, df.filter(predicate), check_row_order=False)
+    assert skips == [True] * 5
+
+    # Every file has statistics for `a`: the PyArrow predicate is kept.
+    skips.clear()
+    predicate = pl.col("a") > 1
+    out = pl.scan_delta(path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(
+        out, pl.read_delta(path).filter(predicate), check_row_order=False
+    )
+    assert skips == [False]
+
+
+@pytest.mark.write_disk
 def test_scan_delta_resolves_heavy_footers(
     tmp_path: Path,
     plmonkeypatch: PlMonkeyPatch,
