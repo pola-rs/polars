@@ -170,6 +170,9 @@ impl DeletionFilesProvider {
                     shared_position_deletes: Default::default(),
                 })
             }),
+            Some(DeletionFilesList::Delta(_)) => {
+                polars_bail!(ComputeError: "reading native Delta deletion vectors is not supported yet")
+            },
             #[cfg(feature = "python")]
             Some(DeletionFilesList::DeltaPythonCallback(provider)) => {
                 let ScanSources::Paths(selected_paths) = selected_sources else {

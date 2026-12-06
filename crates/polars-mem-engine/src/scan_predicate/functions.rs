@@ -775,6 +775,16 @@ where
                 }))
             })
         },
+        DeletionFilesList::Delta(deletions) => {
+            let out: PlIndexMap<_, _> = selected_path_indices
+                .clone()
+                .enumerate()
+                .filter_map(|(out_idx, source_idx)| {
+                    deletions.get(&source_idx).map(|v| (out_idx, v.clone()))
+                })
+                .collect();
+            (!out.is_empty()).then(|| DeletionFilesList::Delta(Arc::new(out)))
+        },
         // No-op - Delta takes scan paths at the execution stage.
         #[cfg(feature = "python")]
         DeletionFilesList::DeltaPythonCallback(provider) => {
