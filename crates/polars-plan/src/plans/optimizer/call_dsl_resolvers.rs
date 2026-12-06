@@ -365,6 +365,16 @@ pub(super) fn call_dsl_resolvers(
                             (resolver_schema: {resolver_schema:?})"
                         )
                     }
+
+                    // Parents have cached the schema of the resolver, which a plan that
+                    // orders the columns differently must not change.
+                    if !ir_node_schema.iter_names().eq(resolver_schema.iter_names()) {
+                        let columns = ir_node_schema.try_project(resolver_schema.iter_names())?;
+                        ir_node = ir_arena.add(IR::SimpleProjection {
+                            input: ir_node,
+                            columns: Arc::new(columns),
+                        });
+                    }
                 }
 
                 ir_node = optimize(
