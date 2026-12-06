@@ -334,6 +334,22 @@ fn timestamp_col() -> ParquetResult<()> {
 }
 
 #[test]
+fn int96_first_representable_nanosecond_day() {
+    // The day starting 106752 days before the epoch: its start is below `i64::MIN` ns,
+    // which is `MIN_AT` ns into it, so a timestamp from there on is in range.
+    const DAY: u32 = 2_440_588 - 106_752;
+    const MIN_AT: i64 = 763_145_224_192;
+    let at = |nanos: i64, day: u32| [nanos as u32, (nanos >> 32) as u32, day];
+    assert_eq!(int96_to_i64_ns(at(MIN_AT, DAY)), Some(i64::MIN));
+    assert_eq!(int96_to_i64_ns(at(MIN_AT - 1, DAY)), None);
+    assert_eq!(
+        int96_to_i64_ns(at(86_399_999_999_999, DAY)),
+        Some(i64::MIN + 86_399_999_999_999 - MIN_AT)
+    );
+    assert_eq!(int96_to_i64_ns(at(86_399_999_999_999, DAY - 1)), None);
+}
+
+#[test]
 fn test_metadata() -> ParquetResult<()> {
     let mut testdata = get_path();
     testdata.push("alltypes_plain.parquet");
