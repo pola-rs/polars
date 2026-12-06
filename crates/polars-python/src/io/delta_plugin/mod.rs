@@ -4,9 +4,13 @@
 //! which registers the decoder with the scan engine. The engine does all I/O itself; only
 //! decoding crosses the plugin boundary. Dispatch is by exact capsule name.
 use std::ffi::CStr;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
-use polars::prelude::deletion::{DeltaDeletionVectorDecoder, set_delta_deletion_vector_decoder};
+use polars::prelude::deletion::{
+    DeltaDeletionVectorDecoder, set_delta_deletion_vector_decoder,
+    set_delta_deletion_vector_decoder_loader,
+};
 use polars_arrow::bitmap::Bitmap;
 use polars_buffer::SharedStorage;
 use polars_error::{PolarsError, PolarsResult, polars_bail, polars_err};
@@ -24,7 +28,21 @@ pub const SUPPORTED_IDS: &[&CStr] = &[delta_v1::ID];
 /// Python distribution name of the plugin, for error messages.
 const PLUGIN_NAME: &str = "polars_delta";
 
-fn dispatch(capsule: &Bound<'_, PyCapsule>) -> PolarsResult<&'static delta_v1::Plugin> {
+/// The plugin's contract struct, valid while its capsule lives.
+struct PluginRef {
+    plugin: NonNull<delta_v1::Plugin>,
+    /// Keeps the struct valid, per the contract: Polars holds the capsule while it uses the
+    /// pointer.
+    _capsule: Py<PyCapsule>,
+}
+
+// SAFETY: The struct is immutable, only read through `&`, and lives as long as `_capsule`, a
+// `Py` that may be sent and shared across threads. The functions it points to are stateless and
+// callable from any thread (see `polars_io_ext_ffi::delta_v1`).
+unsafe impl Send for PluginRef {}
+unsafe impl Sync for PluginRef {}
+
+fn dispatch(capsule: &Bound<'_, PyCapsule>) -> PolarsResult<PluginRef> {
     // SAFETY: Plugin capsule names are static; the name is only used during this call.
     let name = capsule
         .name()
@@ -36,9 +54,10 @@ fn dispatch(capsule: &Bound<'_, PyCapsule>) -> PolarsResult<&'static delta_v1::P
             let ptr = capsule
                 .pointer_checked(Some(id))
                 .map_err(|e| polars_err!(ComputeError: "invalid {PLUGIN_NAME} capsule: {e}"))?;
-            // SAFETY: A capsule with this name points to a static `delta_v1::Plugin`, and plugin
-            // extension modules are never unloaded.
-            Ok(unsafe { &*(ptr.as_ptr() as *const delta_v1::Plugin) })
+            Ok(PluginRef {
+                plugin: ptr.cast(),
+                _capsule: capsule.clone().unbind(),
+            })
         },
         _ => polars_bail!(
             ComputeError:
@@ -50,7 +69,15 @@ fn dispatch(capsule: &Bound<'_, PyCapsule>) -> PolarsResult<&'static delta_v1::P
 }
 
 /// Serves deletion-vector decoding from the plugin's vtable.
-struct PluginDecoder(&'static delta_v1::Plugin);
+struct PluginDecoder(PluginRef);
+
+impl PluginDecoder {
+    fn plugin(&self) -> &delta_v1::Plugin {
+        // SAFETY: A capsule named `delta_v1::ID` points to a `delta_v1::Plugin` that stays valid
+        // while the capsule lives, which `PluginRef` keeps alive.
+        unsafe { self.0.plugin.as_ref() }
+    }
+}
 
 fn keep_mask_to_bitmap(mask: delta_v1::KeepMask) -> PolarsResult<Bitmap> {
     let len = usize::try_from(mask.len)
@@ -75,9 +102,16 @@ impl DeltaDeletionVectorDecoder for PluginDecoder {
         size: u32,
         cardinality: u64,
         max_rows: usize,
+        max_bytes: usize,
     ) -> PolarsResult<Bitmap> {
         let mask = unsafe {
-            (self.0.decode_inline)(FfiSlice::new(data), size, cardinality, max_rows as u64)
+            (self.plugin().decode_inline)(
+                FfiSlice::new(data),
+                size,
+                cardinality,
+                max_rows as u64,
+                max_bytes as u64,
+            )
         }
         .into_result()
         .map_err(decode_err)?;
@@ -87,29 +121,23 @@ impl DeltaDeletionVectorDecoder for PluginDecoder {
     fn decode_frame(
         &self,
         frame: &[u8],
-        offset: u64,
         expected_size: u32,
         cardinality: u64,
         max_rows: usize,
+        max_bytes: usize,
     ) -> PolarsResult<Bitmap> {
         let mask = unsafe {
-            (self.0.decode_frame)(
+            (self.plugin().decode_frame)(
                 FfiSlice::new(frame),
-                offset,
                 expected_size,
                 cardinality,
                 max_rows as u64,
+                max_bytes as u64,
             )
         }
         .into_result()
         .map_err(decode_err)?;
         keep_mask_to_bitmap(mask)
-    }
-
-    fn check_file_version(&self, header: &[u8]) -> PolarsResult<()> {
-        unsafe { (self.0.check_file_version)(FfiSlice::new(header)) }
-            .into_result()
-            .map_err(decode_err)
     }
 }
 
@@ -126,4 +154,25 @@ pub fn _delta_plugin_register_decoder(capsule: &Bound<'_, PyAny>) -> PyResult<()
 #[pyfunction]
 pub fn _delta_plugin_decoder_registered() -> bool {
     polars::prelude::deletion::delta_deletion_vector_decoder().is_some()
+}
+
+/// Let the scan engine load the decoder on demand: a plan deserialized in another process
+/// reads deletion vectors without a scan having registered the plugin first.
+pub fn install_decoder_loader() {
+    set_delta_deletion_vector_decoder_loader(|| {
+        let reason = Python::attach(|py| {
+            py.import("polars.io.delta._plugin")?
+                .call_method0("dv_decoder_load_error")?
+                .extract::<Option<String>>()
+        })
+        .map_err(|e| polars_err!(ComputeError: "cannot load the {PLUGIN_NAME} decoder: {e}"))?;
+        match reason {
+            None => Ok(()),
+            Some(reason) => polars_bail!(
+                ComputeError:
+                "reading Delta deletion vectors natively requires the `polars-delta` package, \
+                which cannot be used: {reason}"
+            ),
+        }
+    });
 }

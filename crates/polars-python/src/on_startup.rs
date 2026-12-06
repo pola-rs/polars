@@ -345,6 +345,9 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
             }
         });
 
+        #[cfg(all(feature = "cloud", feature = "parquet"))]
+        crate::io::delta_plugin::install_decoder_loader();
+
         // Register SERIES UDF.
         python_dsl::CALL_PYTHON_COLUMNS_UDF
             .set(python_function_caller_series)
