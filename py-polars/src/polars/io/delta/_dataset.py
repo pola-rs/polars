@@ -89,6 +89,29 @@ def _source_sizes(
     return out
 
 
+def _pyarrow_predicate_skips_files(table: DeltaTable, predicate: str) -> bool:
+    """
+    Whether PyArrow may skip files that hold rows the predicate selects.
+
+    deltalake turns a missing statistic into the guarantee `column >= null`, so PyArrow
+    skips such a file for any filter it can simplify on that column, and null tests.
+    """
+    if ").is_null()" in predicate:
+        return True
+
+    add_actions = pl.DataFrame(table.get_add_actions())
+    if "null_count" not in add_actions:
+        return True
+
+    return any(
+        f"field('{name}'" in predicate and column.null_count() > 0
+        for name, column in add_actions["null_count"]
+        .struct.unnest()
+        .to_dict(as_series=True)
+        .items()
+    )
+
+
 @dataclass(kw_only=True)
 class DeltaDataset:
     """Dataset interface for Delta."""
@@ -159,6 +182,12 @@ class DeltaDataset:
             from polars.lazyframe.frame import LazyFrame
 
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+
+            if pyarrow_predicate is not None and _pyarrow_predicate_skips_files(
+                table, pyarrow_predicate
+            ):
+                # Polars still applies the whole predicate to what is read.
+                pyarrow_predicate = None
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
