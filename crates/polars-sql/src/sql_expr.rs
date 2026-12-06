@@ -2137,7 +2137,7 @@ impl SQLExprVisitor<'_> {
             },
             // general case
             (SQLUnaryOperator::Plus, _) => lit(0) + expr,
-            (SQLUnaryOperator::Minus, _) => lit(0) - expr,
+            (SQLUnaryOperator::Minus, _) => -expr,
             (SQLUnaryOperator::Not, _) => match &expr {
                 Expr::Column(name)
                     if self
