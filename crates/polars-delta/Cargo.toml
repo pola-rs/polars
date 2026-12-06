@@ -1,0 +1,21 @@
+[package]
+name = "polars-delta"
+# Released independently of Polars.
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+repository = { workspace = true }
+description = "Delta Lake deletion-vector decoding for Polars."
+
+[lib]
+name = "polars_delta"
+crate-type = ["rlib"]
+
+[dependencies]
+crc32fast = "1"
+
+[lints]
+workspace = true
