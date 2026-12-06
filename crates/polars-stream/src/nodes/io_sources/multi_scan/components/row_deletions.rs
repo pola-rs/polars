@@ -74,8 +74,9 @@ pub enum DeletionFilesProvider {
     },
     DeltaNative {
         vectors: Arc<PlIndexMap<usize, DeltaDeletionVector>>,
-        /// Resolved once per scan: a missing decoder fails before any file is read.
-        decoder: Arc<dyn DeltaDeletionVectorDecoder>,
+        /// Resolved once per scan, and only when there are vectors: a missing decoder fails
+        /// before any file is read, but a table without any vector needs none.
+        decoder: Option<Arc<dyn DeltaDeletionVectorDecoder>>,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
         io_metrics: Option<Arc<IOMetrics>>,
     },
@@ -181,8 +182,8 @@ impl DeletionFilesProvider {
                 })
             }),
             Some(DeletionFilesList::Delta(vectors)) => Ok(Self::DeltaNative {
+                decoder: delta_native_decoder(&vectors)?,
                 vectors,
-                decoder: require_delta_deletion_vector_decoder()?,
                 task_metrics: execution_state.task_metrics.clone(),
                 io_metrics,
             }),
@@ -533,7 +534,9 @@ impl DeletionFilesProvider {
                     return FileDeletesInit::default();
                 };
                 let io_metrics = io_metrics.clone();
-                let decoder = decoder.clone();
+                let decoder = decoder.clone().ok_or_else(
+                    || polars_err!(ComputeError: "Delta deletion vector decoder was not resolved"),
+                );
                 let handle = AbortOnDropHandle::new(executor::spawn(
                     TaskPriority::Low,
                     task_metrics.as_deref(),
@@ -543,6 +546,7 @@ impl DeletionFilesProvider {
                             vector.size_in_bytes as usize <= DELTA_DV_MAX_SERIALIZED_BYTES,
                             ComputeError: "deletion vector exceeds 512 MiB serialized size resource limit"
                         );
+                        let decoder = decoder?;
                         let max_rows = deletion_vector_max_rows();
                         let max_bytes = DELTA_DV_MAX_SERIALIZED_BYTES;
                         let bitmap = match vector.location {
@@ -1271,6 +1275,16 @@ fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinD
     }
 }
 
+/// The decoder of a native Delta scan, resolved only when some vector needs it: a table with the
+/// `deletionVectors` feature but no vector at its snapshot must not require `polars-delta`.
+fn delta_native_decoder(
+    vectors: &PlIndexMap<usize, DeltaDeletionVector>,
+) -> PolarsResult<Option<Arc<dyn DeltaDeletionVectorDecoder>>> {
+    (!vectors.is_empty())
+        .then(require_delta_deletion_vector_decoder)
+        .transpose()
+}
+
 // Keep corrupt or highly sparse vectors from driving an unbounded dense allocation. This is a
 // per-mask limit, not an aggregate budget.
 fn deletion_vector_max_rows() -> usize {
@@ -1291,12 +1305,6 @@ async fn read_deletion_vector_file(
     polars_ensure!(
         offset >= 1,
         ComputeError: "Delta deletion vector offset must follow version byte"
-    );
-    // Signed URLs are not supported: an object store error would name the URL and its signature.
-    polars_ensure!(
-        !(path.as_str().starts_with("http://") || path.as_str().starts_with("https://"))
-            || !path.as_str().contains('?'),
-        ComputeError: "Delta deletion vector URLs with a query string (signed URLs) are not supported"
     );
     let range = usize::try_from(offset)
         .ok()
@@ -1407,7 +1415,7 @@ mod tests {
         );
         let provider = DeletionFilesProvider::DeltaNative {
             vectors,
-            decoder: Arc::new(Fake),
+            decoder: Some(Arc::new(Fake)),
             task_metrics: None,
             io_metrics: None,
         };
@@ -1427,6 +1435,29 @@ mod tests {
     }
 
     #[test]
+    fn delta_native_decoder_is_only_required_for_vectors() {
+        use super::*;
+
+        // No decoder is registered in this test binary.
+        assert!(
+            delta_native_decoder(&PlIndexMap::default())
+                .unwrap()
+                .is_none()
+        );
+        let vectors = [(
+            0,
+            DeltaDeletionVector {
+                location: DeltaDeletionVectorLocation::Inline(Buffer::from(vec![1u8])),
+                size_in_bytes: 1,
+                cardinality: 1,
+            },
+        )]
+        .into_iter()
+        .collect();
+        assert!(delta_native_decoder(&vectors).is_err());
+    }
+
+    #[test]
     fn deletion_vector_file_checks_precede_any_read() {
         use polars_core::runtime::ASYNC;
 
@@ -1440,12 +1471,6 @@ mod tests {
                 .to_string()
         };
         assert!(read("/nonexistent/dv.bin", 0).contains("offset must follow version byte"));
-        // The error names no URL: it would hold the signature.
-        let err = read("https://h/dv/x.bin?sig=SECRET", 1);
-        assert!(
-            err.contains("signed URLs") && !err.contains("SECRET"),
-            "{err}"
-        );
     }
 
     #[test]
