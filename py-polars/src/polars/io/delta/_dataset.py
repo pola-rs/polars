@@ -320,6 +320,19 @@ class DeltaDataset:
 
         deletion_files: DeletionFiles | None = None
         if has_deletion_vectors:
+            from polars.io.delta._deletion_vectors import _native_deletion_vectors
+            from polars.io.delta._plugin import dv_decoder_available
+
+            # Descriptors from delta-rs are decoded by the `polars-delta` plugin, which
+            # is registered here when it is installed.
+            if dv_decoder_available():
+                if add_actions is None:
+                    add_actions = pl.DataFrame(table.get_add_actions())
+                deletion_files = _native_deletion_vectors(
+                    add_actions, paths, _table_root(table.table_uri)
+                )
+
+        if has_deletion_vectors and deletion_files is None:
             import deltalake
 
             dv_min_version = (1, 4, 2)
@@ -351,8 +364,6 @@ class DeltaDataset:
                 "delta-deletion-vector",
                 _deletion_vector_callback,
             )
-        else:
-            deletion_files = None
 
         return scan_parquet(
             paths,
