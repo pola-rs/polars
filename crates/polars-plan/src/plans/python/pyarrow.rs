@@ -368,8 +368,16 @@ fn to_pa(
                     ClosedInterval::Both | ClosedInterval::Right => Operator::LtEq,
                 };
 
-                let lower = to_pa(input.get(1)?.node(), expr_arena, schema, list_limit)?;
-                let upper = to_pa(input.get(2)?.node(), expr_arena, schema, list_limit)?;
+                let (lower, upper) = (input.get(1)?.node(), input.get(2)?.node());
+                let col_node = input.first()?.node();
+                // Same rule as the `PyArrow` expression path (a NaN bound has no literal).
+                if !(comparison_is_exact(col_node, lower, None, expr_arena, schema)
+                    && comparison_is_exact(col_node, upper, None, expr_arena, schema))
+                {
+                    return None;
+                }
+                let lower = to_pa(lower, expr_arena, schema, list_limit)?;
+                let upper = to_pa(upper, expr_arena, schema, list_limit)?;
 
                 Some(format!(
                     "(({col} {left_cmp_op} {lower}) & ({col} {right_cmp_op} {upper}))"

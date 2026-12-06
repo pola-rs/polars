@@ -297,6 +297,10 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
             "((multiply_checked(a, 2) > 4) or is_nan(multiply_checked(a, 2)))",
         ),
         (
+            pl.col("a") + pl.col("b") > 25.0,
+            "((add_checked(a, b) > 25) or is_nan(add_checked(a, b)))",
+        ),
+        (
             pl.col("b") - pl.col("a") >= 18.0,
             "((subtract_checked(b, a) >= 18) or is_nan(subtract_checked(b, a)))",
         ),
@@ -1430,3 +1434,37 @@ def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
     for pred in [f.is_between(0.0, nan), f < pl.col("f")]:
         _pyarrow_scan_matches_eager(df, pred)
         assert not _pyarrow_pushed(df, pred, capfd), pred
+
+
+def test_pyarrow_predicate_string_float_comparisons_match_polars() -> None:
+    nan = float("nan")
+    inf = float("inf")
+    df = pl.DataFrame(
+        {"f": [nan, -0.0, 0.0, 1.0, None, inf, -inf]}, schema={"f": pl.Float64}
+    )
+    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
+    f = pl.col("f")
+
+    def string_filter(pred: pl.Expr) -> pl.DataFrame:
+        text = pred._pyexpr.to_pyarrow_predicate(df.schema, list_limit=None)
+        assert text is not None, pred
+        return pl.DataFrame(table.filter(eval(text, {"pa": pa})))
+
+    # `inf` has no Python literal, so only 0.0 and NaN are rendered.
+    for c in [0.0, nan]:
+        for pred in [
+            f > c,
+            f >= c,
+            f < c,
+            f <= c,
+            f == c,
+            f != c,
+            pl.lit(c) < f,
+            pl.lit(c) >= f,
+        ]:
+            assert_frame_equal(string_filter(pred), df.filter(pred))
+            assert_frame_equal(string_filter(~pred), df.filter(~pred))
+
+    # A NaN bound is not a Python literal.
+    pred = f.is_between(0.0, nan)
+    assert pred._pyexpr.to_pyarrow_predicate(df.schema, list_limit=None) is None
