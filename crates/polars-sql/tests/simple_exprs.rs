@@ -561,9 +561,43 @@ fn test_unary_minus_1() {
     context.register("df", df.clone().lazy());
     let sql = r#"SELECT * FROM df WHERE -value < 1"#;
     let df_sql = context.execute(sql).unwrap().collect().unwrap();
-    let neg_value = lit(0) - col("value");
+    let neg_value = -col("value");
     let df_pl = df.lazy().filter(neg_value.lt(lit(1))).collect().unwrap();
     assert!(df_sql.equals(&df_pl));
+}
+
+#[test]
+fn test_unary_minus_preserves_negative_zero() {
+    let df = df! {
+        "value" => [0.0f64],
+    }
+    .unwrap();
+
+    let mut context = SQLContext::new();
+    context.register("df", df.lazy());
+    let df_sql = context
+        .execute("SELECT -value AS negated, 1.0 / -value AS inverse FROM df")
+        .unwrap()
+        .collect()
+        .unwrap();
+
+    let negated = df_sql
+        .column("negated")
+        .unwrap()
+        .f64()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let inverse = df_sql
+        .column("inverse")
+        .unwrap()
+        .f64()
+        .unwrap()
+        .get(0)
+        .unwrap();
+
+    assert!(negated.is_sign_negative());
+    assert!(inverse.is_infinite() && inverse.is_sign_negative());
 }
 
 #[test]
