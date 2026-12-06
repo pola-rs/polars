@@ -1,10 +1,10 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use polars_arrow::bitmap::Bitmap;
 use polars_buffer::Buffer;
 use polars_core::prelude::{InitHashMaps, PlIndexMap, PlIndexSet};
 use polars_core::schema::iceberg::{IcebergColumnType, IcebergSchemaRef};
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -300,7 +300,8 @@ pub enum DeltaDeletionVectorLocation {
     File { path: PlRefPath, offset: u64 },
 }
 
-/// Per-vector resource limit on the serialized size of a Delta deletion vector (host policy).
+/// Per-vector resource limit on the serialized size of a Delta deletion vector (host policy),
+/// passed to the decoder as `max_bytes`.
 pub const DELTA_DV_MAX_SERIALIZED_BYTES: usize = 512 * 1024 * 1024;
 
 /// Decodes the Delta deletion-vector format into keep masks.
@@ -308,7 +309,9 @@ pub const DELTA_DV_MAX_SERIALIZED_BYTES: usize = 512 * 1024 * 1024;
 /// Polars does not implement the format itself: the `polars-delta` plugin does, and is registered
 /// with [`set_delta_deletion_vector_decoder`] when a scan is planned. The host does all I/O; only
 /// decoding crosses the boundary. Masks are Arrow keep masks (set bit = keep); rows after the
-/// last deleted row are kept and not part of the mask.
+/// last deleted row are kept and not part of the mask. The host checks what is not part of a
+/// vector's bytes (a file's version byte, a frame's offset) and sets the resource limits:
+/// `max_rows` bounds the mask and `max_bytes` the serialized vector.
 pub trait DeltaDeletionVectorDecoder: Send + Sync {
     /// Decode an inline vector (the portable bitmap, without frame).
     fn decode_inline(
@@ -317,20 +320,18 @@ pub trait DeltaDeletionVectorDecoder: Send + Sync {
         size: u32,
         cardinality: u64,
         max_rows: usize,
+        max_bytes: usize,
     ) -> PolarsResult<Bitmap>;
 
-    /// Decode a vector stored in a file at `offset`, including its size prefix and CRC.
+    /// Decode a vector stored in a file, including its size prefix and CRC.
     fn decode_frame(
         &self,
         frame: &[u8],
-        offset: u64,
         expected_size: u32,
         cardinality: u64,
         max_rows: usize,
+        max_bytes: usize,
     ) -> PolarsResult<Bitmap>;
-
-    /// Validate the first bytes of a deletion vector file.
-    fn check_file_version(&self, header: &[u8]) -> PolarsResult<()>;
 }
 
 static DELTA_DV_DECODER: RwLock<Option<Arc<dyn DeltaDeletionVectorDecoder>>> = RwLock::new(None);
@@ -344,17 +345,33 @@ pub fn delta_deletion_vector_decoder() -> Option<Arc<dyn DeltaDeletionVectorDeco
     DELTA_DV_DECODER.read().unwrap().clone()
 }
 
-/// The registered decoder, or an error naming the package that provides it. A plan resolved in
-/// another process must have its decoder registered before it reads deletion vectors.
+/// Loads the decoder on demand, installed by the host language binding.
+static DELTA_DV_DECODER_LOADER: OnceLock<fn() -> PolarsResult<()>> = OnceLock::new();
+
+/// Install the function [`require_delta_deletion_vector_decoder`] calls when no decoder is
+/// registered. It registers one or fails with the reason it could not.
+pub fn set_delta_deletion_vector_decoder_loader(loader: fn() -> PolarsResult<()>) {
+    DELTA_DV_DECODER_LOADER.set(loader).ok();
+}
+
+/// The registered decoder, loading it on demand, or an error naming the package that provides
+/// it. A plan deserialized in another process has no decoder registered yet.
 pub fn require_delta_deletion_vector_decoder() -> PolarsResult<Arc<dyn DeltaDeletionVectorDecoder>>
 {
-    delta_deletion_vector_decoder().ok_or_else(|| {
-        polars_err!(
-            ComputeError:
-            "reading Delta deletion vectors natively requires a decoder, which is registered by \
-            scanning with the `polars-delta` package (`pip install -U polars-delta`)"
-        )
-    })
+    if let Some(decoder) = delta_deletion_vector_decoder() {
+        return Ok(decoder);
+    }
+    if let Some(loader) = DELTA_DV_DECODER_LOADER.get() {
+        loader()?;
+        if let Some(decoder) = delta_deletion_vector_decoder() {
+            return Ok(decoder);
+        }
+    }
+    polars_bail!(
+        ComputeError:
+        "reading Delta deletion vectors natively requires a decoder, which is provided by the \
+        `polars-delta` package (`pip install -U polars-delta`)"
+    )
 }
 
 #[cfg(test)]
@@ -363,15 +380,25 @@ mod tests {
 
     struct Fake;
     impl DeltaDeletionVectorDecoder for Fake {
-        fn decode_inline(&self, _: &[u8], _: u32, _: u64, _: usize) -> PolarsResult<Bitmap> {
+        fn decode_inline(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: u64,
+            _: usize,
+            _: usize,
+        ) -> PolarsResult<Bitmap> {
             Ok(Bitmap::from_iter([true, false, true]))
         }
-        fn decode_frame(&self, _: &[u8], _: u64, _: u32, _: u64, _: usize) -> PolarsResult<Bitmap> {
+        fn decode_frame(
+            &self,
+            _: &[u8],
+            _: u32,
+            _: u64,
+            _: usize,
+            _: usize,
+        ) -> PolarsResult<Bitmap> {
             polars_bail!(ComputeError: "unused")
-        }
-        fn check_file_version(&self, header: &[u8]) -> PolarsResult<()> {
-            polars_ensure!(header == [1], ComputeError: "bad version");
-            Ok(())
         }
     }
 
@@ -380,10 +407,18 @@ mod tests {
         // One test: the registry is process-global.
         let err = require_delta_deletion_vector_decoder().err().unwrap();
         assert!(err.to_string().contains("polars-delta"));
+
+        // A loader that fails, then one that registers: the miss calls it, a hit does not.
+        fn failing() -> PolarsResult<()> {
+            polars_bail!(ComputeError: "loader reason")
+        }
+        set_delta_deletion_vector_decoder_loader(failing);
+        let err = require_delta_deletion_vector_decoder().err().unwrap();
+        assert!(err.to_string().contains("loader reason"));
+
         set_delta_deletion_vector_decoder(Arc::new(Fake));
         let decoder = require_delta_deletion_vector_decoder().unwrap();
-        let mask = decoder.decode_inline(&[], 0, 1, 3).unwrap();
+        let mask = decoder.decode_inline(&[], 0, 1, 3, 10).unwrap();
         assert_eq!(mask.unset_bits(), 1);
-        assert!(decoder.check_file_version(&[2]).is_err());
     }
 }
