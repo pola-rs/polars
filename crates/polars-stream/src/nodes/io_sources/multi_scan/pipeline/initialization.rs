@@ -554,6 +554,7 @@ async fn finish_initialize_multi_scan_pipeline(
                 num_pipelines,
                 disable_morsel_split,
                 maintain_order: config.maintain_order,
+                ordered_files: unordered_files.is_none(),
                 last_morsel_pipelines,
                 verbose,
                 task_metrics: execution_state.task_metrics.clone(),
@@ -563,14 +564,16 @@ async fn finish_initialize_multi_scan_pipeline(
         .run(),
     ));
 
+    // Keep the ordered pool fed when its workers are busy.
     let attach_to_bridge_handle = AbortOnDropHandle::new(executor::spawn(
-        TaskPriority::Low,
+        TaskPriority::High,
         execution_state.task_metrics(),
         AttachReaderToBridge {
             started_reader_rx,
             reader_starter_handle,
             bridge_recv_port_tx,
             unordered_files,
+            num_pipelines,
             verbose,
             task_metrics: execution_state.task_metrics.clone(),
         }

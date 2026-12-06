@@ -32,7 +32,7 @@ use crate::nodes::io_sources::multi_scan::components::projection::builder::Proje
 use crate::nodes::io_sources::multi_scan::components::reader_operation_pushdown::ReaderOperationPushdown;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
     ExtraOperations, ReadBytesLimit, StartReaderArgsConstant, StartReaderArgsPerFile,
-    StartedReader, StartedReaderState, UnorderedFiles,
+    StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
@@ -496,6 +496,7 @@ async fn start_reader_impl(
         num_pipelines,
         disable_morsel_split,
         maintain_order,
+        ordered_files,
         last_morsel_pipelines,
         verbose,
         task_metrics,
@@ -905,12 +906,12 @@ async fn start_reader_impl(
         );
     }
 
-    let (bridge_recv_port, post_apply_pipeline_handle) = match ops_applier {
+    let output = match ops_applier {
         ApplyExtraOps::Initialized { .. } => {
             let ops_applier = Arc::new(ops_applier);
             let first_morsel = first_morsel.unwrap();
 
-            let (rx, handle) = PostApplyExtraOps {
+            let stage = PostApplyExtraOps {
                 reader_output_port,
                 ops_applier,
                 first_morsel,
@@ -918,26 +919,42 @@ async fn start_reader_impl(
                 num_pipelines,
                 max_concurrent_scans,
                 task_metrics,
-            }
-            .run();
+            };
 
-            (BridgeRecvPort::Linearized { rx }, Some(handle))
+            if ordered_files {
+                StartedReaderOutput::Pool(stage)
+            } else {
+                let (rx, handle) = stage.run();
+                StartedReaderOutput::Bridge {
+                    bridge_recv_port: BridgeRecvPort::Linearized { rx },
+                    post_apply_pipeline_handle: Some(handle),
+                }
+            }
         },
 
-        ApplyExtraOps::Noop => (
-            BridgeRecvPort::Direct {
+        ApplyExtraOps::Columns(columns) => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
                 rx: reader_output_port,
                 first_morsel,
+                columns: Some(columns),
             },
-            None,
-        ),
+            post_apply_pipeline_handle: None,
+        },
+
+        ApplyExtraOps::Noop => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
+                rx: reader_output_port,
+                first_morsel,
+                columns: None,
+            },
+            post_apply_pipeline_handle: None,
+        },
 
         ApplyExtraOps::Uninitialized { .. } => unreachable!(),
     };
 
     let state = StartedReaderState {
-        bridge_recv_port,
-        post_apply_pipeline_handle,
+        output,
         reader_handle,
     };
 
