@@ -17,10 +17,9 @@ fn mask(result: Result<codec::KeepMask, DecodeError>) -> Result<KeepMask, FfiErr
 pub static PLUGIN: Plugin = Plugin {
     decode_inline,
     decode_frame,
-    check_file_version,
 };
 
-fn max_rows(v: u64) -> usize {
+fn to_usize(v: u64) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
@@ -28,14 +27,16 @@ pub(crate) unsafe extern "C" fn decode_inline(
     data: FfiSlice<'_, u8>,
     size: u32,
     cardinality: u64,
-    max_rows_: u64,
+    max_rows: u64,
+    max_bytes: u64,
 ) -> FfiResult<KeepMask> {
     crate::catch_panic("deletion vector decoding", || {
         mask(codec::decode_inline(
             data.as_slice(),
             size,
             cardinality,
-            max_rows(max_rows_),
+            to_usize(max_rows),
+            to_usize(max_bytes),
         ))
     })
     .into()
@@ -43,28 +44,19 @@ pub(crate) unsafe extern "C" fn decode_inline(
 
 pub(crate) unsafe extern "C" fn decode_frame(
     frame: FfiSlice<'_, u8>,
-    offset: u64,
     expected_size: u32,
     cardinality: u64,
-    max_rows_: u64,
+    max_rows: u64,
+    max_bytes: u64,
 ) -> FfiResult<KeepMask> {
     crate::catch_panic("deletion vector decoding", || {
-        codec::validate_frame_offset(offset)
-            .map_err(|e| FfiError::new(FfiErrorKind::OTHER, e.to_string()))?;
         mask(codec::decode_framed(
             frame.as_slice(),
             Some(expected_size),
             Some(cardinality),
-            max_rows(max_rows_),
+            to_usize(max_rows),
+            to_usize(max_bytes),
         ))
-    })
-    .into()
-}
-
-pub(crate) unsafe extern "C" fn check_file_version(header: FfiSlice<'_, u8>) -> FfiResult<()> {
-    crate::catch_panic("deletion vector decoding", || {
-        codec::validate_file_version(header.as_slice())
-            .map_err(|e| FfiError::new(FfiErrorKind::OTHER, e.to_string()))
     })
     .into()
 }
@@ -72,6 +64,8 @@ pub(crate) unsafe extern "C" fn check_file_version(header: FfiSlice<'_, u8>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
     fn bitmap() -> Vec<u8> {
         // Rows 3 and 5 of a single array container.
@@ -101,8 +95,8 @@ mod tests {
         let f = frame(&body);
         let size = body.len() as u32;
         for mask in [
-            unsafe { decode_inline(FfiSlice::new(&body), size, 2, 100) },
-            unsafe { decode_frame(FfiSlice::new(&f), 1, size, 2, 100) },
+            unsafe { decode_inline(FfiSlice::new(&body), size, 2, 100, MAX_BYTES) },
+            unsafe { decode_frame(FfiSlice::new(&f), size, 2, 100, MAX_BYTES) },
         ] {
             let mask = mask.into_result().unwrap();
             assert_eq!(mask.len, 6);
@@ -110,34 +104,31 @@ mod tests {
         }
         let mut bad = f.clone();
         bad[6] ^= 1;
-        let Err(err) = unsafe { decode_frame(FfiSlice::new(&bad), 1, size, 2, 100) }.into_result()
+        let Err(err) =
+            unsafe { decode_frame(FfiSlice::new(&bad), size, 2, 100, MAX_BYTES) }.into_result()
         else {
             panic!("CRC mismatch must fail")
         };
         assert!(err.message().contains("CRC"));
         // Wrong size prefix, short frame and max_rows.
         assert!(
-            unsafe { decode_frame(FfiSlice::new(&f), 1, size + 1, 2, 100) }
+            unsafe { decode_frame(FfiSlice::new(&f), size + 1, 2, 100, MAX_BYTES) }
                 .into_result()
                 .is_err()
         );
         assert!(
-            unsafe { decode_frame(FfiSlice::new(&f[..f.len() - 1]), 1, size, 2, 100) }
+            unsafe { decode_frame(FfiSlice::new(&f[..f.len() - 1]), size, 2, 100, MAX_BYTES) }
                 .into_result()
                 .is_err()
         );
         assert!(
-            unsafe { decode_frame(FfiSlice::new(&f), 1, size, 2, 5) }
+            unsafe { decode_frame(FfiSlice::new(&f), size, 2, 5, MAX_BYTES) }
                 .into_result()
                 .is_err()
         );
+        // The byte limit crosses the ABI.
         assert!(
-            unsafe { check_file_version(FfiSlice::new(&[1])) }
-                .into_result()
-                .is_ok()
-        );
-        assert!(
-            unsafe { check_file_version(FfiSlice::new(&[2])) }
+            unsafe { decode_frame(FfiSlice::new(&f), size, 2, 100, u64::from(size) - 1) }
                 .into_result()
                 .is_err()
         );
