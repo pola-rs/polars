@@ -1478,3 +1478,13 @@ def test_pyarrow_predicate_string_float_column_comparison_declined() -> None:
     # other is a non-NaN literal.
     for pred in [a > b, a >= b, b < a, a == b, a != b]:
         assert pred._pyexpr.to_pyarrow_predicate(schema, list_limit=None) is None
+
+
+def test_pyarrow_dataset_integer_bitwise_stays_in_polars() -> None:
+    df = pl.DataFrame({"i": [1, 2, 3, 4, 5]})
+    for predicate in [
+        (pl.col("i") & 1) == 1,
+        (pl.col("i") | 1) == 3,
+        (~pl.col("i")) == -2,
+    ]:
+        _pyarrow_scan_matches_eager(df, predicate)

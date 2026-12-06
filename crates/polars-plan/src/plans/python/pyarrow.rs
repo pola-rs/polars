@@ -734,6 +734,13 @@ fn comparison_is_exact(
     }
 }
 
+fn is_boolean_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    matches!(
+        expr_dtype(node, expr_arena, schema),
+        Some(DataType::Boolean)
+    )
+}
+
 /// `None` if `op` is arithmetic that PyArrow may evaluate differently than
 /// Polars, `Some(())` otherwise (including for non-arithmetic operators).
 /// Shared by both lowering paths so they cannot diverge on what is safe to
@@ -1022,6 +1029,13 @@ fn aexpr_to_pyarrow_impl<'py>(
             {
                 return None;
             }
+            // `&` and `|` are bitwise on integers, which PyArrow's Boolean kernels reject.
+            if matches!(op, Operator::And | Operator::Or)
+                && !(is_boolean_dtype(*left, expr_arena, schema)
+                    && is_boolean_dtype(*right, expr_arena, schema))
+            {
+                return None;
+            }
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
@@ -1137,6 +1151,12 @@ fn aexpr_to_pyarrow_impl<'py>(
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
+            }
+            // `Not` is also the bitwise complement of an integer.
+            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
+                && !is_boolean_dtype(input.node(), expr_arena, schema)
+            {
+                return None;
             }
             let input = convert(input.node())?;
 
