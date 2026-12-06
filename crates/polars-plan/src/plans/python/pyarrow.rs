@@ -32,6 +32,10 @@ pub(crate) fn needle_isin_haystack(
     list_limit: Option<usize>,
 ) -> Option<IsInHaystack> {
     let haystack = lv.get_datatype();
+    // PyArrow has no `is_in` kernel for half floats.
+    if matches!(needle, DataType::Float16) {
+        return None;
+    }
     // Otherwise pyarrow would compare by its own coercion rules.
     if !haystack.is_list() || !function.membership_compares_in_needle_dtype(needle, &haystack) {
         return None;
@@ -686,6 +690,11 @@ fn series_to_pyarrow_isin<'py>(
 
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
     for av in haystack.iter() {
+        // Polars' membership matches every NaN, PyArrow's only one of the same
+        // bit pattern, so a list with a NaN is declined.
+        if av.is_nan() {
+            return None;
+        }
         items.push(anyvalue_to_py(py, av)?);
     }
     needle

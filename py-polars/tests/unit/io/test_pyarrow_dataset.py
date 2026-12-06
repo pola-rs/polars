@@ -507,6 +507,34 @@ def test_pyarrow_dataset_is_in_predicate_pushdown_null_and_zero_30531() -> None:
     )
 
 
+def test_pyarrow_dataset_is_in_nan_list() -> None:
+    import struct
+
+    # PyArrow's `isin` matches only NaNs of the same bit pattern.
+    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    df = pl.DataFrame({"f": [stored_nan, -1.0, 0.0, 1.0, 2.0], "id": range(5)})
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    predicate = pl.col("f").is_in([float("nan"), 1.0])
+    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
+    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
+def test_pyarrow_dataset_is_in_float16() -> None:
+    # PyArrow has no `is_in` kernel for half floats.
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), -1.0, 0.0, 1.0, 2.0], dtype=pl.Float16)}
+    )
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    for values in ([1.0, 2.0], [float("nan"), 1.0]):
+        predicate = pl.col("f").is_in(values)
+        assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
+        assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
 def test_pyarrow_dataset_comm_subplan_elim(tmp_path: Path) -> None:
     df0 = pl.DataFrame({"a": [1, 2, 3]})
 
