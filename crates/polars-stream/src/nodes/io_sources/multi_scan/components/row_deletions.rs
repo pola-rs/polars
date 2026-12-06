@@ -20,7 +20,7 @@ use polars_io::utils::byte_source::{ByteSource, DynByteSourceBuilder};
 use polars_plan::dsl::deletion::DeltaDeletionVectorProvider;
 use polars_plan::dsl::deletion::{
     DELTA_DV_MAX_SERIALIZED_BYTES, DeletionFilesList, DeltaDeletionVector,
-    DeltaDeletionVectorLocation, require_delta_deletion_vector_decoder,
+    DeltaDeletionVectorDecoder, DeltaDeletionVectorLocation, require_delta_deletion_vector_decoder,
 };
 use polars_plan::dsl::{CastColumnsPolicy, ScanSource, ScanSources};
 #[cfg(feature = "parquet")]
@@ -74,6 +74,8 @@ pub enum DeletionFilesProvider {
     },
     DeltaNative {
         vectors: Arc<PlIndexMap<usize, DeltaDeletionVector>>,
+        /// Resolved once per scan: a missing decoder fails before any file is read.
+        decoder: Arc<dyn DeltaDeletionVectorDecoder>,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
         io_metrics: Option<Arc<IOMetrics>>,
     },
@@ -180,6 +182,7 @@ impl DeletionFilesProvider {
             }),
             Some(DeletionFilesList::Delta(vectors)) => Ok(Self::DeltaNative {
                 vectors,
+                decoder: require_delta_deletion_vector_decoder()?,
                 task_metrics: execution_state.task_metrics.clone(),
                 io_metrics,
             }),
@@ -522,6 +525,7 @@ impl DeletionFilesProvider {
 
             Self::DeltaNative {
                 vectors,
+                decoder,
                 task_metrics,
                 io_metrics,
             } => {
@@ -529,22 +533,28 @@ impl DeletionFilesProvider {
                     return FileDeletesInit::default();
                 };
                 let io_metrics = io_metrics.clone();
+                let decoder = decoder.clone();
                 let handle = AbortOnDropHandle::new(executor::spawn(
                     TaskPriority::Low,
                     task_metrics.as_deref(),
                     async move {
-                        // Errors if no decoder was registered when the scan was planned.
-                        let decoder = require_delta_deletion_vector_decoder()?;
+                        // The one host-side check of the untrusted size, for both locations.
+                        polars_ensure!(
+                            vector.size_in_bytes as usize <= DELTA_DV_MAX_SERIALIZED_BYTES,
+                            ComputeError: "deletion vector exceeds 512 MiB serialized size resource limit"
+                        );
                         let max_rows = deletion_vector_max_rows();
+                        let max_bytes = DELTA_DV_MAX_SERIALIZED_BYTES;
                         let bitmap = match vector.location {
                             DeltaDeletionVectorLocation::Inline(bytes) => decoder.decode_inline(
                                 &bytes,
                                 vector.size_in_bytes,
                                 vector.cardinality,
                                 max_rows,
+                                max_bytes,
                             )?,
                             DeltaDeletionVectorLocation::File { path, offset } => {
-                                let (header, frame) = read_deletion_vector_file(
+                                let frame = read_deletion_vector_file(
                                     path,
                                     offset,
                                     vector.size_in_bytes,
@@ -552,13 +562,12 @@ impl DeletionFilesProvider {
                                     io_metrics,
                                 )
                                 .await?;
-                                decoder.check_file_version(&header)?;
                                 decoder.decode_frame(
                                     &frame,
-                                    offset,
                                     vector.size_in_bytes,
                                     vector.cardinality,
                                     max_rows,
+                                    max_bytes,
                                 )?
                             },
                         };
@@ -1269,18 +1278,25 @@ fn deletion_vector_max_rows() -> usize {
         .min(u128::from(polars_core::prelude::IdxSize::MAX))) as usize
 }
 
-/// Read the version byte of a deletion vector file and the frame (`size + 8` bytes) at `offset`.
-/// A range past the end of the file is a `ComputeError`, whatever the store does with it.
+/// Read the frame (`size + 8` bytes) at `offset` of a deletion vector file, after checking its
+/// version byte; a frame follows that byte, so `offset` is at least 1. A range past the end of the
+/// file is a `ComputeError`, whatever the store does with it.
 async fn read_deletion_vector_file(
     path: PlRefPath,
     offset: u64,
     size: u32,
     cloud_options: Option<&CloudOptions>,
     io_metrics: Option<Arc<IOMetrics>>,
-) -> PolarsResult<(Buffer<u8>, Buffer<u8>)> {
+) -> PolarsResult<Buffer<u8>> {
     polars_ensure!(
-        size as usize <= DELTA_DV_MAX_SERIALIZED_BYTES,
-        ComputeError: "deletion vector exceeds 512 MiB serialized size resource limit"
+        offset >= 1,
+        ComputeError: "Delta deletion vector offset must follow version byte"
+    );
+    // Signed URLs are not supported: an object store error would name the URL and its signature.
+    polars_ensure!(
+        !(path.as_str().starts_with("http://") || path.as_str().starts_with("https://"))
+            || !path.as_str().contains('?'),
+        ComputeError: "Delta deletion vector URLs with a query string (signed URLs) are not supported"
     );
     let range = usize::try_from(offset)
         .ok()
@@ -1290,16 +1306,12 @@ async fn read_deletion_vector_file(
     let handle = polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle(
         polars_core::runtime::ASYNC.spawn(async move {
             let source = DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
-                .try_build_from_path(path.clone(), cloud_options.as_ref(), io_metrics)
-                .await
-                .map_err(|e| redact_url_query(&path, e))?;
+                .try_build_from_path(path, cloud_options.as_ref(), io_metrics)
+                .await?;
             let get = |r: std::ops::Range<usize>| {
-                let (source, path) = (&source, &path);
+                let source = &source;
                 async move {
-                    let bytes = source
-                        .get_range(r.clone())
-                        .await
-                        .map_err(|e| redact_url_query(path, e))?;
+                    let bytes = source.get_range(r.clone()).await?;
                     polars_ensure!(
                         bytes.len() == r.len(),
                         ComputeError:
@@ -1310,49 +1322,14 @@ async fn read_deletion_vector_file(
                 }
             };
             let header = get(0..1).await?;
-            Ok((header, get(range).await?))
+            polars_ensure!(
+                header.as_ref() == [1],
+                ComputeError: "unsupported Delta deletion vector file version"
+            );
+            get(range).await
         }),
     );
     handle.await.unwrap()
-}
-
-/// The object store names the URL in its errors: drop the query and fragment of a signed one.
-fn redact_url_query(path: &PlRefPath, err: polars_error::PolarsError) -> polars_error::PolarsError {
-    if !path.as_str().contains(['?', '#']) {
-        return err;
-    }
-    err.wrap_msg(|msg| redact_query_after_file_name(path.as_str(), msg))
-}
-
-/// Cut what follows the file name of `path` in `msg`, where a `?` or `#` (or its percent
-/// escape) starts the query or fragment, up to the next space, quote or bracket.
-fn redact_query_after_file_name(path: &str, msg: &str) -> String {
-    let base = &path[..path.find(['?', '#']).unwrap_or(path.len())];
-    let name = base
-        .rsplit('/')
-        .next()
-        .filter(|n| !n.is_empty())
-        .unwrap_or(base);
-    let mut out = String::with_capacity(msg.len());
-    let mut rest = msg;
-    while let Some(at) = rest.find(name) {
-        let after = at + name.len();
-        out.push_str(&rest[..after]);
-        rest = &rest[after..];
-        let marker = ["?", "#", "%3F", "%3f", "%23"]
-            .into_iter()
-            .find(|m| rest.starts_with(m));
-        if let Some(marker) = marker {
-            let end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\''))
-                .unwrap_or(rest.len());
-            out.push_str(marker);
-            out.push_str("<redacted>");
-            rest = &rest[end..];
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 #[cfg(test)]
@@ -1379,31 +1356,26 @@ mod tests {
         (mask.into_iter().collect(), slice)
     }
 
-    #[test]
-    fn redacts_signed_url_query() {
-        let path = "https://h/dv/x.bin?sig=SECRET&k=1";
-        let msg = format!("request to {path} failed (retry {path:?})");
-        let out = redact_query_after_file_name(path, &msg);
-        assert!(!out.contains("SECRET"));
-        assert!(out.contains("x.bin?<redacted>"));
-    }
-
-    /// A fake decoder (registered process-wide: keep this the only test of this crate that does)
-    /// whose inline bytes are the deleted row indices; rows after the last one are kept.
+    /// A fake decoder, injected into the provider, whose inline bytes are the deleted row
+    /// indices; rows after the last one are kept.
     #[test]
     fn native_deletion_vectors_delete_rows() {
         use polars_core::df;
         use polars_core::runtime::ASYNC;
-        use polars_plan::dsl::deletion::{
-            DeltaDeletionVectorDecoder, delta_deletion_vector_decoder,
-            set_delta_deletion_vector_decoder,
-        };
+        use polars_plan::dsl::deletion::DeltaDeletionVectorDecoder;
 
         use super::*;
 
         struct Fake;
         impl DeltaDeletionVectorDecoder for Fake {
-            fn decode_inline(&self, data: &[u8], _: u32, _: u64, _: usize) -> PolarsResult<Bitmap> {
+            fn decode_inline(
+                &self,
+                data: &[u8],
+                _: u32,
+                _: u64,
+                _: usize,
+                _: usize,
+            ) -> PolarsResult<Bitmap> {
                 let len = data.iter().max().map_or(0, |m| *m as usize + 1);
                 Ok(Bitmap::from_iter(
                     (0..len).map(|i| !data.contains(&(i as u8))),
@@ -1412,15 +1384,12 @@ mod tests {
             fn decode_frame(
                 &self,
                 _: &[u8],
-                _: u64,
                 _: u32,
                 _: u64,
                 _: usize,
+                _: usize,
             ) -> PolarsResult<Bitmap> {
                 unreachable!("only inline vectors are used")
-            }
-            fn check_file_version(&self, _: &[u8]) -> PolarsResult<()> {
-                Ok(())
             }
         }
 
@@ -1438,6 +1407,7 @@ mod tests {
         );
         let provider = DeletionFilesProvider::DeltaNative {
             vectors,
+            decoder: Arc::new(Fake),
             task_metrics: None,
             io_metrics: None,
         };
@@ -1452,20 +1422,30 @@ mod tests {
             df["a"].i64().unwrap().into_no_null_iter().collect()
         };
 
-        // Without a registered decoder the plan fails clearly.
-        assert!(delta_deletion_vector_decoder().is_none());
-        let init = provider
-            .spawn_row_deletions_init(0, None, 1, false)
-            .mask
-            .unwrap();
-        let err = ASYNC
-            .block_on(init.into_external_filter_mask())
-            .unwrap_err();
-        assert!(err.to_string().contains("polars-delta"));
-
-        set_delta_deletion_vector_decoder(Arc::new(Fake));
         assert_eq!(delete(0), [0, 2, 4]);
         assert_eq!(delete(1), [0, 1, 2, 3, 4]); // no vector for this source
+    }
+
+    #[test]
+    fn deletion_vector_file_checks_precede_any_read() {
+        use polars_core::runtime::ASYNC;
+
+        use super::*;
+
+        let read = |path: &str, offset| {
+            let path = PlRefPath::new(path);
+            ASYNC
+                .block_on(read_deletion_vector_file(path, offset, 4, None, None))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(read("/nonexistent/dv.bin", 0).contains("offset must follow version byte"));
+        // The error names no URL: it would hold the signature.
+        let err = read("https://h/dv/x.bin?sig=SECRET", 1);
+        assert!(
+            err.contains("signed URLs") && !err.contains("SECRET"),
+            "{err}"
+        );
     }
 
     #[test]
