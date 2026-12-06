@@ -3256,6 +3256,15 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "polars-io-ext-ffi",
+ "pyo3",
+]
+
+[[package]]
+name = "polars-delta-python"
+version = "0.1.0"
+dependencies = [
+ "polars-delta",
+ "pyo3",
 ]
 
 [[package]]

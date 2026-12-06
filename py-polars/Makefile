@@ -28,6 +28,10 @@ requirements-all: .venv  ## Install/refresh all Python requirements (including t
 build: .venv  ## Compile and install Python Polars for development
 	@$(MAKE) -s -C .. $@
 
+.PHONY: build-polars-delta
+build-polars-delta: .venv  ## Compile and install the `polars_delta` I/O plugin (py-polars/polars-delta)
+	@$(MAKE) -s -C ../crates $@ VENV=$(abspath $(VENV))
+
 .PHONY: build-polars-iceberg
 build-polars-iceberg: .venv  ## Compile and install the `polars_iceberg` I/O plugin (py-polars/polars-iceberg)
 	@$(MAKE) -s -C ../crates $@ VENV=$(abspath $(VENV))
