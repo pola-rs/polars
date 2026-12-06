@@ -102,6 +102,15 @@ jobs:
           -p polars-time
           -p polars-utils
 
+      # Not with `--all-features`: the `python` feature builds an extension module, which Rust
+      # test executables cannot link. The Python workflow builds and loads that.
+      - name: Compile polars-delta tests
+        run: cargo test -p polars-delta --features ffi --no-run
+
+      - name: Run polars-delta tests
+        if: github.event_name == 'pull_request'
+        run: cargo test -p polars-delta --features ffi
+
   integration-test:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
