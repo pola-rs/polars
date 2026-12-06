@@ -18,38 +18,51 @@ use polars_core::chunked_array::temporal::string::StringMethods;
 use polars_core::prelude::*;
 use polars_core::utils::{any_values_to_supertype, try_get_supertype};
 use polars_defs::time::duration::Duration;
+use polars_error::SqlLocationKind;
 use polars_lazy::prelude::*;
 use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::functions::{DurationArgs, duration};
 use polars_plan::dsl::string::StringNameSpace;
 use polars_plan::plans::DynLiteralValue;
 use polars_plan::prelude::{has_expr, typed_lit};
+use polars_plan::utils::expr_output_name;
+use polars_utils::time::NS_DAY;
+use recursive::recursive;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     AccessExpr, BinaryOperator as SQLBinaryOperator, CastFormat, CastKind, DataType as SQLDataType,
-    DateTimeField, Expr as SQLExpr, Function as SQLFunction, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, Interval, OrderByOptions, OrderBySort,
-    Query as Subquery, SelectItem, Subscript, TimezoneInfo, TrimWhereField, TypedString,
-    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan,
+    DateTimeField, DictionaryField, Expr as SQLExpr, Function as SQLFunction, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval, MapEntry,
+    OrderByOptions, OrderBySort, Query as Subquery, SelectItem, Spanned, Statement, Subscript,
+    TimezoneInfo, TrimWhereField, TypedString, UnaryOperator as SQLUnaryOperator,
+    Value as SQLValue, ValueWithSpan,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::{self, Keyword};
-use sqlparser::parser::{Parser, ParserOptions};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::parser::{Parser, ParserError, ParserOptions};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::context::join_idents;
+use crate::copy::with_copy_options;
 use crate::dyn_visit::visit_expressions;
-use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor};
+use crate::functions::{PolarsSQLFunctions, SQLFunctionVisitor, split_aggregate_order_by};
 use crate::group_context::{has_marked_aggregate, mark_aggregate};
+use crate::lambda::{
+    check_lambda_body_expr, element_depth, lambda_element, resolve_lambda_params,
+    rewrite_lambda_tokens,
+};
 use crate::literal_folding::{
     decimal_lit, fold_scalar, parse_exact_literal, try_fold_decimal_arithmetic,
 };
+use crate::location::{at_statement, complete_location, locate};
+use crate::positional_join::{attach_positional_aliases, extract_positional_joins};
 use crate::sql_visitors::expr_references_any_column;
-use crate::subquery::is_correlated_subquery;
+use crate::subquery::{is_correlated_subquery, strip_nested};
+use crate::time_travel::{TableVersions, extract_table_versions};
 use crate::types::{
     bitstring_to_bytes_literal, is_iso_date, is_iso_datetime, is_iso_time, map_sql_dtype_to_polars,
-    strip_utc_offset,
+    sql_type_name, strip_utc_offset,
 };
 use crate::{SQLContext, col, struct_field, unique_column_name};
 
@@ -61,29 +74,238 @@ pub fn to_sql_interface_err(err: impl Display) -> PolarsError {
     PolarsError::SQLInterface(err.to_string().into())
 }
 
+/// The time travel clauses taken out of a query before it is parsed, which sqlparser does not
+/// parse.
+#[must_use]
+pub(crate) struct TakenClauses {
+    versions: TableVersions,
+    /// Whether the query has lambdas (see [`rewrite_lambda_tokens`]).
+    pub(crate) has_lambdas: bool,
+}
+
+impl TakenClauses {
+    /// The statements `parsed` from `sql`, with the taken clauses attached. A `POSITIONAL JOIN`
+    /// parses as a `JOIN` after an alias `positional` (see [`attach_positional_aliases`]). Where
+    /// it doesn't, as after another alias, the statements are parsed again with the word
+    /// `POSITIONAL` taken out (see [`extract_positional_joins`]), and so are CTE hints (see
+    /// [`drop_materialized_hints`]).
+    pub(crate) fn attach(
+        self,
+        sql: &str,
+        parsed: Result<Vec<Statement>, ParserError>,
+    ) -> PolarsResult<Vec<Statement>> {
+        let parser_err =
+            |err: ParserError| to_sql_interface_err(with_copy_options(err.to_string()));
+        let parsed = parsed.map_err(|err| {
+            let too_deep = tokenize(sql).is_ok_and(|(tokens, _)| {
+                hit_recursion_limit(&err, tokens, |parser| {
+                    parser.parse_statements()?;
+                    parser.expect_token(&Token::EOF)
+                })
+            });
+            if too_deep {
+                ParserError::RecursionLimitExceeded
+            } else {
+                err
+            }
+        });
+        self.attach_to(sql, parsed.map_err(parser_err), |parser| {
+            parser.parse_statements().map_err(parser_err)
+        })
+    }
+
+    /// As `attach`, for the nodes that `parse` parses.
+    pub(crate) fn attach_to<T: sqlparser::ast::VisitMut>(
+        self,
+        sql: &str,
+        parsed: PolarsResult<Vec<T>>,
+        parse: impl Fn(&mut Parser<'static>) -> PolarsResult<Vec<T>>,
+    ) -> PolarsResult<Vec<T>> {
+        let has_lambdas = self.has_lambdas;
+        let (mut nodes, versions) = match parsed {
+            Ok(mut nodes) => {
+                attach_positional_aliases(&mut nodes)?;
+                (nodes, self.versions)
+            },
+            Err(err) => {
+                let (mut tokens, taken) = tokenize(sql)?;
+                let versions = taken.versions;
+                let positional_joins = extract_positional_joins(&mut tokens);
+                let mut nodes = None;
+                if !positional_joins.is_empty() {
+                    nodes = parse(&mut parser_of(tokens.clone())).ok();
+                }
+                if nodes.is_none() && drop_materialized_hints(&mut tokens) {
+                    nodes = parse(&mut parser_of(tokens)).ok();
+                }
+                let Some(mut nodes) = nodes else {
+                    return Err(err);
+                };
+                positional_joins.attach(&mut nodes)?;
+                (nodes, versions)
+            },
+        };
+        versions.attach(&mut nodes)?;
+        if has_lambdas {
+            resolve_lambda_params(&mut nodes);
+        }
+        Ok(nodes)
+    }
+
+    pub(crate) fn refuse(self) -> PolarsResult<()> {
+        self.versions.refuse()
+    }
+}
+
+fn is_keyword(token: &Token, keywords: &[Keyword]) -> bool {
+    matches!(token, Token::Word(word) if keywords.contains(&word.keyword))
+}
+
+/// Takes out the `[NOT] MATERIALIZED` of `WITH x AS [NOT] MATERIALIZED (...)`, a hint that the
+/// parser only reads as Postgres. Returns whether there was one. As `materialized` can also be a
+/// name, this is only done for a query that does not parse otherwise, in a CTE definition.
+fn drop_materialized_hints(tokens: &mut [TokenWithSpan]) -> bool {
+    let words: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_)))
+        .collect();
+    let token = |w: usize| &tokens[words[w]].token;
+    // Whether the `AS` at word `w` follows `<name> [(<columns>)]` after `WITH`, `RECURSIVE` or the
+    // comma after another CTE.
+    let in_cte_definition = |w: usize| {
+        let mut name = w.checked_sub(1)?;
+        if *token(name) == Token::RParen {
+            let mut depth = 0;
+            loop {
+                match token(name) {
+                    Token::RParen => depth += 1,
+                    Token::LParen => depth -= 1,
+                    _ => {},
+                }
+                if depth == 0 {
+                    break;
+                }
+                name = name.checked_sub(1)?;
+            }
+            name = name.checked_sub(1)?;
+        }
+        let before = name.checked_sub(1)?;
+        let after_cte = || before > 0 && *token(before - 1) == Token::RParen;
+        Some(
+            matches!(token(name), Token::Word(_))
+                && ((*token(before) == Token::Comma && after_cte())
+                    || is_keyword(token(before), &[Keyword::WITH, Keyword::RECURSIVE])),
+        )
+    };
+    // Whether a query starts at word `w`.
+    let starts_query = |w: usize| {
+        words.get(w).is_some_and(|_| {
+            *token(w) == Token::LParen
+                || is_keyword(
+                    token(w),
+                    &[
+                        Keyword::SELECT,
+                        Keyword::WITH,
+                        Keyword::VALUES,
+                        Keyword::FROM,
+                    ],
+                )
+        })
+    };
+    let mut hints = vec![];
+    for w in 0..words.len() {
+        if !is_keyword(token(w), &[Keyword::MATERIALIZED])
+            || words
+                .get(w + 1)
+                .is_none_or(|_| *token(w + 1) != Token::LParen)
+            || !starts_query(w + 2)
+        {
+            continue;
+        }
+        let not = w > 0 && is_keyword(token(w - 1), &[Keyword::NOT]);
+        let Some(as_at) = w.checked_sub(1 + not as usize) else {
+            continue;
+        };
+        if is_keyword(token(as_at), &[Keyword::AS]) && in_cte_definition(as_at) == Some(true) {
+            hints.extend(not.then(|| words[w - 1]));
+            hints.push(words[w]);
+        }
+    }
+    for &i in &hints {
+        tokens[i].token = Token::Whitespace(Whitespace::Space);
+    }
+    !hints.is_empty()
+}
+
+/// How deeply the parser may recurse: a nested expression takes about one level, a nested query
+/// two.
+pub(crate) const RECURSION_LIMIT: usize = 128;
+
+/// Whether `err` from parsing `tokens` with `parse` comes from the recursion limit. sqlparser can
+/// report hitting the limit inside a `CASE` or `NOT` as a syntax error at the outermost one, so a
+/// syntax error counts too when a higher limit parses `tokens`. `parse` must fail unless it reads
+/// all of `tokens`.
+pub(crate) fn hit_recursion_limit<T>(
+    err: &ParserError,
+    tokens: Vec<TokenWithSpan>,
+    parse: impl FnOnce(&mut Parser<'static>) -> Result<T, ParserError>,
+) -> bool {
+    match err {
+        ParserError::RecursionLimitExceeded => true,
+        ParserError::TokenizerError(_) => false,
+        ParserError::ParserError(_) => matches!(
+            parse(&mut parser_of(tokens).with_recursion_limit(4 * RECURSION_LIMIT)),
+            Ok(_) | Err(ParserError::RecursionLimitExceeded)
+        ),
+    }
+}
+
 /// A parser of `sql`. `TOP` is only a keyword in `SELECT TOP n`, so that it can also name a
-/// relation or a column.
-pub(crate) fn sql_parser(sql: &str) -> PolarsResult<Parser<'static>> {
+/// relation or a column. Time travel clauses (see [`TableVersions`]) are taken out first: the
+/// caller attaches them to its statements or refuses them.
+pub(crate) fn sql_parser(sql: &str) -> PolarsResult<(Parser<'static>, TakenClauses)> {
+    let (tokens, taken) = tokenize(sql)?;
+    Ok((parser_of(tokens), taken))
+}
+
+pub(crate) fn tokenize(sql: &str) -> PolarsResult<(Vec<TokenWithSpan>, TakenClauses)> {
+    let mut tokens = Tokenizer::new(&GenericDialect, sql)
+        .with_unescape(ParserOptions::default().unescape)
+        .tokenize_with_location()
+        .map_err(to_sql_interface_err)?;
+    normalize_tokens(&mut tokens);
+    let has_lambdas = rewrite_lambda_tokens(&mut tokens);
+    let versions = extract_table_versions(&mut tokens)?;
+    Ok((
+        tokens,
+        TakenClauses {
+            versions,
+            has_lambdas,
+        },
+    ))
+}
+
+pub(crate) fn parser_of(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
     let options = ParserOptions {
         trailing_commas: true,
         ..Default::default()
     };
-    let mut tokens = Tokenizer::new(&GenericDialect, sql)
-        .with_unescape(options.unescape)
-        .tokenize_with_location()
-        .map_err(to_sql_interface_err)?;
-    demote_top_keyword(&mut tokens);
-    Ok(Parser::new(&GenericDialect)
+    Parser::new(&GenericDialect)
         .with_options(options)
-        .with_tokens_with_locations(tokens))
+        .with_recursion_limit(RECURSION_LIMIT)
+        .with_tokens_with_locations(tokens)
 }
 
-fn demote_top_keyword(tokens: &mut [TokenWithSpan]) {
-    let is_keyword = |token: &Token, keywords: &[Keyword]| matches!(token, Token::Word(word) if keywords.contains(&word.keyword));
+/// Reads an escape string (`E'..'`) as a plain string, as the tokenizer resolved its escapes,
+/// and `TOP` as a keyword only where it starts `SELECT TOP n`.
+fn normalize_tokens(tokens: &mut [TokenWithSpan]) {
     let mut previous: Option<usize> = None;
     for i in 0..tokens.len() {
-        if matches!(tokens[i].token, Token::Whitespace(_)) {
-            continue;
+        match &mut tokens[i].token {
+            Token::Whitespace(_) => continue,
+            Token::EscapedStringLiteral(s) => {
+                tokens[i].token = Token::SingleQuotedString(std::mem::take(s));
+            },
+            _ => {},
         }
         if is_keyword(&tokens[i].token, &[Keyword::TOP]) {
             let next = tokens[i + 1..]
@@ -185,11 +407,50 @@ pub(crate) struct SQLExprVisitor<'a> {
     active_schema: Option<&'a Schema>,
 }
 
+/// Casts only infer year-first dates, as in `2024-03-05`, `2024/3/5` or `2024.03.05`.
+/// `3/5/2024` could be 3 May or 5 March, so it is not guessed.
+macro_rules! year_first_date {
+    () => {
+        concat!(
+            r"^\s*[+-]?[0-9]{4,}(?:",
+            r"\s*-\s*[0-9]{1,2}\s*-\s*[0-9]{1,2}|",
+            r"\s*/\s*[0-9]{1,2}\s*/\s*[0-9]{1,2}|",
+            r"\s*\.\s*[0-9]{1,2}\s*\.\s*[0-9]{1,2})",
+        )
+    };
+}
+const YEAR_FIRST_DATE: &str = concat!(year_first_date!(), r"\s*$");
+const YEAR_FIRST_DATETIME: &str = concat!(year_first_date!(), r"(?:[T ](?s:.*))?$");
+
+polars_utils::regex_cache::cached_regex! {
+    static YEAR_FIRST_DATE_RE = YEAR_FIRST_DATE;
+    static YEAR_FIRST_DATETIME_RE = YEAR_FIRST_DATETIME;
+}
+
+/// Whether a cast to `dtype` may infer a date from `value`.
+fn cast_reads(value: &str, dtype: &DataType) -> bool {
+    match dtype {
+        DataType::Date => YEAR_FIRST_DATE_RE.is_match(value),
+        DataType::Datetime(_, _) => YEAR_FIRST_DATETIME_RE.is_match(value),
+        _ => true,
+    }
+}
+
 /// Cast a literal series to the target dtype; uses dedicated ops for
 /// `string → date/time/datetime` and `strict_cast` for everything else.
 fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
     if s.dtype() == &DataType::String {
-        let ca = s.str()?;
+        // refused values become '', so they fail like any unparsable string
+        let year_first;
+        let ca = match dtype {
+            DataType::Date | DataType::Datetime(_, _) => {
+                year_first = s
+                    .str()?
+                    .apply_values(|v| Cow::Borrowed(if cast_reads(v, dtype) { v } else { "" }));
+                &year_first
+            },
+            _ => s.str()?,
+        };
         match dtype {
             DataType::Date => return Ok(ca.as_date(None, false)?.into_series()),
             DataType::Time => return Ok(ca.as_time(None, false)?.into_series()),
@@ -213,7 +474,7 @@ fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
                 // formats (e.g. with and without an offset) are parsed one by one.
                 let mut out = Series::new_empty(PlSmallStr::EMPTY, dtype);
                 for i in 0..ca.len() {
-                    let value = parse(&ca.slice(i as i64, 1))
+                    let value = parse(&ca.slice((i, 1)))
                         .map(|v| v.into_series())
                         .unwrap_or_else(|_| Series::full_null(PlSmallStr::EMPTY, 1, dtype));
                     out.append(&value)?;
@@ -236,14 +497,55 @@ fn parse_string_as_temporal(expr: Expr, dtype: &DataType, strict: bool) -> Optio
         ..Default::default()
     };
     Some(match dtype {
-        DataType::Date => expr.str().to_date(options),
-        DataType::Time => expr.str().to_time(options),
-        DataType::Datetime(tu, tz) => {
-            expr.str()
-                .to_datetime(Some(*tu), tz.clone(), options, lit("latest"))
+        DataType::Date => {
+            read_year_first(expr, true, strict, |e, options| e.str().to_date(options))
         },
+        DataType::Time => expr.str().to_time(options),
+        DataType::Datetime(tu, tz) => read_year_first(expr, false, strict, |e, options| {
+            e.str()
+                .to_datetime(Some(*tu), tz.clone(), options, lit("latest"))
+        }),
         _ => return None,
     })
+}
+
+/// Parse `expr` where it is a year-first date (plus a time unless `date_only`).
+/// Other values become null, or raise when `strict`.
+pub(crate) fn read_year_first(
+    expr: Expr,
+    date_only: bool,
+    strict: bool,
+    parse: impl Fn(Expr, StrptimeOptions) -> Expr,
+) -> Expr {
+    let pattern = if date_only {
+        YEAR_FIRST_DATE
+    } else {
+        YEAR_FIRST_DATETIME
+    };
+    let read = expr.clone().str().contains(lit(pattern), true);
+    let only = |cond: Expr| {
+        when(cond)
+            .then(expr.clone())
+            .otherwise(lit(NULL).cast(DataType::String))
+    };
+    let options = StrptimeOptions {
+        strict,
+        ..Default::default()
+    };
+    let parsed = parse(only(read.clone()), options);
+    if !strict {
+        return parsed;
+    }
+    // format `%%` never matches, so the strict parse raises
+    let fail = StrptimeOptions {
+        format: Some("%%".into()),
+        strict: true,
+        ..Default::default()
+    };
+    // not `coalesce`: it would merge the columns of a wildcard
+    when(read.clone())
+        .then(parsed)
+        .otherwise(parse(only(read.not()), fail))
 }
 
 /// `value` parsed as a literal of `dtype`, or `None` if it does not parse.
@@ -409,18 +711,52 @@ fn offset_by(base: Expr, offset: String) -> PolarsResult<Expr> {
     }
 }
 
-/// Extract the literal value; returns `(sql_value, optional_op)`.
+/// Extract the literal value; returns `(sql_value, optional_op)`. Nested signs combine into
+/// one.
 fn extract_literal_with_op<'a>(
     expr: &'a SQLExpr,
     outer_op: Option<&'a SQLUnaryOperator>,
 ) -> Option<(&'a SQLValue, Option<&'a SQLUnaryOperator>)> {
-    match expr {
-        SQLExpr::Value(ValueWithSpan { value: v, .. }) => Some((v, outer_op)),
-        SQLExpr::UnaryOp { op, expr } if outer_op.is_none() => match expr.as_ref() {
-            SQLExpr::Value(ValueWithSpan { value: v, .. }) => Some((v, Some(op))),
-            _ => None,
-        },
-        _ => None,
+    let mut expr = strip_nested(expr);
+    let mut op = outer_op;
+    loop {
+        match expr {
+            SQLExpr::Value(ValueWithSpan { value: v, .. }) => return Some((v, op)),
+            SQLExpr::UnaryOp {
+                op: inner_op,
+                expr: inner,
+            } => {
+                op = match (op, inner_op) {
+                    (None, _) => Some(inner_op),
+                    (
+                        Some(SQLUnaryOperator::Minus | SQLUnaryOperator::Plus),
+                        SQLUnaryOperator::Plus,
+                    ) => op,
+                    (Some(SQLUnaryOperator::Plus), SQLUnaryOperator::Minus) => Some(inner_op),
+                    (Some(SQLUnaryOperator::Minus), SQLUnaryOperator::Minus) => None,
+                    _ => return None,
+                };
+                expr = strip_nested(inner);
+            },
+            _ => return None,
+        }
+    }
+}
+
+/// The operand of the signs (and parentheses) around `expr`, and whether they negate it.
+fn signed_operand(mut expr: &SQLExpr) -> (bool, &SQLExpr) {
+    let mut negate = false;
+    loop {
+        match strip_nested(expr) {
+            SQLExpr::UnaryOp {
+                op: op @ (SQLUnaryOperator::Minus | SQLUnaryOperator::Plus),
+                expr: inner,
+            } => {
+                negate ^= *op == SQLUnaryOperator::Minus;
+                expr = inner;
+            },
+            operand => return (negate, operand),
+        }
     }
 }
 
@@ -442,23 +778,43 @@ fn resolve_common_dtype(dtypes: &[DataType], desc: Option<&str>) -> PolarsResult
 impl SQLExprVisitor<'_> {
     fn array_expr_to_series(&mut self, elements: &[SQLExpr]) -> PolarsResult<Series> {
         let mut array_elements = Vec::with_capacity(elements.len());
-        let mut cast_dtypes = Vec::new();
+        let mut element_casts = Vec::with_capacity(elements.len());
         for e in elements {
-            let val = match e {
+            let mut cast = None;
+            let val = match strip_nested(e) {
                 SQLExpr::Value(ValueWithSpan { value: v, .. }) => self.visit_any_value(v, None),
                 SQLExpr::UnaryOp { op, expr } => match extract_literal_with_op(expr, Some(op)) {
                     Some((v, op)) => self.visit_any_value(v, op),
-                    None => match expr.as_ref() {
-                        SQLExpr::Cast {
-                            data_type, expr: inner, format: None, ..
-                        } => {
-                            cast_dtypes.push(map_sql_dtype_to_polars(data_type)?);
-                            match extract_literal_with_op(inner, Some(op)) {
-                                Some((v, op)) => self.visit_any_value(v, op),
-                                None => Err(polars_err!(SQLInterface: "array element {:?} is not supported", e)),
-                            }
+                    None => match signed_operand(e) {
+                        (
+                            negate,
+                            SQLExpr::Cast {
+                                data_type,
+                                expr: inner,
+                                format: None,
+                                ..
+                            },
+                        ) => match extract_literal_with_op(inner, None) {
+                            // The sign applies to the cast value.
+                            Some((v, inner_op)) => {
+                                let dtype = map_sql_dtype_to_polars(data_type)?;
+                                let v = self.visit_any_value(v, inner_op)?.into_static();
+                                let s = series_from_literals(PlSmallStr::EMPTY, &[v])?;
+                                ensure_nested_cast_source("CAST", &dtype, s.dtype())?;
+                                let mut s = cast_literal_series(&s, &dtype)?;
+                                if negate {
+                                    s = polars_ops::series::negate(&s)?;
+                                }
+                                cast = Some(dtype);
+                                Ok(s.get(0)?.into_static())
+                            },
+                            _ => Err(
+                                polars_err!(SQLInterface: "array element `{}` is not supported", e),
+                            ),
                         },
-                        _ => Err(polars_err!(SQLInterface: "array element {:?} is not supported", e)),
+                        _ => {
+                            Err(polars_err!(SQLInterface: "array element `{}` is not supported", e))
+                        },
                     },
                 },
                 SQLExpr::Array(values) => {
@@ -467,27 +823,91 @@ impl SQLExprVisitor<'_> {
                 },
                 SQLExpr::TypedString(TypedString {
                     data_type,
-                    value: ValueWithSpan {
-                        value: SQLValue::SingleQuotedString(v), ..
-                    },
+                    value:
+                        ValueWithSpan {
+                            value: SQLValue::SingleQuotedString(v),
+                            ..
+                        },
                     ..
                 }) => {
-                    cast_dtypes.push(self.resolve_typed_literal_dtype(data_type, v)?);
+                    cast = Some(self.resolve_typed_literal_dtype(data_type, v)?);
                     Ok(AnyValue::StringOwned(v.as_str().into()))
                 },
                 SQLExpr::Cast {
-                    data_type, expr, format: None, ..
+                    kind,
+                    data_type,
+                    expr,
+                    format: None,
+                    ..
                 } => {
-                    cast_dtypes.push(map_sql_dtype_to_polars(data_type)?);
+                    let dtype = map_sql_dtype_to_polars(data_type)?;
+                    cast = Some(dtype.clone());
                     match extract_literal_with_op(expr, None) {
+                        // TRY_CAST of a string that is not year-first gives null
+                        Some((v, op))
+                            if matches!(kind, CastKind::TryCast | CastKind::SafeCast)
+                                && matches!(dtype, DataType::Date | DataType::Datetime(_, _)) =>
+                        {
+                            let v = self.visit_any_value(v, op)?.into_static();
+                            let s =
+                                series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(&v))?;
+                            let reads = cast_literal_series(&s, &dtype)
+                                .is_ok_and(|c| c.null_count() == s.null_count());
+                            Ok(if reads { v } else { AnyValue::Null })
+                        },
                         Some((v, op)) => self.visit_any_value(v, op),
-                        None => Err(polars_err!(SQLInterface: "array element {:?} is not supported", e)),
+                        None => {
+                            Err(polars_err!(SQLInterface: "array element `{}` is not supported", e))
+                        },
                     }
                 },
-                _ => Err(polars_err!(SQLInterface: "array element {:?} is not supported", e)),
+                _ => Err(polars_err!(SQLInterface: "array element `{}` is not supported", e)),
             }?
             .into_static();
             array_elements.push(val);
+            element_casts.push(cast);
+        }
+        let cast_dtypes: Vec<DataType> = element_casts.iter().flatten().cloned().collect();
+        // Casting the whole list keeps each value only when the values share one type, and
+        // the values without a cast are strings (or nulls) that take the type of the others.
+        let mut value_dtypes = array_elements
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| v.dtype());
+        let one_value_dtype = value_dtypes
+            .next()
+            .is_none_or(|first| value_dtypes.all(|dtype| dtype == first));
+        let casts_own_value = !cast_dtypes.is_empty()
+            && (!one_value_dtype
+                || array_elements.iter().zip(&element_casts).any(|(v, cast)| {
+                    cast.is_none() && !matches!(v, AnyValue::Null | AnyValue::StringOwned(_))
+                }));
+        if casts_own_value {
+            // Strings without a cast still take the type of the casts.
+            let strings_dtype =
+                resolve_common_dtype(&cast_dtypes, Some("array literal ")).unwrap_or(None);
+            for (v, cast) in array_elements.iter_mut().zip(&element_casts) {
+                let cast = match v {
+                    AnyValue::StringOwned(_) if cast.is_none() => &strings_dtype,
+                    _ => cast,
+                };
+                if let Some(dtype) = cast {
+                    let s = series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(v))?;
+                    ensure_nested_cast_source("CAST", dtype, s.dtype())?;
+                    *v = cast_literal_series(&s, dtype)?.get(0)?.into_static();
+                }
+            }
+            let mut s = series_from_literals(PlSmallStr::EMPTY, &array_elements)?;
+            // A null keeps the type of its cast.
+            for (v, cast) in array_elements.iter().zip(&element_casts) {
+                if let (AnyValue::Null, Some(dtype)) = (v, cast) {
+                    let supertype = try_get_supertype(s.dtype(), dtype)?;
+                    if supertype != *s.dtype() {
+                        s = s.cast(&supertype)?;
+                    }
+                }
+            }
+            return Ok(s);
         }
         let mut s = series_from_literals(PlSmallStr::EMPTY, &array_elements)?;
         if let Some(dtype) = resolve_common_dtype(&cast_dtypes, Some("array literal "))? {
@@ -498,7 +918,27 @@ impl SQLExprVisitor<'_> {
         Ok(s)
     }
 
+    #[recursive]
     fn visit_expr(&mut self, expr: &SQLExpr) -> PolarsResult<Expr> {
+        self.visit_unlocated_expr(expr).map_err(|e| match expr {
+            // Their span is the operand's, without the keyword, type or field the error is about.
+            SQLExpr::Cast { .. }
+            | SQLExpr::Convert { .. }
+            | SQLExpr::Extract { .. }
+            | SQLExpr::Ceil { .. }
+            | SQLExpr::Floor { .. }
+            | SQLExpr::Position { .. }
+            | SQLExpr::Substring { .. }
+            | SQLExpr::Trim { .. }
+            | SQLExpr::Overlay { .. } => at_statement(e),
+            _ => locate(e, SqlLocationKind::Exact, expr.span()),
+        })
+    }
+
+    fn visit_unlocated_expr(&mut self, expr: &SQLExpr) -> PolarsResult<Expr> {
+        if self.ctx.lambda_depth > 0 {
+            check_lambda_body_expr(expr)?;
+        }
         match expr {
             SQLExpr::AllOp {
                 left,
@@ -531,27 +971,62 @@ impl SQLExprVisitor<'_> {
             } => self.visit_at_time_zone(timestamp, time_zone),
             SQLExpr::Ceil { expr, .. } => Ok(self.visit_expr(expr)?.ceil()),
             SQLExpr::CompoundFieldAccess { root, access_chain } => {
+                // struct fields of an expression (eg: "(expr).a.b")
+                let fields: Option<Vec<&Ident>> = access_chain
+                    .iter()
+                    .map(|access| match access {
+                        AccessExpr::Dot(SQLExpr::Identifier(ident)) => Some(ident),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(fields) = fields {
+                    let root = self.visit_expr(root)?;
+                    return Ok(fields
+                        .into_iter()
+                        .fold(root, |expr, field| struct_field(expr, field.value.as_str())));
+                }
                 // simple subscript access (eg: "array_col[1]")
-                if access_chain.len() == 1 {
-                    match &access_chain[0] {
-                        AccessExpr::Subscript(subscript) => {
-                            return self.visit_subscript(root, subscript);
-                        },
-                        AccessExpr::Dot(_) => {
-                            polars_bail!(SQLSyntax: "dot-notation field access is currently unsupported: {:?}", access_chain[0])
-                        },
+                if let [AccessExpr::Subscript(subscript)] = access_chain.as_slice() {
+                    return self.visit_subscript(root, subscript);
+                }
+                if let SQLExpr::Value(ValueWithSpan {
+                    value: SQLValue::Placeholder(p),
+                    ..
+                }) = root.as_ref()
+                    && element_depth(p).is_some()
+                {
+                    let mut expr = self.visit_expr(root)?;
+                    for access in access_chain {
+                        match access {
+                            AccessExpr::Dot(SQLExpr::Identifier(field)) => {
+                                expr = struct_field(expr, field.value.as_str());
+                            },
+                            AccessExpr::Subscript(subscript) => {
+                                expr = self.visit_subscript_of(expr, subscript)?;
+                            },
+                            _ => polars_bail!(SQLSyntax: "unsupported field access: {}", access),
+                        }
                     }
+                    return Ok(expr);
+                }
+                if let [AccessExpr::Dot(_)] = access_chain.as_slice() {
+                    polars_bail!(SQLSyntax: "dot-notation field access is currently unsupported: `{}`", access_chain[0])
                 }
                 // chained dot/bracket notation (eg: "struct_col.field[2].foo[0].bar")
-                polars_bail!(SQLSyntax: "complex field access chains are currently unsupported: {:?}", access_chain[0])
+                polars_bail!(SQLSyntax: "complex field access chains are currently unsupported: `{}`", expr)
             },
             SQLExpr::CompoundIdentifier(idents) => self.visit_compound_identifier(idents),
+            SQLExpr::Dictionary(fields) => self.visit_struct_literal(fields),
             SQLExpr::Exists { subquery, negated } => self.visit_exists(subquery, *negated),
             SQLExpr::Extract {
                 field,
                 syntax: _,
                 expr,
-            } => parse_extract_date_part(self.visit_expr(expr)?, field),
+            } => {
+                let expr = self.visit_expr(expr)?;
+                let dtype = self.typed_expr_dtype(&expr)?;
+                parse_extract_date_part(expr, field, dtype)
+            },
             SQLExpr::Floor { expr, .. } => Ok(self.visit_expr(expr)?.floor()),
             SQLExpr::Function(function) => self.visit_function(function),
             SQLExpr::Identifier(ident) => self.visit_identifier(ident),
@@ -604,18 +1079,19 @@ impl SQLExprVisitor<'_> {
                 negated,
             } => self.visit_in_subquery(expr, subquery, *negated),
             SQLExpr::Interval(interval) => Ok(lit(interval_to_duration(interval, true)?)),
-            SQLExpr::IsDistinctFrom(e1, e2) => {
-                Ok(self.visit_expr(e1)?.neq_missing(self.visit_expr(e2)?))
-            },
+            SQLExpr::IsDistinctFrom(e1, e2) => Ok(self
+                .visit_binary_op(e1, &SQLBinaryOperator::Spaceship, e2)?
+                .not()),
             SQLExpr::IsFalse(expr) => Ok(self.visit_truth_value(expr)?.eq_missing(lit(false))),
             SQLExpr::IsNotDistinctFrom(e1, e2) => {
-                Ok(self.visit_expr(e1)?.eq_missing(self.visit_expr(e2)?))
+                self.visit_binary_op(e1, &SQLBinaryOperator::Spaceship, e2)
             },
             SQLExpr::IsNotFalse(expr) => Ok(self.visit_truth_value(expr)?.neq_missing(lit(false))),
             SQLExpr::IsNotNull(expr) => Ok(self.visit_expr(expr)?.is_not_null()),
             SQLExpr::IsNotTrue(expr) => Ok(self.visit_truth_value(expr)?.neq_missing(lit(true))),
             SQLExpr::IsNull(expr) => Ok(self.visit_expr(expr)?.is_null()),
             SQLExpr::IsTrue(expr) => Ok(self.visit_truth_value(expr)?.eq_missing(lit(true))),
+            SQLExpr::Map(map) => self.visit_map_literal(&map.entries, None),
             SQLExpr::Like {
                 negated,
                 any,
@@ -703,7 +1179,7 @@ impl SQLExprVisitor<'_> {
             SQLExpr::Wildcard(_) => Ok(all().as_expr()),
             e @ SQLExpr::Case { .. } => self.visit_case_when_then(e),
             other => {
-                polars_bail!(SQLInterface: "expression {:?} is not currently supported", other)
+                polars_bail!(SQLInterface: "expression `{}` is not currently supported", other)
             },
         }
     }
@@ -756,7 +1232,7 @@ impl SQLExprVisitor<'_> {
         let unsupported = || {
             polars_err!(
                 SQLInterface:
-                "EXISTS subquery is not currently supported in this position: {:?}", subquery
+                "EXISTS subquery is not currently supported in this position: `{}`", subquery
             )
         };
         if is_correlated_subquery(subquery, self.ctx.catalog_spellings())
@@ -822,7 +1298,15 @@ impl SQLExprVisitor<'_> {
     ///
     /// e.g. column
     fn visit_identifier(&self, ident: &Ident) -> PolarsResult<Expr> {
-        Ok(col(ident.value.as_str()))
+        let name = ident.value.as_str();
+        if let Some(expr) = self.ctx.select_aliases.get(name)
+            && !self
+                .active_schema
+                .is_some_and(|schema| schema.contains(name))
+        {
+            return Ok(expr.clone());
+        }
+        Ok(col(name))
     }
 
     /// Visit a compound SQL identifier
@@ -844,7 +1328,7 @@ impl SQLExprVisitor<'_> {
             polars_bail!(SQLInterface: "ESCAPE char for LIKE/ILIKE is not currently supported; found '{}'", escape_char.clone().unwrap());
         }
         if let Some((needle, null_as_empty)) = self.substring_like_needle(pattern) {
-            let expr = self.visit_expr(expr)?;
+            let expr = self.visit_string_input(expr)?;
             let mut needle = self.visit_expr(needle)?.cast(DataType::String);
             if null_as_empty {
                 needle = needle.fill_null(lit(""));
@@ -871,7 +1355,7 @@ impl SQLExprVisitor<'_> {
                 PlSmallStr::from_str(lv.extract_str().unwrap())
             },
             pattern => {
-                let expr = self.visit_expr(expr)?;
+                let expr = self.visit_string_input(expr)?;
                 let pattern = pattern.cast(DataType::String);
                 let matches = if case_insensitive {
                     expr.str()
@@ -898,7 +1382,7 @@ impl SQLExprVisitor<'_> {
             };
             self.visit_binary_op(expr, &op, pattern)
         } else if !case_insensitive && let Some((matches, needle)) = literal_like_match(&pat) {
-            let expr = self.visit_expr(expr)?;
+            let expr = self.visit_string_input(expr)?;
             let matches = matches(expr.str(), lit(needle.to_string()));
             Ok(if negated { matches.not() } else { matches })
         } else {
@@ -915,7 +1399,7 @@ impl SQLExprVisitor<'_> {
                 end_anchor,
             );
 
-            let expr = self.visit_expr(expr)?;
+            let expr = self.visit_string_input(expr)?;
             let matches = expr.str().contains(lit(rx), true);
             Ok(if negated { matches.not() } else { matches })
         }
@@ -977,13 +1461,40 @@ impl SQLExprVisitor<'_> {
 
     fn visit_subscript(&mut self, expr: &SQLExpr, subscript: &Subscript) -> PolarsResult<Expr> {
         let expr = self.visit_expr(expr)?;
+        self.visit_subscript_of(expr, subscript)
+    }
+
+    fn visit_subscript_of(&mut self, expr: Expr, subscript: &Subscript) -> PolarsResult<Expr> {
         Ok(match subscript {
             Subscript::Index { index } => {
+                // a map is looked up by key, not by position
+                #[cfg(feature = "dtype-map")]
+                {
+                    let typed = self.ctx.with_typed_subqueries(&expr)?;
+                    if self.expr_dtype(&typed).is_some_and(|dtype| dtype.is_map()) {
+                        return Ok(expr.map_().get(self.visit_expr(index)?));
+                    }
+                }
                 let idx = adjust_one_indexed_param(self.visit_expr(index)?, true);
                 expr.list().get(idx, true)
             },
+            Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride: None,
+            } => {
+                let lower = lower_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                let upper = upper_bound
+                    .as_ref()
+                    .map(|e| self.visit_expr(e))
+                    .transpose()?;
+                list_slice_one_indexed(expr, lower, upper)
+            },
             Subscript::Slice { .. } => {
-                polars_bail!(SQLSyntax: "array slice syntax is not currently supported")
+                polars_bail!(SQLSyntax: "an array slice with a step is not supported")
             },
         })
     }
@@ -1026,6 +1537,21 @@ impl SQLExprVisitor<'_> {
         Ok(expr)
     }
 
+    /// What a JSON operator reads with `rhs` from `lhs`, if `lhs` is JSON text.
+    #[cfg(feature = "json")]
+    fn json_text_access(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        path_array: bool,
+    ) -> PolarsResult<Option<Expr>> {
+        let typed = self.ctx.with_typed_subqueries(lhs)?;
+        if self.cast_or_expr_dtype(&typed) != Some(DataType::String) {
+            return Ok(None);
+        }
+        crate::json_text::json_text_access(lhs.clone(), rhs, path_array)
+    }
+
     /// Best-effort dtype for an expression; `None` if it cannot be resolved.
     /// `expr` as a truth value, where a number is true when it isn't zero.
     fn visit_truth_value(&mut self, expr: &SQLExpr) -> PolarsResult<Expr> {
@@ -1049,6 +1575,162 @@ impl SQLExprVisitor<'_> {
             _ => None,
         }
         .or_else(|| self.expr_dtype(expr))
+    }
+
+    /// `d + INTERVAL '1 day'` or `d - INTERVAL '1 day'` moves `d` by the interval. An interval
+    /// with months scaled by a value per row, as `d + n * INTERVAL '1 month'`, moves `d` by an
+    /// offset per row.
+    fn visit_interval_offset(
+        &mut self,
+        left: &SQLExpr,
+        op: &SQLBinaryOperator,
+        right: &SQLExpr,
+    ) -> PolarsResult<Option<Expr>> {
+        /// `n * INTERVAL '...'`: the factor, the interval, whether its signs negate it, and
+        /// whether the factor is the left operand.
+        fn scaled_interval(e: &SQLExpr) -> Option<(&SQLExpr, &Interval, bool, bool)> {
+            let SQLExpr::BinaryOp {
+                left,
+                op: SQLBinaryOperator::Multiply,
+                right,
+            } = strip_nested(e)
+            else {
+                return None;
+            };
+            match (signed_interval(left), signed_interval(right)) {
+                (_, Some((interval, negated))) => Some((left, interval, negated, true)),
+                (Some((interval, negated)), _) => Some((right, interval, negated, false)),
+                _ => None,
+            }
+        }
+        let subtract = match op {
+            SQLBinaryOperator::Plus => false,
+            SQLBinaryOperator::Minus => true,
+            _ => return Ok(None),
+        };
+        let is_interval_operand =
+            |e: &SQLExpr| signed_interval(e).is_some() || scaled_interval(e).is_some();
+        let (base, interval_expr, interval_on_left) = if is_interval_operand(right) {
+            (left, right, false)
+        } else if !subtract && is_interval_operand(left) {
+            (right, left, true)
+        } else {
+            return Ok(None);
+        };
+        let signed = |duration: Duration, negated: bool| {
+            if negated != subtract {
+                -duration
+            } else {
+                duration
+            }
+        };
+        let to_duration = |interval: &Interval| {
+            interval_to_duration(interval, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, interval_expr.span()))
+        };
+        // Arithmetic on the operands in their SQL order, which names the result.
+        let arithmetic =
+            |this: &Self, base: Expr, interval: Expr| match (subtract, interval_on_left) {
+                (true, _) => this.convert_temporal_strings(&interval, &base) - interval,
+                (false, false) => base + interval,
+                (false, true) => interval + base,
+            };
+
+        if let Some((interval, negated)) = signed_interval(interval_expr) {
+            let duration = signed(to_duration(interval)?, negated);
+            let base = self.visit_expr(base)?;
+            let base_dtype = self.typed_expr_dtype(&base)?;
+            // A duration operand, or an operand of unknown type next to a parenthesized or
+            // signed interval, takes plain arithmetic.
+            let offset = match &base_dtype {
+                Some(DataType::Duration(_)) => false,
+                None => !interval_on_left && matches!(interval_expr, SQLExpr::Interval(_)),
+                Some(_) => true,
+            };
+            if !offset {
+                let interval = self.visit_expr(interval_expr)?;
+                return Ok(Some(arithmetic(self, base, interval)));
+            }
+            let base = promote_date(base, base_dtype, &duration);
+            let offset = offset_by(base, duration.to_string())?;
+            return Ok(Some(if interval_on_left {
+                offset.alias(get_literal_name())
+            } else {
+                offset
+            }));
+        }
+
+        let Some((factor, interval, negated, factor_first)) = scaled_interval(interval_expr) else {
+            unreachable!()
+        };
+        let duration = signed(to_duration(interval)?, negated);
+        if duration.months() == 0 && duration.nanoseconds() == 0 {
+            return Ok(None);
+        }
+        let base = self.visit_expr(base)?;
+        let base_dtype = self.typed_expr_dtype(&base)?;
+        let base = promote_date(base, base_dtype, &duration);
+        if duration.months() == 0 {
+            let product = self.visit_expr(interval_expr)?;
+            return Ok(Some(arithmetic(self, base, product)));
+        }
+        let factor_expr = self.visit_expr(factor)?;
+        let name = match (interval_on_left, factor_first) {
+            (false, _) => None,
+            (true, true) => {
+                Some(expr_output_name(&factor_expr).unwrap_or_else(|_| get_literal_name()))
+            },
+            (true, false) => Some(get_literal_name()),
+        };
+        let n = match self.typed_expr_dtype(&factor_expr)? {
+            Some(dtype)
+                if dtype.is_integer()
+                    || matches!(
+                        dtype,
+                        DataType::Null | DataType::Unknown(UnknownKind::Int(_))
+                    ) =>
+            {
+                factor_expr.strict_cast(DataType::Int64)
+            },
+            _ => polars_bail!(
+                SQLInterface: "an INTERVAL with years, quarters or months can only be multiplied by an integer; found {}",
+                factor
+            ),
+        };
+        // An offset string has one leading sign, so the parts are scaled by |n|.
+        let (sign_if_n_negative, sign_otherwise) = if duration.negative() {
+            ("", "-")
+        } else {
+            ("-", "")
+        };
+        let mut offset = vec![
+            when(n.clone().lt(lit(0i64)))
+                .then(lit(sign_if_n_negative))
+                .otherwise(lit(sign_otherwise)),
+        ];
+        let n_abs = n.abs();
+        for (count, unit) in [
+            (duration.months(), "mo"),
+            (duration.weeks(), "w"),
+            (duration.days(), "d"),
+            (duration.nanoseconds(), "ns"),
+        ] {
+            if count != 0 {
+                offset.push((n_abs.clone() * lit(count)).cast(DataType::String));
+                offset.push(lit(unit));
+            }
+        }
+        let offset = base.dt().offset_by(concat_str(offset, "", false));
+        Ok(Some(match name {
+            Some(name) => offset.alias(name),
+            None => offset,
+        }))
+    }
+
+    /// The dtype of `expr`, with each subquery typed by its result.
+    fn typed_expr_dtype(&mut self, expr: &Expr) -> PolarsResult<Option<DataType>> {
+        let typed = self.ctx.with_typed_subqueries(expr)?;
+        Ok(self.expr_dtype(&typed))
     }
 
     /// `date + n` / `date - n` shift the date by a whole number of days.
@@ -1153,36 +1835,51 @@ impl SQLExprVisitor<'_> {
                 }
             });
         }
-        // need special handling for interval offsets and comparisons
-        let (mut lhs, mut rhs) = match (left, op, right) {
-            (_, SQLBinaryOperator::Minus, SQLExpr::Interval(v)) => {
-                let duration = interval_to_duration(v, false)?;
-                return offset_by(self.visit_expr(left)?, format!("-{duration}"));
-            },
-            (_, SQLBinaryOperator::Plus, SQLExpr::Interval(v)) => {
-                let duration = interval_to_duration(v, false)?;
-                return offset_by(self.visit_expr(left)?, format!("{duration}"));
-            },
-            (SQLExpr::Interval(v1), _, SQLExpr::Interval(v2)) => {
-                // shortcut interval comparison evaluation (-> bool)
-                let d1 = interval_to_duration(v1, false)?;
-                let d2 = interval_to_duration(v2, false)?;
-                let res = match op {
-                    SQLBinaryOperator::Gt => Ok(lit(d1 > d2)),
-                    SQLBinaryOperator::Lt => Ok(lit(d1 < d2)),
-                    SQLBinaryOperator::GtEq => Ok(lit(d1 >= d2)),
-                    SQLBinaryOperator::LtEq => Ok(lit(d1 <= d2)),
-                    SQLBinaryOperator::NotEq => Ok(lit(d1 != d2)),
-                    SQLBinaryOperator::Eq | SQLBinaryOperator::Spaceship => Ok(lit(d1 == d2)),
-                    _ => polars_bail!(SQLInterface: "invalid interval comparison operator"),
-                };
-                if res.is_ok() {
-                    return res;
-                }
-                (self.visit_expr(left)?, self.visit_expr(right)?)
-            },
-            _ => (self.visit_expr(left)?, self.visit_expr(right)?),
-        };
+        if let (Some((v1, negated1)), Some((v2, negated2))) =
+            (signed_interval(left), signed_interval(right))
+            && matches!(
+                op,
+                SQLBinaryOperator::Gt
+                    | SQLBinaryOperator::Lt
+                    | SQLBinaryOperator::GtEq
+                    | SQLBinaryOperator::LtEq
+                    | SQLBinaryOperator::NotEq
+                    | SQLBinaryOperator::Eq
+                    | SQLBinaryOperator::Spaceship
+            )
+        {
+            // shortcut interval comparison evaluation (-> bool)
+            let signed = |d: Duration, negated: bool| if negated { -d } else { d };
+            let d1 = interval_to_duration(v1, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, left.span()))?;
+            let d2 = interval_to_duration(v2, false)
+                .map_err(|e| locate(e, SqlLocationKind::Exact, right.span()))?;
+            let (d1, d2) = (signed(d1, negated1), signed(d2, negated2));
+            // Months have no fixed length: they are ordered as 28 days, but equal intervals
+            // have equal months.
+            let sign = |d: &Duration| if d.negative() { -1 } else { 1 };
+            let length = |d: &Duration| {
+                ((d.months() as i128 * 28 + d.weeks() as i128 * 7 + d.days() as i128)
+                    * NS_DAY as i128
+                    + d.nanoseconds() as i128)
+                    * sign(d)
+            };
+            let order = length(&d1).cmp(&length(&d2));
+            let equal =
+                d1.months() * sign(&d1) as i64 == d2.months() * sign(&d2) as i64 && order.is_eq();
+            return match op {
+                SQLBinaryOperator::Gt => Ok(lit(order.is_gt())),
+                SQLBinaryOperator::Lt => Ok(lit(order.is_lt())),
+                SQLBinaryOperator::GtEq => Ok(lit(order.is_ge())),
+                SQLBinaryOperator::LtEq => Ok(lit(order.is_le())),
+                SQLBinaryOperator::NotEq => Ok(lit(!equal)),
+                _ => Ok(lit(equal)),
+            };
+        }
+        if let Some(expr) = self.visit_interval_offset(left, op, right)? {
+            return Ok(expr);
+        }
+        let (mut lhs, mut rhs) = (self.visit_expr(left)?, self.visit_expr(right)?);
         rhs = self.convert_temporal_strings(&lhs, &rhs);
         if matches!(
             op,
@@ -1334,29 +2031,40 @@ impl SQLExprVisitor<'_> {
             // ----
             // Nested (JSON) field access operators
             // ----
-            SQLBinaryOperator::Arrow | SQLBinaryOperator::LongArrow => match rhs {
+            SQLBinaryOperator::Arrow | SQLBinaryOperator::LongArrow => {
                 // "x -> y", "x ->> y"
-                Expr::Literal(lv) if lv.extract_str().is_some() => {
-                    let path = lv.extract_str().unwrap();
-                    let mut expr = self.struct_field_access_expr(&lhs, path, false)?;
-                    if let SQLBinaryOperator::LongArrow = op {
-                        expr = expr.cast(DataType::String);
-                    }
-                    expr
-                },
-                Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(idx))) => {
-                    let mut expr = self.struct_field_access_expr(&lhs, &idx.to_string(), true)?;
-                    if let SQLBinaryOperator::LongArrow = op {
-                        expr = expr.cast(DataType::String);
-                    }
-                    expr
-                },
-                _ => {
-                    polars_bail!(SQLSyntax: "invalid json/struct path-extract definition: {:?}", right)
-                },
+                #[cfg(feature = "json")]
+                if let Some(e) = self.json_text_access(&lhs, &rhs, false)? {
+                    return Ok(e);
+                }
+                match rhs {
+                    Expr::Literal(lv) if lv.extract_str().is_some() => {
+                        let path = lv.extract_str().unwrap();
+                        let mut expr = self.struct_field_access_expr(&lhs, path, false)?;
+                        if let SQLBinaryOperator::LongArrow = op {
+                            expr = expr.cast(DataType::String);
+                        }
+                        expr
+                    },
+                    Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(idx))) => {
+                        let mut expr =
+                            self.struct_field_access_expr(&lhs, &idx.to_string(), true)?;
+                        if let SQLBinaryOperator::LongArrow = op {
+                            expr = expr.cast(DataType::String);
+                        }
+                        expr
+                    },
+                    _ => {
+                        polars_bail!(SQLSyntax: "invalid json/struct path-extract definition: {:?}", right)
+                    },
+                }
             },
             SQLBinaryOperator::HashArrow | SQLBinaryOperator::HashLongArrow => {
                 // "x #> y", "x #>> y"
+                #[cfg(feature = "json")]
+                if let Some(e) = self.json_text_access(&lhs, &rhs, true)? {
+                    return Ok(e);
+                }
                 match rhs {
                     Expr::Literal(lv) if lv.extract_str().is_some() => {
                         let path = lv.extract_str().unwrap();
@@ -1372,7 +2080,7 @@ impl SQLExprVisitor<'_> {
                 }
             },
             other => {
-                polars_bail!(SQLInterface: "operator {:?} is not currently supported", other)
+                polars_bail!(SQLInterface: "operator `{}` is not currently supported", other)
             },
         })
     }
@@ -1381,6 +2089,30 @@ impl SQLExprVisitor<'_> {
     ///
     /// e.g. +column or -column
     fn visit_unary_op(&mut self, op: &SQLUnaryOperator, expr: &SQLExpr) -> PolarsResult<Expr> {
+        let mut operand = expr;
+        while let SQLExpr::Nested(e)
+        | SQLExpr::UnaryOp {
+            op: SQLUnaryOperator::Plus,
+            expr: e,
+        } = operand
+        {
+            operand = e;
+        }
+        if let (
+            SQLUnaryOperator::Minus,
+            SQLExpr::Value(ValueWithSpan {
+                value: SQLValue::Placeholder(p),
+                ..
+            }),
+        ) = (op, operand)
+        {
+            return Ok(param_lit(negate_param(self.ctx.param(p)?.value(), p)?));
+        }
+        if let (SQLUnaryOperator::Minus, Some((interval, negated))) = (op, signed_interval(operand))
+        {
+            let duration = interval_to_duration(interval, true)?;
+            return Ok(lit(if negated { duration } else { -duration }));
+        }
         let expr = self.visit_expr(expr)?;
         Ok(match (op, expr.clone()) {
             // simplify the parse tree by special-casing common unary +/- ops
@@ -1419,7 +2151,7 @@ impl SQLExprVisitor<'_> {
                 // otherwise SQL "NOT" expects logical, not bitwise, behaviour (eg: on integers)
                 _ => expr.strict_cast(DataType::Boolean).not(),
             },
-            other => polars_bail!(SQLInterface: "unary operator {:?} is not supported", other),
+            other => polars_bail!(SQLInterface: "unary operator `{}` is not supported", other.0),
         })
     }
 
@@ -1429,6 +2161,10 @@ impl SQLExprVisitor<'_> {
     ///
     /// See [SQLFunctionVisitor] for more details
     fn visit_function(&mut self, function: &SQLFunction) -> PolarsResult<Expr> {
+        polars_ensure!(
+            self.ctx.lambda_depth == 0 || function.over.is_none(),
+            SQLInterface: "window functions are not supported in a lambda"
+        );
         let window = match &function.over {
             Some(window) => Some(self.ctx.resolve_window(window)?),
             None => None,
@@ -1436,6 +2172,14 @@ impl SQLExprVisitor<'_> {
         let is_window = window.is_some();
         let in_window = self.ctx.group_scope.in_window;
         self.ctx.group_scope.in_window |= is_window;
+        let stripped;
+        let (function, order_by) = match split_aggregate_order_by(function, self.ctx) {
+            Some((function, order_by)) => {
+                stripped = function;
+                (&stripped, order_by)
+            },
+            None => (function, vec![]),
+        };
         let mut visitor = SQLFunctionVisitor {
             func: function,
             ctx: self.ctx,
@@ -1443,11 +2187,18 @@ impl SQLExprVisitor<'_> {
             filter: None,
             window,
             reads_rows: false,
+            string_input: false,
+            value_order: None,
         };
-        let expr = visitor.visit_function();
+        let expr = visitor.visit_function(&order_by);
         self.ctx.group_scope.in_window = in_window;
         let expr = expr?;
 
+        polars_ensure!(
+            self.ctx.lambda_depth == 0
+                || !PolarsSQLFunctions::is_aggregate_call(function, self.ctx, &expr)?,
+            SQLInterface: "aggregate functions are not supported in a lambda"
+        );
         if !is_window
             && (in_window || self.ctx.group_scope.mark_aggregates)
             && PolarsSQLFunctions::is_aggregate_call(function, self.ctx, &expr)?
@@ -1686,6 +2437,182 @@ impl SQLExprVisitor<'_> {
         })
     }
 
+    /// Visit a struct literal, e.g. `{'a': 1, 'b': x}`.
+    fn visit_struct_literal(&mut self, fields: &[DictionaryField]) -> PolarsResult<Expr> {
+        polars_ensure!(!fields.is_empty(), SQLSyntax: "a struct literal needs at least one field");
+        let mut names = PlHashSet::with_capacity(fields.len());
+        let mut values = Vec::with_capacity(fields.len());
+        for field in fields {
+            let name = field.key.value.as_str();
+            polars_ensure!(
+                names.insert(name),
+                SQLInterface: "struct literal has a duplicate field name '{}'", name
+            );
+            values.push(self.visit_literal_entry(&field.value)?);
+        }
+        // built from literals: one literal, which VALUES takes
+        if let Some(values) = values.iter().map(literal_value).collect::<Option<Vec<_>>>() {
+            let (dtypes, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+            let fields: Vec<Field> = fields
+                .iter()
+                .zip(dtypes)
+                .map(|(field, dtype)| Field::new(field.key.value.as_str().into(), dtype))
+                .collect();
+            let dtype = DataType::Struct(fields.clone());
+            return Ok(lit(Scalar::new(
+                dtype,
+                AnyValue::StructOwned(Box::new((values, fields))),
+            )));
+        }
+        let name = entry_name(&values[0]);
+        let expr = as_struct(
+            values
+                .into_iter()
+                .zip(fields)
+                .map(|(value, field)| value.alias(field.key.value.as_str()))
+                .collect(),
+        );
+        Ok(named(expr, name))
+    }
+
+    /// Visit a map literal, e.g. `MAP {'k': 1, 'j': x}`, cast to `target` (a `Map` type)
+    /// if given. Keys cast strictly, as a key cannot be NULL; values per `cast_kind`.
+    #[cfg(feature = "dtype-map")]
+    fn visit_map_literal(
+        &mut self,
+        entries: &[MapEntry],
+        target: Option<(&DataType, &CastKind)>,
+    ) -> PolarsResult<Expr> {
+        if entries.is_empty() {
+            let Some((dtype, _)) = target else {
+                polars_bail!(
+                    SQLInterface: "an empty map literal has no type; give it one with CAST(MAP {{}} AS MAP(<key type>, <value type>))"
+                )
+            };
+            let entries = Series::new_empty(PlSmallStr::EMPTY, &dtype.map_entries_dtype().unwrap());
+            return Ok(lit(Scalar::new(dtype.clone(), AnyValue::Map(entries))));
+        }
+        let target = target.map(|(dtype, cast_kind)| (dtype.as_map().unwrap(), cast_kind));
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut values = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = self.visit_literal_entry(&entry.key)?;
+            polars_ensure!(
+                !literal_value(&key).is_some_and(|(_, value)| value.is_null()),
+                SQLInterface: "map keys cannot be NULL"
+            );
+            let value = match (target, strip_parentheses(&entry.value)) {
+                // a nested map literal takes its type from the target as well
+                (Some(((_, value_dtype), cast_kind)), SQLExpr::Map(inner))
+                    if value_dtype.is_map() =>
+                {
+                    self.visit_map_literal(&inner.entries, Some((value_dtype, cast_kind)))?
+                },
+                (Some(((_, value_dtype), cast_kind)), _) => {
+                    let value = self.visit_literal_entry(&entry.value)?;
+                    self.cast_entry(value, value_dtype, cast_kind)?
+                },
+                (None, _) => self.visit_literal_entry(&entry.value)?,
+            };
+            keys.push(match target {
+                Some(((key_dtype, _), _)) => self.cast_entry(key, key_dtype, &CastKind::Cast)?,
+                None => self.materialized_key(key),
+            });
+            values.push(value);
+        }
+        // built from literals: one literal, which VALUES takes
+        if let (Some(keys), Some(values)) = (
+            keys.iter().map(literal_value).collect::<Option<Vec<_>>>(),
+            values.iter().map(literal_value).collect::<Option<Vec<_>>>(),
+        ) {
+            let keys = series_of_literals("key", keys)?;
+            let values = series_of_literals("value", values)?;
+            ensure_unique_keys(&keys)?;
+            let dtype = DataType::Map(
+                Box::new(keys.dtype().clone()),
+                Box::new(values.dtype().clone()),
+            );
+            let entries =
+                StructChunked::from_series(PlSmallStr::EMPTY, keys.len(), [keys, values].iter())?;
+            return Ok(lit(Scalar::new(
+                dtype,
+                AnyValue::Map(entries.into_series()),
+            )));
+        }
+        let name = entry_name(&keys[0]);
+        let constant_keys: Vec<_> = keys.iter().filter_map(literal_value).collect();
+        let list = concat_list(
+            keys.into_iter()
+                .zip(values)
+                .map(|(key, value)| as_struct(vec![key.alias("key"), value.alias("value")]))
+                .collect::<Vec<_>>(),
+        )?;
+        // constant keys among computed ones compare in the type of all keys, when known
+        if constant_keys.len() > 1
+            && let Some(DataType::List(entry)) = self.expr_dtype(&list)
+            && let DataType::Struct(fields) = entry.as_ref()
+        {
+            // each converted from its own type, as the map converts it
+            let mut keys = Series::new_empty("key".into(), fields[0].dtype());
+            for (dtype, value) in constant_keys {
+                let key = Series::from_any_values_and_dtype("key".into(), &[value], &dtype, true)?;
+                keys.append(&key.strict_cast(fields[0].dtype())?)?;
+            }
+            ensure_unique_keys(&keys)?;
+        }
+        Ok(named(list.list().to_map(), name))
+    }
+
+    #[cfg(not(feature = "dtype-map"))]
+    fn visit_map_literal(
+        &mut self,
+        _entries: &[MapEntry],
+        _target: Option<(&DataType, &CastKind)>,
+    ) -> PolarsResult<Expr> {
+        polars_bail!(SQLInterface: "MAP requires the `dtype-map` feature")
+    }
+
+    /// Visit an entry of a struct or map literal, evaluating it if it is built from literals.
+    fn visit_literal_entry(&mut self, entry: &SQLExpr) -> PolarsResult<Expr> {
+        let expr = self.visit_expr(entry)?;
+        if !is_literal(&expr) && is_constant(&expr) {
+            fold_scalar(expr)
+        } else {
+            Ok(expr)
+        }
+    }
+
+    /// A map literal's entry cast as SQL casts, evaluated if it is a literal.
+    #[cfg(feature = "dtype-map")]
+    fn cast_entry(
+        &mut self,
+        entry: Expr,
+        dtype: &DataType,
+        cast_kind: &CastKind,
+    ) -> PolarsResult<Expr> {
+        let constant = is_literal(&entry);
+        let cast = self.cast_to(entry, dtype.clone(), cast_kind)?;
+        if constant {
+            fold_scalar(cast)
+        } else {
+            Ok(cast)
+        }
+    }
+
+    /// A map key with a concrete type, as a map needs: a literal takes its own (`1` is
+    /// `Int32`), a computed dynamic one the widest of its kind.
+    #[cfg(feature = "dtype-map")]
+    fn materialized_key(&self, key: Expr) -> Expr {
+        if let Expr::Literal(lv) = key {
+            return Expr::Literal(lv.materialize());
+        }
+        match self.expr_dtype(&key) {
+            Some(DataType::Unknown(UnknownKind::Int(_))) => key.strict_cast(DataType::Int64),
+            Some(DataType::Unknown(UnknownKind::Float)) => key.strict_cast(DataType::Float64),
+            _ => key,
+        }
+    }
+
     /// Visit a SQL `CAST` or `TRY_CAST` expression.
     ///
     /// e.g. `CAST(col AS INT)`, `col::int4`, or `TRY_CAST(col AS VARCHAR)`,
@@ -1701,14 +2628,70 @@ impl SQLExprVisitor<'_> {
                 polars_err!(SQLInterface: "use of FORMAT is not currently supported in CAST"),
             );
         }
+        // a map literal casts its entries, as Polars cannot cast map keys
+        #[cfg(feature = "dtype-map")]
+        if let SQLExpr::Map(map) = strip_parentheses(expr) {
+            let target = map_sql_dtype_to_polars(dtype)?;
+            if target.is_map() {
+                return self.visit_map_literal(&map.entries, Some((&target, cast_kind)));
+            }
+        }
         let expr = self.visit_expr(expr)?;
 
+        // A JSON value is its text, which the JSON operators read.
         #[cfg(feature = "json")]
         if dtype == &SQLDataType::JSON {
-            // @BROKEN: we cannot handle this.
-            return Ok(expr.str().json_decode(DataType::Struct(Vec::new())));
+            let typed = self.ctx.with_typed_subqueries(&expr)?;
+            let dtype = self.expr_dtype(&typed);
+            if matches!(dtype, None | Some(DataType::String)) {
+                // TRY_CAST would need to check that the text is JSON.
+                polars_ensure!(
+                    matches!(cast_kind, CastKind::Cast | CastKind::DoubleColon),
+                    SQLInterface: "only CAST of text to JSON is supported"
+                );
+            }
+            return Ok(match dtype {
+                None | Some(DataType::String) => expr.cast(DataType::String),
+                Some(dtype) if dtype.is_float() => {
+                    let text = expr.cast(DataType::String);
+                    when(text.clone().eq(lit("inf")))
+                        .then(lit("Infinity"))
+                        .when(text.clone().eq(lit("-inf")))
+                        .then(lit("-Infinity"))
+                        .otherwise(text)
+                },
+                Some(dtype @ DataType::Struct(_)) => {
+                    polars_ensure!(
+                        !dtype.contains_dtype_recursive(&DataType::Binary)
+                            && !dtype.contains_dtype_recursive(&DataType::BinaryOffset)
+                            && !dtype.contains_objects(),
+                        SQLInterface: "cannot cast {} to JSON", sql_type_name(&dtype)
+                    );
+                    when(expr.clone().is_not_null())
+                        .then(expr.struct_().json_encode())
+                        .otherwise(lit(NULL))
+                },
+                Some(dtype)
+                    if dtype.is_null() || dtype.is_bool() || dtype.is_primitive_numeric() =>
+                {
+                    expr.cast(DataType::String)
+                },
+                Some(dtype) => polars_bail!(
+                    SQLInterface: "cannot cast {} to JSON", sql_type_name(&dtype)
+                ),
+            });
         }
-        let polars_type = map_sql_dtype_to_polars(dtype)?;
+        self.cast_to(expr, map_sql_dtype_to_polars(dtype)?, cast_kind)
+    }
+
+    /// `expr` cast to `polars_type` as SQL casts: a string parses into a temporal type, and
+    /// only a nested value casts to a nested type.
+    fn cast_to(
+        &mut self,
+        expr: Expr,
+        polars_type: DataType,
+        cast_kind: &CastKind,
+    ) -> PolarsResult<Expr> {
         if nested_target_name(&polars_type).is_some() {
             // A scalar subquery only gets a type from its plan, and a window has the type of its
             // function (`OVER ()` partitions by a column that isn't in the schema).
@@ -1729,6 +2712,20 @@ impl SQLExprVisitor<'_> {
             }
         }
         let strict = matches!(cast_kind, CastKind::Cast | CastKind::DoubleColon);
+
+        if strict
+            && let Expr::Literal(lv) = &expr
+            && let Some(value) = lv.extract_str()
+            && !cast_reads(value, &polars_type)
+        {
+            polars_bail!(
+                InvalidOperation:
+                "cannot cast '{}' to {}: a cast reads a date with the year first, as in \
+                '2024-03-05'. Read another layout with a format, as in STRPTIME(s, '%d/%m/%Y').",
+                value,
+                sql_type_name(&polars_type)
+            );
+        }
 
         // `CAST(<string> AS DATE/TIME/TIMESTAMP)` parses rather than casts
         if matches!(
@@ -1785,8 +2782,12 @@ impl SQLExprVisitor<'_> {
                 bitstring_to_bytes_literal(b)?
             },
             SQLValue::SingleQuotedString(s) => lit(s.clone()),
+            SQLValue::Placeholder(p) if let Some(depth) = element_depth(p) => {
+                lambda_element(depth, self.ctx.lambda_depth)?
+            },
+            SQLValue::Placeholder(p) => param_lit(self.ctx.param(p)?.value().clone().into_static()),
             other => {
-                polars_bail!(SQLInterface: "value {:?} is not a supported literal type", other)
+                polars_bail!(SQLInterface: "value `{}` is not a supported literal type", other)
             },
         })
     }
@@ -1797,6 +2798,14 @@ impl SQLExprVisitor<'_> {
         value: &SQLValue,
         op: Option<&SQLUnaryOperator>,
     ) -> PolarsResult<AnyValue<'_>> {
+        polars_ensure!(
+            op.is_none()
+                || matches!(
+                    value,
+                    SQLValue::Number(..) | SQLValue::Null | SQLValue::Placeholder(_)
+                ),
+            SQLInterface: "unary operator `{}` is not supported for the value `{}`", op.unwrap(), value
+        );
         Ok(match value {
             SQLValue::Boolean(b) => AnyValue::Boolean(*b),
             SQLValue::DollarQuotedString(s) => AnyValue::StringOwned(s.clone().value.into()),
@@ -1818,7 +2827,7 @@ impl SQLExprVisitor<'_> {
                     // no op should be taken as plus.
                     Some(SQLUnaryOperator::Plus) | None => false,
                     Some(op) => {
-                        polars_bail!(SQLInterface: "unary op {:?} not supported for numeric SQL value", op)
+                        polars_bail!(SQLInterface: "unary op `{}` not supported for numeric SQL value", op)
                     },
                 };
                 parse_numeric_literal(s, negate)?
@@ -1836,7 +2845,20 @@ impl SQLExprVisitor<'_> {
                 }
             },
             SQLValue::SingleQuotedString(s) => AnyValue::StringOwned(s.as_str().into()),
-            other => polars_bail!(SQLInterface: "value {:?} is not currently supported", other),
+            SQLValue::Placeholder(p) if element_depth(p).is_some() => {
+                polars_bail!(SQLInterface: "a lambda parameter is not supported in a literal")
+            },
+            SQLValue::Placeholder(p) => {
+                let value = self.ctx.param(p)?;
+                match op {
+                    None | Some(SQLUnaryOperator::Plus) => value.value().clone().into_static(),
+                    Some(SQLUnaryOperator::Minus) => negate_param(value.value(), p)?,
+                    Some(op) => polars_bail!(
+                        SQLInterface: "unary op `{}` not supported for query parameter {}", op, p
+                    ),
+                }
+            },
+            other => polars_bail!(SQLInterface: "value `{}` is not currently supported", other),
         })
     }
 
@@ -1947,6 +2969,11 @@ impl SQLExprVisitor<'_> {
         Ok(if negated { low.or(high) } else { low.and(high) })
     }
 
+    /// The string input of a string operation, where a NULL literal is a NULL string.
+    fn visit_string_input(&mut self, expr: &SQLExpr) -> PolarsResult<Expr> {
+        Ok(null_as_string(self.visit_expr(expr)?))
+    }
+
     /// Visit a SQL `TRIM` function.
     /// See [sqlparser::ast::Expr::Trim] for more details
     fn visit_trim(
@@ -1960,14 +2987,16 @@ impl SQLExprVisitor<'_> {
             // TODO: allow compact snowflake/bigquery syntax?
             return Err(polars_err!(SQLSyntax: "unsupported TRIM syntax (custom chars)"));
         };
-        let expr = self.visit_expr(expr)?;
+        let expr = self.visit_string_input(expr)?;
         let trim_what = trim_what.as_ref().map(|e| self.visit_expr(e)).transpose()?;
         let trim_what = match trim_what {
             Some(Expr::Literal(lv)) if lv.extract_str().is_some() => {
                 Some(PlSmallStr::from_str(lv.extract_str().unwrap()))
             },
             None => None,
-            _ => return self.err(&expr),
+            _ => {
+                polars_bail!(SQLInterface: "TRIM characters that are not a string literal are not supported")
+            },
         };
         Ok(match (trim_where, trim_what) {
             (None | Some(TrimWhereField::Both), None) => {
@@ -1991,17 +3020,20 @@ impl SQLExprVisitor<'_> {
         substring_from: Option<&SQLExpr>,
         substring_for: Option<&SQLExpr>,
     ) -> PolarsResult<Expr> {
-        let e = self.visit_expr(expr)?;
+        let e = self.visit_string_input(expr)?;
 
         match (substring_from, substring_for) {
             // SUBSTRING(expr FROM start FOR length)
             (Some(from_expr), Some(for_expr)) => {
                 let start = self.visit_expr(from_expr)?;
-                let length = clip_substring_length(approximate_literal(self.visit_expr(for_expr)?));
+                let raw_length = approximate_literal(self.visit_expr(for_expr)?);
+                let length = clip_substring_length(raw_length.clone());
 
                 // note: SQL is 1-indexed, so we need to adjust the offsets accordingly
-                Ok(match (start.clone(), length.clone()) {
-                    (Expr::Literal(lv), _) | (_, Expr::Literal(lv)) if lv.is_null() => lit(lv),
+                let result = match (start.clone(), length.clone()) {
+                    (Expr::Literal(lv), _) | (_, Expr::Literal(lv)) if lv.is_null() => {
+                        null_reading(Some(DataType::String), &[e, start, length])
+                    },
                     (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if n < 0 => {
                         polars_bail!(SQLSyntax: "SUBSTR does not support negative length ({})", n)
                     },
@@ -2026,14 +3058,15 @@ impl SQLExprVisitor<'_> {
                             ))
                             .otherwise(e.str().slice(adjusted_start, length))
                     },
-                })
+                };
+                Ok(null_on_null_length(result, &raw_length))
             },
             // SUBSTRING(expr FROM start)
             (Some(from_expr), None) => {
                 let start = self.visit_expr(from_expr)?;
 
                 Ok(match start {
-                    Expr::Literal(lv) if lv.is_null() => lit(lv),
+                    Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) if n <= 0 => e,
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
                         e.str().slice(lit(n - 1), lit(LiteralValue::untyped_null()))
@@ -2151,10 +3184,6 @@ impl SQLExprVisitor<'_> {
             unreachable!()
         }
     }
-
-    fn err(&self, expr: &Expr) -> PolarsResult<Expr> {
-        polars_bail!(SQLInterface: "expression {:?} is not currently supported", expr);
-    }
 }
 
 /// parse a SQL expression to a polars expression
@@ -2175,19 +3204,27 @@ impl SQLExprVisitor<'_> {
 /// # }
 /// ```
 pub fn sql_expr<S: AsRef<str>>(s: S) -> PolarsResult<Expr> {
+    sql_expr_str(s.as_ref())
+}
+
+fn sql_expr_str(s: &str) -> PolarsResult<Expr> {
     let mut ctx = SQLContext::new();
-    let s = s.as_ref();
 
     // `sql_expr` should only translate expressions, not statements or clauses
-    let mut ast = sql_parser(s)?;
+    let (mut ast, taken) = sql_parser(s)?;
+    let has_lambdas = taken.has_lambdas;
+    taken.refuse()?;
     if let Token::Word(word) = &ast.peek_token().token {
         if keywords::RESERVED_FOR_COLUMN_ALIAS.contains(&word.keyword) {
             polars_bail!(SQLInterface: "expected an expression (found '{}' clause)", word.value)
         }
     }
-    let expr = ast
+    let mut expr = ast
         .parse_select_item()
         .map_err(|_| polars_err!(SQLInterface: "unable to parse '{}' as Expr", s))?;
+    if has_lambdas {
+        resolve_lambda_params(&mut expr);
+    }
 
     // ensure all input was consumed; remaining tokens indicate invalid trailing SQL
     match &ast.peek_token().token {
@@ -2201,10 +3238,12 @@ pub fn sql_expr<S: AsRef<str>>(s: S) -> PolarsResult<Expr> {
     }
     let expr = match &expr {
         SelectItem::ExprWithAlias { expr, alias } => {
-            let expr = parse_sql_expr(expr, &mut ctx, None)?;
+            let expr = parse_sql_expr(expr, &mut ctx, None).map_err(|e| complete_location(e, s))?;
             expr.alias(alias.value.as_str())
         },
-        SelectItem::UnnamedExpr(expr) => parse_sql_expr(expr, &mut ctx, None)?,
+        SelectItem::UnnamedExpr(expr) => {
+            parse_sql_expr(expr, &mut ctx, None).map_err(|e| complete_location(e, s))?
+        },
         _ => polars_bail!(SQLInterface: "unable to parse '{}' as Expr", s),
     };
     // The expression is used in a DataFrame query, whose row order must be kept.
@@ -2251,19 +3290,119 @@ pub(crate) fn interval_to_duration(interval: &Interval, fixed: bool) -> PolarsRe
                 ..
             }),
             Some(unit),
-        ) if n.bytes().all(|b| b.is_ascii_digit()) => Cow::Owned(format!("{n} {unit}")),
+        ) if is_signed_integer(n) => Cow::Owned(format!("{n} {unit}")),
         _ => polars_bail!(SQLSyntax: "invalid interval {:?}", interval),
     };
-    if s.contains('-') {
-        polars_bail!(SQLInterface: "minus signs are not yet supported in interval strings; found '{}'", s)
-    }
+    let (unsigned, negative) = split_interval_sign(&s)?;
     // years, quarters, and months do not have a fixed duration; these
     // interval parts can only be used with respect to a reference point
-    let duration = Duration::try_parse_interval(&s)?;
+    let duration = Duration::try_parse_interval(&unsigned)?;
+    let duration = if negative && !duration.is_zero() {
+        -duration
+    } else {
+        duration
+    };
     if fixed && duration.months() != 0 {
         polars_bail!(SQLSyntax: "fixed-duration interval cannot contain years, quarters, or months; found {}", s)
     };
     Ok(duration)
+}
+
+/// A date moved by an interval with a time of day becomes a timestamp.
+fn promote_date(base: Expr, dtype: Option<DataType>, duration: &Duration) -> Expr {
+    if dtype != Some(DataType::Date) || duration.nanoseconds() == 0 {
+        return base;
+    }
+    let time_unit = if duration.nanoseconds() % 1_000 == 0 {
+        TimeUnit::Microseconds
+    } else {
+        TimeUnit::Nanoseconds
+    };
+    base.strict_cast(DataType::Datetime(time_unit, None))
+}
+
+/// An INTERVAL literal under parentheses and unary signs, and whether the signs negate it.
+fn signed_interval(mut expr: &SQLExpr) -> Option<(&Interval, bool)> {
+    let mut negated = false;
+    loop {
+        match expr {
+            SQLExpr::Nested(inner)
+            | SQLExpr::UnaryOp {
+                op: SQLUnaryOperator::Plus,
+                expr: inner,
+            } => expr = inner,
+            SQLExpr::UnaryOp {
+                op: SQLUnaryOperator::Minus,
+                expr: inner,
+            } => {
+                negated = !negated;
+                expr = inner;
+            },
+            SQLExpr::Interval(interval) => return Some((interval, negated)),
+            _ => return None,
+        }
+    }
+}
+
+fn is_signed_integer(s: &str) -> bool {
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// An interval string without the signs of its parts, and whether it is negative. Each part
+/// may have its own sign (`'-1 month -2 days'`), but a `Duration` has one sign for all parts,
+/// so parts with different signs are refused.
+fn split_interval_sign(s: &str) -> PolarsResult<(Cow<'_, str>, bool)> {
+    if !s.contains(['-', '+']) {
+        return Ok((Cow::Borrowed(s), false));
+    }
+    let mut unsigned = String::with_capacity(s.len());
+    let mut pending_sign = None;
+    let mut negative = None;
+    let mut in_number = false;
+    for c in s.chars() {
+        match c {
+            '-' | '+' if pending_sign.is_none() && !in_number => {
+                pending_sign = Some(c == '-');
+                continue;
+            },
+            '0'..='9' | '.' => {
+                if !in_number {
+                    let part_negative = pending_sign.take().unwrap_or(false);
+                    polars_ensure!(
+                        *negative.get_or_insert(part_negative) == part_negative,
+                        SQLInterface: "interval parts with different signs are not supported; found '{}'", s
+                    );
+                }
+                in_number = true;
+            },
+            ' ' => in_number = false,
+            _ => {
+                polars_ensure!(
+                    pending_sign.is_none(),
+                    SQLSyntax: "a sign in an interval string must come before a number; found '{}'", s
+                );
+                in_number = false;
+            },
+        }
+        unsigned.push(c);
+    }
+    polars_ensure!(
+        pending_sign.is_none(),
+        SQLSyntax: "a sign in an interval string must come before a number; found '{}'", s
+    );
+    Ok((Cow::Owned(unsigned), negative.unwrap_or(false)))
+}
+
+/// A NULL literal without a type as a NULL string; other expressions as they are.
+pub(crate) fn null_as_string(expr: Expr) -> Expr {
+    if let Expr::Literal(lv) = &expr
+        && lv.get_datatype().is_null()
+    {
+        expr.cast(DataType::String)
+    } else {
+        expr
+    }
 }
 
 pub(crate) fn parse_sql_expr(
@@ -2312,11 +3451,22 @@ pub(crate) fn parse_sql_array(expr: &SQLExpr, ctx: &mut SQLContext) -> PolarsRes
             };
             visitor.array_expr_to_series(arr.elem.as_slice())
         },
-        _ => polars_bail!(SQLSyntax: "Expected array expression, found {:?}", expr),
+        SQLExpr::Value(ValueWithSpan {
+            value: SQLValue::Placeholder(p),
+            ..
+        }) => match ctx.param(p)?.value() {
+            AnyValue::List(s) => Ok(s.clone()),
+            _ => polars_bail!(SQLSyntax: "Expected array expression, found query parameter {}", p),
+        },
+        _ => polars_bail!(SQLSyntax: "Expected array expression, found `{}`", expr),
     }
 }
 
-pub(crate) fn parse_extract_date_part(expr: Expr, field: &DateTimeField) -> PolarsResult<Expr> {
+pub(crate) fn parse_extract_date_part(
+    expr: Expr,
+    field: &DateTimeField,
+    dtype: Option<DataType>,
+) -> PolarsResult<Expr> {
     let field = match field {
         // handle 'DATE_PART' and all valid abbreviations/alternates
         DateTimeField::Custom(Ident { value, .. }) => {
@@ -2351,6 +3501,28 @@ pub(crate) fn parse_extract_date_part(expr: Expr, field: &DateTimeField) -> Pola
         },
         _ => field,
     };
+    // A date is midnight of its day.
+    let expr = if dtype == Some(DataType::Date)
+        && matches!(
+            field,
+            DateTimeField::Hour
+                | DateTimeField::Hours
+                | DateTimeField::Minute
+                | DateTimeField::Minutes
+                | DateTimeField::Second
+                | DateTimeField::Seconds
+                | DateTimeField::Millisecond
+                | DateTimeField::Milliseconds
+                | DateTimeField::Microsecond
+                | DateTimeField::Microseconds
+                | DateTimeField::Nanosecond
+                | DateTimeField::Nanoseconds
+                | DateTimeField::Time
+        ) {
+        expr.cast(DataType::Datetime(TimeUnit::Microseconds, None))
+    } else {
+        expr
+    };
     Ok(match field {
         DateTimeField::Millisecond | DateTimeField::Milliseconds => {
             (expr.clone().dt().second() * typed_lit(1_000f64))
@@ -2366,6 +3538,10 @@ pub(crate) fn parse_extract_date_part(expr: Expr, field: &DateTimeField) -> Pola
         DateTimeField::Time => expr.dt().time(),
         #[cfg(feature = "timezones")]
         DateTimeField::Timezone => expr.dt().base_utc_offset().dt().total_seconds(false),
+        DateTimeField::Epoch if dtype == Some(DataType::Date) => {
+            (expr.cast(DataType::Int32).cast(DataType::Int64) * typed_lit(86_400i64))
+                .cast(DataType::Float64)
+        },
         DateTimeField::Epoch => {
             expr.clone()
                 .dt()
@@ -2417,12 +3593,32 @@ pub(crate) fn sql_position(e: Expr, substring: Expr) -> Expr {
     let found = e
         .clone()
         .str()
-        .find(substring.clone(), true)
+        .find_literal(substring.clone())
         .cast(DataType::Int64)
         + typed_lit(1i64);
     when(e.is_null().or(substring.is_null()))
         .then(lit(LiteralValue::untyped_null()))
         .otherwise(found.fill_null(typed_lit(0i64)))
+}
+
+/// A NULL of `dtype`, for a call with a NULL argument. An aggregate in `inputs` is still read,
+/// so that the call stays an aggregate; the first one names the result.
+pub(crate) fn null_reading(dtype: Option<DataType>, inputs: &[Expr]) -> Expr {
+    let null = match &dtype {
+        Some(dtype) => Scalar::null(dtype.clone()).lit(),
+        None => lit(LiteralValue::untyped_null()),
+    };
+    let read = |e: Expr| match &dtype {
+        Some(dtype) => e.cast(dtype.clone()),
+        None => e,
+    };
+    inputs
+        .iter()
+        .rev()
+        .filter(|e| has_marked_aggregate(e))
+        .fold(null, |acc, e| {
+            when(lit(false)).then(read(e.clone())).otherwise(acc)
+        })
 }
 
 /// The 0-indexed offset of a 1-indexed SUBSTRING start.
@@ -2434,8 +3630,71 @@ pub(crate) fn substring_offset(start: Expr) -> Expr {
 pub(crate) fn clip_substring_length(length: Expr) -> Expr {
     match length {
         Expr::Literal(_) => length,
-        _ => length.clip_min(lit(0)),
+        _ => numeric_length(length).clip_min(lit(0)),
     }
+}
+
+/// A length column as a number. Adding 0 keeps the dtype of a number, and gives a length of the
+/// Null dtype an integer dtype.
+pub(crate) fn numeric_length(length: Expr) -> Expr {
+    length + Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(0)))
+}
+
+/// `result`, or NULL where the SUBSTRING `length` is NULL, which `str.slice` reads as the rest
+/// of the string.
+pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
+    match (&result, length) {
+        (Expr::Literal(lv), _) if lv.is_null() => result,
+        (_, Expr::Literal(_)) => result,
+        _ => when(length.clone().is_not_null())
+            .then(result)
+            .otherwise(lit(LiteralValue::untyped_null())),
+    }
+}
+
+/// `xs[lower:upper]`: the elements from 1-based position `lower` to `upper`, both included. A
+/// negative position counts from the end, a missing one is the start or the end, and a NULL one
+/// gives NULL.
+fn list_slice_one_indexed(xs: Expr, lower: Option<Expr>, upper: Option<Expr>) -> Expr {
+    let int = |e: &Option<Expr>| match e {
+        None => Some(None),
+        Some(Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if *n > 0 => Some(Some(*n)),
+        _ => None,
+    };
+    if let (Some(lower), Some(upper)) = (int(&lower), int(&upper)) {
+        let offset = lower.unwrap_or(1) - 1;
+        let length = match upper {
+            Some(upper) => lit((upper - offset).max(0)),
+            None => lit(LiteralValue::untyped_null()),
+        };
+        return xs.list().slice(lit(offset), length);
+    }
+    let len = xs.clone().list().len().cast(DataType::Int64);
+    // The 0-based start, and the end that is not included.
+    let start = match lower {
+        None => lit(0i64),
+        Some(lower) => {
+            let lower = lower.cast(DataType::Int64);
+            when(lower.clone().lt(lit(0)))
+                .then(len.clone() + lower.clone())
+                .otherwise(lower - lit(1))
+                .clip_min(lit(0))
+        },
+    };
+    let Some(upper) = upper else {
+        return xs.list().slice(start, lit(LiteralValue::untyped_null()));
+    };
+    let upper = upper.cast(DataType::Int64);
+    let end = when(upper.clone().lt(lit(0)))
+        .then(len + upper.clone() + lit(1))
+        .otherwise(upper.clone());
+    // A NULL length would slice to the end.
+    when(upper.is_not_null())
+        .then(
+            xs.list()
+                .slice(start.clone(), (end - start).clip_min(lit(0))),
+        )
+        .otherwise(lit(LiteralValue::untyped_null()))
 }
 
 /// Allow an expression that represents a 1-indexed parameter to
@@ -2500,6 +3759,16 @@ pub(crate) fn resolve_compound_identifier(
     };
     let mut remaining_idents = idents.iter().skip(qualifier_len);
 
+    // a SELECT alias of a struct, read by an item after it
+    if lf.is_none()
+        && !active_schema.is_some_and(|schema| schema.contains(&ident_root.value))
+        && let Some(expr) = ctx.select_aliases.get(ident_root.value.as_str()).cloned()
+    {
+        let typed = ctx.with_typed_subqueries(&expr)?;
+        let dtype = ctx.expr_dtype(&typed, active_schema);
+        return read_struct_fields(expr, dtype.as_ref(), &idents[1..]);
+    }
+
     // get schema from table (or the active/default schema)
     let schema = if let Some(ref mut lf) = lf {
         lf.schema_with_arenas(&mut ctx.lp_arena, &mut ctx.expr_arena)?
@@ -2509,33 +3778,7 @@ pub(crate) fn resolve_compound_identifier(
 
     // handle simple/unqualified column reference with no schema
     if lf.is_none() && schema.is_empty() {
-        let (mut column, mut dtype): (Expr, Option<&DataType>) =
-            (col(ident_root.value.as_str()), None);
-
-        // traverse the remaining struct field path (if any)
-        for ident in remaining_idents {
-            let name = ident.value.as_str();
-            match dtype {
-                Some(DataType::Struct(fields)) if is_wildcard(ident) => {
-                    return Ok(fields
-                        .iter()
-                        .map(|fld| struct_field(column.clone(), fld.name.clone()))
-                        .collect());
-                },
-                Some(DataType::Struct(fields)) => {
-                    dtype = fields
-                        .iter()
-                        .find(|fld| fld.name == name)
-                        .map(|fld| &fld.dtype);
-                },
-                Some(dtype) if is_wildcard(ident) => {
-                    polars_bail!(SQLSyntax: "cannot expand '*' on non-Struct dtype; found {:?}", dtype)
-                },
-                _ => dtype = None,
-            }
-            column = struct_field(column, name);
-        }
-        return Ok(vec![column]);
+        return read_struct_fields(col(ident_root.value.as_str()), None, remaining_idents);
     }
 
     let name_ident = remaining_idents.next().unwrap();
@@ -2585,8 +3828,18 @@ pub(crate) fn resolve_compound_identifier(
         };
 
     // additional ident levels index into struct fields (eg: "df.col.field.nested_field")
-    let (mut column, mut dtype) = col_dtype?;
-    for ident in remaining_idents {
+    let (column, dtype) = col_dtype?;
+    read_struct_fields(column, dtype, remaining_idents)
+}
+
+/// `column`, of type `dtype` if known, with the struct fields `idents` read in turn; a `*`
+/// expands the fields of a struct.
+fn read_struct_fields<'a>(
+    mut column: Expr,
+    mut dtype: Option<&DataType>,
+    idents: impl IntoIterator<Item = &'a Ident>,
+) -> PolarsResult<Vec<Expr>> {
+    for ident in idents {
         let name = ident.value.as_str();
         match dtype {
             Some(DataType::Struct(fields)) if is_wildcard(ident) => {
@@ -2604,9 +3857,7 @@ pub(crate) fn resolve_compound_identifier(
             Some(dtype) if is_wildcard(ident) => {
                 polars_bail!(SQLSyntax: "cannot expand '*' on non-Struct dtype; found {:?}", dtype)
             },
-            _ => {
-                dtype = None;
-            },
+            _ => dtype = None,
         }
         column = struct_field(column, name);
     }
@@ -2636,6 +3887,38 @@ pub(crate) fn is_decimal_literal_valued(expr: &Expr) -> bool {
                 && (is_decimal_literal_valued(truthy) || is_decimal_literal_valued(falsy))
         },
         e => decimal_literal(e).is_some(),
+    }
+}
+
+/// `-value` for the query parameter `p`. An integer that doesn't fit its type widens to Int128.
+fn negate_param(value: &AnyValue, p: &str) -> PolarsResult<AnyValue<'static>> {
+    let dtype = value.dtype();
+    let negated = match value {
+        AnyValue::Float32(v) => Some(AnyValue::Float32(-v)),
+        AnyValue::Float64(v) => Some(AnyValue::Float64(-v)),
+        AnyValue::Decimal(v, precision, scale) => Some(AnyValue::Decimal(-v, *precision, *scale)),
+        AnyValue::Duration(v, unit) => v.checked_neg().map(|v| AnyValue::Duration(v, *unit)),
+        _ if dtype.is_integer() => value
+            .extract::<i128>()
+            .and_then(i128::checked_neg)
+            .map(|v| {
+                let v = AnyValue::Int128(v);
+                v.strict_cast(&dtype).map_or(v, |v| v.into_static())
+            }),
+        _ => polars_bail!(
+            SQLInterface: "cannot negate query parameter {} of type {}", p, dtype
+        ),
+    };
+    negated.ok_or_else(|| polars_err!(ComputeError: "negating query parameter {} overflows", p))
+}
+
+/// The literal of the query parameter value `value`. An Int64 or Float64 value acts as a
+/// numeric literal.
+fn param_lit(value: AnyValue<'static>) -> Expr {
+    match value {
+        AnyValue::Int64(v) => lit(v),
+        AnyValue::Float64(v) => lit(v),
+        v => Scalar::new(v.dtype(), v).lit(),
     }
 }
 
@@ -2697,6 +3980,102 @@ pub(crate) fn decimal_literal_to_f64(expr: &Expr) -> Option<f64> {
 /// A decimal literal as a dynamic float literal.
 pub(crate) fn approximate_literal(expr: Expr) -> Expr {
     decimal_literal_to_f64(&expr).map_or(expr, lit)
+}
+
+/// `expr` named `name`, if any.
+fn named(expr: Expr, name: Option<PlSmallStr>) -> Expr {
+    match name {
+        Some(name) => expr.alias(name),
+        None => expr,
+    }
+}
+
+/// The name an expression gets: a struct or map is named after its first entry, as an
+/// expression is named after its first input. An array literal has an empty name.
+fn entry_name(expr: &Expr) -> Option<PlSmallStr> {
+    match expr {
+        Expr::Alias(inner, name) if name.is_empty() => entry_name(inner),
+        _ => expr_output_name(expr).ok(),
+    }
+}
+
+/// The type and value of a literal, possibly named, with a concrete type in place of a
+/// dynamic one (`dyn int`).
+fn literal_value(expr: &Expr) -> Option<(DataType, AnyValue<'static>)> {
+    match expr {
+        Expr::Alias(inner, _) => literal_value(inner),
+        Expr::Literal(lv) if lv.is_scalar() => {
+            let lv = lv.clone().materialize();
+            Some((lv.get_datatype(), lv.to_any_value()?.into_static()))
+        },
+        _ => None,
+    }
+}
+
+/// Whether `expr` is built from literals only, by operators and casts.
+fn is_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(lv) => lv.is_scalar(),
+        Expr::Alias(inner, _) | Expr::Cast { expr: inner, .. } => is_constant(inner),
+        Expr::BinaryExpr { left, right, .. } => is_constant(left) && is_constant(right),
+        Expr::Ternary {
+            predicate,
+            truthy,
+            falsy,
+        } => is_constant(predicate) && is_constant(truthy) && is_constant(falsy),
+        _ => false,
+    }
+}
+
+/// A Series of the literal `values` in the common type of their types (a NULL keeps its
+/// type), raising if a value doesn't fit it.
+#[cfg(feature = "dtype-map")]
+fn series_of_literals(
+    name: &str,
+    values: Vec<(DataType, AnyValue<'static>)>,
+) -> PolarsResult<Series> {
+    let dtype = values.iter().try_fold(DataType::Null, |acc, (dtype, _)| {
+        try_get_supertype(&acc, dtype)
+    })?;
+    let values: Vec<AnyValue> = values.into_iter().map(|(_, value)| value).collect();
+    let s = Series::from_any_values_and_dtype(name.into(), &values, &dtype, false)?;
+    let n_null = values.iter().filter(|v| v.is_null()).count();
+    polars_ensure!(
+        s.null_count() == n_null,
+        SQLInterface: "literal values don't fit their common type {}", dtype
+    );
+    Ok(s)
+}
+
+/// Refuse map keys that repeat, compared as the map compares them.
+#[cfg(feature = "dtype-map")]
+fn ensure_unique_keys(keys: &Series) -> PolarsResult<()> {
+    if keys.n_unique()? == keys.len() {
+        return Ok(());
+    }
+    // the first key that an earlier one repeats
+    let at = (1..keys.len())
+        .find(|&i| keys.head(Some(i + 1)).n_unique().is_ok_and(|n| n <= i))
+        .unwrap();
+    polars_bail!(SQLInterface: "map literal has a duplicate key {}", keys.get(at)?)
+}
+
+/// Whether `expr` is a literal, possibly named.
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Alias(inner, _) => is_literal(inner),
+        _ => false,
+    }
+}
+
+/// `expr` without enclosing parentheses.
+#[cfg(feature = "dtype-map")]
+fn strip_parentheses(expr: &SQLExpr) -> &SQLExpr {
+    match expr {
+        SQLExpr::Nested(inner) => strip_parentheses(inner),
+        _ => expr,
+    }
 }
 
 /// Best-effort dtype for an expression; `None` if it cannot be resolved.

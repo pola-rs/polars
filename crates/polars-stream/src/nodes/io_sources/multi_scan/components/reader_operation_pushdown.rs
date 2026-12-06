@@ -12,6 +12,8 @@ pub struct ReaderOperationPushdown<'a> {
     pub file_projection: Projection,
     pub reader_capabilities: ReaderCapabilities,
     pub external_filter_mask: Option<ExternalFilterMask>,
+    /// The predicate must run after the equality delete probe.
+    pub keep_predicate_in_post: bool,
     /// Operations will be `take()`en out when pushed.
     pub extra_ops_post: &'a mut ExtraOperations,
 }
@@ -31,6 +33,7 @@ impl ReaderOperationPushdown<'_> {
             file_projection,
             reader_capabilities,
             external_filter_mask,
+            keep_predicate_in_post,
             extra_ops_post,
         } = self;
 
@@ -69,7 +72,9 @@ impl ReaderOperationPushdown<'_> {
         };
 
         let pre_slice = match &extra_ops_post.pre_slice {
-            Some(Slice::Positive { .. }) if reader_capabilities.contains(RC::PRE_SLICE) => {
+            Some(Slice::Positive { .. } | Slice::PositiveUnbounded { .. })
+                if reader_capabilities.contains(RC::PRE_SLICE) =>
+            {
                 extra_ops_post.pre_slice.take()
             },
 
@@ -84,6 +89,7 @@ impl ReaderOperationPushdown<'_> {
 
         let push_predicate = !(unsupported_resolved_mapped_projection
             || unsupported_external_filter_mask
+            || keep_predicate_in_post
             || extra_ops_post.predicate.is_none()
             || (extra_ops_post.row_index.is_some() || extra_ops_post.pre_slice.is_some())
             || !reader_capabilities.contains(RC::PARTIAL_FILTER));

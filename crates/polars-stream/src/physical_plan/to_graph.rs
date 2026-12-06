@@ -6,7 +6,7 @@ use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashSet, PlIndexSet, PlRandomState};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_ensure, polars_err};
-use polars_expr::groups::new_hash_grouper;
+use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::planner::{ExpressionConversionState, create_physical_expr, create_window_expr};
 use polars_expr::reduce::into_reduction;
 use polars_expr::state::ExecutionState;
@@ -26,6 +26,7 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
+use polars_utils::slice_enum::Slice;
 use recursive::recursive;
 use slotmap::{DenseSlotMap, SecondaryMap};
 
@@ -42,6 +43,7 @@ use crate::nodes::io_sources::multi_scan;
 use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
+use crate::nodes::joins::cross_join::{CrossJoinColumn, CrossJoinNode, CrossJoinPredicate};
 use crate::nodes::joins::merge_join::MergeJoinNode;
 use crate::physical_plan::lower_expr::compute_output_schema;
 use crate::physical_plan::lower_group_by::augmented_group_by_input_schema;
@@ -170,14 +172,10 @@ fn to_graph_rec<'a>(
             return Ok(node);
         },
 
-        StreamingSlice {
-            input,
-            offset,
-            length,
-        } => {
+        StreamingSlice { input, slice } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.graph.add_node(
-                nodes::streaming_slice::StreamingSliceNode::new(*offset, *length),
+                nodes::streaming_slice::StreamingSliceNode::new(Some(*slice)),
                 [(input_key, input.port)],
             )
         },
@@ -192,14 +190,14 @@ fn to_graph_rec<'a>(
 
         NegativeSlice {
             input,
-            offset,
+            offset_from_end,
             length,
         } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.add_node_with_metrics(
                 |registry| {
                     nodes::negative_slice::NegativeSliceNode::new(
-                        *offset,
+                        Slice::tail(*offset_from_end).to_signed_offset_len().0,
                         *length,
                         registry.task_metrics(),
                     )
@@ -796,8 +794,10 @@ fn to_graph_rec<'a>(
             by_column,
             slice,
             sort_options,
+            projection,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let projection = projection.as_ref().map(|(names, _)| names.to_vec());
             let [by] = by_column.as_slice() else {
                 unreachable!()
             };
@@ -812,6 +812,7 @@ fn to_graph_rec<'a>(
                     nodes::sort::SortNode::new(
                         key,
                         input_schema,
+                        projection,
                         *slice,
                         sort_options.clone(),
                         registry.task_metrics(),
@@ -882,11 +883,39 @@ fn to_graph_rec<'a>(
             )
         },
 
+        #[cfg(feature = "range")]
+        IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => {
+            let name = node.output_schema(0).get_at_index(0).unwrap().0.clone();
+            let start_key = to_graph_rec(start.node, ctx)?;
+            let end_key = to_graph_rec(end.node, ctx)?;
+            let start_schema = start.output_schema(ctx.phys_sm).clone();
+            let end_schema = end.output_schema(ctx.phys_sm).clone();
+            ctx.add_node_with_metrics(
+                |registry| {
+                    nodes::int_range::IntRangeNode::new(
+                        name,
+                        dtype.clone(),
+                        *step,
+                        start_schema,
+                        end_schema,
+                        registry.task_metrics(),
+                    )
+                },
+                [(start_key, start.port), (end_key, end.port)],
+            )
+        },
+
         #[cfg(feature = "cum_agg")]
         CumAgg { input, kind } => {
             let input_key = to_graph_rec(input.node, ctx)?;
+            let (_, dtype) = node.output_schema(0).get_at_index(0).unwrap();
             ctx.graph.add_node(
-                nodes::cum_agg::CumAggNode::new(*kind),
+                nodes::cum_agg::CumAggNode::new(*kind, dtype.clone()),
                 [(input_key, input.port)],
             )
         },
@@ -1085,6 +1114,7 @@ fn to_graph_rec<'a>(
             cloud_options,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
@@ -1103,6 +1133,13 @@ fn to_graph_rec<'a>(
         } => {
             let hive_parts = hive_parts.clone();
 
+            let predicate_is_fallible = predicate.as_ref().is_some_and(|pred| {
+                !polars_plan::plans::is_infallible_predicate_rec(
+                    pred.node(),
+                    ctx.expr_arena,
+                    output_schema,
+                )
+            });
             let predicate = predicate
                 .as_ref()
                 .map(|pred| {
@@ -1111,6 +1148,7 @@ fn to_graph_rec<'a>(
                         ctx.expr_arena,
                         output_schema,
                         hive_parts.as_ref().map(|hp| hp.df().schema().as_ref()),
+                        include_file_paths.as_deref(),
                         &mut ctx.expr_conversion_state,
                         true, // create_skip_batch_predicate
                         file_reader_builder
@@ -1162,6 +1200,7 @@ fn to_graph_rec<'a>(
 
                     Ok(Some(multi_scan::components::predicate::Predicate {
                         scan_io_predicate,
+                        fallible: predicate_is_fallible,
                         #[cfg(feature = "python")]
                         py_filter_exprs,
                     }))
@@ -1173,10 +1212,11 @@ fn to_graph_rec<'a>(
             let cloud_options = cloud_options.clone();
 
             let final_output_schema = output_schema.clone();
+            let output_schema_after_predicate = output_schema_after_predicate.clone();
             let file_projection_builder = file_projection_builder.clone();
 
             let row_index = row_index.clone();
-            let pre_slice = pre_slice.clone();
+            let pre_slice = *pre_slice;
             let hive_parts = hive_parts.map(Arc::new);
             let include_file_paths = include_file_paths.clone();
             let extra_columns_policy = *extra_columns_policy;
@@ -1199,6 +1239,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,
@@ -1233,6 +1274,7 @@ fn to_graph_rec<'a>(
             key_per_input,
             fused_agg_inputs_per_input,
             aggs_per_input,
+            key_ranges,
         } => {
             let mut key_ports = Vec::new();
             let mut key_schema_per_input = Vec::new();
@@ -1353,16 +1395,20 @@ fn to_graph_rec<'a>(
             let key_schema = key_schema_per_input.swap_remove(0);
             assert!(key_schema_per_input.iter().all(|s| **s == *key_schema));
 
-            let grouper = new_hash_grouper(key_schema.clone());
+            let key_encoder = KeyEncoder::new(key_schema, true, key_ranges);
+            if config::verbose()
+                && let Some(layout) = key_encoder.describe_packed()
+            {
+                eprintln!("group-by packed keys: {layout}");
+            }
             let output_schema = node.output_schema(0).clone();
             let num_pipelines = ctx.num_pipelines;
             ctx.add_node_with_metrics(
                 |registry| {
                     nodes::group_by::GroupByNode::new(
-                        key_schema,
+                        key_encoder,
                         key_selectors_per_input,
                         reductions_per_input,
-                        grouper,
                         grouped_reduction_cols,
                         payload_per_input,
                         grouped_reductions,
@@ -1528,6 +1574,9 @@ fn to_graph_rec<'a>(
             args,
             fused_predicate: _,
             runtime_filters: _,
+            estimated_rows: _,
+            key_ranges,
+            pre_drop_schema: _,
         }
         | SemiAntiJoin {
             input_left,
@@ -1538,6 +1587,8 @@ fn to_graph_rec<'a>(
             output_bool: _,
             runtime_filters: _,
             estimated_rows: _,
+            key_ranges,
+            pre_drop_schema: _,
         } => {
             let args = args.clone();
             let output_schema = node.output_schema(0).clone();
@@ -1587,6 +1638,14 @@ fn to_graph_rec<'a>(
 
             let unique_key_schema =
                 compute_output_schema(&left_input_schema, &unique_left_on, ctx.expr_arena)?;
+            // The size estimates of an anti join hash its left keys with nulls as valid keys.
+            let nulls_in_key = args.nulls_equal || args.how.is_anti();
+            let key_encoder = KeyEncoder::new(unique_key_schema, nulls_in_key, key_ranges);
+            if config::verbose()
+                && let Some(layout) = key_encoder.describe_packed()
+            {
+                eprintln!("join packed keys: {layout}");
+            }
             let num_pipelines = ctx.num_pipelines;
 
             match node.kind {
@@ -1599,7 +1658,7 @@ fn to_graph_rec<'a>(
                 } => ctx.try_add_node_with_metrics(
                     |registry| {
                         nodes::joins::semi_anti_join::SemiAntiJoinNode::new(
-                            unique_key_schema,
+                            key_encoder,
                             output_schema,
                             left_key_selectors,
                             right_key_selectors,
@@ -1619,8 +1678,17 @@ fn to_graph_rec<'a>(
                 EquiJoin {
                     ref fused_predicate,
                     ref runtime_filters,
+                    estimated_rows,
+                    ref pre_drop_schema,
                     ..
                 } => {
+                    // The predicate reads columns a fused drop does not output.
+                    let candidate_schema = pre_drop_schema
+                        .clone()
+                        .filter(|_| fused_predicate.is_some());
+                    let predicate_input_schema =
+                        candidate_schema.as_ref().unwrap_or(&output_schema);
+
                     // Compiled against a narrow frame of exactly the columns it reads, in
                     // the order the node gathers them.
                     let fused_predicate = fused_predicate
@@ -1634,7 +1702,7 @@ fn to_graph_rec<'a>(
                             names.dedup();
 
                             let fused_predicate_schema =
-                                Arc::new(output_schema.try_project(names.iter())?);
+                                Arc::new(predicate_input_schema.try_project(names.iter())?);
                             PolarsResult::Ok((
                                 create_stream_expr(fused_predicate, ctx, &fused_predicate_schema)?,
                                 fused_predicate_schema,
@@ -1649,12 +1717,14 @@ fn to_graph_rec<'a>(
                                 right_input_schema,
                                 left_key_schema,
                                 right_key_schema,
-                                unique_key_schema,
+                                key_encoder,
                                 output_schema,
+                                candidate_schema,
                                 left_key_selectors,
                                 right_key_selectors,
                                 fused_predicate,
                                 runtime_filters.clone(),
+                                estimated_rows,
                                 args,
                                 num_pipelines,
                                 registry.task_metrics(),
@@ -1681,6 +1751,7 @@ fn to_graph_rec<'a>(
             nulls_last,
             keys_row_encoded,
             args,
+            pre_drop_schema,
         } => {
             let args = args.clone();
             let left_input_key = to_graph_rec(input_left.node, ctx)?;
@@ -1695,6 +1766,7 @@ fn to_graph_rec<'a>(
                         left_input_schema,
                         right_input_schema,
                         output_schema,
+                        pre_drop_schema.clone(),
                         left_on.clone(),
                         right_on.clone(),
                         tmp_left_key_col.clone(),
@@ -1717,19 +1789,68 @@ fn to_graph_rec<'a>(
             input_left,
             input_right,
             args,
+            fused_predicate,
         } => {
             let args = args.clone();
             let left_input_key = to_graph_rec(input_left.node, ctx)?;
             let right_input_key = to_graph_rec(input_right.node, ctx)?;
             let left_input_schema = input_left.output_schema(ctx.phys_sm).clone();
             let right_input_schema = input_right.output_schema(ctx.phys_sm).clone();
+            let fused_predicate = if let Some((predicate, joined_schema)) = fused_predicate {
+                let left_width = left_input_schema.len();
+                let column = |name: &PlSmallStr| {
+                    // A cross join emits every left column, then every right column
+                    // under its joined name, including any suffix.
+                    let index = joined_schema.index_of(name).unwrap();
+                    CrossJoinColumn {
+                        is_left: index < left_width,
+                        index: if index < left_width {
+                            index
+                        } else {
+                            index - left_width
+                        },
+                        name: name.clone(),
+                    }
+                };
+                let predicate_schema = {
+                    let names: PlHashSet<_> =
+                        aexpr_to_leaf_names_iter(predicate.node(), ctx.expr_arena).collect();
+                    let operand_names = joined_schema
+                        .iter_names()
+                        .filter(|name| names.contains(name));
+                    Arc::new(joined_schema.try_project(operand_names)?)
+                };
+                let expr = create_stream_expr(predicate, ctx, &predicate_schema)?;
+                let mut output_only = Vec::new();
+                let output_operand_indices = node
+                    .output_schema(0)
+                    .iter_names()
+                    .map(|name| {
+                        let operand = predicate_schema.index_of(name);
+                        if operand.is_none() {
+                            output_only.push(column(name));
+                        }
+                        operand
+                    })
+                    .collect();
+                Some(CrossJoinPredicate {
+                    expr,
+                    operands: predicate_schema.iter_names().map(column).collect(),
+                    output: node.output_schema(0).iter_names().map(column).collect(),
+                    output_operand_indices,
+                    output_only,
+                })
+            } else {
+                None
+            };
 
             ctx.add_node_with_metrics(
                 |registry| {
-                    nodes::joins::cross_join::CrossJoinNode::new(
+                    CrossJoinNode::new(
                         left_input_schema,
                         right_input_schema,
                         &args,
+                        fused_predicate,
                         registry.task_metrics(),
                     )
                 },
@@ -1750,6 +1871,7 @@ fn to_graph_rec<'a>(
             by_descending,
             by_nulls_last,
             args,
+            pre_drop_schema,
         } => {
             let args = args.clone();
             let left_input_key = to_graph_rec(input_left.node, ctx)?;
@@ -1764,6 +1886,7 @@ fn to_graph_rec<'a>(
                         nodes::joins::asof_join::AsOfJoinNode::new(
                             left_input_schema,
                             right_input_schema,
+                            pre_drop_schema.as_ref().map(|_| node.output_schema(0)),
                             left_on.clone(),
                             right_on.clone(),
                             tmp_left_key_col.clone(),
@@ -1796,6 +1919,7 @@ fn to_graph_rec<'a>(
             tmp_right_key_cols,
             descending,
             args,
+            pre_drop_schema,
             options,
         } => {
             let args = args.clone();
@@ -1809,6 +1933,7 @@ fn to_graph_rec<'a>(
                     nodes::joins::range_join::RangeJoinNode::new(
                         left_input_schema,
                         right_input_schema,
+                        pre_drop_schema.as_ref().map(|_| node.output_schema(0)),
                         left_on.clone(),
                         right_on.clone(),
                         tmp_left_key_cols.clone(),
@@ -2031,7 +2156,8 @@ fn to_graph_rec<'a>(
             let sources = ScanSources::Paths(Buffer::from_iter([PlRefPath::new("python-scan-0")]));
             let cloud_options = None;
             let final_output_schema = output_schema.clone();
-            let file_projection_builder = ProjectionBuilder::new(output_schema, None, None);
+            let output_schema_after_predicate = None;
+            let file_projection_builder = ProjectionBuilder::new(output_schema, None, None, None);
             let row_index = None;
             let pre_slice = None;
             let predicate = None;
@@ -2057,6 +2183,7 @@ fn to_graph_rec<'a>(
                             file_reader_builder,
                             cloud_options,
                             final_output_schema,
+                            output_schema_after_predicate,
                             file_projection_builder,
                             row_index,
                             pre_slice,

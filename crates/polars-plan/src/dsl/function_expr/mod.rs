@@ -311,6 +311,10 @@ pub enum FunctionExpr {
         normalize: bool,
     },
     #[cfg(feature = "log")]
+    XLogY {
+        base: f64,
+    },
+    #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
     Log1p,
@@ -336,6 +340,8 @@ pub enum FunctionExpr {
     Sql(SqlFunction),
     /// See [`TruncArithOp`].
     TruncArith(TruncArithOp),
+    /// Raises the string of the first non-null row as an error. A null row gives null.
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -394,7 +400,7 @@ pub enum FunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: crate::plans::plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -705,6 +711,8 @@ impl Hash for FunctionExpr {
                 normalize.hash(state);
             },
             #[cfg(feature = "log")]
+            XLogY { base } => base.to_bits().hash(state),
+            #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
             Log1p => {},
@@ -727,6 +735,7 @@ impl Hash for FunctionExpr {
             },
             Sql(f) => f.hash(state),
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             FunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -980,6 +989,8 @@ impl Display for FunctionExpr {
             #[cfg(feature = "log")]
             Entropy { .. } => "entropy",
             #[cfg(feature = "log")]
+            XLogY { .. } => "x_log_y",
+            #[cfg(feature = "log")]
             Log => "log",
             #[cfg(feature = "log")]
             Log1p => "log1p",
@@ -1002,6 +1013,7 @@ impl Display for FunctionExpr {
             DecimalArith { op, .. } => return Display::fmt(op, f),
             Sql(func) => return Display::fmt(func, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]

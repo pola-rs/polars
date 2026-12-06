@@ -212,6 +212,19 @@ Ambiguous: TypeAlias = Literal["earliest", "latest", "raise", "null"]
 AvroCompression: TypeAlias = Literal["uncompressed", "snappy", "deflate"]
 CsvQuoteStyle: TypeAlias = Literal["necessary", "always", "non_numeric", "never"]
 CategoricalOrdering: TypeAlias = Literal["physical", "lexical"]
+DateDiffUnit: TypeAlias = Literal[
+    "year",
+    "quarter",
+    "month",
+    "week",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "nanosecond",
+]
 CsvCompression: TypeAlias = Literal["uncompressed", "gzip", "zstd"]
 CsvEncoding: TypeAlias = Literal["utf8", "utf8-lossy"]
 ColumnMapping: TypeAlias = (
@@ -234,8 +247,27 @@ DefaultFieldValues: TypeAlias = tuple[
     tuple[dict[int, Union["Series", str]], dict[int, "Series"]]
     | tuple[dict[int, Union["Series", str]], dict[int, "Series"], dict[int, "Series"]],
 ]
+# (key schema with field IDs, key name mapping, [(delete file, data sequence number)]).
+# The name mapping covers keys dropped from the table.
+IcebergEqualityDeleteGroup: TypeAlias = tuple[
+    Any, dict[int, list[str]] | None, list[tuple[str, int]]
+]
+# By source: delete file paths, or (data file path, [(delete file path, shared)]).
+IcebergPositionDeleteFiles: TypeAlias = (
+    dict[int, list[str]] | dict[int, tuple[str, list[tuple[str, bool]]]]
+)
 DeletionFiles: TypeAlias = (
-    tuple[Literal["iceberg"], tuple[dict[int, list[str]], dict[int, str]]]
+    tuple[Literal["iceberg"], tuple[IcebergPositionDeleteFiles, dict[int, str]]]
+    | tuple[
+        Literal["iceberg"],
+        tuple[
+            IcebergPositionDeleteFiles,
+            dict[int, str],
+            # (groups, {source index: (data sequence number, group indices)})
+            tuple[list[IcebergEqualityDeleteGroup], dict[int, tuple[int, list[int]]]]
+            | None,
+        ],
+    ]
     | tuple[Literal["delta-deletion-vector"], Callable[["DataFrame"], "DataFrame"]]
 )
 FillNullStrategy: TypeAlias = Literal[
@@ -471,7 +503,7 @@ AsyncResult: TypeAlias = Union[
     "_GeventDataFrameResult[AsyncResultT]", "_AioDataFrameResult[AsyncResultT]"
 ]
 
-# Remote execution on Polars Cloud; mirrors `polars_cloud._typing`
+# Remote execution on Polars Nanook; mirrors `polars_nanook._typing`
 ScalingMode: TypeAlias = Literal["auto", "single-node", "distributed"]
 PlanTypePreference: TypeAlias = Literal["dot", "plain"]
 

@@ -6,18 +6,22 @@ import importlib.util
 import sys
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeAlias
 from urllib.parse import urlparse
 
 from polars._utils.logging import eprint
 from polars._utils.wrap import wrap_ldf
 from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
+from polars.io.iceberg._catalog_resolver import check_catalog_name, resolve_catalog
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
-    _convert_iceberg_to_object_store_storage_options,
+    _reusable_catalog,
 )
 from polars.io.iceberg._utils import (
+    _cast_columns,
+    _exact_col,
+    _exact_field,
     _is_null_pushdown_safe,
     _normalize_windows_iceberg_file_uri,
     predicate_to_pyiceberg_delete_filter,
@@ -28,7 +32,7 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
     from polars._plr import gen_uuid_v7
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
     import pyarrow as pa
     import pyiceberg.catalog
@@ -86,9 +90,27 @@ class _AlreadyCommitted(Exception):
         self.table = table
 
 
+class _WriteDirs:
+    """The directories the executions of one attach of a sink write into.
+
+    Its cleanup may remove them. Serializing gives that up: the commit may then happen
+    elsewhere. A copy starts with none.
+    """
+
+    def __init__(self) -> None:
+        self.dirs: list[str] = []
+
+    def __getstate__(self) -> tuple[()]:
+        self.dirs.clear()
+        return ()
+
+    def __setstate__(self, _state: tuple[()]) -> None:
+        self.dirs = []
+
+
 @dataclass(kw_only=True)
 class _ReplaceFiles:
-    """Data files a sink's commit replaces by the files it wrote (SQL `UPDATE`).
+    """Data files a sink's commit replaces by the files it wrote (`UPDATE`, `DELETE`).
 
     A commit is refused once the table's schema or partition spec is no longer the one
     the files were read with.
@@ -97,8 +119,54 @@ class _ReplaceFiles:
     data_files: list[DataFile]
     # Rows that concurrent writers must not add or delete for a retry to rebase.
     conflict_filter: BooleanExpression
+    # The branch head the files were read from.
+    snapshot_id: int | None
     schema_id: int
     spec_id: int
+    # The table property that sets the isolation level: of a delete or an update.
+    isolation: Literal["delete", "update"] = "update"
+
+
+class _HandBack:
+    """In place of `replace_files`: the sink writes, and hands its files back here.
+
+    For files an outer commit adds (an overwrite's rewritten rows).
+    """
+
+    files: list[_IcebergSinkedFile] | None = None
+    sort_order_id: int | None = None
+
+    def __init__(self, max_rows_per_file: int | None = None) -> None:
+        # files sized by rows instead of estimated bytes (compaction)
+        self.max_rows_per_file = max_rows_per_file
+
+    def __getstate__(self) -> tuple[()]:
+        msg = "a sink that hands back its files cannot be serialized"
+        raise TypeError(msg)
+
+
+class _ReplaceTable:
+    """In place of `replace_files`: the commit replaces the table with the new one.
+
+    `table` is the table as loaded. `updates` and `requirements` replace its schema,
+    partitioning, sort order and properties in the commit that adds the written files
+    (`CREATE OR REPLACE TABLE`). The sink writes for the table with `updates` applied.
+    """
+
+    def __init__(
+        self,
+        table: pyiceberg.table.Table,
+        updates: tuple[TableUpdate, ...],
+        requirements: tuple[TableRequirement, ...],
+    ) -> None:
+        self.table = table
+        self.updates = updates
+        self.requirements = requirements
+
+    def __getstate__(self) -> tuple[()]:
+        # a reload would write for the table as it is, not as replaced
+        msg = "a sink that replaces a table cannot be serialized"
+        raise TypeError(msg)
 
 
 def _create_namespace_if_not_exists(
@@ -150,9 +218,18 @@ def _copy_table_state(src: pyiceberg.table.Table, dst: pyiceberg.table.Table) ->
 
 
 def _already_committed(metadata: TableMetadata, sink_uuid: str) -> bool:
-    return any(
-        s.summary is not None and s.summary.get(_SINK_UUID_PROPERTY) == sink_uuid
-        for s in metadata.snapshots
+    return _committed_snapshot_id(metadata, sink_uuid) is not None
+
+
+def _committed_snapshot_id(metadata: TableMetadata, sink_uuid: str) -> int | None:
+    """The id of the newest snapshot the sink committed, or None if it has none."""
+    return next(
+        (
+            s.snapshot_id
+            for s in reversed(metadata.snapshots)
+            if s.summary is not None and s.summary.get(_SINK_UUID_PROPERTY) == sink_uuid
+        ),
+        None,
     )
 
 
@@ -269,7 +346,10 @@ class _SinkCatalog:
         requirements: tuple[TableRequirement, ...],
         updates: tuple[TableUpdate, ...],
     ) -> CommitTableResponse:
-        from pyiceberg.exceptions import CommitStateUnknownException
+        from pyiceberg.exceptions import (
+            CommitStateUnknownException,
+            ValidationException,
+        )
         from pyiceberg.table import CommitTableResponse
         from pyiceberg.table.update import AddSnapshotUpdate
 
@@ -295,6 +375,10 @@ class _SinkCatalog:
                     metadata_location=current.metadata_location,  # type: ignore[call-arg]
                 )
 
+            # a rejected request (it asserts the uuid) was for the dropped table
+            if metadata.table_uuid != table.metadata.table_uuid and _rejected(e):
+                raise ValidationException(_TABLE_RECREATED) from e
+
             if _already_committed(metadata, self._sink_uuid):
                 raise _AlreadyCommitted(current) from e
 
@@ -304,30 +388,302 @@ class _SinkCatalog:
             raise CommitStateUnknownException(msg) from e
 
 
-def _sink_transaction(table: pyiceberg.table.Table, sink_uuid: str) -> Transaction:
+_SPEC_CHANGED = "the partition spec changed during the write"
+_SCHEMA_CHANGED = "the table schema changed during the write"
+_TABLE_RECREATED = "the table was dropped and created again during the write"
+
+
+def _raise_if_base_changed(
+    table: pyiceberg.table.Table,
+    spec_id: int | None,
+    error: Exception,
+    *,
+    check: Callable[[TableMetadata], None] | None = None,
+) -> None:
+    """
+    After a rejected commit, raise if `spec_id` is no longer the default spec.
+
+    Or if `check` raises for the table as it is now. The caller's `table` then gets
+    that state, so a rerun with it writes for the current table.
+    """
+    from pyiceberg.exceptions import ValidationException
+
+    if spec_id is None and check is None:
+        return
+    try:
+        current = table.catalog.load_table(table.name())
+    except Exception:
+        return
+    refusal = None
+    if spec_id is not None and current.metadata.default_spec_id != spec_id:
+        refusal = ValidationException(_SPEC_CHANGED)
+    elif check is not None:
+        try:
+            check(current.metadata)
+        except ValidationException as e:
+            refusal = e
+    if refusal is None:
+        return
+    if current.metadata.table_uuid == table.metadata.table_uuid:
+        _copy_table_state(current, table)
+    raise refusal from error
+
+
+def _keep_ref_retention(
+    updates: tuple[TableUpdate, ...], tx: Transaction
+) -> tuple[TableUpdate, ...]:
+    """`updates`, with the retention of each ref that a new snapshot moves."""
+    from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
+
+    added = {
+        u.snapshot.snapshot_id for u in updates if isinstance(u, AddSnapshotUpdate)
+    }
+    if not added:
+        return updates
+    metadata = tx.table_metadata
+
+    def kept(update: TableUpdate) -> TableUpdate:
+        if (
+            not isinstance(update, SetSnapshotRefUpdate)
+            or update.snapshot_id not in added
+            or update.max_ref_age_ms is not None
+            or update.max_snapshot_age_ms is not None
+            or update.min_snapshots_to_keep is not None
+        ):
+            return update
+        ref = metadata.refs.get(update.ref_name)
+        if ref is None or ref.snapshot_ref_type != update.type:
+            return update
+        return update.model_copy(
+            update={
+                "max_ref_age_ms": ref.max_ref_age_ms,
+                "max_snapshot_age_ms": ref.max_snapshot_age_ms,
+                "min_snapshots_to_keep": ref.min_snapshots_to_keep,
+            }
+        )
+
+    return tuple(kept(u) for u in updates)
+
+
+def _sink_transaction(
+    table: pyiceberg.table.Table,
+    sink_uuid: str | None,
+    spec_id: int | None,
+    *,
+    schema_id: int | None = None,
+    check: Callable[[TableMetadata], None] | None = None,
+) -> Transaction:
+    """
+    A transaction that commits only while `spec_id` (written for) is the default.
+
+    With `schema_id`, also only while that schema is the current one. `check` is
+    called with the table's metadata before each retry, and may raise.
+    """
+    from pyiceberg.exceptions import ValidationException
     from pyiceberg.table import Transaction
+    from pyiceberg.table.update import AssertCurrentSchemaId, AssertDefaultSpecId
 
     class _SinkTransaction(Transaction):  # type: ignore[misc]
+        def _stage(
+            self,
+            updates: tuple[TableUpdate, ...],
+            requirements: tuple[TableRequirement, ...] = (),
+        ) -> Transaction:
+            updates = _keep_ref_retention(updates, self)
+            return super()._stage(updates, requirements)
+
         # pyiceberg calls this after refreshing the table for a retry, before it
         # writes new manifests. A twin that lands after this check moves the branch
         # ref, so the next commit fails and `_SinkCatalog` finds the twin.
         def _rebuild_snapshot_updates(self) -> None:
-            if _already_committed(self._table.metadata, sink_uuid):
+            if sink_uuid is not None and _already_committed(
+                self._table.metadata, sink_uuid
+            ):
                 raise _AlreadyCommitted(self._table)
+            # pyiceberg would write the files' partition values under the new spec
+            if spec_id is not None and self._table.metadata.default_spec_id != spec_id:
+                raise ValidationException(_SPEC_CHANGED)
+            # and add the files with the field ids they were written with
+            if (
+                schema_id is not None
+                and self._table.metadata.current_schema_id != schema_id
+            ):
+                raise ValidationException(_SCHEMA_CHANGED)
+            if check is not None:
+                check(self._table.metadata)
             super()._rebuild_snapshot_updates()
+            _restage_ref_requirements(self)
 
-    return _SinkTransaction(table)
+    metadata = table.metadata
+    if spec_id is not None and metadata.default_spec_id != spec_id:
+        raise ValidationException(_SPEC_CHANGED)
+    if schema_id is not None and metadata.current_schema_id != schema_id:
+        raise ValidationException(_SCHEMA_CHANGED)
+    tx = _SinkTransaction(table)
+    # a change without a new snapshot is not retried, but rejected by these
+    requirements: list[TableRequirement] = []
+    if spec_id is not None:
+        requirements.append(AssertDefaultSpecId(default_spec_id=spec_id))  # type: ignore[call-arg]
+    if schema_id is not None:
+        requirements.append(AssertCurrentSchemaId(current_schema_id=schema_id))  # type: ignore[call-arg]
+    requirements.extend(_ref_requirements(metadata))
+    tx._stage((), tuple(requirements))
+    return tx
+
+
+def _ref_requirements(metadata: TableMetadata) -> tuple[TableRequirement, ...]:
+    """Every ref at its snapshot, so a commit to any ref meanwhile is a retry."""
+    from pyiceberg.table.refs import MAIN_BRANCH
+    from pyiceberg.table.update import AssertRefSnapshotId
+
+    requirements = [
+        AssertRefSnapshotId(ref=name, snapshot_id=ref.snapshot_id)  # type: ignore[call-arg]
+        for name, ref in metadata.refs.items()
+    ]
+    if MAIN_BRANCH not in metadata.refs:
+        requirements.append(AssertRefSnapshotId(ref=MAIN_BRANCH, snapshot_id=None))  # type: ignore[call-arg]
+    return tuple(requirements)
+
+
+def _check_branch(metadata: TableMetadata, branch: str) -> None:
+    """Raise if `branch`, written to, is gone or is no longer a branch."""
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
+
+    if branch == MAIN_BRANCH:
+        return
+    ref = metadata.refs.get(branch)
+    if ref is None or ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+        msg = f"branch '{branch}' was dropped or is no longer a branch"
+        raise ValidationException(msg)
+
+
+def _restage_ref_requirements(tx: Transaction) -> None:
+    """Require every ref of the refreshed table, after PyIceberg's retry rebuild."""
+    from pyiceberg.table.update import AssertRefSnapshotId
+
+    # PyIceberg keeps one requirement per kind and stages its own on a retry.
+    kept = tuple(r for r in tx._requirements if not isinstance(r, AssertRefSnapshotId))
+    tx._requirements = kept + _ref_requirements(tx._table.metadata)
+
+
+@contextlib.contextmanager
+def _write_transaction(table: pyiceberg.table.Table) -> Iterator[Transaction]:
+    """
+    A transaction of `table` that commits only onto its schema and partition spec.
+
+    For data shaped and partitioned with them: PyIceberg would retry the commit
+    under a newer schema or spec. On a refusal, `table` gets the current state.
+    """
+    from pyiceberg.exceptions import CommitFailedException, ValidationException
+
+    spec_id = table.metadata.default_spec_id
+    schema_id = table.metadata.current_schema_id
+
+    def same_schema(metadata: TableMetadata) -> None:
+        if metadata.current_schema_id != schema_id:
+            raise ValidationException(_SCHEMA_CHANGED)
+
+    try:
+        with _sink_transaction(table, None, spec_id, schema_id=schema_id) as tx:
+            yield tx
+    # no retry refreshed the table (retries disabled or used up)
+    except CommitFailedException as error:
+        _raise_if_base_changed(table, spec_id, error, check=same_schema)
+        raise
+
+
+_TABLE_CHANGED = (
+    "the table changed while it was being replaced; run the statement again"
+)
+
+
+def _replace_table_transaction(
+    table: pyiceberg.table.Table,
+    replace: _ReplaceTable,
+    last_error: Callable[[], Exception | None] = lambda: None,
+) -> Transaction:
+    """
+    A transaction of `table` with `replace` staged, which is not retried.
+
+    `last_error` gives the catalog's last refusal of the commit, raised again when
+    the table did not change: the catalog refused the replace itself.
+    """
+    from pyiceberg.exceptions import CommitFailedException, ValidationException
+    from pyiceberg.table import Transaction
+
+    base = replace.table.metadata
+
+    class _NoRetryTransaction(Transaction):  # type: ignore[misc]
+        # a retry would replace a table the statement did not read
+        def _rebuild_snapshot_updates(self) -> None:
+            error = last_error()
+            if isinstance(error, CommitFailedException) and not _replace_base_changed(
+                base, self._table.metadata
+            ):
+                raise error
+            raise ValidationException(_TABLE_CHANGED)
+
+    tx = _NoRetryTransaction(table)
+    tx._stage(replace.updates, replace.requirements)
+    return tx
+
+
+def _replace_base_changed(old: TableMetadata, new: TableMetadata) -> bool:
+    """Whether `new` fails the requirements of a replace of the table as `old`."""
+
+    def state(metadata: TableMetadata) -> tuple[Any, ...]:
+        main = metadata.refs.get("main")
+        return (
+            metadata.table_uuid,
+            None if main is None else main.snapshot_id,
+            metadata.current_schema_id,
+            metadata.default_spec_id,
+            metadata.default_sort_order_id,
+            metadata.last_column_id,
+            metadata.last_partition_id,
+        )
+
+    return state(old) != state(new)
+
+
+def raise_replace_refused(table: pyiceberg.table.Table, error: Exception) -> NoReturn:
+    """
+    Raise for a refused replace of `table` (as loaded for it).
+
+    "Changed meanwhile" if the table changed since, else the catalog's own `error`.
+    """
+    from pyiceberg.exceptions import ValidationException
+
+    try:
+        current = table.catalog.load_table(table.name())
+    except Exception:
+        raise error from None
+    if _replace_base_changed(table.metadata, current.metadata):
+        raise ValidationException(_TABLE_CHANGED) from error
+    raise error
 
 
 def _replace_transaction(
-    table: pyiceberg.table.Table, sink_uuid: str, replace: _ReplaceFiles
+    table: pyiceberg.table.Table,
+    sink_uuid: str,
+    replace: _ReplaceFiles,
+    branch: str,
+    *,
+    check: Callable[[TableMetadata], None] | None = None,
 ) -> Transaction:
     from pyiceberg.exceptions import ValidationException
     from pyiceberg.table import Transaction
 
-    base_snapshot_id = table.metadata.current_snapshot_id
-
     class _ReplaceTransaction(Transaction):  # type: ignore[misc]
+        def _stage(
+            self,
+            updates: tuple[TableUpdate, ...],
+            requirements: tuple[TableRequirement, ...] = (),
+        ) -> Transaction:
+            updates = _keep_ref_retention(updates, self)
+            return super()._stage(updates, requirements)
+
         def _rebuild_snapshot_updates(self) -> None:
             metadata = self._table.metadata
             if _already_committed(metadata, sink_uuid):
@@ -338,22 +694,48 @@ def _replace_transaction(
             ):
                 msg = "the table schema or partition spec changed during the write"
                 raise ValidationException(msg)
-            # a delete committed meanwhile would not apply to the newer file
-            if _added_conflicting_deletes(self._table, base_snapshot_id, replace):
-                msg = "another writer deleted rows of the rewritten files"
-                raise ValidationException(msg)
+            if check is not None:
+                check(metadata)
+            _check_replace_base(self._table, replace, branch)
             super()._rebuild_snapshot_updates()
+            _restage_ref_requirements(self)
 
-    return _ReplaceTransaction(table)
+    # The table can be newer than the one the files were read from.
+    _check_replace_base(table, replace, branch)
+    tx = _ReplaceTransaction(table)
+    tx._stage((), _ref_requirements(table.metadata))
+    return tx
+
+
+def _check_replace_base(
+    table: pyiceberg.table.Table, replace: _ReplaceFiles, branch: str
+) -> None:
+    """Raise if `branch` no longer extends `replace`'s snapshot, or deleted its rows."""
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table.snapshots import ancestors_of
+
+    metadata = table.metadata
+    head = metadata.snapshot_by_name(branch)
+    if replace.snapshot_id is not None and all(
+        s.snapshot_id != replace.snapshot_id for s in ancestors_of(head, metadata)
+    ):
+        msg = (
+            f"branch '{branch}' no longer extends the snapshot the rows were read from"
+        )
+        raise ValidationException(msg)
+    # a delete committed meanwhile would not apply to the newer file
+    if _added_conflicting_deletes(table, replace, branch):
+        msg = "another writer deleted rows of the rewritten files"
+        raise ValidationException(msg)
 
 
 def _added_conflicting_deletes(
-    table: pyiceberg.table.Table, base_snapshot_id: int | None, replace: _ReplaceFiles
+    table: pyiceberg.table.Table, replace: _ReplaceFiles, branch: str
 ) -> bool:
-    """Whether the snapshots after `base_snapshot_id` may delete replaced files' rows.
+    """Whether `branch`'s snapshots after `replace`'s may delete replaced files' rows.
 
-    Whatever the delete files' statistics. `True` if the base is not an ancestor of the
-    current snapshot.
+    Whatever the delete files' statistics. `True` if `replace`'s snapshot is not an
+    ancestor of the branch head.
     """
     from pyiceberg.manifest import DataFileContent, ManifestContent, ManifestEntryStatus
     from pyiceberg.table.snapshots import ancestors_of
@@ -362,7 +744,8 @@ def _added_conflicting_deletes(
 
     replaced = {data_file.file_path for data_file in replace.data_files}
     metadata = table.metadata
-    for snapshot in ancestors_of(metadata.current_snapshot(), metadata):
+    base_snapshot_id = replace.snapshot_id
+    for snapshot in ancestors_of(metadata.snapshot_by_name(branch), metadata):
         if snapshot.snapshot_id == base_snapshot_id:
             return False
         for manifest in snapshot.manifests(table.io):
@@ -384,15 +767,8 @@ def _added_conflicting_deletes(
     return base_snapshot_id is not None
 
 
-def _stage_replace(
-    tx: Transaction,
-    replace: _ReplaceFiles,
-    sinked_files: list[_IcebergSinkedFile],
-    snapshot_properties: dict[str, str],
-    sort_order_id: int | None,
-) -> None:
-    """Stage one overwrite replacing the files of `replace` by the sinked files."""
-    from pyiceberg.table.snapshots import Operation
+def _assert_replace_base(tx: Transaction, replace: _ReplaceFiles) -> None:
+    """Stage the requirements of `replace`, before any schema update."""
     from pyiceberg.table.update import AssertCurrentSchemaId, AssertDefaultSpecId
 
     tx._stage(
@@ -402,15 +778,66 @@ def _stage_replace(
             AssertDefaultSpecId(default_spec_id=replace.spec_id),  # type: ignore[call-arg]
         ),
     )
-    data_files = _data_files_for_commit(tx, sinked_files, sort_order_id)
-    _ensure_name_mapping(tx)
-    with tx.update_snapshot(snapshot_properties=snapshot_properties).overwrite() as ow:
-        _set_isolation_operation(ow, Operation.OVERWRITE)
+
+
+def _stage_replace(
+    tx: Transaction,
+    replace: _ReplaceFiles,
+    data_files: list[DataFile],
+    snapshot_properties: dict[str, str],
+    branch: str,
+) -> None:
+    """Stage a snapshot on `branch` replacing the files of `replace` by `data_files`."""
+    from pyiceberg.table.snapshots import Operation
+
+    update = tx.update_snapshot(snapshot_properties=snapshot_properties, branch=branch)
+    with update.overwrite() as ow:
+        _set_isolation_operation(
+            ow,
+            Operation.DELETE if replace.isolation == "delete" else Operation.OVERWRITE,
+        )
+        # labelled as Iceberg Java: a commit that only removes files is a delete
+        only_removes = replace.data_files and not data_files
+        if only_removes and ow._operation == Operation.OVERWRITE:
+            ow._operation = Operation.DELETE
         ow.delete_by_predicate(replace.conflict_filter)
         for data_file in replace.data_files:
             ow.delete_data_file(data_file)
         for data_file in data_files:
             ow.append_data_file(data_file)
+        _validate_from(ow, tx.table_metadata, replace.snapshot_id, branch)
+
+
+def _validate_from(
+    producer: Any, metadata: TableMetadata, snapshot_id: int | None, branch: str
+) -> None:
+    """Have `producer` validate the commits since `snapshot_id`, also on a first try."""
+    from pyiceberg.table.update.snapshot import CommitWindow
+
+    # private in pyiceberg 0.12: its retries validate from `_starting_snapshot_id`
+    if not hasattr(producer, "_starting_snapshot_id"):
+        msg = "this PyIceberg version does not support validating concurrent commits"
+        raise NotImplementedError(msg)
+    producer._starting_snapshot_id = snapshot_id
+    if producer._parent_snapshot_id != snapshot_id:
+        producer._commit_window = CommitWindow.resolve(metadata, snapshot_id, branch)
+        producer._validate_concurrency()
+
+
+def _check_overwrite_version(table: pyiceberg.table.Table) -> None:
+    if table.format_version > 2:
+        msg = (
+            f"overwrite of an Iceberg v{table.format_version} table is not supported "
+            f"yet: table '{'.'.join(table.name())}'"
+        )
+        raise NotImplementedError(msg)
+
+
+def _remove_files(io: FileIO, paths: list[str]) -> None:
+    """Remove files this sink wrote and will not commit; best effort."""
+    for path in paths:
+        with contextlib.suppress(Exception):
+            io.delete(path)
 
 
 def _set_isolation_operation(producer: Any, operation: Any) -> None:
@@ -425,11 +852,9 @@ def _set_isolation_operation(producer: Any, operation: Any) -> None:
 def _iceberg_source_expr(schema: Schema, source_id: int) -> pl.Expr:
     from pyiceberg.types import StructType
 
-    import polars as pl
-
     accessor = schema.accessor_for_field(source_id)
     source_field = schema.fields[accessor.position]
-    expr = pl.col(source_field.name)
+    expr = _exact_col(source_field.name)
 
     while accessor.inner is not None:
         accessor = accessor.inner
@@ -438,7 +863,7 @@ def _iceberg_source_expr(schema: Schema, source_id: int) -> pl.Expr:
             msg = f"Iceberg source field {source_id} has non-struct parent"
             raise TypeError(msg)
         source_field = source_type.fields[accessor.position]
-        expr = expr.struct.field(source_field.name)
+        expr = _exact_field(expr, source_field.name)
 
     return expr
 
@@ -645,19 +1070,28 @@ def _data_files_for_commit(
     )
 
 
+def _written_partitions(
+    table_metadata: TableMetadata, sinked_files: list[_IcebergSinkedFile]
+) -> set[Record]:
+    """The partitions of the default spec that `sinked_files` are written to."""
+    spec = table_metadata.spec()
+    schema = table_metadata.schema()
+    _check_dynamic_overwrite_spec(spec, schema)
+    return {_partition_record(keys, spec, schema) for *_, keys in sinked_files}
+
+
 def _dynamic_overwrite_filter(
-    table_metadata: TableMetadata, data_files: list[DataFile]
+    table_metadata: TableMetadata, partitions: set[Record]
 ) -> BooleanExpression:
-    """Match the rows of the partitions that `data_files` are written to."""
+    """Match the rows of `partitions` (of the default spec)."""
     from pyiceberg.expressions import AlwaysFalse, And, EqualTo, IsNull, Or, Reference
 
     spec = table_metadata.spec()
     schema = table_metadata.schema()
-    _check_dynamic_overwrite_spec(spec, schema)
     names = [schema.find_column_name(field.source_id) for field in spec.fields]
 
     partition_filters: list[BooleanExpression] = []
-    for partition in {data_file.partition for data_file in data_files}:
+    for partition in partitions:
         predicates: list[BooleanExpression] = []
         for i, name in enumerate(names):
             assert name is not None
@@ -719,27 +1153,14 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
             raise NotImplementedError(msg)
 
 
-def _ensure_name_mapping(transaction: Transaction) -> None:
-    """Set the table's default name mapping, if it has none."""
-    from pyiceberg.table import TableProperties
-
-    table_metadata = transaction.table_metadata
-    if table_metadata.name_mapping() is None:
-        transaction.set_properties(
-            {
-                TableProperties.DEFAULT_NAME_MAPPING: table_metadata.schema().name_mapping.model_dump_json()
-            }
-        )
-
-
 def _add_files(
     transaction: Transaction,
     data_files: list[DataFile],
     snapshot_properties: dict[str, str],
+    branch: str = "main",
 ) -> None:
-    _ensure_name_mapping(transaction)
     with transaction.update_snapshot(
-        snapshot_properties=snapshot_properties
+        snapshot_properties=snapshot_properties, branch=branch
     ).fast_append() as append_files:
         for data_file in data_files:
             append_files.append_data_file(data_file)
@@ -886,13 +1307,14 @@ def _create_table_schema(
     *,
     required: Collection[str] = (),
     context: str = "create_if_not_exists",
+    with_data: bool = True,
 ) -> tuple[Schema, dict[str, pl.DataType]]:
     """Iceberg schema of a table created from `schema`.
 
     Also returns the casts that make the data match the table schema, all of which
     are lossless. Raises if a column has no lossless Iceberg equivalent. The
     top-level columns in `required` become required fields; `context` starts the
-    error message.
+    error message. Without data (`with_data=False`), map keys may widen too.
     """
     from itertools import count
 
@@ -907,6 +1329,7 @@ def _create_table_schema(
         IntegerType,
         ListType,
         LongType,
+        MapType,
         NestedField,
         StringType,
         StructType,
@@ -919,6 +1342,17 @@ def _create_table_schema(
 
     field_ids = count(1)
     unsupported: list[str] = []
+
+    def contains_time(dtype: PolarsDataType) -> bool:
+        if dtype == pl.Time:
+            return True
+        if isinstance(dtype, (pl.List, pl.Array)):
+            return contains_time(dtype.inner)
+        if isinstance(dtype, pl.Struct):
+            return any(contains_time(field.dtype) for field in dtype.fields)
+        if isinstance(dtype, pl.Map):
+            return contains_time(dtype.key) or contains_time(dtype.value)
+        return False
 
     def convert(
         dtype: PolarsDataType, path: str
@@ -969,6 +1403,29 @@ def _create_table_schema(
             return (
                 ListType(element_id, element_type, element_required=False),
                 pl.List(element_dtype),
+            )
+        if isinstance(dtype, pl.Map):
+            key_id, value_id = next(field_ids), next(field_ids)
+            key = convert(dtype.key, f"{path}.key")
+            value = convert(dtype.value, f"{path}.value")
+            if key is None or value is None:
+                return None
+            if with_data and key[1] != dtype.key:
+                unsupported.append(
+                    f"'{path}' ({dtype}): Polars cannot cast map keys to {key[1]}; "
+                    "convert them with `map.entries()`, a cast and `list.to_map()`"
+                )
+                return None
+            if with_data and contains_time(dtype.key):
+                # Iceberg stores times in microseconds: keys could merge
+                unsupported.append(
+                    f"'{path}' ({dtype}): the keys hold nanosecond times, which "
+                    "Iceberg stores in microseconds, so distinct keys could merge"
+                )
+                return None
+            return (
+                MapType(key_id, key[0], value_id, value[0], value_required=False),
+                pl.Map(key[1], value[1]),
             )
         if isinstance(dtype, pl.Struct):
             fields, struct_fields = [], []
@@ -1105,13 +1562,75 @@ def _sort_key_exprs(
     return exprs, descending, nulls_last
 
 
+def _check_snapshot_properties(snapshot_properties: Any) -> None:
+    # Snapshot summary values are strings in the Iceberg spec.
+    if snapshot_properties is None:
+        return
+    if not isinstance(snapshot_properties, dict):
+        msg = (
+            "snapshot_properties must be a dict, "
+            f"got {type(snapshot_properties).__name__}"
+        )
+        raise TypeError(msg)
+    for key, value in snapshot_properties.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            msg = (
+                f"snapshot_properties[{key!r}] must be a str mapped to a str, "
+                f"got {type(key).__name__}: {type(value).__name__}"
+            )
+            raise TypeError(msg)
+
+
+# A sink state's catalog class module and qualname, catalog name and properties, and
+# the caller's catalog, if any.
+_SinkCatalogFields: TypeAlias = tuple[
+    str | None, str | None, str, dict[str, Any], "pyiceberg.catalog.Catalog | None"
+]
+
+
+def _sink_catalog_fields(
+    target: str | pyiceberg.table.Table,
+    catalog: pyiceberg.catalog.Catalog | IcebergCatalogConfig | None,
+) -> _SinkCatalogFields:
+    """The catalog fields of a sink to `target` through `catalog`, or its catalog."""
+    catalog_instance: pyiceberg.catalog.Catalog | None
+    if isinstance(target, str):
+        catalog_config, catalog_instance = (
+            IcebergCatalogConfig._from_api_parameter_or_environment_default(
+                catalog,
+                fn_name="sink_iceberg",
+            )
+        )
+    else:
+        catalog_config = IcebergCatalogConfig.from_catalog(target.catalog)
+        catalog_instance = target.catalog
+
+    from pyiceberg.catalog.noop import NoopCatalog
+
+    if catalog_config.class_ is NoopCatalog:
+        msg = (
+            "cannot sink to static Iceberg table: "
+            f"{type(target) = }, {getattr(target, 'catalog', None) = }"
+        )
+        raise TypeError(msg)
+
+    return (
+        catalog_config.class_.__module__,
+        catalog_config.class_.__qualname__,
+        catalog_config.name,
+        dict(catalog_config.properties),
+        catalog_instance,
+    )
+
+
 @dataclass(kw_only=True)
 class IcebergSinkState:
-    py_catalog_class_module: str
-    py_catalog_class_qualname: str
+    # `None` means these will be lazily resolved using the catalog_name
+    py_catalog_class_module: str | None
+    py_catalog_class_qualname: str | None
 
     catalog_name: str
-    catalog_properties: dict[str, str]
+    catalog_properties: dict[str, Any]
 
     table_name: str
     mode: Literal["append", "overwrite"]
@@ -1133,13 +1652,27 @@ class IcebergSinkState:
 
     # A `StagedTable` is created by the commit, with the written data.
     table_: NoPickleOption[pyiceberg.table.Table]
+    # The caller's catalog, used before rebuilding one from the properties.
+    catalog_: NoPickleOption[pyiceberg.catalog.Catalog]
     source_schema: pa.Schema | None
     sort_order_id: int | None
     # The partition spec of the partition keys.
     partition_spec_id: int | None
+    # The table and schema the files were written for: a commit onto others refuses.
+    table_uuid: str | None
+    schema_id: int | None
+    # Pinned under schema evolution, whose new field ids follow it.
+    last_column_id: int | None
+    # Commit only while the table has no snapshot (filling a table just created).
+    require_empty_table: bool
+    # The branch the commit extends.
+    branch: str
     commit_result_df: NoPickleOption[pl.DataFrame]
+    # The directories of the executions of the state's one attach, one per resolve,
+    # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
+    write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
-    replace_files: _ReplaceFiles | None = None
+    replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None
 
     @staticmethod
     def new(
@@ -1152,14 +1685,19 @@ class IcebergSinkState:
         create_if_not_exists: bool = False,
         create_namespace_if_not_exists: bool = False,
         snapshot_properties: dict[str, str] | None = None,
-        catalog: pyiceberg.catalog.Catalog | IcebergCatalogConfig | None = None,
+        catalog: pyiceberg.catalog.Catalog | IcebergCatalogConfig | str | None = None,
         storage_options: StorageOptionsDict | None = None,
         compression: ParquetCompression = "zstd",
         compression_level: int | None = None,
         row_group_size: int | None = None,
         maintain_order: bool = True,
-        replace_files: _ReplaceFiles | None = None,
+        replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None,
+        branch: str = "main",
     ) -> IcebergSinkState:
+        if branch != "main" and (schema_mode is not None or create_if_not_exists):
+            msg = "only a branch of an existing table can be written, with its schema"
+            raise NotImplementedError(msg)
+
         if schema_mode == "overwrite" and mode != "overwrite":
             msg = "schema_mode='overwrite' requires mode='overwrite'"
             raise ValueError(msg)
@@ -1207,37 +1745,36 @@ class IcebergSinkState:
             )
             raise ValueError(msg)
 
-        catalog_config = (
-            (
-                IcebergCatalogConfig._from_api_parameter_or_environment_default(
-                    catalog,
-                    fn_name="sink_iceberg",
-                )[0]
-            )
-            if isinstance(target, str)
-            else (
-                IcebergCatalogConfig(
-                    class_=type(target.catalog),
-                    name=target.catalog.name,
-                    properties=target.catalog.properties,
-                )
-            )
-        )
+        _check_snapshot_properties(snapshot_properties)
 
-        from pyiceberg.catalog.noop import NoopCatalog
-
-        if catalog_config.class_ is NoopCatalog:
-            msg = (
-                "cannot sink to static Iceberg table: "
-                f"{type(target) = }, {getattr(target, 'catalog', None) = }"
+        if isinstance(catalog, str):
+            if not isinstance(target, str):
+                msg = "a catalog name requires a table identifier as `target`"
+                raise TypeError(msg)
+            # Only the name is kept: each process that loads the table, including
+            # one that only commits, resolves it with its own resolver.
+            catalog_fields: _SinkCatalogFields = (
+                None,
+                None,
+                check_catalog_name(catalog),
+                {},
+                None,
             )
-            raise TypeError(msg)
+        else:
+            catalog_fields = _sink_catalog_fields(target, catalog)
+        (
+            catalog_class_module,
+            catalog_class_qualname,
+            catalog_name,
+            catalog_properties,
+            catalog_instance,
+        ) = catalog_fields
 
         return IcebergSinkState(
-            py_catalog_class_module=catalog_config.class_.__module__,
-            py_catalog_class_qualname=catalog_config.class_.__qualname__,
-            catalog_name=catalog_config.name,
-            catalog_properties=catalog_config.properties,
+            py_catalog_class_module=catalog_class_module,
+            py_catalog_class_qualname=catalog_class_qualname,
+            catalog_name=catalog_name,
+            catalog_properties=catalog_properties,
             table_name=target if isinstance(target, str) else ".".join(target.name()),
             mode=mode,
             schema_mode=schema_mode,
@@ -1245,18 +1782,25 @@ class IcebergSinkState:
             dynamic_partition_overwrite=partition_overwrite == "dynamic",
             create_if_not_exists=create_if_not_exists,
             create_namespace_if_not_exists=create_namespace_if_not_exists,
-            snapshot_properties=snapshot_properties or {},
-            iceberg_storage_properties=storage_options or {},
+            snapshot_properties=dict(snapshot_properties or {}),
+            iceberg_storage_properties=dict(storage_options or {}),
             compression=compression,
             compression_level=compression_level,
             row_group_size=row_group_size,
             maintain_order=maintain_order,
             sink_uuid_str=gen_uuid_v7().hex(),
             table_=NoPickleOption(target if not isinstance(target, str) else None),
+            catalog_=NoPickleOption(_reusable_catalog(catalog_instance)),
             source_schema=None,
             sort_order_id=None,
             partition_spec_id=None,
+            table_uuid=None,
+            schema_id=None,
+            last_column_id=None,
+            require_empty_table=False,
+            branch=branch,
             commit_result_df=NoPickleOption(),
+            write_dirs=None,
             replace_files=replace_files,
         )
 
@@ -1277,19 +1821,67 @@ class IcebergSinkState:
         state.table_ = _StagedTableOption(transaction._table)
         return state
 
+    @staticmethod
+    def new_replace(
+        replace: _ReplaceTable,
+        *,
+        storage_options: StorageOptionsDict | None = None,
+    ) -> IcebergSinkState:
+        """A sink that writes for the table `replace` makes, and commits `replace`.
+
+        The data is the new table's: one commit replaces the table and adds it.
+        """
+        from pyiceberg.table import Table
+
+        table = replace.table
+        replaced = _replace_table_transaction(table, replace).table_metadata
+        view = Table(
+            table.name(),
+            replaced,
+            table.metadata_location,
+            table.io,
+            table.catalog,
+            table.config,
+        )
+        return IcebergSinkState.new(
+            view,
+            mode="append",
+            storage_options=storage_options,
+            replace_files=replace,
+        )
+
     def table(self) -> pyiceberg.table.Table:
         if self.table_.get() is None:
-            module = importlib.import_module(self.py_catalog_class_module)
-            qualname_split = self.py_catalog_class_qualname.split(".")
+            catalog = self.catalog_.get()
+            if catalog is None:
+                class_module = self.py_catalog_class_module
+                class_qualname = self.py_catalog_class_qualname
 
-            catalog_class: type[pyiceberg.catalog.Catalog] = getattr(
-                module, qualname_split[0]
-            )
+                if class_module is None and class_qualname is None:
+                    # Only the catalog's name was kept: resolve it in this process.
+                    catalog = resolve_catalog(self.catalog_name)
+                elif class_module is None or class_qualname is None:
+                    msg = (
+                        "invalid Iceberg sink state: the catalog class module and "
+                        "qualname must both be set, or both be None to resolve the "
+                        f"catalog by name; found {class_module = }, {class_qualname = }"
+                    )
+                    raise ValueError(msg)
+                else:
+                    # The state was serialized: rebuild with the captured class.
+                    module = importlib.import_module(class_module)
+                    qualname_split = class_qualname.split(".")
 
-            for part in qualname_split[1:]:
-                catalog_class = getattr(catalog_class, part)
+                    catalog_class: type[pyiceberg.catalog.Catalog] = getattr(
+                        module, qualname_split[0]
+                    )
 
-            catalog = catalog_class(self.catalog_name, **self.catalog_properties)
+                    for part in qualname_split[1:]:
+                        catalog_class = getattr(catalog_class, part)
+
+                    catalog = catalog_class(
+                        self.catalog_name, **self.catalog_properties
+                    )
             self.table_.set(self._load_or_create_table(catalog))
 
         return self.table_.get()  # type: ignore[return-value]
@@ -1304,7 +1896,8 @@ class IcebergSinkState:
         try:
             return catalog.load_table(self.table_name)
         except NoSuchTableError:
-            if not self.create_if_not_exists:
+            # the files were written for a table that is gone
+            if not self.create_if_not_exists or self.table_uuid is not None:
                 raise
 
         try:
@@ -1339,12 +1932,21 @@ class IcebergSinkState:
             self.table_name, schema=self._get_source_schema()
         )
 
-    def _get_converted_storage_options(self) -> dict[str, str]:
-        return _convert_iceberg_to_object_store_storage_options(
-            self.iceberg_storage_properties
+    def _get_converted_storage_options(self) -> dict[str, Any]:
+        from polars.io.iceberg._plugin import _native_storage_options
+
+        # The table's FileIO properties (e.g. catalog credentials), as for scans
+        return (
+            _native_storage_options(self.table(), self.iceberg_storage_properties) or {}
         )
 
     def attach_sink(self, lf: pl.LazyFrame) -> pl.LazyFrame:
+        # one attach per state, recorded before anything can fail: cleanup owns only the
+        # files of this attach's executions
+        if self.write_dirs is not None:
+            msg = "an Iceberg sink state can be attached only once"
+            raise RuntimeError(msg)
+        self.write_dirs = _WriteDirs()
         if self.create_if_not_exists:
             from pyiceberg.io.pyarrow import schema_to_pyarrow
 
@@ -1352,7 +1954,7 @@ class IcebergSinkState:
             # Iceberg types.
             table_schema, casts = _create_table_schema(lf.collect_schema())
             if casts:
-                lf = lf.cast(casts)  # type: ignore[arg-type]
+                lf = _cast_columns(lf, casts)
             self.source_schema = schema_to_pyarrow(
                 table_schema, include_field_ids=False
             )
@@ -1399,6 +2001,11 @@ class IcebergSinkState:
 
         import polars as pl
 
+        # this execution's own directory; a copy of the state (as on another worker) has
+        # no list to record it in, and its cleanup deletes nothing
+        write_dir = gen_uuid_v7().hex()
+        if self.write_dirs is not None:
+            self.write_dirs.dirs.append(write_dir)
         table = self.table()
         table_metadata = table.metadata
         table_properties = table_metadata.properties
@@ -1418,6 +2025,12 @@ class IcebergSinkState:
             table.spec(), schema, self.source_schema
         )
         self.partition_spec_id = table.spec().spec_id
+        self.table_uuid = str(table_metadata.table_uuid)
+        self.schema_id = table_metadata.current_schema_id
+        self.last_column_id = (
+            table_metadata.last_column_id if self.schema_mode is not None else None
+        )
+        _check_branch(table_metadata, self.branch)
 
         if location_provider_impl := table_properties.get(
             TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL
@@ -1444,6 +2057,8 @@ class IcebergSinkState:
         )
 
         # Fail before writing any data.
+        if self.mode == "overwrite" and self.replace_files is None:
+            _check_overwrite_version(table)
         if self.dynamic_partition_overwrite:
             _check_dynamic_overwrite_spec(table.spec(), schema)
         if isinstance(self.overwrite_filter, pl.Expr):
@@ -1454,6 +2069,12 @@ class IcebergSinkState:
             from pyiceberg.expressions.visitors import bind
 
             bind(schema, self.overwrite_filter, case_sensitive=True)
+        if self.overwrite_filter is not None:
+            from polars.io.iceberg._delete import _exact_filter, _filter_predicate
+
+            _filter_predicate(
+                table.schema(), _exact_filter(table.schema(), self.overwrite_filter)
+            )
 
         lf = wrap_ldf(plf)
         self.sort_order_id = None
@@ -1471,6 +2092,11 @@ class IcebergSinkState:
             self.sort_order_id = sort_order.order_id
 
         approximate_bytes_per_file = 2 * 1024 * 1024 * 1024
+        max_rows_per_file = (
+            self.replace_files.max_rows_per_file
+            if isinstance(self.replace_files, _HandBack)
+            else None
+        )
 
         if v := property_as_int(
             properties=table_metadata.properties,
@@ -1481,26 +2107,55 @@ class IcebergSinkState:
                 estimated_compression_ratio * v, (1 << 64) - 1
             )
 
-        return lf.sink_parquet(
+        from polars.io.iceberg._credentials import renewing_credential_provider
+        from polars.io.iceberg._plugin import _data_location
+
+        storage_options, credential_provider = renewing_credential_provider(
+            table,
+            self._get_converted_storage_options(),
+            self.iceberg_storage_properties,
+            _data_location(table),
+            # Only the name was kept: renewals resolve it too.
+            catalog_name=(
+                self.catalog_name if self.py_catalog_class_module is None else None
+            ),
+        )
+
+        # The provider is taken as `scan_parquet` does, untyped.
+        return lf.sink_parquet(  # type: ignore[call-overload]
             pl.PartitionBy(
                 _normalize_windows_iceberg_file_uri(
-                    self.sink_base_path(object_storage_enabled=object_storage_enabled)
+                    self.sink_base_path(
+                        object_storage_enabled=object_storage_enabled,
+                        write_dir=write_dir,
+                    )
                 ),
                 file_path_provider=PlIcebergPathProviderConfig(
                     object_storage_partitioned_paths=object_storage_partitioned_paths
                 ),
                 key=partition_key_exprs,
                 include_key=False if partition_key_exprs is not None else None,
-                approximate_bytes_per_file=approximate_bytes_per_file,
+                max_rows_per_file=max_rows_per_file,
+                approximate_bytes_per_file=(
+                    approximate_bytes_per_file if max_rows_per_file is None else None
+                ),
             ),
             arrow_schema=arrow_schema,
             compression=self.compression,
             compression_level=self.compression_level,
             row_group_size=self.row_group_size,
             maintain_order=True if sort_order.fields else self.maintain_order,
-            storage_options=self._get_converted_storage_options(),
+            storage_options=storage_options,
+            credential_provider=credential_provider,
             lazy=True,
         )._ldf
+
+    def committed_snapshot_id(self) -> int | None:
+        """The id of the newest snapshot this sink committed, after `commit()`.
+
+        None when the commit created no snapshot, or when that snapshot has expired.
+        """
+        return _committed_snapshot_id(self.table().metadata, self.sink_uuid_str)
 
     def commit(self, sinked_files: list[_IcebergSinkedFile]) -> pl.DataFrame:
         """Commit the sinked files to the table.
@@ -1510,6 +2165,8 @@ class IcebergSinkState:
         has expired, or if the table is rolled back while the re-execution is in
         flight: no catalog requirement can detect the latter.
         """
+        from pyiceberg.exceptions import CommitStateUnknownException
+
         import polars as pl
         import polars._utils.logging
 
@@ -1519,9 +2176,19 @@ class IcebergSinkState:
         if verbose:
             eprint(f"IcebergSinkState[commit]: mode: '{self.mode}'")
 
-        table = self.table()
+        from polars.io.iceberg._credentials import refresh_file_io
 
-        self._commit(table, sinked_files, verbose=verbose)
+        table = self.table()
+        # The manifests are written with the table's FileIO, whose vended credentials
+        # may have expired while the data was written.
+        refresh_file_io(table)
+
+        try:
+            self._commit(table, sinked_files, verbose=verbose)
+        except CommitStateUnknownException:
+            self._keep_written_files()
+            raise
+        self._keep_written_files()
 
         self.commit_result_df.set(
             pl.DataFrame(
@@ -1547,10 +2214,26 @@ class IcebergSinkState:
         verbose: bool,
     ) -> None:
         from pyiceberg.exceptions import (
+            CommitFailedException,
             CommitStateUnknownException,
             ValidationException,
         )
         from pyiceberg.table import StagedTable, Table
+
+        if sys.platform == "win32":
+            sinked_files = [
+                (
+                    f"file://{path[8:]}" if path.startswith("file:///") else path,
+                    *rest,
+                )
+                for path, *rest in sinked_files
+            ]
+
+        if isinstance(self.replace_files, _HandBack):
+            # the engine resolved a copy of this state, which has the sort order
+            self.replace_files.files = sinked_files
+            self.replace_files.sort_order_id = self.sort_order_id
+            return
 
         if _already_committed(table.metadata, self.sink_uuid_str):
             if verbose:
@@ -1562,17 +2245,23 @@ class IcebergSinkState:
             _SINK_UUID_PROPERTY: self.sink_uuid_str
         }
 
-        if sys.platform == "win32":
-            sinked_files = [
-                (
-                    f"file://{path[8:]}" if path.startswith("file:///") else path,
-                    *rest,
-                )
-                for path, *rest in sinked_files
-            ]
-
         if isinstance(table, StagedTable):
             self._commit_create(
+                table, sinked_files, snapshot_properties, verbose=verbose
+            )
+            return
+
+        if isinstance(self.replace_files, _ReplaceTable):
+            self._commit_replace(
+                self.replace_files, sinked_files, snapshot_properties, verbose=verbose
+            )
+            return
+
+        # the table loaded for the commit can be another than the one written for
+        self._check_base(table.metadata)
+
+        if self.mode == "overwrite" and self.replace_files is None:
+            self._commit_overwrite(
                 table, sinked_files, snapshot_properties, verbose=verbose
             )
             return
@@ -1588,9 +2277,21 @@ class IcebergSinkState:
         )
         replace = self.replace_files
         transaction = (
-            _sink_transaction(wrapped, self.sink_uuid_str)
+            _sink_transaction(
+                wrapped,
+                self.sink_uuid_str,
+                self.partition_spec_id,
+                schema_id=self.schema_id,
+                check=self._check_base,
+            )
             if replace is None
-            else _replace_transaction(wrapped, self.sink_uuid_str, replace)
+            else _replace_transaction(
+                wrapped,
+                self.sink_uuid_str,
+                replace,
+                self.branch,
+                check=self._check_base,
+            )
         )
 
         try:
@@ -1601,12 +2302,16 @@ class IcebergSinkState:
                     )
                 else:
                     start_instant = perf_counter()
+                    # a rewritten file whose rows were all removed leaves no file
+                    empty = [path for path, rows, *_ in sinked_files if rows == 0]
+                    if empty:
+                        _remove_files(self.storage_file_io(), empty)
+                    _assert_replace_base(tx, replace)
+                    data_files = _data_files_for_commit(
+                        tx, [f for f in sinked_files if f[1] > 0], self.sort_order_id
+                    )
                     _stage_replace(
-                        tx,
-                        replace,
-                        sinked_files,
-                        snapshot_properties,
-                        self.sort_order_id,
+                        tx, replace, data_files, snapshot_properties, self.branch
                     )
 
                 if verbose:
@@ -1622,9 +2327,16 @@ class IcebergSinkState:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
             _copy_table_state(e.table, table)
             return
-        except (CommitStateUnknownException, ValidationException):
+        except CommitStateUnknownException:
+            raise
+        except ValidationException:
+            # refreshed by a retry: a rerun with the caller's table writes for it
+            _copy_table_state(wrapped, table)
             raise
         except Exception as e:
+            if isinstance(e, CommitFailedException):
+                spec_id = self.partition_spec_id if replace is None else replace.spec_id
+                _raise_if_base_changed(table, spec_id, e, check=self._check_base)
             _copy_table_state(sink_catalog.landed_after(table, e), table)
             return
 
@@ -1646,62 +2358,313 @@ class IcebergSinkState:
         *,
         verbose: bool,
     ) -> float:
-        """Stage an append or overwrite of the sinked files, returning when it began."""
+        """Stage an append of the sinked files, returning when it began."""
         self._check_layout(tx.table_metadata)
+        self._assert_last_column_id(tx)
         self._update_schema(tx)
 
         data_files = _data_files_for_commit(tx, sinked_files, self.sort_order_id)
-
-        if self.mode == "overwrite":
-            from pyiceberg.expressions import AlwaysFalse, AlwaysTrue
-
-            if self.dynamic_partition_overwrite:
-                delete_filter = _dynamic_overwrite_filter(tx.table_metadata, data_files)
-            elif self.overwrite_filter is not None:
-                # Converted from a `pl.Expr` when the sink was resolved.
-                delete_filter = self.overwrite_filter  # type: ignore[assignment]
-            else:
-                delete_filter = AlwaysTrue()
-
-            if verbose:
-                kind = (
-                    "dynamic partitions"
-                    if self.dynamic_partition_overwrite
-                    else "filter"
-                    if self.overwrite_filter is not None
-                    else "all rows"
-                )
-                eprint(f"IcebergSinkState[commit]: overwrite: {kind}")
-
-            if delete_filter != AlwaysFalse():
-                tx.delete(delete_filter, snapshot_properties=snapshot_properties)
 
         if verbose:
             eprint("IcebergSinkState[commit]: begin add_files")
 
         start_instant = perf_counter()
 
-        _add_files(tx, data_files, snapshot_properties)
+        _add_files(tx, data_files, snapshot_properties, self.branch)
 
         return start_instant
 
+    def _commit_overwrite(
+        self,
+        table: pyiceberg.table.Table,
+        sinked_files: list[_IcebergSinkedFile],
+        snapshot_properties: dict[str, str],
+        *,
+        verbose: bool,
+    ) -> None:
+        """Commit an overwrite as one snapshot: the files with deleted rows replaced.
+
+        Data files whose rows all match are dropped. The other rows of partly matching
+        files are written again (copy-on-write), into this sink's directory.
+        """
+        from pyiceberg.exceptions import (
+            CommitFailedException,
+            CommitStateUnknownException,
+            ValidationException,
+        )
+        from pyiceberg.expressions import AlwaysFalse, AlwaysTrue
+        from pyiceberg.table import Table
+
+        from polars.io.iceberg._delete import (
+            _candidate_tasks,
+            _classify_files,
+            _exact_filter,
+            _filter_predicate,
+            _live_data_files,
+            _matching_files,
+            _WriteBase,
+        )
+
+        _check_overwrite_version(table)
+        if (
+            self.partition_spec_id is not None
+            and table.metadata.default_spec_id != self.partition_spec_id
+        ):
+            raise ValidationException(_SPEC_CHANGED)
+        partitions: set[Record] = set()
+        if self.dynamic_partition_overwrite:
+            partitions = _written_partitions(table.metadata, sinked_files)
+            delete_filter = _dynamic_overwrite_filter(table.metadata, partitions)
+        elif self.overwrite_filter is not None:
+            # Converted from a `pl.Expr` when the sink was resolved.
+            delete_filter = self.overwrite_filter  # type: ignore[assignment]
+        else:
+            delete_filter = AlwaysTrue()
+        if verbose:
+            kind = (
+                "dynamic partitions"
+                if self.dynamic_partition_overwrite
+                else "filter"
+                if self.overwrite_filter is not None
+                else "all rows"
+            )
+            eprint(f"IcebergSinkState[commit]: overwrite: {kind}")
+
+        # An overwrite replaces the branch as it is at the commit.
+        base = _WriteBase.of(table, self.branch)
+        removed: list[DataFile] = []
+        rewritten: list[_IcebergSinkedFile] = []
+        rewritten_sort_order_id = None
+        if delete_filter == AlwaysTrue():
+            removed = _live_data_files(base)
+        elif delete_filter != AlwaysFalse():
+            schema = table.schema()
+            delete_filter = _exact_filter(schema, delete_filter)
+            predicate = _filter_predicate(schema, delete_filter)
+            # files proven whole from metadata are not read
+            removed, may_match = _classify_files(
+                base, delete_filter, whole_partitions=partitions
+            )
+            tasks = (
+                [
+                    t
+                    for t in _candidate_tasks(base, delete_filter)
+                    if t.file.file_path in may_match
+                ]
+                if may_match
+                else []
+            )
+            whole, partial = _matching_files(
+                table, tasks, predicate, self.iceberg_storage_properties
+            )
+            removed += [t.file for t in whole + partial]
+            if partial:
+                rewritten, rewritten_sort_order_id = self._write_survivors(
+                    table, partial, predicate
+                )
+
+        # a written file without rows is not added
+        written = [f for f in sinked_files if f[1] > 0]
+        rewritten = [f for f in rewritten if f[1] > 0]
+        rewritten_paths = [path for path, *_ in rewritten]
+        empty = [path for path, rows, *_ in sinked_files if rows == 0]
+        if empty:
+            _remove_files(self.storage_file_io(), empty)
+        # an overwrite that changes nothing commits nothing, as Iceberg Java
+        if delete_filter == AlwaysFalse() and not written and self.schema_mode is None:
+            if verbose:
+                eprint("IcebergSinkState[commit]: nothing to commit")
+            return
+
+        replace = _ReplaceFiles(
+            data_files=removed,
+            conflict_filter=delete_filter,
+            snapshot_id=base.snapshot_id,
+            schema_id=table.metadata.current_schema_id,
+            spec_id=table.metadata.default_spec_id,
+            isolation="delete",
+        )
+        sink_catalog = _SinkCatalog(table.catalog, self.sink_uuid_str, verbose=verbose)
+        wrapped = Table(
+            table.name(),
+            table.metadata,
+            table.metadata_location,
+            table.io,
+            sink_catalog,  # type: ignore[arg-type]
+            table.config,
+        )
+        try:
+            try:
+                with _replace_transaction(
+                    wrapped,
+                    self.sink_uuid_str,
+                    replace,
+                    self.branch,
+                    check=self._check_base,
+                ) as tx:
+                    _assert_replace_base(tx, replace)
+                    self._check_layout(tx.table_metadata)
+                    self._assert_last_column_id(tx)
+                    self._update_schema(tx)
+                    data_files = _data_files_for_commit(
+                        tx, written, self.sort_order_id
+                    ) + _data_files_for_commit(tx, rewritten, rewritten_sort_order_id)
+                    _stage_replace(
+                        tx, replace, data_files, snapshot_properties, self.branch
+                    )
+                    if verbose:
+                        eprint("IcebergSinkState[commit]: begin transaction commit")
+            except (_AlreadyCommitted, CommitStateUnknownException):
+                raise
+            except ValidationException:
+                _copy_table_state(wrapped, table)
+                raise
+            except Exception as e:
+                if isinstance(e, CommitFailedException):
+                    _raise_if_base_changed(
+                        table, replace.spec_id, e, check=self._check_base
+                    )
+                _copy_table_state(sink_catalog.landed_after(table, e), table)
+                return
+        except _AlreadyCommitted as e:
+            # an earlier run of this sink landed, without these rewritten files
+            _remove_files(self.storage_file_io(), rewritten_paths)
+            if verbose:
+                eprint("IcebergSinkState[commit]: already committed, skipping")
+            _copy_table_state(e.table, table)
+            return
+        except CommitStateUnknownException:
+            raise
+        except Exception:
+            # not committed: these files are of this commit only
+            _remove_files(self.storage_file_io(), rewritten_paths)
+            raise
+
+        _copy_table_state(wrapped, table)
+
+    def _write_survivors(
+        self,
+        table: pyiceberg.table.Table,
+        tasks: list[pyiceberg.table.FileScanTask],
+        predicate: pl.Expr,
+    ) -> tuple[list[_IcebergSinkedFile], int | None]:
+        """Write the rows of the files of `tasks` that `predicate` keeps, uncommitted.
+
+        Returns the written files and their sort order. They go into this sink's
+        directory, under its uuid, as the files of the overwrite.
+        """
+        from polars.io.iceberg.functions import _scan_iceberg_files
+
+        hand_back = _HandBack()
+        state = IcebergSinkState.new(
+            table,
+            mode="append",
+            storage_options=self.iceberg_storage_properties,
+            compression=self.compression,
+            compression_level=self.compression_level,
+            row_group_size=self.row_group_size,
+            maintain_order=self.maintain_order,
+            replace_files=hand_back,
+        )
+        state.sink_uuid_str = self.sink_uuid_str
+        rows = _scan_iceberg_files(table, tasks, self.iceberg_storage_properties)
+        try:
+            state.attach_sink(rows.remove(predicate)).collect()
+        except Exception as error:
+            # its files are in its own directory, which the caller does not know
+            if (remaining := state.remove_written_files()) is not None:
+                error.add_note(f"data files may remain under '{remaining}'")
+            raise
+        assert hand_back.files is not None
+        return hand_back.files, hand_back.sort_order_id
+
+    def _check_base(self, metadata: TableMetadata) -> None:
+        """Raise if the table is not the one the files were written for."""
+        from pyiceberg.exceptions import ValidationException
+
+        if self.table_uuid is not None and str(metadata.table_uuid) != self.table_uuid:
+            raise ValidationException(_TABLE_RECREATED)
+        if (
+            self.schema_id is not None and metadata.current_schema_id != self.schema_id
+        ) or (
+            self.last_column_id is not None
+            and metadata.last_column_id != self.last_column_id
+        ):
+            raise ValidationException(_SCHEMA_CHANGED)
+        if self.require_empty_table and metadata.current_snapshot_id is not None:
+            msg = "another writer committed to the table while it was being filled"
+            raise ValidationException(msg)
+        _check_branch(metadata, self.branch)
+
+    def _assert_last_column_id(self, tx: Transaction) -> None:
+        """Stage the pinned last column id, before a schema update assigns new ids."""
+        from pyiceberg.table.update import AssertLastAssignedFieldId
+
+        if self.last_column_id is not None:
+            pinned = AssertLastAssignedFieldId(
+                last_assigned_field_id=self.last_column_id  # type: ignore[call-arg]
+            )
+            tx._stage((), (pinned,))
+
     def _check_layout(self, metadata: TableMetadata) -> None:
-        """Raise if the sort order or partition spec written for is gone."""
+        """Raise if the sort order written for is gone."""
         if (
             self.sort_order_id is not None
             and metadata.sort_order_by_id(self.sort_order_id) is None
         ):
             msg = f"Iceberg sort order {self.sort_order_id} is no longer available"
             raise ValueError(msg)
-        if (
-            self.partition_spec_id is not None
-            and metadata.default_spec_id != self.partition_spec_id
-        ):
-            msg = (
-                f"Iceberg partition spec changed during the sink "
-                f"({self.partition_spec_id} -> {metadata.default_spec_id})"
-            )
-            raise ValueError(msg)
+
+    def _commit_replace(
+        self,
+        replace: _ReplaceTable,
+        sinked_files: list[_IcebergSinkedFile],
+        snapshot_properties: dict[str, str],
+        *,
+        verbose: bool,
+    ) -> None:
+        """Replace the table, with the sinked files as its data, in one commit."""
+        from pyiceberg.exceptions import (
+            CommitFailedException,
+            CommitStateUnknownException,
+            ValidationException,
+        )
+        from pyiceberg.table import Table
+
+        table = replace.table
+        empty = [path for path, rows, *_ in sinked_files if rows == 0]
+        if empty:
+            _remove_files(self.storage_file_io(), empty)
+        written = [f for f in sinked_files if f[1] > 0]
+        sink_catalog = _SinkCatalog(table.catalog, self.sink_uuid_str, verbose=verbose)
+        wrapped = Table(
+            table.name(),
+            table.metadata,
+            table.metadata_location,
+            # renewed by `commit` if expiring
+            self.table().io,
+            sink_catalog,  # type: ignore[arg-type]
+            table.config,
+        )
+        if verbose:
+            eprint("IcebergSinkState[commit]: begin replace table")
+        try:
+            with _replace_table_transaction(
+                wrapped, replace, lambda: sink_catalog._raised
+            ) as tx:
+                data_files = _data_files_for_commit(tx, written, self.sort_order_id)
+                _add_files(tx, data_files, snapshot_properties)
+        except _AlreadyCommitted as e:
+            _copy_table_state(e.table, table)
+            return
+        except (CommitStateUnknownException, ValidationException):
+            raise
+        except CommitFailedException as e:
+            raise_replace_refused(table, e)
+        except Exception as e:
+            _copy_table_state(sink_catalog.landed_after(table, e), table)
+            return
+        _copy_table_state(wrapped, table)
 
     def _commit_create(
         self,
@@ -1767,10 +2730,19 @@ class IcebergSinkState:
             elapsed = perf_counter() - start_instant
             eprint(f"IcebergSinkState[commit]: finish create table ({elapsed:.3f}s)")
 
-    def written_files_dir(self) -> tuple[str, bool]:
-        """The directory of this sink's data files, and whether it is the sink's own.
+    def _keep_written_files(self) -> None:
+        """After a commit that landed or may have: no cleanup may remove its files."""
+        if self.write_dirs is not None and not isinstance(
+            self.replace_files, _HandBack
+        ):
+            self.write_dirs.dirs.clear()
 
-        The object-storage layout puts them next to other writers' files.
+    def written_files_dir(self) -> tuple[str, bool]:
+        """The directory of this execution's data files, and whether it is its own.
+
+        The object-storage layout puts them next to other writers' files. Without
+        exactly one execution of this attach (none resolved here, or several), the
+        directory is not its own.
         """
         from pyiceberg.table import TableProperties
         from pyiceberg.utils.properties import property_as_bool
@@ -1780,8 +2752,13 @@ class IcebergSinkState:
             TableProperties.OBJECT_STORE_ENABLED,
             TableProperties.OBJECT_STORE_ENABLED_DEFAULT,
         )
-        location = self.sink_base_path(object_storage_enabled=object_storage_enabled)
-        return location, not object_storage_enabled
+        # one execution: its own directory; none or several: the sink's
+        write_dirs = [] if self.write_dirs is None else self.write_dirs.dirs
+        write_dir = write_dirs[0] if len(write_dirs) == 1 else None
+        location = self.sink_base_path(
+            object_storage_enabled=object_storage_enabled, write_dir=write_dir
+        )
+        return location, not object_storage_enabled and write_dir is not None
 
     def remove_written_files(self) -> str | None:
         """Delete the data files of a sink whose commit did not land, best effort.
@@ -1794,11 +2771,15 @@ class IcebergSinkState:
         location, own = self.written_files_dir()
         if not own:
             return location
+        from polars.io.iceberg._credentials import refresh_file_io
+
         table = self.table()
         try:
             current = table.catalog.load_table(table.name())
             if _landed(current, table, self.sink_uuid_str):
                 return location
+            # The files are deleted with the FileIO, as for the commit.
+            refresh_file_io(table, current)
         except NoSuchTableError:
             pass
         except Exception:
@@ -1816,28 +2797,27 @@ class IcebergSinkState:
         table = self.table()
         if not self.iceberg_storage_properties:
             return table.io
-        return load_file_io(
-            {**table.io.properties, **self.iceberg_storage_properties},
-            location=table.location(),
-        )
+        # Empty values are unset, as for the write.
+        user = {
+            k: v
+            for k, v in self.iceberg_storage_properties.items()
+            if v not in ("", None)
+        }
+        return load_file_io({**table.io.properties, **user}, location=table.location())
 
-    def sink_base_path(self, *, object_storage_enabled: bool) -> str:
-        from pyiceberg.table import TableProperties
+    def sink_base_path(
+        self, *, object_storage_enabled: bool, write_dir: str | None = None
+    ) -> str:
+        from polars.io.iceberg._plugin import _data_location
 
-        table = self.table()
-        table_metadata = table.metadata
-        table_properties = table_metadata.properties
-
-        sink_base_path = (
-            path.rstrip("/")
-            if (path := table_properties.get(TableProperties.WRITE_DATA_PATH))
-            else f"{table_metadata.location.rstrip('/')}/data"
-        )
+        sink_base_path = _data_location(self.table())
 
         if object_storage_enabled:
-            return f"{sink_base_path}/"
+            return sink_base_path
 
-        return f"{sink_base_path}/{self.sink_uuid_str}/"
+        sink_dir = f"{sink_base_path}{self.sink_uuid_str}/"
+        # each execution writes into a directory that only its own cleanup removes
+        return sink_dir if write_dir is None else f"{sink_dir}{write_dir}/"
 
 
 @dataclass(frozen=True, kw_only=True)

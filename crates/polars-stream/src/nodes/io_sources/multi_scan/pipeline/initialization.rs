@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::execute::StreamingExecutionState;
 use crate::nodes::io_sources::multi_scan::components::bridge::{BridgeRecvPort, BridgeState};
 use crate::nodes::io_sources::multi_scan::components::row_deletions::{
-    DeletionFilesProvider, ExternalFilterMask, RowDeletionsInit,
+    DeletionFilesProvider, ExternalFilterMask, FileDeletesInit, RowDeletionsInit,
 };
 use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::functions::resolve_slice::resolve_to_positive_slice;
@@ -112,6 +112,8 @@ async fn finish_initialize_multi_scan_pipeline(
             } = initialize_scan_predicate(
                 config.predicate.as_ref().map(|x| &x.scan_io_predicate),
                 config.hive_parts.as_deref(),
+                &config.sources,
+                config.include_file_paths.as_deref(),
                 config.table_statistics.as_ref(),
                 verbose,
             )?;
@@ -164,7 +166,7 @@ async fn finish_initialize_multi_scan_pipeline(
             if verbose {
                 eprintln!("[MultiScanTaskInit]: early return (filter excludes all files)")
             }
-        } else if config.pre_slice.as_ref().is_some_and(|x| x.len() == 0) {
+        } else if config.pre_slice.as_ref().is_some_and(|x| x.is_empty()) {
             if cfg!(debug_assertions) {
                 panic!("should quit earlier");
             }
@@ -185,7 +187,10 @@ async fn finish_initialize_multi_scan_pipeline(
     let reader_capabilities = config.reader_capabilities()?;
 
     // Remote paths, or any path under `POLARS_FORCE_ASYNC`. Files and buffers never qualify.
-    let sources_run_async = config.sources.first().is_some_and(|x| x.run_async());
+    let sources_run_async = config
+        .file_reader_builder
+        .sources_are_remote()
+        .unwrap_or_else(|| config.sources.first().is_some_and(|x| x.run_async()));
 
     if sources_run_async && reader_capabilities.contains(ReaderCapabilities::NEEDS_FILE_CACHE_INIT)
     {
@@ -233,7 +238,7 @@ async fn finish_initialize_multi_scan_pipeline(
                     || reader_capabilities.contains(ReaderCapabilities::ROW_INDEX))
                 && (config.deletion_files.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::EXTERNAL_FILTER_MASK))
-                && (config.file_reader_builder.is_external_python_reader()
+                && (!config.file_reader_builder.may_be_compressed_file()
                     || !ASYNC
                         .spawn(is_compressed_source(
                             config.sources.get(0).unwrap().into_owned()?,
@@ -250,7 +255,7 @@ async fn finish_initialize_multi_scan_pipeline(
             ResolvedSliceInfo {
                 scan_source_idx: 0,
                 row_index: config.row_index.clone(),
-                pre_slice: config.pre_slice.clone(),
+                pre_slice: config.pre_slice,
                 initialized_readers: None,
                 row_deletions: Default::default(),
             }
@@ -408,12 +413,8 @@ async fn finish_initialize_multi_scan_pipeline(
         // Note: The list of sources is fixed, so indexing via `scan_source_idx` is sound.
         // The list of sources is captured so that in the case of Delta deletion vector,
         // the first callback has everything needed to request all deletion vectors.
-        let deletion_files_provider = DeletionFilesProvider::try_new(
-            config.deletion_files.clone(),
-            config.sources.clone(),
-            &execution_state,
-            io_metrics,
-        )?;
+        let deletion_files_provider =
+            DeletionFilesProvider::try_new(&config, &execution_state, io_metrics)?;
 
         let init_futures = futures::stream::iter(range).map(move |scan_source_idx| {
             let sources = sources.clone();
@@ -454,17 +455,20 @@ async fn finish_initialize_multi_scan_pipeline(
                 }
                 .await?;
 
-                let row_deletions: Option<RowDeletionsInit> = initialized_row_deletions
-                    .get(&scan_source_idx)
-                    .map(|x| RowDeletionsInit::Initialized(x.clone()))
-                    .or_else(|| {
-                        deletion_files_provider.spawn_row_deletions_init(
-                            scan_source_idx,
-                            cloud_options,
-                            num_pipelines,
-                            verbose,
-                        )
-                    });
+                let FileDeletesInit {
+                    mask: row_deletions,
+                    equality_probe,
+                } = match initialized_row_deletions.get(&scan_source_idx) {
+                    Some(mask) => {
+                        FileDeletesInit::mask(RowDeletionsInit::Initialized(mask.clone()))
+                    },
+                    None => deletion_files_provider.spawn_row_deletions_init(
+                        scan_source_idx,
+                        cloud_options,
+                        num_pipelines,
+                        verbose,
+                    ),
+                };
 
                 Ok(InitializedReaderState {
                     scan_source_idx,
@@ -472,6 +476,7 @@ async fn finish_initialize_multi_scan_pipeline(
                     reader,
                     n_rows_in_file,
                     row_deletions,
+                    equality_probe,
                 })
             }))
         });
@@ -487,6 +492,7 @@ async fn finish_initialize_multi_scan_pipeline(
     let sources = config.sources.clone();
     let hive_parts = config.hive_parts.clone();
     let final_output_schema = config.final_output_schema.clone();
+    let output_schema_after_predicate = config.output_schema_after_predicate.clone();
     let file_projection_builder = config.file_projection_builder.clone();
     let disable_morsel_split = config.disable_morsel_split;
 
@@ -507,6 +513,14 @@ async fn finish_initialize_multi_scan_pipeline(
         );
     }
 
+    // A reader's own cap (e.g. database sessions) is exact in ordered mode too: a started
+    // reader holds a slot until it has been joined. The started-reader channel alone
+    // admits one more (the reader being joined, a full channel, and one waiting to be
+    // sent), which deadlocks a reader that waits for a resource the later ones hold.
+    let ordered_reader_slots = (!unordered_files
+        && config.file_reader_builder.max_concurrent_scans().is_some())
+    .then(|| Arc::new(Semaphore::new(max_concurrent_scans)));
+
     let unordered_files = unordered_files.then(|| UnorderedFiles {
         reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
         merge_capacity: num_pipelines,
@@ -524,11 +538,13 @@ async fn finish_initialize_multi_scan_pipeline(
             max_concurrent_scans,
             read_bytes_limit: ReadBytesLimit::new(calc_max_concurrent_scan_bytes(num_pipelines)),
             unordered_files: unordered_files.clone(),
+            ordered_reader_slots,
             skip_files_mask,
             extra_ops,
             constant_args: StartReaderArgsConstant {
                 hive_parts,
                 final_output_schema,
+                output_schema_after_predicate,
                 reader_capabilities,
                 file_projection_builder,
                 cast_columns_policy,

@@ -13,6 +13,7 @@ use polars_core::{SchemaExtPl, config};
 use polars_defs::join::{JoinType, MaintainOrderJoin};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_expr::dispatch::function_expr_to_udf;
+use polars_expr::hash_keys::KeyRange;
 use polars_expr::state::ExecutionState;
 use polars_io::external_reader::ExternalReaderBuilder;
 use polars_mem_engine::create_physical_plan;
@@ -23,8 +24,8 @@ use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTyp
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, window_exprs_match_keys,
-    write_ir_non_recursive,
+    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, column_value_range, into_column,
+    window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::PlIndexMap;
@@ -53,40 +54,32 @@ use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderB
 use crate::nodes::recursive::{RecursiveInputs, RecursiveStep};
 use crate::physical_plan::ZipBehavior;
 use crate::physical_plan::lower_expr::{
-    ExprCache, LowerExprContext, build_hstack_stream_with_ctx, build_select_stream,
-    input_height_expr, is_elementwise_rec_cached, lower_exprs,
+    LowerExprContext, build_hstack_stream_with_ctx, build_select_stream, input_height_expr,
+    lower_exprs,
 };
-use crate::physical_plan::lower_group_by::build_group_by_stream;
+use crate::physical_plan::lower_group_by::build_group_by_stream_with_key_ranges;
 use crate::unique_column_name;
 use crate::utils::late_materialized_df::LateMaterializedDataFrame;
 
 /// Creates a new PhysStream which outputs a slice of the input stream.
 pub fn build_slice_stream(
     input: PhysStream,
-    offset: i64,
-    length: usize,
+    slice: Slice,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
 ) -> PhysStream {
-    if offset >= 0 {
-        let offset = offset as usize;
-        PhysStream::first(phys_sm.insert(PhysNode::new(
-            input.output_schema(phys_sm).clone(),
-            PhysNodeKind::StreamingSlice {
-                input,
-                offset,
-                length,
-            },
-        )))
+    let kind = if let Slice::Negative {
+        offset_from_end, ..
+    } = slice
+    {
+        PhysNodeKind::NegativeSlice {
+            input,
+            offset_from_end,
+            length: slice.len().unwrap(),
+        }
     } else {
-        PhysStream::first(phys_sm.insert(PhysNode::new(
-            input.output_schema(phys_sm).clone(),
-            PhysNodeKind::NegativeSlice {
-                input,
-                offset,
-                length,
-            },
-        )))
-    }
+        PhysNodeKind::StreamingSlice { input, slice }
+    };
+    PhysStream::first(phys_sm.insert(PhysNode::new(input.output_schema(phys_sm).clone(), kind)))
 }
 
 /// Creates a new PhysStream which filters the input stream.
@@ -95,17 +88,15 @@ pub fn build_filter_stream(
     predicate: ExprIR,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<PhysStream> {
     let mut ctx = LowerExprContext {
         expr_arena,
         phys_sm,
-        cache: expr_cache,
+        expr_props,
         prepare_visualization: ctx.prepare_visualization,
         sortedness: ctx.sortedness,
-        node_scratch: &mut Default::default(),
-        ae_height_scratch: &mut Default::default(),
     };
     build_filter_stream_with_ctx(input, predicate, &mut ctx)
 }
@@ -117,7 +108,10 @@ pub(crate) fn build_filter_stream_with_ctx(
 ) -> PolarsResult<PhysStream> {
     let input_schema = input.output_schema(ctx.phys_sm).clone();
 
-    if is_elementwise_rec_cached(predicate.node(), ctx.expr_arena, ctx.cache) {
+    if ctx
+        .expr_props
+        .is_elementwise(predicate.node(), ctx.expr_arena)
+    {
         let kind = PhysNodeKind::Filter {
             input,
             predicate,
@@ -240,7 +234,7 @@ pub fn lower_ir(
     phys_to_ir: &mut SecondaryMap<PhysNodeKey, Node>,
     original_ir_len: usize,
     schema_cache: &mut PlHashMap<Node, Arc<Schema>>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     cache_nodes: &mut PlHashMap<UniqueId, PhysStream>,
     ctx: StreamingLowerIRContext<'_>,
     disable_morsel_split: Option<bool>,
@@ -255,7 +249,7 @@ pub fn lower_ir(
         phys_to_ir,
         original_ir_len,
         schema_cache,
-        expr_cache,
+        expr_props,
         cache_nodes,
         ctx,
         disable_morsel_split,
@@ -283,7 +277,7 @@ fn lower_ir_inner(
     phys_to_ir: &mut SecondaryMap<PhysNodeKey, Node>,
     original_ir_len: usize,
     schema_cache: &mut PlHashMap<Node, Arc<Schema>>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     cache_nodes: &mut PlHashMap<UniqueId, PhysStream>,
     ctx: StreamingLowerIRContext<'_>,
     mut disable_morsel_split: Option<bool>,
@@ -303,7 +297,7 @@ fn lower_ir_inner(
                 phys_to_ir,
                 original_ir_len,
                 schema_cache,
-                expr_cache,
+                expr_props,
                 cache_nodes,
                 ctx,
                 disable_morsel_split,
@@ -347,7 +341,7 @@ fn lower_ir_inner(
 
             let phys_input = lower_ir!(*input)?;
             return build_select_stream(
-                phys_input, &selectors, expr_arena, phys_sm, expr_cache, ctx,
+                phys_input, &selectors, expr_arena, phys_sm, expr_props, ctx,
             );
         },
 
@@ -398,21 +392,20 @@ fn lower_ir_inner(
         IR::HStack { input, exprs, .. } | IR::Window { input, exprs, .. } => {
             let exprs = exprs.to_vec();
             let phys_input = lower_ir!(*input)?;
-            return build_hstack_stream(phys_input, &exprs, expr_arena, phys_sm, expr_cache, ctx);
+            return build_hstack_stream(phys_input, &exprs, expr_arena, phys_sm, expr_props, ctx);
         },
 
-        IR::Slice { input, offset, len } => {
-            let offset = *offset;
-            let len = *len as usize;
+        IR::Slice { input, slice } => {
+            let slice = *slice;
             let phys_input = lower_ir!(*input)?;
-            return Ok(build_slice_stream(phys_input, offset, len, phys_sm));
+            return Ok(build_slice_stream(phys_input, slice, phys_sm));
         },
 
         IR::Filter { input, predicate } => {
             let predicate = predicate.clone();
             let phys_input = lower_ir!(*input)?;
             return build_filter_stream(
-                phys_input, predicate, expr_arena, phys_sm, expr_cache, ctx,
+                phys_input, predicate, expr_arena, phys_sm, expr_props, ctx,
             );
         },
 
@@ -617,7 +610,7 @@ fn lower_ir_inner(
                     AExprBuilder::col(key[0].clone(), expr_arena).expr_ir(key_name.clone())
                 };
 
-                *s = build_hstack_stream(*s, &[key_expr], expr_arena, phys_sm, expr_cache, ctx)?;
+                *s = build_hstack_stream(*s, &[key_expr], expr_arena, phys_sm, expr_props, ctx)?;
             }
 
             PhysNodeKind::MergeSorted {
@@ -720,32 +713,24 @@ fn lower_ir_inner(
             let phys_input = lower_ir!(*input)?;
 
             // See if we can insert a top k.
-            let mut limit = u64::MAX;
-            let mut is_from_end = false;
-            match slice {
-                Some((offset, len, _)) if offset >= 0 => {
-                    limit = (offset as u64).saturating_add(len as u64);
-                },
+            let (mut limit, is_from_end) = match slice.as_ref().map(|(slice, _)| *slice) {
+                Some(slice) if slice.is_positive() => (slice.end_position(), false),
                 // The limit applies before the slice, so it does not commute with keeping the tail.
-                Some((offset, _, _)) if sort_options.limit.is_none() => {
-                    limit = offset.unsigned_abs();
-                    is_from_end = true;
-                },
-                _ => {},
-            }
-            #[allow(clippy::unnecessary_cast)]
-            if let Some(l) = sort_options.limit {
-                limit = limit.min(l as u64);
+                Some(Slice::Negative {
+                    offset_from_end, ..
+                }) if sort_options.limit.is_none() => (Some(offset_from_end), true),
+                _ => (None, false),
             };
-            // Such a top k keeps every row, e.g. for open-ended slices.
-            #[allow(clippy::unnecessary_cast)]
-            if limit >= IdxSize::MAX as u64 {
-                limit = u64::MAX;
-            }
+            if let Some(l) = sort_options.limit {
+                let l = l as usize;
+                limit = Some(limit.map_or(l, |limit| usize::min(limit, l)));
+            };
+            // Such a top k keeps every row.
+            let limit = limit.filter(|&l| l < IdxSize::MAX as usize);
 
             let mut stream = phys_input;
 
-            if sort_options.maintain_order && limit < u64::MAX {
+            if sort_options.maintain_order && limit.is_some() {
                 stream = add_row_idx_sort_key(
                     stream,
                     &mut by_column,
@@ -773,14 +758,14 @@ fn lower_ir_inner(
                 }));
                 let trans_exprs;
                 (stream, trans_exprs) =
-                    lower_exprs(stream, &exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+                    lower_exprs(stream, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
                 output_exprs = trans_exprs[..output_exprs.len()].to_vec();
                 trans_exprs[output_exprs.len()..].to_vec()
             } else {
                 by_column.clone()
             };
 
-            if limit < u64::MAX {
+            if let Some(limit) = limit {
                 let mut top_k_options = sort_options.clone();
                 if is_from_end {
                     top_k_options = top_k_options.with_order_reversed();
@@ -790,8 +775,8 @@ fn lower_ir_inner(
                     stream,
                     trans_by_column.clone(),
                     &top_k_options,
-                    limit,
-                    slice.as_ref().and_then(|t| t.2.clone()),
+                    limit as u64,
+                    slice.as_ref().and_then(|t| t.1.clone()),
                     expr_arena,
                     phys_sm,
                 );
@@ -800,17 +785,17 @@ fn lower_ir_inner(
             stream = build_sort_stream(
                 stream,
                 trans_by_column,
-                slice.as_ref().map(|t| (t.0, t.1)),
+                slice.as_ref().map(|t| t.0),
                 sort_options,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?;
 
             // Remove any temporary columns we may have added.
             stream =
-                build_select_stream(stream, &output_exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+                build_select_stream(stream, &output_exprs, expr_arena, phys_sm, expr_props, ctx)?;
 
             return Ok(stream);
         },
@@ -832,8 +817,8 @@ fn lower_ir_inner(
             let node = phys_sm.insert(PhysNode::new(output_schema, kind));
             let mut stream = PhysStream::first(node);
 
-            if let Some((offset, length)) = options.slice {
-                stream = build_slice_stream(stream, offset, length, phys_sm);
+            if let Some(slice) = options.slice {
+                stream = build_slice_stream(stream, slice, phys_sm);
             }
 
             return Ok(stream);
@@ -886,7 +871,7 @@ fn lower_ir_inner(
                 || unified_scan_args
                     .pre_slice
                     .as_ref()
-                    .is_some_and(|slice| slice.len() == 0)
+                    .is_some_and(|slice| slice.is_empty())
             {
                 if config::verbose() {
                     eprintln!("lower_ir: scan IR lowered as empty InMemorySource")
@@ -902,6 +887,10 @@ fn lower_ir_inner(
                 && let Some((physical_rows, deleted_rows)) = unified_scan_args.row_count
                 && unified_scan_args.pre_slice.is_none()
                 && predicate.is_none()
+                && !unified_scan_args
+                    .deletion_files
+                    .as_ref()
+                    .is_some_and(DeletionFilesList::has_equality_deletes)
             {
                 // Fast-count for scan_iceberg will hit here.
                 //
@@ -989,18 +978,35 @@ fn lower_ir_inner(
                         // initial hint.
                         metadata_per_source,
                         bytes_per_source,
-                    } => Arc::new(
-                        crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder {
-                            options: Arc::new(options.clone()),
-                            first_metadata: metadata_per_source.first_metadata().cloned(),
-                            bytes_per_source: bytes_per_source.clone(),
-                            pipeline_budget: std::sync::OnceLock::new(),
-                            shared_prefetch_wait_group_slot: Default::default(),
-                            file_read_context: std::sync::OnceLock::new(),
-                            io_metrics: std::sync::OnceLock::new(),
-                            task_metrics: std::sync::OnceLock::new(),
-                        },
-                    ) as _,
+                    } => {
+                        // With a column mapping, the fields to read are resolved per file from
+                        // the mapped projection instead.
+                        let unmapped = unified_scan_args.column_mapping.is_none();
+                        let prune_to_scan_schema = unmapped
+                            && unified_scan_args.cast_columns_policy.extra_struct_fields
+                                == polars_plan::dsl::ExtraColumnsPolicy::Ignore;
+                        Arc::new(
+                            crate::nodes::io_sources::parquet::builder::ParquetReaderBuilder {
+                                options: Arc::new(options.clone()),
+                                field_selection: unified_scan_args
+                                    .field_selection
+                                    .clone()
+                                    .filter(|_| unmapped),
+                                scan_schema: ((unified_scan_args.field_selection.is_some()
+                                    && unmapped)
+                                    || prune_to_scan_schema)
+                                    .then(|| file_info.schema.clone()),
+                                prune_to_scan_schema,
+                                first_metadata: metadata_per_source.first_metadata().cloned(),
+                                bytes_per_source: bytes_per_source.clone(),
+                                pipeline_budget: std::sync::OnceLock::new(),
+                                shared_prefetch_wait_group_slot: Default::default(),
+                                file_read_context: std::sync::OnceLock::new(),
+                                io_metrics: std::sync::OnceLock::new(),
+                                task_metrics: std::sync::OnceLock::new(),
+                            },
+                        ) as _
+                    },
 
                     #[cfg(feature = "ipc")]
                     FileScanIR::Ipc {
@@ -1008,6 +1014,11 @@ fn lower_ir_inner(
                         metadata: first_metadata,
                     } => Arc::new(crate::nodes::io_sources::ipc::builder::IpcReaderBuilder {
                         options: Arc::new(options.clone()),
+                        field_selection: unified_scan_args.field_selection.clone(),
+                        scan_schema: unified_scan_args
+                            .field_selection
+                            .is_some()
+                            .then(|| file_info.schema.clone()),
                         first_metadata: first_metadata.clone(),
                         pipeline_budget: std::sync::OnceLock::new(),
                         shared_prefetch_wait_group_slot: Default::default(),
@@ -1022,6 +1033,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             file_read_context: std::sync::OnceLock::new(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
@@ -1031,9 +1043,20 @@ fn lower_ir_inner(
                     FileScanIR::NDJson { options } => Arc::new(
                         crate::nodes::io_sources::ndjson::builder::NDJsonReaderBuilder {
                             options: Arc::new(options.clone()),
+                            file_schema: {
+                                // The IR schema also holds the row index and file path columns.
+                                let mut schema = file_info.schema.as_ref().clone();
+                                let row_index = unified_scan_args.row_index.as_ref();
+                                (row_index.map(|ri| &ri.name).into_iter())
+                                    .chain(&unified_scan_args.include_file_paths)
+                                    .for_each(|name| _ = schema.shift_remove(name));
+                                Arc::new(schema)
+                            },
+                            extra_columns_policy: unified_scan_args.extra_columns_policy,
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                         },
@@ -1061,6 +1084,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                             file_read_context: std::sync::OnceLock::new(),
@@ -1084,6 +1108,10 @@ fn lower_ir_inner(
                                 py_multi_scan_context,
                             )) as _
                         },
+                        #[cfg(feature = "io_plugin_ffi")]
+                        ExternalReaderBuilder::Ffi(builder) => Arc::new(
+                            io_sources::external_ffi::FfiFileReaderBuilder::new(builder.clone())?,
+                        ) as _,
                         ExternalReaderBuilder::Rust(()) => unimplemented!(),
                     },
 
@@ -1107,6 +1135,7 @@ fn lower_ir_inner(
                         multi_scan::functions::resolve_projections::resolve_projections(
                             &output_schema,
                             &file_schema,
+                            unified_scan_args.field_selection.as_deref(),
                             &mut hive_parts,
                             unified_scan_args
                                 .row_index
@@ -1125,6 +1154,7 @@ fn lower_ir_inner(
                             .default_values
                             .filter(|DefaultFieldValues::Iceberg(v)| !v.is_empty())
                             .map(|DefaultFieldValues::Iceberg(v)| v),
+                        unified_scan_args.field_selection.as_deref(),
                     );
 
                     // TODO: We ignore the parameter for some scan types to maintain old behavior,
@@ -1134,6 +1164,8 @@ fn lower_ir_inner(
                         FileScanIR::Parquet { .. } => unified_scan_args.extra_columns_policy,
                         #[cfg(feature = "csv")]
                         FileScanIR::Csv { .. } => unified_scan_args.extra_columns_policy,
+                        #[cfg(feature = "json")]
+                        FileScanIR::NDJson { .. } => unified_scan_args.extra_columns_policy,
 
                         _ => {
                             if unified_scan_args.projection.is_some() {
@@ -1150,7 +1182,7 @@ fn lower_ir_inner(
                         unified_scan_args.column_mapping.as_ref(),
                     );
 
-                    let pre_slice = unified_scan_args.pre_slice.clone();
+                    let pre_slice = unified_scan_args.pre_slice;
                     let disable_morsel_split = disable_morsel_split.unwrap_or(true);
 
                     // Set to None if empty for performance.
@@ -1173,6 +1205,7 @@ fn lower_ir_inner(
                         cloud_options,
                         file_projection_builder,
                         output_schema: output_schema.clone(),
+                        output_schema_after_predicate: None,
                         row_index: None,
                         pre_slice,
                         predicate,
@@ -1226,11 +1259,8 @@ fn lower_ir_inner(
                     // the slice by adjusting the offset. This can remove a serial synchronization step in multiscan
                     // and allow the reader to still skip rows.
                     if let Some(row_index) = row_index_post.as_mut() {
-                        let positive_offset = match &pre_slice_to_multiscan {
-                            Some(Slice::Positive { offset, .. }) => *offset,
-                            Some(Slice::Negative { .. }) => unreachable!(),
-                            None => 0,
-                        };
+                        let positive_offset =
+                            pre_slice_to_multiscan.map_or(0, |s| s.positive_offset());
                         row_index.offset = row_index.offset.saturating_add(
                             IdxSize::try_from(positive_offset).unwrap_or(IdxSize::MAX),
                         );
@@ -1291,6 +1321,7 @@ fn lower_ir_inner(
             let apply = apply.clone();
             let maintain_order = *maintain_order;
             let options = options.clone();
+            let key_ranges = key_value_ranges(input, &keys, ir_arena, expr_arena);
 
             let phys_input = lower_ir!(input)?;
 
@@ -1300,7 +1331,7 @@ fn lower_ir_inner(
                 .are_keys_sorted_any(input, &keys, expr_arena, input_schema)
                 .is_some();
 
-            return build_group_by_stream(
+            return build_group_by_stream_with_key_ranges(
                 phys_input,
                 &keys,
                 &aggs,
@@ -1310,9 +1341,10 @@ fn lower_ir_inner(
                 apply,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
                 are_keys_sorted,
+                &key_ranges,
             );
         },
         IR::Join {
@@ -1331,6 +1363,20 @@ fn lower_ir_inner(
             let input_left_schema = IR::schema_with_cache(input_left, ir_arena, schema_cache);
             let input_right_schema = IR::schema_with_cache(input_right, ir_arena, schema_cache);
             let (left_on, right_on) = options.options.key_vecs();
+            // Both sides are packed with one layout, so a range must hold the keys of both.
+            let key_ranges: Vec<_> = key_value_ranges(input_left, &left_on, ir_arena, expr_arena)
+                .into_iter()
+                .zip(key_value_ranges(
+                    input_right,
+                    &right_on,
+                    ir_arena,
+                    expr_arena,
+                ))
+                .map(|(l, r)| {
+                    let ((l_min, l_max), (r_min, r_max)) = (l?, r?);
+                    Some((l_min.min(r_min), l_max.max(r_max)))
+                })
+                .collect();
             let get_expr_name = |e: &ExprIR| e.output_name().clone();
             let left_on_names = left_on.iter().map(get_expr_name).collect_vec();
             let right_on_names = right_on.iter().map(get_expr_name).collect_vec();
@@ -1338,7 +1384,6 @@ fn lower_ir_inner(
             let mut tmp_right_col_names: Vec<Option<PlSmallStr>> = Vec::new();
             let args = options.args.clone();
             let runtime_filters = options.runtime_filters.clone();
-            #[cfg(feature = "semi_anti_join")]
             let estimated_rows = options.estimated_rows;
             let options = options.options.clone();
             // Only the hash equi join evaluates a fused predicate natively; other strategies get
@@ -1454,10 +1499,12 @@ fn lower_ir_inner(
                 .as_ref()
                 .and_then(|v| v.first())
                 .and_then(|s| s.nulls_last);
+            // Only the hash join evaluates the fused predicate of an outer join.
             let use_streaming_merge_join = args.how.is_equi()
                 && join_keys_sorted_together
                 && key_descending.is_some()
-                && key_nulls_last.is_some();
+                && key_nulls_last.is_some()
+                && (fused_predicate.is_none() || args.how.is_inner());
 
             #[cfg(feature = "asof_join")]
             let (mut by_descending, mut by_nulls_last) = (Default::default(), Default::default());
@@ -1535,7 +1582,7 @@ fn lower_ir_inner(
                     &aug_left_on,
                     expr_arena,
                     phys_sm,
-                    expr_cache,
+                    expr_props,
                     ctx,
                 )?;
                 let (mut trans_input_right, mut trans_right_on) = lower_exprs(
@@ -1543,46 +1590,59 @@ fn lower_ir_inner(
                     &aug_right_on,
                     expr_arena,
                     phys_sm,
-                    expr_cache,
+                    expr_props,
                     ctx,
                 )?;
 
                 trans_left_on.drain(left_on.len()..);
                 trans_right_on.drain(right_on.len()..);
 
+                let mut key_is_row_encoded = false;
                 if use_streaming_merge_join || use_streaming_asof_join {
-                    let (tmp_left_key_col, tmp_right_key_col);
-                    (trans_input_left, trans_left_on, tmp_left_key_col) = append_sorted_key_column(
+                    let (tmp_left_key_col, tmp_right_key_col, right_is_row_encoded);
+                    (
+                        trans_input_left,
+                        trans_left_on,
+                        tmp_left_key_col,
+                        key_is_row_encoded,
+                    ) = append_sorted_key_column(
                         trans_input_left,
                         trans_left_on,
                         left_on_sorted.as_ref(),
                         !args.nulls_equal,
                         expr_arena,
                         phys_sm,
-                        expr_cache,
+                        expr_props,
                         ctx,
                     )?;
-                    (trans_input_right, trans_right_on, tmp_right_key_col) =
-                        append_sorted_key_column(
-                            trans_input_right,
-                            trans_right_on,
-                            right_on_sorted.as_ref(),
-                            !args.nulls_equal,
-                            expr_arena,
-                            phys_sm,
-                            expr_cache,
-                            ctx,
-                        )?;
+                    (
+                        trans_input_right,
+                        trans_right_on,
+                        tmp_right_key_col,
+                        right_is_row_encoded,
+                    ) = append_sorted_key_column(
+                        trans_input_right,
+                        trans_right_on,
+                        right_on_sorted.as_ref(),
+                        !args.nulls_equal,
+                        expr_arena,
+                        phys_sm,
+                        expr_props,
+                        ctx,
+                    )?;
+                    debug_assert_eq!(key_is_row_encoded, right_is_row_encoded);
                     tmp_left_col_names.push(tmp_left_key_col);
                     tmp_right_col_names.push(tmp_right_key_col);
                 }
 
                 let node = match () {
                     _ if use_streaming_merge_join => {
-                        let keys_are_row_encoded = left_on_names.len() > 1;
-                        if keys_are_row_encoded {
+                        // A row-encoded key sorts ascending.
+                        if key_is_row_encoded {
                             key_descending = Some(false);
                         }
+                        // Only a multi-column key is read past its validity.
+                        let is_multi_column_key = left_on_names.len() > 1;
                         phys_sm.insert(PhysNode::new(
                             output_schema,
                             PhysNodeKind::MergeJoin {
@@ -1592,10 +1652,11 @@ fn lower_ir_inner(
                                 right_on: right_on_names,
                                 tmp_left_key_col: tmp_left_col_names.pop().unwrap(),
                                 tmp_right_key_col: tmp_right_col_names.pop().unwrap(),
-                                keys_row_encoded: keys_are_row_encoded,
+                                keys_row_encoded: is_multi_column_key,
                                 descending: key_descending.unwrap(),
                                 nulls_last: key_nulls_last.unwrap(),
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1624,6 +1685,7 @@ fn lower_ir_inner(
                                 descending,
                                 args: args.clone(),
                                 options: range_options,
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1644,7 +1706,7 @@ fn lower_ir_inner(
                             predicate,
                             expr_arena,
                             phys_sm,
-                            expr_cache,
+                            expr_props,
                             ctx,
                         )?;
                         phys_sm.insert(PhysNode::new(
@@ -1659,6 +1721,7 @@ fn lower_ir_inner(
                                 by_descending,
                                 by_nulls_last,
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1674,6 +1737,8 @@ fn lower_ir_inner(
                             output_bool: false,
                             runtime_filters: runtime_filters.clone(),
                             estimated_rows,
+                            key_ranges: key_ranges.clone(),
+                            pre_drop_schema: None,
                         },
                     )),
                     _ if args.how.is_equi() => {
@@ -1692,6 +1757,9 @@ fn lower_ir_inner(
                                 args: args.clone(),
                                 fused_predicate: native,
                                 runtime_filters: runtime_filters.clone(),
+                                estimated_rows,
+                                key_ranges: key_ranges.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1701,6 +1769,7 @@ fn lower_ir_inner(
                             input_left: phys_left,
                             input_right: phys_right,
                             args: args.clone(),
+                            fused_predicate: None,
                         },
                     )),
                     _ => unreachable!(),
@@ -1708,19 +1777,20 @@ fn lower_ir_inner(
                 let mut stream = PhysStream::first(node);
                 // Anything the join did not take over is applied as a filter instead.
                 if let Some(fused_predicate) = fused_predicate {
-                    // A fused predicate join never carries a slice.
-                    debug_assert!(args.slice.is_none());
+                    // A fused predicate join never carries a slice, and a filter after the
+                    // join would drop the unmatched rows of an outer join.
+                    debug_assert!(args.slice.is_none() && args.how.is_inner());
                     stream = build_filter_stream(
                         stream,
                         fused_predicate,
                         expr_arena,
                         phys_sm,
-                        expr_cache,
+                        expr_props,
                         ctx,
                     )?;
                 }
-                if let Some((offset, len)) = args.slice {
-                    stream = build_slice_stream(stream, offset, len, phys_sm);
+                if let Some(slice) = args.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
                 }
                 return Ok(stream);
             } else {
@@ -1762,9 +1832,9 @@ fn lower_ir_inner(
                 // With zero width every row is identical to every other row, so
                 // at most a single row remains. This matches the zero-width case
                 // of `DataFrame::unique_impl`.
-                let mut stream = build_slice_stream(phys_input, 0, 1, phys_sm);
-                if let Some((offset, length)) = options.slice {
-                    stream = build_slice_stream(stream, offset, length, phys_sm);
+                let mut stream = build_slice_stream(phys_input, Slice::head(1), phys_sm);
+                if let Some(slice) = options.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
                 }
                 return Ok(stream);
             }
@@ -1811,8 +1881,8 @@ fn lower_ir_inner(
                 ));
 
                 let mut stream = PhysStream::first(sorted_uniq_node);
-                if let Some((offset, length)) = options.slice {
-                    stream = build_slice_stream(stream, offset, length, phys_sm);
+                if let Some(slice) = options.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
                 }
                 return Ok(stream);
             }
@@ -1840,17 +1910,17 @@ fn lower_ir_inner(
                 let predicate = ExprIR::from_column_name(distinct_name.clone(), expr_arena);
                 let mut stream = PhysStream::first(is_first_distinct_node);
                 stream =
-                    build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_cache, ctx)?;
+                    build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_props, ctx)?;
                 stream = build_select_stream(
                     stream,
                     &orig_col_exprs,
                     expr_arena,
                     phys_sm,
-                    expr_cache,
+                    expr_props,
                     ctx,
                 )?;
-                if let Some((offset, length)) = options.slice {
-                    stream = build_slice_stream(stream, offset, length, phys_sm);
+                if let Some(slice) = options.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
                 }
                 return Ok(stream);
             }
@@ -1930,7 +2000,7 @@ fn lower_ir_inner(
                 ));
             }
 
-            let mut stream = build_group_by_stream(
+            let mut stream = build_group_by_stream_with_key_ranges(
                 phys_input,
                 &keys,
                 &aggs,
@@ -1940,9 +2010,10 @@ fn lower_ir_inner(
                 None,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
                 are_keys_sorted,
+                &key_value_ranges(input, &keys, ir_arena, expr_arena),
             )?;
 
             if options.keep_strategy == UniqueKeepStrategy::None {
@@ -1958,7 +2029,7 @@ fn lower_ir_inner(
                 let predicate =
                     ExprIR::new(predicate_aexpr, OutputName::ColumnLhs(unique_name.clone()));
                 stream =
-                    build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_cache, ctx)?;
+                    build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_props, ctx)?;
             }
 
             // Restore column order and drop the temporary length column if any.
@@ -1967,14 +2038,14 @@ fn lower_ir_inner(
                 &orig_col_exprs,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?;
 
             // We didn't pass the slice earlier to build_group_by_stream because
             // we might have the intermediate keep = "none" filter.
-            if let Some((offset, length)) = options.slice {
-                stream = build_slice_stream(stream, offset, length, phys_sm);
+            if let Some(slice) = options.slice {
+                stream = build_slice_stream(stream, slice, phys_sm);
             }
 
             return Ok(stream);
@@ -2020,7 +2091,7 @@ fn lower_ir_inner(
                             &[expr],
                             expr_arena,
                             phys_sm,
-                            expr_cache,
+                            expr_props,
                             ctx,
                         );
                     } else if options.is_row_separable() {
@@ -2059,7 +2130,7 @@ fn lower_ir_inner(
                             &[expr],
                             expr_arena,
                             phys_sm,
-                            expr_cache,
+                            expr_props,
                             ctx,
                         );
                     } else {
@@ -2084,11 +2155,10 @@ fn lower_ir_inner(
                     ctx_schema: _,
                 } => {
                     let func = function
-                        .clone()
                         .materialize()
                         .unwrap()
                         .into_inner()
-                        .as_column_udf();
+                        .as_column_udf(output_schema.get(&output_name).unwrap());
                     let format_str = Some(format!("ANONYMOUS {fmt_str}"));
                     PhysNodeKind::ColumnarFunction {
                         inputs: trans_inputs,
@@ -2149,6 +2219,8 @@ fn is_scalar_window(exprs: &[ExprIR], has_order_by: bool, expr_arena: &Arena<AEx
 ///
 /// If keys_sorted is None, the sortedness of the key will be decided by the
 /// default sortedness behavior of RowEncodingVariant::Ordered.
+///
+/// Also returns whether the key column is a row encoding.
 #[allow(clippy::too_many_arguments)]
 fn append_sorted_key_column(
     phys_input: PhysStream,
@@ -2157,9 +2229,9 @@ fn append_sorted_key_column(
     propagate_nulls: bool,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
-) -> PolarsResult<(PhysStream, Vec<ExprIR>, Option<PlSmallStr>)> {
+) -> PolarsResult<(PhysStream, Vec<ExprIR>, Option<PlSmallStr>, bool)> {
     let input_schema = phys_input.output_schema(phys_sm);
     let use_row_encoding =
         key_exprs.len() > 1 || key_exprs[0].dtype(input_schema, expr_arena)?.is_nested();
@@ -2187,18 +2259,18 @@ fn append_sorted_key_column(
         key_exprs.clear();
         key_exprs.push(row_encode_col_expr);
         let output =
-            build_hstack_stream(phys_input, &key_exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+            build_hstack_stream(phys_input, &key_exprs, expr_arena, phys_sm, expr_props, ctx)?;
         (output, Some(key_col_name))
     } else if !key_expr_is_trivial(&key_exprs[0], expr_arena) {
         let key_col_name = unique_column_name();
         key_exprs[0] = key_exprs[0].with_alias(key_col_name.clone());
         let output =
-            build_hstack_stream(phys_input, &key_exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+            build_hstack_stream(phys_input, &key_exprs, expr_arena, phys_sm, expr_props, ctx)?;
         (output, Some(key_col_name))
     } else {
         (phys_input, None)
     };
-    Ok((phys_output, key_exprs, key_col_name))
+    Ok((phys_output, key_exprs, key_col_name, use_row_encoding))
 }
 
 /// Lowers the IR tree rooted at `ir_node` to the in-memory engine.
@@ -2324,4 +2396,20 @@ fn round_plan(
         ir_arena.replace(node, cache);
     }
     plan
+}
+
+/// The value range of each key that reads a column of `input`, see
+/// `column_value_range`.
+fn key_value_ranges(
+    input: Node,
+    keys: &[ExprIR],
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> Vec<KeyRange> {
+    keys.iter()
+        .map(|k| {
+            let name = into_column(k.node(), expr_arena)?;
+            column_value_range(input, name, ir_arena, expr_arena)
+        })
+        .collect()
 }

@@ -195,6 +195,29 @@ def test_row_value_in_subquery() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("condition", "z"),
+    [
+        ("b > (SELECT avg(b) FROM u WHERE u.a = t.a)", [11, 12, 13, 14]),
+        ("EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND COLUMNS(*) >= 1", [13]),
+    ],
+)
+def test_delete_with_subquery(condition: str, z: list[int]) -> None:
+    frames = {
+        "t": pl.DataFrame(
+            {
+                "a": [3, 1, 2, 1, 3, 2],
+                "b": [5, 1, 6, 0, 2, 9],
+                "z": [10, 11, 12, 13, 14, 15],
+            }
+        ),
+        "u": pl.DataFrame({"a": [1, 2, 3], "b": [1, 7, 3]}),
+    }
+    res = pl.SQLContext(frames=frames).execute(f"DELETE FROM t WHERE {condition}")
+    expected = frames["t"].filter(pl.col("z").is_in(z))
+    assert_frame_equal(res.collect(), expected)
+
+
 def test_subquery_20732() -> None:
     lf = pl.concat(
         [
@@ -823,6 +846,10 @@ def correlated_in_frames() -> dict[str, pl.DataFrame]:
         # for every outer row.
         "b IN (SELECT x.b FROM t1 AS x WHERE x.a < o.a AND x.b > 999)",
         "b NOT IN (SELECT x.b FROM t1 AS x WHERE x.a < o.a AND x.b > 999)",
+        # A constant value
+        "1 IN (SELECT 1 FROM t1 AS x WHERE x.a = o.a)",
+        "b NOT IN (SELECT 10 FROM t1 AS x WHERE x.a = o.a)",
+        "b IN (SELECT 10 FROM t1 AS x WHERE x.a < o.a)",
     ],
 )
 def test_correlated_in_subquery(
@@ -835,13 +862,32 @@ def test_correlated_in_subquery(
     )
 
 
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "a IN (SELECT x.a - x.b FROM t AS x WHERE x.a = o.a)",
+        "a NOT IN (SELECT x.a - x.b FROM t AS x WHERE x.a = o.a)",
+        "a NOT IN (SELECT x.a - x.b FROM t AS x WHERE x.a = o.a AND x.a = o.b)",
+    ],
+)
+def test_correlated_in_subquery_keys_named_alike(predicate: str) -> None:
+    # value and correlation keys both named `a`
+    assert_sql_matches(
+        frames={"t": pl.DataFrame({"a": [1, 2, 3, 4, None], "b": [1, None, 0, 2, 0]})},
+        query=f"SELECT a FROM t o WHERE {predicate} ORDER BY a",
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize("value", ["x.b", "10", "NULL"])
 def test_correlated_in_subquery_in_select_list(
-    correlated_in_frames: dict[str, pl.DataFrame],
+    value: str, correlated_in_frames: dict[str, pl.DataFrame]
 ) -> None:
     assert_sql_matches(
         frames=correlated_in_frames,
         query=(
-            "SELECT a, b IN (SELECT x.b FROM t1 AS x WHERE x.a < o.a) AS m"
+            f"SELECT a, b IN (SELECT {value} FROM t1 AS x WHERE x.a < o.a) AS m"
             " FROM t1 o ORDER BY a"
         ),
         compare_with="duckdb",
@@ -869,6 +915,7 @@ def test_quantified_subquery_matches_in(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("op", [">", "<", ">=", "<=", "=", "<>"])
 @pytest.mark.parametrize("quantifier", ["ANY", "ALL"])
 @pytest.mark.parametrize(
@@ -1313,6 +1360,26 @@ def test_correlated_scalar_subquery_aggregate(aggregate: str) -> None:
             f"SELECT k, (SELECT {aggregate} FROM t2 x WHERE x.b = t1.k) AS s"
             f" FROM t1 ORDER BY k"
         ),
+        compare_with="duckdb",
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT k, (SELECT COUNT(*) FROM t2 x WHERE x.b = t1.k AND x.b = t1.j) AS s "
+        "FROM t1 ORDER BY k",
+        "SELECT k FROM t1 WHERE k IN (SELECT x.b FROM t2 x WHERE x.b = t1.k "
+        "AND x.b = t1.j) ORDER BY k",
+    ],
+)
+def test_correlated_subquery_inner_column_repeated(query: str) -> None:
+    assert_sql_matches(
+        frames={
+            "t1": pl.DataFrame({"k": [1, 2, None], "j": [1, 3, None]}),
+            "t2": pl.DataFrame({"b": [1, 1, 2]}),
+        },
+        query=query,
         compare_with="duckdb",
     )
 

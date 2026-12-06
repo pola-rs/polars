@@ -1,8 +1,15 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Literal
+
 import numpy as np
 import pytest
 
 import polars as pl
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
+
+if TYPE_CHECKING:
+    from polars._typing import SearchSortedSide
 
 
 def test_search_sorted() -> None:
@@ -102,3 +109,115 @@ def test_search_sorted_list_ambiguous_22058() -> None:
 
     with pytest.raises(pl.exceptions.InvalidOperationError):
         pl.DataFrame({"a": [1, 2, 3]}).select(pl.col("a").search_sorted([1, 2]))
+
+
+@pytest.mark.parametrize("wrap", [pl.concat_list, pl.struct])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_search_sorted_nested_nulls(
+    wrap: Any, nulls_last: bool, descending: bool, side: SearchSortedSide
+) -> None:
+    # A nested value orders as the integer it wraps, nulls included.
+    ints = pl.Series("a", [2, None, 1, 3, 2, None]).sort(
+        descending=descending, nulls_last=nulls_last
+    )
+    values = pl.Series("a", [0, 1, 2, 3, 4, None])
+
+    def nest(s: pl.Series) -> pl.Series:
+        a = pl.col("a")
+        return s.to_frame().select(pl.when(a.is_not_null()).then(wrap(a))).to_series()
+
+    assert_series_equal(
+        nest(ints).search_sorted(nest(values), side, descending=descending),
+        ints.search_sorted(values, side, descending=descending),
+    )
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("side", ["any", "left", "right"])
+def test_search_sorted_needle_blocks(
+    descending: bool, side: Literal["any", "left", "right"]
+) -> None:
+    # Sorted and shuffled runs of needles, with nulls and NaN, past the parallel
+    # threshold. A haystack in two chunks takes the per-needle search, which
+    # serves as the reference.
+    rng = np.random.default_rng(0)
+    hay = np.concatenate(
+        [rng.integers(-50, 50, 1000).astype(float), [np.nan] * 5, [-0.0, 0.0]]
+    )
+    haystack = pl.Series(hay).sort(descending=descending)
+    # One chunk without nulls takes the slice search.
+    assert haystack.n_chunks() == 1
+    assert not haystack.has_nulls()
+    split = pl.concat([haystack[:500], haystack[500:]], rechunk=False)
+    assert split.n_chunks() == 2
+
+    block = 1 << 12
+    n = 16 * block + 17
+    vals = rng.integers(-60, 60, n).astype(float)
+    vals[rng.random(n) < 0.05] = np.nan
+    for run in [slice(0, 5 * block), slice(11 * block, n)]:
+        vals[run] = np.sort(vals[run])
+        if descending:
+            vals[run] = vals[run][::-1]
+    needles = pl.Series(vals).set(pl.Series(rng.random(n) < 0.02), None)
+    assert needles.n_chunks() == 1
+
+    result = haystack.search_sorted(needles, side=side, descending=descending)
+    expected = split.search_sorted(needles, side=side, descending=descending)
+    assert_series_equal(result, expected)
+
+
+def test_search_sorted_scalar_needle_is_scalar() -> None:
+    # `u` is sorted within each group, `s` over the whole frame.
+    lf = pl.LazyFrame(
+        {"g": [1, 1, 1, 2, 2, 2], "u": [1, 3, 5, 2, 4, 6], "s": [1, 2, 3, 4, 5, 6]}
+    )
+    u = pl.col("u")
+    idx = pl.get_index_type()
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        lit=u.search_sorted(4), agg=u.search_sorted(u.max())
+    )
+    expected = pl.DataFrame(
+        {"g": [1, 2], "lit": [2, 1], "agg": [2, 2]},
+        schema_overrides={"lit": idx, "agg": idx},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.select(
+        over=u.search_sorted(4).over("g"), broadcast=pl.col("s").search_sorted(4)
+    )
+    expected = pl.DataFrame(
+        {"over": [2, 2, 2, 1, 1, 1], "broadcast": [3] * 6},
+        schema={"over": idx, "broadcast": idx},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_search_sorted_non_scalar_needle_per_group() -> None:
+    lf = pl.LazyFrame(
+        {"g": [1, 1, 1, 2, 2, 2], "u": [1, 3, 5, 2, 4, 6], "v": [0, 3, 9, 9, 0, 4]}
+    )
+    u = pl.col("u")
+    idx = pl.get_index_type()
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        column=u.search_sorted(pl.col("v")),
+        series=u.search_sorted(pl.Series([2, 4])),
+        one_row=u.search_sorted(pl.Series([4])),
+    )
+    expected = pl.DataFrame(
+        {
+            "g": [1, 2],
+            "column": [[0, 1, 3], [3, 0, 1]],
+            "series": [[1, 2], [0, 1]],
+            "one_row": [[2], [1]],
+        },
+        schema_overrides={c: pl.List(idx) for c in ["column", "series", "one_row"]},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)

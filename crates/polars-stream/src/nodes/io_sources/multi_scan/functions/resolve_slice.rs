@@ -19,7 +19,7 @@ pub async fn resolve_to_positive_slice(
     execution_state: &StreamingExecutionState,
     io_metrics: Option<Arc<IOMetrics>>,
 ) -> PolarsResult<ResolvedSliceInfo> {
-    match config.pre_slice.clone() {
+    match config.pre_slice {
         None => Ok(ResolvedSliceInfo {
             scan_source_idx: 0,
             row_index: config.row_index.clone(),
@@ -28,13 +28,15 @@ pub async fn resolve_to_positive_slice(
             row_deletions: Default::default(),
         }),
 
-        pre_slice @ Some(Slice::Positive { .. }) => Ok(ResolvedSliceInfo {
-            scan_source_idx: 0,
-            row_index: config.row_index.clone(),
-            pre_slice,
-            initialized_readers: None,
-            row_deletions: Default::default(),
-        }),
+        pre_slice @ Some(Slice::Positive { .. } | Slice::PositiveUnbounded { .. }) => {
+            Ok(ResolvedSliceInfo {
+                scan_source_idx: 0,
+                row_index: config.row_index.clone(),
+                pre_slice,
+                initialized_readers: None,
+                row_deletions: Default::default(),
+            })
+        },
 
         Some(_) => resolve_negative_slice(config, execution_state, io_metrics).await,
     }
@@ -51,7 +53,7 @@ async fn resolve_negative_slice(
     let pre_slice @ Slice::Negative {
         offset_from_end,
         len: slice_len,
-    } = config.pre_slice.clone().unwrap()
+    } = config.pre_slice.unwrap()
     else {
         unreachable!()
     };
@@ -77,12 +79,8 @@ async fn resolve_negative_slice(
         });
     }
 
-    let deletion_files_provider = DeletionFilesProvider::try_new(
-        config.deletion_files.clone(),
-        config.sources.clone(),
-        execution_state,
-        io_metrics,
-    )?;
+    let deletion_files_provider =
+        DeletionFilesProvider::try_new(config, execution_state, io_metrics)?;
     let num_pipelines = config.num_pipelines();
 
     let mut initialized_readers =
@@ -122,12 +120,15 @@ async fn resolve_negative_slice(
                     eprintln!("resolve_negative_slice(): init scan source {scan_source_idx}");
                 }
 
-                let row_deletions = deletion_files_provider.spawn_row_deletions_init(
+                let deletes = deletion_files_provider.spawn_row_deletions_init(
                     scan_source_idx,
                     cloud_options,
                     num_pipelines,
                     verbose,
                 );
+                // With a slice, every file is read in two passes.
+                assert!(deletes.equality_probe.is_none());
+                let row_deletions = deletes.mask;
 
                 reader.initialize().await?;
                 PolarsResult::Ok((scan_source_idx, reader, row_deletions))

@@ -214,6 +214,9 @@ pub trait ListNameSpaceImpl: AsList {
 
     fn lst_arg_min(&self) -> IdxCa {
         let ca = self.as_list();
+        if let Some(out) = min_max::list_arg_min_max_flat(ca, false) {
+            return out;
+        }
         ca.apply_amortized_generic(|opt_s| {
             opt_s.and_then(|s| s.as_ref().arg_min().map(|idx| idx as IdxSize))
         })
@@ -221,6 +224,9 @@ pub trait ListNameSpaceImpl: AsList {
 
     fn lst_arg_max(&self) -> IdxCa {
         let ca = self.as_list();
+        if let Some(out) = min_max::list_arg_min_max_flat(ca, true) {
+            return out;
+        }
         ca.apply_amortized_generic(|opt_s| {
             opt_s.and_then(|s| s.as_ref().arg_max().map(|idx| idx as IdxSize))
         })
@@ -394,6 +400,10 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_drop_nulls")]
     fn lst_drop_nulls(&self) -> ListChunked {
         let list_ca = self.as_list();
+
+        if !has_inner_nulls(list_ca) {
+            return list_ca.clone();
+        }
 
         // SAFETY: `drop_nulls` doesn't change the dtype
         unsafe { list_ca.apply_amortized_same_type(|s| s.as_ref().drop_nulls()) }
@@ -581,9 +591,9 @@ pub fn slice_broadcast_list(
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> ListChunked {
-    debug_assert!(target_len == offsets.len().max(lengths.len()));
+    debug_assert!(target_len == 0 || target_len == offsets.len().max(lengths.len()));
 
-    let Some(single_list) = single_list else {
+    let (Some(single_list), true) = (single_list, target_len > 0) else {
         return ListChunked::full_null_with_dtype(name, target_len, inner_dtype);
     };
 
@@ -591,11 +601,22 @@ pub fn slice_broadcast_list(
         let opt_offset = offsets.get(if offsets.len() == 1 { 0 } else { index });
         let opt_length = lengths.get(if lengths.len() == 1 { 0 } else { index });
         let offset = opt_offset?;
-        let length = opt_length.map_or(usize::MAX, |l| l as usize);
-        Some(single_list.slice(offset, length))
+        Some(match Slice::new(offset, opt_length.map(|l| l as usize)) {
+            Some(slice) => single_list.slice(slice),
+            None => single_list.clone(),
+        })
     });
 
     let mut out: ListChunked = iter.collect_trusted();
+    // With only null rows, the inner dtype is not known from the rows.
+    if out.inner_dtype() != inner_dtype {
+        out = out
+            .cast(&DataType::List(Box::new(inner_dtype.clone())))
+            .unwrap()
+            .list()
+            .unwrap()
+            .clone();
+    }
     out.rename(name);
     out
 }

@@ -127,11 +127,33 @@ def test_repeated_name_ufunc_17472() -> None:
     assert_frame_equal(expected, result)
 
 
+@pytest.mark.slow
+def test_ufunc_constant_before_expr() -> None:
+    numba = pytest.importorskip("numba", exc_type=ImportError)
+
+    @numba.vectorize(["float64(float64, float64, float64)"])  # type: ignore[misc, untyped-decorator]
+    def combine(x: float, y: float, z: float) -> float:
+        return x * 100 + y * 10 + z
+
+    df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
+    a = df.get_column("a").to_numpy()
+    b = df.get_column("b").to_numpy()
+    result = df.select(
+        combine(pl.col("a"), 2.0, pl.col("b")).alias("const_middle"),
+        combine(2.0, pl.col("a"), pl.col("b")).alias("const_first"),
+    )
+    expected = pl.DataFrame(
+        {"const_middle": combine(a, 2.0, b), "const_first": combine(2.0, a, b)}
+    )
+    assert_frame_equal(result, expected)
+
+
 def test_grouped_ufunc() -> None:
     df = pl.DataFrame({"id": ["a", "a", "b", "b"], "values": [0.1, 0.1, -0.1, -0.1]})
     df.group_by("id").agg(pl.col("values").log1p().sum().pipe(np.expm1))
 
 
+@pytest.mark.slow
 def test_generalized_ufunc_scalar() -> None:
     numba = pytest.importorskip("numba", exc_type=ImportError)
 
@@ -196,6 +218,7 @@ def make_gufunc_mean() -> Callable[[pl.Series], pl.Series]:
     return gufunc_mean  # type: ignore[no-any-return]
 
 
+@pytest.mark.slow
 def test_generalized_ufunc() -> None:
     gufunc_mean = make_gufunc_mean()
     df = pl.DataFrame({"s": [1.0, 2.0, 3.0]})
@@ -204,6 +227,7 @@ def test_generalized_ufunc() -> None:
     assert_frame_equal(result, expected)
 
 
+@pytest.mark.slow
 def test_grouped_generalized_ufunc() -> None:
     gufunc_mean = make_gufunc_mean()
     df = pl.DataFrame({"id": ["a", "a", "b", "b"], "values": [1.0, 2.0, 3.0, 4.0]})

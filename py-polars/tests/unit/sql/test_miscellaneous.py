@@ -470,6 +470,39 @@ def test_values_clause_derived_table() -> None:
             ctx.execute("SELECT x, y FROM tbl")
 
 
+def test_values_clause_expressions() -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"x": [1, 2]}), eager=True)
+    res = ctx.execute(
+        """
+        SELECT * FROM (
+          VALUES (1 + 1, UPPER('a'), (SELECT MAX(x) FROM t)), (3, 'b', NULL)
+        ) AS v(a, b, m)
+        ORDER BY a DESC
+        """
+    )
+    assert res.rows() == [(3, "b", None), (2, "A", 2)]
+
+    res = ctx.execute(
+        "VALUES (CAST(1 AS DOUBLE), DATE '2020-01-01' + INTERVAL '1 day'), (2, NULL)"
+    )
+    assert res.rows() == [(1.0, date(2020, 1, 2)), (2.0, None)]
+    assert res.schema == {"column_0": pl.Float64, "column_1": pl.Date}
+
+    # a column of literals is typed as when all cells are literals
+    res = ctx.execute(
+        """
+        SELECT COUNT(DISTINCT x) AS n FROM (
+          VALUES (TIME '12:34:56.789123', 0 + 0), ('12:34:56.789123', 0)
+        ) AS v(x, y)
+        """
+    )
+    assert res.item() == 1
+
+    for query in ["VALUES (x + 1)", "VALUES (1 + 1, column_0)"]:
+        with pytest.raises(ColumnNotFoundError):
+            ctx.execute(query)
+
+
 def test_read_csv(tmp_path: Path) -> None:
     # check empty string vs null, parsing of dates, etc
     df = pl.DataFrame(
@@ -533,6 +566,7 @@ def test_invalid_cols(query: str) -> None:
         df.sql(query)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("filter_expr", ["", "WHERE 1 = 1", "WHERE a == 1 OR a != 1"])
 @pytest.mark.parametrize("order_expr", ["", "ORDER BY 1", "ORDER BY a"])
 def test_select_output_heights_20058_21084(filter_expr: str, order_expr: str) -> None:
@@ -824,3 +858,152 @@ def test_top_clause_unsupported(query: str) -> None:
     t = pl.DataFrame({"x": [1, 2, 3]})
     with pytest.raises(SQLInterfaceError, match="`TOP` clause is not supported"):
         pl.SQLContext(t=t).execute(query, eager=True)
+
+
+def test_typeof() -> None:
+    df = pl.DataFrame(
+        {"i": [1, 2], "s": ["a", "b"], "d": [date(2024, 1, 1), None], "l": [[1], []]}
+    )
+    res = df.sql(
+        """
+        SELECT
+          TYPEOF(i) AS i,
+          TYPEOF(s) AS s,
+          TYPEOF(d) AS d,
+          TYPEOF(l) AS l,
+          TYPEOF(i * CAST(1.5 AS DOUBLE)) AS f,
+          TYPEOF(1) AS lit,
+          TYPEOF(NULL) AS n,
+          TYPEOF((SELECT MAX(s) FROM self)) AS sub
+        FROM self
+        """
+    )
+    # The SQL names, which `CAST` reads back; a type without one keeps its Polars name.
+    names = (
+        "BIGINT",
+        "VARCHAR",
+        "DATE",
+        "BIGINT[]",
+        "DOUBLE PRECISION",
+        "INTEGER",
+        "null",
+        "VARCHAR",
+    )
+    assert res.rows() == [names] * 2
+    assert df.sql("SELECT TYPEOF(SUM(i)) AS t FROM self").rows() == [("BIGINT",)]
+    # The aggregate is not computed, so a value that would fail does not matter.
+    assert df.sql("SELECT TYPEOF(SUM(CAST(s AS INT))) AS t FROM self").rows() == [
+        ("INTEGER",)
+    ]
+    assert df.sql(
+        "SELECT s, TYPEOF(s) AS t FROM self GROUP BY s ORDER BY s"
+    ).rows() == [
+        ("a", "VARCHAR"),
+        ("b", "VARCHAR"),
+    ]
+    assert df.sql("SELECT TYPEOF(SUM(i) + i) AS t FROM self GROUP BY i").rows() == [
+        ("BIGINT",),
+        ("BIGINT",),
+    ]
+    with pytest.raises(SQLSyntaxError, match="'i' should participate in the GROUP BY"):
+        df.sql("SELECT TYPEOF(SUM(i) + i) FROM self")
+    with pytest.raises(SQLSyntaxError, match="'i' should participate in the GROUP BY"):
+        df.sql("SELECT SUM(i), TYPEOF(i) FROM self")
+    assert pl.sql("SELECT TYPEOF(UNNEST([1, 2, 3])) AS t", eager=True).height == 3
+    assert df.sql("SELECT TYPEOF(UNNEST(ARRAY_AGG(i))) AS t FROM self").height == 2
+    with pytest.raises(SQLSyntaxError, match=r"TYPEOF expects 1 argument \(found 2\)"):
+        df.sql("SELECT TYPEOF(i, s) FROM self")
+
+
+def test_version() -> None:
+    res = pl.sql("SELECT version()", eager=True)
+    assert res.schema == {"version": pl.String}
+    assert res.item() == pl.__version__
+    with pytest.raises(SQLSyntaxError, match="window function"):
+        pl.sql("SELECT version() OVER ()", eager=True)
+
+
+def test_show_functions() -> None:
+    with pl.SQLContext() as ctx:
+        names = ctx.execute("SHOW FUNCTIONS", eager=True)["name"].to_list()
+        assert {
+            "abs",
+            "array_agg",
+            "read_csv",
+            "regexp_replace",
+            "string_agg",
+            "version",
+        } <= set(names)
+        assert names == sorted(names)
+        res = ctx.execute("SHOW FUNCTIONS LIKE 'REGEXP_R%'", eager=True)
+        assert res["name"].to_list() == ["regexp_replace"]
+        # a backslash escapes, as in Postgres
+        res = ctx.execute(r"SHOW FUNCTIONS LIKE 'read\_csv%'", eager=True)
+        assert res["name"].to_list() == ["read_csv"]
+
+
+def test_cte_materialized_hint() -> None:
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    for hint in ("MATERIALIZED", "NOT MATERIALIZED", "not   materialized"):
+        res = df.sql(
+            f"WITH x AS {hint} (SELECT a FROM self), y AS (SELECT a FROM x) SELECT * FROM y"
+        )
+        assert_frame_equal(res, df)
+
+    # Elsewhere, "materialized" is a name.
+    res = df.sql(
+        """
+        WITH materialized AS (SELECT a AS materialized FROM self)
+        SELECT materialized AS not_materialized FROM materialized
+        """
+    )
+    assert res.to_series().to_list() == [1, 2, 3]
+    res = df.sql("SELECT a FROM self AS materialized(a)")
+    assert_frame_equal(res, df)
+    res = df.sql("SELECT n FROM UNNEST([7, 8]) WITH ORDINALITY AS materialized(v, n)")
+    assert res.to_series().to_list() == [1, 2]
+    res = df.sql("WITH time AS MATERIALIZED (SELECT a FROM self) SELECT * FROM time")
+    assert_frame_equal(res, df)
+    res = df.sql(
+        "WITH x AS MATERIALIZED (SELECT a FROM self) SELECT * FROM x AS materialized(a)"
+    )
+    assert_frame_equal(res, df)
+    res = df.sql("SELECT * FROM self AS materialized(a) POSITIONAL JOIN self")
+    assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql("SELECT * FROM self AS materialized(values) POSITIONAL JOIN self")
+    assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql(
+        """
+        WITH x(b) AS NOT MATERIALIZED (SELECT a FROM self),
+          y AS MATERIALIZED ((SELECT b FROM x))
+        SELECT * FROM y POSITIONAL JOIN self
+        """
+    )
+    assert res.rows() == [(1, 1), (2, 2), (3, 3)]
+    res = df.sql(
+        """
+        WITH x AS MATERIALIZED (SELECT a FROM self)
+        SELECT x.a FROM x, self AS materialized(a) WHERE x.a = materialized.a
+        """
+    )
+    assert_frame_equal(res, df, check_row_order=False)
+    # Only a CTE takes the hint.
+    with pytest.raises(SQLInterfaceError, match="MATERIALIZED"):
+        pl.SQLContext().execute("CREATE TABLE t AS MATERIALIZED (SELECT 1 AS a)")
+
+    res = df.sql(
+        """
+        WITH x AS MATERIALIZED (SELECT a FROM self),
+          y AS NOT MATERIALIZED (WITH z AS MATERIALIZED (SELECT a FROM x) SELECT * FROM z)
+        SELECT * FROM y
+        """
+    )
+    assert_frame_equal(res, df)
+    res = pl.sql(
+        """
+        WITH RECURSIVE r(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3)
+        SELECT * FROM r
+        """,
+        eager=True,
+    )
+    assert res.to_series().to_list() == [1, 2, 3]

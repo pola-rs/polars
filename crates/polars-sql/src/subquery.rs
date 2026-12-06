@@ -22,8 +22,8 @@ use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
     LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator,
-    Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WindowSpec, WindowType,
+    SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
+    ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::catalog::CatalogSpellings;
@@ -969,17 +969,14 @@ impl SQLContext {
             if ob.with_fill.is_some() || expr_has_window_functions(&ob.expr) {
                 return Ok(None);
             }
-            let mut expr = &ob.expr;
-            while let SQLExpr::Nested(inner) = expr {
-                expr = inner;
-            }
-            // The output column, by name or by position.
+            let expr = strip_nested(&ob.expr);
+            // The output column, by name or by position. A number in parentheses is no position.
             let is_output = match expr {
                 SQLExpr::Identifier(ident) => alias.is_some_and(|a| a.value == ident.value),
                 SQLExpr::Value(ValueWithSpan {
                     value: SQLValue::Number(n, _),
                     ..
-                }) => {
+                }) if !matches!(ob.expr, SQLExpr::Nested(_)) => {
                     if n != "1" {
                         return Ok(None);
                     }
@@ -2034,6 +2031,7 @@ impl SQLContext {
         });
 
         // Grouping collects the candidate values of each outer row into a list.
+        let value = value.implode(true);
         let equality_only =
             general.is_empty() && corr_preds.iter().all(|p| p.op == SQLBinaryOperator::Eq);
         let joined = if equality_only {
@@ -2104,7 +2102,7 @@ impl SQLContext {
             Some(false) => Ok(false),
             None => polars_bail!(
                 SQLInterface:
-                "EXISTS subquery is not currently supported in this position: {:?}", subquery
+                "EXISTS subquery is not currently supported in this position: `{}`", subquery
             ),
         }
     }
@@ -2572,14 +2570,28 @@ fn build_semi_anti_join(
             join_right.push(r.clone());
         }
     }
-    let joined = lf
-        .clone()
+    let (mut outer, mut inner) = (lf.clone(), inner_lf.clone());
+    let added = crate::join_keys::distinct_key_names(
+        &mut outer,
+        &mut inner,
+        &mut join_left,
+        &mut join_right,
+        outer_schema,
+        inner_schema,
+    );
+    let mut joined = outer
         .join_builder()
-        .with(inner_lf.clone())
+        .with(inner)
         .left_on(join_left)
         .right_on(join_right)
         .how(join_type)
         .finish()?;
+    if !added.is_empty() {
+        joined = joined.drop(Selector::ByName {
+            names: added.into(),
+            strict: false,
+        });
+    }
     if !correct_not_in {
         return Ok(Some(joined));
     }
@@ -2661,13 +2673,32 @@ fn refine_not_in_anti_join(
             }));
     }
 
-    // Correlated
-    let corr_keys = |lf: LazyFrame| lf.select(corr_inner).unique(None, UniqueKeepStrategy::Any);
+    // Correlated; inner keys that share a name are renamed.
+    let names: Vec<_> = corr_inner
+        .iter()
+        .map(|key| key.clone().meta().output_name().ok())
+        .collect();
+    let distinct = names.iter().flatten().collect::<PlHashSet<_>>().len() == names.len();
+    let (corr_select, corr_right): (Vec<Expr>, Vec<Expr>) = if distinct {
+        (corr_inner.to_vec(), corr_inner.to_vec())
+    } else {
+        corr_inner
+            .iter()
+            .map(|key| {
+                let name = unique_column_name();
+                (key.clone().alias(name.clone()), col(name))
+            })
+            .unzip()
+    };
+    let corr_keys = |lf: LazyFrame| {
+        lf.select(corr_select.clone())
+            .unique(None, UniqueKeepStrategy::Any)
+    };
     let exclude_groups = |rows: LazyFrame, groups: LazyFrame| {
         rows.join_builder()
             .with(groups)
             .left_on(corr_outer)
-            .right_on(corr_inner)
+            .right_on(corr_right.clone())
             .how(JoinType::Anti)
             .finish()
     };
@@ -3220,7 +3251,7 @@ fn eligible_subquery_select(subquery: &Query) -> Option<&Select> {
 // `FETCH FIRST 1 ROW ONLY`, `Some(false)` without a limit, `None` for any other
 // limit.
 pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
-    let is_one = |e: &SQLExpr| matches!(e, SQLExpr::Value(ValueWithSpan { value: SQLValue::Number(n, _), .. }) if n == "1");
+    let is_one = |e: &SQLExpr| matches!(strip_nested(e), SQLExpr::Value(ValueWithSpan { value: SQLValue::Number(n, _), .. }) if n == "1");
     match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => Some(false),
         (
@@ -3243,16 +3274,20 @@ pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
     }
 }
 
-// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
-// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
-fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
-    let count = |e: &SQLExpr| match e {
+/// The value of a literal row count, or `None` for another expression.
+pub(crate) fn literal_count(e: &SQLExpr) -> Option<u64> {
+    match strip_nested(e) {
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Number(n, _),
             ..
         }) => n.parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()),
         _ => None,
-    };
+    }
+}
+
+// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
+// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
+pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
     let range = match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => return Some(None),
         (
@@ -3263,11 +3298,13 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
             }),
             None,
         ) if limit_by.is_empty() => {
-            let offset = offset.as_ref().map_or(Some(0), |o| count(&o.value))?;
-            (offset, count(limit)?)
+            let offset = offset
+                .as_ref()
+                .map_or(Some(0), |o| literal_count(&o.value))?;
+            (offset, literal_count(limit)?)
         },
         (Some(LimitClause::OffsetCommaLimit { offset, limit }), None) => {
-            (count(offset)?, count(limit)?)
+            (literal_count(offset)?, literal_count(limit)?)
         },
         (
             limit_clause,
@@ -3283,10 +3320,10 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
                     limit: None,
                     offset: Some(offset),
                     limit_by,
-                }) if limit_by.is_empty() => count(&offset.value)?,
+                }) if limit_by.is_empty() => literal_count(&offset.value)?,
                 _ => return None,
             };
-            (offset, quantity.as_ref().map_or(Some(1), count)?)
+            (offset, quantity.as_ref().map_or(Some(1), literal_count)?)
         },
         _ => return None,
     };
@@ -3537,6 +3574,172 @@ pub(crate) fn visit_foreign_qualifiers(
     let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
 }
 
+/// The query blocks of `query`, without those of its nested queries.
+fn block_selects(query: &Query) -> Vec<&Select> {
+    fn from_set_expr<'a>(body: &'a SetExpr, selects: &mut Vec<&'a Select>) {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                from_set_expr(left, selects);
+                from_set_expr(right, selects);
+            },
+            _ => {},
+        }
+    }
+    let mut selects = Vec::new();
+    from_set_expr(&query.body, &mut selects);
+    selects
+}
+
+/// The FROM items of `tbl`, the items of its nested joins included.
+fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+    for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+        factors.push(factor);
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            table_factors(table_with_joins, factors);
+        }
+    }
+}
+
+/// The relations the query blocks of a nested query declare, without those of the queries
+/// nested in it, and their struct columns, found when first asked for.
+struct BlockScope {
+    names: Vec<RelationName>,
+    /// The query blocks without their projection and WHERE.
+    from_clauses: Vec<Select>,
+    /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
+    /// of a name, so the columns are not known.
+    has_ctes: bool,
+    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
+}
+
+impl BlockScope {
+    fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
+        let from_clauses: Vec<Select> = block_selects(query)
+            .into_iter()
+            .filter(|select| !select.from.is_empty())
+            .map(from_only)
+            .collect();
+        let names = Self::factors(&from_clauses)
+            .into_iter()
+            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
+            .collect();
+        Self {
+            names,
+            from_clauses,
+            has_ctes,
+            struct_columns: None,
+        }
+    }
+
+    fn factors(from_clauses: &[Select]) -> Vec<&TableFactor> {
+        let mut factors = Vec::new();
+        for tbl in from_clauses.iter().flat_map(|select| &select.from) {
+            table_factors(tbl, &mut factors);
+        }
+        factors
+    }
+
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins. It may be when one of them can't be planned on its own.
+    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        if self.has_ctes {
+            return true;
+        }
+        let from_clauses = &self.from_clauses;
+        let struct_columns = self.struct_columns.get_or_insert_with(|| {
+            let mut schemas = Vec::new();
+            for factor in Self::factors(from_clauses) {
+                let mut ctx = ctx.isolated();
+                let (_, mut frame) = ctx.get_table(factor).ok()?;
+                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
+            }
+            for from in from_clauses {
+                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                schemas.push(schema);
+            }
+            Some(
+                schemas
+                    .iter()
+                    .flat_map(|schema| schema.iter())
+                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        });
+        // A column that joined relations both have is named `name:relation` after the join,
+        // the relation depending on the join order.
+        struct_columns.as_ref().is_none_or(|columns| {
+            columns.contains(name)
+                || self.names.iter().any(|relation| {
+                    name.strip_suffix(relation.key().as_str())
+                        .and_then(|name| name.strip_suffix(':'))
+                        .is_some_and(|name| columns.contains(name))
+                })
+        })
+    }
+}
+
+/// `select` without its projection and WHERE.
+pub(crate) fn from_only(select: &Select) -> Select {
+    let mut from = select.clone();
+    from.projection.clear();
+    from.selection = None;
+    from
+}
+
+/// The scopes of the nested queries a visitor is in, the innermost last. The first
+/// `unscoped` queries it enters are not nested.
+pub(crate) struct NestedScopes<'a> {
+    ctx: &'a SQLContext,
+    unscoped: usize,
+    depth: usize,
+    scopes: Vec<BlockScope>,
+}
+
+impl<'a> NestedScopes<'a> {
+    pub(crate) fn new(ctx: &'a SQLContext, unscoped: usize) -> Self {
+        Self {
+            ctx,
+            unscoped,
+            depth: 0,
+            scopes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn enter(&mut self, query: &Query) {
+        self.depth += 1;
+        if self.depth > self.unscoped {
+            let has_ctes = query.with.is_some() || self.scopes.last().is_some_and(|s| s.has_ctes);
+            let scope = BlockScope::new(query, has_ctes, self.ctx.catalog_spellings());
+            self.scopes.push(scope);
+        }
+    }
+
+    pub(crate) fn leave(&mut self) {
+        if self.depth > self.unscoped {
+            self.scopes.pop();
+        }
+        self.depth -= 1;
+    }
+
+    pub(crate) fn is_nested(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether the qualified name `parts` reads nothing of the nested queries: no relation
+    /// of theirs, nor a field of one of their struct columns.
+    pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
+        self.scopes.iter_mut().rev().all(|scope| {
+            match_qualifier(parts, scope.names.iter()).is_none()
+                && !scope.may_have_column(self.ctx, &parts[0].value)
+        })
+    }
+}
+
 /// The relations declared anywhere in `query`, its subqueries included.
 fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
     struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
@@ -3723,8 +3926,8 @@ impl VisitorMut for DesugarQuantified {
     }
 }
 
-pub(crate) fn desugar_quantified_subqueries(stmt: &mut Statement) {
-    let _ = dyn_visit::visit_mut(stmt, &mut DesugarQuantified);
+pub(crate) fn desugar_quantified_subqueries(node: &mut impl VisitMut) {
+    let _ = dyn_visit::visit_mut(node, &mut DesugarQuantified);
 }
 
 /// Which correlated-subquery node kinds a lowering pass should claim.
@@ -4069,6 +4272,14 @@ fn correlation_keys(
             _ => None,
         };
         let Some((outer_cast, inner_cast)) = cast else {
+            // Group-by keys need distinct names, so a repeated inner column is copied.
+            let inner_key = if inner_on.contains(&inner_key) {
+                let inner_name = format_pl_smallstr!("{prefix}ikey{i}");
+                *inner = std::mem::take(inner).with_column(inner_key.alias(inner_name.clone()));
+                col(inner_name)
+            } else {
+                inner_key
+            };
             outer_on.push(outer_key);
             inner_on.push(inner_key);
             continue;

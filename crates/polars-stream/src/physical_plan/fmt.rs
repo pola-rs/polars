@@ -1,5 +1,6 @@
 use std::fmt::Write;
 
+use polars_core::schema::SchemaRef;
 use polars_defs::join::JoinArgs;
 use polars_defs::time::group_by::ClosedWindow;
 #[cfg(feature = "dynamic_group_by")]
@@ -177,6 +178,20 @@ fn fmt_join_label(base_label: &str, left_on: &str, right_on: &str, args: &JoinAr
     label
 }
 
+fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&SchemaRef>, node: &PhysNode) {
+    if let Some(schema) = pre_drop_schema {
+        let kept = node.output_schema(0);
+        write!(
+            EscapeLabel(label),
+            "\nproject {} / {}: {}",
+            kept.len(),
+            schema.len(),
+            kept.iter_names().join(", "),
+        )
+        .unwrap();
+    }
+}
+
 #[recursive::recursive]
 fn visualize_plan_rec(
     node_key: PhysNodeKey,
@@ -261,23 +276,21 @@ fn visualize_plan_rec(
             ),
             from_ref(input),
         ),
-        PhysNodeKind::StreamingSlice {
-            input,
-            offset,
-            length,
-        } => (
-            format!("slice\\noffset: {offset}, length: {length}"),
-            from_ref(input),
-        ),
+        PhysNodeKind::StreamingSlice { input, slice } => {
+            (format!("slice\\n{slice}"), from_ref(input))
+        },
         PhysNodeKind::Reverse { input } => ("reverse".to_owned(), from_ref(input)),
         PhysNodeKind::NegativeSlice {
             input,
-            offset,
+            offset_from_end,
             length,
-        } => (
-            format!("slice\\noffset: {offset}, length: {length}"),
-            from_ref(input),
-        ),
+        } => {
+            let slice = Slice::Negative {
+                offset_from_end: *offset_from_end,
+                len: *length,
+            };
+            (format!("slice\\n{slice}"), from_ref(input))
+        },
         PhysNodeKind::DynamicSlice {
             input,
             offset,
@@ -471,8 +484,8 @@ fn visualize_plan_rec(
             s.push_str("sorted-group-by\\n");
             let f = &mut s;
             write!(f, "key: {key}\\n").unwrap();
-            if let Some((offset, length)) = slice {
-                write!(f, "slice: {offset}, {length}\\n").unwrap();
+            if let Some(slice) = slice {
+                write!(f, "slice: {slice}\\n").unwrap();
             }
             write!(
                 f,
@@ -488,13 +501,30 @@ fn visualize_plan_rec(
             by_column,
             slice: _,
             sort_options: _,
-        } => (
-            format!(
-                "sort\\n{}",
-                fmt_exprs_to_label(by_column, expr_arena, FormatExprStyle::NoAliases)
-            ),
-            from_ref(input),
-        ),
+            projection,
+        } => {
+            let mut projection_fmt = String::new();
+
+            if let Some((names, len_before_drop)) = projection.as_ref() {
+                write!(
+                    EscapeLabel(&mut projection_fmt),
+                    "project {} / {}: {}",
+                    names.len(),
+                    len_before_drop,
+                    names.join(", ")
+                )
+                .unwrap();
+            }
+
+            (
+                format!(
+                    "sort\\n{}{}",
+                    fmt_exprs_to_label(by_column, expr_arena, FormatExprStyle::NoAliases),
+                    projection_fmt
+                ),
+                from_ref(input),
+            )
+        },
         PhysNodeKind::TopK {
             input,
             k,
@@ -517,6 +547,16 @@ fn visualize_plan_rec(
             )
         },
         PhysNodeKind::Repeat { value, repeats } => ("repeat".to_owned(), &[*value, *repeats][..]),
+        #[cfg(feature = "range")]
+        PhysNodeKind::IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => (
+            format!("int-range\\nstep: {step}\\ndtype: {dtype}"),
+            &[*start, *end][..],
+        ),
         #[cfg(feature = "cum_agg")]
         PhysNodeKind::CumAgg { input, kind } => {
             use crate::nodes::cum_agg::CumAggKind;
@@ -603,6 +643,7 @@ fn visualize_plan_rec(
             cloud_options: _,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
@@ -664,22 +705,26 @@ fn visualize_plan_rec(
             }
 
             if let Some(pre_slice) = pre_slice {
-                write!(f, "\nslice: offset: ").unwrap();
-
-                match pre_slice {
-                    Slice::Positive { offset, len: _ } => write!(f, "{}", *offset),
-                    Slice::Negative {
-                        offset_from_end,
-                        len: _,
-                    } => write!(f, "-{}", *offset_from_end),
-                }
-                .unwrap();
-
-                write!(f, ", len: {}", pre_slice.len()).unwrap()
+                write!(f, "\nslice: {pre_slice}").unwrap();
             }
 
             if let Some(predicate) = predicate {
                 write!(f, "\nfilter: {}", predicate.display(expr_arena)).unwrap();
+            }
+
+            if let Some(after) = output_schema_after_predicate {
+                write!(
+                    f,
+                    "\nproject after filter: {} / {}: {}",
+                    after.len(),
+                    output_schema.len(),
+                    after
+                        .iter_names()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
             }
 
             if let Some(v) = hive_parts.as_ref().map(|h| h.df().width()) {
@@ -701,6 +746,7 @@ fn visualize_plan_rec(
             key_per_input,
             fused_agg_inputs_per_input,
             aggs_per_input,
+            key_ranges: _,
         } => {
             let mut out = String::from("group-by");
             for ((key, fused), aggs) in key_per_input
@@ -784,8 +830,8 @@ fn visualize_plan_rec(
                 write!(f, "origin: {}\\n", placement.origin).unwrap();
                 write!(f, "start_range: {:?}\\n", placement.start_range).unwrap();
             }
-            if let Some((offset, length)) = slice {
-                write!(f, "slice: {offset}, {length}\\n").unwrap();
+            if let Some(slice) = slice {
+                write!(f, "slice: {slice}\\n").unwrap();
             }
             write!(
                 f,
@@ -816,8 +862,8 @@ fn visualize_plan_rec(
             if let Some(placement) = placement {
                 write!(f, "owned_range: {:?}\\n", placement.owned_range).unwrap();
             }
-            if let Some((offset, length)) = slice {
-                write!(f, "slice: {offset}, {length}\\n").unwrap();
+            if let Some(slice) = slice {
+                write!(f, "slice: {slice}\\n").unwrap();
             }
             write!(
                 f,
@@ -848,6 +894,7 @@ fn visualize_plan_rec(
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
             let mut tmp_arena: Arena<AExpr> = Arena::with_capacity(2);
@@ -859,12 +906,13 @@ fn visualize_plan_rec(
                 .iter()
                 .map(|on| ExprIR::from_column_name(on.clone(), &mut tmp_arena))
                 .collect_vec();
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "merge-join",
                 &fmt_exprs_to_label(&left_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 &fmt_exprs_to_label(&right_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         PhysNodeKind::InMemoryJoin {
@@ -899,6 +947,8 @@ fn visualize_plan_rec(
             output_bool: _,
             runtime_filters: _,
             estimated_rows: _,
+            key_ranges: _,
+            pre_drop_schema: _,
         } => {
             let base_label = match phys_sm[node_key].kind {
                 PhysNodeKind::MergeJoin { .. } => "merge-join",
@@ -924,6 +974,27 @@ fn visualize_plan_rec(
                 args,
             );
             if let PhysNodeKind::EquiJoin {
+                pre_drop_schema: Some(pre_drop_schema),
+                ..
+            }
+            | PhysNodeKind::SemiAntiJoin {
+                pre_drop_schema: Some(pre_drop_schema),
+                ..
+            } = &phys_sm[node_key].kind
+            {
+                let output_schema = phys_sm[node_key].output_schema(0);
+                let mut projection_fmt = String::new();
+                write!(
+                    EscapeLabel(&mut projection_fmt),
+                    "project {} / {}: {}",
+                    output_schema.len(),
+                    pre_drop_schema.len(),
+                    output_schema.iter_names().join(", ")
+                )
+                .unwrap();
+                label.push_str(&format!("\n{projection_fmt}"));
+            }
+            if let PhysNodeKind::EquiJoin {
                 fused_predicate: Some(fused_predicate),
                 ..
             } = &phys_sm[node_key].kind
@@ -944,6 +1015,7 @@ fn visualize_plan_rec(
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
             let mut tmp_arena: Arena<AExpr> = Arena::with_capacity(3);
@@ -955,33 +1027,54 @@ fn visualize_plan_rec(
                 .iter()
                 .map(|on| ExprIR::from_column_name(on.clone(), &mut tmp_arena))
                 .collect_vec();
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "range-join",
                 &fmt_exprs_to_label(&left_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 &fmt_exprs_to_label(&right_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         PhysNodeKind::CrossJoin {
             input_left,
             input_right,
-            args: _,
-        } => ("cross-join".to_string(), &[*input_left, *input_right][..]),
+            fused_predicate,
+            ..
+        } => {
+            let mut label = "cross-join".to_string();
+            if let Some((predicate, joined_schema)) = fused_predicate {
+                let predicate =
+                    fmt_exprs_to_label(from_ref(predicate), expr_arena, FormatExprStyle::NoAliases);
+                let schema = phys_sm[node_key].output_schema(0);
+                write!(label, "\\nfused predicate: {predicate}").unwrap();
+                write!(
+                    EscapeLabel(&mut label),
+                    "\nproject {} / {}: {}",
+                    schema.len(),
+                    joined_schema.len(),
+                    schema.iter_names().join(", "),
+                )
+                .unwrap();
+            }
+            (label, &[*input_left, *input_right][..])
+        },
         PhysNodeKind::AsOfJoin {
             input_left,
             input_right,
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "asof-join",
                 &escape_graphviz(&left_on[..]),
                 &escape_graphviz(&right_on[..]),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         #[cfg(feature = "merge_sorted")]

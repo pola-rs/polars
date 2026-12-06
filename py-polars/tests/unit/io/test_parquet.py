@@ -611,6 +611,7 @@ def test_decimal32_64_scan_parquet(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize("use_dictionary", [True, False])
 def test_fixed_len_byte_array_decimal(tmp_path: Path, use_dictionary: bool) -> None:
@@ -1604,6 +1605,7 @@ def test_struct_plain_encoded_statistics() -> None:
     test_scan_round_trip(df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=5,
@@ -1656,6 +1658,7 @@ def test_null_array_dict_pages_18085() -> None:
     pl.read_parquet(f)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=1,
@@ -1688,6 +1691,7 @@ def test_byte_stream_split_encoding_roundtrip(
     assert_frame_equal(pl.read_parquet(f), df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=1,
@@ -1723,6 +1727,7 @@ def test_delta_encoding_roundtrip(df: pl.DataFrame, row_group_size: int) -> None
     assert_frame_equal(pl.read_parquet(f), df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(min_size=1, max_size=1000, allowed_dtypes=[pl.String, pl.Binary]),
     row_group_size=st.integers(min_value=10, max_value=1000),
@@ -1745,6 +1750,7 @@ def test_delta_length_byte_array_encoding_roundtrip(
     assert_frame_equal(pl.read_parquet(f), df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(min_size=1, max_size=1000, allowed_dtypes=[pl.String, pl.Binary]),
     row_group_size=st.integers(min_value=10, max_value=1000),
@@ -1771,6 +1777,7 @@ EQUALITY_OPERATORS = ["__eq__", "__lt__", "__le__", "__gt__", "__ge__"]
 BOOLEAN_OPERATORS = ["__or__", "__and__"]
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0, max_size=100, min_cols=2, max_cols=5, allowed_dtypes=[pl.Int32]
@@ -1821,6 +1828,7 @@ def test_predicate_filtering(
     assert_frame_equal(result, df.filter(expr))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "use_dictionary",
     [False, True],
@@ -1871,6 +1879,7 @@ def test_pyarrow_slice_roundtrip(
     assert_frame_equal(scanned, df.slice(offset, length))
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=1,
@@ -2196,6 +2205,7 @@ def test_read_parquet_struct_without_list(
     _assert_nested_reads(path, expected)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("nullable", [False, True])
 @pytest.mark.parametrize("width", [None, 3])
 def test_read_parquet_structs_in_list(
@@ -2256,6 +2266,7 @@ def test_read_parquet_map_with_nulls(tmp_path: Path) -> None:
     _assert_nested_reads(path, expected)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0,
@@ -2305,6 +2316,7 @@ def test_different_page_validity_across_pages(value: str | int | float | bool) -
     assert_frame_equal(df, pl.read_parquet(f))
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0,
@@ -2365,6 +2377,7 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     )
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0,
@@ -2388,6 +2401,7 @@ def test_general_prefiltering(df: pl.DataFrame) -> None:
     assert_frame_equal(result, df.filter(expr))
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0,
@@ -2415,6 +2429,7 @@ def test_row_index_prefiltering(df: pl.DataFrame) -> None:
     assert_frame_equal(result, df.with_row_index("ri", 42).filter(expr))
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         min_size=0,
@@ -2451,6 +2466,7 @@ def _staged_df() -> pl.DataFrame:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "expr",
     [
@@ -3256,6 +3272,7 @@ def test_categorical_sliced_20017() -> None:
     )
 
 
+@pytest.mark.slow
 @given(
     s=series(name="a", dtype=pl.String, min_size=7, max_size=7),
     mask=series(
@@ -3275,6 +3292,7 @@ def test_categorical_parametric_masked(s: pl.Series, mask: pl.Series) -> None:
     )
 
 
+@pytest.mark.slow
 @given(
     s=series(name="a", dtype=pl.String, min_size=7, max_size=7),
     start=st.integers(0, 6),
@@ -3599,6 +3617,7 @@ def get_tests_from_dtype(
     ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("strategy", ["columns", "prefiltered"])
 @pytest.mark.parametrize(
     ("dtype", "values", "needles"),
@@ -4011,6 +4030,7 @@ def test_scan_parquet_filter_statistics_load_missing_column_21391(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "ty",
     [
@@ -4397,6 +4417,48 @@ def test_prefiltering_null_predicate_fails(dtype: pl.DataType, has_nulls: bool) 
         assert_frame_equal(q.collect(), df.filter(expr))
 
 
+@pytest.mark.parametrize("null_rows", [[0], [1], [3], [0, 1, 3]])
+@pytest.mark.parametrize("use_dictionary", [False, True])
+def test_prefiltering_fallible_predicate_skips_null_slots_28521(
+    null_rows: list[int], use_dictionary: bool
+) -> None:
+    df = pl.DataFrame(
+        {
+            "d": [None if i in null_rows else "2021-06-15" for i in range(4)],
+            "n": [None if i in null_rows else "7" for i in range(4)],
+        }
+    )
+    f = io.BytesIO()
+    pq.write_table(df.to_arrow(), f, use_dictionary=use_dictionary)
+
+    # These raise on the values under null rows, e.g. "".
+    parsed = pl.col("d").str.strptime(pl.Date, "%Y-%m-%d", strict=True)
+    for expr in [
+        parsed.is_not_null(),
+        parsed.is_null(),
+        parsed > date(2021, 1, 1),
+        pl.col("d").str.to_date("%Y-%m-%d") > date(2021, 1, 1),
+        pl.col("n").str.to_integer() > 5,
+        pl.col("n").cast(pl.Int64) > 5,
+        pl.col("n").str.json_decode(pl.Int64) > 5,
+    ]:
+        f.seek(0)
+        q = pl.scan_parquet(f, parallel="prefiltered", use_statistics=False)
+        assert_frame_equal(q.filter(expr).collect(), df.filter(expr))
+
+
+def test_prefiltering_fallible_predicate_raises_on_invalid_value_28521() -> None:
+    df = pl.DataFrame({"d": ["2021-06-15", "invalid", None]})
+    f = io.BytesIO()
+    df.write_parquet(f)
+
+    expr = pl.col("d").str.strptime(pl.Date, "%Y-%m-%d", strict=True).is_not_null()
+    f.seek(0)
+    q = pl.scan_parquet(f, parallel="prefiltered", use_statistics=False).filter(expr)
+    with pytest.raises(pl.exceptions.PolarsError):
+        q.collect()
+
+
 def test_parquet_read_timezone_22506() -> None:
     f = io.BytesIO()
 
@@ -4624,6 +4686,220 @@ def test_scan_parquet_skip_row_groups_with_cast_inclusions(
     assert "reading 1 / 1 row groups" in capfd.readouterr().err
 
     assert_frame_equal(out, pl.select(x=value).select(pl.first().cast(scan_dtype)))
+
+
+@pytest.mark.parametrize(
+    ("write_value", "scan_dtype", "filter_expr", "expected_value"),
+    [
+        (
+            {"a": 1},
+            pl.Struct({"a": pl.Int64, "b": pl.Int64}),
+            pl.col("s").struct.field("b").is_null(),
+            {"a": 1, "b": None},
+        ),
+        (
+            {"t": {"a": 1}},
+            pl.Struct({"t": pl.Struct({"a": pl.Int64, "b": pl.Int64})}),
+            pl.col("s").struct.field("t").struct.field("b").is_null(),
+            {"t": {"a": 1, "b": None}},
+        ),
+    ],
+)
+def test_scan_parquet_skip_row_groups_missing_struct_field(
+    write_value: dict[str, Any],
+    scan_dtype: pl.DataType,
+    filter_expr: pl.Expr,
+    expected_value: dict[str, Any],
+) -> None:
+    # Missing struct field.
+    f = io.BytesIO()
+    pl.DataFrame({"s": [write_value, write_value]}).write_parquet(f)
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f,
+        schema={"s": scan_dtype},
+        cast_options=pl.ScanCastOptions(missing_struct_fields="insert"),
+    ).filter(filter_expr)
+
+    expected = pl.DataFrame(
+        {"s": [expected_value, expected_value]}, schema={"s": scan_dtype}
+    )
+
+    assert_frame_equal(q.collect(), expected)
+    assert_frame_equal(
+        q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False)), expected
+    )
+
+
+def test_scan_parquet_skip_row_groups_missing_struct_field_whole_struct_is_null(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # Null structs must not be skipped because of an inserted field.
+    f = io.BytesIO()
+    pl.DataFrame(
+        {"s": [{"a": 1}, {"a": 2}, None, None]},
+        schema={"s": pl.Struct({"a": pl.Int64})},
+    ).write_parquet(f, row_group_size=2, statistics="full")
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f,
+        schema={"s": pl.Struct({"a": pl.Int64, "b": pl.Int64})},
+        cast_options=pl.ScanCastOptions(missing_struct_fields="insert"),
+    ).filter(pl.col("s").is_null())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect()
+    assert "reading 1 / 2 row groups" in capfd.readouterr().err
+
+    expected = pl.DataFrame(
+        {"s": [None, None]}, schema={"s": pl.Struct({"a": pl.Int64, "b": pl.Int64})}
+    )
+    assert_frame_equal(out, expected)
+
+
+def test_scan_parquet_skip_row_groups_struct_cast_keeps_null_count(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A cast struct field keeps its null count.
+    f = io.BytesIO()
+    pl.DataFrame(
+        {"s": [{"a": 1}, {"a": 2}]}, schema={"s": pl.Struct({"a": pl.Int8})}
+    ).write_parquet(f)
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f,
+        schema={"s": pl.Struct({"a": pl.Int64})},
+        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
+    ).filter(pl.col("s").struct.field("a").is_null())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect()
+    assert "reading 0 / 1 row groups" in capfd.readouterr().err
+    assert_frame_equal(out, pl.DataFrame(schema={"s": pl.Struct({"a": pl.Int64})}))
+
+
+@pytest.mark.parametrize(
+    ("write_values", "scan_dtype", "filter_expr", "expected_value"),
+    [
+        (
+            [{"a": 1}, {"a": 2}, {"a": None}, {"a": None}],
+            pl.Struct({"a": pl.Int64, "b": pl.Int64}),
+            pl.col("s").struct.field("a").is_null(),
+            {"a": None, "b": None},
+        ),
+        (
+            [{"t": {"a": 1}}, {"t": {"a": 2}}, {"t": {"a": None}}, {"t": {"a": None}}],
+            pl.Struct({"t": pl.Struct({"a": pl.Int64, "b": pl.Int64})}),
+            pl.col("s").struct.field("t").struct.field("a").is_null(),
+            {"t": {"a": None, "b": None}},
+        ),
+    ],
+)
+def test_scan_parquet_skip_row_groups_struct_insert_keeps_sibling_null_count(
+    write_values: list[dict[str, Any]],
+    scan_dtype: pl.DataType,
+    filter_expr: pl.Expr,
+    expected_value: dict[str, Any],
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # An inserted field keeps the null count of its siblings.
+    f = io.BytesIO()
+    pl.DataFrame({"s": write_values}).write_parquet(
+        f, row_group_size=2, statistics="full"
+    )
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f,
+        schema={"s": scan_dtype},
+        cast_options=pl.ScanCastOptions(missing_struct_fields="insert"),
+    ).filter(filter_expr)
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect()
+    assert "reading 1 / 2 row groups" in capfd.readouterr().err
+
+    expected = pl.DataFrame(
+        {"s": [expected_value, expected_value]}, schema={"s": scan_dtype}
+    )
+    assert_frame_equal(out, expected)
+
+
+def test_scan_parquet_skip_row_groups_struct_null_upcast(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A null-upcast field keeps the null count of its siblings.
+    arrow_schema = pa.schema([("s", pa.struct([("a", pa.int64()), ("x", pa.null())]))])
+    tbl = pa.table(
+        {
+            "s": [
+                {"a": 1, "x": None},
+                {"a": 2, "x": None},
+                {"a": None, "x": None},
+                {"a": None, "x": None},
+            ]
+        },
+        schema=arrow_schema,
+    )
+    f = io.BytesIO()
+    pq.write_table(tbl, f, row_group_size=2, write_statistics=True)
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f, schema={"s": pl.Struct({"a": pl.Int64, "x": pl.Struct({"y": pl.Int64})})}
+    ).filter(pl.col("s").struct.field("a").is_null())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect()
+    assert "reading 1 / 2 row groups" in capfd.readouterr().err
+
+    expected = pl.DataFrame(
+        {"s": [{"a": None, "x": None}, {"a": None, "x": None}]},
+        schema={"s": pl.Struct({"a": pl.Int64, "x": pl.Struct({"y": pl.Int64})})},
+    )
+    assert_frame_equal(out, expected)
+
+
+def test_scan_parquet_skip_row_groups_struct_extra_field_dropped(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # Dropped extra struct field.
+    f = io.BytesIO()
+    pl.DataFrame(
+        {
+            "s": [
+                {"a": 1, "b": 1},
+                {"a": 2, "b": 1},
+                {"a": None, "b": 1},
+                {"a": None, "b": 1},
+            ]
+        }
+    ).write_parquet(f, row_group_size=2, statistics="full")
+    f.seek(0)
+
+    q = pl.scan_parquet(
+        f,
+        schema={"s": pl.Struct({"a": pl.Int64})},
+        cast_options=pl.ScanCastOptions(extra_struct_fields="ignore"),
+    ).filter(pl.col("s").struct.field("a").is_null())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect()
+    assert "reading 1 / 2 row groups" in capfd.readouterr().err
+
+    expected = pl.DataFrame(
+        {"s": [{"a": None}, {"a": None}]}, schema={"s": pl.Struct({"a": pl.Int64})}
+    )
+    assert_frame_equal(out, expected)
 
 
 @pytest.mark.may_fail_cloud  # reason: looks at stdout
@@ -4921,6 +5197,7 @@ def test_parquet_is_in_multiple_pages_25312() -> None:
     )
 
 
+@pytest.mark.slow
 @given(s=series(name="a", dtype=pl.String()))
 def test_regex_prefiltering_parametric(s: pl.Series) -> None:
     f = io.BytesIO()
@@ -5020,6 +5297,7 @@ def test_regex_contains_prefiltering(
         assert "RegexMatch" in capfd.readouterr().err
 
 
+@pytest.mark.slow
 @given(
     s=series(
         name="a",
@@ -5200,6 +5478,7 @@ def test_scan_parquet_is_in_with_long_string_26332() -> None:
     assert_frame_equal(result, expected)
 
 
+@pytest.mark.slow
 def test_parquet_data_page_size_dictionary_encoding_20141(tmp_path: Path) -> None:
     df = pl.DataFrame({"a": ["A"] * 10_000}, schema={"a": pl.Enum(["A"])})
 
@@ -5925,6 +6204,47 @@ def test_resolve_heavy_sources_with_a_provided_schema(
     # Without the flag, a provided schema needs no planning footer reads.
     without_flag = pl.scan_parquet(paths, schema=schema, _source_sizes=sizes)
     assert without_flag._ldf._retained_parquet_footers() == [[]]
+
+
+@pytest.mark.write_disk
+def test_resolve_heavy_sources_samples_for_statistics(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Keeping chunk statistics also reads a sample of the other footers, for their
+    # statistics. The four sources fit the default footer budget, so all are read.
+    paths, sizes = _write_heavy_table(tmp_path, [20, 20, 4000, 20])
+
+    def retained() -> list[list[tuple[int, int]]]:
+        lf = pl.scan_parquet(
+            paths,
+            schema=pl.Schema({"x": pl.Int64}),
+            _source_sizes=sizes,
+            _resolve_heavy_sources=4,
+        )
+        return lf._ldf._retained_parquet_footers()
+
+    assert retained() == [[(0, 1), (2, 8)]]
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+    assert retained() == [[(0, 1), (1, 1), (2, 8), (3, 1)]]
+
+
+@pytest.mark.write_disk
+def test_resolve_heavy_sources_samples_within_the_budget(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Six sources exceed a footer budget of four: source 0, the heavy source 2, and
+    # an evenly spaced sample of two of the others.
+    paths, sizes = _write_heavy_table(tmp_path, [20, 20, 4000, 20, 20, 20])
+    plmonkeypatch.setenv("POLARS_RESOLVE_SAMPLE_LIMIT", "4")
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+
+    lf = pl.scan_parquet(
+        paths,
+        schema=pl.Schema({"x": pl.Int64}),
+        _source_sizes=sizes,
+        _resolve_heavy_sources=4,
+    )
+    assert lf._ldf._retained_parquet_footers() == [[(0, 1), (1, 1), (2, 8), (4, 1)]]
 
 
 @pytest.mark.parametrize("mode", ["none", "row_counts"])
@@ -6713,9 +7033,15 @@ def test_write_list_null_count(data_page_size: int | None) -> None:
     assert statistics.null_count == statistics_pa.null_count == 4
 
 
+STRING_ENCODINGS = ["PLAIN", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"]
+
+
+@pytest.mark.parametrize("encoding", STRING_ENCODINGS)
 @pytest.mark.parametrize("compression", ["snappy", "zstd", "none"])
 @pytest.mark.parametrize("data_page_version", ["1.0", "2.0"])
-def test_plain_strings_small_pages(compression: str, data_page_version: str) -> None:
+def test_strings_small_pages(
+    encoding: str, compression: str, data_page_version: str
+) -> None:
     values = [
         "a" * 12,
         "b" * 13,
@@ -6737,9 +7063,14 @@ def test_plain_strings_small_pages(compression: str, data_page_version: str) -> 
         f,
         compression=compression,
         use_dictionary=False,
+        column_encoding={"s": encoding, "l.list.element": encoding},
         data_page_size=512,
         data_page_version=data_page_version,
     )
+    f.seek(0)
+    row_group = pq.read_metadata(f).row_group(0)
+    assert encoding in row_group.column(1).encodings  # s
+    assert encoding in row_group.column(2).encodings  # l
 
     f.seek(0)
     out = pl.read_parquet(f)
@@ -6770,16 +7101,184 @@ def test_plain_strings_small_pages(compression: str, data_page_version: str) -> 
 )
 @pytest.mark.parametrize("neighbor", [b"x" * 5, "é".encode() * 100])
 @pytest.mark.parametrize("invalid_first", [True, False])
-def test_plain_strings_invalid_utf8(
-    invalid: bytes, neighbor: bytes, invalid_first: bool
+@pytest.mark.parametrize("encoding", STRING_ENCODINGS)
+def test_strings_invalid_utf8(
+    invalid: bytes, neighbor: bytes, invalid_first: bool, encoding: str
 ) -> None:
     values = [invalid, neighbor] if invalid_first else [neighbor, invalid]
     tbl = pa.table({"s": pa.array(values, pa.binary()).view(pa.string())})
     f = io.BytesIO()
-    pq.write_table(tbl, f, use_dictionary=False, compression="snappy")
+    pq.write_table(
+        tbl,
+        f,
+        use_dictionary=False,
+        compression="snappy",
+        column_encoding=encoding,
+    )
     f.seek(0)
     with pytest.raises(pl.exceptions.ComputeError, match=r"(?i)invalid utf-?8"):
         pl.read_parquet(f)
+
+
+@pytest.mark.parametrize("encoding", ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
+@pytest.mark.parametrize("data_page_size", [256, None])
+def test_delta_strings_shared_prefixes(
+    encoding: str, data_page_size: int | None
+) -> None:
+    values = [
+        # These share the first byte of their only character.
+        "é",
+        "è",
+        # A long shared prefix, followed by a short and a long suffix.
+        "prefix_" * 4 + "a",
+        "prefix_" * 4 + "b" * 30,
+        "pre",
+        "",
+        "x" * 12,
+        "x" * 13,
+        "x" * 12 + "é",
+        "🦆" * 5,
+        "🦆" * 4 + "🐍",
+        None,
+    ]
+    # Mostly values short enough to be inlined, with a single long one.
+    short = [f"s{i}" for i in range(200)] + ["L" * 40]
+    df = pl.DataFrame({"s": values * 20 + short + values}).with_row_index()
+
+    f = io.BytesIO()
+    pq.write_table(
+        df.to_arrow(),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding={"s": encoding},
+        data_page_size=data_page_size,
+    )
+    f.seek(0)
+    assert encoding in pq.read_metadata(f).row_group(0).column(1).encodings
+
+    f.seek(0)
+    assert_frame_equal(pl.read_parquet(f), df)
+    for expr in [
+        pl.col("index") % 3 == 0,
+        pl.col("s").str.starts_with("prefix"),
+        pl.col("s").is_null(),
+    ]:
+        f.seek(0)
+        out = pl.scan_parquet(f, parallel="prefiltered").filter(expr).collect()
+        assert_frame_equal(out, df.filter(expr))
+    f.seek(0)
+    assert_frame_equal(pl.scan_parquet(f).slice(7, 230).collect(), df.slice(7, 230))
+
+
+def test_delta_strings_invalid_utf8_in_prefix() -> None:
+    # The second value takes the first byte of the character of the first value.
+    values = pa.array(["é".encode(), b"\xc3x"], pa.binary()).view(pa.string())
+    f = io.BytesIO()
+    pq.write_table(
+        pa.table({"s": values}),
+        f,
+        use_dictionary=False,
+        column_encoding="DELTA_BYTE_ARRAY",
+    )
+    f.seek(0)
+    with pytest.raises(pl.exceptions.ComputeError, match=r"(?i)invalid utf-?8"):
+        pl.read_parquet(f)
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="needs unix-only `resource` module to measure memory usage",
+)
+@pytest.mark.parametrize("values_per_page", [4096, 1024])
+def test_delta_strings_keep_only_selected_values(
+    tmp_path: Path, values_per_page: int
+) -> None:
+    # A value that repeats its predecessor is stored as just its prefix length, so a
+    # page of under 100 KB holds up to 256 MiB of values. Reading one row must not keep
+    # the others in memory, also from a list, of which a limit selects only the first
+    # values of the first page, and none of the later pages.
+    tmp_path.mkdir(exist_ok=True)
+    paths = {}
+    for name, value in [("small", "x"), ("large", "x" * 65536)]:
+        values = pa.array([value] * 4096)
+        lists = pa.ListArray.from_arrays(pa.array(range(4097), pa.int32()), values)
+        paths[name] = tmp_path / f"{name}.parquet"
+        pq.write_table(
+            pa.table({"i": range(4096), "s": values, "l": lists}),
+            paths[name],
+            use_dictionary=False,
+            column_encoding={
+                "i": "PLAIN",
+                "s": "DELTA_BYTE_ARRAY",
+                "l.list.element": "DELTA_BYTE_ARRAY",
+            },
+            compression="none",
+            data_page_size=1,
+            write_batch_size=values_per_page,
+        )
+    assert paths["large"].stat().st_size < 1_000_000
+
+    code = """\
+import resource
+import sys
+
+import polars as pl
+
+lf = pl.scan_parquet(sys.argv[1], parallel="prefiltered")
+expected = [int(sys.argv[2])]
+out = lf.head(1).collect()
+assert out["s"].str.len_bytes().to_list() == expected
+assert out["l"].explode().str.len_bytes().to_list() == expected
+# Nested columns are filtered after they are decoded, so only `s` is read here.
+out = lf.filter(pl.col("i") == 7).select("s").collect()
+assert out["s"].str.len_bytes().to_list() == expected
+print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+"""
+
+    def peak_rss(name: str, value_len: int) -> int:
+        return min(
+            int(
+                subprocess.check_output(
+                    [sys.executable, "-c", code, str(paths[name]), str(value_len)]
+                )
+            )
+            for _ in range(3)
+        )
+
+    assert peak_rss("large", 65536) < 1.3 * peak_rss("small", 1)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "values", "header", "corrupt"),
+    [
+        # The first length is 2, as zigzag 4; make it 50, past the end of the values.
+        ("DELTA_LENGTH_BYTE_ARRAY", ["ab", "c"], b"\x80\x01\x04\x02\x04", 0x64),
+        # The first prefix length is 0; make it 1, longer than the previous value.
+        ("DELTA_BYTE_ARRAY", ["ab", "abc"], b"\x80\x01\x04\x02\x00", 0x02),
+    ],
+)
+def test_delta_strings_corrupt_lengths(
+    encoding: str, values: list[str], header: bytes, corrupt: int
+) -> None:
+    f = io.BytesIO()
+    pq.write_table(
+        pa.table({"s": values}),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding=encoding,
+        write_statistics=False,
+    )
+    data = bytearray(f.getvalue())
+    # The header of the delta-encoded lengths ends with the first length.
+    assert data.count(header) == 1
+    data[data.index(header) + len(header) - 1] = corrupt
+
+    with pytest.raises(pl.exceptions.ComputeError, match="does not match given length"):
+        pl.read_parquet(io.BytesIO(data))
 
 
 @pytest.mark.write_disk
@@ -6869,3 +7368,36 @@ def test_dict_strings_selected_nulls_do_not_keep_dictionary(tmp_path: Path) -> N
     assert_frame_equal(out, df.filter(pl.col("a") == 51))
     arr = out["s"].to_arrow(compat_level=pl.CompatLevel.newest())
     assert sum(b.size for b in arr.buffers()[2:] if b is not None) < 1000
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.string()])
+def test_is_in_null_needle_page_without_validity(
+    tmp_path: Path, version: str, required: bool, dtype: pa.DataType
+) -> None:
+    # A nullable column whose pages hold no nulls has no validity bitmap, where the
+    # null needle must be ignored rather than unwrapped.
+    values = [1, 2, 3, 4, 5] if dtype == pa.int64() else ["a", "b", "c", "d", "e"]
+    needles: list[int | str | None] = [1, None] if dtype == pa.int64() else ["a", None]
+    path = tmp_path / "t.parquet"
+    pq.write_table(
+        pa.table(
+            {"v": values},
+            schema=pa.schema([pa.field("v", dtype, nullable=not required)]),
+        ),
+        path,
+        data_page_version=version,
+        use_dictionary=False,
+    )
+    pred = pl.col("v").is_in(needles, nulls_equal=True)
+    expected = pl.read_parquet(path).filter(pred)
+    assert expected.height == 1
+    assert_frame_equal(
+        pl.scan_parquet(path).filter(pred).collect(engine="streaming"), expected
+    )
+    # Only null needles.
+    only_null = pl.col("v").is_in([None], nulls_equal=True)
+    assert (
+        pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
+    )

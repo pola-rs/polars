@@ -153,6 +153,76 @@ def test_node_traverse_sink(tmp_path: Path) -> None:
     )
 
 
+PARQUET_KEY = b"0123456789012345"
+
+
+def test_node_traverse_parquet_decryption_not_implemented(tmp_path: Path) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"x": [0, 1, 2]}).write_parquet(
+        path, encryption=pl.ParquetEncryptionProperties(footer_key=PARQUET_KEY)
+    )
+    q = pl.scan_parquet(
+        path, decryption=pl.ParquetDecryptionProperties(footer_key=PARQUET_KEY)
+    )
+
+    with pytest.raises(NotImplementedError, match="parquet decryption"):
+        q._ldf.visit().view_current_node()
+
+
+@pytest.mark.write_disk
+def test_node_traverse_iceberg_equality_deletes_not_implemented(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    from tests.unit.io.test_scan_row_deletion import (
+        _iceberg_parquet,
+        _iceberg_schema,
+        _scan_with_equality_deletes,
+    )
+
+    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1, 2])))
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2])))
+    schema = _iceberg_schema(id=(1, pa.int64()))
+    q = _scan_with_equality_deletes(
+        [source], schema, [(schema, None, [(delete, 2)])], {0: (1, [0])}
+    )
+
+    node = q._ldf.visit().view_current_node()
+    # A visitor that only applied the position deletes would return deleted rows.
+    with pytest.raises(NotImplementedError, match="iceberg equality deletes"):
+        _ = node.file_options.deletion_files
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_node_traverse_parquet_encryption_not_implemented(
+    tmp_path: Path, partitioned: bool
+) -> None:
+    errors: list[Exception] = []
+
+    def callback(node_traverser: Any) -> None:
+        try:
+            node_traverser.view_current_node()
+        except Exception as e:
+            errors.append(e)
+
+    target = (
+        pl.PartitionBy(tmp_path, key="x") if partitioned else tmp_path / "a.parquet"
+    )
+    q = pl.LazyFrame({"x": [0, 1, 2]}).sink_parquet(
+        target,
+        encryption=pl.ParquetEncryptionProperties(footer_key=PARQUET_KEY),
+        lazy=True,
+    )
+    q.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], NotImplementedError)
+    assert str(errors[0]) == "parquet encryption"
+
+
 def _collect_join_nodes(query: pl.LazyFrame) -> list[tuple[Any, Any, list[Any]]]:
     """
     Return each Join node of the optimized plan with a view of its predicate.
@@ -857,7 +927,9 @@ def test_row_encode_unordered_expr_visitor() -> None:
         (b"", True, True, False),
     ],
 )
+@pytest.mark.parametrize("plugin_module", [None, "polars_test_visitor_pkg._internal"])
 def test_ffi_plugin_expr_visitor(
+    plugin_module: str | None,
     kwargs: bytes,
     is_elementwise: bool,
     changes_length: bool,
@@ -869,6 +941,7 @@ def test_ffi_plugin_expr_visitor(
     expr = wrap_expr(
         register_plugin_function(
             plugin_path="plugins/libvisitor.so",
+            plugin_module=plugin_module,
             function_name="score",
             args=[pl.col("x")._pyexpr],
             kwargs=kwargs,

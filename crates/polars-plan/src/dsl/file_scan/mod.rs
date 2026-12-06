@@ -2,9 +2,9 @@ use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::Mutex;
 
-use deletion::DeletionFilesList;
+use deletion::{DeletionFilesList, IcebergEqualityGroup};
 use polars_buffer::Buffer;
-use polars_core::schema::iceberg::IcebergSchemaRef;
+use polars_core::schema::iceberg::{IcebergColumn, IcebergSchemaRef};
 use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_io::cloud::CloudOptions;
 #[cfg(feature = "csv")]
@@ -26,6 +26,9 @@ use super::*;
 use crate::dsl::default_values::DefaultFieldValues;
 pub mod default_values;
 pub mod deletion;
+mod field_selection;
+pub(crate) use field_selection::insert_merged;
+pub use field_selection::{FieldSelection, ScanFieldSelection};
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -645,8 +648,21 @@ pub enum ColumnMapping {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-pub struct TableStatistics(pub Arc<DataFrame>);
+pub struct TableStatistics(pub Arc<DataFrame>, pub StatisticsBounds);
 
+/// How the per-file bounds of [`TableStatistics`] relate to the values of their file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum StatisticsBounds {
+    /// The values lie within the bounds. Good enough to skip files.
+    Loose,
+    /// Integer, decimal, date, time and boolean bounds are actual values of the file (Iceberg),
+    /// so they answer aggregates.
+    Tight,
+}
+
+// Compares frames by identity. A frame always comes with the same marker.
 impl PartialEq for TableStatistics {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -710,6 +726,9 @@ pub struct UnifiedScanArgs {
     pub hidden_file_prefix: Option<Arc<[PlSmallStr]>>,
 
     pub projection: Option<Arc<[PlSmallStr]>>,
+    /// The struct fields to read of the projected columns not read whole. Set by projection
+    /// pushdown; `output_schema` then holds the pruned dtypes.
+    pub field_selection: Option<Arc<ScanFieldSelection>>,
     pub column_mapping: Option<ColumnMapping>,
     /// Default values for missing columns.
     pub default_values: Option<DefaultFieldValues>,
@@ -748,6 +767,55 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
+    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
+    /// after reading.
+    pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
+        let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
+            return Ok(());
+        };
+        deletes.validate(Some(num_sources))?;
+        if !deletes.has_equality_deletes() {
+            return Ok(());
+        }
+        self.row_count = None;
+
+        // Keys take the names of the table's name mapping, for data files without field IDs.
+        if let Some(ColumnMapping::Iceberg { schema, .. }) = &self.column_mapping {
+            let unnamed = |c: &IcebergColumn| {
+                c.mapped_names.is_empty()
+                    && schema
+                        .get(&c.physical_id)
+                        .is_some_and(|s| !s.mapped_names.is_empty())
+            };
+            if deletes
+                .equality_groups
+                .iter()
+                .any(|g| g.key_schema.values().any(unnamed))
+            {
+                let mut deletes = deletes.as_ref().clone();
+                deletes.equality_groups = deletes
+                    .equality_groups
+                    .iter()
+                    .map(|group| {
+                        let mut key_schema = group.key_schema.as_ref().clone();
+                        for column in key_schema.values_mut() {
+                            if unnamed(column) {
+                                column.mapped_names =
+                                    schema[&column.physical_id].mapped_names.clone();
+                            }
+                        }
+                        IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: group.files.clone(),
+                        }
+                    })
+                    .collect();
+                self.deletion_files = Some(DeletionFilesList::Iceberg(Arc::new(deletes)));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_row_index_or_slice(&self) -> bool {
         self.row_index.is_some() || self.pre_slice.is_some()
     }
@@ -784,6 +852,7 @@ impl UnifiedScanArgs {
             expand_paths,
             hidden_file_prefix,
             projection,
+            field_selection,
             column_mapping,
             default_values: _,
             row_index: _,
@@ -811,6 +880,7 @@ impl UnifiedScanArgs {
             (
                 hidden_file_prefix,
                 projection,
+                field_selection,
                 column_mapping,
                 cast_columns_policy,
             ),
@@ -859,6 +929,7 @@ impl Default for UnifiedScanArgs {
             expand_paths: true,
             hidden_file_prefix: None,
             projection: None,
+            field_selection: None,
             column_mapping: None,
             default_values: None,
             row_index: None,

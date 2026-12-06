@@ -157,6 +157,8 @@ pub enum IRFunctionExpr {
     SearchSorted {
         side: SearchSortedSide,
         descending: bool,
+        /// Whether the search value is a scalar.
+        returns_scalar: bool,
     },
     #[cfg(feature = "range")]
     Range(IRRangeFunction),
@@ -290,6 +292,10 @@ pub enum IRFunctionExpr {
         normalize: bool,
     },
     #[cfg(feature = "log")]
+    XLogY {
+        base: f64,
+    },
+    #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
     Log1p,
@@ -311,6 +317,7 @@ pub enum IRFunctionExpr {
         scale: usize,
     },
     TruncArith(TruncArithOp),
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -371,7 +378,7 @@ pub enum IRFunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -508,9 +515,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "index_of")]
             IndexOf => {},
             #[cfg(feature = "search_sorted")]
-            SearchSorted { side, descending } => {
+            SearchSorted {
+                side,
+                descending,
+                returns_scalar,
+            } => {
                 side.hash(state);
                 descending.hash(state);
+                returns_scalar.hash(state);
             },
             #[cfg(feature = "random")]
             Random { method, .. } => method.hash(state),
@@ -696,6 +708,8 @@ impl Hash for IRFunctionExpr {
                 normalize.hash(state);
             },
             #[cfg(feature = "log")]
+            XLogY { base } => base.to_bits().hash(state),
+            #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
             Log1p => {},
@@ -717,6 +731,7 @@ impl Hash for IRFunctionExpr {
                 scale.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -1002,6 +1017,8 @@ impl IRFunctionExpr {
             #[cfg(feature = "log")]
             Entropy { .. } => "entropy",
             #[cfg(feature = "log")]
+            XLogY { .. } => "x_log_y",
+            #[cfg(feature = "log")]
             Log => "log",
             #[cfg(feature = "log")]
             Log1p => "log1p",
@@ -1023,6 +1040,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]
@@ -1277,16 +1295,24 @@ impl IRFunctionExpr {
                 FunctionOptions::aggregation().with_casting_rules(CastingRules::FirstArgLossless)
             },
             #[cfg(feature = "search_sorted")]
-            F::SearchSorted { .. } => FunctionOptions::groupwise().with_supertyping(
-                (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
-            ),
+            F::SearchSorted { returns_scalar, .. } => {
+                let options = if *returns_scalar {
+                    FunctionOptions::aggregation()
+                } else {
+                    FunctionOptions::groupwise()
+                };
+                options.with_supertyping(
+                    (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
+                )
+            },
             #[cfg(feature = "trigonometry")]
             F::Trigonometry(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "trigonometry")]
             F::Atan2 => FunctionOptions::elementwise(),
             #[cfg(feature = "sign")]
             F::Sign => FunctionOptions::elementwise(),
-            F::FillNull => FunctionOptions::elementwise().with_supertyping(Default::default()),
+            F::FillNull => FunctionOptions::elementwise()
+                .with_casting_rules(CastingRules::FirstArgLosslessOrSupertypeWithWarning),
             F::FillNullWithStrategy(strategy) if strategy.is_elementwise() => {
                 FunctionOptions::elementwise()
             },
@@ -1405,6 +1431,8 @@ impl IRFunctionExpr {
             #[cfg(feature = "log")]
             F::Log | F::Log1p | F::Exp | F::Erf | F::Erfc => FunctionOptions::elementwise(),
             #[cfg(feature = "log")]
+            F::XLogY { .. } => FunctionOptions::elementwise().with_supertyping(Default::default()),
+            #[cfg(feature = "log")]
             F::Entropy { .. } => {
                 FunctionOptions::aggregation().flag(FunctionFlags::NON_ORDER_OBSERVING)
             },
@@ -1424,6 +1452,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),
             F::ConcatExpr { .. } => FunctionOptions::groupwise()
@@ -1540,6 +1569,52 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-struct")]
             F::RowDecode { .. } => FunctionOptions::elementwise(),
             F::DynamicPred { .. } | F::DynamicSkipBatch { .. } => FunctionOptions::elementwise(),
+        }
+    }
+
+    /// The inputs that must be scalar, with the names of their arguments.
+    pub fn scalar_inputs(&self) -> &'static [(usize, &'static str)] {
+        use IRFunctionExpr as F;
+        match self {
+            #[cfg(all(feature = "dtype-array", feature = "array_count"))]
+            F::ArrayExpr(IRArrayFunction::CountMatches) => &[(1, "element")],
+            #[cfg(feature = "list_count")]
+            F::ListExpr(IRListFunction::CountMatches) => &[(1, "element")],
+            #[cfg(all(feature = "strings", feature = "find_many"))]
+            F::StringExpr(IRStringFunction::ContainsAny { .. }) => &[(1, "patterns")],
+            #[cfg(all(feature = "strings", feature = "find_many"))]
+            F::StringExpr(IRStringFunction::ReplaceMany { .. }) => {
+                &[(1, "patterns"), (2, "replace_with")]
+            },
+            #[cfg(feature = "index_of")]
+            F::IndexOf => &[(1, "element")],
+            #[cfg(feature = "range")]
+            F::Range(function) => function.scalar_inputs(),
+            F::Shift => &[(1, "n")],
+            F::ShiftAndFill => &[(1, "n"), (2, "fill_value")],
+            #[cfg(feature = "diff")]
+            F::Diff(_) => &[(1, "n")],
+            #[cfg(feature = "pct_change")]
+            F::PctChange => &[(1, "n")],
+            F::Quantile { .. } => &[(1, "quantile")],
+            #[cfg(feature = "approx_quantile")]
+            F::ApproxQuantileEstimate { .. } => &[(1, "quantile")],
+            // Flat `old` and `new` are imploded by type coercion, as the kernel takes one list.
+            #[cfg(feature = "replace")]
+            F::Replace | F::ReplaceStrict { .. } => &[(1, "old"), (2, "new")],
+            #[cfg(feature = "top_k")]
+            F::TopK { .. } | F::TopKBy { .. } => &[(1, "k")],
+            #[cfg(feature = "random")]
+            F::Random {
+                method: IRRandomMethod::Sample { is_fraction, .. },
+                ..
+            } => match is_fraction {
+                true => &[(1, "fraction")],
+                false => &[(1, "n")],
+            },
+            F::Repeat => &[(0, "value"), (1, "n")],
+            F::ExtendConstant => &[(1, "value"), (2, "n")],
+            _ => &[],
         }
     }
 }

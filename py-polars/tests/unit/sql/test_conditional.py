@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLSyntaxError
+from polars.exceptions import ComputeError, SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 @pytest.fixture
@@ -35,6 +39,21 @@ def test_case_when() -> None:
             "v2": [101, 202, 303, 404],
             "v3": ["odd", "even", "odd", "even"],
         }
+
+
+def test_case_when_nested_deeply() -> None:
+    # https://github.com/pola-rs/polars/issues/31043
+    df = pl.DataFrame({"a": [1, -1]})
+
+    def nested_case(n: int) -> str:
+        return f"SELECT {'CASE WHEN a > 0 THEN ' * n}a{' ELSE 0 END' * n} FROM self"
+
+    assert df.sql(nested_case(100)).to_series().to_list() == [1, 0]
+    for n in (125, 300):
+        with pytest.raises(SQLInterfaceError, match="recursion limit exceeded"):
+            df.sql(nested_case(n))
+    with pytest.raises(SQLInterfaceError, match="recursion limit exceeded"):
+        df.sql(f"SELECT {'NOT ' * 200}(a > 0) FROM self")
 
 
 @pytest.mark.parametrize("else_clause", ["ELSE NULL ", ""])
@@ -180,6 +199,14 @@ def test_greatest_least() -> None:
         )
 
 
+@pytest.mark.parametrize("func", ["GREATEST", "LEAST", "COALESCE"])
+def test_variadic_no_arguments(func: str) -> None:
+    with pytest.raises(
+        SQLSyntaxError, match=f"{func} expects at least 1 argument \\(found 0\\)"
+    ):
+        pl.sql(f"SELECT {func}() AS x").collect()
+
+
 @pytest.mark.parametrize(
     "expr",
     [
@@ -208,3 +235,78 @@ def test_conditional_temporal_strings(expr: str) -> None:
         check_row_order=False,
         engines=["in-memory", "streaming"],
     )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_error_function(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2], "a": [1, 2, 3]})
+
+    def run(query: str) -> pl.DataFrame:
+        return lf.sql(query).collect(engine=engine)
+
+    # Only rows that reach ERROR raise.
+    for msg in ["'boom'", "'boom ' || a"]:
+        query = (
+            f"SELECT CASE WHEN a > {{n}} THEN ERROR({msg}) ELSE a END AS r FROM self"
+        )
+        assert run(query.format(n=5))["r"].to_list() == [1, 2, 3]
+        with pytest.raises(ComputeError, match=r"^boom"):
+            run(query.format(n=2))
+    with pytest.raises(ComputeError, match=r"(?m)^boom 3$"):
+        run("SELECT CASE WHEN a > 2 THEN ERROR('boom ' || a) END FROM self")
+
+    # The same ERROR in several places, in WHERE, and in an aggregate.
+    res = run(
+        """
+        SELECT
+          g,
+          SUM(CASE WHEN a > 5 THEN ERROR('x') ELSE a END) AS s,
+          MAX(CASE WHEN a < 0 THEN ERROR('x') WHEN a > 9 THEN ERROR('x') ELSE a END) AS m
+        FROM self
+        WHERE CASE WHEN a > 5 THEN ERROR('x') ELSE TRUE END
+        GROUP BY g
+        ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 3, 2), (2, 3, 3)]
+    guarded = lf.with_columns(msg=pl.lit("unused"), flag=pl.lit(False)).sql(
+        "SELECT g, SUM(CASE WHEN flag THEN ERROR(msg) ELSE 3 END) AS s FROM self GROUP BY g ORDER BY g"
+    )
+    assert guarded.collect(engine=engine).rows() == [(1, 6), (2, 3)]
+    res = run(
+        """
+        SELECT g, CASE WHEN SUM(a) > 0 THEN 1 ELSE ERROR('x') END AS c, FACTORIAL(COUNT(*)) AS f
+        FROM self GROUP BY g ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 1, 2), (2, 1, 1)]
+    res = run(
+        "SELECT CASE WHEN COUNT(*) > 0 THEN 42 ELSE ERROR('x') + MAX(a) END AS c FROM self"
+    )
+    assert res.rows() == [(42,)]
+    res = run(
+        "SELECT CASE WHEN a > 0 THEN a ELSE ERROR('x') END AS c FROM self WHERE FALSE"
+    )
+    assert res.schema == {"c": pl.Int64}
+    assert res.height == 0
+    res = run(
+        "SELECT CASE WHEN a > 0 THEN a + ERROR('x') ELSE 0 END AS c FROM self WHERE FALSE"
+    )
+    assert res.height == 0
+    res = run(
+        """
+        SELECT
+          CASE WHEN a > 5 THEN ERROR('x' || a) ELSE a END AS r1,
+          CASE WHEN a > 6 THEN ERROR('x' || a) ELSE a END + 1 AS r2
+        FROM self
+        """
+    )
+    assert res.rows() == [(1, 2), (2, 3), (3, 4)]
+
+    # A NULL message gives NULL, and ERROR takes the type of the other branches.
+    res = run(
+        "SELECT ERROR(NULL) AS e, CASE WHEN a > 5 THEN ERROR('x') ELSE a END AS r FROM self"
+    )
+    assert res.schema == {"e": pl.Null, "r": pl.Int64}
+    with pytest.raises(ComputeError, match=r"(?m)^unconditional$"):
+        run("SELECT a, ERROR('unconditional') FROM self")

@@ -818,7 +818,7 @@ fn expand_expression_rec_inner(
                 }
                 out.push(Expr::AnonymousFunction {
                     input: expanded_input,
-                    function: LazySerde::Deserialized(function.deep_clone()),
+                    function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
                 });
@@ -831,7 +831,7 @@ fn expand_expression_rec_inner(
                     opt_flags,
                     |e| Expr::AnonymousFunction {
                         input: e.to_vec(),
-                        function: LazySerde::Deserialized(function.clone().deep_clone()),
+                        function: LazySerde::Deserialized(function.clone()),
                         options: *options,
                         fmt_str: fmt_str.clone(),
                     },
@@ -844,17 +844,6 @@ fn expand_expression_rec_inner(
             evaluation,
             variant,
         } => {
-            // Perform this before schema resolution so that we can better error messages.
-            for e in evaluation.as_ref().into_iter() {
-                if let Expr::Column(name) = e {
-                    polars_ensure!(
-                        name.is_empty(),
-                        ComputeError:
-                        "named columns are not allowed in `eval` functions; consider using `element`"
-                    );
-                }
-            }
-
             let mut tmp = Vec::with_capacity(1);
             expand_expression_rec(expr, ignored_selector_columns, schema, &mut tmp, opt_flags)?;
 

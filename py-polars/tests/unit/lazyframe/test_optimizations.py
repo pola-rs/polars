@@ -16,6 +16,7 @@ from polars.lazyframe.opt_flags import QueryOptFlags
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from polars._typing import EngineType
@@ -679,7 +680,10 @@ def test_slice_pushdown_expr_25473() -> None:
         pl.lit(pl.Series([0, 1, 2, 3, 4])).is_in(pl.Series([[3], [1]])).slice(-2, 1)
     )
 
-    with pytest.raises(pl.exceptions.ShapeError, match=r"lengths.*5 != 2"):
+    with pytest.raises(
+        pl.exceptions.ShapeError,
+        match=r"(lengths.*5 != 2)|(zip node received non-equal length inputs)",
+    ):
         q.collect()
 
 
@@ -1081,10 +1085,10 @@ def test_slice_pushdown_expr_create_ir_slice_offset_correction_26592() -> None:
         ),
     )
 
-    # NULL length -> IdxSize::MAX
+    # NULL length -> runs to the end
     q = lf.select(a_off2=pl.col("a").slice(2))
     plan = q.explain()
-    assert "SLICE: Positive { offset: 2, len: " in plan
+    assert "SLICE: PositiveUnbounded { offset: 2 }" in plan
     assert_frame_equal(
         q.collect(),
         pl.DataFrame(
@@ -1156,6 +1160,34 @@ def test_slice_pushdown_expr_leaf_ae_without_col_input_27820() -> None:
 @pytest.mark.parametrize(
     ("expr", "expected"),
     [
+        (pl.col("a").slice(1, 2).head(2), [2, 3]),
+        (pl.col("a").slice(1, 2).head(5), [2, 3]),
+        (pl.col("a").slice(1, 3).head(2), [2, 3]),
+        (pl.col("a").slice(1, 2).slice(1, 1), [3]),
+        (pl.col("a").slice(1).tail(2), [4, 5]),
+        (pl.col("a").abs().slice(1).tail(2), [4, 5]),
+        (pl.col("a").abs().slice(1, 3).slice(-2, 1), [3]),
+        (pl.col("a").slice(-3).head(2), [3, 4]),
+        ((pl.col("a").slice(1) + pl.col("b").slice(1)).tail(2), [44, 55]),
+    ],
+)
+def test_slice_pushdown_expr_nested_slices_30673(
+    expr: pl.Expr, expected: list[int]
+) -> None:
+    q = pl.LazyFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]}).select(expr)
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": expected}))
+
+
+def test_slice_pushdown_expr_nested_slice_multiple_columns_30673() -> None:
+    q = pl.LazyFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]}).select(
+        pl.col("a").slice(1, 2).head(2), pl.col("b").slice(1, 2)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": [2, 3], "b": [20, 30]}))
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
         (pl.col("a").first().over(pl.lit(1)), [1, 1, 1]),
         (pl.col("a").last().over(pl.lit(1)), [3, 3, 3]),
         ((pl.col("a") + 1).last().over(pl.lit(1)), [4, 4, 4]),
@@ -1169,6 +1201,118 @@ def test_slice_pushdown_expr_window_keeps_frame_height(
 ) -> None:
     q = pl.LazyFrame({"a": [1, 2, 3]}).select(expr.alias("out"))
     assert q.collect(engine=engine).to_series().to_list() == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (pl.col("l").list.eval(pl.element() + 1).first(), [[2, 3, 4]]),
+        (pl.col("l").list.eval(pl.element() + 1).last(), [[5, 6]]),
+        (pl.col("l").list.agg(pl.element() + 1).first(), [[2, 3, 4]]),
+        (pl.col("l").list.reverse().head(1), [[3, 2, 1]]),
+        (pl.col("l").list.reverse().slice(1, 1), [[5, 4]]),
+    ],
+)
+def test_slice_pushdown_expr_list_eval_30666(
+    expr: pl.Expr, expected: list[list[int]]
+) -> None:
+    lf = pl.LazyFrame({"l": [[1, 2, 3], [4, 5]]})
+    assert_frame_equal(
+        lf.select(expr).collect(),
+        pl.DataFrame({"l": expected}, schema={"l": pl.List(pl.Int64)}),
+    )
+
+
+def test_slice_pushdown_expr_list_eval_group_by_30666() -> None:
+    lf = pl.LazyFrame({"g": [1, 1], "l": [[1, 2, 3], [4, 5]]})
+    q = lf.group_by("g").agg(pl.col("l").list.eval(pl.element() + 1).first())
+    assert_frame_equal(q.collect(), pl.DataFrame({"g": [1], "l": [[2, 3, 4]]}))
+
+
+def test_slice_pushdown_expr_arr_eval_30666() -> None:
+    lf = pl.LazyFrame({"a": [[1, 2], [3, 4]]}, schema={"a": pl.Array(pl.Int64, 2)})
+    assert_frame_equal(
+        lf.select(pl.col("a").arr.eval(pl.element() * 2).first()).collect(),
+        pl.DataFrame({"a": [[2, 4]]}, schema={"a": pl.Array(pl.Int64, 2)}),
+    )
+
+
+def test_slice_pushdown_expr_struct_with_fields_outer_column_30666() -> None:
+    lf = pl.LazyFrame({"s": [{"a": 1}, {"a": 2}, {"a": 3}], "x": [10, 20, 30]})
+    q = lf.select(
+        pl.col("s")
+        .struct.with_fields(pl.col("x"), y=pl.field("a") * pl.col("x"))
+        .slice(1, 1)
+    )
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame(
+            {"s": [{"a": 2, "x": 20, "y": 40}]},
+            schema={"s": pl.Struct({"a": pl.Int64, "x": pl.Int64, "y": pl.Int64})},
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("agg", "t", "dtype"),
+    [
+        (pl.field("a").sum(), 6, pl.Int64),
+        (pl.field("a").mean(), 2.0, pl.Float64),
+        (pl.field("a").len(), 3, pl.get_index_type()),
+        (pl.field("a").max(), 3, pl.Int64),
+    ],
+)
+@pytest.mark.parametrize(
+    ("take_rows", "a"),
+    [
+        (lambda e: e.first(), [1]),
+        (lambda e: e.last(), [3]),
+        (lambda e: e.head(2), [1, 2]),
+        (lambda e: e.slice(1, 1), [2]),
+    ],
+)
+def test_slice_pushdown_expr_struct_with_fields_agg(
+    agg: pl.Expr,
+    t: float,
+    dtype: pl.DataType,
+    take_rows: Callable[[pl.Expr], pl.Expr],
+    a: list[int],
+) -> None:
+    lf = pl.LazyFrame({"s": [{"a": 1}, {"a": 2}, {"a": 3}]})
+    q = lf.select(take_rows(pl.col("s").struct.with_fields(t=agg)))
+    expected = pl.DataFrame(
+        {"s": [{"a": x, "t": t} for x in a]},
+        schema={"s": pl.Struct({"a": pl.Int64, "t": dtype})},
+    )
+    assert_frame_equal(q.collect(), expected)
+
+
+@pytest.mark.parametrize(
+    ("other", "is_in"),
+    [
+        ([2, 3], [False, True, True, False]),
+        (pl.lit(pl.Series([[2, 3]])), [False, True, True, False]),
+        (pl.lit(pl.Series([[1], [1], [3], [3]])), [True, False, True, False]),
+        (pl.col("b"), [False, True, False, True]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("take_rows", "rows"),
+    [
+        (lambda e: e.first(), slice(0, 1)),
+        (lambda e: e.head(2), slice(0, 2)),
+        (lambda e: e.slice(1, 2), slice(1, 3)),
+    ],
+)
+def test_slice_pushdown_expr_is_in(
+    other: Any,
+    is_in: list[bool],
+    take_rows: Callable[[pl.Expr], pl.Expr],
+    rows: slice,
+) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3, 4], "b": [[0], [2], [0], [4]]})
+    q = lf.select(take_rows(pl.col("a").is_in(other)))
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": is_in[rows]}))
 
 
 def test_slice_pushdown_joins_27199() -> None:
@@ -1790,6 +1934,7 @@ def _assert_year_filters_match(lf: pl.LazyFrame, year: int) -> None:
             )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "dtype",
     [pl.Date, pl.Datetime("ns"), pl.Datetime("us"), pl.Datetime("ms")],
@@ -1868,3 +2013,34 @@ def test_simplify_year_comparison_prunes_row_groups(
     out = pl.scan_parquet(path).filter(pl.col("d").dt.year() == 2021).collect()
     assert out.height == 365
     assert "reading 4 / 11 row groups" in capfd.readouterr().err
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("scan", "write"),
+    [
+        (pl.scan_parquet, pl.DataFrame.write_parquet),
+        (pl.scan_ipc, pl.DataFrame.write_ipc),
+        (pl.scan_csv, pl.DataFrame.write_csv),
+        (pl.scan_ndjson, pl.DataFrame.write_ndjson),
+    ],
+)
+def test_streaming_engine_fused_scan_drop(
+    tmp_path: Path, scan: Any, write: Any
+) -> None:
+    path = tmp_path / "data"
+    write(pl.DataFrame({"x": [0, 1, 2], "y": [0, 1, 1], "z": ["a", "b", "c"]}), path)
+
+    q = scan(path).filter(pl.col("y") == 1).select("x", "z")
+
+    phys_plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+
+    assert "project after filter: 2 / 3: x, z" in phys_plan
+    assert_frame_equal(
+        q.collect(engine="streaming"), pl.DataFrame({"x": [1, 2], "z": ["b", "c"]})
+    )
+
+    # Not fused when nothing is dropped.
+    q = scan(path).filter(pl.col("y") == 1).select("x", "y", "z")
+    phys_plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "project after filter" not in phys_plan

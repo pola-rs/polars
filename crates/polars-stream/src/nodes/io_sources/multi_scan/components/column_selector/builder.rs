@@ -1,5 +1,5 @@
 use polars_core::chunked_array::cast::CastOptions;
-use polars_core::prelude::{Column, DataType, InitHashMaps, IntoColumn as _, PlHashMap};
+use polars_core::prelude::{Column, DataType, InitHashMaps, IntoColumn as _, PlHashMap, PlHashSet};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergColumn, IcebergColumnType, LIST_ELEMENT_DEFAULT_ID};
@@ -74,6 +74,8 @@ impl ColumnSelectorBuilder {
                 Ok(ColumnTransform::Cast {
                     dtype: target_dtype.clone(),
                     options: CastOptions::NonStrict,
+                    // Input is full-null.
+                    preserves_null_count: true,
                 }
                 .into_selector(input_selector))
             } else {
@@ -196,6 +198,8 @@ impl ColumnSelectorBuilder {
                 return Ok(ColumnTransform::Cast {
                     dtype: target_dtype.clone(),
                     options: CastOptions::NonStrict,
+                    // Conservative.
+                    preserves_null_count: false,
                 }
                 .into_selector(input_selector));
             }
@@ -258,6 +262,8 @@ impl ColumnSelectorBuilder {
                 return Ok(ColumnTransform::Cast {
                     dtype: target_dtype.clone(),
                     options: CastOptions::NonStrict,
+                    // Conservative.
+                    preserves_null_count: false,
                 }
                 .into_selector(input_selector));
             }
@@ -287,6 +293,8 @@ impl ColumnSelectorBuilder {
                 selector = ColumnTransform::Cast {
                     dtype: target_dtype.clone(),
                     options: CastOptions::NonStrict,
+                    // Conservative.
+                    preserves_null_count: false,
                 }
                 .into_selector(selector);
             }
@@ -318,13 +326,15 @@ impl ColumnSelectorBuilder {
         let target_dtype = materialize_unknown(target_dtype);
 
         // Attaches a cast to the target dtype.
-        let attach_cast = |options: CastOptions| -> PolarsResult<ColumnSelector> {
-            Ok(ColumnTransform::Cast {
-                dtype: target_dtype.clone().into_owned(),
-                options,
-            }
-            .into_selector(input_selector))
-        };
+        let attach_cast =
+            |options: CastOptions, preserves_null_count: bool| -> PolarsResult<ColumnSelector> {
+                Ok(ColumnTransform::Cast {
+                    dtype: target_dtype.clone().into_owned(),
+                    options,
+                    preserves_null_count,
+                }
+                .into_selector(input_selector))
+            };
 
         let incoming_dtype = incoming_dtype.as_ref();
         let target_dtype = target_dtype.as_ref();
@@ -334,7 +344,7 @@ impl ColumnSelectorBuilder {
                 match get_numeric_upcast_supertype_lossless(incoming_dtype, target_dtype) {
                     Some(ref v) if v == target_dtype => {
                         // Use overflowing on lossless cast to elide validation.
-                        attach_cast(CastOptions::Overflowing)
+                        attach_cast(CastOptions::Overflowing, true)
                     },
                     _ => mismatch_err("incoming dtype cannot safely cast to target dtype"),
                 }
@@ -354,7 +364,7 @@ impl ColumnSelectorBuilder {
                 mismatch_err("incoming dtype cannot safely cast to target dtype")
             } else if self.cast_columns_policy.integer_upcast {
                 // Lossless, so use overflowing to elide validation.
-                attach_cast(CastOptions::Overflowing)
+                attach_cast(CastOptions::Overflowing, true)
             } else {
                 mismatch_err("hint: pass cast_options=pl.ScanCastOptions(integer_cast='upcast')")
             };
@@ -385,12 +395,13 @@ impl ColumnSelectorBuilder {
                 _ => unreachable!(),
             };
 
-            return attach_cast(CastOptions::NonStrict);
+            // Saturates to +/-inf, never null.
+            return attach_cast(CastOptions::NonStrict, true);
         }
 
         if target_dtype.is_float() && incoming_dtype.is_integer() {
             return if self.cast_columns_policy.integer_to_float_cast {
-                attach_cast(CastOptions::Overflowing)
+                attach_cast(CastOptions::Overflowing, true)
             } else {
                 mismatch_err(
                     "hint: pass cast_options=pl.ScanCastOptions(integer_cast='allow-float')",
@@ -464,12 +475,12 @@ impl ColumnSelectorBuilder {
             };
 
             // Dtype differs and we are allowed to coerce
-            return attach_cast(cast_options);
+            return attach_cast(cast_options, true);
         }
 
         if target_dtype.is_string() && incoming_dtype.is_categorical() {
             return if self.cast_columns_policy.categorical_to_string {
-                attach_cast(CastOptions::NonStrict)
+                attach_cast(CastOptions::NonStrict, true)
             } else {
                 mismatch_err(
                     "hint: pass cast_options=pl.ScanCastOptions(categorical_to_string='allow')",
@@ -688,6 +699,8 @@ impl ColumnSelectorBuilder {
                             selector = ColumnTransform::Cast {
                                 dtype: target_column.type_.to_polars_dtype(),
                                 options: CastOptions::NonStrict,
+                                // Conservative.
+                                preserves_null_count: false,
                             }
                             .into_selector(selector);
                         }
@@ -734,6 +747,51 @@ impl ColumnSelectorBuilder {
     }
 }
 
+/// Whether `column` is, or has a nested struct field that is, a primitive with an
+/// identity-partition value. Of a pruned struct, this asks the provider for what its fields were
+/// before pruning.
+fn has_partition_value(provider: IcebergDefaultValueProviderRef, column: &IcebergColumn) -> bool {
+    match &column.type_ {
+        IcebergColumnType::Primitive { .. } => {
+            provider.has_identity_partition_value(column.physical_id)
+        },
+        IcebergColumnType::Struct(fields) => provider
+            .struct_has_partition_value(column.physical_id)
+            .unwrap_or_else(|| {
+                fields
+                    .values()
+                    .any(|field| has_partition_value(provider, field))
+            }),
+        _ => false,
+    }
+}
+
+/// Adds to `out` the physical IDs of the structs in `column` (not pruned) that have a field with
+/// an identity-partition value, for [`IcebergDefaultValueProviderRef::with_partitioned_structs`].
+pub fn collect_partitioned_structs(
+    provider: IcebergDefaultValueProviderRef,
+    column: &IcebergColumn,
+    out: &mut PlHashSet<u32>,
+) -> bool {
+    match &column.type_ {
+        IcebergColumnType::Primitive { .. } => {
+            provider.has_identity_partition_value(column.physical_id)
+        },
+        IcebergColumnType::Struct(fields) => {
+            let mut any = false;
+            for field in fields.values() {
+                any |= collect_partitioned_structs(provider, field, out);
+            }
+            if any {
+                out.insert(column.physical_id);
+            }
+            any
+        },
+        // Structs inside lists and maps are not filled from defaults.
+        _ => false,
+    }
+}
+
 pub fn build_iceberg_default_value(
     iceberg_default_value_provider: IcebergDefaultValueProviderRef,
     target_column: &IcebergColumn,
@@ -766,21 +824,6 @@ pub fn build_iceberg_default_value_impl(
             // A missing struct is null unless it has a default itself (`{}`, the only non-null
             // struct default), or a nested field has an identity-partition value: only then do
             // its fields take their own defaults.
-            fn has_partition_value(
-                provider: IcebergDefaultValueProviderRef,
-                column: &IcebergColumn,
-            ) -> bool {
-                match &column.type_ {
-                    IcebergColumnType::Primitive { .. } => {
-                        provider.has_identity_partition_value(column.physical_id)
-                    },
-                    IcebergColumnType::Struct(fields) => fields
-                        .values()
-                        .any(|field| has_partition_value(provider, field)),
-                    _ => false,
-                }
-            }
-
             if iceberg_default_value_provider
                 .get_default_value(target_column.physical_id)?
                 .is_none()
@@ -789,15 +832,13 @@ pub fn build_iceberg_default_value_impl(
                 return Ok(None);
             }
 
-            let mut is_input_passthrough = true;
-
+            // The struct is valid, also when none of its fields (left after pruning) has a
+            // default.
             let mut field_columns = Vec::with_capacity(fields.len());
 
             for field in fields.values() {
                 let opt_default =
                     build_iceberg_default_value_impl(iceberg_default_value_provider, field)?;
-
-                is_input_passthrough &= opt_default.is_none();
 
                 field_columns.push(if let Some(default) = opt_default {
                     assert_eq!(default.len(), 1);
@@ -807,15 +848,11 @@ pub fn build_iceberg_default_value_impl(
                 });
             }
 
-            if is_input_passthrough {
-                Ok(None)
-            } else {
-                Ok(Some(
-                    StructChunked::from_columns(target_column.name.clone(), 1, &field_columns)?
-                        .into_series()
-                        .into_column(),
-                ))
-            }
+            Ok(Some(
+                StructChunked::from_columns(target_column.name.clone(), 1, &field_columns)?
+                    .into_series()
+                    .into_column(),
+            ))
         },
 
         ICT::Primitive { dtype } => Ok(iceberg_default_value_provider

@@ -53,6 +53,263 @@ def test_include_file_paths(tmp_path: Path, scan: Any, write: Any) -> None:
     )
 
 
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+def test_include_file_paths_predicate_pushdown_22413(
+    tmp_path: Path, scan: Any, write: Any
+) -> None:
+    a_path = tmp_path / "a"
+    b_path = tmp_path / "b"
+
+    write(pl.DataFrame({"a": [5, 10]}), a_path)
+    write(pl.DataFrame({"a": [1996]}), b_path)
+
+    lf = scan([a_path, b_path], include_file_paths="f")
+    expected = pl.DataFrame(
+        {
+            "a": [5, 10, 1996],
+            "f": [str(a_path), str(a_path), str(b_path)],
+        }
+    ).with_columns(normalize_path_separator_pl(pl.col("f")))
+
+    a_path_lit = normalize_path_separator_pl(pl.lit(str(a_path)))
+    for predicate in [
+        pl.col("f") == a_path_lit,
+        pl.col("f") != a_path_lit,
+        pl.col("f").str.ends_with("b"),
+        (pl.col("f") == a_path_lit) & (pl.col("a") > 5),
+    ]:
+        q = lf.filter(predicate)
+        plan = q.explain()
+        assert "FILTER" not in plan
+        assert "SELECTION" in plan
+        assert plan.index("SELECTION") > plan.index("SCAN")
+
+        assert_frame_equal(q.collect(), expected.filter(predicate))
+
+
+@pytest.mark.write_disk
+@pytest.mark.may_fail_cloud  # reason: inspects logs
+def test_include_file_paths_predicate_skips_row_groups_22413(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    a_path = tmp_path / "a"
+    b_path = tmp_path / "b"
+
+    pl.DataFrame({"a": range(10)}).write_parquet(a_path, row_group_size=5)
+    pl.DataFrame({"a": range(10, 20)}).write_parquet(b_path, row_group_size=5)
+
+    # The path predicate is mixed with a data column, so no file is skipped and the
+    # reader has to prune row groups.
+    q = pl.scan_parquet([a_path, b_path], include_file_paths="f").filter(
+        (pl.col("f") == normalize_path_separator_pl(pl.lit(str(a_path))))
+        | (pl.col("a") >= 15)
+    )
+    # The reader prunes row groups only with its capabilities.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "0")
+    out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+
+    assert out["a"].to_list() == [*range(10), *range(15, 20)]
+    # The path column is not stored in the files, so the reader uses the path as its
+    # min / max statistics.
+    assert "Predicate pushdown: reading 2 / 2 row groups" in capture
+    assert "Predicate pushdown: reading 1 / 2 row groups" in capture
+
+
+def _write_three_files(tmp_path: Path, write: Any) -> tuple[list[Path], pl.DataFrame]:
+    paths = [tmp_path / "a", tmp_path / "b", tmp_path / "c"]
+    dfs = [
+        pl.DataFrame({"a": [5, 10]}),
+        pl.DataFrame({"a": [1996]}),
+        pl.DataFrame({"a": [7, 8, 9]}),
+    ]
+    for path, df in zip(paths, dfs, strict=True):
+        write(df, path)
+    expected = pl.concat(
+        [df.with_columns(f=pl.lit(str(p))) for p, df in zip(paths, dfs, strict=True)]
+    ).with_columns(normalize_path_separator_pl(pl.col("f")))
+    return paths, expected
+
+
+@pytest.mark.write_disk
+@pytest.mark.may_fail_cloud  # reason: inspects logs
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+def test_include_file_paths_predicate_skips_files(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    scan: Any,
+    write: Any,
+) -> None:
+    (a, b, c), expected = _write_three_files(tmp_path, write)
+    lf = scan([a, b, c], include_file_paths="f")
+
+    def lit(p: Path) -> pl.Expr:
+        expr: pl.Expr = normalize_path_separator_pl(pl.lit(str(p)))
+        return expr
+
+    cases = [
+        # (predicate, number of skipped files)
+        (pl.col("f") == lit(a), 2),
+        (pl.col("f") != lit(a), 1),
+        (pl.col("f").str.ends_with("b"), 2),
+        (
+            pl.col("f").is_in(normalize_path_separator_pl(pl.Series([str(a), str(c)]))),
+            1,
+        ),
+        ((pl.col("f") == lit(a)) & (pl.col("a") > 5), 2),
+        ((pl.col("f") != lit(b)) & (pl.col("a") < 9), 1),
+        # Mixed in an OR: nothing can be decided per file.
+        ((pl.col("f") == lit(a)) | (pl.col("a") > 100), 0),
+    ]
+
+    for predicate, n_skipped in cases:
+        out, capture = _collect_verbose(lf.filter(predicate), plmonkeypatch, capfd)
+        assert_frame_equal(out, expected.filter(predicate))
+        if n_skipped > 0:
+            assert f"allows skipping {n_skipped} / 3 files" in capture
+        else:
+            assert "allows skipping" not in capture
+
+
+@pytest.mark.write_disk
+@pytest.mark.may_fail_cloud  # reason: inspects logs
+def test_include_file_paths_predicate_does_not_open_skipped_files(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    a_path = tmp_path / "a"
+    b_path = tmp_path / "b"
+    pl.DataFrame({"a": [1, 2]}).write_parquet(a_path)
+    # Not a valid file: opening it would fail.
+    b_path.write_bytes(b"not a parquet file")
+
+    q = pl.scan_parquet(
+        [a_path, b_path], include_file_paths="f", schema={"a": pl.Int64}
+    ).filter(pl.col("f") == normalize_path_separator_pl(pl.lit(str(a_path))))
+    out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+    assert out["a"].to_list() == [1, 2]
+    assert "allows skipping 1 / 2 files" in capture
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+@pytest.mark.parametrize("row_index", [False, True])
+def test_include_file_paths_literal_predicate(
+    tmp_path: Path, scan: Any, write: Any, row_index: bool
+) -> None:
+    (a, b, _), expected = _write_three_files(tmp_path, write)
+    kwargs: dict[str, Any] = {"row_index_name": "i"} if row_index else {}
+    lf = scan([a, b], include_file_paths="f", **kwargs)
+    expected = expected.head(3)
+    if row_index:
+        expected = expected.with_row_index("i")
+
+    for predicate in [
+        pl.lit(False),
+        pl.lit(None, dtype=pl.Boolean),
+        pl.lit(False) & (pl.col("a") > 0),
+        pl.lit(True),
+        pl.lit(True) & (pl.col("a") > 5),
+    ]:
+        assert_frame_equal(lf.filter(predicate).collect(), expected.filter(predicate))
+
+
+def test_include_file_paths_literal_predicate_buffers() -> None:
+    bufs: list[IO[bytes]] = [io.BytesIO(), io.BytesIO()]
+    pl.DataFrame({"a": [1, 2]}).write_parquet(bufs[0])
+    pl.DataFrame({"a": [3]}).write_parquet(bufs[1])
+    for buf in bufs:
+        buf.seek(0)
+    lf = pl.scan_parquet(bufs, include_file_paths="f")
+    for predicate, n in [
+        (pl.lit(False), 0),
+        (pl.lit(None, dtype=pl.Boolean), 0),
+        (pl.lit(False) & (pl.col("a") > 0), 0),
+        (pl.lit(True), 3),
+        (pl.col("f") == "in-mem", 3),
+        (pl.col("f") == "other", 0),
+    ]:
+        assert lf.filter(predicate).collect().height == n
+
+
+@pytest.mark.write_disk
+@pytest.mark.may_fail_cloud  # reason: inspects logs
+@pytest.mark.parametrize(
+    ("scan", "write"),
+    [
+        (pl.scan_ipc, pl.DataFrame.write_ipc),
+        (pl.scan_parquet, pl.DataFrame.write_parquet),
+    ],
+)
+def test_include_file_paths_predicate_with_hive(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    scan: Any,
+    write: Any,
+) -> None:
+    paths = []
+    frames = []
+    for i in range(4):
+        d = tmp_path / f"h={i % 2}"
+        d.mkdir(exist_ok=True)
+        path = d / f"f{i}"
+        df = pl.DataFrame({"a": [i, i + 10]})
+        write(df, path)
+        paths.append(path)
+        frames.append(
+            df.with_columns(h=pl.lit(i % 2, dtype=pl.Int64), f=pl.lit(str(path)))
+        )
+    expected = pl.concat(frames).with_columns(normalize_path_separator_pl(pl.col("f")))
+
+    lf = scan(paths, include_file_paths="f", hive_partitioning=True).select(
+        "a", "h", "f"
+    )
+    f_lit = normalize_path_separator_pl(pl.lit(str(paths[2])))
+    for predicate, n_skipped in [
+        ((pl.col("h") == 0) & (pl.col("f") != f_lit), 3),
+        ((pl.col("h") == 1) & (pl.col("f") == f_lit), 4),
+        ((pl.col("h") == 0) & (pl.col("f") != f_lit) & (pl.col("a") > 0), 3),
+        ((pl.col("h") == 1) | (pl.col("f") == f_lit), 1),
+        ((pl.col("h") == 1) | (pl.col("f") == f_lit) | (pl.col("a") > 100), 0),
+    ]:
+        out, capture = _collect_verbose(lf.filter(predicate), plmonkeypatch, capfd)
+        assert_frame_equal(out, expected.filter(predicate), check_row_order=False)
+        if n_skipped > 0:
+            assert f"allows skipping {n_skipped} / 4 files" in capture
+        else:
+            assert "allows skipping" not in capture
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+def test_include_file_paths_predicate_with_row_index_and_slice(
+    tmp_path: Path, scan: Any, write: Any
+) -> None:
+    (a, b, c), expected = _write_three_files(tmp_path, write)
+    a_lit = normalize_path_separator_pl(pl.lit(str(a)))
+    c_lit = normalize_path_separator_pl(pl.lit(str(c)))
+
+    lf = scan([a, b, c], include_file_paths="f", row_index_name="i")
+    expected_i = expected.with_row_index("i")
+    for predicate in [pl.col("f") == c_lit, pl.col("f") != a_lit]:
+        assert_frame_equal(lf.filter(predicate).collect(), expected_i.filter(predicate))
+        assert_frame_equal(
+            lf.filter(predicate).head(2).collect(),
+            expected_i.filter(predicate).head(2),
+        )
+
+    lf = scan([a, b, c], include_file_paths="f")
+    for predicate in [pl.col("f") == c_lit, pl.col("f") != a_lit]:
+        assert_frame_equal(
+            lf.head(4).filter(predicate).collect(), expected.head(4).filter(predicate)
+        )
+        assert_frame_equal(
+            lf.filter(predicate).head(2).collect(), expected.filter(predicate).head(2)
+        )
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("scan", "write", "ext", "supports_missing_columns", "supports_hive_partitioning"),
     [
@@ -497,16 +754,18 @@ def test_multiscan_slice_middle(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
-@given(offset=st.integers(-100, 100), length=st.integers(0, 101))
+@given(offset=st.integers(-100, 100), length=st.none() | st.integers(0, 101))
 def test_multiscan_slice_parametric(
     scan: Callable[..., pl.LazyFrame],
     write: Callable[[pl.DataFrame, io.BytesIO | Path], Any],
     offset: int,
-    length: int,
+    length: int | None,
 ) -> None:
+    ref_df = pl.Series("c1", [i % 7 for i in range(13 * 7)]).to_frame()
     ref = io.BytesIO()
-    write(pl.Series("c1", [i % 7 for i in range(13 * 7)]).to_frame(), ref)
+    write(ref_df, ref)
     ref.seek(0)
 
     fs = [io.BytesIO() for _ in range(13)]
@@ -515,7 +774,7 @@ def test_multiscan_slice_parametric(
         f.seek(0)
 
     assert_frame_equal(
-        scan(ref).slice(offset, length).collect(),
+        ref_df.slice(offset, length),
         scan(fs).slice(offset, length).collect(engine="streaming"),
     )
 
@@ -1440,14 +1699,14 @@ UNORDERED_FILES_SCAN_AND_WRITE = [
 ]
 
 
-def _multiscan_unordered_frames(
-    n_files: int = 20, n_rows: int = 1_000
-) -> list[pl.DataFrame]:
+def _multiscan_unordered_frames() -> list[pl.DataFrame]:
+    n_rows = 32
+    # More files than the four concurrent scans.
     return [
         pl.select(
             a=pl.int_range(i * n_rows, (i + 1) * n_rows), f=pl.lit(i, dtype=pl.Int64)
         )
-        for i in range(n_files)
+        for i in range(8)
     ]
 
 
@@ -1525,8 +1784,8 @@ def test_multiscan_unordered_files(
         df.with_row_index().filter(pl.col("a") % 3 == 0),
     )
     assert_frame_equal(
-        collect(lf.slice(1_234, 10_000).select(pl.col("a").sum(), pl.len())),
-        df.slice(1_234, 10_000).select(pl.col("a").sum(), pl.len()),
+        collect(lf.slice(40, 119).select(pl.col("a").sum(), pl.len())),
+        df.slice(40, 119).select(pl.col("a").sum(), pl.len()),
     )
     assert_frame_equal(
         collect(lf.group_by("f").agg(pl.len(), pl.col("a").min()).sort("f")),
@@ -1571,14 +1830,14 @@ def test_multiscan_unordered_files_post_apply(
     dfs = []
     for i, df in enumerate(_multiscan_unordered_frames()):
         path = tmp_path / f"{i:02}.{ext}"
-        write(df.drop("f") if insert_missing and i == 7 else df, path)
+        write(df.drop("f") if insert_missing and i == 5 else df, path)
         dfs.append(df.with_columns(path=pl.lit(str(path))))
     df = pl.concat(dfs).with_columns(normalize_path_separator_pl(pl.col("path")))
 
     kwargs: dict[str, Any] = {}
     if insert_missing:
         df = df.with_columns(
-            pl.when(pl.col("f") == 7).then(None).otherwise(pl.col("f")).alias("f")
+            pl.when(pl.col("f") == 5).then(None).otherwise(pl.col("f")).alias("f")
         )
         kwargs["missing_columns"] = "insert"
     lf = scan(tmp_path / f"*.{ext}", include_file_paths="path", **kwargs)
@@ -1613,7 +1872,7 @@ def test_multiscan_unordered_files_single_effective_source(
     capfd.readouterr()
     out = scan(sources[:1]).select(pl.col("a").sum()).collect(engine="streaming")
     assert "unordered_files: false (reason: single source)" in capfd.readouterr().err
-    assert out.item() == df.head(1_000)["a"].sum()
+    assert out.item() == df.filter(pl.col("f") == 0)["a"].sum()
 
     # The hive partition filter skips every file but one.
     hive = tmp_path / "hive"
@@ -1653,7 +1912,7 @@ def test_multiscan_unordered_files_error(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     sources, _ = _multiscan_unordered_sources(write, ext, tmp_path, plmonkeypatch)
-    write(pl.DataFrame({"a": ["x"], "f": [0]}), sources[10])
+    write(pl.DataFrame({"a": ["x"], "f": [0]}), sources[6])
     q = scan(sources).select(pl.col("a").sum())
 
     with plmonkeypatch.context() as cx:
@@ -1776,3 +2035,337 @@ def test_multiscan_max_concurrent_scan_bytes(
                 assert active == 1
             elif "releasing read bytes" in line:
                 active -= 1
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+@pytest.mark.parametrize("force_post_apply", [False, True])
+def test_multiscan_predicate_only_columns_not_emitted(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    force_post_apply: bool,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    if force_post_apply:
+        plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    dfs = [
+        pl.DataFrame(
+            {
+                "a": range(i * 10, i * 10 + 10),
+                "b": [x % 3 for x in range(10)],
+                "c": [f"s{x}" for x in range(10)],
+            }
+        )
+        for i in range(3)
+    ]
+    paths = [tmp_path / f"{i}" for i in range(3)]
+    for df, path in zip(dfs, paths, strict=True):
+        write(df, path)
+    df = pl.concat(dfs)
+
+    lf = scan(paths)
+    pred = pl.col("b") == 1
+
+    def check(q: pl.LazyFrame, expected: pl.DataFrame) -> None:
+        assert_frame_equal(q.collect(engine="streaming"), expected)
+
+    # CSV, IPC and NDJSON already apply these predicates after reading.
+    if not force_post_apply or scan is pl.scan_parquet:
+        check(lf.filter(pred).select("a", "c"), df.filter(pred).select("a", "c"))
+        # Reordered
+        check(lf.filter(pred).select("c", "a"), df.filter(pred).select("c", "a"))
+        check(lf.filter(pred).select("c"), df.filter(pred).select("c"))
+        # Predicate on several columns, some of them selected.
+        p2 = (pl.col("b") == 1) & (pl.col("a") > 5)
+        check(lf.filter(p2).select("c"), df.filter(p2).select("c"))
+        # Predicate that is not a conjunction of single-column predicates.
+        p4 = (pl.col("b") == 1) | (pl.col("a") > 25)
+        check(lf.filter(p4).select("c"), df.filter(p4).select("c"))
+        p5 = pl.col("a") % 2 == pl.col("b")
+        check(lf.filter(p5).select("c"), df.filter(p5).select("c"))
+        check(lf.filter(pred).select("a"), df.filter(pred).select("a"))
+        # Predicate that no row passes
+        p3 = pl.col("b") > 5
+        check(lf.filter(p3).select("a"), df.filter(p3).select("a"))
+
+    # Slices after the filter, and before.
+    check(
+        lf.filter(pred).select("a", "c").slice(2, 3),
+        df.filter(pred).select("a", "c").slice(2, 3),
+    )
+    check(
+        lf.filter(pred).select("a", "c").tail(4),
+        df.filter(pred).select("a", "c").tail(4),
+    )
+    check(
+        lf.head(15).filter(pred).select("a", "c"),
+        df.head(15).filter(pred).select("a", "c"),
+    )
+    check(
+        lf.slice(-12, 7).filter(pred).select("a", "c"),
+        df.slice(-12, 7).filter(pred).select("a", "c"),
+    )
+
+    # Row index
+    check(
+        lf.with_row_index("i").filter(pred).select("c", "a"),
+        df.with_row_index("i").filter(pred).select("c", "a"),
+    )
+    check(
+        lf.with_row_index("i").filter(pred).select("i", "a"),
+        df.with_row_index("i").filter(pred).select("i", "a"),
+    )
+    pi = pl.col("i") % 4 == 0
+    check(
+        lf.with_row_index("i").filter(pi).select("c", "a"),
+        df.with_row_index("i").filter(pi).select("c", "a"),
+    )
+    check(
+        lf.with_row_index("i", offset=5).filter(pi & pred).select("a"),
+        df.with_row_index("i", offset=5).filter(pi & pred).select("a"),
+    )
+
+    # File paths
+    lf_fp = scan(paths, include_file_paths="f")
+    df_fp = pl.concat(
+        [
+            d.with_columns(pl.lit(str(p)).alias("f"))
+            for d, p in zip(dfs, paths, strict=True)
+        ]
+    ).with_columns(normalize_path_separator_pl(pl.col("f")))
+    pf = pl.col("f").str.ends_with("1")
+    check(lf_fp.filter(pf).select("a", "c"), df_fp.filter(pf).select("a", "c"))
+    check(
+        lf_fp.filter(pf & pred).select("c", "f"),
+        df_fp.filter(pf & pred).select("c", "f"),
+    )
+    check(
+        lf_fp.with_row_index("i").filter(pf & pred).select("c", "f"),
+        df_fp.with_row_index("i").filter(pf & pred).select("c", "f"),
+    )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("scan", "write"),
+    [
+        (pl.scan_parquet, pl.DataFrame.write_parquet),
+        (pl.scan_ipc, pl.DataFrame.write_ipc),
+    ],
+)
+@pytest.mark.parametrize("force_post_apply", [False, True])
+def test_multiscan_predicate_only_columns_hive(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    force_post_apply: bool,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    if force_post_apply:
+        plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    dfs = []
+    for h in range(3):
+        d = tmp_path / f"h={h}"
+        d.mkdir()
+        df = pl.DataFrame({"a": [h * 10 + x for x in range(6)], "b": [0, 1] * 3})
+        write(df, d / "0")
+        dfs.append(df.with_columns(h=pl.lit(h, dtype=pl.Int64)))
+    df = pl.concat(dfs)
+
+    lf = scan(tmp_path, hive_partitioning=True)
+
+    h_gt0 = pl.col("h") > 0
+    b1 = pl.col("b") == 1
+    for q, e in [
+        (lf.filter(h_gt0).select("a", "b"), df.filter(h_gt0).select("a", "b")),
+        (lf.filter(h_gt0 & b1).select("a"), df.filter(h_gt0 & b1).select("a")),
+        (
+            lf.filter((pl.col("h") != 1) | b1).select("a"),
+            df.filter((pl.col("h") != 1) | b1).select("a"),
+        ),
+        (lf.filter(b1).select("h", "a"), df.filter(b1).select("h", "a")),
+        (
+            lf.with_row_index().filter(pl.col("h") == 2).select("a", "index"),
+            df.with_row_index().filter(pl.col("h") == 2).select("a", "index"),
+        ),
+    ]:
+        assert_frame_equal(q.collect(engine="streaming"), e, check_row_order=False)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("scan", "write"),
+    [
+        (pl.scan_parquet, pl.DataFrame.write_parquet),
+        (pl.scan_ipc, pl.DataFrame.write_ipc),
+    ],
+)
+@pytest.mark.parametrize("force_post_apply", [False, True])
+def test_multiscan_predicate_only_columns_differing_schemas(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    force_post_apply: bool,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    if force_post_apply:
+        plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    b_dtype = pl.Int8 if scan is pl.scan_parquet else pl.Int64
+    dfs = [
+        pl.DataFrame({"a": [1, 2, 3, 4], "b": [1, 0, 1, 0], "c": ["w", "x", "y", "z"]}),
+        # Columns in a different order, and `b` has another (castable) dtype.
+        pl.DataFrame(
+            {
+                "c": ["p", "q", "r"],
+                "b": pl.Series([1, 1, 0], dtype=b_dtype),
+                "a": [5, 6, 7],
+            }
+        ),
+    ]
+    paths = [tmp_path / "0", tmp_path / "1"]
+    for df, path in zip(dfs, paths, strict=True):
+        write(df, path)
+
+    cast_options = pl.ScanCastOptions(integer_cast="upcast")
+    is_parquet = scan is pl.scan_parquet
+    lf = scan(paths, **({"cast_options": cast_options} if is_parquet else {}))
+    expected = pl.concat([d.select("a", "b", "c").cast({"b": pl.Int64}) for d in dfs])
+    pred = pl.col("b") == 1
+
+    assert_frame_equal(
+        lf.filter(pred).select("c", "a").collect(engine="streaming"),
+        expected.filter(pred).select("c", "a"),
+    )
+
+    if scan is pl.scan_parquet:
+        # Column `c` is missing from the second file.
+        write(dfs[1].drop("c"), paths[1])
+        lf = scan(paths, missing_columns="insert", cast_options=cast_options)
+        expected = pl.concat(
+            [
+                d.select("a", "b", "c").cast({"b": pl.Int64})
+                for d in [dfs[0], dfs[1].with_columns(c=pl.lit(None, dtype=pl.String))]
+            ]
+        )
+        for p in [pl.col("c").is_null(), pl.col("c").is_null() | (pl.col("b") == 1)]:
+            assert_frame_equal(
+                lf.filter(p).select("a").collect(engine="streaming"),
+                expected.filter(p).select("a"),
+            )
+            assert_frame_equal(
+                lf.filter(p).select("b", "a").collect(engine="streaming"),
+                expected.filter(p).select("b", "a"),
+            )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("force_post_apply", [False, True])
+def test_multiscan_predicate_only_columns_parquet_rest_predicate(
+    tmp_path: Path,
+    force_post_apply: bool,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    if force_post_apply:
+        plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    n = 1000
+    df = pl.DataFrame(
+        {
+            "a": range(n),
+            "b": [x % 7 for x in range(n)],
+            "c": [f"s{x}" for x in range(n)],
+            "d": [x % 5 for x in range(n)],
+            "e": [x * 2 for x in range(n)],
+        }
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=100)
+    lf = pl.scan_parquet(path)
+
+    # `b`: column predicate only; `d`: rest predicate only; `a`: both.
+    preds = [
+        (pl.col("b") == 1)
+        & (pl.col("a") > 50)
+        & ((pl.col("a") + pl.col("d")) % 3 == 0),
+        (pl.col("b") < 3) & ((pl.col("d") == pl.col("b")) | (pl.col("a") < 10)),
+        (pl.col("b") == 2) & (pl.col("d") + pl.col("e") > 100),
+    ]
+    for p in preds:
+        for cols in [["c"], ["c", "e"], ["e", "a"], ["c", "a"]]:
+            assert_frame_equal(
+                lf.filter(p).select(cols).collect(engine="streaming"),
+                df.filter(p).select(cols),
+            )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64])
+def test_multiscan_predicate_only_integer_is_null(
+    tmp_path: Path, dtype: pl.DataType
+) -> None:
+    df = pl.DataFrame(
+        {"a": range(12), "b": [1, None, 2, None, 3, 4, 5, 6, None, None, None, None]},
+        schema_overrides={"b": dtype},
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=4)
+    lf = pl.scan_parquet(path, parallel="prefiltered", use_statistics=False)
+    predicate = pl.col("b").is_null()
+
+    assert_frame_equal(
+        lf.filter(predicate).select("a").collect(engine="streaming"),
+        df.filter(predicate).select("a"),
+    )
+    assert_frame_equal(
+        lf.filter(predicate).select("a", "b").collect(engine="streaming"),
+        df.filter(predicate).select("a", "b"),
+    )
+
+    rest = (pl.col("a") + pl.col("b").fill_null(0)) % 2 == 0
+    assert_frame_equal(
+        lf.filter(predicate & rest).select("a").collect(engine="streaming"),
+        df.filter(predicate & rest).select("a"),
+    )
+    assert_frame_equal(
+        lf.head(2).filter(predicate).select("a").collect(engine="streaming"),
+        df.head(2).filter(predicate).select("a"),
+    )
+
+
+@pytest.mark.write_disk
+def test_multiscan_predicate_only_parquet_select_file_path(tmp_path: Path) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"b": [0, 1, 0, 0, 1, 1]}).write_parquet(path, row_group_size=2)
+    out = (
+        pl.scan_parquet(
+            path,
+            include_file_paths="path",
+            parallel="prefiltered",
+            use_statistics=False,
+        )
+        .filter(pl.col("b") == 1)
+        .select("path")
+        .collect(engine="streaming")
+    )
+    assert_frame_equal(
+        out,
+        pl.DataFrame({"path": [str(path)] * 3}).with_columns(
+            normalize_path_separator_pl(pl.col("path"))
+        ),
+    )
+
+
+@pytest.mark.write_disk
+def test_multiscan_predicate_only_columns_missing_column_raises(
+    tmp_path: Path,
+) -> None:
+    pl.DataFrame({"a": [1, 2], "b": [1, 2]}).write_parquet(tmp_path / "0")
+    pl.DataFrame({"a": [3, 4]}).write_parquet(tmp_path / "1")
+
+    lf = pl.scan_parquet([tmp_path / "0", tmp_path / "1"])
+    with pytest.raises(pl.exceptions.ColumnNotFoundError):
+        lf.filter(pl.col("b") > 1).select("a").collect(engine="streaming")

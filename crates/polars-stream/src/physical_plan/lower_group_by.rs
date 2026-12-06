@@ -9,6 +9,7 @@ use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_defs::join::{JoinArgs, JoinType, MaintainOrderJoin};
 use polars_error::{PolarsResult, polars_err};
+use polars_expr::hash_keys::KeyRange;
 use polars_expr::reduce::{supports_unique_reduction, unordered_unique_input};
 use polars_expr::state::ExecutionState;
 use polars_mem_engine::create_physical_plan;
@@ -19,15 +20,15 @@ use polars_plan::plans::{
 use polars_plan::prelude::*;
 use polars_plan::utils::rename_columns;
 use polars_utils::arena::{Arena, Node};
+use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::{IdxSize, format_pl_smallstr};
 use recursive::recursive;
 use slotmap::DenseSlotMap;
 
-use super::{ExprCache, PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
+use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
 use crate::physical_plan::lower_expr::{
     build_hstack_stream, build_select_stream, build_sort_stream, compute_output_schema,
-    is_elementwise_rec_cached, is_input_independent,
+    input_height_expr,
 };
 use crate::physical_plan::lower_ir::{
     build_filter_stream, build_row_idx_stream, build_slice_stream,
@@ -125,7 +126,7 @@ fn replace_agg_uniq(
     expr: Node,
     unique_of: Option<Node>,
     canonical_exprs: &mut CanonicalExprMap,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     expr_arena: &mut Arena<AExpr>,
     agg_exprs: &mut Vec<ExprIR>,
     uniq_input_names: &mut PlIndexMap<CanonicalExprId, PlSmallStr>,
@@ -150,7 +151,7 @@ fn replace_agg_uniq(
                         let (Some(x_id), x_col) = replace_elementwise_components(
                             x,
                             canonical_exprs,
-                            expr_cache,
+                            expr_props,
                             expr_arena,
                             uniq_input_names,
                             uniq_elementwise_exprs,
@@ -170,7 +171,7 @@ fn replace_agg_uniq(
                     let (input_id, node) = replace_elementwise_components(
                         *input,
                         canonical_exprs,
-                        expr_cache,
+                        expr_props,
                         expr_arena,
                         uniq_input_names,
                         uniq_elementwise_exprs,
@@ -210,14 +211,14 @@ fn replace_agg_uniq(
 fn replace_elementwise_components(
     expr: Node,
     canonical_exprs: &mut CanonicalExprMap,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     expr_arena: &mut Arena<AExpr>,
     uniq_input_names: &mut PlIndexMap<CanonicalExprId, PlSmallStr>,
     uniq_elementwise_exprs: &mut PlIndexMap<CanonicalExprId, ExprIR>,
     substream_input_ids: &mut PlIndexSet<CanonicalExprId>,
 ) -> (Option<CanonicalExprId>, Node) {
-    if is_elementwise_rec_cached(expr, expr_arena, expr_cache)
-        || (is_input_independent(expr, expr_arena, expr_cache) && is_scalar_ae(expr, expr_arena))
+    if expr_props.is_elementwise(expr, expr_arena)
+        || (expr_props.is_input_independent(expr, expr_arena) && is_scalar_ae(expr, expr_arena))
     {
         let id = canonical_exprs.resolve(expr, expr_arena);
         let name = uniq_input_names
@@ -239,7 +240,7 @@ fn replace_elementwise_components(
             let (input_id, node) = replace_elementwise_components(
                 *input,
                 canonical_exprs,
-                expr_cache,
+                expr_props,
                 expr_arena,
                 uniq_input_names,
                 uniq_elementwise_exprs,
@@ -264,7 +265,7 @@ fn try_lower_elementwise_scalar_agg_expr(
     gbl_kind: GroupByLowerKind,
     input_schema: &Schema,
     canonical_exprs: &mut CanonicalExprMap,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     expr_arena: &mut Arena<AExpr>,
     agg_exprs: &mut Vec<ExprIR>,
     uniq_input_names: &mut PlIndexMap<CanonicalExprId, PlSmallStr>,
@@ -281,7 +282,7 @@ fn try_lower_elementwise_scalar_agg_expr(
                 gbl_kind,
                 input_schema,
                 canonical_exprs,
-                expr_cache,
+                expr_props,
                 expr_arena,
                 agg_exprs,
                 uniq_input_names,
@@ -302,7 +303,7 @@ fn try_lower_elementwise_scalar_agg_expr(
                 $input,
                 $x,
                 canonical_exprs,
-                expr_cache,
+                expr_props,
                 expr_arena,
                 agg_exprs,
                 uniq_input_names,
@@ -313,7 +314,7 @@ fn try_lower_elementwise_scalar_agg_expr(
         };
     }
 
-    if is_input_independent(expr, expr_arena, expr_cache) {
+    if expr_props.is_input_independent(expr, expr_arena) {
         if is_scalar_ae(expr, expr_arena) {
             return Some(expr);
         } else {
@@ -327,16 +328,23 @@ fn try_lower_elementwise_scalar_agg_expr(
 
     // Whether `x` can be the input of a unique reduction.
     let mut unique_reducible = |x: Node, expr_arena: &Arena<AExpr>| {
-        is_elementwise_rec_cached(x, expr_arena, expr_cache)
+        expr_props.is_elementwise(x, expr_arena)
             && expr_arena
                 .get(x)
                 .to_dtype(&ToFieldContext::new(expr_arena, input_schema))
                 .is_ok_and(|dtype| supports_unique_reduction(&dtype))
     };
 
+    let input_dtype = |x: Node| {
+        expr_arena
+            .get(x)
+            .to_dtype(&ToFieldContext::new(expr_arena, input_schema))
+            .ok()
+    };
+
     match expr_arena.get(expr) {
         // Should be handled separately in `Eval`.
-        AExpr::Element => unreachable!(),
+        AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
 
         AExpr::StructField(_) => {
             // Reflecting StructEval expr state is not yet supported.
@@ -391,10 +399,13 @@ fn try_lower_elementwise_scalar_agg_expr(
             Some(expr_arena.add(AExpr::BinaryExpr { left, op, right }))
         },
 
+        // The columns that the evaluation reads are not aggregated.
+        AExpr::Eval { columns, .. } if !columns.is_empty() => None,
         AExpr::Eval {
             expr,
             evaluation,
             variant,
+            columns: _,
         } => {
             let (expr, evaluation, variant) = (*expr, *evaluation, *variant);
             let expr = lower_rec!(expr)?;
@@ -402,6 +413,7 @@ fn try_lower_elementwise_scalar_agg_expr(
                 expr,
                 evaluation,
                 variant,
+                columns: Vec::new(),
             }))
         },
 
@@ -565,32 +577,34 @@ fn try_lower_elementwise_scalar_agg_expr(
             function: IRFunctionExpr::Entropy { base, normalize },
             ..
         } => {
-            // x.entropy() ->
-            //   normalize=false: -sum(x * log(x, base))
-            //   normalize=true:  -sum(x/sum(x) * log(x/sum(x), base))
-            //                  = log(sum(x), base) - sum(x * log(x, base)) / sum(x)
+            // See the `Entropy` arm in `lower_exprs_with_ctx`.
             let (base, normalize) = (*base, *normalize);
-            let x = AExprBuilder::new_from_node(inner_exprs[0].node());
-            let base = AExprBuilder::lit_scalar(Scalar::from(base), expr_arena);
-            let log_x = AExprBuilder::function(
-                vec![x.expr_ir_unnamed(), base.expr_ir_unnamed()],
-                IRFunctionExpr::Log,
+            let to_field_ctx = ToFieldContext::new(expr_arena, input_schema);
+            let dtype = expr_arena.get(expr).to_dtype(&to_field_ctx).ok()?;
+            let x_dtype = inner_exprs[0].dtype(input_schema, expr_arena).ok()?.clone();
+            let mut x = AExprBuilder::new_from_node(inner_exprs[0].node());
+            if x_dtype != dtype {
+                x = x.cast(dtype, expr_arena);
+            }
+            let sum_x_log_x = AExprBuilder::function(
+                vec![x.expr_ir_unnamed(), x.expr_ir_unnamed()],
+                IRFunctionExpr::XLogY { base },
                 expr_arena,
-            );
-            let x_log_x = x.multiply(log_x, expr_arena);
-            let mut entropy = x_log_x.sum(expr_arena).negate(expr_arena);
+            )
+            .sum(expr_arena);
+            let mut entropy = sum_x_log_x.negate(expr_arena);
             if normalize {
-                // sum(x) is deduplicated by CSE
+                // sum(x) is deduplicated by CSE.
                 let sum_x = x.sum(expr_arena);
+                let base = AExprBuilder::lit_scalar(Scalar::from(base), expr_arena);
                 let log_sum_x = AExprBuilder::function(
                     vec![sum_x.expr_ir_unnamed(), base.expr_ir_unnamed()],
                     IRFunctionExpr::Log,
                     expr_arena,
                 );
-                entropy = log_sum_x.plus(entropy.true_divide(sum_x, expr_arena), expr_arena)
+                entropy = log_sum_x.minus(sum_x_log_x.true_divide(sum_x, expr_arena), expr_arena);
             }
-            let lowered = entropy.node();
-            lower_rec!(lowered)
+            lower_rec!(entropy.node())
         },
 
         AExpr::Function { .. } | AExpr::AnonymousFunction { .. } => None,
@@ -618,6 +632,29 @@ fn try_lower_elementwise_scalar_agg_expr(
                     && unique_reducible(x, expr_arena) =>
                 {
                     Some(replace_agg_uniq!(expr, unique_of = Some(x)))
+                },
+                IRAggExpr::Min {
+                    input,
+                    propagate_nulls,
+                    ..
+                }
+                | IRAggExpr::Max {
+                    input,
+                    propagate_nulls,
+                    ..
+                } if input_dtype(*input)?.is_nested() => {
+                    if *propagate_nulls {
+                        return None;
+                    }
+                    // Grouped reductions only take columns, so this goes through `min_by`, whose
+                    // lowering row-encodes the key.
+                    let x = AExprBuilder::new_from_node(*input);
+                    let by = if matches!(agg, IRAggExpr::Max { .. }) {
+                        x.max_by(x, MinMaxByOrder::SkipNulls, expr_arena)
+                    } else {
+                        x.min_by(x, MinMaxByOrder::SkipNulls, expr_arena)
+                    };
+                    lower_rec!(by.node())
                 },
                 IRAggExpr::Min { .. }
                 | IRAggExpr::Max { .. }
@@ -737,10 +774,10 @@ fn try_lower_agg_input_expr(
     expr: Node,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
 ) -> PolarsResult<Option<(PhysStream, Node, /* all_keys_included */ bool)>> {
-    if is_elementwise_rec_cached(expr, expr_arena, expr_cache) {
+    if expr_props.is_elementwise(expr, expr_arena) {
         return Ok(Some((input_stream, expr, true)));
     }
 
@@ -760,7 +797,7 @@ fn try_lower_agg_input_expr(
                 input_node,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?
             else {
@@ -783,7 +820,7 @@ fn try_lower_agg_input_expr(
                 GroupByLowerKind::Groups,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?
             else {
@@ -798,8 +835,8 @@ fn try_lower_agg_input_expr(
             input: filter_input,
             by: predicate,
         } => {
-            if !is_elementwise_rec_cached(*filter_input, expr_arena, expr_cache)
-                || !is_elementwise_rec_cached(*predicate, expr_arena, expr_cache)
+            if !expr_props.is_elementwise(*filter_input, expr_arena)
+                || !expr_props.is_elementwise(*predicate, expr_arena)
             {
                 return Ok(None);
             }
@@ -821,7 +858,7 @@ fn try_lower_agg_input_expr(
                 &select_exprs,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?;
             stream = build_filter_stream(
@@ -829,7 +866,7 @@ fn try_lower_agg_input_expr(
                 ExprIR::from_column_name(predicate_name, expr_arena),
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?;
 
@@ -841,49 +878,51 @@ fn try_lower_agg_input_expr(
             function: function @ (IRFunctionExpr::DropNulls | IRFunctionExpr::DropNans),
             options: _,
         } => {
-            let input = &inputs_ref[0];
-            if !is_elementwise_rec_cached(input.node(), expr_arena, expr_cache) {
-                return Ok(None);
-            }
-
-            let output_name = unique_column_name();
-            let predicate_name = unique_column_name();
-            let mut select_exprs = keys.to_vec();
-            select_exprs.push(ExprIR::new(
-                input.node(),
-                OutputName::Alias(output_name.clone()),
-            ));
-            let predicate = AExprBuilder::function(
-                vec![inputs_ref[0].clone()],
-                if matches!(function, IRFunctionExpr::DropNulls) {
-                    IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNull)
-                } else {
-                    IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan)
-                },
-                expr_arena,
-            )
-            .expr_ir(predicate_name.clone());
-            select_exprs.push(predicate);
-
-            let mut stream = build_select_stream(
+            let input = inputs_ref[0].node();
+            let is_drop_nulls = matches!(function, IRFunctionExpr::DropNulls);
+            let Some((input_stream, input, all_keys_included)) = try_lower_agg_input_expr(
                 input_stream,
-                &select_exprs,
+                keys,
+                input,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
-            )?;
-            stream = build_filter_stream(
-                stream,
-                ExprIR::from_column_name(predicate_name, expr_arena),
-                expr_arena,
-                phys_sm,
-                expr_cache,
-                ctx,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
 
-            let trans_output = expr_arena.add(AExpr::Column(output_name));
-            Ok(Some((stream, trans_output, false)))
+            let predicate = if is_drop_nulls {
+                AExprBuilder::new_from_node(input).is_not_null(expr_arena)
+            } else {
+                let input_schema = input_stream.output_schema(phys_sm);
+                let dtype = expr_arena
+                    .get(input)
+                    .to_dtype(&ToFieldContext::new(expr_arena, input_schema))?;
+                // `drop_nans` only drops values of float columns.
+                if !dtype.is_float() {
+                    return Ok(Some((input_stream, input, all_keys_included)));
+                }
+                // Keep nulls, for which `is_not_nan` is null.
+                let x = AExprBuilder::new_from_node(input);
+                let is_null = x.is_null(expr_arena);
+                x.is_not_nan(expr_arena).or(is_null, expr_arena)
+            };
+
+            let filter = expr_arena.add(AExpr::Filter {
+                input,
+                by: predicate.node(),
+            });
+            try_lower_agg_input_expr(
+                input_stream,
+                keys,
+                filter,
+                expr_arena,
+                phys_sm,
+                expr_props,
+                ctx,
+            )
         },
         _ => Ok(None),
     }
@@ -896,7 +935,7 @@ fn merge_min_max_by(
     aggs: &[ExprIR],
     input_schema: &Schema,
     canonical_exprs: &mut CanonicalExprMap,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     expr_arena: &mut Arena<AExpr>,
 ) -> Option<Vec<ExprIR>> {
     let mut merged: PlIndexMap<_, Vec<usize>> = PlIndexMap::new();
@@ -916,9 +955,7 @@ fn merge_min_max_by(
             continue;
         };
         let (x, by) = (x.node(), by.node());
-        if !is_elementwise_rec_cached(x, expr_arena, expr_cache)
-            || !is_elementwise_rec_cached(by, expr_arena, expr_cache)
-        {
+        if !expr_props.is_elementwise(x, expr_arena) || !expr_props.is_elementwise(by, expr_arena) {
             continue;
         }
         let Ok(dtype) = expr_arena
@@ -985,6 +1022,37 @@ fn merge_min_max_by(
 
 #[allow(clippy::too_many_arguments)]
 pub fn try_build_streaming_group_by(
+    input: PhysStream,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    maintain_order: bool,
+    options: Arc<GroupbyOptionsIR>,
+    apply: Option<PlanCallback<DataFrame, DataFrame>>,
+    gbl_kind: GroupByLowerKind,
+    expr_arena: &mut Arena<AExpr>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_props: &mut ExprProperties,
+    ctx: StreamingLowerIRContext<'_>,
+) -> PolarsResult<Option<PhysStream>> {
+    try_build_streaming_group_by_with_key_ranges(
+        input,
+        keys,
+        aggs,
+        maintain_order,
+        options,
+        apply,
+        gbl_kind,
+        expr_arena,
+        phys_sm,
+        expr_props,
+        ctx,
+        &[],
+    )
+}
+
+/// `key_ranges` holds an inclusive value range per key, or is empty.
+#[allow(clippy::too_many_arguments)]
+fn try_build_streaming_group_by_with_key_ranges(
     mut input: PhysStream,
     keys: &[ExprIR],
     aggs: &[ExprIR],
@@ -994,8 +1062,9 @@ pub fn try_build_streaming_group_by(
     gbl_kind: GroupByLowerKind,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
+    key_ranges: &[KeyRange],
 ) -> PolarsResult<Option<PhysStream>> {
     if apply.is_some() {
         return Ok(None); // TODO
@@ -1016,7 +1085,7 @@ pub fn try_build_streaming_group_by(
     let all_independent = keys
         .iter()
         .chain(aggs.iter())
-        .all(|expr| is_input_independent(expr.node(), expr_arena, expr_cache));
+        .all(|expr| expr_props.is_input_independent(expr.node(), expr_arena));
     if all_independent {
         return Ok(None);
     }
@@ -1041,7 +1110,7 @@ pub fn try_build_streaming_group_by(
         aggs,
         &input_schema,
         &mut canonical_exprs,
-        expr_cache,
+        expr_props,
         expr_arena,
     );
     let aggs = merged_aggs.as_deref().unwrap_or(aggs);
@@ -1052,8 +1121,9 @@ pub fn try_build_streaming_group_by(
     let mut key_ids = PlIndexSet::new();
     let mut trans_agg_exprs = Vec::new();
     let mut trans_keys = Vec::new();
+    let mut trans_key_ranges = Vec::new();
     let mut trans_output_exprs = Vec::new();
-    for key in keys {
+    for (i, key) in keys.iter().enumerate() {
         let key_id = canonical_exprs.resolve(key.node(), expr_arena);
         key_ids.insert(key_id);
         let key_name = uniq_input_names
@@ -1061,6 +1131,7 @@ pub fn try_build_streaming_group_by(
             .or_insert_with(|| {
                 let key_name = unique_column_name();
                 trans_keys.push(ExprIR::from_column_name(key_name.clone(), expr_arena));
+                trans_key_ranges.push(key_ranges.get(i).copied().flatten());
                 key_name
             })
             .clone();
@@ -1102,7 +1173,7 @@ pub fn try_build_streaming_group_by(
             gbl_kind,
             &input_schema,
             &mut canonical_exprs,
-            expr_cache,
+            expr_props,
             expr_arena,
             &mut trans_agg_exprs,
             &mut uniq_input_names,
@@ -1163,14 +1234,13 @@ pub fn try_build_streaming_group_by(
     let mut direct_input_needed = false;
     if pre_select_exprs
         .iter()
-        .all(|e| is_input_independent(e.node(), expr_arena, expr_cache))
+        .all(|e| expr_props.is_input_independent(e.node(), expr_arena))
     {
         direct_input_needed = true;
-        let dummy_col_name = input_schema.get_at_index(0).unwrap().0;
-        let dummy_col = expr_arena.add(AExpr::Column(dummy_col_name.clone()));
+        let dummy_col = input_height_expr(&input_schema, expr_arena);
         pre_select_exprs.push(ExprIR::new(
             dummy_col,
-            OutputName::ColumnLhs(dummy_col_name.clone()),
+            OutputName::Alias(unique_column_name()),
         ));
     }
 
@@ -1180,7 +1250,7 @@ pub fn try_build_streaming_group_by(
         &pre_select_exprs,
         expr_arena,
         phys_sm,
-        expr_cache,
+        expr_props,
         ctx,
     )?;
 
@@ -1219,7 +1289,7 @@ pub fn try_build_streaming_group_by(
                 input_node,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?
             else {
@@ -1233,7 +1303,7 @@ pub fn try_build_streaming_group_by(
                 &trans_stream_outputs,
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
             )?;
             other_agg_input_streams.insert(input_id, (stream, Vec::new()));
@@ -1286,6 +1356,7 @@ pub fn try_build_streaming_group_by(
             key_per_input,
             fused_agg_inputs_per_input,
             aggs_per_input,
+            key_ranges: trans_key_ranges,
         },
     ));
 
@@ -1298,7 +1369,7 @@ pub fn try_build_streaming_group_by(
             SortMultipleOptions::new(),
             expr_arena,
             phys_sm,
-            expr_cache,
+            expr_props,
             ctx,
         )?;
         trans_output_exprs.pop(); // Remove row idx from post-select.
@@ -1312,7 +1383,7 @@ pub fn try_build_streaming_group_by(
         // apply them in the post-select while ignoring groups, so we have to abort.
         if trans_output_exprs
             .iter()
-            .any(|e| !is_elementwise_rec_cached(e.node(), expr_arena, expr_cache))
+            .any(|e| !expr_props.is_elementwise(e.node(), expr_arena))
         {
             return Ok(None);
         }
@@ -1339,6 +1410,9 @@ pub fn try_build_streaming_group_by(
                 args,
                 fused_predicate: None,
                 runtime_filters: Vec::new(),
+                estimated_rows: None,
+                key_ranges: Vec::new(),
+                pre_drop_schema: None,
             },
         ));
         post_select_input = PhysStream::first(join_key);
@@ -1349,12 +1423,12 @@ pub fn try_build_streaming_group_by(
         &trans_output_exprs,
         expr_arena,
         phys_sm,
-        expr_cache,
+        expr_props,
         ctx,
     )?;
 
-    let out = if let Some((offset, len)) = options.slice {
-        build_slice_stream(post_select, offset, len, phys_sm)
+    let out = if let Some(slice) = options.slice {
+        build_slice_stream(post_select, slice, phys_sm)
     } else {
         post_select
     };
@@ -1372,7 +1446,7 @@ pub fn try_build_sorted_group_by(
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
     are_keys_sorted: bool,
 ) -> PolarsResult<Option<PhysStream>> {
@@ -1412,7 +1486,7 @@ pub fn try_build_sorted_group_by(
             expr_arena,
         )
         .expr_ir(input_column.clone());
-        input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_cache, ctx)?;
+        input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_props, ctx)?;
         projected = true;
         row_encoded = Some(key_fields);
     } else if !matches!(expr_arena.get(keys[0].node()), AExpr::Column(c) if c == keys[0].output_name())
@@ -1422,7 +1496,7 @@ pub fn try_build_sorted_group_by(
             &[keys[0].with_alias(input_column.clone())],
             expr_arena,
             phys_sm,
-            expr_cache,
+            expr_props,
             ctx,
         )?;
         projected = true;
@@ -1441,7 +1515,7 @@ pub fn try_build_sorted_group_by(
             SortMultipleOptions::default().with_maintain_order(true),
             expr_arena,
             phys_sm,
-            expr_cache,
+            expr_props,
             ctx,
         )?;
     }
@@ -1461,22 +1535,17 @@ pub fn try_build_sorted_group_by(
         };
         gb_output_schema.insert(field.name, dtype);
     }
-    input = PhysStream::first(
-        phys_sm.insert(PhysNode::new(
-            Arc::new(gb_output_schema.clone()),
-            PhysNodeKind::SortedGroupBy {
-                input,
-                key: input_column.clone(),
-                aggs: aggs.to_vec(),
-                slice: options
-                    .slice
-                    .filter(|(o, _)| *o >= 0)
-                    .map(|(o, l)| (o as IdxSize, l as IdxSize)),
-            },
-        )),
-    );
-    if let Some((offset, length)) = options.slice.as_ref().filter(|(o, _)| *o < 0) {
-        input = build_slice_stream(input, *offset, *length, phys_sm);
+    input = PhysStream::first(phys_sm.insert(PhysNode::new(
+        Arc::new(gb_output_schema.clone()),
+        PhysNodeKind::SortedGroupBy {
+            input,
+            key: input_column.clone(),
+            aggs: aggs.to_vec(),
+            slice: options.slice.filter(|slice| slice.is_positive()),
+        },
+    )));
+    if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
+        input = build_slice_stream(input, slice, phys_sm);
     }
 
     if projected {
@@ -1497,7 +1566,7 @@ pub fn try_build_sorted_group_by(
                 expr_arena,
             )
             .expr_ir(input_column.clone());
-            input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_cache, ctx)?;
+            input = build_hstack_stream(input, &[expr], expr_arena, phys_sm, expr_props, ctx)?;
 
             // Unnest the row encoded columns.
             input = PhysStream::first(phys_sm.insert(PhysNode::new(
@@ -1514,7 +1583,7 @@ pub fn try_build_sorted_group_by(
                 .iter_names()
                 .map(|name| AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone()))
                 .collect::<Vec<_>>();
-            input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+            input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
         } else {
             let exprs = std::iter::once(input_column)
                 .map(|name| (name, output_schema.get_at_index(0).unwrap().0.clone()))
@@ -1528,7 +1597,7 @@ pub fn try_build_sorted_group_by(
                     AExprBuilder::col(col_name, expr_arena).expr_ir(out_name)
                 })
                 .collect::<Vec<_>>();
-            input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+            input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
         }
     }
 
@@ -1546,9 +1615,43 @@ pub fn build_group_by_stream(
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
-    expr_cache: &mut ExprCache,
+    expr_props: &mut ExprProperties,
     ctx: StreamingLowerIRContext<'_>,
     are_keys_sorted: bool,
+) -> PolarsResult<PhysStream> {
+    build_group_by_stream_with_key_ranges(
+        input,
+        keys,
+        aggs,
+        output_schema,
+        maintain_order,
+        options,
+        apply,
+        expr_arena,
+        phys_sm,
+        expr_props,
+        ctx,
+        are_keys_sorted,
+        &[],
+    )
+}
+
+/// `key_ranges` holds an inclusive value range per key, or is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_group_by_stream_with_key_ranges(
+    input: PhysStream,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    output_schema: Arc<Schema>,
+    maintain_order: bool,
+    options: Arc<GroupbyOptionsIR>,
+    apply: Option<PlanCallback<DataFrame, DataFrame>>,
+    expr_arena: &mut Arena<AExpr>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_props: &mut ExprProperties,
+    ctx: StreamingLowerIRContext<'_>,
+    are_keys_sorted: bool,
+    key_ranges: &[KeyRange],
 ) -> PolarsResult<PhysStream> {
     'build_streaming_group_by: {
         // Fallback to in-mem for objects. Otherwise we get an error in CI:
@@ -1567,48 +1670,38 @@ pub fn build_group_by_stream(
             && keys.is_empty()
             && apply.is_none()
         {
-            let mut input = PhysStream::first(
-                phys_sm.insert(PhysNode::new(
-                    output_schema.clone(),
-                    PhysNodeKind::RollingGroupBy {
-                        input,
-                        index_column: rolling_options.index_column.clone(),
-                        period: rolling_options.period,
-                        offset: rolling_options.offset,
-                        closed: rolling_options.closed_window,
-                        placement: rolling_options.placement,
-                        slice: options
-                            .slice
-                            .filter(|(o, _)| *o >= 0)
-                            .map(|(o, l)| (o as IdxSize, l as IdxSize)),
-                        aggs: aggs.to_vec(),
-                    },
-                )),
-            );
-            if let Some((offset, length)) = options.slice.as_ref().filter(|(o, _)| *o < 0) {
-                input = build_slice_stream(input, *offset, *length, phys_sm);
+            let mut input = PhysStream::first(phys_sm.insert(PhysNode::new(
+                output_schema.clone(),
+                PhysNodeKind::RollingGroupBy {
+                    input,
+                    index_column: rolling_options.index_column.clone(),
+                    period: rolling_options.period,
+                    offset: rolling_options.offset,
+                    closed: rolling_options.closed_window,
+                    placement: rolling_options.placement,
+                    slice: options.slice.filter(|slice| slice.is_positive()),
+                    aggs: aggs.to_vec(),
+                },
+            )));
+            if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
+                input = build_slice_stream(input, slice, phys_sm);
             }
             return Ok(input);
         } else if let Some(dynamic_options) = options.as_ref().dynamic.as_ref()
             && keys.is_empty()
             && apply.is_none()
         {
-            let mut input = PhysStream::first(
-                phys_sm.insert(PhysNode::new(
-                    output_schema.clone(),
-                    PhysNodeKind::DynamicGroupBy {
-                        input,
-                        options: dynamic_options.clone(),
-                        aggs: aggs.to_vec(),
-                        slice: options
-                            .slice
-                            .filter(|(o, _)| *o >= 0)
-                            .map(|(o, l)| (o as IdxSize, l as IdxSize)),
-                    },
-                )),
-            );
-            if let Some((offset, length)) = options.slice.as_ref().filter(|(o, _)| *o < 0) {
-                input = build_slice_stream(input, *offset, *length, phys_sm);
+            let mut input = PhysStream::first(phys_sm.insert(PhysNode::new(
+                output_schema.clone(),
+                PhysNodeKind::DynamicGroupBy {
+                    input,
+                    options: dynamic_options.clone(),
+                    aggs: aggs.to_vec(),
+                    slice: options.slice.filter(|slice| slice.is_positive()),
+                },
+            )));
+            if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
+                input = build_slice_stream(input, slice, phys_sm);
             }
             return Ok(input);
         }
@@ -1625,12 +1718,12 @@ pub fn build_group_by_stream(
                 apply.clone(),
                 expr_arena,
                 phys_sm,
-                expr_cache,
+                expr_props,
                 ctx,
                 are_keys_sorted,
             )? {
             Ok(stream)
-        } else if let Some(stream) = try_build_streaming_group_by(
+        } else if let Some(stream) = try_build_streaming_group_by_with_key_ranges(
             input,
             keys,
             aggs,
@@ -1640,8 +1733,9 @@ pub fn build_group_by_stream(
             GroupByLowerKind::Groups,
             expr_arena,
             phys_sm,
-            expr_cache,
+            expr_props,
             ctx,
+            key_ranges,
         )? {
             Ok(stream)
         } else {

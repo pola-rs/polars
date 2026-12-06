@@ -714,6 +714,11 @@ impl Expr {
         self.map_unary(FunctionExpr::Truncate { decimals })
     }
 
+    /// Raise the first non-null string as an error. Null rows give null of dtype `Null`.
+    pub fn raise_error(self) -> Self {
+        self.map_unary(FunctionExpr::RaiseError)
+    }
+
     /// Floor underlying floating point array to the lowest integers smaller or equal to the float value.
     #[cfg(feature = "round_series")]
     pub fn floor(self) -> Self {
@@ -1631,6 +1636,12 @@ impl Expr {
     /// Compute the logarithm to a given base.
     pub fn log(self, base: Expr) -> Self {
         self.map_binary(FunctionExpr::Log, base)
+    }
+
+    #[cfg(feature = "log")]
+    /// Compute `self * log(y, base)`, which is 0 where `self` is 0 unless `y` is NaN.
+    pub fn x_log_y(self, y: Expr, base: f64) -> Self {
+        self.map_binary(FunctionExpr::XLogY { base }, y)
     }
 
     #[cfg(feature = "log")]

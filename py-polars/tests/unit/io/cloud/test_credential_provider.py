@@ -637,6 +637,14 @@ def test_credential_provider_python_builder_cache(
             lambda *a, **kw: provider_init(*a, **kw),
         )
 
+        # Other code in this process may also build AWS providers, so only count
+        # the profiles used here.
+        def init_count() -> int:
+            return sum(
+                c.kwargs.get("profile_name") in ("A", "B")
+                for c in provider_init.call_args_list
+            )
+
         cx.setattr(
             pl.CredentialProviderAWS,
             "retrieve_credentials_impl",
@@ -655,17 +663,17 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             )
 
-        assert provider_init.call_count == 0
+        assert init_count() == 0
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             pl.scan_parquet(
@@ -678,12 +686,12 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             ).collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         cx.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
 
@@ -694,12 +702,12 @@ def test_credential_provider_python_builder_cache(
         # +0 due to Rust-side object store cache-hit on build
         # +1 due to Rust-side object store rebuilding on error
 
-        assert provider_init.call_count == 3
+        assert init_count() == 3
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 4
+        assert init_count() == 4
 
     with plmonkeypatch.context() as cx:
         cx.setenv("POLARS_VERBOSE", "1")
@@ -965,6 +973,40 @@ def test_credential_provider_rebuild_clears_cache(
     provider_local.clear_cached_credentials()
 
     assert provider_local() == (updated_credentials, None)
+
+
+def test_gcp_token_with_client_options() -> None:
+    # client options, with or without the prefix, don't conflict with a token
+    for key in (
+        "timeout",
+        "google_timeout",
+        "google_proxy_url",
+        "google_base_url",
+        "read_timeout",
+        "google_read_timeout",
+        "google_randomize_addresses",
+        "disable_system_certificates",
+    ):
+        builder = _init_credential_provider_builder(
+            "auto", "gs://bucket/a.parquet", {"bearer_token": "A", key: "x"}, "test"
+        )
+        assert builder is not None
+        assert isinstance(builder.credential_provider_init, AutoInit)
+        assert builder.credential_provider_init.cls is UserProvidedGCPToken
+
+    # without a token they leave the credentials to the rust side, as before
+    path = "gs://bucket/a.parquet"
+    for key in ("google_timeout", "read_timeout"):
+        assert _init_credential_provider_builder("auto", path, {key: "x"}, "t") is None
+
+    # a credential next to the token still does
+    with pytest.raises(ValueError, match="cannot combine token"):
+        _init_credential_provider_builder(
+            "auto",
+            "gs://bucket/a.parquet",
+            {"bearer_token": "A", "google_service_account": "sa.json"},
+            "test",
+        )
 
 
 def test_user_gcp_token_provider(

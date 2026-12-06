@@ -13,9 +13,10 @@ from polars.exceptions import PolarsInefficientMapWarning
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import JoinStrategy, PolarsIntegerType
+    from polars._typing import EngineType, JoinStrategy, PolarsIntegerType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -505,7 +506,71 @@ def test_streaming_int_range_over_length(
     # cast of the row index would, so that one keeps evaluating `int_range`.
     is_row_index = dtype != pl.Int32
     assert ("with-row-index" in plan) == is_row_index
-    assert ("columnar-function" in plan) != is_row_index
+    assert ("int-range" in plan) != is_row_index
 
     expected = pl.DataFrame({"literal": range(height)}, schema={"literal": dtype})
     assert_frame_equal(q.collect(), expected)
+
+
+@pytest.mark.slow
+def test_streaming_error_does_not_panic_on_teardown(tmp_path: Path, capfd: Any) -> None:
+    # Leaving the task scope at the first error used to cancel a task while a
+    # sibling was joining it: "joined on cancelled task", printed by the panic
+    # hook (caught, the right error was still raised).
+    path = tmp_path / "bad.csv"
+    path.write_text("a\n" + "1\n" * 200_000 + "x\n" + "1\n" * 200_000)
+    lf = pl.scan_csv(path, schema={"a": pl.Int64}).select(pl.col("a").sum())
+    for _ in range(50):
+        with pytest.raises(pl.exceptions.PolarsError):
+            lf.collect(engine="streaming")
+    assert "panicked" not in capfd.readouterr().err
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_streaming_row_index_overflow_is_an_error(engine: EngineType) -> None:
+    # panicked in the streaming engine; the in-memory engine raised
+    offset = 2**32 - 2 if pl.get_index_type() == pl.UInt32 else 2**64 - 2
+    lf = pl.LazyFrame({"a": [1, 2, 3]}).with_row_index(offset=offset)
+    with pytest.raises(pl.exceptions.ComputeError, match="overflows"):
+        lf.collect(engine=engine)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda lf: lf.with_row_index().drop("a"),
+        lambda lf: lf.with_row_index().drop("c"),
+        lambda lf: lf.with_row_index().drop("index"),
+        lambda lf: lf.with_row_index().select("index", "c"),
+        lambda lf: lf.with_row_index().select("c", "index"),
+        lambda lf: lf.with_row_index("i", 5).select("b", "i").slice(2, 3),
+        lambda lf: lf.with_row_index().drop("b").filter(pl.col("a") > 2).tail(3),
+    ],
+)
+def test_streaming_with_row_index_then_projection(
+    build: Callable[[pl.LazyFrame], pl.LazyFrame],
+) -> None:
+    # a projection above `with_row_index` that drops or reorders columns used to panic
+    # in streaming over some sources (scan_database's resolver)
+    lf = pl.LazyFrame({"a": range(10), "b": range(10, 20), "c": range(20, 30)})
+    assert_frame_equal(
+        build(lf).collect(engine="streaming"), build(lf).collect(engine="in-memory")
+    )
+
+
+def test_streaming_input_independent_fallback_skips_input() -> None:
+    lf = pl.LazyFrame({"a": range(10)})
+    s = pl.Series("s", range(5))
+    for q in [lf.select(pl.lit(s).median()), lf.with_columns(m=pl.lit(s).median())]:
+        plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
+        assert "in-memory-map" not in plan
+    assert_frame_equal(
+        lf.select(pl.lit(s).median()).collect(), pl.DataFrame({"s": [2.0]})
+    )
+
+
+def test_streaming_literal_repeat_lowers_to_repeat_node() -> None:
+    q = pl.LazyFrame().select(pl.repeat(1, 10))
+    plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
+    assert '[label="repeat"' in plan
+    assert_frame_equal(q.collect(), pl.select(pl.repeat(1, 10, eager=True)))
