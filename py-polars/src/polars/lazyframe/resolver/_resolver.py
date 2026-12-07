@@ -72,6 +72,16 @@ class LazyFrameResolver(abc.ABC):
             re-resolving.
         """
 
+    def arrow_timestamp_ms_fields(self) -> list[str]:
+        """
+        Names of fields whose physical Arrow type is `timestamp[ms]`.
+
+        The schema alone cannot tell these apart from `date64` and `timestamp[s]`,
+        which also import as `Datetime("ms")` and are never converted to a pyarrow
+        expression. Only fields listed here get one for comparisons.
+        """
+        return []
+
     def cse_eq(self, other: object) -> bool:  # noqa: ARG002
         """
         Equality evaluation of `self` with `other` for common subplan elimination.

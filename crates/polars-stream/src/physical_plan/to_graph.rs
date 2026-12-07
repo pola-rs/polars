@@ -1185,6 +1185,7 @@ fn to_graph_rec<'a>(
                                             ctx.expr_arena,
                                             &pyarrow_compute,
                                             output_schema.as_ref(),
+                                            &[],
                                         )?,
                                     )?;
                                 }
