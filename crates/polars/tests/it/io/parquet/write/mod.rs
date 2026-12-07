@@ -14,7 +14,7 @@ use polars_parquet::parquet::compression::{BrotliLevel, CompressionOptions};
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::parquet::metadata::{Descriptor, SchemaDescriptor};
 use polars_parquet::parquet::page::Page;
-use polars_parquet::parquet::schema::types::{ParquetType, PhysicalType};
+use polars_parquet::parquet::schema::types::{ParquetType, PhysicalType, PrimitiveLogicalType};
 use polars_parquet::parquet::statistics::Statistics;
 use polars_parquet::parquet::write::{
     Compressor, DynIter, DynStreamingIterator, FileWriter, Version, WriteOptions,
@@ -298,4 +298,54 @@ fn test_read_parquet_with_columns() {
         .unwrap();
     assert_eq!(df_read.shape(), (3, 2));
     df_read.equals(&expected);
+}
+
+#[test]
+fn test_writers_reject_unrecognized_logical_type() {
+    // a leaf whose logical type the reader didn't recognise has no annotation to write back
+    let mut leaf = ParquetType::from_physical("col".into(), PhysicalType::Int64);
+    let ParquetType::PrimitiveType(primitive) = &mut leaf else {
+        unreachable!()
+    };
+    primitive.logical_type = Some(PrimitiveLogicalType::Unrecognized);
+    let schema = SchemaDescriptor::new("schema".into(), vec![leaf]);
+    let options = WriteOptions {
+        write_statistics: true,
+        version: Version::V1,
+    };
+
+    let writer = FileWriter::try_new(Cursor::new(vec![]), schema.clone(), options, None, None);
+    let err = writer.err().unwrap().to_string();
+    assert!(err.contains("parquet column 'col'"), "{err}");
+
+    #[cfg(feature = "async")]
+    {
+        use polars_parquet::parquet::write::FileStreamer;
+
+        let mut buf = futures::io::Cursor::new(vec![]);
+        let mut streamer = FileStreamer::new(&mut buf, schema, options, None);
+        assert!(futures::executor::block_on(streamer.end(None)).is_err());
+        assert!(buf.into_inner().is_empty());
+    }
+}
+
+#[test]
+fn test_thrift_schema_ascending_unrecognized_indices() {
+    // they're binary searched, so *must* be ordered
+    let leaves =
+        ["a", "b"].map(|name| ParquetType::from_physical(name.into(), PhysicalType::Int64));
+    let schema = SchemaDescriptor::new("schema".into(), leaves.to_vec());
+    let options = WriteOptions {
+        write_statistics: true,
+        version: Version::V1,
+    };
+    let mut writer = FileWriter::try_new(Cursor::new(vec![]), schema, options, None, None).unwrap();
+    writer.end(None).unwrap();
+    let elements = &writer.metadata().unwrap().schema;
+
+    assert!(ParquetType::try_from_thrift(elements, &[1, 2]).is_ok());
+    let err = ParquetType::try_from_thrift(elements, &[2, 1])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must be ascending"), "{err}");
 }

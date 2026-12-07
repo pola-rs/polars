@@ -839,6 +839,7 @@ def test_pyarrow_dataset_arrow_seconds_comparisons_use_imported_values(
     )
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     dtype = pl.Datetime("ms", zone)
     column = pl.col("t")
     zero = pl.lit(0, dtype)
@@ -872,7 +873,7 @@ def test_pyarrow_dataset_arrow_seconds_comparisons_use_imported_values(
     assert_frame_equal(result, df.filter(column.is_null()))
 
 
-class _TimestampExtension(pa.ExtensionType):
+class _TimestampExtension(pa.ExtensionType):  # type: ignore[misc]
     def __init__(self, storage_type: pa.DataType) -> None:
         super().__init__(storage_type, "tests.timestamp")
 
@@ -899,6 +900,7 @@ def test_pyarrow_dataset_extension_timestamp_zoned_comparisons_stay_in_polars(
     table = pa.table({"t": ext, "id": [0, 1, 2, 3]})
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     one = pl.lit(1, pl.Datetime(unit, "UTC"))
     for predicate in (pl.col("t") == one, pl.col("t") > one, pl.col("t").is_null()):
         capfd.readouterr()
@@ -914,7 +916,7 @@ def test_pyarrow_dataset_extension_timestamp_zoned_comparisons_stay_in_polars(
 
 
 def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
-    class DateExtension(pa.ExtensionType):
+    class DateExtension(pa.ExtensionType):  # type: ignore[misc]
         def __init__(self) -> None:
             super().__init__(pa.date32(), "tests.date")
 
@@ -933,6 +935,7 @@ def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
     )
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     for predicate in (
         pl.col("d") == date(2024, 1, 2),
         pl.col("d") > date(2024, 1, 1),
@@ -952,6 +955,7 @@ def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     table = pa.table({"t": ext, "id": [0, 1, 2, 3]})
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     one = pl.lit(1, pl.Datetime(unit))
     for predicate in (pl.col("t") == one, pl.col("t") > one, pl.col("t").is_null()):
         result = scan.filter(predicate).collect()
@@ -1237,6 +1241,7 @@ def test_pyarrow_dataset_normalized_millisecond_membership(
     haystack = pl.Series([member, None], dtype=pl.Datetime("ms"))
     predicate = pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True)
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     for expr in (predicate, ~predicate):
         capfd.readouterr()
