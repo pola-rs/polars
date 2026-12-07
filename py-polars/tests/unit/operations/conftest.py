@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import cast
 
 import pytest
 
 import polars as pl
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 @pytest.fixture(
@@ -18,5 +15,4 @@ if TYPE_CHECKING:
     ]
 )
 def category_mapping(request: pytest.FixtureRequest) -> pl.Categories:
-    factory: Callable[[], pl.Categories] = request.param
-    return factory()
+    return cast("pl.Categories", request.param())

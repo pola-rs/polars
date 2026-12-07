@@ -104,6 +104,11 @@ pub fn replace_or_default(
         Some(dtype) => dtype,
         None => try_get_supertype(new.dtype(), default.dtype())?,
     };
+    let default = &if cast_may_add_categories(default.dtype(), &return_dtype) {
+        default.clone()
+    } else {
+        default.cast(&return_dtype)?
+    };
     let (old, new) = drop_unused_keys(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if old.is_empty() {
         return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
@@ -183,15 +188,14 @@ fn validate_old(old: &Series) -> PolarsResult<()> {
     Ok(())
 }
 
+/// Whether a cast can add categories. False for nested dtypes, which are cast in full to check them.
 fn cast_may_add_categories(from: &DataType, to: &DataType) -> bool {
-    to.contains_categoricals()
+    to.is_categorical()
         && from != to
-        && (from.contains_dtype_recursive(&DataType::String)
-            || from.contains_categoricals()
-            || from.contains_enums())
+        && (from.is_string() || from.is_categorical() || from.is_enum())
 }
 
-/// Drops Categorical keys absent from the input rows and their paired replacement values.
+/// Drops the keys that can't match a Categorical `s`, with their paired `new` values.
 #[cfg_attr(not(feature = "dtype-categorical"), allow(unused_variables))]
 fn drop_unused_keys(
     s: &Series,
@@ -209,7 +213,8 @@ fn drop_unused_keys(
     {
         let known = to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?;
         let mut kept = &known.is_not_null() | &old.is_null();
-        // Keys absent from `s` are only dropped if casting `new` can add categories.
+        // Keys absent from `s` are only dropped if casting `new` can add categories. Otherwise
+        // `new` is cast before any of it is dropped, so that all of its values are checked.
         let may_add = new_dtype.is_some_and(|dt| cast_may_add_categories(new.dtype(), dt));
         if may_add {
             kept = &kept & &categories_present(s, &known)?;
@@ -217,8 +222,6 @@ fn drop_unused_keys(
         if kept.all() {
             return Ok((known, new));
         }
-        // Unless its cast can add categories, `new` is cast before any of it is dropped, so that
-        // all of its values are checked.
         let new = match new_dtype {
             Some(dtype) if !may_add => new.cast_with_options(dtype, options)?,
             _ => new,
@@ -249,8 +252,8 @@ fn replace_by_single(
     zip_with_default(new, &mask, default)
 }
 
-/// Takes `new` where `mask` is true, else `default`. Only the `default` values used are cast to
-/// `new`'s dtype, as a cast to a Categorical adds them to its categories.
+/// Takes `new` where `mask` is true, else (false or null) `default`. If that cast could add
+/// categories, only the `default` values used are cast to `new`'s dtype.
 fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> PolarsResult<Series> {
     let mut default = default.clone();
     if cast_may_add_categories(default.dtype(), new.dtype()) {
@@ -260,8 +263,6 @@ fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> Po
         } else if mask.all_kleene() == Some(true) {
             default = unused;
         }
-    }
-    if default.dtype() != new.dtype() {
         default = default.cast(new.dtype())?;
     }
     new.zip_with(mask, &default)
