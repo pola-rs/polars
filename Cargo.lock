@@ -1433,6 +1433,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtype-prototype"
+version = "0.1.0"
+dependencies = [
+ "polars-core",
+ "pyo3",
+ "pyo3-polars",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
