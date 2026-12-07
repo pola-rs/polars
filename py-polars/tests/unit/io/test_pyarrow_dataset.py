@@ -650,6 +650,8 @@ def _pyarrow_scan_matches_eager(
     df: pl.DataFrame,
     predicate: pl.Expr,
     capfd: pytest.CaptureFixture[str] | None = None,
+    *,
+    pushed: bool = True,
 ) -> None:
     dataset = pl.scan_pyarrow_dataset(
         ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
@@ -660,8 +662,10 @@ def _pyarrow_scan_matches_eager(
         result = dataset.filter(expr).collect()
         if capfd is not None:
             log = capfd.readouterr().err
-            assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
-            assert "residual predicate: None" in log
+            converted = "converted pyarrow predicate: <pyarrow.compute.Expression "
+            assert (converted in log) == pushed
+            if pushed:
+                assert "residual predicate: None" in log
         assert_frame_equal(result, df.filter(expr))
 
 
@@ -705,14 +709,21 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     # The first instant is outside Python datetime's year range, the second
-    # is between two whole microseconds.
+    # is between two whole microseconds. The first does not fit in nanoseconds,
+    # so it stays in Polars.
     dtype = pl.Datetime(unit, "America/New_York")
     df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
     column = pl.col("ts")
-    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
+    pushed = unit == "ns"
+    _pyarrow_scan_matches_eager(
+        df, column == pl.lit(value, dtype), capfd, pushed=pushed
+    )
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=pushed,
     )
 
 

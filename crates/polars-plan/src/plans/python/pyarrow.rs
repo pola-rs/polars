@@ -625,6 +625,18 @@ fn pyarrow_timestamp_type<'py>(
         .ok()
 }
 
+/// Whether the instant is representable in nanoseconds. Some consumers (Lance) convert
+/// every timestamp predicate to nanoseconds and overflow outside this range, silently
+/// matching other rows.
+#[cfg(feature = "dtype-datetime")]
+fn fits_in_nanoseconds(value: i64, unit: TimeUnit) -> bool {
+    match unit {
+        TimeUnit::Nanoseconds => true,
+        TimeUnit::Microseconds => value.checked_mul(1_000).is_some(),
+        TimeUnit::Milliseconds => value.checked_mul(1_000_000).is_some(),
+    }
+}
+
 // The main engine of converting AnyValue to a python object
 fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, PyAny>> {
     use pyo3::IntoPyObjectExt;
@@ -646,6 +658,9 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
         #[cfg(feature = "dtype-datetime")]
         AnyValue::Datetime(value, time_unit, time_zone) => {
             if let Some(zone) = time_zone {
+                if !fits_in_nanoseconds(value, time_unit) {
+                    return None;
+                }
                 // Use the physical epoch count so Arrow gets the exact instant and dtype.
                 let pa = py.import("pyarrow").ok()?;
                 let dtype = pyarrow_timestamp_type(&pa, time_unit, zone)?;
@@ -701,6 +716,13 @@ fn series_to_pyarrow_values<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'p
         let pa = py.import("pyarrow").ok()?;
         let dtype = pyarrow_timestamp_type(&pa, *unit, zone)?;
         let values: Vec<Option<i64>> = s.datetime().ok()?.physical().iter().collect();
+        if values
+            .iter()
+            .flatten()
+            .any(|v| !fits_in_nanoseconds(*v, *unit))
+        {
+            return None;
+        }
         return pa.call_method1("array", (values, dtype)).ok();
     }
 

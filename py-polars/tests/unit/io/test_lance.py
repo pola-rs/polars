@@ -418,3 +418,26 @@ def test_scan_lance_field_discovery_fetches_dataset_once_with_filters_only(
         unfiltered[0] + 1,
         unfiltered[1] + 1,
     )
+
+
+def test_scan_lance_zoned_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms", tz="UTC"))}
+    )
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms", "UTC"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms", "UTC")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
