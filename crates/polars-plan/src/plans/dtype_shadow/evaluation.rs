@@ -100,6 +100,9 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         return Err("scoped body depth limit");
     }
     let shape = |expr| body_shape(expr, scope, depth + 1);
+    if let Some(receiver @ Expr::Element) = super::group_output::row_transform_input(expr) {
+        return shape(receiver);
+    }
     match expr {
         Expr::Element if matches!(scope, Binding::Element(_)) => Ok(Shape::Rows),
         #[cfg(feature = "dtype-struct")]
@@ -244,7 +247,19 @@ fn eval(
                 );
             },
         };
-        let (body, shape) = scoped_body(evaluation, Binding::Element(element), depth + 1);
+        let scope = Binding::Element(element);
+        if matches!(variant, List | Array { as_list: true }) {
+            let mut body = child(evaluation, scope, depth + 1);
+            // A variable-length list needs one output dtype, not a row-count proof.
+            if !(body.single && body.dtype().is_some())
+                && let Err(reason) = body_shape(evaluation, scope, depth + 1)
+            {
+                body = Node::gap(reason);
+            }
+            bodies.push(body);
+            return Ok(dtype(&bodies[0], 1)?.clone().implode());
+        }
+        let (body, shape) = scoped_body(evaluation, scope, depth + 1);
         bodies.push(body);
         let body_dtype = dtype(&bodies[0], 1)?.clone();
         let shape = shape.ok_or_else(|| unsupported("scoped body shape is unresolved"))?;
@@ -253,9 +268,7 @@ fn eval(
             (Cumulative { .. }, _, Shape::Rows) => {
                 Err(invalid("cumulative evaluation requires a scalar body").operand(1))
             },
-            (List | ListAgg | ArrayAgg | Array { as_list: true }, _, _) => {
-                Ok(DataType::List(Box::new(body_dtype)))
-            },
+            (ListAgg | ArrayAgg, _, Shape::Rows) => Ok(body_dtype.implode()),
             #[cfg(feature = "dtype-array")]
             (Array { as_list: false }, DataType::Array(_, width), Shape::Rows) => {
                 Ok(DataType::Array(Box::new(body_dtype), *width))
