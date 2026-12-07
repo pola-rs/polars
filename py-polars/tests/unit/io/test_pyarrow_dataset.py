@@ -565,8 +565,10 @@ def test_pyarrow_dataset_is_in_nan_list() -> None:
                     assert_frame_equal(
                         lf.filter(predicate).collect(), df.filter(predicate)
                     )
-                    # The membership reaches Arrow instead of reading every row.
-                    assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
+                    # Without null matching the membership reaches Arrow. With it
+                    # the list is kept in Polars (the result is checked either way).
+                    if not nulls_equal:
+                        assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
 
 
 def test_pyarrow_dataset_is_in_float16() -> None:

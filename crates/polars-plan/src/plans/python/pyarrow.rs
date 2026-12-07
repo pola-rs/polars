@@ -707,19 +707,12 @@ fn series_to_pyarrow_isin<'py>(
             .call_method1("isin", (PyList::new(py, &items).ok()?,))
             .ok();
     }
-    // `is_nan` is only defined on floats.
-    if !needle_is_float {
+    // `is_nan` is only defined on floats. With `nulls_equal` a null would have to
+    // match itself, which readers applying SQL null semantics (Lance) get wrong.
+    if !needle_is_float || nulls_equal {
         return None;
     }
-    let mut is_nan = needle.call_method0("is_nan").ok()?;
-    if nulls_equal {
-        // `is_nan` of a null is null, but a null needle is simply not a NaN: `false`.
-        is_nan = needle
-            .call_method0("is_valid")
-            .ok()?
-            .call_method1("__and__", (is_nan,))
-            .ok()?;
-    }
+    let is_nan = needle.call_method0("is_nan").ok()?;
     if items.is_empty() {
         return Some(is_nan);
     }
