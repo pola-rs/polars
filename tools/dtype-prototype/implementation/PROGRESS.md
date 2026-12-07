@@ -1,13 +1,13 @@
 # Type system implementation tracker
 
-**Current:** T1 capture implemented; full unit-suite validation outstanding. The
-[prototype tracker](../PROGRESS.md) and its M0–M6 results are historical; they do not count as
-completion of the [implementation plan](PLAN.md).
+**Current:** T1 complete. **Next:** T2, a native resolver contract and the unchanged covariance
+test. The [prototype tracker](../PROGRESS.md) and its M0–M6 results are historical; they do not
+count as completion of the [implementation plan](PLAN.md).
 
 | ID / milestone file                            | State    | Exit evidence to record                                     |
 | ---------------------------------------------- | -------- | ----------------------------------------------------------- |
-| [T1 — Original calls](milestones/T1.md)        | Active   | Pre/post-rewrite observations and observer-off control      |
-| [T2 — Rust contract](milestones/T2.md)         | Pending  | Native and Python agreement; explicit diagnostic boundaries |
+| [T1 — Original calls](milestones/T1.md)        | Complete | Four traced cases; full-suite failures reproduced trace-off |
+| [T2 — Rust contract](milestones/T2.md)         | Ready    | Native and Python agreement; explicit diagnostic boundaries |
 | [T3 — Signatures](milestones/T3.md)            | Pending  | Independent signature fixtures and overlap check            |
 | [T4 — Literals](milestones/T4.md)              | Pending  | Typed/untyped and folded/unfolded comparison                |
 | [T5 — Semantic coverage](milestones/T5.md)     | Pending  | Reviewed operation/domain ledger                            |
