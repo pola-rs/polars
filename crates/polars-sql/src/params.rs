@@ -30,6 +30,16 @@ impl Default for QueryParams {
     }
 }
 
+impl QueryParams {
+    /// Whether no parameter has a value.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Positional(values) => values.is_empty(),
+            Self::Named(values) => values.is_empty(),
+        }
+    }
+}
+
 /// The parameter a placeholder refers to.
 #[derive(Clone, Copy)]
 enum ParamRef<'a> {
