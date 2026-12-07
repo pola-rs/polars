@@ -1,14 +1,22 @@
 # Type system implementation tracker
 
-**Status:** T1–T6 shadow implementation and validation complete. [T7](milestones/T7.md) is a **no-go
-for a production switch**. No production inference rule, public Python API or default CI lane has
-been changed. T8–T10 remain separate proposals; no further implementation is queued. The
+**Status:** Built-in expression dtype coverage is active, **shadow-only**. The
+[source inventory](milestones/C0.md) counts 456 DSL and 434 IR operation paths, **not** 890 distinct
+operations. The original T6 baseline has fixture evidence for parts of 15 DSL paths and three-way
+observations on 10. The next batch matches the original [boolean](milestones/C1.md),
+[string](milestones/C2-string.md), [temporal](milestones/C4.md), [aggregation](milestones/C5.md) and
+[binary operator](milestones/C6.md) enums directly. The
+[column replacement and literal observations](milestones/C3.md) are shared across families. No
+percentage of fully covered domains is established. Track rule domains and real-query observation
+separately; gaps and known discrepancies are not agreements. SQL-specific rules, eager Series paths
+bypassing expressions, extension contracts, shape and effects are separate targets. T1–T6 remain the
+validated baseline; [T7](milestones/T7.md) remains a **no-go for a production switch**. The
 [prototype tracker](../PROGRESS.md) is historical.
 
-**Final result:** the strict focused suite passed on both affinities (181 passed, 10 documented
-xfails each). Every full T6 lane met all five family gates, with 16 exact known findings, zero
-unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass overall:
-all failing node IDs reproduced with observation off. See the
+**T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
+documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
+zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
+overall: all failing node IDs reproduced with observation off. See the
 [final integration results](milestones/T6.md#final-integration-strict-gate-on-existing-unit-tests),
 [coverage ledger](COVERAGE-v1.md),
 [planning benchmark](T6-validation-tooling.md#integrated-t6-release-measurement) and

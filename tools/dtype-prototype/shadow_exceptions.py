@@ -2,6 +2,8 @@
 
 import json
 
+from late_fields import eager_unary_cases
+
 
 _KEY = (
     "source",
@@ -30,6 +32,10 @@ def _key(record):
     return json.dumps([record.get(k) for k in _KEY], sort_keys=True)
 
 
+def col(name, dtype):
+    return {"column": name, "dtype": dtype}
+
+
 def _entries():
     for engine in ("streaming", "in-memory"):
         base = dict(
@@ -41,6 +47,171 @@ def _entries():
             engine=engine,
         )
         column = {"column": "x", "dtype": "UInt8"}
+        # These queries acquire a field before a kernel rejects the dtype.
+        for operation, params, operands, diagnostic in (
+            (
+                "is_nan",
+                {},
+                [col("x", {"Decimal": [38, 1]})],
+                "operand[0]: classification requires a primitive number or Null",
+            ),
+            (
+                "any_horizontal",
+                {},
+                [col("x", "Boolean"), col("y", "String")],
+                "operand[1]: reduction requires Boolean-convertible input",
+            ),
+            (
+                "is_between",
+                {"closed": "both"},
+                [
+                    col("x", "List(Int64)"),
+                    col("y", "List(Int64)"),
+                    col("y", "List(Int64)"),
+                ],
+                "operand[0]: is_between requires ordered scalar operands",
+            ),
+            (
+                "is_close",
+                {"abs_tol": 0.0, "rel_tol": 1e-9, "nans_equal": False},
+                [col("x", "String"), col("y", "String")],
+                "operand[0]: is_close requires a numeric comparison domain",
+            ),
+            (
+                "all_horizontal",
+                {},
+                [col("s", "String")],
+                "operand[0]: reduction requires Boolean-convertible input",
+            ),
+        ):
+            record = dict(
+                base,
+                scope="select",
+                output="out",
+                aliases=["out"],
+                operation=operation,
+                parameters=params,
+                inputs=operands,
+                diagnostic_kind="Invalid",
+                diagnostic=diagnostic,
+                planned="Boolean",
+            )
+            yield (
+                "C1: boolean field before operand rejection",
+                record | {"error": "InvalidOperation", "phase": "planned"},
+            )
+            if operation == "all_horizontal":
+                yield (
+                    "C1: all-null String bypasses truth conversion",
+                    record
+                    | {
+                        "phase": "returned",
+                        "actual": "Boolean",
+                        "plan_actual_matches": True,
+                    },
+                )
+        yield (
+            "C4: year field before operand rejection",
+            dict(
+                base,
+                operation="dt.year",
+                output="x",
+                inputs=[col("x", "Int64")],
+                diagnostic_kind="Invalid",
+                diagnostic="operand[0]: expected Date or Datetime",
+                planned="Int32",
+                phase="planned",
+                error="InvalidOperation",
+            ),
+        )
+        if engine == "in-memory":
+            yield (
+                "C1: between field before incompatible literal bounds",
+                dict(
+                    base,
+                    operation="is_between",
+                    output="literal",
+                    parameters={"closed": "both"},
+                    inputs=[{"int": "2"}, {"typed": "String"}, {"typed": "String"}],
+                    diagnostic_kind="Invalid",
+                    diagnostic="is_between operands require a common ordering domain",
+                    planned="Boolean",
+                    phase="planned",
+                    error="ComputeError",
+                ),
+            )
+            for op, name, dt, params, planned, error, reason in eager_unary_cases():
+                yield (
+                    "C1–C5: eager field before operand rejection",
+                    dict(
+                        base,
+                        operation=op,
+                        output=name,
+                        inputs=[col(name, dt)],
+                        parameters=params,
+                        diagnostic_kind="Invalid",
+                        diagnostic=reason,
+                        planned=planned,
+                        phase="planned",
+                        error=error,
+                    ),
+                )
+            for op in ("all_horizontal", "any_horizontal"):
+                yield (
+                    "C1: horizontal field before list rejection",
+                    dict(
+                        base,
+                        operation=op,
+                        output="cola",
+                        inputs=[
+                            col("cola", {"Decimal": [38, 2]}),
+                            col("colb", "List(Int64)"),
+                            col("colc", "String"),
+                            col("cold", "String"),
+                            col("cole", "Int64"),
+                        ],
+                        diagnostic_kind="Invalid",
+                        diagnostic="operand[1]: reduction requires Boolean-convertible input",
+                        planned="Boolean",
+                        phase="planned",
+                        error="InvalidOperation",
+                    ),
+                )
+            for args, unit, error, reason in (
+                (
+                    [{"typed": "Time"}, {"typed": "Time"}],
+                    "day",
+                    "InvalidOperation",
+                    "date_diff with a calendar unit cannot use Time",
+                ),
+                (
+                    [{"int": "1"}, {"int": "2"}],
+                    "day",
+                    "InvalidOperation",
+                    "operand[0]: expected Date, Datetime, Time or Null",
+                ),
+                (
+                    [{"typed": "Date"}, {"typed": "Time"}],
+                    "hour",
+                    "SchemaMismatch",
+                    "Time has no common temporal dtype with Date or Datetime",
+                ),
+            ):
+                yield (
+                    "C4: date_diff field before operand rejection",
+                    dict(
+                        base,
+                        operation="date_diff",
+                        inputs=args,
+                        output="literal",
+                        parameters={"unit": unit},
+                        diagnostic_kind="Invalid",
+                        diagnostic=reason,
+                        planned="Int64",
+                        phase="planned",
+                        error=error,
+                    ),
+                )
         for value, element in (
             (255, "UInt8"),
             (256, "UInt16"),

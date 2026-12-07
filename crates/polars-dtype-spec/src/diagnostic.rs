@@ -29,7 +29,7 @@ impl Diagnostic {
         }
     }
 
-    pub(super) fn at(mut self, segment: impl Into<String>) -> Self {
+    pub fn at(mut self, segment: impl Into<String>) -> Self {
         self.path.push(segment.into());
         self
     }
@@ -38,7 +38,7 @@ impl Diagnostic {
         self.at(format!("field[{name:?}]"))
     }
 
-    pub(super) fn operand(self, index: usize) -> Self {
+    pub fn operand(self, index: usize) -> Self {
         self.at(format!("operand[{index}]"))
     }
 }
@@ -59,15 +59,15 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
-pub(super) fn unsupported(reason: &'static str) -> Diagnostic {
+pub fn unsupported(reason: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Unsupported, reason)
 }
 
-pub(super) fn invalid(reason: &'static str) -> Diagnostic {
+pub fn invalid(reason: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Invalid, reason)
 }
 
-pub(super) fn malformed(reason: &'static str) -> Diagnostic {
+pub fn malformed(reason: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Malformed, reason)
 }
 

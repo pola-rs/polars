@@ -23,17 +23,28 @@ pub(super) fn validate_for(op: &Operation, dtype: &DataType) -> Result<(), Diagn
 }
 
 pub(super) fn validate(dtype: &DataType) -> Result<(), Diagnostic> {
+    validate_metadata(dtype, false)
+}
+
+/// Validate the concrete logical metadata that an independent built-in rule may inspect.
+pub fn validate_concrete(dtype: &DataType) -> Result<(), Diagnostic> {
+    validate_metadata(dtype, true)
+}
+
+fn validate_metadata(dtype: &DataType, all_builtins: bool) -> Result<(), Diagnostic> {
     use DataType::*;
     match dtype {
         Unknown(_) => Err(unsupported("unresolved dtype")),
-        Array(inner, _) | List(inner) => validate(inner).map_err(|e| e.at("element")),
+        Array(inner, _) | List(inner) => {
+            validate_metadata(inner, all_builtins).map_err(|e| e.at("element"))
+        },
         Struct(fields) => {
             let mut names = PlHashSet::with_capacity(fields.len());
             for f in fields {
                 if !names.insert(f.name()) {
                     return Err(malformed("duplicate struct field").field(f.name()));
                 }
-                validate(f.dtype()).map_err(|e| e.field(f.name()))?;
+                validate_metadata(f.dtype(), all_builtins).map_err(|e| e.field(f.name()))?;
             }
             Ok(())
         },
@@ -57,6 +68,15 @@ pub(super) fn validate(dtype: &DataType) -> Result<(), Diagnostic> {
         | Date
         | Datetime(_, None)
         | Duration(_) => Ok(()),
+        UInt128 | Time | Binary | BinaryOffset | Datetime(_, Some(_)) if all_builtins => Ok(()),
+        dt if all_builtins && (dt.is_enum() || dt.is_categorical()) => Ok(()),
+        #[cfg(feature = "dtype-map")]
+        Map(k, v) if all_builtins => {
+            validate_concrete(k).map_err(|e| e.at("key"))?;
+            k.ensure_valid_map_key()
+                .map_err(|_| malformed("invalid map key dtype").at("key"))?;
+            validate_concrete(v).map_err(|e| e.at("value"))
+        },
         _ => Err(unsupported("dtype family outside the prototype")),
     }
 }

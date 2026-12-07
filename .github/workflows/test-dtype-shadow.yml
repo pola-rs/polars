@@ -75,7 +75,10 @@ jobs:
           pytest -n 2 -q -rx -p dtype_shadow --dtype-shadow-require-comparisons \
             --dtype-shadow-require-family covariance --dtype-shadow-require-family literal \
             --dtype-shadow-require-family structural --dtype-shadow-require-family arithmetic \
-            --dtype-shadow-require-family domain --dtype-shadow-report "$prefix.json" \
+            --dtype-shadow-require-family domain --dtype-shadow-require-family boolean \
+            --dtype-shadow-require-family string --dtype-shadow-require-family temporal \
+            --dtype-shadow-require-family aggregate --dtype-shadow-require-family binary \
+            --dtype-shadow-report "$prefix.json" \
             tools/dtype-prototype 2>&1 | tee "$prefix.log"
           test -s "$prefix.json" && test -s "$prefix.json.jsonl"
       - name: Run focused typing suite (in-memory engine)
@@ -109,7 +112,10 @@ jobs:
             --dtype-shadow-require-comparisons \
             --dtype-shadow-require-family covariance --dtype-shadow-require-family literal \
             --dtype-shadow-require-family structural --dtype-shadow-require-family arithmetic \
-            --dtype-shadow-require-family domain --dtype-shadow-report "$REPORT_DIR/$lane.json" \
+            --dtype-shadow-require-family domain --dtype-shadow-require-family boolean \
+            --dtype-shadow-require-family string --dtype-shadow-require-family temporal \
+            --dtype-shadow-require-family aggregate --dtype-shadow-require-family binary \
+            --dtype-shadow-report "$REPORT_DIR/$lane.json" \
             tests/unit 2>&1 | tee "$REPORT_DIR/$lane.log"
           test -s "$REPORT_DIR/$lane.json" && test -s "$REPORT_DIR/$lane.json.jsonl"
       - name: Run eligible unit tests (in-memory engine)

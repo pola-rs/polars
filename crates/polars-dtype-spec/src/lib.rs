@@ -3,10 +3,10 @@ mod signatures;
 mod structural;
 mod validity;
 
-pub use diagnostic::{Diagnostic, DiagnosticKind};
-use diagnostic::{invalid, malformed, unsupported};
+pub use diagnostic::{Diagnostic, DiagnosticKind, invalid, malformed, unsupported};
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::DataType;
+pub use validity::validate_concrete;
 
 #[derive(Debug)]
 pub enum Operand {
@@ -61,6 +61,24 @@ impl Operation {
 }
 
 type Resolution = Result<DataType, Diagnostic>;
+
+/// Check the metadata boundary around a rule on the caller's own operation representation.
+pub fn resolve_builtin(
+    inputs: &[Operand],
+    rule: impl FnOnce(&[Operand]) -> Resolution,
+) -> Resolution {
+    for (index, input) in inputs.iter().enumerate() {
+        if let Operand::Typed(dt) = input {
+            validate_concrete(dt).map_err(|e| e.operand(index))?;
+        }
+    }
+    let result = rule(inputs)?;
+    validate_concrete(&result).map_err(|mut e| {
+        e.kind = DiagnosticKind::Internal;
+        e.at("output")
+    })?;
+    Ok(result)
+}
 
 /// Resolve one original operation without consulting the planner or executing its operands.
 pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {

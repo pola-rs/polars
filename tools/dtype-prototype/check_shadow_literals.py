@@ -116,5 +116,9 @@ def test_opaque_operands_are_not_int_literals(shadow_report):
     records = shadow_report()["records"]
     assert {r["output"] for r in records} == {"unknown", "float_literal", "sequence"}
     for r in records:
-        assert r["oracle"] is None
-        assert r["diagnostic_kind"] == "Unsupported"
+        if r["output"] == "sequence":
+            assert r["inputs"][1] == {"series": "Int32"}
+            assert r["oracle"] == "List(Int32)" and r["actual_matches"] is True
+        else:
+            assert r["oracle"] is None
+            assert r["diagnostic_kind"] == "Unsupported"

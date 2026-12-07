@@ -1,0 +1,40 @@
+use polars_core::prelude::DataType;
+use polars_dtype_spec::{Diagnostic, Operand, Operation, malformed, resolve, unsupported};
+
+use crate::prelude::*;
+
+pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagnostic> {
+    let [left, right] = inputs else {
+        return Err(malformed("binary operator requires two operands"));
+    };
+    let same = match (left, right) {
+        (Operand::Typed(a), Operand::Typed(b)) if a == b => Some(a),
+        _ => None,
+    };
+    let number = same.filter(|dt| dt.is_primitive_numeric());
+    let comparison = same.is_some_and(|dt| {
+        dt.is_primitive_numeric() || matches!(dt, DataType::Boolean | DataType::String)
+    });
+    let gap = || unsupported("binary operand combination outside covered domain");
+    use Operator::*;
+    match op {
+        Eq if !comparison => resolve(Operation::Equal, inputs),
+        Eq | EqValidity | NotEq | NotEqValidity | Lt | LtEq | Gt | GtEq => {
+            comparison.then_some(DataType::Boolean).ok_or_else(gap)
+        },
+        Plus if number.is_none() => resolve(Operation::Add, inputs),
+        Minus if number.is_none() => resolve(Operation::Subtract, inputs),
+        Plus | Minus | Multiply | FloorDivide | Modulus => number.cloned().ok_or_else(gap),
+        TrueDivide => match number {
+            Some(dt) if dt.is_integer() => Ok(DataType::Float64),
+            Some(dt) => Ok(dt.clone()),
+            None => resolve(Operation::TrueDivide, inputs),
+        },
+        And | Or | Xor => same
+            .filter(|dt| dt.is_integer() || dt.is_bool())
+            .cloned()
+            .ok_or_else(gap),
+        LogicalAnd | LogicalOr => same.filter(|dt| dt.is_bool()).cloned().ok_or_else(gap),
+        RustDivide | TruncDivide => Err(unsupported("no independent division rule yet")),
+    }
+}

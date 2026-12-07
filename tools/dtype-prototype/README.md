@@ -26,6 +26,14 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Carg
 The private module lives in `.venv`, not in Python Polars. The crate is a non-default workspace
 member; `--workspace` checks compile it. The comparison suite is opt-in.
 
+For the [source inventory](implementation/milestones/C0.md), install
+`tools/dtype-prototype/c0-requirements.txt` in the same environment and run
+`.venv/bin/python tools/dtype-prototype/c0_inventory.py` (`--detail` for source paths and gates).
+This checks drift against Rust declarations, not whether all those operations are independently
+typed. New [family rules](implementation/milestones/C6.md) match the original DSL variants in
+`polars-plan` and run on real expressions; they do not need a duplicate enum or private Python
+operation name.
+
 The lowering tests require the `dtype-trace` feature above. They run their queries in isolated
 processes with `POLARS_DTYPE_TRACE=1` and `0`. Set it to `1` before starting a process to see the
 select trace on stderr yourself. Ordinary `make build` omits the instrumentation.

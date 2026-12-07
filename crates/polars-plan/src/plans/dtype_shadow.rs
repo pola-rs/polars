@@ -2,8 +2,16 @@
 
 use std::cell::RefCell;
 
+mod aggregate;
+mod binary;
+mod boolean;
+#[cfg(feature = "strings")]
+mod string;
+#[cfg(feature = "temporal")]
+mod temporal;
+
 use polars_core::prelude::*;
-use polars_dtype_spec::{Operand, Operation, resolve};
+use polars_dtype_spec::{Diagnostic, Operand, Operation, resolve, resolve_builtin};
 use serde_json::{Value, json};
 
 use crate::prelude::*;
@@ -115,9 +123,13 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
                 LiteralValue::Dyn(DynLiteralValue::Int(v)) => {
                     (Operand::IntLiteral(*v), json!({"int": v.to_string()}))
                 },
-                LiteralValue::Scalar(s) if s.dtype().is_integer() => (
+                LiteralValue::Scalar(s) => (
                     Operand::Typed(s.dtype().clone()),
                     json!({"typed": describe(s.dtype())}),
+                ),
+                LiteralValue::Series(s) => (
+                    Operand::Typed(s.dtype().clone()),
+                    json!({"series": describe(s.dtype())}),
                 ),
                 _ => return Node::gap("unsupported literal"),
             };
@@ -147,19 +159,79 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
 fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
     let mut parameters = json!({});
     let mut output = None;
+    let argument = |arg: &Expr| child(arg, schema, depth + 1);
     let (name, family, op, args): (_, _, _, Vec<&Expr>) = match expr {
+        Expr::Agg(f) => {
+            let (name, params, input) = aggregate::describe(f);
+            return Some(observe(
+                name,
+                "aggregate",
+                params,
+                None,
+                std::iter::once(argument(input)),
+                |args| resolve_builtin(args, |args| aggregate::infer(f, args)),
+            ));
+        },
         Expr::BinaryExpr { left, op, right } => {
-            let (name, family, op) = match op {
-                Operator::Plus => ("add", "structural", Operation::Add),
-                Operator::Minus => ("sub", "arithmetic", Operation::Subtract),
-                Operator::Eq => ("eq", "domain", Operation::Equal),
-                Operator::TrueDivide => ("truediv", "literal", Operation::TrueDivide),
-                _ => return None,
+            let (name, family) = match op {
+                Operator::Plus => ("add", "structural"),
+                Operator::Minus => ("sub", "arithmetic"),
+                Operator::Eq => ("eq", "domain"),
+                Operator::TrueDivide => ("truediv", "literal"),
+                Operator::LogicalAnd => ("logical_and", "binary"),
+                Operator::LogicalOr => ("logical_or", "binary"),
+                _ => (&*op.to_string(), "binary"),
             };
-            (name, family, op, vec![left, right])
+            return Some(observe(
+                name,
+                family,
+                parameters,
+                None,
+                [left, right]
+                    .into_iter()
+                    .map(|arg| child(arg, schema, depth + 1)),
+                |args| resolve_builtin(args, |args| binary::infer(*op, args)),
+            ));
         },
         Expr::Function { input, function } => {
+            use FunctionExpr as F;
+            let args = input.iter().map(argument);
             let (name, family, op) = match function {
+                FunctionExpr::Boolean(f) => {
+                    let output = input.is_empty().then(|| f.to_string().into());
+                    return Some(function_call(
+                        f,
+                        "boolean",
+                        boolean::parameters(f),
+                        output,
+                        args,
+                        boolean::infer,
+                    ));
+                },
+                #[cfg(feature = "strings")]
+                FunctionExpr::StringExpr(f) => {
+                    let output = (input.is_empty() && matches!(f, StringFunction::Format { .. }))
+                        .then(crate::constants::get_literal_name);
+                    return Some(function_call(
+                        f,
+                        "string",
+                        string::parameters(f),
+                        output,
+                        args,
+                        string::infer,
+                    ));
+                },
+                #[cfg(feature = "temporal")]
+                FunctionExpr::TemporalExpr(f) => {
+                    return Some(function_call(
+                        f,
+                        "temporal",
+                        temporal::parameters(f),
+                        None,
+                        args,
+                        temporal::infer,
+                    ));
+                },
                 FunctionExpr::Correlation {
                     method: CorrelationMethod::Covariance(ddof),
                 } => {
@@ -188,19 +260,232 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                         Operation::Field(field.to_string()),
                     )
                 },
-                _ => return None,
+                // Outside the currently observed families. Keep this explicit: a new DSL
+                // operation must either acquire a rule or be recorded as unobserved.
+                F::BinaryExpr(_)
+                | F::ListExpr(_)
+                | F::Pow(_)
+                | F::Sql(_)
+                | F::TruncArith(_)
+                | F::Correlation { .. }
+                | F::Coalesce
+                | F::Negate
+                | F::NullCount
+                | F::Mm3Hash
+                | F::FillNull
+                | F::FillNullWithStrategy(_)
+                | F::Append { .. }
+                | F::ShiftAndFill
+                | F::Shift
+                | F::DropNans
+                | F::DropNulls
+                | F::Quantile { .. }
+                | F::ArgUnique
+                | F::ArgMin
+                | F::ArgMax
+                | F::ArgSort { .. }
+                | F::MinBy
+                | F::MaxBy
+                | F::Product
+                | F::Repeat
+                | F::AsList
+                | F::Reverse
+                | F::Unique(_)
+                | F::RaiseError
+                | F::UpperBound
+                | F::LowerBound
+                | F::ConcatExpr(_)
+                | F::ToPhysical
+                | F::SetSortedFlag(_)
+                | F::FoldHorizontal { .. }
+                | F::ReduceHorizontal { .. }
+                | F::MaxHorizontal
+                | F::MinHorizontal
+                | F::SumHorizontal { .. }
+                | F::MeanHorizontal { .. }
+                | F::GatherEvery { .. }
+                | F::ExtendConstant
+                | F::RowEncode { .. } => return None,
+                #[cfg(feature = "dtype-array")]
+                F::ArrayExpr(_) | F::Reshape(_) => return None,
+                #[cfg(feature = "dtype-map")]
+                F::MapExpr(_) => return None,
+                #[cfg(feature = "dtype-struct")]
+                F::StructExpr(_)
+                | F::AsStruct
+                | F::ValueCounts { .. }
+                | F::CumReduceHorizontal { .. }
+                | F::CumFoldHorizontal { .. }
+                | F::CumSumHorizontal
+                | F::RowDecode { .. } => return None,
+                #[cfg(feature = "dtype-decimal")]
+                F::DecimalArith { .. } => return None,
+                #[cfg(feature = "dtype-categorical")]
+                F::Categorical(_) => return None,
+                #[cfg(feature = "dtype-extension")]
+                F::Extension(_) => return None,
+                #[cfg(feature = "bitwise")]
+                F::Bitwise(_) => return None,
+                #[cfg(feature = "business")]
+                F::Business(_) => return None,
+                #[cfg(feature = "abs")]
+                F::Abs => return None,
+                #[cfg(feature = "hist")]
+                F::Hist { .. } => return None,
+                #[cfg(feature = "row_hash")]
+                F::Hash(_) => return None,
+                #[cfg(feature = "arg_where")]
+                F::ArgWhere => return None,
+                #[cfg(feature = "index_of")]
+                F::IndexOf => return None,
+                #[cfg(feature = "search_sorted")]
+                F::SearchSorted { .. } => return None,
+                #[cfg(feature = "range")]
+                F::Range(_) => return None,
+                #[cfg(feature = "trigonometry")]
+                F::Trigonometry(_) | F::Atan2 => return None,
+                #[cfg(feature = "sign")]
+                F::Sign => return None,
+                #[cfg(feature = "rolling_window")]
+                F::RollingExpr { .. } => return None,
+                #[cfg(feature = "rolling_window_by")]
+                F::RollingExprBy { .. } => return None,
+                #[cfg(feature = "mode")]
+                F::Mode { .. } => return None,
+                #[cfg(feature = "moment")]
+                F::Skew(_) | F::Kurtosis(..) => return None,
+                #[cfg(feature = "repeat_by")]
+                F::RepeatBy => return None,
+                #[cfg(feature = "rank")]
+                F::Rank { .. } => return None,
+                #[cfg(feature = "round_series")]
+                F::Clip { .. }
+                | F::Round { .. }
+                | F::RoundSF { .. }
+                | F::Truncate { .. }
+                | F::Floor
+                | F::Ceil => return None,
+                #[cfg(feature = "top_k")]
+                F::TopK { .. } | F::TopKBy { .. } => return None,
+                #[cfg(feature = "cum_agg")]
+                F::CumCount { .. }
+                | F::CumSum { .. }
+                | F::CumProd { .. }
+                | F::CumMin { .. }
+                | F::CumMax { .. } => return None,
+                #[cfg(feature = "unique_counts")]
+                F::UniqueCounts => return None,
+                #[cfg(feature = "approx_unique")]
+                F::ApproxNUnique => return None,
+                #[cfg(feature = "approx_quantile")]
+                F::ApproxQuantile { .. } => return None,
+                #[cfg(feature = "diff")]
+                F::Diff(_) => return None,
+                #[cfg(feature = "pct_change")]
+                F::PctChange => return None,
+                #[cfg(feature = "interpolate")]
+                F::Interpolate(_) => return None,
+                #[cfg(feature = "interpolate_by")]
+                F::InterpolateBy => return None,
+                #[cfg(feature = "log")]
+                F::Entropy { .. }
+                | F::XLogY { .. }
+                | F::Log
+                | F::Log1p
+                | F::Exp
+                | F::Erf
+                | F::Erfc => return None,
+                #[cfg(feature = "peaks")]
+                F::PeakMin | F::PeakMax => return None,
+                #[cfg(feature = "cutqcut")]
+                F::Cut { .. } | F::QCut { .. } | F::Bin(_) => return None,
+                #[cfg(feature = "rle")]
+                F::RLE | F::RLEID => return None,
+                #[cfg(feature = "random")]
+                F::Random { .. } => return None,
+                #[cfg(feature = "ffi_plugin")]
+                F::FfiPlugin { .. } => return None,
+                #[cfg(feature = "ewma")]
+                F::EwmMean { .. } | F::EwmSum { .. } | F::EwmStd { .. } | F::EwmVar { .. } => {
+                    return None;
+                },
+                #[cfg(feature = "ewma_by")]
+                F::EwmMeanBy { .. } | F::EwmSumBy { .. } => return None,
+                #[cfg(feature = "replace")]
+                F::Replace | F::ReplaceStrict { .. } => return None,
+                #[cfg(feature = "reinterpret")]
+                F::Reinterpret(..) => return None,
             };
             (name, family, op, input.iter().collect())
         },
-        _ => return None,
+        // These bind operands or name outputs rather than providing a call to check.
+        Expr::Element
+        | Expr::Alias(..)
+        | Expr::Column(_)
+        | Expr::Literal(_)
+        | Expr::Selector(_) => {
+            return None;
+        },
+        #[cfg(feature = "dtype-struct")]
+        Expr::Field(_) | Expr::StructEval { .. } => return None,
+        #[cfg(feature = "dynamic_group_by")]
+        Expr::Rolling { .. } => return None,
+        Expr::DataTypeFunction(_)
+        | Expr::Cast { .. }
+        | Expr::Sort { .. }
+        | Expr::Gather { .. }
+        | Expr::SortBy { .. }
+        | Expr::Ternary { .. }
+        | Expr::Explode { .. }
+        | Expr::Filter { .. }
+        | Expr::Over { .. }
+        | Expr::Slice { .. }
+        | Expr::KeepName(_)
+        | Expr::Len
+        | Expr::AnonymousFunction { .. }
+        | Expr::Eval { .. }
+        | Expr::SubPlan(..)
+        | Expr::RenameAlias { .. }
+        | Expr::PipeWithDtype { .. }
+        | Expr::Display { .. } => return None,
     };
+    Some(observe(
+        name,
+        family,
+        parameters,
+        output,
+        args.into_iter().map(|arg| child(arg, schema, depth + 1)),
+        |args| resolve(op, args),
+    ))
+}
+
+fn function_call<F: std::fmt::Display>(
+    f: &F,
+    family: &str,
+    parameters: Value,
+    output: Option<PlSmallStr>,
+    args: impl ExactSizeIterator<Item = Node>,
+    rule: fn(&F, &[Operand]) -> Result<DataType, Diagnostic>,
+) -> Node {
+    observe(&f.to_string(), family, parameters, output, args, |args| {
+        resolve_builtin(args, |args| rule(f, args))
+    })
+}
+
+fn observe(
+    name: &str,
+    family: &str,
+    parameters: Value,
+    mut output: Option<PlSmallStr>,
+    args: impl ExactSizeIterator<Item = Node>,
+    infer: impl FnOnce(&[Operand]) -> Result<DataType, Diagnostic>,
+) -> Node {
     let mut inputs = Vec::with_capacity(args.len());
     let mut operands = Vec::with_capacity(args.len());
     let mut folded = false;
     let mut single = true;
     let mut defect = None;
-    for (i, arg) in args.into_iter().enumerate() {
-        let node = child(arg, schema, depth + 1);
+    for (i, node) in args.enumerate() {
         single &= node.single;
         if let Some(kind @ ("Internal" | "Malformed")) =
             node.description["diagnostic_kind"].as_str()
@@ -235,7 +520,7 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
             inputs.push(desc);
         }
     }
-    let family = if matches!(op, Operation::Add | Operation::TrueDivide)
+    let family = if matches!(name, "add" | "truediv")
         && operands
             .iter()
             .any(|o| matches!(o, Operand::Typed(dt) if dt.is_decimal() || dt.is_temporal()))
@@ -258,7 +543,7 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
             Some(reason.to_owned()),
         )
     } else {
-        match resolve(op, &operands) {
+        match infer(&operands) {
             Ok(dt) => (Some(dt), None, None),
             Err(d) => (None, Some(format!("{:?}", d.kind)), Some(d.to_string())),
         }
@@ -267,12 +552,12 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
         "operation": name, "family": family, "parameters": parameters, "inputs": inputs,
         "oracle": dtype.as_ref().map(describe), "diagnostic_kind": kind, "diagnostic": diagnostic,
     });
-    Some(Node {
+    Node {
         name: output,
         single,
         operand: dtype.map(Operand::Typed),
         description,
-    })
+    }
 }
 
 struct Call {
@@ -332,6 +617,7 @@ impl Observation {
         })?;
         let (exprs, input, scope) = match original(plan) {
             DslPlan::Select { expr, input, .. } => (expr, input, "select"),
+            DslPlan::HStack { exprs, input, .. } => (exprs, input, "with_columns"),
             DslPlan::GroupBy {
                 aggs,
                 input,
@@ -351,17 +637,7 @@ impl Observation {
                 aliases.push(name);
                 expr = inner;
             }
-            if scope == "group_by"
-                && !matches!(
-                    expr,
-                    Expr::Function {
-                        function: FunctionExpr::Correlation {
-                            method: CorrelationMethod::Covariance(_)
-                        },
-                        ..
-                    }
-                )
-            {
+            if scope == "group_by" && !group_scalar(expr) {
                 continue;
             }
             let Some(node) = call(expr, schema, 0) else {
@@ -455,6 +731,20 @@ impl Observation {
         for c in &mut self.calls {
             c.record["error"] = json!(kind);
         }
+    }
+}
+
+fn group_scalar(expr: &Expr) -> bool {
+    match expr {
+        Expr::Agg(f) => matches!(aggregate::describe(f).2, Expr::Column(_)),
+        Expr::Function { function, .. } => match function {
+            FunctionExpr::Correlation {
+                method: CorrelationMethod::Covariance(_),
+            } => true,
+            FunctionExpr::Boolean(f) => boolean::group_scalar(f),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
