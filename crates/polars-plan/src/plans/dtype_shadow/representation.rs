@@ -241,6 +241,8 @@ pub(super) fn dtype_function(f: &DataTypeFunction) -> Result<DataType, Diagnosti
 
 fn selector_name(selector: &DataTypeSelector) -> Option<&'static str> {
     use DataTypeSelector as S;
+
+    use crate::dsl::{TimeUnitSet, TimeZoneSet};
     Some(match selector {
         S::Wildcard => "Wildcard",
         S::Empty => "Empty",
@@ -256,6 +258,8 @@ fn selector_name(selector: &DataTypeSelector) -> Option<&'static str> {
         S::Decimal => "Decimal",
         S::Numeric => "Numeric",
         S::Temporal => "Temporal",
+        S::Datetime(units, TimeZoneSet::Any) if *units == TimeUnitSet::all() => "Datetime",
+        S::Duration(units) if *units == TimeUnitSet::all() => "Duration",
         S::Object => "Object",
         _ => return None,
     })
