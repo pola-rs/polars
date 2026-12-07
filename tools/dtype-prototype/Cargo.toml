@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 polars-compute = { workspace = true, features = ["dtype-decimal"] }
 polars-core = { workspace = true, features = ["dtype-array"] }
 pyo3 = { workspace = true, features = ["extension-module"] }
-pyo3-polars = { workspace = true, features = ["dtype-array", "dtype-decimal"] }
+pyo3-polars = { workspace = true, features = ["dtype-array", "dtype-decimal", "dtype-struct"] }
 
 [lints]
 workspace = true

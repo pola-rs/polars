@@ -15,8 +15,8 @@ make requirements PYTHON=python3.14
 CARGO_PRIMARY_PACKAGE=1 make build
 
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Cargo.toml --uv
-POLARS_ENGINE_AFFINITY=streaming .venv/bin/pytest -q -rx tools/dtype-prototype/check_resolver.py
-POLARS_ENGINE_AFFINITY=in-memory .venv/bin/pytest -q -rx tools/dtype-prototype/check_resolver.py
+POLARS_ENGINE_AFFINITY=streaming .venv/bin/pytest -q -rx tools/dtype-prototype/check_*.py
+POLARS_ENGINE_AFFINITY=in-memory .venv/bin/pytest -q -rx tools/dtype-prototype/check_*.py
 ```
 
 The private module is installed into `.venv`; it is not part of Python Polars. The crate is a

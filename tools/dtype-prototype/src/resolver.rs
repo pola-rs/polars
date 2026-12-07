@@ -1,3 +1,7 @@
+mod structural;
+
+use std::collections::HashSet;
+
 use polars_compute::decimal::{DEC128_MAX_PREC, dec128_verify_prec_scale};
 use polars_core::prelude::DataType;
 
@@ -22,6 +26,8 @@ pub enum Operation {
     Covariance,
     TrueDivide,
     ConcatList,
+    Field(String),
+    Cast { target: DataType, strict: bool },
 }
 
 pub enum NotTyped {
@@ -36,6 +42,12 @@ fn covered(dtype: &DataType) -> bool {
     use DataType::*;
     match dtype {
         Array(inner, _) | List(inner) => covered(inner),
+        Struct(fields) => {
+            let mut names = HashSet::with_capacity(fields.len());
+            fields
+                .iter()
+                .all(|f| names.insert(f.name()) && covered(f.dtype()))
+        },
         Decimal(p, s) => dec128_verify_prec_scale(*p, *s).is_ok(),
         Boolean
         | String
@@ -109,6 +121,14 @@ pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
         (Operation::TrueDivide, [a, b]) => true_divide(a, b),
         (Operation::ConcatList, [a, b]) => integer_list(a, b),
         (Operation::ConcatList, [_, ..]) => Err(Unsupported("only binary concat_list covered")),
+        (Operation::Field(name), [arg]) => structural::field(arg.dtype()?, &name),
+        (Operation::Cast { target, strict }, [arg]) => {
+            if !covered(&target) {
+                return Err(Unsupported("cast target outside the prototype"));
+            }
+            structural::check_cast(arg.dtype()?, &target, strict)?;
+            Ok(target)
+        },
         _ => Err(Invalid("wrong number of operands")),
     }
 }
