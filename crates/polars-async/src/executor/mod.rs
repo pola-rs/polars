@@ -182,6 +182,9 @@ struct Executor {
     park_groups: Vec<ParkGroup>,
     thread_id_send: Vec<Sender<Arc<AtomicUsize>>>,
     thread_id_recv: Vec<Receiver<Arc<AtomicUsize>>>,
+    /// The number of runners waiting in `acquire_thread_identity` or about to
+    /// enter it: either spawned for that, or having lost their identity in the
+    /// runner loop iteration that just ended.
     num_runners_without_identity: Vec<AtomicUsize>,
 }
 
@@ -375,6 +378,11 @@ impl Executor {
                 } else {
                     task.run();
                 }
+            }
+
+            // A block_in_place in this iteration gave away our identity.
+            if TLS_THREAD_ID.get() == usize::MAX {
+                self.num_runners_without_identity[numa_region.0].fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -621,13 +629,12 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
     executor.ensure_runner_without_identity_exists(NumaRegionId(numa_region)); // Important: *after* sending in channel.
 
     // Try to steal our thread id back afterwards, even if f panics. If we can't
-    // steal our thread id back we become a runner without identity.
+    // steal our thread id back we become a runner without identity at the end
+    // of the current runner loop iteration.
     let _restore_identity = WithDrop::new(msg, |msg| {
         let thread_id = msg.swap(usize::MAX, Ordering::AcqRel);
         if thread_id != usize::MAX {
             TLS_THREAD_ID.set(thread_id);
-        } else {
-            executor.num_runners_without_identity[numa_region].fetch_add(1, Ordering::AcqRel);
         }
     });
 
