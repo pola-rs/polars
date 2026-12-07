@@ -381,3 +381,61 @@ def test_scan_lance_timestamp_ms_index_lookup_pushdown(
     assert "filters pushed to lance: 1 / 1" in capfd.readouterr().err
     # The lookup reaches Polars as exactly one row, not the whole dataset.
     assert rows_from_lance == 1
+
+
+def test_scan_lance_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table({"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms"))})
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_scan_lance_field_discovery_fetches_dataset_once_with_filters_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_path = tmp_path / "dataset.lance"
+    lance.write_dataset(pa.table({"a": [1, 2, 3]}), ds_path)
+
+    lookups = 0
+    latest_version = lance.LanceDataset.latest_version
+
+    def counting_latest_version(self: lance.LanceDataset) -> int:
+        nonlocal lookups
+        lookups += 1
+        return latest_version.fget(self)  # type: ignore[no-any-return, attr-defined]
+
+    monkeypatch.setattr(
+        lance.LanceDataset, "latest_version", property(counting_latest_version)
+    )
+
+    def count(q: pl.LazyFrame) -> tuple[int, int]:
+        nonlocal lookups
+        lookups = 0
+        q.collect()
+        first = lookups
+        lookups = 0
+        q.collect()
+        return first, lookups
+
+    # The field discovery for predicate conversion is not paid without a predicate,
+    # and with one it fetches the dataset once for both field lists.
+    unfiltered = count(pl.scan_lance(str(ds_path)))
+    assert unfiltered == (3, 2)
+    assert count(pl.scan_lance(str(ds_path)).filter(pl.col("a") > 1)) == (
+        unfiltered[0] + 1,
+        unfiltered[1] + 1,
+    )

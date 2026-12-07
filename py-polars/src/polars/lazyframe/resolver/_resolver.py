@@ -72,15 +72,24 @@ class LazyFrameResolver(abc.ABC):
             re-resolving.
         """
 
-    def arrow_timestamp_ms_fields(self) -> list[str]:
+    def arrow_fields(self) -> tuple[list[str], list[str]]:
         """
-        Names of fields whose physical Arrow type is `timestamp[ms]`.
+        Names of the fields by their physical Arrow type, for pyarrow filters.
 
-        The schema alone cannot tell these apart from `date64` and `timestamp[s]`,
-        which also import as `Datetime("ms")` and are never converted to a pyarrow
-        expression. Only fields listed here get one for comparisons.
+        Returns a tuple `(native_temporal, extension)`. This is only called when there
+        are filters to convert.
+
+        `native_temporal` has the fields that are physically `timestamp[ms/us/ns]` or
+        `date32`. The schema alone cannot tell these apart from `date64`,
+        `timestamp[s]` and extension types loaded as their storage. Only the fields
+        listed here get a pyarrow expression for comparisons on a `Datetime` or `Date`.
+
+        `extension` has the fields whose Arrow type is an extension type. Such a field
+        may load as its storage type, but pyarrow has no kernels comparing it with a
+        scalar of that type, and its null kernels can differ from Polars. Filters on
+        these fields stay in Polars.
         """
-        return []
+        return [], []
 
     def cse_eq(self, other: object) -> bool:  # noqa: ARG002
         """

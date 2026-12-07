@@ -40,16 +40,22 @@ class LanceScanResolver(LazyFrameResolver):
         """Fetch the schema of the dataset."""
         return Schema(self.dataset().schema)
 
-    def arrow_timestamp_ms_fields(self) -> list[str]:
-        """Names of the fields that are physically `timestamp[ms]`."""
+    def arrow_fields(self) -> tuple[list[str], list[str]]:
+        """Names of the `timestamp[ms/us/ns]`/`date32` and the extension fields."""
         import pyarrow as pa
 
-        # Extension types are not `timestamp`, even when backed by one.
-        return [
-            field.name
-            for field in self.dataset().schema
-            if pa.types.is_timestamp(field.type) and field.type.unit == "ms"
-        ]
+        # One fetch of the dataset for both lists.
+        native_temporal = []
+        extension = []
+        for field in self.dataset().schema:
+            if isinstance(field.type, pa.BaseExtensionType):
+                # Extension types are not native temporal, even when backed by one.
+                extension.append(field.name)
+            elif (
+                pa.types.is_timestamp(field.type) and field.type.unit != "s"
+            ) or pa.types.is_date32(field.type):
+                native_temporal.append(field.name)
+        return native_temporal, extension
 
     def cse_eq(self, other: object) -> bool:
         return (

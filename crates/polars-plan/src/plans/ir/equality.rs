@@ -56,7 +56,8 @@ impl IR {
                     output_schema: l_output_schema,
                     with_columns: l_with_columns,
                     python_source: l_python_source,
-                    arrow_timestamp_ms_fields: l_arrow_timestamp_ms_fields,
+                    arrow_native_temporal_fields: l_arrow_native_temporal_fields,
+                    arrow_extension_fields: l_arrow_extension_fields,
                     n_rows: l_n_rows,
                     predicate: l_predicate,
                     validate_schema: l_validate_schema,
@@ -70,7 +71,8 @@ impl IR {
                     output_schema: r_output_schema,
                     with_columns: r_with_columns,
                     python_source: r_python_source,
-                    arrow_timestamp_ms_fields: r_arrow_timestamp_ms_fields,
+                    arrow_native_temporal_fields: r_arrow_native_temporal_fields,
+                    arrow_extension_fields: r_arrow_extension_fields,
                     n_rows: r_n_rows,
                     predicate: r_predicate,
                     validate_schema: r_validate_schema,
@@ -106,7 +108,8 @@ impl IR {
                     && l_output_schema == r_output_schema
                     && l_with_columns == r_with_columns
                     && l_python_source == r_python_source
-                    && l_arrow_timestamp_ms_fields == r_arrow_timestamp_ms_fields
+                    && l_arrow_native_temporal_fields == r_arrow_native_temporal_fields
+                    && l_arrow_extension_fields == r_arrow_extension_fields
                     && l_n_rows == r_n_rows
                     && predicate_eq
                     && l_validate_schema == r_validate_schema

@@ -1186,6 +1186,7 @@ fn to_graph_rec<'a>(
                                             &pyarrow_compute,
                                             output_schema.as_ref(),
                                             &[],
+                                            &[],
                                         )?,
                                     )?;
                                 }

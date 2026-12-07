@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
 import polars as pl
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from polars._typing import ClosedInterval, TimeUnit
+    from polars._typing import ClosedInterval, EngineType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -565,10 +567,95 @@ def test_pyarrow_dataset_is_in_nan_list() -> None:
                     assert_frame_equal(
                         lf.filter(predicate).collect(), df.filter(predicate)
                     )
-                    # Without null matching the membership reaches Arrow. With it
-                    # the list is kept in Polars (the result is checked either way).
-                    if not nulls_equal:
-                        assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
+                    # A list with NaN is kept in Polars.
+                    assert "is_in" not in _ARROW_CALLS[-1][0], (dtype, items, predicate)
+
+
+def _dictionary_scan(df: pl.DataFrame) -> pl.LazyFrame:
+    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
+    table = table.set_column(0, "f", table["f"].dictionary_encode())
+    assert str(table.schema.field("f").type).startswith("dictionary")
+    return pl.scan_pyarrow_dataset(ds.dataset(table))
+
+
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64, pl.Int64])
+def test_pyarrow_dataset_nan_dictionary_encoded(dtype: pl.DataType) -> None:
+    # PyArrow has no `is_nan` kernel for dictionaries.
+    values = [float("nan"), 1.0, 2.0, None] if dtype.is_float() else [3, 1, 2, None]
+    df = pl.DataFrame({"f": pl.Series(values, dtype=dtype), "id": range(4)})
+    lf = _dictionary_scan(df)
+    predicates = [
+        pl.col("f").is_nan(),
+        pl.col("f").is_not_nan(),
+        ~pl.col("f").is_nan(),
+        pl.col("f").is_in(pl.Series([1.0, 2.0]).cast(dtype).implode()),
+    ]
+    if dtype.is_float():
+        member = pl.col("f").is_in(
+            pl.Series([float("nan"), 1.0], dtype=dtype).implode()
+        )
+        predicates += [member, ~member]
+    for predicate in predicates:
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan")]])
+def test_pyarrow_dataset_nan_parquet_row_group_statistics(
+    tmp_path: Path, values: list[float]
+) -> None:
+    # Row group statistics ignore NaN, so PyArrow would prune this row group.
+    df = pl.DataFrame({"f": values})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    nan = float("nan")
+    member = [pl.col("f").is_in([nan]), pl.col("f").is_in([nan, 1.0])]
+    for predicate in (
+        pl.col("f").is_nan(),
+        ~pl.col("f").is_nan(),
+        pl.col("f").is_not_nan(),
+        *member,
+        *(~m for m in member),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    assert len(lf.filter(pl.col("f").is_nan()).collect()) == 1
+
+
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan"), 1.0]])
+def test_pyarrow_dataset_negated_float_comparisons_parquet_statistics(
+    tmp_path: Path, values: list[float], nulls_equal: bool
+) -> None:
+    # The statistics of this row group say that all of its values are 1.0 and ignore
+    # the NaN, so PyArrow would take its negations to match nothing.
+    df = pl.DataFrame({"f": values, "i": [1] * len(values)})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=len(values))
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    f = pl.col("f")
+    member = f.is_in(pl.Series([1.0, 9.0]).implode(), nulls_equal=nulls_equal)
+    for predicate in (
+        ~member,
+        f != 1.0,
+        ~(f == 1.0),
+        (f > 0.5) ^ (pl.col("i") > 5),
+        (f == 1.0) == (pl.col("i") > 5),
+        (f == 1.0) < (pl.col("i") > 0),
+        (pl.col("i") > 0) > (f == 1.0),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_pyarrow_dataset_boolean_comparison_of_float_test_row_groups(
+    tmp_path: Path,
+) -> None:
+    df = pl.DataFrame({"f": [1.0, float("nan"), 1.0, 1.0], "i": [1, 1, 9, 9]})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=2)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    predicate = (pl.col("f") == 1.0) == (pl.col("i") > 5)
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    assert df.filter(predicate).height == 3
 
 
 def test_pyarrow_dataset_is_in_float16() -> None:
@@ -591,6 +678,25 @@ def test_pyarrow_dataset_is_in_float16() -> None:
             assert_frame_equal(
                 dataset.filter(~predicate).collect(), df.filter(~predicate)
             )
+
+
+def test_pyarrow_dataset_float16_nan_and_comparison() -> None:
+    # PyArrow has no `is_nan` or half float vs. float comparison kernels.
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=pl.Float16)}
+    )
+    lf = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    f = pl.col("f")
+    for predicate in (
+        f.is_nan(),
+        f.is_not_nan(),
+        f == 1.0,
+        f < 2.0,
+        f.is_between(0.5, 1.5),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
 
 
 def test_pyarrow_dataset_is_in_float16_empty_after_null_removal() -> None:
@@ -756,6 +862,8 @@ def _pyarrow_scan_matches_eager(
     df: pl.DataFrame,
     predicate: pl.Expr,
     capfd: pytest.CaptureFixture[str] | None = None,
+    *,
+    pushed: bool = True,
 ) -> None:
     dataset = pl.scan_pyarrow_dataset(
         ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
@@ -766,8 +874,10 @@ def _pyarrow_scan_matches_eager(
         result = dataset.filter(expr).collect()
         if capfd is not None:
             log = capfd.readouterr().err
-            assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
-            assert "residual predicate: None" in log
+            converted = "converted pyarrow predicate: <pyarrow.compute.Expression "
+            assert (converted in log) == pushed
+            if pushed:
+                assert "residual predicate: None" in log
         assert_frame_equal(result, df.filter(expr))
 
 
@@ -811,14 +921,21 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     # The first instant is outside Python datetime's year range, the second
-    # is between two whole microseconds.
+    # is between two whole microseconds. The first does not fit in nanoseconds,
+    # so it stays in Polars.
     dtype = pl.Datetime(unit, "America/New_York")
     df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
     column = pl.col("ts")
-    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
+    pushed = unit == "ns"
+    _pyarrow_scan_matches_eager(
+        df, column == pl.lit(value, dtype), capfd, pushed=pushed
+    )
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=pushed,
     )
 
 
@@ -943,6 +1060,79 @@ def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
         assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
 
 
+class _StorageExtension(pa.ExtensionType):  # type: ignore[misc]
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "tests.pyarrow_dataset_storage")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _StorageExtension:
+        return cls(storage_type)
+
+
+# Polars loads this extension as its plain storage type, so only the Arrow field
+# still tells that PyArrow cannot compare it to a scalar.
+pl.register_extension_type("tests.pyarrow_dataset_storage", as_storage=True)
+
+
+def _storage_extension_table(storage: pa.Array) -> pa.Table:
+    ext = pa.ExtensionArray.from_storage(_StorageExtension(storage.type), storage)
+    return pa.table({"t": ext, "id": list(range(len(storage)))})
+
+
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_pyarrow_dataset_extension_as_storage_zoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    table = _storage_extension_table(
+        pa.array([0, 1, 2, None], type=pa.timestamp(unit, "UTC"))
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    assert scan.collect_schema()["t"] == pl.Datetime(unit, "UTC")
+    dtype = pl.Datetime(unit, "UTC")
+    column = pl.col("t")
+    one = pl.lit(1, dtype)
+    for predicate in (
+        column == one,
+        column.is_between(one, one),
+        column.is_in(pl.lit(pl.Series([1], dtype=dtype)).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+    predicate = (column == one) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
+def test_pyarrow_dataset_extension_as_storage_date_comparisons_stay_in_polars() -> None:
+    table = _storage_extension_table(
+        pa.array([date(2024, 1, 1), date(2024, 1, 2), None], pa.date32())
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    column = pl.col("t")
+    for predicate in (
+        column == date(2024, 1, 2),
+        column.is_in(pl.lit(pl.Series([date(2024, 1, 2)])).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+
 @pytest.mark.parametrize("unit", ["ms", "us"])
 def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     unit: TimeUnit,
@@ -966,6 +1156,143 @@ def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     log = capfd.readouterr().err
     assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
     assert_frame_equal(result, df.filter(predicate))
+
+
+@pytest.mark.parametrize(
+    ("unit", "value"), [("us", 253_402_300_800_000_000), ("ns", 1)]
+)
+def test_pyarrow_dataset_extension_as_storage_unzoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    value: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # The first value is year 10000, past Python's datetime range, the second
+    # is not a whole microsecond.
+    table = _storage_extension_table(
+        pa.array([0, value, 2 * value, None], type=pa.timestamp(unit))
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    dtype = pl.Datetime(unit)
+    column = pl.col("t")
+    lit = pl.lit(value, dtype)
+    for predicate in (
+        column == lit,
+        column.is_between(lit, lit),
+        column.is_in(pl.lit(pl.Series([value], dtype=dtype)).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+    predicate = (column == lit) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    ("storage", "predicates"),
+    [
+        (
+            pa.array([0, 1, 2, None], pa.int64()),
+            [
+                pl.col("t") == 1,
+                pl.col("t").is_in([1]),
+                pl.col("t").is_between(1, 1),
+                pl.col("t").is_null(),
+                pl.col("t").is_not_null(),
+            ],
+        ),
+        (
+            pa.array(["a", "b", None]),
+            [pl.col("t") == "b", pl.col("t").is_in(["b"])],
+        ),
+        (
+            pa.array([0.0, 1.0, float("nan"), None]),
+            [pl.col("t") == 1.0, pl.col("t").is_nan(), pl.col("t").is_not_nan()],
+        ),
+        (
+            pa.array([True, False, None]),
+            [pl.col("t"), pl.col("t") == True],  # noqa: E712
+        ),
+    ],
+    ids=["int64", "string", "float64", "bool"],
+)
+def test_pyarrow_dataset_extension_as_storage_filters_stay_in_polars(
+    storage: pa.Array, predicates: list[pl.Expr], engine: EngineType
+) -> None:
+    table = _storage_extension_table(storage)
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    for predicate in predicates:
+        assert_frame_equal(
+            scan.filter(predicate).collect(engine=engine), df.filter(predicate)
+        )
+        # Not vacuous: each predicate keeps some rows and drops some.
+        assert 0 < df.filter(predicate).height < df.height
+
+
+def test_pyarrow_dataset_extension_dictionary_null_checks_stay_in_polars() -> None:
+    # The dictionary holds a null value, which PyArrow's null kernels do not see
+    # through the extension type.
+    storage = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 0, None], pa.int8()), pa.array([None, "b"])
+    )
+    table = _storage_extension_table(storage)
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    for predicate, expected in (
+        (pl.col("t").is_null(), [0, 2, 3]),
+        (pl.col("t").is_not_null(), [1]),
+    ):
+        assert df.filter(predicate)["id"].to_list() == expected
+        assert scan.filter(predicate).collect()["id"].to_list() == expected
+
+
+def test_pyarrow_dataset_serialized_plan_keeps_predicate_pushdown(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    table = pa.table(
+        {
+            "d": pa.array([date(2024, 1, 1), date(2024, 1, 2)], pa.date32()),
+            "ts": pa.array(
+                [datetime(2024, 1, 1), datetime(2024, 1, 2)], pa.timestamp("us")
+            ),
+        }
+    )
+    # An in-memory dataset cannot be pickled.
+    pq.write_table(table, tmp_path / "data.parquet")
+    lf = pl.scan_pyarrow_dataset(ds.dataset(tmp_path))
+    restored = pl.LazyFrame.deserialize(io.BytesIO(lf.serialize()))
+    for predicate in (
+        pl.col("d") == date(2024, 1, 2),
+        pl.col("ts") > datetime(2024, 1, 1),
+    ):
+        capfd.readouterr()
+        result = restored.filter(predicate).collect()
+        assert "converted pyarrow predicate" in capfd.readouterr().err
+        assert result.height == 1
+
+
+def test_pyarrow_dataset_serialized_plan_keeps_extension_fields(tmp_path: Path) -> None:
+    table = _storage_extension_table(pa.array([0, 1, 2, None], pa.int64()))
+    with pa.ipc.new_file(tmp_path / "data.arrow", table.schema) as writer:
+        writer.write_table(table)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(tmp_path, format="ipc"))
+    restored = pl.LazyFrame.deserialize(io.BytesIO(lf.serialize()))
+    predicate = pl.col("t") == 1
+    assert_frame_equal(
+        restored.filter(predicate).collect(), lf.filter(predicate).collect()
+    )
 
 
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
@@ -1161,10 +1488,8 @@ def test_pyarrow_dataset_nan_predicate_pushdown(
     actual = pl.scan_pyarrow_dataset(dset).filter(predicate).collect()
     capture = capfd.readouterr().err
 
-    assert (
-        f"converted pyarrow predicate: <pyarrow.compute.Expression {pyarrow_repr}>, "
-        "residual predicate: None"
-    ) in capture
+    # NaN predicates stay in Polars (see the Parquet row group test below).
+    assert "converted pyarrow predicate: <conversion failed>" in capture
     assert_frame_equal(actual, df.filter(predicate))
 
 
@@ -1185,14 +1510,20 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms.
+    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. It does not fit in
+    # nanoseconds either, so it stays in Polars.
     value = 2**61 + 1
     dtype = pl.Datetime("ms")
     df = pl.DataFrame({"t": pl.Series([1, value, None], dtype=dtype)})
-    _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
+    _pyarrow_scan_matches_eager(
+        df, pl.col("t") == pl.lit(value, dtype), capfd, pushed=False
+    )
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=False,
     )
 
 
@@ -1348,3 +1679,20 @@ def test_pyarrow_dataset_categorical_literal() -> None:
             pl.col("s") < pl.lit("b", dtype),
         ]:
             assert_frame_equal(dataset.filter(predicate).collect(), df.head(1))
+
+
+def test_pyarrow_dataset_timestamp_ms_beyond_nanosecond_range() -> None:
+    table = pa.table({"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms"))})
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms"))
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
