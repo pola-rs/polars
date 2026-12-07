@@ -681,3 +681,26 @@ def test_lazyframe_resolver_unchanged_version_survives_concurrent_newer_insert()
     # Unchanged version: this collection keeps the plan it was told to reuse.
     assert lf.collect().item() == 1
     assert lf.collect().item() == 2
+
+
+class ReorderingResolver(InMemoryLazyFrameResolver):  # noqa: D101
+    def resolve_lazyframe(self, **kwargs: Any) -> pl.LazyFrame:  # type: ignore[override]
+        lf = super().resolve_lazyframe(**kwargs)
+        assert isinstance(lf, pl.LazyFrame)
+        if kwargs["projection"] is None:
+            lf = lf.select(reversed(lf.collect_schema().names()))
+        return lf
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazyframe_resolver_resolved_column_order_differs(engine: Any) -> None:
+    # The resolved plan orders the columns differently from the declared schema: the
+    # parents (cached the declared order) must keep seeing the declared order.
+    df = pl.DataFrame({"a": [1, 2], "k": [1, 2], "b": ["x", "y"]})
+    small = pl.LazyFrame({"k": [1, 2], "c": [10, 20]})
+    lf = ReorderingResolver(df.lazy()).lazy().join(small, on="k")
+    expected = df.join(small.collect(), on="k")
+    assert lf.collect_schema().names() == expected.columns
+    out = lf.collect(engine=engine)
+    assert out.columns == expected.columns
+    assert_frame_equal(out, expected, check_row_order=False)
