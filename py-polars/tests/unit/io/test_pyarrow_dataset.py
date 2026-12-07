@@ -1143,7 +1143,8 @@ def test_pyarrow_dataset_native_millisecond_membership_pruning(
     predicate = pl.col("t").is_in(pl.lit(haystack).implode())
     result = pl.scan_pyarrow_dataset(dataset).filter(predicate).collect()
     log = capfd.readouterr().err
-    assert f"converted pyarrow predicate: {arrow_predicate!r}" in log
+    expected_predicate = repr(arrow_predicate).replace("\n", " ")
+    assert f"converted pyarrow predicate: {expected_predicate}" in log
     assert "residual predicate: None" in log
     assert_frame_equal(result, df.slice(2, 1))
 
