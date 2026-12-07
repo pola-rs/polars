@@ -619,6 +619,28 @@ def test_pyarrow_dataset_nan_parquet_row_group_statistics(
     assert len(lf.filter(pl.col("f").is_nan()).collect()) == 1
 
 
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan"), 1.0]])
+def test_pyarrow_dataset_negated_float_comparisons_parquet_statistics(
+    tmp_path: Path, values: list[float], nulls_equal: bool
+) -> None:
+    # The statistics of this row group say that all of its values are 1.0 and ignore
+    # the NaN, so PyArrow would take its negations to match nothing.
+    df = pl.DataFrame({"f": values, "i": [1] * len(values)})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=len(values))
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    f = pl.col("f")
+    member = f.is_in(pl.Series([1.0, 9.0]).implode(), nulls_equal=nulls_equal)
+    for predicate in (
+        ~member,
+        f != 1.0,
+        ~(f == 1.0),
+        (f > 0.5) ^ (pl.col("i") > 5),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_pyarrow_dataset_is_in_float16() -> None:
     # PyArrow has no `is_in` kernel for half floats.
     df = pl.DataFrame(

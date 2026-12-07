@@ -685,6 +685,40 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
     }
 }
 
+/// Whether the expression reads a float column.
+fn has_float_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    expr_arena.iter(node).any(|(_, ae)| {
+        matches!(ae, AExpr::Column(name) if schema.get(name).is_some_and(DataType::is_float))
+    })
+}
+
+/// Whether the expression compares or tests membership of a float column.
+///
+/// PyArrow prunes Parquet row groups using min/max statistics, which ignore NaN. Where
+/// such a test is negated (`!=`, `~`, or the inverted `&` of `^`), a row group whose
+/// non-NaN values all satisfy it is taken to satisfy it entirely and the negation is
+/// taken to match nothing, so its NaN rows are dropped although the negation holds for
+/// them. Those negations stay in Polars.
+fn has_float_test(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    expr_arena.iter(node).any(|(_, ae)| match ae {
+        AExpr::BinaryExpr { left, right, op } if op.is_comparison() => {
+            has_float_column(*left, expr_arena, schema)
+                || has_float_column(*right, expr_arena, schema)
+        },
+        AExpr::Function {
+            function:
+                IRFunctionExpr::Boolean(
+                    IRBooleanFunction::IsIn { .. } | IRBooleanFunction::IsBetween { .. },
+                ),
+            input,
+            ..
+        } => input
+            .first()
+            .is_some_and(|e| has_float_column(e.node(), expr_arena, schema)),
+        _ => false,
+    })
+}
+
 /// Whether the expression is a half float column. PyArrow has no kernels comparing
 /// one to a wider float.
 fn is_float16_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
@@ -804,7 +838,9 @@ fn aexpr_to_pyarrow_impl<'py>(
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
             if matches!(op, Operator::Xor) {
-                if !(returns_boolean(*left, expr_arena) && returns_boolean(*right, expr_arena)) {
+                if !(returns_boolean(*left, expr_arena) && returns_boolean(*right, expr_arena))
+                    || has_float_test(node, expr_arena, schema)
+                {
                     return None;
                 }
 
@@ -821,6 +857,9 @@ fn aexpr_to_pyarrow_impl<'py>(
             }
 
             let method = binary_op_method(op)?;
+            if matches!(op, Operator::NotEq) && has_float_test(node, expr_arena, schema) {
+                return None;
+            }
             if op.is_comparison()
                 && !(is_comparable(*left)
                     && is_comparable(*right)
@@ -937,6 +976,11 @@ fn aexpr_to_pyarrow_impl<'py>(
                 function,
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
+                return None;
+            }
+            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
+                && has_float_test(input.node(), expr_arena, schema)
+            {
                 return None;
             }
             let input = convert(input.node())?;
