@@ -1,7 +1,26 @@
 use polars_compute::decimal::dec128_verify_prec_scale;
-use polars_core::prelude::{DataType, InitHashMaps, PlHashSet};
+use polars_core::prelude::{DataType, InitHashMaps, PlHashSet, TimeZone};
 
-use super::{Diagnostic, DiagnosticKind, Resolution, malformed, unsupported};
+use super::{Diagnostic, DiagnosticKind, Operation, Resolution, malformed, unsupported};
+
+pub(super) fn validate_for(op: &Operation, dtype: &DataType) -> Result<(), Diagnostic> {
+    match (op, dtype) {
+        (Operation::Add | Operation::Subtract, DataType::Datetime(_, Some(z)))
+            if *z == TimeZone::UTC =>
+        {
+            Ok(())
+        },
+        (Operation::Equal, dt) if dt.is_enum() || dt.is_categorical() => Ok(()),
+        #[cfg(feature = "dtype-map")]
+        (Operation::MapGet, DataType::Map(k, v)) => {
+            validate(k).map_err(|e| e.at("key"))?;
+            k.ensure_valid_map_key()
+                .map_err(|_| malformed("invalid map key dtype").at("key"))?;
+            validate(v).map_err(|e| e.at("value"))
+        },
+        _ => validate(dtype),
+    }
+}
 
 pub(super) fn validate(dtype: &DataType) -> Result<(), Diagnostic> {
     use DataType::*;
@@ -42,8 +61,8 @@ pub(super) fn validate(dtype: &DataType) -> Result<(), Diagnostic> {
     }
 }
 
-pub(super) fn checked_output(dtype: DataType) -> Resolution {
-    validate(&dtype).map_err(|mut err| {
+pub(super) fn checked_output(op: &Operation, dtype: DataType) -> Resolution {
+    validate_for(op, &dtype).map_err(|mut err| {
         err.kind = DiagnosticKind::Internal;
         err.at("output")
     })?;
@@ -56,7 +75,11 @@ mod tests {
 
     #[test]
     fn malformed_rule_output_is_a_spec_defect() {
-        let err = checked_output(DataType::List(Box::new(DataType::Decimal(0, 0)))).unwrap_err();
+        let err = checked_output(
+            &Operation::ConcatList,
+            DataType::List(Box::new(DataType::Decimal(0, 0))),
+        )
+        .unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::Internal);
         assert_eq!(
             err.to_string(),

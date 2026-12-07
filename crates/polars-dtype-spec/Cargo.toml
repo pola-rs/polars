@@ -10,5 +10,8 @@ description = "Experimental operation-local dtype rules"
 polars-compute = { workspace = true, features = ["dtype-decimal"] }
 polars-core = { workspace = true, features = ["dtype-array", "dtype-decimal", "dtype-struct"] }
 
+[features]
+dtype-map = ["polars-core/dtype-map"]
+
 [lints]
 workspace = true

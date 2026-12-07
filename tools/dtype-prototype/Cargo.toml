@@ -10,9 +10,10 @@ name = "_dtype_prototype"
 crate-type = ["cdylib"]
 
 [dependencies]
-polars-dtype-spec = { workspace = true }
+polars-core = { workspace = true, features = ["dtype-map"] }
+polars-dtype-spec = { workspace = true, features = ["dtype-map"] }
 pyo3 = { workspace = true, features = ["extension-module"] }
-pyo3-polars = { workspace = true, features = ["dtype-array", "dtype-decimal", "dtype-struct"] }
+pyo3-polars = { workspace = true, features = ["dtype-array", "dtype-categorical", "dtype-decimal", "dtype-struct"] }
 
 [lints]
 workspace = true

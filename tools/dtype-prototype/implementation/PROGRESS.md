@@ -1,10 +1,16 @@
 # Type system implementation tracker
 
-**Current integration gate:** T3 full-suite triage. T2 completed with nine real covariance
-comparisons per all-marker run and no shadow mismatches; see its recap for the ordinary failures. T4
-original-literal capture, T5 typed domain rules and T6 CI/reporting are being developed in separate
-worktrees. They must pass their own integration gates in order; an active row is not a claim of
-coverage. The [prototype tracker](../PROGRESS.md) is historical.
+**Current integration gate:** T3 full-suite validation. T2 completed with nine real covariance
+comparisons per all-marker run and no shadow mismatches. T3 signatures (`117234a8ec`) and T4 literal
+capture (`20deecabb9`) are published implementation checkpoints, not completed validation gates. T5
+domain rules are in review. T6's streaming discovery run found 1,010 agreeing root results across
+ten operations and 16 timing mismatches for duration minus datetime; final exception review and
+strict validation are outstanding. The [prototype tracker](../PROGRESS.md) is historical.
+
+**Validation queue:** serialize full runs on the shared machine: T3, T4 and T5 checkpoints, then the
+integrated T6 strict lane. T3's and T4's first streaming runs were stopped under host contention;
+they are not counted. Use the bounded settings in [VALIDATION.md](VALIDATION.md). Keep uncontrolled
+timing observations separate from measured release-build planning overhead.
 
 | ID / milestone file                            | State    | Exit evidence to record                                     |
 | ---------------------------------------------- | -------- | ----------------------------------------------------------- |

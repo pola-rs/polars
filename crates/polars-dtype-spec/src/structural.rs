@@ -26,6 +26,7 @@ pub(super) fn check_cast(
     use DataType::*;
     match (src, target) {
         (a, b) if a == b || (a.is_integer() && b.is_integer()) => Ok(()),
+        (String, Int64) => Ok(()),
         (List(a), List(b)) => check_cast(a, b, strict).map_err(|e| e.at("element")),
         (Array(a, n), Array(b, m)) if n == m => {
             check_cast(a, b, strict).map_err(|e| e.at("element"))

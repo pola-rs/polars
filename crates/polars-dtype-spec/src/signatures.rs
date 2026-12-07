@@ -1,4 +1,6 @@
+use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::DataType;
+use polars_core::utils::get_time_units;
 
 use super::{Diagnostic, Operand, Resolution, invalid, unsupported};
 
@@ -43,8 +45,21 @@ pub(super) fn list_get(items: &DataType, index: &DataType) -> Resolution {
 pub(super) fn add(a: &DataType, b: &DataType) -> Resolution {
     use DataType::*;
     match (a, b) {
+        (Decimal(_, scale), Int64) | (Int64, Decimal(_, scale)) => {
+            Ok(Decimal(DEC128_MAX_PREC, *scale))
+        },
+        (Datetime(t, zone), Duration(d)) | (Duration(d), Datetime(t, zone)) => {
+            Ok(Datetime(get_time_units(t, d), zone.clone()))
+        },
+        _ => integer_or_array_add(a, b),
+    }
+}
+
+fn integer_or_array_add(a: &DataType, b: &DataType) -> Resolution {
+    use DataType::*;
+    match (a, b) {
         (Array(a, n), Array(b, m)) => {
-            let element = add(a, b).map_err(|e| e.at("element"))?;
+            let element = integer_or_array_add(a, b).map_err(|e| e.at("element"))?;
             require_equal(n, m, "array add requires equal widths")?;
             Ok(Array(Box::new(element), *n))
         },
@@ -52,4 +67,44 @@ pub(super) fn add(a: &DataType, b: &DataType) -> Resolution {
         (Int64, Int32 | Int64) | (Int32, Int64) => Ok(Int64),
         _ => Err(unsupported("add operand combination outside the prototype")),
     }
+}
+
+pub(super) fn subtract(a: &DataType, b: &DataType) -> Resolution {
+    use DataType::*;
+    match (a, b) {
+        (Datetime(t, zone), Duration(d)) => Ok(Datetime(get_time_units(t, d), zone.clone())),
+        (Duration(_), Datetime(..)) => Err(invalid("cannot subtract a timestamp from a duration")),
+        _ => Err(unsupported("sub operand combination outside the prototype")),
+    }
+}
+
+pub(super) fn decimal_coalesce(a: &DataType, b: &DataType) -> Resolution {
+    let (DataType::Decimal(p, s), DataType::Decimal(q, t)) = (a, b) else {
+        return Err(unsupported("only decimal pairs covered for coalesce"));
+    };
+    let scale = *s.max(t);
+    let precision = ((p - s).max(q - t) + scale).min(DEC128_MAX_PREC);
+    Ok(DataType::Decimal(precision, scale))
+}
+
+pub(super) fn domain_eq(a: &DataType, b: &DataType) -> Resolution {
+    if (a.is_enum() && b.is_enum()) || (a.is_categorical() && b.is_categorical()) {
+        require_equal(a, b, "comparison requires matching domains").map_err(|e| e.operand(1))?;
+        Ok(DataType::Boolean)
+    } else {
+        Err(unsupported(
+            "only enum and categorical pairs covered for eq",
+        ))
+    }
+}
+
+#[cfg(feature = "dtype-map")]
+pub(super) fn map_get(items: &DataType, needle: &DataType) -> Resolution {
+    let DataType::Map(key, value) = items else {
+        return Err(invalid("map.get requires a map").operand(0));
+    };
+    if **key != DataType::Int8 || *needle != DataType::Int64 {
+        return Err(unsupported("map.get covers Int8 keys with Int64 needles"));
+    }
+    Ok(value.as_ref().clone())
 }

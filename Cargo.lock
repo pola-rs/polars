@@ -1436,6 +1436,7 @@ dependencies = [
 name = "dtype-prototype"
 version = "0.1.0"
 dependencies = [
+ "polars-core",
  "polars-dtype-spec",
  "pyo3",
  "pyo3-polars",

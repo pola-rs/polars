@@ -29,6 +29,10 @@ impl Operand {
 pub enum Operation {
     ConcatArray,
     Add,
+    Subtract,
+    Equal,
+    Coalesce,
+    MapGet,
     ListGet,
     ArrayDot,
     ListToArray { width: usize },
@@ -43,9 +47,9 @@ pub enum Operation {
 impl Operation {
     pub fn check_arity(&self, n: usize) -> Result<(), Diagnostic> {
         let valid = match self {
-            Self::ConcatArray | Self::ConcatList => n > 0,
+            Self::ConcatArray | Self::ConcatList | Self::Coalesce => n > 0,
             Self::ListToArray { .. } | Self::Field(_) | Self::Cast { .. } => n == 1,
-            Self::Add | Self::ListGet => n == 2,
+            Self::Add | Self::Subtract | Self::Equal | Self::MapGet | Self::ListGet => n == 2,
             Self::ArrayDot | Self::Covariance | Self::TrueDivide | Self::ListContains => n == 2,
         };
         if valid {
@@ -63,20 +67,28 @@ pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
     op.check_arity(inputs.len())?;
     for (index, arg) in inputs.iter().enumerate() {
         if let Operand::Typed(dt) = arg {
-            validity::validate(dt).map_err(|e| e.operand(index))?;
+            validity::validate_for(&op, dt).map_err(|e| e.operand(index))?;
         }
     }
     if let Operation::Cast { target, .. } = &op {
         validity::validate(target).map_err(|e| e.at("target"))?;
     }
-    validity::checked_output(infer(op, inputs)?)
+    validity::checked_output(&op, infer(&op, inputs)?)
 }
 
-fn infer(op: Operation, inputs: &[Operand]) -> Resolution {
+fn infer(op: &Operation, inputs: &[Operand]) -> Resolution {
     use DataType::*;
     match (op, inputs) {
         (Operation::ConcatArray, [first, rest @ ..]) => signatures::concat_array(first, rest),
         (Operation::Add, [a, b]) => signatures::add(a.dtype(0)?, b.dtype(1)?),
+        (Operation::Subtract, [a, b]) => signatures::subtract(a.dtype(0)?, b.dtype(1)?),
+        (Operation::Equal, [a, b]) => signatures::domain_eq(a.dtype(0)?, b.dtype(1)?),
+        (Operation::Coalesce, [a, b]) => signatures::decimal_coalesce(a.dtype(0)?, b.dtype(1)?),
+        (Operation::Coalesce, _) => Err(unsupported("only binary coalesce covered")),
+        #[cfg(feature = "dtype-map")]
+        (Operation::MapGet, [items, key]) => signatures::map_get(items.dtype(0)?, key.dtype(1)?),
+        #[cfg(not(feature = "dtype-map"))]
+        (Operation::MapGet, _) => Err(unsupported("map.get needs dtype-map")),
         (Operation::ListGet, [items, index]) => {
             signatures::list_get(items.dtype(0)?, index.dtype(1)?)
         },
@@ -95,7 +107,7 @@ fn infer(op: Operation, inputs: &[Operand]) -> Resolution {
             }
         },
         (Operation::ListToArray { width }, [arg]) => match arg.dtype(0)? {
-            List(inner) => Ok(Array(inner.clone(), width)),
+            List(inner) => Ok(Array(inner.clone(), *width)),
             _ => Err(invalid("list.to_array requires a list").operand(0)),
         },
         (Operation::Covariance, [a, b]) => float_result(a.dtype(0)?, b.dtype(1)?),
@@ -105,10 +117,10 @@ fn infer(op: Operation, inputs: &[Operand]) -> Resolution {
         (Operation::ListContains, [items, needle]) => {
             list_contains(items.dtype(0)?, needle.dtype(1)?)
         },
-        (Operation::Field(name), [arg]) => structural::field(arg.dtype(0)?, &name),
+        (Operation::Field(name), [arg]) => structural::field(arg.dtype(0)?, name),
         (Operation::Cast { target, strict }, [arg]) => {
-            structural::check_cast(arg.dtype(0)?, &target, strict).map_err(|e| e.at("target"))?;
-            Ok(target)
+            structural::check_cast(arg.dtype(0)?, target, *strict).map_err(|e| e.at("target"))?;
+            Ok(target.clone())
         },
         _ => Err(diagnostic::internal(
             "no rule for validated operation and arity",
