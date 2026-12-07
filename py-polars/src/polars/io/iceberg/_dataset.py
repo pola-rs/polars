@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeAlias
 
 import polars._reexport as pl
 from polars._dependencies import hashlib
@@ -348,6 +348,10 @@ class IcebergScanResolver:
 
     Defers scan resolution to run during IR resolution.
     """
+
+    # Read by the engine: the string predicate is written for Iceberg's converter.
+    # A dataset without it gets the one evaluated as a PyArrow expression.
+    _pyarrow_predicate_target: ClassVar[str] = "iceberg"
 
     table: IcebergTableWrap
     snapshot_id: int | None

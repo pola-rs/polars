@@ -16,6 +16,9 @@ pub static DATASET_PROVIDER_VTABLE: OnceLock<PythonDatasetProviderVTable> = Once
 pub struct PythonDatasetProviderVTable {
     pub name: fn(dataset_object: &PythonObject) -> PlSmallStr,
 
+    /// The `_pyarrow_predicate_target` the dataset declares (`None`: it does not).
+    pub pyarrow_predicate_target: fn(dataset_object: &PythonObject) -> Option<PlSmallStr>,
+
     pub schema: fn(
         dataset_object: &PythonObject,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
@@ -57,6 +60,11 @@ impl PythonDatasetProvider {
 
     pub fn name(&self) -> PlSmallStr {
         (dataset_provider_vtable().unwrap().name)(&self.dataset_object)
+    }
+
+    /// The `_pyarrow_predicate_target` the dataset declares, `"iceberg"` for Iceberg.
+    pub fn pyarrow_predicate_target(&self) -> Option<PlSmallStr> {
+        (dataset_provider_vtable().unwrap().pyarrow_predicate_target)(&self.dataset_object)
     }
 
     pub fn schema(

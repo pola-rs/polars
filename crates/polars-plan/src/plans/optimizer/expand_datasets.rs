@@ -397,11 +397,17 @@ impl DatasetScanArgs {
             unified_scan_args,
             file_info,
             predicate,
+            scan_type,
             ..
         } = scan_ir
         else {
             unreachable!()
         };
+        let is_iceberg = matches!(
+            scan_type.as_ref(),
+            FileScanIR::PythonDataset { dataset_object, .. }
+                if dataset_object.pyarrow_predicate_target().as_deref() == Some("iceberg")
+        );
 
         let mut projection = unified_scan_args.projection.clone();
 
@@ -454,11 +460,20 @@ impl DatasetScanArgs {
             && let Some(predicate) = &predicate
         {
             use crate::plans::aexpr::MintermIter;
-            use crate::plans::python::pyarrow::predicate_to_pa;
+            use crate::plans::python::pyarrow::{PaTarget, predicate_to_pa};
+
+            // A dataset declares `_pyarrow_predicate_target = "iceberg"` to have the string written
+            // for Iceberg's converter (which handles NaN itself); any other (Delta) evaluates
+            // it as a PyArrow expression.
+            let target = if is_iceberg {
+                PaTarget::Iceberg
+            } else {
+                PaTarget::PyArrow
+            };
 
             // Convert minterms independently, can allow conversion to partially succeed if there are unsupported expressions
             let parts: Vec<String> = MintermIter::new(predicate.node(), expr_arena)
-                .filter_map(|node| predicate_to_pa(node, expr_arena, &file_info.schema))
+                .filter_map(|node| predicate_to_pa(node, expr_arena, &file_info.schema, target))
                 .collect();
             match parts.len() {
                 0 => None,

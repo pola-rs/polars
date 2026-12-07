@@ -197,6 +197,55 @@ fn series_to_pyarrow_list(s: &Series) -> Option<String> {
     Some(list_repr)
 }
 
+/// Who reads a string predicate, which decides how float tests and NaN are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaTarget {
+    /// Evaluated as a PyArrow expression (Delta, user resolvers). PyArrow prunes Parquet row
+    /// groups and files by min/max statistics that ignore NaN and takes them as exact, so the
+    /// rules of the PyArrow-object converter apply: a float test is written only below `&` and
+    /// `|` alone (see [`is_float_test`]), `!=` on a float, `is_nan` and NaN literals stay in
+    /// Polars (so no bare `NaN` name is rendered).
+    PyArrow,
+    /// Walked by Iceberg's AST converter, which prunes by NaN counts and handles NaN itself
+    /// (`is_nan`, NaN literals): rendered as it always was.
+    Iceberg,
+}
+
+/// [`PaTarget`] as the recursion carries it.
+#[derive(Clone, Copy)]
+enum Dialect {
+    Iceberg,
+    /// `float_tests`: every ancestor up to the predicate root is `&` or `|`.
+    PyArrow {
+        float_tests: bool,
+    },
+}
+
+impl From<PaTarget> for Dialect {
+    fn from(target: PaTarget) -> Self {
+        match target {
+            PaTarget::PyArrow => Dialect::PyArrow { float_tests: true },
+            PaTarget::Iceberg => Dialect::Iceberg,
+        }
+    }
+}
+
+impl Dialect {
+    /// The dialect for the operands of a node that is `&`/`|` (`and_or`) or anything else.
+    fn operands(self, and_or: bool) -> Self {
+        match self {
+            Dialect::PyArrow { float_tests } => Dialect::PyArrow {
+                float_tests: float_tests && and_or,
+            },
+            Dialect::Iceberg => Dialect::Iceberg,
+        }
+    }
+
+    fn is_pyarrow(self) -> bool {
+        matches!(self, Dialect::PyArrow { .. })
+    }
+}
+
 // Build an eval-able / AST-walker-compatible string predicate (e.g.
 // `pa.compute.field('x') > pa.compute.scalar(1)`). Used by the iceberg and
 // delta paths which feed the string into Python (delta `eval`s it,
@@ -209,8 +258,15 @@ pub fn predicate_to_pa(
     predicate: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
+    target: PaTarget,
 ) -> Option<String> {
-    to_pa(predicate, expr_arena, schema, Some(LIST_ITEM_LIMIT))
+    to_pa(
+        predicate,
+        expr_arena,
+        schema,
+        Some(LIST_ITEM_LIMIT),
+        target.into(),
+    )
 }
 
 /// [`predicate_to_pa`] with `is_in` lists of up to `list_limit` values (`None`: any length).
@@ -219,8 +275,9 @@ pub fn predicate_to_pa_with_list_limit(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    target: PaTarget,
 ) -> Option<String> {
-    to_pa(predicate, expr_arena, schema, list_limit)
+    to_pa(predicate, expr_arena, schema, list_limit, target.into())
 }
 
 fn to_pa(
@@ -228,15 +285,24 @@ fn to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<String> {
+    if let Dialect::PyArrow { float_tests: false } = dialect
+        && is_float_test(predicate, expr_arena, schema)
+    {
+        return None;
+    }
+    // Operands of anything but `&` and `|` are no longer below `&`/`|` alone.
+    let and_or_dialect = dialect.operands(true);
+    let dialect = dialect.operands(false);
     match expr_arena.get(predicate) {
         AExpr::BinaryExpr { left, right, op } => match op {
-            Operator::EqValidity | Operator::NotEqValidity => {
-                validity_comparison_to_pa(*left, *right, *op, expr_arena, schema, list_limit)
-            },
+            Operator::EqValidity | Operator::NotEqValidity => validity_comparison_to_pa(
+                *left, *right, *op, expr_arena, schema, list_limit, dialect,
+            ),
             Operator::Xor => {
                 let (lhs, rhs) =
-                    boolean_operands_to_pa(*left, *right, expr_arena, schema, list_limit)?;
+                    boolean_operands_to_pa(*left, *right, expr_arena, schema, list_limit, dialect)?;
 
                 Some(format!("(({lhs} | {rhs}) & ~({lhs} & {rhs}))"))
             },
@@ -248,10 +314,25 @@ fn to_pa(
                 {
                     return None;
                 }
+                // `!=` is the negation of `==`, which PyArrow's pruning gets wrong for NaN.
+                if dialect.is_pyarrow()
+                    && matches!(op, Operator::NotEq)
+                    && is_float_test(predicate, expr_arena, schema)
+                {
+                    return None;
+                }
                 reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
 
-                let mut lhs = to_pa(*left, expr_arena, schema, list_limit)?;
-                let rhs = to_pa(*right, expr_arena, schema, list_limit)?;
+                let operand_dialect = if matches!(
+                    op,
+                    Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
+                ) {
+                    and_or_dialect
+                } else {
+                    dialect
+                };
+                let mut lhs = to_pa(*left, expr_arena, schema, list_limit, operand_dialect)?;
+                let rhs = to_pa(*right, expr_arena, schema, list_limit, operand_dialect)?;
 
                 if op.is_arithmetic() {
                     // PyArrow expressions define no reflected arithmetic operators, so a
@@ -306,6 +387,10 @@ fn to_pa(
                         if val.is_infinite() {
                             return None;
                         }
+                        // PyArrow cannot evaluate a bare `NaN`, and its pruning cannot test one.
+                        if val.is_nan() && dialect.is_pyarrow() {
+                            return None;
+                        }
                         // `Debug` keeps the float a Python float literal (`1.0`, `1e20`).
                         Some(format!("{val:?}"))
                     } else if dtype.is_integer() {
@@ -324,7 +409,13 @@ fn to_pa(
             input,
             ..
         } => {
-            let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+            let col = to_pa(
+                input.first()?.node(),
+                expr_arena,
+                schema,
+                list_limit,
+                dialect,
+            )?;
 
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
@@ -349,7 +440,13 @@ fn to_pa(
             {
                 None
             } else {
-                let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+                let col = to_pa(
+                    input.first()?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
                 let left_cmp_op = match closed {
                     ClosedInterval::None | ClosedInterval::Right => Operator::Gt,
                     ClosedInterval::Both | ClosedInterval::Left => Operator::GtEq,
@@ -359,8 +456,20 @@ fn to_pa(
                     ClosedInterval::Both | ClosedInterval::Right => Operator::LtEq,
                 };
 
-                let lower = to_pa(input.get(1)?.node(), expr_arena, schema, list_limit)?;
-                let upper = to_pa(input.get(2)?.node(), expr_arena, schema, list_limit)?;
+                let lower = to_pa(
+                    input.get(1)?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
+                let upper = to_pa(
+                    input.get(2)?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
 
                 Some(format!(
                     "(({col} {left_cmp_op} {lower}) & ({col} {right_cmp_op} {upper}))"
@@ -373,7 +482,13 @@ fn to_pa(
             input,
             ..
         } => {
-            let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+            let col = to_pa(
+                input.first()?.node(),
+                expr_arena,
+                schema,
+                list_limit,
+                dialect,
+            )?;
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
@@ -396,19 +511,23 @@ fn to_pa(
             function, input, ..
         } => {
             let input = input.first()?;
-            // Unlike the PyArrow object conversion below, this string form keeps NaN
-            // predicates: its consumer, Iceberg, prunes by NaN value counts, not by min/max
-            // statistics that ignore NaN.
+            // For Iceberg, which prunes by NaN value counts, not by min/max statistics that
+            // ignore NaN, the string form keeps NaN predicates.
             if matches!(
                 function, // note: only applies to primitive (non-decimal) numeric types
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
+                // Parquet row group pruning ignores NaN in the statistics (see
+                // `aexpr_to_pyarrow_impl`).
+                if dialect.is_pyarrow() {
+                    return None;
+                }
                 let dtype = input.dtype(schema, expr_arena).ok()?;
                 if !dtype.is_primitive_numeric() && !dtype.is_null() {
                     return None;
                 }
             }
-            let input = to_pa(input.node(), expr_arena, schema, list_limit)?;
+            let input = to_pa(input.node(), expr_arena, schema, list_limit, dialect)?;
 
             match function {
                 IRFunctionExpr::Boolean(IRBooleanFunction::Not) => Some(format!("~({input})")),
@@ -440,6 +559,7 @@ fn validity_comparison_to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<String> {
     // The column is repeated in the output, so restrict this to plain columns.
     let (column, literal, lv) = match (expr_arena.get(left), expr_arena.get(right)) {
@@ -449,7 +569,11 @@ fn validity_comparison_to_pa(
     };
 
     let eq = matches!(op, Operator::EqValidity);
-    let column = to_pa(column, expr_arena, schema, list_limit)?;
+    // `ne_missing` is a negated comparison, see `!=` in `to_pa`.
+    if dialect.is_pyarrow() && !eq && has_float_column(column, expr_arena, schema) {
+        return None;
+    }
+    let column = to_pa(column, expr_arena, schema, list_limit, dialect)?;
 
     Some(if lv.is_null() {
         if eq {
@@ -458,7 +582,7 @@ fn validity_comparison_to_pa(
             format!("~({column}).is_null()")
         }
     } else {
-        let literal = to_pa(literal, expr_arena, schema, list_limit)?;
+        let literal = to_pa(literal, expr_arena, schema, list_limit, dialect)?;
 
         // A null column value is not equal to a non-null literal, whereas the
         // plain comparison would evaluate to null.
@@ -478,14 +602,15 @@ fn boolean_operands_to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<(String, String)> {
     if !(returns_boolean(left, expr_arena) && returns_boolean(right, expr_arena)) {
         return None;
     }
 
     Some((
-        to_pa(left, expr_arena, schema, list_limit)?,
-        to_pa(right, expr_arena, schema, list_limit)?,
+        to_pa(left, expr_arena, schema, list_limit, dialect)?,
+        to_pa(right, expr_arena, schema, list_limit, dialect)?,
     ))
 }
 

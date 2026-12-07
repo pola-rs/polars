@@ -1532,7 +1532,9 @@ def predicate_to_pyiceberg_delete_filter(
         raise InvalidOperationError(msg)
 
     # any IN list length: a delete has no fallback, unlike a scan's pushdown
-    pyarrow_predicate = predicate._pyexpr.to_pyarrow_predicate(schema, list_limit=None)
+    pyarrow_predicate = predicate._pyexpr.to_pyarrow_predicate(
+        schema, list_limit=None, iceberg=True
+    )
     if pyarrow_predicate is None:
         decimals = [
             name
