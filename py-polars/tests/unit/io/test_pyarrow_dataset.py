@@ -644,18 +644,22 @@ def test_scan_pyarrow_dataset_filter_with_timezone_26029() -> None:
     assert_frame_equal(lf.collect(), pl.DataFrame(table))
 
 
-def _assert_pushed_pyarrow_predicate(
-    df: pl.DataFrame, predicate: pl.Expr, capfd: pytest.CaptureFixture[str]
+def _pyarrow_scan_matches_eager(
+    df: pl.DataFrame,
+    predicate: pl.Expr,
+    capfd: pytest.CaptureFixture[str] | None = None,
 ) -> None:
     dataset = pl.scan_pyarrow_dataset(
         ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
     )
     for expr in (predicate, ~predicate):
-        capfd.readouterr()
+        if capfd is not None:
+            capfd.readouterr()
         result = dataset.filter(expr).collect()
-        log = capfd.readouterr().err
-        assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
-        assert "residual predicate: None" in log
+        if capfd is not None:
+            log = capfd.readouterr().err
+            assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
+            assert "residual predicate: None" in log
         assert_frame_equal(result, df.filter(expr))
 
 
@@ -683,9 +687,9 @@ def test_pyarrow_dataset_zoned_literal_is_the_same_instant(
         datetime(2024, 3, 10, 3, tzinfo=ZoneInfo(ny)),
     ]
     for literal in literals:
-        _assert_pushed_pyarrow_predicate(df, pl.col("ts") == literal, capfd)
-        _assert_pushed_pyarrow_predicate(df, pl.col("ts") < literal, capfd)
-    _assert_pushed_pyarrow_predicate(df, pl.col("ts").is_in(literals), capfd)
+        _pyarrow_scan_matches_eager(df, pl.col("ts") == literal, capfd)
+        _pyarrow_scan_matches_eager(df, pl.col("ts") < literal, capfd)
+    _pyarrow_scan_matches_eager(df, pl.col("ts").is_in(literals), capfd)
 
 
 @pytest.mark.parametrize(
@@ -703,9 +707,9 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     dtype = pl.Datetime(unit, "America/New_York")
     df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
     column = pl.col("ts")
-    _assert_pushed_pyarrow_predicate(df, column == pl.lit(value, dtype), capfd)
+    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
-    _assert_pushed_pyarrow_predicate(
+    _pyarrow_scan_matches_eager(
         df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
