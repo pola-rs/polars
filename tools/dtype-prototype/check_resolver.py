@@ -1,6 +1,7 @@
 """Opt-in differential checks; see README.md for building the private test module."""
 
 import sys
+from decimal import Decimal
 
 import pytest
 from _dtype_prototype import resolve
@@ -11,7 +12,9 @@ import polars as pl
 def observe(df, operands, operation, query, **params):
     # Read the columns on the source frame, never the types of rewritten expressions.
     schema = df.schema
-    spec = resolve(operation, [schema[name] for name in operands], **params)
+    spec = resolve(
+        operation, [schema[x] if isinstance(x, str) else x for x in operands], **params
+    )
     execution = query.clone()
     try:
         planned = query.collect_schema()["out"]
@@ -193,7 +196,63 @@ def test_unmaterialized_literal_31298():
     assert typed.collect_schema()["out"].is_(pl.Array(pl.UInt8, 2))
     assert typed.collect()["out"].to_list() == [[1, 1]]
     q = df.lazy().select(out=pl.concat_list("x", pl.lit(700)))
-    planned, actual = q.collect_schema()["out"], q.clone().collect().schema["out"]
-    if planned.is_(pl.List(pl.UInt16)) and actual.is_(pl.List(pl.Int32)):
+    spec, planned, result = observe(df, ["x", 700], "concat_list", q)
+    assert spec == ("typed", pl.List(pl.UInt16), None)
+    assert result.to_list() == [[1, 700]]
+    if planned.is_(pl.List(pl.UInt16)) and result.dtype.is_(pl.List(pl.Int32)):
         pytest.xfail("#31298: literal 700 plans List(UInt16), returns List(Int32)")
-    assert planned.is_(actual), (planned, actual)
+    assert_typed((spec, planned, result), pl.List(pl.UInt16))
+
+
+@pytest.mark.parametrize(
+    ("literal", "element"),
+    [(255, pl.UInt8), (256, pl.UInt16), (-1, pl.Int16), (65536, pl.UInt32)],
+)
+def test_concat_list_literal_boundaries(literal, element):
+    assert resolve("concat_list", [pl.UInt8, literal]) == (
+        "typed",
+        pl.List(element),
+        None,
+    )
+
+
+def test_concat_list_typed_literal():
+    df = pl.DataFrame({"a": [1]}, schema={"a": pl.UInt8})
+    q = df.lazy().select(out=pl.concat_list("a", pl.lit(700, pl.Int32)))
+    out = assert_typed(
+        observe(df, ["a", pl.Int32], "concat_list", q), pl.List(pl.Int32)
+    )
+    assert out.to_list() == [[1, 700]]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("operand", "expected"), [(2, pl.Float32), (pl.Int32, pl.Float64)]
+)
+def test_division_literal_30158(reverse, operand, expected):
+    df = pl.DataFrame({"f": [4.0]}, schema={"f": pl.Float32})
+    lit = pl.lit(2) if operand == 2 else pl.lit(2, dtype=operand)
+    expr = lit / pl.col("f") if reverse else pl.col("f") / lit
+    inputs = [operand, "f"] if reverse else ["f", operand]
+    out = assert_typed(
+        observe(df, inputs, "truediv", df.lazy().select(out=expr)), expected
+    )
+    assert out.to_list() == [0.5 if reverse else 2.0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("dtype", "out", "expected", "inverse"),
+    [
+        (pl.Int16, pl.Decimal(38, 2), Decimal("0.62"), Decimal("1.60")),
+        (pl.Decimal(10, 4), pl.Decimal(38, 4), Decimal("0.6250"), Decimal("1.6000")),
+        (pl.Float32, pl.Float64, 0.625, 1.6),
+    ],
+)
+def test_decimal_division_29105(dtype, out, expected, inverse, reverse):
+    df = pl.DataFrame(
+        {"a": [Decimal("2.50")], "b": [4]}, schema={"a": pl.Decimal(6, 2), "b": dtype}
+    )
+    a, b = ("b", "a") if reverse else ("a", "b")
+    obs = observe(df, [a, b], "truediv", df.lazy().select(out=pl.col(a) / pl.col(b)))
+    assert assert_typed(obs, out).to_list() == [inverse if reverse else expected]

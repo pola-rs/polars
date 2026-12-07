@@ -2,8 +2,9 @@ mod resolver;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyInt;
 use pyo3_polars::types::PyDataType;
-use resolver::{NotTyped, Operation};
+use resolver::{NotTyped, Operand, Operation};
 
 #[pyfunction(signature = (operation, inputs, *, width=None))]
 fn resolve(
@@ -18,10 +19,16 @@ fn resolve(
         ("arr.dot", None) => Operation::ArrayDot,
         ("concat_arr", None) => Operation::ConcatArray,
         ("cov", None) => Operation::Covariance,
+        ("truediv", None) => Operation::TrueDivide,
+        ("concat_list", None) => Operation::ConcatList,
         _ => return Ok(("unsupported", None, Some("operation outside the prototype"))),
     };
-    let mut dtypes = Vec::with_capacity(inputs.len());
+    let mut operands = Vec::with_capacity(inputs.len());
     for input in inputs {
+        if input.is_exact_instance_of::<PyInt>() {
+            operands.push(Operand::IntLiteral(input.extract()?));
+            continue;
+        }
         let dtype = match input.extract::<PyDataType>() {
             Ok(dt) => dt,
             Err(err) if err.is_instance_of::<PyTypeError>(input.py()) => {
@@ -46,9 +53,9 @@ fn resolve(
                 Some("dtype does not round-trip exactly"),
             ));
         }
-        dtypes.push(dtype.0);
+        operands.push(Operand::Typed(dtype.0));
     }
-    Ok(match resolver::resolve(op, &dtypes) {
+    Ok(match resolver::resolve(op, &operands) {
         Ok(dtype) => ("typed", Some(PyDataType(dtype)), None),
         Err(NotTyped::Invalid(reason)) => ("invalid", None, Some(reason)),
         Err(NotTyped::Unsupported(reason)) => ("unsupported", None, Some(reason)),

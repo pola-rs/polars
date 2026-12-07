@@ -23,7 +23,10 @@ The private module is installed into `.venv`; it is not part of Python Polars. T
 non-default workspace member so it shares the lockfile. It is compiled by `--workspace` checks. The
 comparisons are opt-in.
 
-## M1: what the rules mean
+## M1–M2 baseline
+
+The following describes the initial concrete-dtype experiment. For subsequent rules and coverage,
+use the [milestone index](PROGRESS.md).
 
 `src/resolver.rs` takes an operation (with its static parameters) and a slice of original Polars
 `DataType`s. It returns a concrete `DataType`, an `Invalid` reason, or an `Unsupported` reason. It
@@ -72,7 +75,4 @@ At `af006997fb`, each engine run reported 20 passed and one expected failure. As
 check, replacing the resolver's covariance answer in the test process with the first input dtype
 made exactly the mixed Float32-left/Float64-right cases fail, in both select and grouped contexts.
 
-**Next decision:** try a literal-aware frontend on #31298 and #31386 before expanding numeric
-coverage. Keep the concrete resolver; don't disguise a literal as an ordinary typed column. General
-recursive casts, exact membership, UDFs, shape checking and production integration are not
-implemented here.
+The [M3 report](milestones/M3.md) describes how literal-aware rules change the #31298 comparison.
