@@ -1127,11 +1127,15 @@ def test_projection_pushdown_select_non_column_height_27807() -> None:
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("height", [1, 3])
 def test_strict_hconcat_zero_column_input_keeps_height_check(
-    engine: Literal["in-memory", "streaming"], plmonkeypatch: PlMonkeyPatch
+    engine: Literal["in-memory", "streaming"], height: int, plmonkeypatch: PlMonkeyPatch
 ) -> None:
+    plmonkeypatch.delenv(
+        "POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS", raising=False
+    )
     lf = pl.concat(
-        [pl.LazyFrame({"x": [1, 2], "y": [3, 4]}), pl.DataFrame(height=3).lazy()],
+        [pl.LazyFrame({"x": [1, 2], "y": [3, 4]}), pl.DataFrame(height=height).lazy()],
         how="horizontal",
     )
     for q in (lf, lf.select("x"), lf.select(pl.len())):

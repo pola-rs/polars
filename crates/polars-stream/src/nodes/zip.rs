@@ -68,9 +68,12 @@ impl InputHead {
         }
     }
 
-    fn notify_no_more_morsels(&mut self) {
+    fn notify_no_more_morsels(&mut self, zip_behavior: ZipBehavior) {
         if self.is_broadcast.is_none() {
-            self.is_broadcast = Some(self.total_len == 1 || self.shape() == (0, 0));
+            self.is_broadcast = Some(
+                self.shape() == (0, 0)
+                    || (matches!(zip_behavior, ZipBehavior::Broadcast) && self.total_len == 1),
+            );
         }
         self.stream_exhausted = true;
     }
@@ -180,7 +183,7 @@ impl ComputeNode for ZipNode {
         for (recv_idx, recv_state) in recv.iter().enumerate() {
             let input_head = &mut self.input_heads[recv_idx];
             if *recv_state == PortState::Done {
-                input_head.notify_no_more_morsels();
+                input_head.notify_no_more_morsels(self.zip_behavior);
                 all_done_or_broadcast &=
                     input_head.is_broadcast == Some(true) || input_head.total_len == 0;
                 if input_head.is_broadcast != Some(true) {
