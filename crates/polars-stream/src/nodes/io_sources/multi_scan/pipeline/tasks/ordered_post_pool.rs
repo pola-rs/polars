@@ -12,16 +12,13 @@ use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops:
 /// Limit how far a file that needs no post-processing can read ahead.
 const READY_PER_FILE: usize = 2;
 
-/// Workers process morsels in parallel. The emitter forwards them in submission order.
+/// Workers process morsels in parallel; the emitter forwards them in submission order. Ordered
+/// scans use one pool, unordered scans one per file on a shared budget.
 pub(super) struct OrderedPostPool {
     items_tx: mpsc::UnboundedSender<Item>,
     emitter: AbortOnDropHandle<PolarsResult<()>>,
     emitter_ended: bool,
-    /// Released after the emitter sends the morsel to the bridge.
-    held: Arc<Semaphore>,
-    /// Released when the worker finishes.
-    running: Arc<Semaphore>,
-    max_held: usize,
+    budget: PostBudget,
     peak_held: usize,
     verbose: bool,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
@@ -38,6 +35,26 @@ enum ItemMorsel {
     Task(AbortOnDropHandle<PolarsResult<Morsel>>),
 }
 
+/// Limits shared by the pools of one scan.
+#[derive(Clone)]
+pub(in super::super) struct PostBudget {
+    /// Released when the worker finishes.
+    running: Arc<Semaphore>,
+    /// Released after the emitter sends the morsel to the bridge.
+    held: Arc<Semaphore>,
+    max_held: usize,
+}
+
+impl PostBudget {
+    pub(in super::super) fn new(max_running: usize, max_held: usize) -> Self {
+        Self {
+            running: Arc::new(Semaphore::new(max_running)),
+            held: Arc::new(Semaphore::new(max_held)),
+            max_held,
+        }
+    }
+}
+
 impl OrderedPostPool {
     pub(super) fn new(
         num_pipelines: usize,
@@ -47,8 +64,30 @@ impl OrderedPostPool {
         let max_running = num_pipelines + 2;
         let max_held = (2 * num_pipelines).max(max_running);
 
-        let (items_tx, mut items_rx) = mpsc::unbounded_channel::<Item>();
+        if verbose {
+            eprintln!(
+                "[OrderedPostPool]: started (max_running: {max_running}, max_held: {max_held})"
+            );
+        }
+
         let (morsel_tx, morsel_rx) = mpsc::channel(1);
+        let pool = Self::with_budget(
+            PostBudget::new(max_running, max_held),
+            morsel_tx,
+            verbose,
+            task_metrics,
+        );
+        (pool, BridgeRecvPort::Merged { rx: morsel_rx })
+    }
+
+    /// A pool on a possibly shared budget, emitting into `morsel_tx`.
+    pub(super) fn with_budget(
+        budget: PostBudget,
+        morsel_tx: mpsc::Sender<Morsel>,
+        verbose: bool,
+        task_metrics: Option<Arc<TaskMetricAggregator>>,
+    ) -> Self {
+        let (items_tx, mut items_rx) = mpsc::unbounded_channel::<Item>();
 
         let emitter = executor::spawn(TaskPriority::High, task_metrics.as_deref(), async move {
             loop {
@@ -79,24 +118,15 @@ impl OrderedPostPool {
             }
         });
 
-        if verbose {
-            eprintln!(
-                "[OrderedPostPool]: started (max_running: {max_running}, max_held: {max_held})"
-            );
-        }
-
-        let pool = Self {
+        Self {
             items_tx,
             emitter: AbortOnDropHandle::new(emitter),
             emitter_ended: false,
-            held: Arc::new(Semaphore::new(max_held)),
-            running: Arc::new(Semaphore::new(max_running)),
-            max_held,
+            budget,
             peak_held: 0,
             verbose,
             task_metrics,
-        };
-        (pool, BridgeRecvPort::Merged { rx: morsel_rx })
+        }
     }
 
     /// Returns false if the bridge disconnects.
@@ -110,9 +140,7 @@ impl OrderedPostPool {
         match output {
             StartedReaderOutput::Bridge {
                 mut bridge_recv_port,
-                post_apply_pipeline_handle,
             } => {
-                assert!(post_apply_pipeline_handle.is_none());
                 let ready_this_file = Arc::new(Semaphore::new(READY_PER_FILE));
 
                 loop {
@@ -150,7 +178,7 @@ impl OrderedPostPool {
                     let Some(held) = self.acquire_held().await? else {
                         return Ok(false);
                     };
-                    let running = self.running.clone();
+                    let running = self.budget.running.clone();
                     let Some(running) = self.acquire(&running).await? else {
                         return Ok(false);
                     };
@@ -192,7 +220,7 @@ impl OrderedPostPool {
         let Self {
             items_tx,
             emitter,
-            max_held,
+            budget,
             peak_held,
             verbose,
             ..
@@ -200,6 +228,7 @@ impl OrderedPostPool {
         drop(items_tx);
         emitter.await?;
         if verbose {
+            let max_held = budget.max_held;
             eprintln!("[OrderedPostPool]: done (peak_held: {peak_held}, max_held: {max_held})");
         }
         Ok(())
@@ -238,11 +267,11 @@ impl OrderedPostPool {
     }
 
     async fn acquire_held(&mut self) -> PolarsResult<Option<OwnedSemaphorePermit>> {
-        let held = self.held.clone();
+        let held = self.budget.held.clone();
         let permit = self.acquire(&held).await?;
         self.peak_held = self
             .peak_held
-            .max(self.max_held - self.held.available_permits());
+            .max(self.budget.max_held - self.budget.held.available_permits());
         Ok(permit)
     }
 

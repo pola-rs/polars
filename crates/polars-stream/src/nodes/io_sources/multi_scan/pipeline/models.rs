@@ -24,6 +24,7 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::PostBudget;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
@@ -93,7 +94,6 @@ pub(super) struct StartReaderArgsConstant {
     pub(super) num_pipelines: usize,
     pub(super) disable_morsel_split: bool,
     pub(super) maintain_order: bool,
-    pub(super) ordered_files: bool,
     /// Precomputed last-morsel split factor; see `BeginReadArgs::last_morsel_pipelines`.
     pub(super) last_morsel_pipelines: usize,
     pub(super) verbose: bool,
@@ -109,16 +109,16 @@ pub(super) struct StartReaderArgsPerFile {
     pub(super) callbacks: FileReaderCallbacks,
     pub(super) external_filter_mask: Option<ExternalFilterMask>,
     pub(super) equality_probe: Option<EqualityProbeRead>,
-    /// Number of files that can be read at the same time as this file.
-    pub(super) max_concurrent_scans: usize,
     pub(super) fetch_strategy: FetchStrategy,
 }
 
 /// Files are emitted in the order their morsels are ready: readers run concurrently, bounded by
-/// `reader_slots`, and their morsels merge through a channel of `merge_capacity`.
+/// `reader_slots`, and their morsels merge through a channel of `merge_capacity`. Their post work
+/// shares `post_budget`.
 #[derive(Clone)]
 pub(super) struct UnorderedFiles {
     pub(super) reader_slots: Arc<Semaphore>,
+    pub(super) post_budget: PostBudget,
     pub(super) merge_capacity: usize,
 }
 
@@ -155,11 +155,6 @@ impl ReadBytesLimit {
             .await
             .unwrap()
     }
-
-    /// Number of files of `bytes` that fit in the limit at the same time.
-    pub(super) fn max_files(&self, bytes: usize) -> usize {
-        (self.max_permits / self.permits_for(bytes)) as usize
-    }
 }
 
 /// A reader that has been started but not yet attached to the bridge.
@@ -182,8 +177,7 @@ pub(super) struct StartedReaderState {
 pub(super) enum StartedReaderOutput {
     Bridge {
         bridge_recv_port: BridgeRecvPort,
-        post_apply_pipeline_handle: Option<AbortOnDropHandle<PolarsResult<()>>>,
     },
-    /// The attach loop submits this file's work to the ordered pool.
+    /// Post work for a post pool.
     Pool(PostApplyExtraOps),
 }
