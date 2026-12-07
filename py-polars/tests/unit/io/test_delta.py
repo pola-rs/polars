@@ -2412,3 +2412,28 @@ def test_scan_delta_pyarrow_nan_statistics(tmp_path: Path, values: list[float]) 
     ]
     for predicate in predicates:
         assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_nan_statistics_struct_field(tmp_path: Path) -> None:
+    # A float field of a struct is a float column to the file statistics too.
+    nan = float("nan")
+    df = pl.DataFrame(
+        {
+            "s": [{"x": 1.0, "t": {"x": 1.0}}, {"x": nan, "t": {"x": nan}}]
+            + [{"x": 1.0, "t": {"x": 1.0}}],
+            "i": [1, 2, 3],
+        }
+    )
+    df.write_delta(tmp_path)
+    lf = pl.scan_delta(tmp_path, use_pyarrow=True)
+    s, i = pl.col("s"), pl.col("i")
+    for field in (s.struct.field("x"), s.struct.field("t").struct.field("x")):
+        for predicate in (
+            ~(field == 1.0),
+            field != 1.0,
+            ~field.is_in([1.0]),
+            (field != 1.0) & (i > 0),
+            (field == 1.0) & (i > 0),
+        ):
+            assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
