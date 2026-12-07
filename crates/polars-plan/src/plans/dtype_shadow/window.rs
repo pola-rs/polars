@@ -36,14 +36,7 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
             mapping,
             may_reorder,
         } => {
-            let shape = payload_shape(function)
-                .or_else(|| {
-                    unalias(function)
-                        .and_then(super::group_output::row_transform_input)
-                        .filter(|input| is_column(input))
-                        .map(|_| PayloadShape::Rows)
-                })
-                .or_else(|| fill_null_shape(function));
+            let shape = over_shape(function);
             let mut args =
                 Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
             args.push(argument(function));
@@ -161,20 +154,52 @@ fn payload_shape(expr: &Expr) -> Option<PayloadShape> {
     }
 }
 
-fn fill_null_shape(expr: &Expr) -> Option<PayloadShape> {
-    let Expr::Function {
-        function: FunctionExpr::FillNull,
-        input,
-    } = unalias(expr)?
-    else {
-        return None;
+fn over_shape(expr: &Expr) -> Option<PayloadShape> {
+    use crate::dsl::AggExpr::{First, Last};
+
+    let expr = unalias(expr)?;
+    match expr {
+        Expr::Agg(First(input) | Last(input)) => {
+            let sequence = match unalias(input)? {
+                Expr::Sort { expr, .. } => is_column(expr) || is_filtered_column(expr),
+                Expr::SortBy { expr, by, .. } => {
+                    is_column(expr) && !by.is_empty() && by.iter().all(is_column)
+                },
+                input => is_column(input) || is_filtered_column(input),
+            };
+            sequence.then_some(PayloadShape::Scalar)
+        },
+        Expr::Function {
+            function: FunctionExpr::FillNull,
+            input,
+        } => {
+            let [receiver, fill] = input.as_slice() else {
+                return None;
+            };
+            // The fill value broadcasts within the group; the receiver supplies its row count.
+            (is_column(receiver) && matches!(payload_shape(fill), Some(PayloadShape::Scalar)))
+                .then_some(PayloadShape::Rows)
+        },
+        _ if super::group_output::row_transform_input(expr).is_some_and(is_column) => {
+            Some(PayloadShape::Rows)
+        },
+        _ => payload_shape(expr),
+    }
+}
+
+fn is_filtered_column(expr: &Expr) -> bool {
+    let Some(Expr::Filter { input, by }) = unalias(expr) else {
+        return false;
     };
-    let [receiver, fill] = input.as_slice() else {
-        return None;
-    };
-    // The fill value broadcasts within the group; the receiver supplies its row count.
-    (is_column(receiver) && matches!(payload_shape(fill), Some(PayloadShape::Scalar)))
-        .then_some(PayloadShape::Rows)
+    is_column(input)
+        && match unalias(by) {
+            Some(Expr::Column(_)) => true,
+            Some(Expr::BinaryExpr { left, op, right }) if op.is_comparison() => {
+                let scalar = |e| matches!(unalias(e), Some(Expr::Literal(lit)) if lit.is_scalar());
+                (is_column(left) && scalar(right)) || (scalar(left) && is_column(right))
+            },
+            _ => false,
+        }
 }
 
 fn payload(
