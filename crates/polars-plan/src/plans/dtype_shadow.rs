@@ -653,7 +653,20 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                 #[cfg(feature = "arg_where")]
                 F::ArgWhere => order_node(function, args),
                 #[cfg(feature = "index_of")]
-                F::IndexOf => order_node(function, args),
+                F::IndexOf => {
+                    if let [receiver, needle] = input.as_slice() {
+                        let receiver = argument(receiver);
+                        let mut arg = argument(needle);
+                        if arg.description.get("float").is_some() {
+                            arg.operand =
+                                index_search::bind_float_literal(needle, receiver.dtype())
+                                    .map(Operand::Typed);
+                        }
+                        order_node(function, [receiver, arg].into_iter())
+                    } else {
+                        order_node(function, args)
+                    }
+                },
                 #[cfg(feature = "search_sorted")]
                 F::SearchSorted { .. } => order_node(function, args),
                 #[cfg(feature = "sign")]

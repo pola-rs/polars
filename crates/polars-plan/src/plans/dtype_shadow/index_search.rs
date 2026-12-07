@@ -1,7 +1,24 @@
 use polars_core::prelude::{DataType, IDX_DTYPE};
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
+use polars_utils::total_ord::TotalEq;
 
 use super::integer_literals::int_bounds;
+use crate::dsl::Expr;
+use crate::plans::{DynLiteralValue, LiteralValue};
+
+pub(super) fn bind_float_literal(needle: &Expr, receiver: Option<&DataType>) -> Option<DataType> {
+    let Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(value))) =
+        super::float_literals::unaliased(needle)
+    else {
+        return None;
+    };
+    // Narrow only when lookup equality is unchanged, including for NaN.
+    match receiver? {
+        DataType::Float32 if value.tot_eq(&f64::from(*value as f32)) => Some(DataType::Float32),
+        DataType::Float64 => Some(DataType::Float64),
+        _ => None,
+    }
+}
 
 pub(super) fn infer(inputs: &[Operand]) -> Result<DataType, Diagnostic> {
     let [haystack, needle] = inputs else {
