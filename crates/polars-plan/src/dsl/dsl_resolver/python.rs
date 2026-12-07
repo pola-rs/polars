@@ -61,6 +61,7 @@ impl DslResolver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn expr_to_py_filter_expr(
     py: Python<'_>,
     expr: &Expr,
@@ -112,6 +113,7 @@ pub fn expr_to_py_filter_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn to_py_resolve_dsl_args<'py>(
     py: Python<'py>,
     resolve_dsl_args: &ResolveDslArgs,
@@ -213,24 +215,25 @@ impl DslResolverTrait for PythonDslResolver {
         >,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
         let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
-            // Fields the resolver knows to be natively typed Arrow timestamps or date32, which the
-            // schema alone cannot tell apart from date64, timestamp[s] and extension types.
-            let arrow_field_names =
-                |method: &Bound<'_, PyString>| -> PolarsResult<Vec<PlSmallStr>> {
-                    if self.resolver.getattr(py, method).is_err() {
-                        return Ok(Vec::new());
-                    }
-                    Ok(self
-                        .resolver
-                        .call_method0(py, method)?
-                        .extract::<Vec<PyBackedStr>>(py)?
-                        .iter()
-                        .map(|name| PlSmallStr::from(&**name))
-                        .collect())
+            // Fields the resolver knows to be natively typed Arrow timestamps or date32, and
+            // those that are extension types, which the schema alone cannot tell apart from
+            // date64, timestamp[s] and extension types loaded as their storage. The lookup can
+            // cost a dataset fetch, so it only happens when there is a predicate to convert.
+            let arrow_fields_method = intern!(py, "arrow_fields");
+            let (arrow_native_temporal_fields, arrow_extension_fields) = if args.filters.is_empty()
+                || self.resolver.getattr(py, arrow_fields_method).is_err()
+            {
+                (Vec::new(), Vec::new())
+            } else {
+                let to_names = |names: Vec<PyBackedStr>| -> Vec<PlSmallStr> {
+                    names.iter().map(|name| PlSmallStr::from(&**name)).collect()
                 };
-            let arrow_native_temporal_fields =
-                arrow_field_names(intern!(py, "arrow_native_temporal_fields"))?;
-            let arrow_extension_fields = arrow_field_names(intern!(py, "arrow_extension_fields"))?;
+                let (native_temporal, extension) = self
+                    .resolver
+                    .call_method0(py, arrow_fields_method)?
+                    .extract::<(Vec<PyBackedStr>, Vec<PyBackedStr>)>(py)?;
+                (to_names(native_temporal), to_names(extension))
+            };
             PolarsResult::Ok((
                 self.resolver
                     .getattr(py, intern!(py, "resolve_lazyframe"))?,

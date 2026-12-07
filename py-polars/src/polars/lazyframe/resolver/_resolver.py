@@ -72,25 +72,24 @@ class LazyFrameResolver(abc.ABC):
             re-resolving.
         """
 
-    def arrow_native_temporal_fields(self) -> list[str]:
+    def arrow_fields(self) -> tuple[list[str], list[str]]:
         """
-        Names of fields whose physical Arrow type is `timestamp[ms/us/ns]` or `date32`.
+        Names of the fields by their physical Arrow type, for pyarrow filters.
 
-        The schema alone cannot tell these apart from `date64`, `timestamp[s]` and
-        extension types loaded as their storage. Only the fields listed here get a
-        pyarrow expression for comparisons on a `Datetime` or `Date`.
-        """
-        return []
+        Returns a tuple `(native_temporal, extension)`. This is only called when there
+        are filters to convert.
 
-    def arrow_extension_fields(self) -> list[str]:
-        """
-        Names of fields whose physical Arrow type is an extension type.
+        `native_temporal` has the fields that are physically `timestamp[ms/us/ns]` or
+        `date32`. The schema alone cannot tell these apart from `date64`,
+        `timestamp[s]` and extension types loaded as their storage. Only the fields
+        listed here get a pyarrow expression for comparisons on a `Datetime` or `Date`.
 
-        Such a field may load as its storage type, but pyarrow has no kernels
-        comparing it with a scalar of that type. Only null checks on these
-        fields get a pyarrow expression.
+        `extension` has the fields whose Arrow type is an extension type. Such a field
+        may load as its storage type, but pyarrow has no kernels comparing it with a
+        scalar of that type, and its null kernels can differ from Polars. Filters on
+        these fields stay in Polars.
         """
-        return []
+        return [], []
 
     def cse_eq(self, other: object) -> bool:  # noqa: ARG002
         """

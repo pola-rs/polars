@@ -732,7 +732,7 @@ pub fn aexpr_to_pyarrow<'py>(
 
 /// Lower a predicate using the fields known to be natively typed Arrow
 /// timestamp[ms/us/ns] or date32. Other temporal fields stay in Polars, as does any use of a
-/// field whose Arrow type is an extension type, except for its null checks.
+/// field whose Arrow type is an extension type.
 pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
@@ -756,6 +756,7 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
 
 // `null_as_false` is set when a null result filters out the row just like
 // `false` does, so the conversion may give `false` where Polars gives null.
+#[allow(clippy::too_many_arguments)]
 fn aexpr_to_pyarrow_impl<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
@@ -787,7 +788,7 @@ fn aexpr_to_pyarrow_impl<'py>(
             expr_arena.get(node),
             AExpr::Column(name)
                 if arrow_extension_fields.contains(name)
-                    || matches!(schema.get(name), Some(DataType::Extension(..)))
+                    || schema.get(name).is_some_and(DataType::is_extension)
         )
     };
     let is_comparable = |node| {
@@ -933,21 +934,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                     return None;
                 }
             }
-            // Null checks never look at the values, so they work on extension columns.
-            let input = if is_extension_column(input.node())
-                && matches!(
-                    function,
-                    IRFunctionExpr::Boolean(
-                        IRBooleanFunction::IsNull | IRBooleanFunction::IsNotNull
-                    )
-                ) {
-                let AExpr::Column(name) = expr_arena.get(input.node()) else {
-                    return None;
-                };
-                pc.call_method1("field", (name,)).ok()?
-            } else {
-                convert(input.node())?
-            };
+            let input = convert(input.node())?;
 
             match function {
                 IRFunctionExpr::Boolean(IRBooleanFunction::Not) => {
