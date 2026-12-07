@@ -616,11 +616,11 @@ def test_merge_sorted_maintain_order_leading_nulls_across_morsels(
     n_left_nulls: int,
 ) -> None:
     left = pl.DataFrame(
-        {"k": [None] * n_left_nulls + [1] * (12 - n_left_nulls), "side": "l"},
+        {"k": [None] * n_left_nulls + [1] * (1024 - n_left_nulls), "side": "l"},
         schema={"k": pl.Int64, "side": pl.String},
     )
     right = pl.DataFrame(
-        {"k": [None] * 6 + [1, 2], "side": "r"},
+        {"k": [None] * 6 + [1] + [2] * 1017, "side": "r"},
         schema={"k": pl.Int64, "side": pl.String},
     )
 
@@ -636,12 +636,14 @@ def test_merge_sorted_maintain_order_leading_nulls_across_morsels(
 
 
 def test_merge_sorted_maintain_order_trailing_nulls_across_morsels() -> None:
+    # Note that this behavior is *not* actually supported by polars. We just want to get a
+    # heads-up when it breaks.
     left = pl.DataFrame(
-        {"k": [1] * 4 + [None] * 8, "side": "l"},
+        {"k": [1] * 4 + [None] * 1020, "side": "l"},
         schema={"k": pl.Int64, "side": pl.String},
     )
     right = pl.DataFrame(
-        {"k": [2] * 4 + [5] + [None] * 3, "side": "r"},
+        {"k": [2] * 7 + [None] * 1017, "side": "r"},
         schema={"k": pl.Int64, "side": pl.String},
     )
 
