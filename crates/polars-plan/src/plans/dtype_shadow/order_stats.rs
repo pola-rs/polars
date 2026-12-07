@@ -247,16 +247,7 @@ pub(super) fn infer(
         #[cfg(feature = "arg_where")]
         (ArgWhere, [_]) => Err(invalid("arg_where requires boolean input").operand(0)),
         #[cfg(feature = "index_of")]
-        (IndexOf, [input, needle]) => {
-            let dt = ordered(input, 0)?;
-            let needle_dt = typed(needle, 1)?;
-            if dt != needle_dt && !needle_dt.is_null() {
-                return Err(
-                    unsupported("index_of comparison requires unmodeled coercion").operand(1),
-                );
-            }
-            Ok(IDX_DTYPE)
-        },
+        (IndexOf, _) => super::index_search::infer(inputs),
         #[cfg(feature = "search_sorted")]
         (SearchSorted { .. }, [input, needle]) => {
             let dt = ordered(input, 0)?;

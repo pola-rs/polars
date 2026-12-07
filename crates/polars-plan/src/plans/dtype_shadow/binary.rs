@@ -7,6 +7,19 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagno
     let [left, right] = inputs else {
         return Err(malformed("binary operator requires two operands"));
     };
+    if let Some(result) = super::integer_literals::infer(op, inputs) {
+        return result;
+    }
+    if let Some(result) = super::domain_comparison::infer(op, inputs) {
+        return result;
+    }
+    if let (Operand::Typed(a), Operand::Typed(b)) = (left, right)
+        && op.is_comparison()
+        && ((a.is_decimal() && b.is_integer()) || (b.is_decimal() && a.is_integer()))
+    {
+        // An integer need not be representable as a Decimal to have an exact ordering.
+        return Ok(DataType::Boolean);
+    }
     if let (Operand::Typed(a), Operand::Typed(b)) = (left, right)
         && let Some(result) = super::numeric_pairs::primitive_pair(op, a, b)
     {

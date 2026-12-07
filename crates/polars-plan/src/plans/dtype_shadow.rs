@@ -17,6 +17,7 @@ mod casts;
 mod categories;
 mod conditional;
 mod container_signatures;
+mod domain_comparison;
 #[cfg(any(feature = "dtype-map", feature = "dtype-struct"))]
 mod domain_lookup;
 mod evaluation;
@@ -26,7 +27,10 @@ mod expanded_struct;
 mod float_literals;
 mod group_output;
 mod horizontal;
+#[cfg(feature = "index_of")]
+mod index_search;
 mod input_schema;
+mod integer_literals;
 mod list;
 mod literal_origin;
 #[cfg(feature = "dtype-map")]

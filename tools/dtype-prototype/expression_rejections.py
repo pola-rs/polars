@@ -96,8 +96,64 @@ def _strict_nested_casts():
         )
 
 
+def _distinct_label_comparisons():
+    cat = {"Categorical": ["d2-same", "d2", "u8"]}
+    domain = {"Enum": ["z", "a"]}
+    for lhs, rhs in (
+        (domain, {"Enum": ["a", "z"]}),
+        (domain, {"Enum": ["z", "b"]}),
+        (cat, {"Categorical": ["other", "d2", "u8"]}),
+        (cat, {"Categorical": ["d2-same", "other", "u8"]}),
+        (cat, {"Categorical": ["d2-same", "d2", "u16"]}),
+    ):
+        args = [_column("lhs", lhs), _column("rhs", rhs)]
+        for pair in (args, args[::-1]):
+            for name, variant in (
+                ("eq", "Eq"),
+                ("!=", "NotEq"),
+                ("==v", "EqValidity"),
+                ("!=v", "NotEqValidity"),
+                ("<", "Lt"),
+                ("<=", "LtEq"),
+                (">", "Gt"),
+                (">=", "GtEq"),
+            ):
+                record = _rejection(
+                    name,
+                    f"Expr.BinaryExpr.{variant}",
+                    "domain",
+                    pair,
+                    "operand[1]: comparison requires matching domains",
+                    "Boolean",
+                    output=pair[0]["column"],
+                    unaliased=True,
+                )
+                yield from _observed(
+                    "D2: mismatched label domains checked after planning",
+                    record,
+                    in_memory="SchemaMismatch",
+                    streaming="SchemaMismatch",
+                )
+
+
 def entries():
     yield from _strict_nested_casts()
+    target = {"Struct": [["b", "Float32"], ["a", "Float32"]]}
+    yield from _observed(
+        "#28587: validating primitive leaves does not validate field order",
+        _rejection(
+            "cast",
+            "Expr.Cast",
+            "cast",
+            [_column("x", {"Struct": [["a", "UInt8"], ["b", "Int16"]]})],
+            "target: strict cast requires the same ordered fields",
+            target,
+            parameters={"options": "strict", "target": target},
+        ),
+        in_memory="InvalidOperation",
+        streaming="InvalidOperation",
+    )
+    yield from _distinct_label_comparisons()
 
     a, b = _column("a", "Float64"), _column("b", "String")
     for inputs, index in (([a, b], 1), ([b, a], 0)):

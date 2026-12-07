@@ -3,6 +3,8 @@ use polars_core::prelude::{DataType, Field};
 use polars_core::utils::get_time_units;
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported, validate_concrete};
 
+use super::integer_literals::{cover_int, int_bounds};
+
 pub(super) fn list_get(inputs: &[Operand]) -> Result<DataType, Diagnostic> {
     let [values, index] = inputs else {
         return Err(malformed("expected a list and an index"));
@@ -260,42 +262,6 @@ fn primitive_common(a: &DataType, b: &DataType) -> Option<DataType> {
         (Float16, Float16 | Int8 | UInt8) | (Int8 | UInt8, Float16) => Float16,
         _ => Float64,
     })
-}
-
-fn int_bounds(dtype: &DataType) -> Option<(i128, u128)> {
-    use DataType::*;
-
-    macro_rules! bounds {
-        ($t:ty) => {
-            Some((<$t>::MIN as i128, <$t>::MAX as u128))
-        };
-    }
-    match dtype {
-        Int8 => bounds!(i8),
-        Int16 => bounds!(i16),
-        Int32 => bounds!(i32),
-        Int64 => bounds!(i64),
-        Int128 => bounds!(i128),
-        UInt8 => bounds!(u8),
-        UInt16 => bounds!(u16),
-        UInt32 => bounds!(u32),
-        UInt64 => bounds!(u64),
-        UInt128 => bounds!(u128),
-        _ => None,
-    }
-}
-
-fn cover_int(lo: i128, hi: u128) -> Option<DataType> {
-    use DataType::*;
-
-    let candidates = if lo < 0 {
-        [Int8, Int16, Int32, Int64, Int128]
-    } else {
-        [UInt8, UInt16, UInt32, UInt64, UInt128]
-    };
-    candidates
-        .into_iter()
-        .find(|dt| int_bounds(dt).is_some_and(|(min, max)| min <= lo && hi <= max))
 }
 
 fn list_element<'a>(
