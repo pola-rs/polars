@@ -60,15 +60,79 @@ def test_index_of_inexact_float32_rounding_stays_unsupported(shadow_report):
     assert r["oracle"] is None and r["diagnostic_kind"] == "Unsupported"
 
 
-def test_index_of_exact_typed_float64_does_not_narrow(shadow_report):
-    q = pl.LazyFrame({"x": [None, 1.5]}, schema={"x": pl.Float32}).select(
-        out=pl.col("x").index_of(pl.lit(1.5, dtype=pl.Float64))
+@pytest.mark.parametrize(
+    ("narrow", "wide", "small"),
+    [
+        (pl.Float32, pl.Float64, 2.0**-149),
+        (pl.Float16, pl.Float32, 2.0**-24),
+        (pl.Float16, pl.Float64, 2.0**-24),
+    ],
+)
+def test_index_of_typed_float_widens_without_losing_values(
+    shadow_report, narrow, wide, small
+):
+    q = pl.LazyFrame(
+        {"x": [0.0, small, float("nan"), small]}, schema={"x": wide}
+    ).select(
+        hit=pl.col("x").index_of(pl.lit(small, dtype=narrow)),
+        nan=pl.col("x").index_of(pl.lit(float("nan"), dtype=narrow)),
+        miss=pl.col("x").index_of(pl.lit(1.5, dtype=narrow)),
+    )
+    index = pl.get_index_type()
+    result = q.collect()
+    assert result.schema == dict.fromkeys(["hit", "nan", "miss"], index)
+    assert result.to_dict(as_series=False) == {
+        "hit": [1],
+        "nan": [2],
+        "miss": [None],
+    }
+    records = shadow_report()["records"]
+    assert len(records) == 3
+    for r in records:
+        assert r["inputs"] == [
+            {"column": "x", "dtype": wide.__name__},
+            {"typed": narrow.__name__},
+        ]
+        assert r["oracle"] == r["planned"] == r["actual"] == str(index)
+        assert r["diagnostic_kind"] is None
+
+
+def test_index_of_widens_typed_needle_in_list_eval(shadow_report):
+    q = pl.LazyFrame(
+        {"x": [[0.0, 1.5, 1.5], [0.0, 2.0]]}, schema={"x": pl.List(pl.Float64)}
+    ).select(pl.col("x").list.eval(pl.element().index_of(pl.lit(1.5, pl.Float32))))
+    index = pl.get_index_type()
+    result = q.collect()
+    assert result.schema == {"x": pl.List(index)}
+    assert result["x"].to_list() == [[1], [None]]
+    (r,) = shadow_report()["records"]
+    _, body = r["inputs"]
+    assert body["operation"] == "index_of"
+    assert body["inputs"] == [
+        {"binding": "element", "dtype": "Float64"},
+        {"typed": "Float32"},
+    ]
+    assert body["oracle"] == str(index)
+    assert r["actual_matches"] is True
+
+
+@pytest.mark.parametrize(
+    ("narrow", "wide"),
+    [
+        (pl.Float32, pl.Float64),
+        (pl.Float16, pl.Float32),
+        (pl.Float16, pl.Float64),
+    ],
+)
+def test_index_of_exact_typed_float_does_not_narrow(shadow_report, narrow, wide):
+    q = pl.LazyFrame({"x": [None, 1.5]}, schema={"x": narrow}).select(
+        out=pl.col("x").index_of(pl.lit(1.5, dtype=wide))
     )
     with pytest.raises(
         pl.exceptions.InvalidOperationError, match="cannot cast losslessly"
     ):
         q.collect_schema()
     (r,) = shadow_report()["schema_records"]
-    assert r["inputs"][1] == {"typed": "Float64"}
-    assert r["oracle"] is None and r["diagnostic_kind"] == "Unsupported"
+    assert r["inputs"][1] == {"typed": wide.__name__}
+    assert r["oracle"] is None and r["diagnostic_kind"] == "Invalid"
     assert r["planned"] is None

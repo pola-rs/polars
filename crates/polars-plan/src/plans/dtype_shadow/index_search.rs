@@ -101,6 +101,15 @@ fn check_typed_pair(target: &DataType, needle: &DataType) -> Result<(), Diagnost
             lo.unsigned_abs() < limit && hi < limit
         },
         (Some(_), None) if needle.is_float() || needle.is_decimal() || needle.is_string() => false,
+        (None, None) => match (target, needle) {
+            (Float64, Float32) => true,
+            (Float32, Float64) => false,
+            #[cfg(feature = "dtype-f16")]
+            (Float32 | Float64, Float16) => true,
+            #[cfg(feature = "dtype-f16")]
+            (Float16, Float32 | Float64) => false,
+            _ => return Err(gap()),
+        },
         _ => return Err(gap()),
     };
     if fits {
