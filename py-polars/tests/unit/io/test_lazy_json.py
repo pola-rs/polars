@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,6 +14,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from typing import IO
 
@@ -443,3 +448,95 @@ def test_scan_ndjson_progressive_infer_schema_cut_off_compressed_file(
 
     with pytest.raises(OSError):
         pl.scan_ndjson(file_path).collect_schema()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson", "lines"])
+@pytest.mark.parametrize("chunk_size", [16, 1000])
+@pytest.mark.parametrize("read_size", [1, None])
+@pytest.mark.parametrize(("eol", "trailing_eol"), [("\n", True), ("\r\n", False)])
+def test_scan_ndjson_lines_chunk_boundaries(
+    reader: str,
+    chunk_size: int,
+    read_size: int | None,
+    eol: str,
+    trailing_eol: bool,
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Rows across chunks, a row longer than two chunks, blank and whitespace lines.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(chunk_size))
+    if read_size is not None:
+        plmonkeypatch.setenv("POLARS_FORCE_NDJSON_READ_SIZE", str(read_size))
+
+    rows = [json.dumps({"a": i, "s": "x" * (i * 7 % 40)}) for i in range(60)]
+    rows[30] = json.dumps({"a": 30, "s": "y" * (2 * chunk_size + 500)})
+    lines = [*rows[:10], "", "   ", *rows[10:]]
+    data = (eol.join(lines) + (eol if trailing_eol else "")).encode()
+    path = tmp_path / "a.ndjson"
+    path.write_bytes(data)
+
+    scan: Callable[[Path | bytes], pl.LazyFrame]
+    if reader == "ndjson":
+        scan = pl.scan_ndjson
+        expected = pl.DataFrame([json.loads(row) for row in rows])
+    else:
+        scan = pl.scan_lines
+        expected = pl.DataFrame({"line": lines})
+
+    sources: list[Path | bytes] = [path, data]
+    for source in sources:
+        lf = scan(source)
+        assert_frame_equal(lf.collect(), expected)
+        assert_frame_equal(lf.slice(25, 10).collect(), expected.slice(25, 10))
+        assert_frame_equal(lf.tail(7).collect(), expected.tail(7))
+        assert_frame_equal(
+            lf.with_row_index().tail(7).collect(), expected.with_row_index().tail(7)
+        )
+        assert lf.select(pl.len()).collect().item() == expected.height
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson"])
+@pytest.mark.parametrize("row_index", [False, True])
+def test_scan_ndjson_tail_does_not_hold_file(
+    reader: str, row_index: bool, tmp_path: Path
+) -> None:
+    # A tail used to copy the whole file into memory.
+    path = tmp_path / "a.ndjson"
+    pl.select(a=pl.int_range(300_000), s=pl.lit("x" * 80)).write_ndjson(path)
+    threshold_mb = path.stat().st_size // 2**21
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """\
+import sys
+
+import polars as pl
+
+(_, path, reader, row_index) = sys.argv
+
+lf = pl.scan_ndjson(path) if reader == "ndjson" else pl.scan_lines(path)
+if row_index == "True":
+    lf = lf.with_row_index()
+assert lf.tail(5).collect().height == 5
+print("OK", end="")
+""",
+            str(path),
+            reader,
+            str(row_index),
+        ],
+        env={
+            **os.environ,
+            "POLARS_FORCE_ASYNC": "0",
+            "POLARS_OOMKILL_THRESHOLD_MB": str(threshold_mb),
+            "POLARS_NDJSON_CHUNK_SIZE": str(256 * 1024),
+            "POLARS_FORCE_NDJSON_READ_SIZE": str(4 * 1024),
+        },
+    )
+
+    assert out == b"OK"

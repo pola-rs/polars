@@ -40,9 +40,11 @@ fn split_lines_to_rows_impl(bytes: Buffer<u8>, max_row_size: usize) -> PolarsRes
     let first_line_len = memchr::memchr(LF, &bytes).unwrap_or(bytes.len());
     let last_line_len = memchr::memrchr(LF, &bytes).map_or(bytes.len(), |i| bytes.len() - 1 - i);
 
+    // An estimate: the views grow as needed. An exact count via `memchr` would not cost extra
+    // wall time.
     let n_lines_estimate = bytes
         .len()
-        .div_ceil(first_line_len.min(last_line_len).max(1));
+        .div_ceil(first_line_len.max(last_line_len).max(1));
 
     let mut views: Vec<View> = Vec::with_capacity(n_lines_estimate);
     let mut data_buffers: Vec<Buffer<u8>> = Vec::new();
@@ -112,6 +114,9 @@ fn split_lines_to_rows_impl(bytes: Buffer<u8>, max_row_size: usize) -> PolarsRes
 
         views.push(view);
     }
+
+    // The estimate is far too high when the first and last line are short.
+    views.shrink_to_fit();
 
     if let Some((buffer_start, buffer_end)) = active_buffer {
         total_buffer_len += buffer_end - buffer_start;
@@ -221,5 +226,25 @@ EEEEEFFFFFGGGGGHHHHH
             .collect();
 
         assert_eq!(v.as_slice(), &[&[][..]]);
+    }
+
+    #[test]
+    fn test_split_lines_to_rows_impl_trims_view_capacity() {
+        // A blank first line: the estimate is a view per byte.
+        let data = b"\nAAAAABBBBBCCCCCDDDDD\n".repeat(100);
+
+        let out = split_lines_to_rows_impl(Buffer::from_vec(data), 20).unwrap();
+        let arr = out
+            .str()
+            .unwrap()
+            .clone()
+            .downcast_into_iter()
+            .next()
+            .unwrap();
+        drop(out);
+
+        let views = arr.into_inner().0.into_mut().right().unwrap();
+        assert_eq!(views.len(), 200);
+        assert!(views.capacity() < 2 * views.len(), "{}", views.capacity());
     }
 }
