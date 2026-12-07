@@ -86,6 +86,10 @@ deltalake = ["deltalake >= 1.2.0, != 1.5.*"]
 # version. `release-python` runs the test suite against the lower bound installed from PyPI.
 iceberg = ["pyiceberg >= 0.12.0", "polars-iceberg >= 0.1.1, < 1.0.0"]
 
+# Geospatial
+# GeoPolars, which Polars re-exports as the `polars.geo` module.
+geo = ["geopolars >= 0.2.0a1, < 1.0.0"]
+
 # Other
 async = ["gevent"]
 cloudpickle = ["cloudpickle"]
@@ -113,6 +117,7 @@ ignore-missing-imports = [
   "altair.*",
   "clickhouse_connect.*",
   "duckdb.*",
+  "geopolars",
   "oracledb",
   "polars_database._lib",
   "polars_iceberg",
@@ -170,6 +175,7 @@ module = [
   "deltalake.*",
   "duckdb.*",
   "fsspec.*",
+  "geopolars",
   "gevent",
   "great_tables",
   "jax.*",

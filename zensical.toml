@@ -115,6 +115,7 @@ nav = [
       ] },
       "user-guide/gpu-support.md",
     ] },
+    { Geo = "geo/" },
     { API = [
       "api/reference.md",
     ] },
@@ -208,6 +209,8 @@ pymdownx.arithmatex.generic = true
 [project.plugins]
 search = {}
 markdown-exec = {}
+# so that GeoPolars can bring its nav
+literate-nav = { nav_file = ".nav.md" }
 
 [project.plugins.macros]
 module_name = "docs/source/_build/scripts/macro"

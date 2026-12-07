@@ -58,6 +58,10 @@ target/
 !/docs/assets/data/orders.ndjson
 !/docs/assets/data/pokemon.csv
 !/docs/assets/data/reddit.csv
+# GeoPolars guides used for embedding
+/docs/source/geo/
+/docs/source/src/python/geo/
+/docs/source/_build/API_REFERENCE_LINKS.geo.yml
 
 # User specific source setups
 # You can put anything here that needs to be done to prepare your env.
