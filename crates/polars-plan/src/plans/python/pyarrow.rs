@@ -679,7 +679,7 @@ fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
     needle: &Bound<'py, PyAny>,
     haystack: &Series,
-    needle_is_float: bool,
+    needle_dtype: &DataType,
     nulls_equal: bool,
 ) -> Option<Bound<'py, PyAny>> {
     #[cfg(feature = "dtype-datetime")]
@@ -709,10 +709,24 @@ fn series_to_pyarrow_isin<'py>(
     }
     // `is_nan` is only defined on floats. With `nulls_equal` a null would have to
     // match itself, which readers applying SQL null semantics (Lance) get wrong.
-    if !needle_is_float || nulls_equal {
+    if !needle_dtype.is_float() || nulls_equal {
         return None;
     }
-    let is_nan = needle.call_method0("is_nan").ok()?;
+    // The Arrow field may be dictionary encoded, which has no `is_nan` kernel.
+    // Casting to the float type is a no-op on a plain column and decodes a
+    // dictionary one.
+    let pa = py.import("pyarrow").ok()?;
+    let float_type = match needle_dtype {
+        DataType::Float16 => pa.call_method0("float16"),
+        DataType::Float32 => pa.call_method0("float32"),
+        _ => pa.call_method0("float64"),
+    }
+    .ok()?;
+    let is_nan = needle
+        .call_method1("cast", (float_type,))
+        .ok()?
+        .call_method0("is_nan")
+        .ok()?;
     if items.is_empty() {
         return Some(is_nan);
     }
@@ -876,7 +890,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                     {
                         return None;
                     }
-                    series_to_pyarrow_isin(py, &col, &s, needle.is_float(), *nulls_equal)?
+                    series_to_pyarrow_isin(py, &col, &s, needle, *nulls_equal)?
                 },
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.

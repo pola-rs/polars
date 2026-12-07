@@ -571,6 +571,22 @@ def test_pyarrow_dataset_is_in_nan_list() -> None:
                         assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
 
 
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_pyarrow_dataset_is_in_nan_dictionary_encoded(dtype: pl.DataType) -> None:
+    # `is_nan` is not defined on a dictionary column.
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=dtype), "id": range(4)}
+    )
+    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
+    table = table.set_column(0, "f", table["f"].dictionary_encode())
+    assert str(table.schema.field("f").type).startswith("dictionary")
+    lf = pl.scan_pyarrow_dataset(ds.dataset(table))
+    member = pl.col("f").is_in(pl.Series([float("nan"), 1.0], dtype=dtype).implode())
+    for predicate in (member, ~member):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    assert lf.filter(member).collect()["id"].to_list() == [0, 1]
+
+
 def test_pyarrow_dataset_is_in_float16() -> None:
     # PyArrow has no `is_in` kernel for half floats.
     df = pl.DataFrame(
