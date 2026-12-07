@@ -381,3 +381,24 @@ def test_scan_lance_timestamp_ms_index_lookup_pushdown(
     assert "filters pushed to lance: 1 / 1" in capfd.readouterr().err
     # The lookup reaches Polars as exactly one row, not the whole dataset.
     assert rows_from_lance == 1
+
+
+def test_scan_lance_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table({"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms"))})
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
