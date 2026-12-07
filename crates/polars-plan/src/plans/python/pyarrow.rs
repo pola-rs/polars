@@ -32,10 +32,6 @@ pub(crate) fn needle_isin_haystack(
     list_limit: Option<usize>,
 ) -> Option<IsInHaystack> {
     let haystack = lv.get_datatype();
-    // PyArrow has no `is_in` kernel for half floats.
-    if matches!(needle, DataType::Float16) {
-        return None;
-    }
     // Otherwise pyarrow would compare by its own coercion rules.
     if !haystack.is_list() || !function.membership_compares_in_needle_dtype(needle, &haystack) {
         return None;
@@ -74,6 +70,11 @@ pub(crate) fn needle_isin_haystack(
     }
     if haystack_series.is_empty() {
         return Some(IsInHaystack::Empty);
+    }
+    // PyArrow has no `is_in` kernel for half floats. Checked after the empty list,
+    // which needs no kernel.
+    if matches!(needle, DataType::Float16) {
+        return None;
     }
     Some(IsInHaystack::Series(haystack_series))
 }
