@@ -162,7 +162,7 @@ impl PyLazyFrame {
     #[pyo3(signature = (source, sources, separator, has_header, ignore_errors, skip_rows, skip_lines, n_rows, overwrite_dtype, overwrite_dtype_slice,
         low_memory, comment_prefix, quote_char, null_values, empty_string_is_null,
         infer_schema_length, infer_schema_files, new_columns, with_schema_modify, rechunk, skip_rows_after_header,
-        encoding, row_index, try_parse_dates, eol_char, raise_if_empty, truncate_ragged_lines, decimal_comma, glob, schema,
+        encoding, row_index, try_parse_dates, eol_char, raise_if_empty, truncate_ragged_lines, decimal_comma, thousands_separator, glob, schema,
         cloud_options, credential_provider, include_file_paths, extra_columns, missing_columns
     )
     )]
@@ -195,6 +195,7 @@ impl PyLazyFrame {
         raise_if_empty: bool,
         truncate_ragged_lines: bool,
         decimal_comma: bool,
+        thousands_separator: Option<&str>,
         glob: bool,
         schema: Option<Wrap<Schema>>,
         cloud_options: OptPyCloudOptions,
@@ -205,6 +206,9 @@ impl PyLazyFrame {
     ) -> PyResult<Self> {
         let null_values = null_values.map(|w| w.0);
         let quote_char = quote_char.and_then(|s| s.as_bytes().first()).copied();
+        let thousands_separator = thousands_separator
+            .and_then(|s| s.as_bytes().first())
+            .copied();
         let separator = separator
             .as_bytes()
             .first()
@@ -277,6 +281,7 @@ impl PyLazyFrame {
             .with_missing_is_null(empty_string_is_null)
             .with_truncate_ragged_lines(truncate_ragged_lines)
             .with_decimal_comma(decimal_comma)
+            .with_thousands_separator(thousands_separator)
             .with_glob(glob)
             .with_raise_if_empty(raise_if_empty)
             .with_include_file_paths(include_file_paths.map(|x| x.into()))

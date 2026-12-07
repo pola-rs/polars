@@ -368,6 +368,9 @@ impl PolarsTableFunctions {
         if let Some(decimal_comma) = options.bool("decimal_comma")? {
             reader = reader.with_decimal_comma(decimal_comma);
         }
+        if let Some(separator) = options.byte("thousands_separator")? {
+            reader = reader.with_thousands_separator(Some(separator));
+        }
         let null_values = options
             .string_values("null_values")?
             .map(|values| match values {
@@ -657,6 +660,7 @@ const READ_CSV_OPTIONS: &[&str] = &[
     "infer_schema_files",
     "try_parse_dates",
     "decimal_comma",
+    "thousands_separator",
     "null_values",
     "empty_string_is_null",
     "ignore_errors",

@@ -113,6 +113,7 @@ def read_csv(
     truncate_ragged_lines: bool | None = None,
     raise_if_empty: bool | None = None,
     decimal_comma: bool = False,
+    thousands_separator: str | None = None,
     glob: bool = True,
     storage_options: StorageOptionsDict | None = None,
     credential_provider: CredentialProviderFunction | Literal["auto"] | None = "auto",
@@ -248,6 +249,13 @@ def read_csv(
         Truncate lines that are longer than the schema.
     decimal_comma
         Parse floats using a comma as the decimal separator instead of a period.
+    thousands_separator
+        Character used to group thousands in numbers, e.g. `","` for `1,234,567`.
+        Values containing it are only read as numbers if their integer part is
+        grouped in threes. Others, such as `"12,5"` or `"01.02.2024"`, are
+        inferred as strings, and raise an error (or are null with
+        `ignore_errors=True`) in a numeric column. If it is the same as
+        `separator`, numbers containing it must be quoted, e.g. `"1,234"`.
     glob
         Expand path given via globbing rules.
     storage_options
@@ -358,6 +366,7 @@ def read_csv(
     _check_arg_is_1byte("separator", separator, can_be_empty=False)
     _check_arg_is_1byte("quote_char", quote_char, can_be_empty=True)
     _check_arg_is_1byte("eol_char", eol_char, can_be_empty=False)
+    _check_arg_is_1byte("thousands_separator", thousands_separator)
 
     storage_options = storage_options or {}
 
@@ -388,6 +397,7 @@ def read_csv(
         and with_column_names is None
         and credential_provider == "auto"
         and include_file_paths is None
+        and thousands_separator is None
     ):
         include_columns: Sequence[str] | None = None
         if column_names:
@@ -497,6 +507,7 @@ def read_csv(
             truncate_ragged_lines=truncate_ragged_lines,
             raise_if_empty=raise_if_empty,
             decimal_comma=decimal_comma,
+            thousands_separator=thousands_separator,
             glob=glob,
             storage_options=storage_options,
             credential_provider=credential_provider,
@@ -597,6 +608,7 @@ def scan_csv(
     truncate_ragged_lines: bool | None = None,
     raise_if_empty: bool | None = None,
     decimal_comma: bool = False,
+    thousands_separator: str | None = None,
     glob: bool = True,
     storage_options: StorageOptionsDict | None = None,
     credential_provider: CredentialProviderFunction | Literal["auto"] | None = "auto",
@@ -726,6 +738,13 @@ def scan_csv(
         Truncate lines that are longer than the schema.
     decimal_comma
         Parse floats using a comma as the decimal separator instead of a period.
+    thousands_separator
+        Character used to group thousands in numbers, e.g. `","` for `1,234,567`.
+        Values containing it are only read as numbers if their integer part is
+        grouped in threes. Others, such as `"12,5"` or `"01.02.2024"`, are
+        inferred as strings, and raise an error (or are null with
+        `ignore_errors=True`) in a numeric column. If it is the same as
+        `separator`, numbers containing it must be quoted, e.g. `"1,234"`.
     glob
         Expand path given via globbing rules.
     storage_options
@@ -854,6 +873,7 @@ def scan_csv(
 
     _check_arg_is_1byte("separator", separator, can_be_empty=False)
     _check_arg_is_1byte("quote_char", quote_char, can_be_empty=True)
+    _check_arg_is_1byte("thousands_separator", thousands_separator)
 
     if raise_if_empty is None:
         raise_if_empty = schema is None or has_header
@@ -939,6 +959,7 @@ def scan_csv(
         raise_if_empty=raise_if_empty,
         truncate_ragged_lines=truncate_ragged_lines,
         decimal_comma=decimal_comma,
+        thousands_separator=thousands_separator,
         glob=glob,
         schema=schema,
         cloud_options=storage_options,

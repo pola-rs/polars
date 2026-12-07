@@ -580,6 +580,7 @@ pub fn init_builders(
     quote_char: Option<u8>,
     encoding: CsvEncoding,
     decimal_comma: bool,
+    thousands_separator: Option<u8>,
 ) -> PolarsResult<Vec<Builder>> {
     projection
         .iter()
@@ -689,7 +690,17 @@ pub fn init_builders(
                     ComputeError: "unsupported data type when reading CSV: {} (column '{}')", dt, name,
                 ),
             };
-            Ok(builder)
+            match thousands_separator {
+                Some(separator) if dtype.is_primitive_numeric() || dtype.is_decimal() => {
+                    Ok(Builder::ThousandsSeparated {
+                        inner: Box::new(builder),
+                        separator,
+                        decimal_separator: if decimal_comma { b',' } else { b'.' },
+                        scratch: Vec::new(),
+                    })
+                },
+                _ => Ok(builder),
+            }
         })
         .collect()
 }
@@ -739,6 +750,14 @@ pub enum Builder {
     DecimalFloat16(PrimitiveChunkedBuilder<Float16Type>, Vec<u8>),
     DecimalFloat32(PrimitiveChunkedBuilder<Float32Type>, Vec<u8>),
     DecimalFloat64(PrimitiveChunkedBuilder<Float64Type>, Vec<u8>),
+    /// Numeric builder whose input has the thousands separator removed from the integer part
+    /// before parsing.
+    ThousandsSeparated {
+        inner: Box<Builder>,
+        separator: u8,
+        decimal_separator: u8,
+        scratch: Vec<u8>,
+    },
 }
 
 impl Builder {
@@ -769,6 +788,7 @@ impl Builder {
             Builder::DecimalFloat16(v, _) => v.finish().into_series(),
             Builder::DecimalFloat32(v, _) => v.finish().into_series(),
             Builder::DecimalFloat64(v, _) => v.finish().into_series(),
+            Builder::ThousandsSeparated { inner, .. } => return inner.into_series(),
             #[cfg(feature = "dtype-decimal")]
             Builder::Decimal(DecimalField {
                 builder,
@@ -845,6 +865,7 @@ impl Builder {
             Builder::DecimalFloat16(v, _) => v.append_null(),
             Builder::DecimalFloat32(v, _) => v.append_null(),
             Builder::DecimalFloat64(v, _) => v.append_null(),
+            Builder::ThousandsSeparated { inner, .. } => inner.add_null(valid),
             Builder::Utf8(v) => {
                 if valid {
                     v.mutable.push_value("")
@@ -888,6 +909,7 @@ impl Builder {
             Builder::Float16(_) | Builder::DecimalFloat16(_, _) => DataType::Float16,
             Builder::Float32(_) | Builder::DecimalFloat32(_, _) => DataType::Float32,
             Builder::Float64(_) | Builder::DecimalFloat64(_, _) => DataType::Float64,
+            Builder::ThousandsSeparated { inner, .. } => inner.dtype(),
             #[cfg(feature = "dtype-decimal")]
             Builder::Decimal(DecimalField {
                 precision, scale, ..
@@ -1057,6 +1079,32 @@ impl Builder {
                     missing_is_null,
                     None,
                 )
+            },
+            ThousandsSeparated {
+                inner,
+                separator,
+                decimal_separator,
+                scratch,
+            } => {
+                let mut value = bytes;
+                if needs_escaping && value.len() >= 2 {
+                    value = &value[1..value.len() - 1];
+                }
+                if !value.is_empty() && could_be_whitespace_fast(value[0]) {
+                    value = skip_whitespace(value);
+                }
+                // Check after trimming, as the separator may be whitespace, e.g. ` 123`.
+                if !value.contains(separator) {
+                    return inner.add(bytes, ignore_errors, needs_escaping, missing_is_null);
+                }
+                if strip_thousands_separator(value, *separator, *decimal_separator, scratch) {
+                    inner.add(scratch, ignore_errors, false, missing_is_null)
+                } else if ignore_errors {
+                    inner.add_null(true);
+                    Ok(())
+                } else {
+                    polars_bail!(ComputeError: "invalid thousands separator found during CSV parsing")
+                }
             },
             DecimalFloat64(buf, scratch) => {
                 prepare_decimal_comma(bytes, scratch);
@@ -1252,5 +1300,79 @@ fn prepare_decimal_comma(bytes: &[u8], scratch: &mut Vec<u8>) {
         } else {
             unsafe { scratch.push_unchecked(byte) }
         }
+    }
+}
+
+/// Writes `bytes` to `out` without its thousands separators if its integer part is grouped in
+/// threes, e.g. `-1,234,567.8` or `1,234e5`. Returns `false` for anything else, e.g. `12,5`,
+/// `12,34,567`, `1,234.5,6`, or the date `01.02.2024` with `.` as the separator.
+pub(crate) fn strip_thousands_separator(
+    bytes: &[u8],
+    separator: u8,
+    decimal_separator: u8,
+    out: &mut Vec<u8>,
+) -> bool {
+    let sign_len = usize::from(matches!(bytes.first(), Some(b'-' | b'+')));
+    let (sign, rest) = bytes.split_at(sign_len);
+    let int_len = rest
+        .iter()
+        .position(|&b| b == decimal_separator || matches!(b, b'e' | b'E'))
+        .unwrap_or(rest.len());
+    let (int_part, fraction) = rest.split_at(int_len);
+
+    let mut groups = int_part.split(|&b| b == separator);
+    let first = groups.next().unwrap();
+    let is_grouped = (1..=3).contains(&first.len())
+        && first.iter().all(u8::is_ascii_digit)
+        && first.len() < int_part.len()
+        && groups.all(|group| group.len() == 3 && group.iter().all(u8::is_ascii_digit))
+        && !fraction.contains(&separator);
+    if !is_grouped {
+        return false;
+    }
+
+    out.clear();
+    out.extend_from_slice(sign);
+    out.extend(int_part.iter().copied().filter(|&b| b != separator));
+    out.extend_from_slice(fraction);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_thousands_separator() {
+        let strip = |s: &str| {
+            let mut out = Vec::new();
+            strip_thousands_separator(s.as_bytes(), b'.', b',', &mut out)
+                .then(|| String::from_utf8(out).unwrap())
+        };
+        assert_eq!(strip("1.234").as_deref(), Some("1234"));
+        assert_eq!(strip("-12.345.678,9").as_deref(), Some("-12345678,9"));
+        assert_eq!(strip("+1.000,").as_deref(), Some("+1000,"));
+        assert_eq!(strip("1.234e5").as_deref(), Some("1234e5"));
+        assert_eq!(strip("-1.234,5E-3").as_deref(), Some("-1234,5E-3"));
+        // No separator, or not grouped in threes.
+        for s in [
+            "1234",
+            "1.23",
+            "12.5",
+            "1234.567",
+            "12.34.567",
+            "01.02.2024",
+            ".123",
+            "1..234",
+            "1.234.",
+            "-.123",
+            "a.bcd",
+            ".",
+        ] {
+            assert_eq!(strip(s), None, "{s}");
+        }
+        // Separators after the decimal separator or exponent.
+        assert_eq!(strip("1.234,5.6"), None);
+        assert_eq!(strip("1.234e1.0"), None);
     }
 }

@@ -14,6 +14,7 @@ use polars_core::chunked_array::temporal::string::patterns::Pattern;
 use polars_core::prelude::*;
 use polars_utils::format_pl_smallstr;
 
+use super::builder::strip_thousands_separator;
 use super::splitfields::SplitFields;
 use super::{CsvParseOptions, NullValues};
 use crate::utils::{BOOLEAN_RE, FLOAT_RE, FLOAT_RE_DECIMAL, INTEGER_RE};
@@ -217,29 +218,17 @@ fn infer_types_from_line(
             };
             let s = String::from_utf8_lossy(slice_escaped);
             let dtype = match &parse_options.null_values {
-                None => Some(infer_field_schema(
-                    &s,
-                    parse_options.try_parse_dates,
-                    parse_options.decimal_comma,
-                )),
+                None => Some(infer_field_schema_with_options(&s, parse_options)),
                 Some(NullValues::AllColumns(names)) => {
                     if !names.iter().any(|nv| nv == s.as_ref()) {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
+                        Some(infer_field_schema_with_options(&s, parse_options))
                     } else {
                         None
                     }
                 },
                 Some(NullValues::AllColumnsSingle(name)) => {
                     if s.as_ref() != name.as_str() {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
+                        Some(infer_field_schema_with_options(&s, parse_options))
                     } else {
                         None
                     }
@@ -250,20 +239,12 @@ fn infer_types_from_line(
 
                     if let Some(null_name) = null_name {
                         if null_name.1.as_str() != s.as_ref() {
-                            Some(infer_field_schema(
-                                &s,
-                                parse_options.try_parse_dates,
-                                parse_options.decimal_comma,
-                            ))
+                            Some(infer_field_schema_with_options(&s, parse_options))
                         } else {
                             None
                         }
                     } else {
-                        Some(infer_field_schema(
-                            &s,
-                            parse_options.try_parse_dates,
-                            parse_options.decimal_comma,
-                        ))
+                        Some(infer_field_schema_with_options(&s, parse_options))
                     }
                 },
             };
@@ -338,6 +319,36 @@ pub fn finish_infer_field_schema(possibilities: &PlIndexSet<DataType>) -> DataTy
         // default to String for conflicting datatypes (e.g bool and int)
         _ => DataType::String,
     }
+}
+
+fn infer_field_schema_with_options(string: &str, parse_options: &CsvParseOptions) -> DataType {
+    let mut stripped = Vec::new();
+    let string = match parse_options.thousands_separator {
+        Some(separator) => {
+            let decimal_separator = if parse_options.decimal_comma {
+                b','
+            } else {
+                b'.'
+            };
+            if strip_thousands_separator(
+                string.as_bytes(),
+                separator,
+                decimal_separator,
+                &mut stripped,
+            ) {
+                // Only ASCII bytes were removed, so it is still valid UTF-8.
+                std::str::from_utf8(&stripped).unwrap()
+            } else {
+                string
+            }
+        },
+        None => string,
+    };
+    infer_field_schema(
+        string,
+        parse_options.try_parse_dates,
+        parse_options.decimal_comma,
+    )
 }
 
 /// Infer the data type of a record

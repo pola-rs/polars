@@ -185,6 +185,7 @@ pub fn hive_partitions_from_paths(
         None,
         polars_io::prelude::CsvEncoding::Utf8,
         false,
+        None,
     )?;
 
     for path in paths {

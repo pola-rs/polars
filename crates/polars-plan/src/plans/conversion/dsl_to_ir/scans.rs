@@ -2387,6 +2387,11 @@ impl SourcesToFileInfo {
         >,
         verbose: bool,
     ) -> PolarsResult<(FileInfo, FileScanIR)> {
+        // Plans that did not come from `LazyCsvReader`, e.g. deserialized ones, are checked here.
+        #[cfg(feature = "csv")]
+        if let FileScanDsl::Csv { options } = scan_type {
+            options.parse_options.validate()?;
+        }
         unified_scan_args.normalize_deletes(sources.len())?;
 
         // Only cache non-empty paths. Others are directly parsed.

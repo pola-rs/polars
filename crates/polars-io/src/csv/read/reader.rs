@@ -101,6 +101,7 @@ impl<R: MmapBytesReader> CsvReader<R> {
         let reader_bytes = get_reader_bytes(&mut self.reader)?;
 
         let parse_options = self.options.get_parse_options();
+        parse_options.validate()?;
 
         CoreReader::new(
             reader_bytes,

@@ -889,6 +889,7 @@ class PyLazyFrame:
         raise_if_empty: bool,
         truncate_ragged_lines: bool,
         decimal_comma: bool,
+        thousands_separator: str | None,
         glob: bool,
         schema: Any | None,
         new_columns: Sequence[str] | None,
