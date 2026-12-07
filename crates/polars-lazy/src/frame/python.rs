@@ -30,6 +30,7 @@ impl LazyFrame {
                     PythonScanSource::IOPlugin
                 },
                 arrow_native_temporal_fields: None,
+                arrow_extension_fields: None,
                 validate_schema,
                 is_pure,
                 explain_name,

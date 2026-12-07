@@ -82,6 +82,16 @@ class LazyFrameResolver(abc.ABC):
         """
         return []
 
+    def arrow_extension_fields(self) -> list[str]:
+        """
+        Names of fields whose physical Arrow type is an extension type.
+
+        Such a field may load as its storage type, but pyarrow has no kernels
+        comparing it with a scalar of that type. Only null checks on these
+        fields get a pyarrow expression.
+        """
+        return []
+
     def cse_eq(self, other: object) -> bool:  # noqa: ARG002
         """
         Equality evaluation of `self` with `other` for common subplan elimination.

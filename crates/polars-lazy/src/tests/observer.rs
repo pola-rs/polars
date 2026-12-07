@@ -340,6 +340,7 @@ mod tests {
             schema_fn: Some(SpecialEq::new(Arc::new(Either::Right(schema)))),
             python_source: PythonScanSource::IOPlugin,
             arrow_native_temporal_fields: None,
+            arrow_extension_fields: None,
             validate_schema: false,
             is_pure: true,
             explain_name,
