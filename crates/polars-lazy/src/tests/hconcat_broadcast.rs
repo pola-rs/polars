@@ -149,6 +149,11 @@ fn test_broadcast_hconcat_slice_stays_above_concat() -> PolarsResult<()> {
             let c = expected.column("c")?.i32()?;
             assert_eq!(c.iter().collect::<Vec<_>>(), vec![Some(7); 2]);
         }
+        if i == 2 {
+            // Heights 2 and 0 are null-extended, not broadcast.
+            let c = expected.column("c")?.i32()?;
+            assert_eq!(c.iter().collect::<Vec<_>>(), vec![None]);
+        }
     }
     Ok(())
 }
@@ -169,28 +174,24 @@ fn test_broadcast_hconcat_zero_column_input_with_height_pads() -> PolarsResult<(
     Ok(())
 }
 
-/// The slice stays above the concatenation, and each input is bounded to `offset + len` rows,
-/// which the normal pushdown carries further into the inputs (here, into their unions). A bound
-/// of one row is not pushed: an input of height two would become unit-length and broadcast over
-/// an empty one instead of being null-extended.
+/// The slice stays above the concatenation, and each input is bounded to `offset + len` rows
+/// (at least two, so that every input keeps its height class: 0, 1 or more), which the normal
+/// pushdown carries further into the inputs (here, into their unions).
 #[test]
 fn test_broadcast_hconcat_bounds_inputs_below_slice() -> PolarsResult<()> {
     let inputs = || vec![chunked("a", &[0, 1, 2, 3, 4, 5], 1), chunked("c", &[7], 1)];
     let plan_of = |lf: LazyFrame| lf.describe_optimized_plan();
 
-    let plan = plan_of(hconcat(inputs(), false, true).slice((1i64, 2usize)))?;
-    assert!(plan.trim_start().starts_with("SLICE"), "{plan}");
     // Both inputs carry the bound; the first one's frames beyond it are cut off further down.
-    assert_eq!(
-        plan.matches("SLICED UNION[maintain_order: true]: (0, 3)")
-            .count(),
-        4,
-        "{plan}"
-    );
+    for (slice, bound) in [((1i64, 2usize), 3), ((0, 1), 2)] {
+        let plan = plan_of(hconcat(inputs(), false, true).slice(slice))?;
+        assert!(plan.trim_start().starts_with("SLICE"), "{plan}");
+        let bounded = format!("SLICED UNION[maintain_order: true]: (0, {bound})");
+        assert_eq!(plan.matches(&bounded).count(), 4, "{plan}");
+    }
 
-    // Bound of one row, negative offset and strict concatenation: inputs are not bounded.
+    // Negative offset and strict concatenation: inputs are not bounded.
     for lf in [
-        hconcat(inputs(), false, true).slice((0i64, 1usize)),
         hconcat(inputs(), false, true).slice((-2i64, 1usize)),
         hconcat(inputs(), true, true).slice((1i64, 2usize)),
     ] {

@@ -707,6 +707,17 @@ fn has_float_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> b
     })
 }
 
+/// `is_in` and `is_between` exist only with their features.
+fn is_membership_test(function: &IRBooleanFunction) -> bool {
+    match function {
+        #[cfg(feature = "is_in")]
+        IRBooleanFunction::IsIn { .. } => true,
+        #[cfg(feature = "is_between")]
+        IRBooleanFunction::IsBetween { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether the expression compares or tests membership of a float column.
 ///
 /// PyArrow prunes Parquet row groups using min/max statistics, which ignore NaN. Where
@@ -721,13 +732,10 @@ fn has_float_test(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> boo
                 || has_float_column(*right, expr_arena, schema)
         },
         AExpr::Function {
-            function:
-                IRFunctionExpr::Boolean(
-                    IRBooleanFunction::IsIn { .. } | IRBooleanFunction::IsBetween { .. },
-                ),
+            function: IRFunctionExpr::Boolean(function),
             input,
             ..
-        } => input
+        } if is_membership_test(function) => input
             .first()
             .is_some_and(|e| has_float_column(e.node(), expr_arena, schema)),
         _ => false,
