@@ -767,6 +767,28 @@ impl<'a> FieldsMapper<'a> {
         Ok(())
     }
 
+    /// Validate that the dtype is a List.
+    pub fn ensure_is_list(self) -> PolarsResult<Self> {
+        let dt = self.args()[0].dtype();
+        polars_ensure!(
+            dt.is_list(),
+            InvalidOperation:
+            "expected List data type for list operation, got: {dt:?}"
+        );
+        Ok(self)
+    }
+
+    /// Validate that the dtype is an array.
+    pub fn ensure_is_array(self) -> PolarsResult<Self> {
+        let dt = self.args()[0].dtype();
+        polars_ensure!(
+            dt.is_array(),
+            InvalidOperation:
+            "expected Array datatype for array operation, got: {dt:?}"
+        );
+        Ok(self)
+    }
+
     pub fn moment_dtype(&self) -> PolarsResult<Field> {
         let map_inner = |dt: &DataType| match dt {
             DataType::Boolean => DataType::Float64,

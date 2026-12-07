@@ -1,12 +1,17 @@
+from __future__ import annotations
+
 from datetime import datetime
 from decimal import Decimal as D
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, ShapeError
+from polars.exceptions import ComputeError, InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 def test_list_concat() -> None:
@@ -417,3 +422,18 @@ def test_list_function_w_scalars() -> None:
 def test_list_function_single_input_keeps_chunks() -> None:
     df = pl.concat([pl.DataFrame({"a": [1, 2]})] * 3, rechunk=False)
     assert df.select(pl.list("a")).n_chunks() == 3
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.concat_list("o"),
+        pl.concat_list(pl.lit(pl.Series([object()], dtype=pl.Object))),
+        pl.col("o").list.concat(pl.lit(1)),
+    ],
+)
+def test_concat_list_object_raises(expr: pl.Expr, engine: EngineType) -> None:
+    lf = pl.LazyFrame({"o": pl.Series([object(), object()], dtype=pl.Object)})
+    with pytest.raises(InvalidOperationError, match="not supported for dtype `object`"):
+        lf.select(expr).collect(engine=engine)
