@@ -937,11 +937,10 @@ impl SQLContext {
 
     /// Resolve `query` into a description of what it does, without running anything.
     ///
-    /// It computes no rows, changes no catalog and leaves the context unchanged. Performing the
-    /// action is up to the caller: [`SQLContext::apply`] makes a change to the context. The plans
-    /// in the action are built as by [`SQLContext::execute`], which is `resolve`, then performing
-    /// the action. A query that only reads is planned when the plan is converted to IR, so an
-    /// error such as an unknown table shows then.
+    /// It computes no rows, changes no catalog and leaves the context unchanged. The caller
+    /// performs the action; [`SQLContext::execute`] does so for a change to the context. The plans
+    /// in the action are the ones that `execute` builds. A query that only reads is planned when
+    /// the plan is converted to IR, so an error such as an unknown table shows then.
     ///
     /// `catalog_tables` holds a scan for each catalog table that `query` reads, under the key of
     /// that read (see [`SQLContext::catalog_tables`]). `params` holds the values of the
