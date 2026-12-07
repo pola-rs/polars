@@ -61,6 +61,15 @@ def test_series_mixed_dtypes_object() -> None:
     assert s[1] == b"foo"
 
 
+# https://github.com/pola-rs/polars/issues/23163
+def test_series_from_series_list_mixed_dtypes_raises() -> None:
+    values = [pl.Series([1]), pl.Series(["two"])]
+    with pytest.raises(pl.exceptions.SchemaError, match="different dtypes"):
+        pl.Series(values)
+    with pytest.raises(pl.exceptions.SchemaError, match="different dtypes"):
+        pl.DataFrame([values])
+
+
 # https://github.com/pola-rs/polars/issues/15139
 @pytest.mark.parametrize("dtype", [pl.List(pl.Int64), None])
 def test_sequence_of_series_with_dtype(dtype: PolarsDataType | None) -> None:
