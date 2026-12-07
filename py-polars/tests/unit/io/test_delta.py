@@ -1817,7 +1817,7 @@ def test_scan_delta_use_pyarrow_preserves_safe_conjuncts(
         scanned.append(
             (predicate, sum(1 for _ in dataset.get_fragments(filter=predicate)))
         )
-        return original(dataset, *args, predicate=predicate, **kwargs)
+        return original(dataset, *args, predicate=predicate, **kwargs)  # type: ignore[misc]
 
     plmonkeypatch.setattr(anonymous_scan, "_scan_pyarrow_dataset_impl", spy)
     partition = pl.col("région") == 1

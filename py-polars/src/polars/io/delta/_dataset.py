@@ -111,7 +111,7 @@ def _columns_with_incomplete_pyarrow_stats(
     """Find columns whose file statistics could cause PyArrow to drop matches."""
     # deltalake can turn missing bounds into comparisons against null.
     add_actions = pl.DataFrame(table.get_add_actions())
-    statistics = []
+    statistics: list[dict[str, pl.Series]] = []
     for key in ("null_count", "min", "max"):
         column = add_actions.get_column(key, default=None)
         if column is None:
