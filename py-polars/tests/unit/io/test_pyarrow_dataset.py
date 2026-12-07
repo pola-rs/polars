@@ -658,6 +658,41 @@ def test_pyarrow_dataset_boolean_comparison_of_float_test_row_groups(
     assert df.filter(predicate).height == 3
 
 
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan")]])
+def test_pyarrow_dataset_float_test_consumed_by_other_than_and_or(
+    tmp_path: Path, values: list[float]
+) -> None:
+    # The statistics of this row group ignore the NaN, so PyArrow takes `f == 1.0` to
+    # hold for all of its rows. Whatever consumes that but `&` and `|` must stay in
+    # Polars: the NaN row has `f == 1.0` false.
+    df = pl.DataFrame({"f": values, "i": [1] * len(values)})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=len(values))
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    f = pl.col("f")
+    i = pl.col("i")
+    false = pl.Series([False]).implode()
+    for predicate in (
+        (f == 1.0).is_in(false),
+        (f == 1.0).is_in(false, nulls_equal=True),
+        (f > 1.5).is_in(pl.Series([True]).implode()),
+        (f.is_in([1.0])).is_in(false),
+        f.is_between(0.5, 1.5).is_in(false),
+        (f == 1.0).fill_null(False).not_(),
+        (f == 1.0).is_null(),
+        ~((f == 1.0) | (i > 5)),
+        ~((f == 1.0) & (i > 0)),
+        ((f == 1.0) & (i > 0)).is_in(false),
+        ((f == 1.0) | (i > 5)).is_in(false),
+        (f == 1.0) != (i > 5),
+        ((f == 1.0) ^ (i > 5)) | (i > 5),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    # Below `&` and `|` alone a float test is still pushed.
+    predicate = ((f == 1.0) & (i > 0)) | ((f > 5.0) & (i > 5))
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_pyarrow_dataset_is_in_float16() -> None:
     # PyArrow has no `is_in` kernel for half floats.
     df = pl.DataFrame(
@@ -920,22 +955,20 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # The first instant is outside Python datetime's year range, the second
-    # is between two whole microseconds. The first does not fit in nanoseconds,
-    # so it stays in Polars.
+    # The first instant is outside Python datetime's year range and does not fit in
+    # nanoseconds, the second is between two whole microseconds. Both are pushed to
+    # PyArrow, which keeps the unit; only Lance overflows past the nanosecond range.
     dtype = pl.Datetime(unit, "America/New_York")
     df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
     column = pl.col("ts")
-    pushed = unit == "ns"
+    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
+    haystack = pl.Series([value], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column == pl.lit(value, dtype), capfd, pushed=pushed
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df,
-        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
-        capfd,
-        pushed=pushed,
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
 
@@ -1510,20 +1543,16 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. It does not fit in
-    # nanoseconds either, so it stays in Polars.
+    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. Compared in its own
+    # unit it is pushed to PyArrow, which gives the same rows (only Lance converts every
+    # timestamp to nanoseconds and overflows).
     value = 2**61 + 1
     dtype = pl.Datetime("ms")
     df = pl.DataFrame({"t": pl.Series([1, value, None], dtype=dtype)})
-    _pyarrow_scan_matches_eager(
-        df, pl.col("t") == pl.lit(value, dtype), capfd, pushed=False
-    )
+    _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df,
-        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
-        capfd,
-        pushed=False,
+        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
 

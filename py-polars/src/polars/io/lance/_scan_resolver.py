@@ -40,8 +40,8 @@ class LanceScanResolver(LazyFrameResolver):
         """Fetch the schema of the dataset."""
         return Schema(self.dataset().schema)
 
-    def arrow_fields(self) -> tuple[list[str], list[str]]:
-        """Names of the `timestamp[ms/us/ns]`/`date32` and the extension fields."""
+    def arrow_fields(self) -> tuple[list[str], list[str], bool]:
+        """Field names for filter conversion, see `LazyFrameResolver.arrow_fields`."""
         import pyarrow as pa
 
         # One fetch of the dataset for both lists.
@@ -55,7 +55,8 @@ class LanceScanResolver(LazyFrameResolver):
                 pa.types.is_timestamp(field.type) and field.type.unit != "s"
             ) or pa.types.is_date32(field.type):
                 native_temporal.append(field.name)
-        return native_temporal, extension
+        # Lance has its own filter semantics.
+        return native_temporal, extension, True
 
     def cse_eq(self, other: object) -> bool:
         return (
