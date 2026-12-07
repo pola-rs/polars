@@ -1,38 +1,31 @@
 # Type system implementation tracker
 
-**Status:** Built-in expression dtype coverage is active, **shadow-only**. The
-[source inventory](milestones/C0.md) counts 456 DSL and 434 IR operation paths, **not** 890 distinct
-operations. The original T6 baseline has fixture evidence for parts of 15 DSL paths and three-way
-observations on 10. The next batch matches the original [boolean](milestones/C1.md),
-[string](milestones/C2-string.md), [temporal](milestones/C4.md), [aggregation](milestones/C5.md) and
-[binary operator](milestones/C6.md) enums directly. The
-[column replacement and literal observations](milestones/C3.md) are shared across families. No
-percentage of fully covered domains is established. Track rule domains and real-query observation
-separately; gaps and known discrepancies are not agreements. SQL-specific rules, eager Series paths
-bypassing expressions, extension contracts, shape and effects are separate targets. T1–T6 remain the
-validated baseline; [T7](milestones/T7.md) remains a **no-go for a production switch**. The
-[prototype tracker](../PROGRESS.md) is historical.
+**Status: 437/437 built-in expression paths witnessed on both engine affinities. Dtype-domain
+coverage is not complete.** Every in-scope path has a real query where the independent rule, planner
+field, and returned dtype agree. SQL-only expressions (16), the rolling callback (1), and extension
+contracts (2) are tracked separately from the [456 original DSL operation paths](milestones/C0.md).
+The IR inventory is not added to this denominator. Production inference is unchanged.
 
-**Next integrated batch (validation in progress):** [List](milestones/C7.md),
-[Array](milestones/C8.md), [Binary](milestones/C9.md), [Map and Struct](milestones/C10.md), and
-[attribution to DSL variant paths](milestones/C11.md). Only records from the original DSL are joined
-to the inventory. Different output aliases for the same operation are not different paths.
+| Same-build validation                        |                Streaming affinity |                In-memory affinity |
+| -------------------------------------------- | --------------------------------: | --------------------------------: |
+| Strict focused suite                         | 883 passed, 2 skipped, 15 xfailed | 884 passed, 2 skipped, 14 xfailed |
+| Strict replay of unchanged Polars unit tests |                         36 passed |                         36 passed |
+| Distinct paths witnessed in the union        |                               437 |                               437 |
+| Separate observer-off/on execution controls  |                          3 passed |                          3 passed |
 
-On the C7–C11 feature build, the focused suite recorded at least one complete comparison on 180 DSL
-paths per engine (375 passed, 14 expected failures). The first full streaming run recorded such
-comparisons on 220 paths; its two checker errors were the same duplicate-field diagnosis in schema
-and collect. These are counts of paths exercised, **not** fully covered type domains.
+[C42](milestones/C42.md) defines the count; [C44](milestones/C44.md), [C45](milestones/C45.md),
+[C43](milestones/C43.md) and [C46](milestones/C46.md) close the final missing statistics, list,
+logical, struct expansion and cumulative-eval paths. Group output packaging is checked
+[separately](milestones/C41.md) and does not count as a standalone rule witness. The manual CI
+workflow checks for missing paths independently on each affinity.
 
-**C12–C16 in integration:** [rolling](milestones/C12.md), [bitwise](milestones/C13.md),
-[trigonometry and powers](milestones/C14.md), [categorical and business dates](milestones/C15.md),
-and [ranges](milestones/C16.md). Input schemas can now be traced through row-only filter, sort,
-slice, distinct and cache nodes to the original scan, but not through a replacement or callback. The
-duplicate-name regression from the previous batch and its original unit test now pass on the rebuilt
-runtime. The first strict focused streaming run passed (464 passed, 14 expected failures).
-
-**In parallel:** selection expressions, numeric functions, conditionals, order statistics, casts,
-row/cumulative transforms, window roots, horizontal constructors/reductions, statistical transforms,
-and scoped evaluation. These work items are not counted as integrated coverage.
+**Still open:** the [null-mask domain ledger](milestones/C37.md) illustrates the stronger exit
+criterion for dtype families, literal provenance, metadata, contexts, feature gates and rejection
+cases. A passing fixture is not a proof over all these dimensions. In particular,
+[strict struct casts](milestones/C47.md) and [late operand rejection](milestones/C50.md) still make
+the broad strict gate fail. [Dynamic arithmetic literals](milestones/C33.md) are not explicitly
+typed scalars; [materialized unary results](milestones/C48.md) cannot always be fed back as typed
+operands. Keep such gaps visible. Do not switch production inference at [T7](milestones/T7.md).
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

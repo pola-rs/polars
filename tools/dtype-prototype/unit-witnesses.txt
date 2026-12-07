@@ -1,0 +1,36 @@
+py-polars/tests/unit/operations/rolling/test_rolling.py::test_rolling_aggs
+py-polars/tests/unit/operations/namespaces/list/test_list.py::test_list_amortized_apply_explode_5812
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_strip_long_strings
+py-polars/tests/unit/operations/rolling/test_rolling.py::test_rolling_ints[dtype0]
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_slice_sorted_flag[False]
+py-polars/tests/unit/operations/namespaces/temporal/test_datetime.py::test_duration_extract_times_overflow_16057
+py-polars/tests/unit/datatypes/test_decimal.py::test_decimal_agg
+py-polars/tests/unit/datatypes/test_duration.py::test_duration_total_units_fractional[total_units_fn0-86400000000000.0-None-microseconds-1000.0]
+py-polars/tests/unit/datatypes/test_duration.py::test_duration_total_units_fractional[total_units_fn1-3600000000000.0-None-microseconds-1000.0]
+py-polars/tests/unit/datatypes/test_duration.py::test_duration_total_units_fractional[total_units_fn2-60000000000.0-None-microseconds-1000.0]
+py-polars/tests/unit/datatypes/test_duration.py::test_duration_total_units_fractional[total_units_fn4-1000000.0-None-microseconds-1000.0]
+py-polars/tests/unit/datatypes/test_list.py::test_list_median
+py-polars/tests/unit/expr/test_arity.py::test_broadcast_string_ops_12632[df0-True-needs_broadcast0-expect_contains0]
+py-polars/tests/unit/expr/test_scalar_arguments.py::test_scalar_argument[list.count_matches-first]
+py-polars/tests/unit/functions/test_functions.py::test_first_last[Int32]
+py-polars/tests/unit/operations/aggregation/test_aggregations.py::test_single
+py-polars/tests/unit/operations/map/test_inefficient_map_warning.py::test_parse_apply_functions[b-lambda x: str(x).title()-pl.col("b").cast(pl.String).str.to_titlecase()-None]
+py-polars/tests/unit/operations/map/test_inefficient_map_warning.py::test_parse_apply_functions[b-lambda x: x.zfill(8)-pl.col("b").str.zfill(8)-None]
+py-polars/tests/unit/operations/namespaces/list/test_list.py::test_list_drop_nulls_eager
+py-polars/tests/unit/operations/namespaces/list/test_list.py::test_list_sample
+py-polars/tests/unit/operations/namespaces/list/test_list.py::test_list_ordering
+py-polars/tests/unit/operations/namespaces/list/test_list.py::test_list_gather_every
+py-polars/tests/unit/operations/namespaces/string/test_join.py::test_str_join
+py-polars/tests/unit/operations/namespaces/string/test_pad.py::test_str_pad_start
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_count_match_literal
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_decode
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_encode
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_to_lowercase
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_split
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_jsonpath_single
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_string_reverse
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_string_normalize[NFC-expected_data0]
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_escape_regex
+py-polars/tests/unit/operations/namespaces/string/test_string.py::test_str_split_regex_inclusive
+py-polars/tests/unit/operations/rolling/test_rolling.py::test_rolling_kurtosis
+py-polars/tests/unit/operations/rolling/test_rolling.py::test_rolling_cov_corr

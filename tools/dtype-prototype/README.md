@@ -34,6 +34,20 @@ typed. New [family rules](implementation/milestones/C6.md) match the original DS
 `polars-plan` and run on real expressions; they do not need a duplicate enum or private Python
 operation name.
 
+To find built-in expression paths without a successful independent comparison, join the focused and
+unit reports from **one** engine affinity (repeat for the other):
+
+```sh
+export PYTHONPATH=tools/dtype-prototype POLARS_FORCE_PKG=32 POLARS_ENGINE_AFFINITY=streaming
+.venv/bin/pytest -n 2 -q -p dtype_shadow --dtype-shadow-report focused.json tools/dtype-prototype
+.venv/bin/pytest -n 2 -q -m '' -p dtype_shadow --dtype-shadow-report unit.json @tools/dtype-prototype/unit-witnesses.txt
+.venv/bin/python tools/dtype-prototype/c42_coverage.py --missing focused.json unit.json
+```
+
+`missing_count: 0` means every in-scope original operation had a witness. It does not mean all
+operand domains are typed or all observations agreed. For the latter, run `shadow_triage.py` on the
+unit report and see the [current validation and outstanding domains](implementation/PROGRESS.md).
+
 The lowering tests require the `dtype-trace` feature above. They run their queries in isolated
 processes with `POLARS_DTYPE_TRACE=1` and `0`. Set it to `1` before starting a process to see the
 select trace on stderr yourself. Ordinary `make build` omits the instrumentation.

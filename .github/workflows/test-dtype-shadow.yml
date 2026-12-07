@@ -53,6 +53,8 @@ jobs:
           uv pip install -r tools/dtype-prototype/c0-requirements.txt
           python -m unittest discover -s tools/dtype-prototype -p test_c0_inventory.py -v
           python -m unittest discover -s tools/dtype-prototype -p test_c11_observations.py -v
+          python -m unittest discover -s tools/dtype-prototype -p test_c42_coverage.py -v
+          python -m unittest discover -s tools/dtype-prototype -p test_shadow_triage.py -v
       - uses: Swatinem/rust-cache@v2
         with:
           env-vars: ImageVersion
@@ -68,6 +70,7 @@ jobs:
           make build ARGS='--locked --features numa,polars-python/dtype-trace,polars-python/dtype-shadow'
           maturin develop --locked --uv -m tools/dtype-prototype/Cargo.toml
           python -m unittest discover -s tools/dtype-prototype -p test_c11_runtime.py -v
+          pytest -q tools/dtype-prototype/test_c39_no_extra_execution.py
       - name: Run focused typing suite (default engine)
         env:
           PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
@@ -127,6 +130,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
           POLARS_ENGINE_AFFINITY: in-memory
         run: *unit-tests
+      - name: Check standalone path witnesses separately on each affinity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for lane in default in-memory; do
+            report="$REPORT_DIR/paths-$lane.json"
+            python tools/dtype-prototype/c42_coverage.py --missing \
+              "$REPORT_DIR/focused-$lane.json" "$REPORT_DIR/$lane.json" > "$report"
+            python -c 'import json,sys; s=json.load(open(sys.argv[1]))["in_scope"]; print(s["paths_with_three_way"], "/", s["operation_paths"]); sys.exit(bool(s["missing_count"]))' "$report"
+          done
       - name: Preserve reports and pytest output
         if: always()
         uses: actions/upload-artifact@v7
