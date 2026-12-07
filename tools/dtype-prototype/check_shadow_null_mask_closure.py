@@ -11,22 +11,21 @@ from check_shadow_null_mask_domains import (
 )
 from dtype_shadow import shadow_report as shadow_report  # noqa: PLC0414
 
+INTEGER_WIDTH_CASES = [
+    (pl.Int8, -(2**7), "Int8"),
+    (pl.Int16, -(2**15), "Int16"),
+    (pl.Int32, -(2**31), "Int32"),
+    (pl.Int64, -(2**63), "Int64"),
+    (pl.Int128, -(2**127), "Int128"),
+    (pl.UInt8, 2**8 - 1, "UInt8"),
+    (pl.UInt16, 2**16 - 1, "UInt16"),
+    (pl.UInt32, 2**32 - 1, "UInt32"),
+    (pl.UInt64, 2**64 - 1, "UInt64"),
+    (pl.UInt128, 2**128 - 1, "UInt128"),
+]
 
-@pytest.mark.parametrize(
-    ("dtype", "value", "metadata"),
-    [
-        (pl.Int8, -(2**7), "Int8"),
-        (pl.Int16, -(2**15), "Int16"),
-        (pl.Int32, -(2**31), "Int32"),
-        (pl.Int64, -(2**63), "Int64"),
-        (pl.Int128, -(2**127), "Int128"),
-        (pl.UInt8, 2**8 - 1, "UInt8"),
-        (pl.UInt16, 2**16 - 1, "UInt16"),
-        (pl.UInt32, 2**32 - 1, "UInt32"),
-        (pl.UInt64, 2**64 - 1, "UInt64"),
-        (pl.UInt128, 2**128 - 1, "UInt128"),
-    ],
-)
+
+@pytest.mark.parametrize(("dtype", "value", "metadata"), INTEGER_WIDTH_CASES)
 def test_integer_column_and_scalar_width(shadow_report, dtype, value, metadata):
     lf = pl.LazyFrame({"x": [value, None]}, schema={"x": dtype})
     _assert_masks(_mask_query(lf, pl.col("x")).collect(), [False, True])
@@ -49,61 +48,61 @@ def test_explicit_float_scalar_width(shadow_report, dtype, metadata):
         _assert_mask_records(report, {"typed": metadata}, query=query)
 
 
-@pytest.mark.parametrize(
-    ("dtype", "present", "metadata"),
-    [
-        pytest.param(pl.Array(pl.Null, 0), [], {"Array": ["Null", 0]}, id="zero-width"),
-        pytest.param(pl.Struct({}), {}, {"Struct": []}, id="no-fields"),
-        pytest.param(
-            pl.Map(pl.Int32, pl.List(pl.Int16)),
-            {1: [None]},
-            {"Map": ["Int32", "List(Int16)"]},
-            id="map-with-numeric-key-and-nested-value",
-        ),
-        pytest.param(
-            pl.Decimal(38, 0),
-            Decimal("9" * 38),
-            {"Decimal": [38, 0]},
-            id="max-precision",
-        ),
-        pytest.param(
-            pl.Decimal(38, 38),
-            Decimal("0." + "9" * 38),
-            {"Decimal": [38, 38]},
-            id="max-scale",
-        ),
-        pytest.param(
-            pl.Datetime("ns", "Asia/Kathmandu"),
-            datetime(1970, 1, 1, tzinfo=ZoneInfo("Asia/Kathmandu")),
-            {"Datetime": ["ns", "Asia/Kathmandu"]},
-            id="non-utc-nanoseconds",
-        ),
-        pytest.param(
-            pl.Datetime("us"),
-            datetime(1970, 1, 1),
-            {"Datetime": ["us", None]},
-            id="naive-microseconds",
-        ),
-        pytest.param(
-            pl.Duration("ms"), timedelta(milliseconds=-1), {"Duration": "ms"}, id="ms"
-        ),
-        pytest.param(
-            pl.Duration("us"), timedelta(microseconds=-1), {"Duration": "us"}, id="us"
-        ),
-        pytest.param(
-            pl.Categorical(pl.Categories("D15-u8", "dtype-shadow", pl.UInt8)),
-            "",
-            {"Categorical": ["D15-u8", "dtype-shadow", "u8"]},
-            id="narrow-category-storage",
-        ),
-        pytest.param(
-            pl.Categorical(pl.Categories("D15-u32", "dtype-shadow", pl.UInt32)),
-            "",
-            {"Categorical": ["D15-u32", "dtype-shadow", "u32"]},
-            id="wide-category-storage",
-        ),
-    ],
-)
+METADATA_BOUNDARY_CASES = [
+    pytest.param(pl.Array(pl.Null, 0), [], {"Array": ["Null", 0]}, id="zero-width"),
+    pytest.param(pl.Struct({}), {}, {"Struct": []}, id="no-fields"),
+    pytest.param(
+        pl.Map(pl.Int32, pl.List(pl.Int16)),
+        {1: [None]},
+        {"Map": ["Int32", "List(Int16)"]},
+        id="map-with-numeric-key-and-nested-value",
+    ),
+    pytest.param(
+        pl.Decimal(38, 0),
+        Decimal("9" * 38),
+        {"Decimal": [38, 0]},
+        id="max-precision",
+    ),
+    pytest.param(
+        pl.Decimal(38, 38),
+        Decimal("0." + "9" * 38),
+        {"Decimal": [38, 38]},
+        id="max-scale",
+    ),
+    pytest.param(
+        pl.Datetime("ns", "Asia/Kathmandu"),
+        datetime(1970, 1, 1, tzinfo=ZoneInfo("Asia/Kathmandu")),
+        {"Datetime": ["ns", "Asia/Kathmandu"]},
+        id="non-utc-nanoseconds",
+    ),
+    pytest.param(
+        pl.Datetime("us"),
+        datetime(1970, 1, 1),
+        {"Datetime": ["us", None]},
+        id="naive-microseconds",
+    ),
+    pytest.param(
+        pl.Duration("ms"), timedelta(milliseconds=-1), {"Duration": "ms"}, id="ms"
+    ),
+    pytest.param(
+        pl.Duration("us"), timedelta(microseconds=-1), {"Duration": "us"}, id="us"
+    ),
+    pytest.param(
+        pl.Categorical(pl.Categories("D15-u8", "dtype-shadow", pl.UInt8)),
+        "",
+        {"Categorical": ["D15-u8", "dtype-shadow", "u8"]},
+        id="narrow-category-storage",
+    ),
+    pytest.param(
+        pl.Categorical(pl.Categories("D15-u32", "dtype-shadow", pl.UInt32)),
+        "",
+        {"Categorical": ["D15-u32", "dtype-shadow", "u32"]},
+        id="wide-category-storage",
+    ),
+]
+
+
+@pytest.mark.parametrize(("dtype", "present", "metadata"), METADATA_BOUNDARY_CASES)
 def test_metadata_boundary_validity(shadow_report, dtype, present, metadata):
     lf = pl.LazyFrame({"x": [present, None]}, schema={"x": dtype})
     _assert_masks(_mask_query(lf, pl.col("x")).collect(), [False, True])

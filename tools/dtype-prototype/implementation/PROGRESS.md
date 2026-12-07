@@ -74,6 +74,23 @@ acquire a fixed width just to prove a Boolean result. The strict focused suite p
 affinity (1,142 streaming; 1,143 in-memory). A deterministic rolling-by fixture replaces reliance on
 the random unit test selecting a quantile case in the fast path-witness replay.
 
+**D22–D26:** scalar [window Join](milestones/D22.md) keeps the payload dtype, including scalar List
+values; a legal [`replace_strict` with an explicit target](milestones/D23.md) keeps that target.
+Neither rule depends on whether the frame is empty. A separate report-only run on both affinities
+found empty-window sums returning `List(Int64)` instead of `Int64`, empty-window `implode` adding a
+second list layer, and all-null `Int32` replacement ignoring the declared `UInt8` target. These are
+three actual dtype disagreements per affinity, not three agreements or authority to change
+production. [Window row transforms](milestones/D24.md) reuse grouped row-count evidence;
+[scoped aggregates](milestones/D25.md) reuse the original aggregation dtype rule.
+
+[D26](milestones/D26.md) verifies direct-column `reverse` and unfilled `shift` over the same 29
+admitted constructors as the null masks, with the offset and build bounds stated there. The strict
+typing suite passed 1,230/1,231 cases on streaming/in-memory, with 8 diagnostic probes run
+separately, 17/16 expected failures, and **437/437** paths after unit-test replay. The most recent
+completed full **D16** streaming run had 388,247 three-way agreements, 131,572 unsupported root
+events, 65 unexpected findings and no observer errors. Full-suite status is distinct from the
+focused validation.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
