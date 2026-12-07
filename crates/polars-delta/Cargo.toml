@@ -17,11 +17,15 @@ crate-type = ["rlib"]
 [dependencies]
 crc32fast = "1"
 polars-io-ext-ffi = { workspace = true, optional = true, features = ["delta"] }
+pyo3 = { workspace = true, optional = true, features = ["abi3-py310", "extension-module"] }
 
 [features]
 default = []
 # C ABI entry points over the codec.
 ffi = ["dep:polars-io-ext-ffi"]
+# Python extension module (`polars_delta`) exposing the plugin contract as a PyCapsule. The
+# Python package `polars-delta` is built from `py-polars/polars-delta`.
+python = ["ffi", "dep:pyo3"]
 
 [lints]
 workspace = true
