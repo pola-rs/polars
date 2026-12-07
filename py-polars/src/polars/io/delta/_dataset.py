@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import polars as pl
 from polars._utils.logging import eprint
@@ -20,6 +21,7 @@ from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.schema import Schema
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from datetime import datetime
 
     from deltalake import DeltaTable
@@ -64,8 +66,13 @@ def _check_reader_protocol(table: DeltaTable) -> None:
 
 def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
-    # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
+    from urllib.parse import unquote
+
+    # Match file_uris() for local paths (which it decodes, unlike the table URI) and our
+    # lakefs-to-s3 rewrite.
     root = table_uri.removeprefix("file://").replace("lakefs://", "s3://", 1)
+    if table_uri.startswith("file://"):
+        root = unquote(root)
     # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
     if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
         root = root[1:]
@@ -104,12 +111,49 @@ def _has_null_bound(bounds: pl.Series) -> bool:
     return False
 
 
+def _add_actions_by_path(
+    add_actions: pl.DataFrame, relative_paths: Sequence[str | None]
+) -> tuple[pl.DataFrame, bool]:
+    """
+    Return the add actions of the files `relative_paths`, in that order.
+
+    Data files are immutable, so an add action describes a file whenever its path
+    equals the file's, whichever table version either was read at. Paths are the
+    table-relative ones as the log writes them (percent-encoded once); deltalake
+    returns the add action paths encoded once more. A file without an add action
+    (or without a path of that form, `None`) gets a null row. The flag says whether
+    every file has one.
+    """
+    from urllib.parse import unquote
+
+    keys = add_actions.get_column("path").to_list()
+    for i in add_actions.get_column("path").str.contains("%", literal=True).arg_true():
+        keys[i] = unquote(keys[i])
+    row_of = pl.DataFrame(
+        {"path": keys, "row": range(len(keys))},
+        schema={"path": pl.String, "row": pl.UInt32},
+    )
+    rows = (
+        pl.DataFrame(
+            {"path": list(relative_paths), "pos": range(len(relative_paths))},
+            schema={"path": pl.String, "pos": pl.UInt32},
+        )
+        .join(row_of.unique("path", keep="none"), on="path", how="left")
+        .sort("pos")
+        .get_column("row")
+    )
+    return add_actions.select(pl.all().gather(rows)), rows.null_count() == 0
+
+
 def _columns_with_incomplete_pyarrow_stats(
-    table: DeltaTable, columns: set[str]
+    add_actions: pl.DataFrame, columns: set[str]
 ) -> set[str]:
-    """Find columns whose file statistics could cause PyArrow to drop matches."""
+    """
+    Find columns whose file statistics could cause PyArrow to drop matches.
+
+    `add_actions` has the add action of each file of the dataset, null for one without.
+    """
     # deltalake can turn missing bounds into comparisons against null.
-    add_actions = pl.DataFrame(table.get_add_actions())
     statistics: list[dict[str, pl.Series]] = []
     for key in ("null_count", "min", "max"):
         column = add_actions.get_column(key, default=None)
@@ -157,12 +201,25 @@ def _columns_with_incomplete_pyarrow_stats(
     return incomplete
 
 
-def _safe_pyarrow_predicate(table: DeltaTable, predicate: str) -> str | None:
-    """Keep the conjuncts that PyArrow can use without dropping matching rows."""
+def _safe_pyarrow_predicate(
+    add_actions: pl.DataFrame | None, predicate: str
+) -> str | None:
+    """
+    Keep the conjuncts that PyArrow can use without dropping matching rows.
+
+    `add_actions` has the add action of each file of the dataset (see
+    `_add_actions_by_path`), or is None if one has none. The dataset carries the
+    statistics of its own files, which are not known then: nothing is kept that
+    reads a column.
+    """
     columns = set(_PYARROW_FIELD.findall(predicate))
     if not columns:
         return predicate
-    incomplete = _columns_with_incomplete_pyarrow_stats(table, columns)
+    incomplete = (
+        columns
+        if add_actions is None
+        else _columns_with_incomplete_pyarrow_stats(add_actions, columns)
+    )
     if not incomplete:
         return predicate
 
@@ -247,7 +304,8 @@ class DeltaDataset:
             )
 
         table = self.table()
-        version = self.version if self.version is not None else table.version()
+        table_version = table.version()
+        version = self.version if self.version is not None else table_version
         version_key = str(version)
 
         if (
@@ -265,21 +323,29 @@ class DeltaDataset:
             import polars.io.pyarrow_dataset.anonymous_scan
             from polars.lazyframe.frame import LazyFrame
 
-            # A caller-supplied table can be refreshed while this runs. The files come
-            # from the table state at this version, so statistics of another version
-            # must not prune them.
-            dataset_version = table.version()
+            # A caller-supplied table can be refreshed while this runs. The key says the
+            # version read above: a plan whose files were listed at another version must
+            # not be reused for it.
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            stable = table.version() == table_version
 
             # deltalake 1.2.0 and 1.2.1 panic on get_add_actions() for an empty table.
-            if (
-                pyarrow_predicate is not None
-                and next(dataset.get_fragments(), None) is not None
-            ):
-                # Polars still applies the whole predicate to what is read.
-                pyarrow_predicate = _safe_pyarrow_predicate(table, pyarrow_predicate)
-                if table.version() != dataset_version:
-                    pyarrow_predicate = None
+            fragment_paths = [f.path for f in dataset.get_fragments()]
+            if pyarrow_predicate is not None and fragment_paths:
+                # The dataset prunes with the statistics it holds for its own files,
+                # which the add actions of whatever version the table is at now
+                # describe for the same file paths (files are immutable). A file they
+                # do not know keeps the predicate in Polars; Polars still applies the
+                # whole predicate to what is read.
+                add_actions, all_found = _add_actions_by_path(
+                    pl.DataFrame(table.get_add_actions()), fragment_paths
+                )
+                stable = stable and all_found
+                pyarrow_predicate = _safe_pyarrow_predicate(
+                    add_actions if all_found else None, pyarrow_predicate
+                )
+            if not stable:
+                version_key = f"{version_key}:unstable:{uuid4().hex}"
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
@@ -366,11 +432,19 @@ class DeltaDataset:
         )
         # Partition values come from the log, as paths need not be hive-style, so
         # partitioned tables load the add actions even when statistics are not needed.
-        add_actions = (
-            pl.DataFrame(table.get_add_actions())
-            if load_statistics or partition_columns
-            else None
-        )
+        add_actions = None
+        if load_statistics or partition_columns:
+            # The files and their add actions are two reads of a table that may be
+            # refreshed in between: pair them by path, not by position. A file
+            # without an add action has no statistics.
+            root = _table_root(table.table_uri)
+            add_actions, all_found = _add_actions_by_path(
+                pl.DataFrame(table.get_add_actions()),
+                [p[len(root) :] if p.startswith(root) else None for p in paths],
+            )
+            if partition_columns and not all_found:
+                msg = "delta add actions do not match file_uris()"
+                raise ComputeError(msg)
         table_statistics = (
             _extract_table_statistics_from_delta_add_actions(
                 add_actions,
@@ -384,14 +458,6 @@ class DeltaDataset:
         )
         hive_partitions = None
         if add_actions is not None and partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
-                msg = "delta add actions are not in file_uris() order"
-                raise ComputeError(msg)
             hive_partitions = add_actions.select(
                 pl.col("partition").struct.field(*hive_schema)
             ).cast(hive_schema)
