@@ -845,10 +845,13 @@ impl SlicePushDown {
                     options,
                 },
                 Some(inner_state),
-            ) if inner_state.is_negative() => {
+            ) if inner_state.is_negative() || options.broadcast_unit_length => {
                 // Negative offset cannot push through hconcat, as this would
                 // cause misalignment on inputs with non-equal lengths.
                 // https://github.com/pola-rs/polars/issues/27552
+                // Nor can any slice push through a concat that broadcasts unit-length
+                // inputs: the one holding the unit value would become empty, and be
+                // null-extended instead of broadcast.
                 let lp = HConcat {
                     inputs,
                     schema,
