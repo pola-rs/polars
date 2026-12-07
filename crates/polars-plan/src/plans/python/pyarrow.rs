@@ -703,15 +703,16 @@ fn is_membership_test(function: &IRBooleanFunction) -> bool {
     }
 }
 
-/// Whether the expression compares or tests membership of a float column.
+/// Whether this node itself compares or tests membership of a float column.
 ///
-/// PyArrow prunes Parquet row groups using min/max statistics, which ignore NaN. Where
-/// such a test is negated (`!=`, `~`, or the inverted `&` of `^`), a row group whose
-/// non-NaN values all satisfy it is taken to satisfy it entirely and the negation is
-/// taken to match nothing, so its NaN rows are dropped although the negation holds for
-/// them. Those negations stay in Polars.
-fn has_float_test(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
-    expr_arena.iter(node).any(|(_, ae)| match ae {
+/// PyArrow prunes Parquet row groups using min/max statistics, which ignore NaN, and
+/// takes a row group whose non-NaN values all satisfy a test to satisfy it entirely. If
+/// anything but `&`/`|` consumes the result of such a test (a negation, `!=`, `^`, a
+/// comparison or `is_in` of booleans, ...), its NaN rows are then dropped although the
+/// consumer holds for them. So a float test is pushed only below `&` and `|` alone, and
+/// `!=` on a float never (it is the negation of `==`).
+fn is_float_test(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } if op.is_comparison() => {
             has_float_column(*left, expr_arena, schema)
                 || has_float_column(*right, expr_arena, schema)
@@ -724,7 +725,7 @@ fn has_float_test(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> boo
             .first()
             .is_some_and(|e| has_float_column(e.node(), expr_arena, schema)),
         _ => false,
-    })
+    }
 }
 
 /// Whether the expression is a half float column. PyArrow has no kernels comparing
@@ -798,11 +799,15 @@ pub fn aexpr_to_pyarrow_with_timestamp_ms_fields<'py>(
         schema,
         arrow_timestamp_ms_fields,
         true,
+        true,
     )
 }
 
 // `null_as_false` is set when a null result filters out the row just like
 // `false` does, so the conversion may give `false` where Polars gives null.
+// `float_tests_pushable` is set while every ancestor up to the predicate root is `&` or
+// `|`: only there may a float test be pushed (see [`is_float_test`]).
+#[allow(clippy::too_many_arguments)]
 fn aexpr_to_pyarrow_impl<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
@@ -811,8 +816,9 @@ fn aexpr_to_pyarrow_impl<'py>(
     schema: &Schema,
     arrow_timestamp_ms_fields: &[PlSmallStr],
     null_as_false: bool,
+    float_tests_pushable: bool,
 ) -> Option<Bound<'py, PyAny>> {
-    let convert_with_null_policy = |node, null_as_false| {
+    let convert_with_policy = |node, null_as_false, float_tests_pushable| {
         aexpr_to_pyarrow_impl(
             py,
             pc,
@@ -821,9 +827,13 @@ fn aexpr_to_pyarrow_impl<'py>(
             schema,
             arrow_timestamp_ms_fields,
             null_as_false,
+            float_tests_pushable,
         )
     };
-    let convert = |node| convert_with_null_policy(node, false);
+    let convert = |node| convert_with_policy(node, false, false);
+    if !float_tests_pushable && is_float_test(node, expr_arena, schema) {
+        return None;
+    }
     let is_native_millisecond_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_timestamp_ms_fields.contains(name));
     // PyArrow has no kernels comparing an extension type to its storage type.
     let is_extension_column = |node| {
@@ -846,9 +856,7 @@ fn aexpr_to_pyarrow_impl<'py>(
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
             if matches!(op, Operator::Xor) {
-                if !(returns_boolean(*left, expr_arena) && returns_boolean(*right, expr_arena))
-                    || has_float_test(node, expr_arena, schema)
-                {
+                if !(returns_boolean(*left, expr_arena) && returns_boolean(*right, expr_arena)) {
                     return None;
                 }
 
@@ -865,12 +873,8 @@ fn aexpr_to_pyarrow_impl<'py>(
             }
 
             let method = binary_op_method(op)?;
-            // Comparing two boolean expressions can negate a float test (`(f == 1) == (i > 5)`).
-            if (matches!(op, Operator::NotEq) && has_float_test(node, expr_arena, schema))
-                || (op.is_comparison()
-                    && (has_float_test(*left, expr_arena, schema)
-                        || has_float_test(*right, expr_arena, schema)))
-            {
+            // `!=` is the negation of `==`.
+            if matches!(op, Operator::NotEq) && is_float_test(node, expr_arena, schema) {
                 return None;
             }
             if op.is_comparison()
@@ -885,13 +889,14 @@ fn aexpr_to_pyarrow_impl<'py>(
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
-            let operand_null_as_false = null_as_false
-                && matches!(
-                    op,
-                    Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
-                );
-            let l = convert_with_null_policy(*left, operand_null_as_false)?;
-            let r = convert_with_null_policy(*right, operand_null_as_false)?;
+            let is_and_or = matches!(
+                op,
+                Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
+            );
+            let operand_null_as_false = null_as_false && is_and_or;
+            let operand_float_tests = float_tests_pushable && is_and_or;
+            let l = convert_with_policy(*left, operand_null_as_false, operand_float_tests)?;
+            let r = convert_with_policy(*right, operand_null_as_false, operand_float_tests)?;
             l.call_method1(method, (r,)).ok()
         },
         AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
@@ -989,11 +994,6 @@ fn aexpr_to_pyarrow_impl<'py>(
                 function,
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
-                return None;
-            }
-            if matches!(function, IRFunctionExpr::Boolean(IRBooleanFunction::Not))
-                && has_float_test(input.node(), expr_arena, schema)
-            {
                 return None;
             }
             let input = convert(input.node())?;
