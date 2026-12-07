@@ -847,6 +847,7 @@ def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     table = pa.table({"t": ext, "id": [0, 1, 2, 3]})
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     one = pl.lit(1, pl.Datetime(unit))
     for predicate in (pl.col("t") == one, pl.col("t") > one, pl.col("t").is_null()):
         result = scan.filter(predicate).collect()
@@ -1132,6 +1133,7 @@ def test_pyarrow_dataset_normalized_millisecond_membership(
     haystack = pl.Series([member, None], dtype=pl.Datetime("ms"))
     predicate = pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True)
     df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
     scan = pl.scan_pyarrow_dataset(ds.dataset(table))
     for expr in (predicate, ~predicate):
         capfd.readouterr()
