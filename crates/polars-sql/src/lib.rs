@@ -44,7 +44,7 @@ mod time_travel;
 mod types;
 mod window_frames;
 
-pub use action::{CatalogAction, SqlAction, TableContents};
+pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
     CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,

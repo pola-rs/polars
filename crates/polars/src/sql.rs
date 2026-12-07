@@ -1,7 +1,8 @@
 pub use polars_sql::function_registry::*;
 pub use polars_sql::{
     CallArg, CatalogAction, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead,
-    CatalogRefKind, CatalogRefMode, CatalogRefSuffix, CatalogStatement, CatalogTable, CopyToStdout,
-    MergeClausePlan, MergePlan, MergeSourcePlan, QueryParams, SQLContext, SqlAction, TableContents,
-    VersionSpec, extract_table_identifiers, keywords, register_sql_resolver, sql_expr,
+    CatalogRefKind, CatalogRefMode, CatalogRefSuffix, CatalogStatement, CatalogTable,
+    ContextChange, CopyToStdout, MergeClausePlan, MergePlan, MergeSourcePlan, QueryParams,
+    SQLContext, SqlAction, TableContents, VersionSpec, extract_table_identifiers, keywords,
+    register_sql_resolver, sql_expr,
 };

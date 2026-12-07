@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
 use polars_plan::dsl::DslPlan;
@@ -301,10 +303,80 @@ fn resolve_change_params_error() {
     let mut ctx = lake_context();
     let err = resolve_error(&mut ctx, "DROP TABLE lake.sales.orders", &one_param());
     assert!(err.contains("changes a catalog"), "{err}");
-    for query in ["INSERT INTO df VALUES ($1)", "CREATE MACRO m(x) AS x + 1"] {
-        let err = resolve_error(&mut ctx, query, &one_param());
-        assert!(err.contains("changes the context"), "{query}: {err}");
+    let err = resolve_error(&mut ctx, "CREATE MACRO m(x) AS x + 1", &one_param());
+    assert!(err.contains("not used"), "{err}");
+}
+
+fn context_change(ctx: &mut SQLContext, query: &str, params: &QueryParams) -> ContextChange {
+    match ctx.resolve(query, vec![], params) {
+        Ok(SqlAction::Context(change)) => *change,
+        Ok(_) => panic!("{query}: expected a context change"),
+        Err(e) => panic!("{query}: {e}"),
     }
+}
+
+fn table_a(ctx: &mut SQLContext, table: &str) -> Vec<Option<i64>> {
+    let rows = ctx
+        .execute(&format!("SELECT a FROM {table} ORDER BY a"))
+        .unwrap();
+    let rows = rows.collect().unwrap();
+    rows.column("a").unwrap().i64().unwrap().to_vec()
+}
+
+#[test]
+fn resolve_context_change_applied() {
+    let mut ctx = context();
+    let change = context_change(&mut ctx, "INSERT INTO df VALUES ($1)", &one_param());
+    // Resolving changes nothing; applying does.
+    assert_eq!(table_a(&mut ctx, "df"), [Some(1), Some(2), Some(3)]);
+    let table = ctx.apply(change).unwrap().collect().unwrap();
+    assert_eq!(table.height(), 4);
+    assert_eq!(
+        table_a(&mut ctx, "df"),
+        [Some(1), Some(1), Some(2), Some(3)]
+    );
+
+    // The new rows read the table, so applying computes them first.
+    let change = context_change(
+        &mut ctx,
+        "INSERT INTO df SELECT a + 10 AS a FROM df",
+        &no_params(),
+    );
+    ctx.apply(change).unwrap().collect().unwrap();
+    assert_eq!(table_a(&mut ctx, "df").len(), 8);
+
+    let change = context_change(
+        &mut ctx,
+        "CREATE TABLE t AS SELECT a FROM df WHERE a > 10",
+        &no_params(),
+    );
+    assert_eq!(ctx.get_tables(), ["df"]);
+    let response = ctx.apply(change).unwrap().collect().unwrap();
+    assert_eq!(response, df! { "Response" => ["CREATE TABLE t"] }.unwrap());
+    assert_eq!(
+        table_a(&mut ctx, "t"),
+        [Some(11), Some(11), Some(12), Some(13)]
+    );
+
+    let change = context_change(&mut ctx, "DROP TABLE t", &no_params());
+    ctx.apply(change).unwrap().collect().unwrap();
+    assert_eq!(ctx.get_tables(), ["df"]);
+}
+
+#[test]
+#[cfg(feature = "csv")]
+fn resolve_copy_from_applied() {
+    let name = format!("polars_sql_copy_from_{}.csv", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    // Without a header, as `COPY ... FROM` reads CSV by default.
+    std::fs::write(&path, "7\n8\n").unwrap();
+    let file = path.to_str().unwrap().replace('\\', "/");
+    let mut ctx = context();
+    let change = context_change(&mut ctx, &format!("COPY df FROM '{file}'"), &no_params());
+    assert_eq!(table_a(&mut ctx, "df").len(), 3);
+    ctx.apply(change).unwrap().collect().unwrap();
+    assert_eq!(table_a(&mut ctx, "df").len(), 5);
+    std::fs::remove_file(&path).unwrap();
 }
 
 #[test]
@@ -320,12 +392,8 @@ fn resolve_context_changes_unapplied() {
         "TRUNCATE df",
         "DROP TABLE df",
         "CREATE MACRO m(x) AS x + 1",
-        "COPY df FROM 'df.csv'",
     ] {
-        let SqlAction::Context { sql } = resolve(&mut ctx, query) else {
-            panic!("{query}: expected a context change")
-        };
-        assert_eq!(sql, query);
+        context_change(&mut ctx, query, &no_params());
     }
     // The context holds the table as it was.
     assert_eq!(ctx.get_tables(), ["df"]);
@@ -333,11 +401,23 @@ fn resolve_context_changes_unapplied() {
     assert_eq!(rows, df! { "a" => [1i64, 2, 3] }.unwrap());
 }
 
-/// Statements that `execute` never performs are errors in `resolve` too.
+fn execute_error(ctx: &mut SQLContext, query: &str) -> String {
+    match ctx.execute(query) {
+        Ok(_) => panic!("{query}: executed"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// `execute` and `resolve` reject the same statements, with the same error.
 #[test]
-fn resolve_unperformable_error() {
+fn resolve_rejects_as_execute() {
     let mut ctx = context();
+    ctx.execute("CREATE MACRO m(x) AS x")
+        .unwrap()
+        .collect()
+        .unwrap();
     for query in [
+        // never performed
         "MERGE INTO df USING df AS s ON df.a = s.a WHEN MATCHED THEN DELETE",
         "ALTER TABLE df ADD COLUMN b INT",
         "CREATE SCHEMA s",
@@ -346,18 +426,128 @@ fn resolve_unperformable_error() {
         "WITH n AS (SELECT 1 AS a) DELETE FROM df",
         "WITH n AS (SELECT 1 AS a) UPDATE df SET a = 0",
         "BEGIN",
+        // performed, but not on this context
+        "DROP TABLE missing",
+        "DROP VIEW missing",
+        "TRUNCATE missing",
+        "CREATE VIEW df AS SELECT 1 AS a",
+        "INSERT INTO df VALUES (1, 2)",
+        "UPDATE df SET nope = 1",
+        "DROP MACRO nope",
+        "CREATE MACRO m(x) AS x + 1",
     ] {
-        assert!(ctx.execute(query).is_err(), "{query}");
-        resolve_error(&mut ctx, query, &no_params());
+        let executed = execute_error(&mut ctx, query);
+        assert_eq!(
+            resolve_error(&mut ctx, query, &no_params()),
+            executed,
+            "{query}"
+        );
     }
     let mut ctx = lake_context();
     for query in [
         "COPY lake.sales.orders FROM 'x.csv'",
         "WITH n AS (SELECT 1 AS x) DELETE FROM lake.sales.orders",
     ] {
-        assert!(ctx.execute(query).is_err(), "{query}");
-        resolve_error(&mut ctx, query, &no_params());
+        let executed = execute_error(&mut ctx, query);
+        assert_eq!(
+            resolve_error(&mut ctx, query, &no_params()),
+            executed,
+            "{query}"
+        );
     }
+}
+
+/// `execute` leaves a statement that changes a catalog to the caller.
+#[test]
+fn execute_catalog_statement_error() {
+    let mut ctx = lake_context();
+    for (query, what) in [
+        (
+            "CREATE TABLE lake.sales.t (x INT)",
+            "CREATE TABLE of catalog table 'lake.sales.t'",
+        ),
+        (
+            "CREATE TABLE lake.sales.t AS SELECT a FROM df",
+            "CREATE TABLE of catalog table 'lake.sales.t'",
+        ),
+        (
+            "INSERT INTO lake.sales.orders SELECT a FROM df",
+            "INSERT of catalog table 'lake.sales.orders'",
+        ),
+        (
+            "INSERT OVERWRITE lake.sales.orders SELECT a FROM df",
+            "INSERT OVERWRITE of catalog table",
+        ),
+        (
+            "WITH n AS (SELECT 1 AS a) INSERT INTO lake.sales.orders SELECT a FROM n",
+            "INSERT of catalog table",
+        ),
+        ("DELETE FROM lake.sales.orders", "DELETE of catalog table"),
+        (
+            "UPDATE lake.sales.orders SET x = 1",
+            "UPDATE of catalog table",
+        ),
+        (
+            "MERGE INTO lake.sales.orders AS t USING df ON t.x = df.a WHEN MATCHED THEN DELETE",
+            "MERGE into catalog table",
+        ),
+        (
+            "TRUNCATE TABLE lake.sales.orders",
+            "TRUNCATE of catalog table",
+        ),
+        (
+            "DROP TABLE lake.sales.orders",
+            "DROP TABLE of catalog table",
+        ),
+        (
+            "ALTER TABLE lake.sales.orders ADD COLUMN y INT",
+            "ALTER TABLE of catalog table",
+        ),
+        (
+            "CREATE SCHEMA lake.s",
+            "CREATE SCHEMA of catalog schema 'lake.s'",
+        ),
+        (
+            "DROP SCHEMA lake.s",
+            "DROP SCHEMA of catalog schema 'lake.s'",
+        ),
+        (
+            "CALL lake.system.rewrite_manifests(table => 'sales.orders')",
+            "CALL on catalog table",
+        ),
+    ] {
+        let err = execute_error(&mut ctx, query);
+        assert!(err.contains(what), "{query}: {err}");
+        assert!(
+            err.contains("must be performed on the catalog"),
+            "{query}: {err}"
+        );
+    }
+    assert_eq!(ctx.get_tables(), ["df"]);
+}
+
+/// The rows of these changes are computed when the change is applied: only `apply` fails.
+#[test]
+fn resolve_computes_nothing() {
+    let file = std::env::temp_dir().join(format!("polars_sql_copy_bad_{}.csv", std::process::id()));
+    std::fs::write(&file, "x\n").unwrap();
+    let file = file.to_str().unwrap().replace('\\', "/");
+    for query in [
+        "INSERT INTO t (a) VALUES (2147483648)".to_string(),
+        "INSERT INTO t SELECT CAST(s AS INT) AS a, s FROM t".to_string(),
+        "DELETE FROM t WHERE a IN (SELECT CAST(s AS INT) FROM t)".to_string(),
+        #[cfg(feature = "csv")]
+        format!("COPY t (a) FROM '{file}'"),
+    ] {
+        let mut ctx = SQLContext::new();
+        let t = df! { "a" => [1i32], "s" => ["x"] }.unwrap();
+        ctx.register("t", t.lazy());
+        let change = context_change(&mut ctx, &query, &no_params());
+        assert!(ctx.apply(change).is_err(), "{query}");
+        let a = ctx.execute("SELECT a FROM t").unwrap().collect().unwrap();
+        assert_eq!(a, df! { "a" => [1i32] }.unwrap(), "{query}");
+    }
+    let _ = std::fs::remove_file(&file);
 }
 
 #[test]
@@ -371,4 +561,50 @@ fn resolve_error_leaves_no_scans() {
     let read = ctx.execute("SELECT x FROM lake.sales.orders").unwrap();
     assert!(read.collect().is_err());
     assert_eq!(ctx.get_tables(), ["df"]);
+}
+
+/// A deferred plan holds a query. Other SQL in one is an error, not a context change.
+#[test]
+fn deferred_context_change_error() {
+    let _ctx = context(); // registers the SQL resolver
+    let df = df! { "a" => [1i64] }.unwrap().lazy();
+    let plan = DslPlan::SQL {
+        query: Arc::new("TRUNCATE df".to_string()),
+        relations: vec![("df".into(), df.logical_plan)],
+        catalog_tables: vec![],
+        // as after deserialization
+        cached_stmt: Default::default(),
+    };
+    let err = LazyFrame::from(plan).collect().unwrap_err().to_string();
+    assert!(err.contains("can't be planned as a query"), "{err}");
+}
+
+/// A table held in memory takes inserted rows in memory, so its plan doesn't grow.
+#[test]
+fn insert_keeps_table_in_memory() {
+    let mut ctx = context();
+    for _ in 0..3 {
+        ctx.execute("INSERT INTO df VALUES (4)")
+            .unwrap()
+            .collect()
+            .unwrap();
+    }
+    let table = ctx.execute("INSERT INTO df VALUES (5)").unwrap();
+    assert!(matches!(table.logical_plan, DslPlan::DataFrameScan { .. }));
+    assert_eq!(table.collect().unwrap().height(), 7);
+}
+
+/// A view expands its macros when it is read, so creating one that exists expands nothing.
+#[test]
+fn create_existing_view_skips_macros() {
+    let mut ctx = context();
+    for query in [
+        "CREATE MACRO m(x) AS x + 1",
+        "CREATE VIEW v AS SELECT a FROM df",
+    ] {
+        ctx.execute(query).unwrap().collect().unwrap();
+    }
+    let query = "CREATE VIEW IF NOT EXISTS v AS SELECT m(DISTINCT a) FROM df";
+    let out = ctx.execute(query).unwrap().collect().unwrap();
+    assert_eq!(out, df! { "Response" => ["CREATE VIEW v"] }.unwrap());
 }

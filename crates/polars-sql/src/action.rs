@@ -4,6 +4,7 @@ use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
 
 use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable};
+use crate::context::ContextEdit;
 
 /// What a SQL statement does, resolved without running anything. The caller performs it.
 #[derive(Clone)]
@@ -14,13 +15,21 @@ pub enum SqlAction {
     WriteFile(LazyFrame),
     /// A change to a catalog.
     Catalog(Box<CatalogAction>),
-    /// A change to the context, such as registering a table, a view or a macro.
-    ///
-    /// Not resolved yet: performing it can still fail, e.g. on a table that isn't registered.
-    Context {
-        /// The statement as written. It has no parameters.
-        sql: String,
-    },
+    /// A change to the tables, views or macros of the context.
+    Context(Box<ContextChange>),
+}
+
+/// A change to the tables, views or macros of a [`SQLContext`](crate::SQLContext), resolved
+/// against that context. [`SQLContext::apply`](crate::SQLContext::apply) makes it.
+///
+/// Apply it to the context that resolved it, before any other change to that context: it holds
+/// the tables as they were then.
+#[derive(Clone)]
+pub struct ContextChange {
+    pub(crate) edit: ContextEdit,
+    /// The frame that `apply` returns, such as the `CREATE VIEW v` response. With `None`, `apply`
+    /// returns the table that `edit` registers, so `edit` must be `SetTable` or `AddRows`.
+    pub(crate) response: Option<LazyFrame>,
 }
 
 /// A change to a catalog, for the caller to perform.

@@ -98,34 +98,51 @@ impl Macros {
         if table { &self.table } else { &self.scalar }
     }
 
-    pub(crate) fn create(
+    fn contains(&self, name: &Ident, table: bool) -> bool {
+        let map = self.map(table).read().unwrap();
+        map.contains_key(&name.value.to_lowercase())
+    }
+
+    /// An error if `CREATE MACRO` can't create macro `name`: it exists, and `or_replace` is
+    /// false.
+    pub(crate) fn check_create(
         &self,
         name: &Ident,
         table: bool,
         or_replace: bool,
-        overloads: Vec<MacroOverload>,
     ) -> PolarsResult<()> {
-        let mut map = self.map(table).write().unwrap();
-        let key = name.value.to_lowercase();
         polars_ensure!(
-            or_replace || !map.contains_key(&key),
+            or_replace || !self.contains(name, table),
             SQLInterface: "macro '{}' already exists", name.value
         );
-        map.insert(key, overloads.into());
         Ok(())
     }
 
-    pub(crate) fn drop(&self, name: &Ident, table: bool, if_exists: bool) -> PolarsResult<()> {
-        let removed = self
-            .map(table)
-            .write()
-            .unwrap()
-            .remove(&name.value.to_lowercase());
+    /// Whether macro `name` exists for `DROP MACRO` to remove. A missing macro is an error
+    /// unless `if_exists`.
+    pub(crate) fn check_drop(
+        &self,
+        name: &Ident,
+        table: bool,
+        if_exists: bool,
+    ) -> PolarsResult<bool> {
+        let exists = self.contains(name, table);
         polars_ensure!(
-            removed.is_some() || if_exists,
+            exists || if_exists,
             SQLInterface: "{}macro '{}' does not exist", if table { "table " } else { "" }, name.value
         );
-        Ok(())
+        Ok(exists)
+    }
+
+    /// Define macro `name` with `overloads`, replacing a macro of that name.
+    pub(crate) fn set(&self, name: &Ident, table: bool, overloads: Vec<MacroOverload>) {
+        let mut map = self.map(table).write().unwrap();
+        map.insert(name.value.to_lowercase(), overloads.into());
+    }
+
+    pub(crate) fn remove(&self, name: &Ident, table: bool) {
+        let mut map = self.map(table).write().unwrap();
+        map.remove(&name.value.to_lowercase());
     }
 
     fn get(&self, name: &ObjectName, table: bool) -> Option<(String, Arc<[MacroOverload]>)> {

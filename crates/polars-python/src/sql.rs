@@ -250,8 +250,8 @@ impl PySQLContext {
     }
 
     /// What a query does, resolved without running it (see `SQLContext::resolve`): ("rows", lf),
-    /// ("write_file", lf), ("context", sql) or ("catalog", dict). The dict is shaped as by
-    /// `catalog_action_dict`.
+    /// ("write_file", lf), ("context", None) or ("catalog", dict). The dict is shaped as by
+    /// `catalog_action_dict`. `execute` makes context changes.
     #[pyo3(signature = (query, tables, params=None))]
     pub fn resolve<'py>(
         &self,
@@ -272,7 +272,7 @@ impl PySQLContext {
                 "write_file",
                 PyLazyFrame::from(lf).into_pyobject(py)?.into_any(),
             ),
-            SqlAction::Context { sql } => ("context", sql.into_pyobject(py)?.into_any()),
+            SqlAction::Context(_) => ("context", py.None().into_bound(py)),
             SqlAction::Catalog(action) => ("catalog", catalog_action_dict(py, *action)?.into_any()),
         };
         (kind, payload).into_pyobject(py)
