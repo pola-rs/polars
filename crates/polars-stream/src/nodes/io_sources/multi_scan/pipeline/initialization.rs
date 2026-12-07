@@ -564,7 +564,7 @@ async fn finish_initialize_multi_scan_pipeline(
         .run(),
     ));
 
-    // Keep the ordered pool fed when its workers are busy.
+    // High for every multi-scan: it keeps the ordered pool fed when its workers are busy.
     let attach_to_bridge_handle = AbortOnDropHandle::new(executor::spawn(
         TaskPriority::High,
         execution_state.task_metrics(),

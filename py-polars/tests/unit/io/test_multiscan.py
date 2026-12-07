@@ -1737,12 +1737,17 @@ def _assert_files_order(capture: str, expected: str) -> None:
 
 
 def _collect_verbose(
-    q: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+    q: pl.LazyFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    optimizations: pl.QueryOptFlags | None = None,
 ) -> tuple[pl.DataFrame, str]:
     with plmonkeypatch.context() as cx:
         cx.setenv("POLARS_VERBOSE", "1")
         capfd.readouterr()
-        out = q.collect(engine="streaming")
+        out = q.collect(
+            engine="streaming", optimizations=optimizations or pl.QueryOptFlags()
+        )
         return out, capfd.readouterr().err
 
 
@@ -2649,6 +2654,8 @@ def test_multiscan_ordered_post_pool(
         (lf.filter(pred), df.filter(pred)),
         (lf.with_row_index().filter(pred), df.with_row_index().filter(pred)),
         (lf.slice(30, 120), df.slice(30, 120)),
+        # Ends in a middle file.
+        (lf.slice(30, 60), df.slice(30, 60)),
         (lf.filter(pred).head(50), df.filter(pred).head(50)),
     ]:
         out, capture = _collect_verbose(q, plmonkeypatch, capfd)
@@ -2752,7 +2759,9 @@ def test_multiscan_ordered_post_pool_start_error(
 
 
 @pytest.mark.write_disk
-def test_multiscan_ordered_post_pool_phases(tmp_path: Path) -> None:
+def test_multiscan_ordered_post_pool_phases(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
     dfs = _pool_frames([60, 0, 45, 80, 7])
     paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
     lf = pl.scan_csv(paths, schema=dfs[0].schema)
@@ -2764,18 +2773,17 @@ def test_multiscan_ordered_post_pool_phases(tmp_path: Path) -> None:
     lf2 = lf.select(pl.col("a") * 10, "b")
     df2 = df.select(pl.col("a") * 10, "b")
 
-    assert_frame_equal(
-        pl.concat([lf, lf2]).collect(engine="streaming"), pl.concat([df, df2])
-    )
-    assert_frame_equal(
-        lf.merge_sorted(lf2, key="a").collect(engine="streaming"),
-        df.merge_sorted(df2, key="a"),
-    )
-    assert_frame_equal(
-        lf.join(lf2, on="b").collect(engine="streaming"),
-        df.join(df2, on="b"),
-        check_row_order=False,
-    )
+    # Without common-subplan elimination, each side is its own scan with its own pool.
+    no_cse = pl.QueryOptFlags(comm_subplan_elim=False)
+    for q, expected, check_row_order in [
+        (pl.concat([lf, lf2]), pl.concat([df, df2]), True),
+        (lf.merge_sorted(lf2, key="a"), df.merge_sorted(df2, key="a"), True),
+        (lf.join(lf2, on="b"), df.join(df2, on="b"), False),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd, no_cse)
+        assert_frame_equal(out, expected, check_row_order=check_row_order)
+        assert capture.count("[OrderedPostPool]: started") == 2
+
     q = lf.select(pl.col("a").cum_sum()).head(5)
     assert_frame_equal(
         q.collect(engine="streaming"), df.select(pl.col("a").cum_sum()).head(5)

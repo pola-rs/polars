@@ -32,7 +32,8 @@ pub enum BridgeRecvPort {
     },
     /// Parallel post-apply ops will connect through this.
     Linearized { rx: MorselLinearizer },
-    /// One port shared across files. The ordered pool sends morsels in file order.
+    /// One port shared across files: unordered scans send morsels in arrival order, the ordered
+    /// pool in file order.
     Merged {
         rx: tokio::sync::mpsc::Receiver<Morsel>,
     },

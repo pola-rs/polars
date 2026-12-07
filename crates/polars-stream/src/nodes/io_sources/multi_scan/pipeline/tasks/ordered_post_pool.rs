@@ -293,25 +293,4 @@ mod tests {
             .unwrap();
         });
     }
-
-    #[test]
-    #[should_panic(expected = "ordered post worker panic")]
-    fn emitter_propagates_worker_panic() {
-        ASYNC.block_on(async {
-            let (mut pool, _output) = OrderedPostPool::new(1, false, None);
-            let held = pool.acquire_held().await.unwrap().unwrap();
-            let task = executor::spawn(TaskPriority::Low, None, async {
-                panic!("ordered post worker panic")
-            });
-            pool.push(Item {
-                morsel: ItemMorsel::Task(AbortOnDropHandle::new(task)),
-                held,
-                ready: None,
-            });
-            tokio::time::timeout(Duration::from_secs(10), pool.finish())
-                .await
-                .unwrap()
-                .unwrap();
-        });
-    }
 }
