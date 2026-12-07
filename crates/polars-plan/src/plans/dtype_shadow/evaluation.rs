@@ -28,6 +28,18 @@ pub(super) enum Binding<'a> {
 }
 
 impl<'a> Binding<'a> {
+    fn element(self, expr: &Expr) -> Option<&'a DataType> {
+        let Self::Element { dtype, .. } = self else {
+            return None;
+        };
+        // Native expansion also rewrites `col("")` when the schema has an element.
+        match expr {
+            Expr::Element => Some(dtype),
+            Expr::Column(name) if name.is_empty() => Some(dtype),
+            _ => None,
+        }
+    }
+
     fn capture(self, name: &str) -> Option<(&'a Schema, Shape)> {
         if matches!(name, POLARS_ELEMENT | POLARS_STRUCTFIELDS) {
             return None;
@@ -41,21 +53,36 @@ impl<'a> Binding<'a> {
             Self::Fields {
                 frame_columns: Some(schema),
                 ..
-            } => Some((schema, Shape::Rows)),
+            } if !name.is_empty() || !schema.contains(POLARS_ELEMENT) => {
+                Some((schema, Shape::Rows))
+            },
             _ => None,
         }
     }
 }
 
 pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
-    match (expr, scope) {
-        (Expr::Element, Binding::Element { dtype, .. }) => Some(Node {
+    if let Some(dtype) = scope.element(expr) {
+        let mut description = json!({"binding": "element", "dtype": describe(dtype)});
+        if let Expr::Column(name) = expr {
+            description["column"] = json!(name.as_str());
+        }
+        return Some(Node {
             name: Some(PlSmallStr::EMPTY),
             single: true,
             operand: Some(Operand::Typed(dtype.clone())),
-            description: json!({"binding": "element", "dtype": describe(dtype)}),
-        }),
+            description,
+        });
+    }
+    match (expr, scope) {
         (Expr::Element, _) => Some(Node::gap("element outside the supported element scope")),
+        (Expr::Column(name), Binding::Frame(schema))
+            if name.is_empty() && schema.contains(POLARS_ELEMENT) =>
+        {
+            Some(Node::gap(
+                "empty column name can be rewritten outside element scope",
+            ))
+        },
         #[cfg(feature = "dtype-struct")]
         (Expr::Field(names), Binding::Fields { fields, .. }) => {
             let [name] = names.as_ref() else {
@@ -158,11 +185,13 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         return Err("scoped body depth limit");
     }
     let shape = |expr| body_shape(expr, scope, depth + 1);
-    if let Some(receiver @ Expr::Element) = super::group_output::row_transform_input(expr) {
+    if let Some(receiver) = super::group_output::row_transform_input(expr)
+        && scope.element(receiver).is_some()
+    {
         return shape(receiver);
     }
     match expr {
-        Expr::Element if matches!(scope, Binding::Element { .. }) => Ok(Shape::Rows),
+        expr if scope.element(expr).is_some() => Ok(Shape::Rows),
         #[cfg(feature = "dtype-struct")]
         Expr::Field(names) if names.len() == 1 && matches!(scope, Binding::Fields { .. }) => {
             Ok(Shape::Rows)
