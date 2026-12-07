@@ -199,7 +199,14 @@ impl ComputeNode for ZipNode {
         }
 
         if !matches!(self.zip_behavior, ZipBehavior::NullExtend) {
-            polars_ensure!(all_nonbroadcast_match_len, ShapeMismatch: "zip node received non-equal length inputs");
+            // A finished nonbroadcast input bounds the remaining length of its peers.
+            let exceeds_finished_len = send[0] != PortState::Done
+                && nonbroadcast_len.is_some_and(|len| {
+                    self.input_heads
+                        .iter()
+                        .any(|head| head.is_broadcast == Some(false) && head.total_len > len)
+                });
+            polars_ensure!(all_nonbroadcast_match_len && !exceeds_finished_len, ShapeMismatch: "zip node received non-equal length inputs");
         }
 
         let all_output_sent = all_done_or_broadcast && !all_broadcast;
