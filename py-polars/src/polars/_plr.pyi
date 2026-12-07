@@ -2815,6 +2815,12 @@ class PySQLContext:
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
         self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
     ) -> PyExpr: ...

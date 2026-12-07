@@ -1,8 +1,9 @@
 use parking_lot::RwLock;
 use polars::prelude::{PlHashMap, PlSmallStr, Scalar};
 use polars::sql::{
-    CallArg, CatalogAlter, CatalogRefKind, CatalogRefMode, CatalogStatement, CatalogTable,
-    QueryParams, SQLContext, VersionSpec, extract_table_identifiers,
+    CallArg, CatalogAction, CatalogAlter, CatalogPartitionField, CatalogRefKind, CatalogRefMode,
+    CatalogStatement, CatalogTable, QueryParams, SQLContext, SqlAction, TableContents, VersionSpec,
+    extract_table_identifiers,
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -223,303 +224,7 @@ impl PySQLContext {
         let Some(stmt) = stmt else {
             return Ok(None);
         };
-        let dict = PyDict::new(py);
-        match stmt {
-            CatalogStatement::DropTable {
-                name,
-                table,
-                if_exists,
-                purge,
-            } => {
-                dict.set_item("kind", "drop_table")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("if_exists", if_exists)?;
-                dict.set_item("purge", purge)?;
-            },
-            CatalogStatement::CreateTable {
-                name,
-                table,
-                or_replace,
-                if_not_exists,
-                schema,
-                query,
-                required,
-                location,
-                properties,
-                partition_by,
-            } => {
-                dict.set_item("kind", "create_table")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("or_replace", or_replace)?;
-                dict.set_item("if_not_exists", if_not_exists)?;
-                dict.set_item("schema", Wrap(schema))?;
-                dict.set_item("query", query)?;
-                dict.set_item("required", required)?;
-                dict.set_item("location", location)?;
-                let props = PyDict::new(py);
-                for (key, value) in properties {
-                    props.set_item(key, value)?;
-                }
-                dict.set_item("properties", props)?;
-                let partition_by: Vec<(Vec<String>, String)> = partition_by
-                    .into_iter()
-                    .map(|field| (field.path, field.transform))
-                    .collect();
-                dict.set_item("partition_by", partition_by)?;
-            },
-            CatalogStatement::CreateSchema {
-                name,
-                namespace,
-                if_not_exists,
-                properties,
-            } => {
-                dict.set_item("kind", "create_schema")?;
-                dict.set_item("name", name)?;
-                dict.set_item("catalog", namespace.catalog)?;
-                dict.set_item("namespace", namespace.namespace)?;
-                dict.set_item("if_not_exists", if_not_exists)?;
-                let props = PyDict::new(py);
-                for (key, value) in properties {
-                    props.set_item(key, value)?;
-                }
-                dict.set_item("properties", props)?;
-            },
-            CatalogStatement::DropSchema {
-                name,
-                namespace,
-                if_exists,
-            } => {
-                dict.set_item("kind", "drop_schema")?;
-                dict.set_item("name", name)?;
-                dict.set_item("catalog", namespace.catalog)?;
-                dict.set_item("namespace", namespace.namespace)?;
-                dict.set_item("if_exists", if_exists)?;
-            },
-            CatalogStatement::ShowTables {
-                name,
-                namespace,
-                pattern,
-            } => {
-                dict.set_item("kind", "show_tables")?;
-                dict.set_item("name", name)?;
-                dict.set_item("catalog", namespace.catalog)?;
-                dict.set_item("namespace", namespace.namespace)?;
-                dict.set_item("regex", pattern.map(|p| p.regex()))?;
-            },
-            CatalogStatement::ShowSchemas {
-                parents,
-                current,
-                pattern,
-            } => {
-                dict.set_item("kind", "show_schemas")?;
-                let parents: Vec<(String, Vec<String>)> = parents
-                    .into_iter()
-                    .map(|parent| (parent.catalog, parent.namespace))
-                    .collect();
-                dict.set_item("parents", parents)?;
-                dict.set_item(
-                    "current",
-                    current.map(|current| (current.catalog, current.namespace)),
-                )?;
-                dict.set_item("regex", pattern.map(|p| p.regex()))?;
-            },
-            CatalogStatement::Insert {
-                name,
-                table,
-                columns,
-                query,
-                overwrite,
-            } => {
-                dict.set_item("kind", "insert")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("columns", columns)?;
-                dict.set_item("query", query)?;
-                dict.set_item("overwrite", overwrite)?;
-            },
-            CatalogStatement::Delete {
-                name,
-                table,
-                condition,
-                subquery,
-                hint_unsupported_part,
-            } => {
-                dict.set_item("kind", "delete")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("condition", condition)?;
-                dict.set_item("subquery", subquery)?;
-                dict.set_item("hint_unsupported_part", hint_unsupported_part)?;
-            },
-            CatalogStatement::Update {
-                name,
-                table,
-                columns,
-                condition,
-                subquery,
-                hint_unsupported_part,
-            } => {
-                dict.set_item("kind", "update")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("columns", columns)?;
-                dict.set_item("condition", condition)?;
-                dict.set_item("subquery", subquery)?;
-                dict.set_item("hint_unsupported_part", hint_unsupported_part)?;
-            },
-            CatalogStatement::Merge { name, table } => {
-                dict.set_item("kind", "merge")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-            },
-            CatalogStatement::Truncate {
-                name,
-                table,
-                if_exists,
-            } => {
-                dict.set_item("kind", "truncate")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("if_exists", if_exists)?;
-            },
-            CatalogStatement::AlterTable {
-                name,
-                table,
-                if_exists,
-                operation,
-            } => {
-                dict.set_item("kind", "alter_table")?;
-                dict.set_item("name", name)?;
-                set_table(&dict, table)?;
-                dict.set_item("if_exists", if_exists)?;
-                let op = PyDict::new(py);
-                match operation {
-                    CatalogAlter::AddColumn {
-                        name,
-                        dtype,
-                        if_not_exists,
-                    } => {
-                        op.set_item("op", "add_column")?;
-                        op.set_item("column", name)?;
-                        op.set_item("dtype", &Wrap(dtype))?;
-                        op.set_item("if_not_exists", if_not_exists)?;
-                    },
-                    CatalogAlter::DropColumn { name, if_exists } => {
-                        op.set_item("op", "drop_column")?;
-                        op.set_item("column", name)?;
-                        op.set_item("if_exists", if_exists)?;
-                    },
-                    CatalogAlter::RenameColumn { old, new } => {
-                        op.set_item("op", "rename_column")?;
-                        op.set_item("column", old)?;
-                        op.set_item("new_name", new)?;
-                    },
-                    CatalogAlter::SetDataType { name, dtype } => {
-                        op.set_item("op", "set_data_type")?;
-                        op.set_item("column", name)?;
-                        op.set_item("dtype", &Wrap(dtype))?;
-                    },
-                    CatalogAlter::DropNotNull { name } => {
-                        op.set_item("op", "drop_not_null")?;
-                        op.set_item("column", name)?;
-                    },
-                    CatalogAlter::SetProperties { properties } => {
-                        op.set_item("op", "set_properties")?;
-                        let props = PyDict::new(py);
-                        for (key, value) in properties {
-                            props.set_item(key, value)?;
-                        }
-                        op.set_item("properties", props)?;
-                    },
-                    CatalogAlter::SetPartitioning { fields } => {
-                        op.set_item("op", "set_partitioning")?;
-                        let fields: Vec<(Vec<String>, String)> = fields
-                            .into_iter()
-                            .map(|field| (field.path, field.transform))
-                            .collect();
-                        op.set_item("fields", fields)?;
-                    },
-                    CatalogAlter::SetSortOrder { fields } => {
-                        op.set_item("op", "set_sort_order")?;
-                        let fields: Vec<(Vec<String>, String, bool, bool)> = fields
-                            .into_iter()
-                            .map(|f| (f.path, f.transform, f.descending, f.nulls_first))
-                            .collect();
-                        op.set_item("fields", fields)?;
-                    },
-                    CatalogAlter::SetRef {
-                        kind,
-                        name,
-                        mode,
-                        snapshot_id,
-                        max_ref_age_ms,
-                        min_snapshots_to_keep,
-                        max_snapshot_age_ms,
-                    } => {
-                        op.set_item("op", "set_ref")?;
-                        op.set_item("ref_kind", ref_kind_name(kind))?;
-                        op.set_item("ref", name)?;
-                        op.set_item(
-                            "mode",
-                            match mode {
-                                CatalogRefMode::Create => "create",
-                                CatalogRefMode::CreateIfNotExists => "create_if_not_exists",
-                                CatalogRefMode::Replace => "replace",
-                                CatalogRefMode::CreateOrReplace => "create_or_replace",
-                            },
-                        )?;
-                        op.set_item("snapshot_id", snapshot_id)?;
-                        op.set_item("max_ref_age_ms", max_ref_age_ms)?;
-                        op.set_item("min_snapshots_to_keep", min_snapshots_to_keep)?;
-                        op.set_item("max_snapshot_age_ms", max_snapshot_age_ms)?;
-                    },
-                    CatalogAlter::DropRef {
-                        kind,
-                        name,
-                        if_exists,
-                    } => {
-                        op.set_item("op", "drop_ref")?;
-                        op.set_item("ref_kind", ref_kind_name(kind))?;
-                        op.set_item("ref", name)?;
-                        op.set_item("if_exists", if_exists)?;
-                    },
-                }
-                dict.set_item("operation", op)?;
-            },
-            CatalogStatement::Call {
-                name,
-                procedure,
-                table,
-                args,
-            } => {
-                dict.set_item("kind", "call")?;
-                dict.set_item("name", name)?;
-                dict.set_item("procedure", procedure)?;
-                set_table(&dict, table)?;
-                let py_args = PyDict::new(py);
-                for (arg, value) in args {
-                    match value {
-                        CallArg::String(s) => py_args.set_item(arg, s)?,
-                        CallArg::Int(i) => py_args.set_item(arg, i)?,
-                        CallArg::Bool(b) => py_args.set_item(arg, b)?,
-                        CallArg::Array(values) => py_args.set_item(arg, values)?,
-                        CallArg::IntArray(values) => py_args.set_item(arg, values)?,
-                        CallArg::Timestamp(us) => py_args.set_item(arg, us)?,
-                        CallArg::Map(pairs) => {
-                            let map = PyDict::new(py);
-                            for (k, v) in pairs {
-                                map.set_item(k, v)?;
-                            }
-                            py_args.set_item(arg, map)?
-                        },
-                    }
-                }
-                dict.set_item("args", py_args)?;
-            },
-        }
-        Ok(Some(dict))
+        catalog_statement_dict(py, stmt).map(Some)
     }
 
     /// Execute a query with the scans of the catalog tables it reads, by full name.
@@ -542,6 +247,35 @@ impl PySQLContext {
                 .execute_with_catalog_tables(query, tables, &params)
         })
         .map(Into::into)
+    }
+
+    /// What a query does, resolved without running it (see `SQLContext::resolve`): ("rows", lf),
+    /// ("write_file", lf), ("context", sql) or ("catalog", dict). The dict is shaped as by
+    /// `catalog_action_dict`.
+    #[pyo3(signature = (query, tables, params=None))]
+    pub fn resolve<'py>(
+        &self,
+        py: Python<'py>,
+        query: &str,
+        tables: Vec<(Vec<String>, PyLazyFrame)>,
+        params: Option<Wrap<QueryParams>>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let tables = tables
+            .into_iter()
+            .map(|(key, lf)| (key, lf.ldf.into_inner()))
+            .collect();
+        let params = params.map(|p| p.0).unwrap_or_default();
+        let action = py.enter_polars(|| self.context.write().resolve(query, tables, &params))?;
+        let (kind, payload) = match action {
+            SqlAction::Rows(lf) => ("rows", PyLazyFrame::from(lf).into_pyobject(py)?.into_any()),
+            SqlAction::WriteFile(lf) => (
+                "write_file",
+                PyLazyFrame::from(lf).into_pyobject(py)?.into_any(),
+            ),
+            SqlAction::Context { sql } => ("context", sql.into_pyobject(py)?.into_any()),
+            SqlAction::Catalog(action) => ("catalog", catalog_action_dict(py, *action)?.into_any()),
+        };
+        (kind, payload).into_pyobject(py)
     }
 
     /// The predicate of the rows a catalog `DELETE` removes, planned against the scan of its
@@ -673,4 +407,376 @@ fn ref_kind_name(kind: CatalogRefKind) -> &'static str {
         CatalogRefKind::Tag => "tag",
         CatalogRefKind::Branch => "branch",
     }
+}
+
+/// A catalog statement as a dict keyed by `kind` (see `PySQLContext::catalog_statement`).
+fn catalog_statement_dict<'py>(
+    py: Python<'py>,
+    stmt: CatalogStatement,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match stmt {
+        CatalogStatement::DropTable {
+            name,
+            table,
+            if_exists,
+            purge,
+        } => {
+            dict.set_item("kind", "drop_table")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("if_exists", if_exists)?;
+            dict.set_item("purge", purge)?;
+        },
+        CatalogStatement::CreateTable {
+            name,
+            table,
+            or_replace,
+            if_not_exists,
+            schema,
+            query,
+            required,
+            location,
+            properties,
+            partition_by,
+        } => {
+            dict.set_item("kind", "create_table")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("or_replace", or_replace)?;
+            dict.set_item("if_not_exists", if_not_exists)?;
+            dict.set_item("schema", Wrap(schema))?;
+            dict.set_item("query", query)?;
+            dict.set_item("required", required)?;
+            dict.set_item("location", location)?;
+            set_table_options(py, &dict, properties, partition_by)?;
+        },
+        CatalogStatement::CreateSchema {
+            name,
+            namespace,
+            if_not_exists,
+            properties,
+        } => {
+            dict.set_item("kind", "create_schema")?;
+            dict.set_item("name", name)?;
+            dict.set_item("catalog", namespace.catalog)?;
+            dict.set_item("namespace", namespace.namespace)?;
+            dict.set_item("if_not_exists", if_not_exists)?;
+            let props = PyDict::new(py);
+            for (key, value) in properties {
+                props.set_item(key, value)?;
+            }
+            dict.set_item("properties", props)?;
+        },
+        CatalogStatement::DropSchema {
+            name,
+            namespace,
+            if_exists,
+        } => {
+            dict.set_item("kind", "drop_schema")?;
+            dict.set_item("name", name)?;
+            dict.set_item("catalog", namespace.catalog)?;
+            dict.set_item("namespace", namespace.namespace)?;
+            dict.set_item("if_exists", if_exists)?;
+        },
+        CatalogStatement::ShowTables {
+            name,
+            namespace,
+            pattern,
+        } => {
+            dict.set_item("kind", "show_tables")?;
+            dict.set_item("name", name)?;
+            dict.set_item("catalog", namespace.catalog)?;
+            dict.set_item("namespace", namespace.namespace)?;
+            dict.set_item("regex", pattern.map(|p| p.regex()))?;
+        },
+        CatalogStatement::ShowSchemas {
+            parents,
+            current,
+            pattern,
+        } => {
+            dict.set_item("kind", "show_schemas")?;
+            let parents: Vec<(String, Vec<String>)> = parents
+                .into_iter()
+                .map(|parent| (parent.catalog, parent.namespace))
+                .collect();
+            dict.set_item("parents", parents)?;
+            dict.set_item(
+                "current",
+                current.map(|current| (current.catalog, current.namespace)),
+            )?;
+            dict.set_item("regex", pattern.map(|p| p.regex()))?;
+        },
+        CatalogStatement::Insert {
+            name,
+            table,
+            columns,
+            query,
+            overwrite,
+        } => {
+            dict.set_item("kind", "insert")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("columns", columns)?;
+            dict.set_item("query", query)?;
+            dict.set_item("overwrite", overwrite)?;
+        },
+        CatalogStatement::Delete {
+            name,
+            table,
+            condition,
+            subquery,
+            hint_unsupported_part,
+        } => {
+            dict.set_item("kind", "delete")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("condition", condition)?;
+            dict.set_item("subquery", subquery)?;
+            dict.set_item("hint_unsupported_part", hint_unsupported_part)?;
+        },
+        CatalogStatement::Update {
+            name,
+            table,
+            columns,
+            condition,
+            subquery,
+            hint_unsupported_part,
+        } => {
+            dict.set_item("kind", "update")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("columns", columns)?;
+            dict.set_item("condition", condition)?;
+            dict.set_item("subquery", subquery)?;
+            dict.set_item("hint_unsupported_part", hint_unsupported_part)?;
+        },
+        CatalogStatement::Merge { name, table } => {
+            dict.set_item("kind", "merge")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+        },
+        CatalogStatement::Truncate {
+            name,
+            table,
+            if_exists,
+        } => {
+            dict.set_item("kind", "truncate")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("if_exists", if_exists)?;
+        },
+        CatalogStatement::AlterTable {
+            name,
+            table,
+            if_exists,
+            operation,
+        } => {
+            dict.set_item("kind", "alter_table")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("if_exists", if_exists)?;
+            let op = PyDict::new(py);
+            match operation {
+                CatalogAlter::AddColumn {
+                    name,
+                    dtype,
+                    if_not_exists,
+                } => {
+                    op.set_item("op", "add_column")?;
+                    op.set_item("column", name)?;
+                    op.set_item("dtype", &Wrap(dtype))?;
+                    op.set_item("if_not_exists", if_not_exists)?;
+                },
+                CatalogAlter::DropColumn { name, if_exists } => {
+                    op.set_item("op", "drop_column")?;
+                    op.set_item("column", name)?;
+                    op.set_item("if_exists", if_exists)?;
+                },
+                CatalogAlter::RenameColumn { old, new } => {
+                    op.set_item("op", "rename_column")?;
+                    op.set_item("column", old)?;
+                    op.set_item("new_name", new)?;
+                },
+                CatalogAlter::SetDataType { name, dtype } => {
+                    op.set_item("op", "set_data_type")?;
+                    op.set_item("column", name)?;
+                    op.set_item("dtype", &Wrap(dtype))?;
+                },
+                CatalogAlter::DropNotNull { name } => {
+                    op.set_item("op", "drop_not_null")?;
+                    op.set_item("column", name)?;
+                },
+                CatalogAlter::SetProperties { properties } => {
+                    op.set_item("op", "set_properties")?;
+                    let props = PyDict::new(py);
+                    for (key, value) in properties {
+                        props.set_item(key, value)?;
+                    }
+                    op.set_item("properties", props)?;
+                },
+                CatalogAlter::SetPartitioning { fields } => {
+                    op.set_item("op", "set_partitioning")?;
+                    let fields: Vec<(Vec<String>, String)> = fields
+                        .into_iter()
+                        .map(|field| (field.path, field.transform))
+                        .collect();
+                    op.set_item("fields", fields)?;
+                },
+                CatalogAlter::SetSortOrder { fields } => {
+                    op.set_item("op", "set_sort_order")?;
+                    let fields: Vec<(Vec<String>, String, bool, bool)> = fields
+                        .into_iter()
+                        .map(|f| (f.path, f.transform, f.descending, f.nulls_first))
+                        .collect();
+                    op.set_item("fields", fields)?;
+                },
+                CatalogAlter::SetRef {
+                    kind,
+                    name,
+                    mode,
+                    snapshot_id,
+                    max_ref_age_ms,
+                    min_snapshots_to_keep,
+                    max_snapshot_age_ms,
+                } => {
+                    op.set_item("op", "set_ref")?;
+                    op.set_item("ref_kind", ref_kind_name(kind))?;
+                    op.set_item("ref", name)?;
+                    op.set_item(
+                        "mode",
+                        match mode {
+                            CatalogRefMode::Create => "create",
+                            CatalogRefMode::CreateIfNotExists => "create_if_not_exists",
+                            CatalogRefMode::Replace => "replace",
+                            CatalogRefMode::CreateOrReplace => "create_or_replace",
+                        },
+                    )?;
+                    op.set_item("snapshot_id", snapshot_id)?;
+                    op.set_item("max_ref_age_ms", max_ref_age_ms)?;
+                    op.set_item("min_snapshots_to_keep", min_snapshots_to_keep)?;
+                    op.set_item("max_snapshot_age_ms", max_snapshot_age_ms)?;
+                },
+                CatalogAlter::DropRef {
+                    kind,
+                    name,
+                    if_exists,
+                } => {
+                    op.set_item("op", "drop_ref")?;
+                    op.set_item("ref_kind", ref_kind_name(kind))?;
+                    op.set_item("ref", name)?;
+                    op.set_item("if_exists", if_exists)?;
+                },
+            }
+            dict.set_item("operation", op)?;
+        },
+        CatalogStatement::Call {
+            name,
+            procedure,
+            table,
+            args,
+        } => {
+            dict.set_item("kind", "call")?;
+            dict.set_item("name", name)?;
+            dict.set_item("procedure", procedure)?;
+            set_table(&dict, table)?;
+            let py_args = PyDict::new(py);
+            for (arg, value) in args {
+                match value {
+                    CallArg::String(s) => py_args.set_item(arg, s)?,
+                    CallArg::Int(i) => py_args.set_item(arg, i)?,
+                    CallArg::Bool(b) => py_args.set_item(arg, b)?,
+                    CallArg::Array(values) => py_args.set_item(arg, values)?,
+                    CallArg::IntArray(values) => py_args.set_item(arg, values)?,
+                    CallArg::Timestamp(us) => py_args.set_item(arg, us)?,
+                    CallArg::Map(pairs) => {
+                        let map = PyDict::new(py);
+                        for (k, v) in pairs {
+                            map.set_item(k, v)?;
+                        }
+                        py_args.set_item(arg, map)?
+                    },
+                }
+            }
+            dict.set_item("args", py_args)?;
+        },
+    }
+    Ok(dict)
+}
+
+/// The "properties" and "partition_by" items of a `CREATE TABLE` dict.
+fn set_table_options(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    properties: Vec<(String, String)>,
+    partition_by: Vec<CatalogPartitionField>,
+) -> PyResult<()> {
+    let props = PyDict::new(py);
+    for (key, value) in properties {
+        props.set_item(key, value)?;
+    }
+    dict.set_item("properties", props)?;
+    let partition_by: Vec<(Vec<String>, String)> = partition_by
+        .into_iter()
+        .map(|field| (field.path, field.transform))
+        .collect();
+    dict.set_item("partition_by", partition_by)
+}
+
+/// A catalog action as a dict shaped as for `catalog_statement_dict`. An "insert" or
+/// "create_table" holds the resolved "rows" in place of the "query". A "create_table" holds
+/// either "rows" or the "schema" of an empty table, and None for the other.
+fn catalog_action_dict<'py>(
+    py: Python<'py>,
+    action: CatalogAction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match action {
+        CatalogAction::Write {
+            name,
+            table,
+            columns,
+            rows,
+            overwrite,
+        } => {
+            dict.set_item("kind", "insert")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("columns", columns)?;
+            dict.set_item("rows", PyLazyFrame::from(*rows))?;
+            dict.set_item("overwrite", overwrite)?;
+        },
+        CatalogAction::Create {
+            name,
+            table,
+            or_replace,
+            if_not_exists,
+            contents,
+            required,
+            location,
+            properties,
+            partition_by,
+        } => {
+            dict.set_item("kind", "create_table")?;
+            dict.set_item("name", name)?;
+            set_table(&dict, table)?;
+            dict.set_item("or_replace", or_replace)?;
+            dict.set_item("if_not_exists", if_not_exists)?;
+            match contents {
+                TableContents::Empty(schema) => {
+                    dict.set_item("schema", Wrap(schema))?;
+                    dict.set_item("rows", py.None())?;
+                },
+                TableContents::Filled(rows) => {
+                    dict.set_item("schema", py.None())?;
+                    dict.set_item("rows", PyLazyFrame::from(*rows))?;
+                },
+            }
+            dict.set_item("required", required)?;
+            dict.set_item("location", location)?;
+            set_table_options(py, &dict, properties, partition_by)?;
+        },
+        CatalogAction::Statement(statement) => return catalog_statement_dict(py, statement),
+    }
+    Ok(dict)
 }
