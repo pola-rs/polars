@@ -5,8 +5,10 @@ from pathlib import Path
 
 from c0_inventory import ROOT
 from d35_constructor_coverage import (
+    COUNT,
     EXCLUDED,
     MASKS,
+    NULL_COUNT,
     PATHS,
     SHIFT,
     admitted_constructors,
@@ -21,7 +23,13 @@ REVERSE = "Expr.Function.Reverse"
 
 
 def event(path, dtype, *, engine="streaming", offset="1", **changes):
-    out = "Boolean" if path in MASKS else dtype
+    out = (
+        "UInt32"
+        if path in (COUNT, NULL_COUNT)
+        else "Boolean"
+        if path in MASKS
+        else dtype
+    )
     inputs = [{"column": "x", "dtype": dtype}]
     if path == SHIFT:
         inputs.append({"int": offset})
@@ -115,10 +123,15 @@ class ConstructorCoverageTests(unittest.TestCase):
             reports = {}
             for engine in ("streaming", "in-memory"):
                 records = [
-                    event(path, dtype, engine=engine, offset=n)
+                    event(path, dtype, engine=engine, offset=n, parameters=params)
                     for path in sorted(PATHS)
                     for dtype in admitted
                     for n in (("1", "-1") if path == SHIFT else ("1",))
+                    for params in (
+                        [{"include_nulls": True}, {"include_nulls": False}]
+                        if path == COUNT
+                        else [{}]
+                    )
                 ]
                 if engine == "streaming":
                     records = [
@@ -126,6 +139,8 @@ class ConstructorCoverageTests(unittest.TestCase):
                         for r in records
                         if r != event(IS_NULL, "String")
                         and r != event(SHIFT, "String", offset="-1")
+                        and r
+                        != event(COUNT, "String", parameters={"include_nulls": True})
                     ]
                     records.extend([event(IS_NULL, "Int16")] * 40)
                 reports[engine] = self.write_lane(folder, engine, engine, records)
@@ -133,17 +148,33 @@ class ConstructorCoverageTests(unittest.TestCase):
             full = read_lane(reports["in-memory"], "in-memory", admitted)
             partial = read_lane(reports["streaming"], "streaming", admitted)
             self.assertEqual(full["missing"], [])
-            self.assertEqual(full["witnessed_cells"], 8)
-            self.assertEqual(partial["witnessed_cells"], 6)
+            self.assertEqual(full["witnessed_cells"], 14)
+            self.assertEqual(partial["witnessed_cells"], 11)
             self.assertEqual(
                 partial["missing"],
                 [
+                    {
+                        "path": COUNT,
+                        "constructor": "String",
+                        "parameters": {"include_nulls": True},
+                    },
                     {"path": IS_NULL, "constructor": "String"},
                     {"path": SHIFT, "constructor": "String", "missing_offsets": ["-1"]},
                 ],
             )
             with self.assertRaisesRegex(ValueError, "expected a streaming summary"):
                 read_lane(reports["in-memory"], "streaming", admitted)
+
+    def test_count_requires_an_original_boolean_parameter_and_rt32_result(self):
+        for r in (
+            event(COUNT, "Int16"),
+            event(COUNT, "Int16", parameters={"include_nulls": 1}),
+            event(COUNT, "Int16", parameters={"include_nulls": True, "other": 1}),
+            event(NULL_COUNT, "Int16", actual="UInt64"),
+            event("Expr.Len", "Int16"),
+        ):
+            with self.subTest(record=r):
+                self.assertIsNone(witness_key(r, "streaming", ADMITTED))
 
     def test_summary_without_jsonl_is_not_observation_evidence(self):
         with tempfile.TemporaryDirectory() as folder:

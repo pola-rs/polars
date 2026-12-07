@@ -109,7 +109,8 @@ jobs:
               --dtype-shadow-require-comparisons --dtype-shadow-report "$REPORT_DIR/d35-$affinity.json" \
               tools/dtype-prototype/check_shadow_null_mask_domains.py \
               tools/dtype-prototype/check_shadow_null_mask_closure.py \
-              tools/dtype-prototype/check_shadow_preserving_projections.py
+              tools/dtype-prototype/check_shadow_preserving_projections.py \
+              tools/dtype-prototype/check_shadow_count_projections.py
           done
           python tools/dtype-prototype/d35_constructor_coverage.py \
             --in-memory "$REPORT_DIR/d35-in-memory.json" --streaming "$REPORT_DIR/d35-streaming.json" \

@@ -12,7 +12,7 @@ The IR inventory is not added to this denominator. Production inference is uncha
 | Strict replay of unchanged Polars unit tests                        |                           36 passed |                           36 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
-| Verified direct-column constructor cells ([D35](milestones/D35.md)) |                             116/116 |                             116/116 |
+| Verified direct-column constructor cells ([D37](milestones/D37.md)) |                             203/203 |                             203/203 |
 
 [C42](milestones/C42.md) defines the count; [C44](milestones/C44.md), [C45](milestones/C45.md),
 [C43](milestones/C43.md) and [C46](milestones/C46.md) close the final missing statistics, list,
@@ -118,6 +118,13 @@ produced the same 82 observation records on each affinity before and after the e
 query IDs. The strict focused suite passed 1,305/1,306 cases, and the 36 unchanged path witnesses
 preserved 437/437 per affinity. The completed full D25 in-memory run also had 65 unexpected
 observations, 128,959 unsupported root records, 21 failed tests and 32 teardown errors.
+
+[D37](milestones/D37.md) adds three separate scalar-count contracts to the constructor gate: count
+present values, count rows including nulls, and count nulls. On the full-dtype rt32 profile each
+produces a single `UInt32`. A null outer List and a present List containing only nulls do not
+contribute the same count. The four direct-column fixture files passed 147 tests on each affinity;
+each lane independently produced all 203 required cells. These are seven bounded contracts, not
+seven completely typed operations in arbitrary contexts.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

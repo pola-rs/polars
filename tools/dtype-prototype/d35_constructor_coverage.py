@@ -1,4 +1,4 @@
-"""Verify the bounded C37/D15/D26 direct-column constructor slice."""
+"""Verify the direct-column constructor slices on the full-dtype rt32 profile."""
 
 import argparse
 import json
@@ -29,7 +29,9 @@ EXCLUDED = {
 # Slice policy, not a second operation inventory.
 MASKS = frozenset({"Expr.Function.Boolean.IsNull", "Expr.Function.Boolean.IsNotNull"})
 SHIFT = "Expr.Function.Shift"
-PATHS = MASKS | {"Expr.Function.Reverse", SHIFT}
+COUNT = "Expr.Agg.Count"
+NULL_COUNT = "Expr.Function.NullCount"
+PATHS = MASKS | {"Expr.Function.Reverse", SHIFT, COUNT, NULL_COUNT}
 SHIFT_WITNESSES = ("1", "-1")
 
 
@@ -85,10 +87,22 @@ def witness_key(record, engine, admitted):
             "engine": engine,
             "source": "collect",
             "phase": "returned",
-            "parameters": {},
         }.items()
     ):
         return None
+    params = record.get("parameters")
+    if path == COUNT:
+        if (
+            not isinstance(params, dict)
+            or params.keys() != {"include_nulls"}
+            or type(params["include_nulls"]) is not bool
+        ):
+            return None
+        include_nulls = params["include_nulls"]
+    else:
+        if params != {}:
+            return None
+        include_nulls = None
     if (
         any(
             record.get(k) is not None
@@ -126,10 +140,14 @@ def witness_key(record, engine, admitted):
         offset = next((n for n in SHIFT_WITNESSES if args[1] == {"int": n}), None)
         if offset is None:
             return None
-    expected = "Boolean" if path in MASKS else column["dtype"]
+    expected = column["dtype"]
+    if path in MASKS:
+        expected = "Boolean"
+    elif path in (COUNT, NULL_COUNT):
+        expected = "UInt32"
     if any(record.get(field) != expected for field in ("oracle", "planned", "actual")):
         return None
-    return path, kind, offset
+    return path, include_nulls, kind, offset
 
 
 def read_lane(summary_path, affinity, admitted):
@@ -166,27 +184,36 @@ def read_lane(summary_path, affinity, admitted):
                     "query": record["query"],
                     "root_index": record["root_index"],
                     "inputs": record["inputs"],
+                    "parameters": record["parameters"],
                 },
             )
 
     missing = []
     witnessed = {}
-    for path in sorted(PATHS):
-        witnessed[path] = {}
+    cases = [
+        (path, mode)
+        for path in sorted(PATHS)
+        for mode in ((False, True) if path == COUNT else (None,))
+    ]
+    for path, mode in cases:
+        label = path if mode is None else f"{path}[include_nulls={json.dumps(mode)}]"
+        witnessed[label] = {}
         for kind in sorted(admitted):
             offsets = SHIFT_WITNESSES if path == SHIFT else (None,)
-            absent = [x for x in offsets if (path, kind, x) not in evidence]
+            absent = [x for x in offsets if (path, mode, kind, x) not in evidence]
             if absent:
                 gap = {"path": path, "constructor": kind}
                 if path == SHIFT:
                     gap["missing_offsets"] = absent
+                if mode is not None:
+                    gap["parameters"] = {"include_nulls": mode}
                 missing.append(gap)
                 continue
-            witnessed[path][kind] = [evidence[path, kind, x] for x in offsets]
+            witnessed[label][kind] = [evidence[path, mode, kind, x] for x in offsets]
     return {
         "affinity": affinity,
         "detail": str(detail_path),
-        "required_cells": len(PATHS) * len(admitted),
+        "required_cells": len(cases) * len(admitted),
         "witnessed_cells": sum(map(len, witnessed.values())),
         "missing": missing,
         "witnesses": witnessed,
@@ -221,7 +248,7 @@ def main():
     print(
         json.dumps(
             {
-                "slice_version": 1,
+                "slice_version": 2,
                 "profile": "runtime-32/full-dtype+timezones",
                 "source_detail_sha256": baseline(rows)["detail_sha256"],
                 "dtype_source": str(DTYPE_SOURCE),
