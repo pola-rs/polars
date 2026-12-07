@@ -24,6 +24,13 @@ opt in, or replace their value assertions with dtype assertions.
    POLARS_TIMEOUT_MS=60000 POLARS_ENGINE_AFFINITY=in-memory .venv/bin/pytest -n auto -m "" py-polars/tests/unit
    ```
 
+   On a shared development machine, run **one broad suite at a time across worktrees**. Xdist
+   workers each have a Polars thread pool; limiting xdist alone is not enough. For a bounded local
+   run, set `PYTEST_XDIST_AUTO_NUM_WORKERS=4`, `POLARS_MAX_THREADS=2`, `OMP_NUM_THREADS=1` and
+   `OPENBLAS_NUM_THREADS=1` before launching pytest. Record the limits alongside the results: they
+   can affect timing and scheduling tests. Keep release benchmarks out of this window. A stopped or
+   timed-out run is not a completed gate.
+
 4. **Bring failures back to the small suite.** For each new typing discrepancy, capture the
    originating pytest node ID, operation, original operands/parameters, context, engine, and
    oracle/planned/actual outcomes. Minimize to one failing focused regression per distinct cause.
