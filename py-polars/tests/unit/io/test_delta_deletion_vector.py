@@ -647,7 +647,11 @@ def test_scan_delta_dv_single(
     strict=True,
     reason="canary: file_uris() and deletion_vector() both url-encode paths",
 )
-def test_scan_delta_dv_percent_encoded_path_canary(tmp_path: Path) -> None:
+def test_scan_delta_dv_percent_encoded_path_canary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The callback route: the native route handles escaped paths.
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
     path = tmp_path / "file#1_delta"
     df = pl.DataFrame({"a": range(5)})
     create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
@@ -1063,7 +1067,65 @@ def test_scan_delta_dv_requires_deltalake_version(
 
     import deltalake
 
+    # Exercise the callback even when the installed delta-rs supplies descriptors.
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
     monkeypatch.setattr(deltalake, "__version__", "1.4.1")
 
     with pytest.raises(ImportError, match=r"deltalake >= 1.4.2"):
         pl.scan_delta(path).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_native_descriptors_with_decoder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": [1, 2, 3]}).to_arrow(), deleted_rows=[0])
+    lf = pl.scan_delta(path)
+
+    # With a decoder the scan carries descriptors, without it the eager callback.
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: True)
+    assert "delta-deletion-vector: 1 sources" in lf.explain()
+    monkeypatch.setattr("polars.io.delta._plugin.dv_decoder_available", lambda: False)
+    assert "python-callback" in pl.scan_delta(path).explain()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_unusable_plugin_warns_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import warnings
+
+    import polars._plr as plr
+    from polars.io.delta import _plugin
+
+    path = tmp_path / "delta_table"
+    df = pl.DataFrame({"a": range(5)})
+    create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
+    expected = df.filter(~pl.col.a.is_in([1, 3]))
+
+    # A plugin that only offers a contract this Polars does not know.
+    fake = types.ModuleType("polars_delta")
+    fake._polars_io_plugin_ids = ("polars.io_plugin.delta_dv.v999",)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "polars_delta", fake)
+    monkeypatch.setattr(plr, "_delta_plugin_decoder_registered", lambda: False)
+    monkeypatch.setattr(_plugin, "_warned", False)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert_frame_equal(pl.scan_delta(path).collect(), expected)
+        assert_frame_equal(pl.scan_delta(path).collect(), expected)
+    messages = [str(w.message) for w in record if issubclass(w.category, UserWarning)]
+    assert len(messages) == 1
+    assert "polars-delta" in messages[0]
+    assert "incompatible" in messages[0]
+
+    # Not installed at all: silent.
+    monkeypatch.setitem(sys.modules, "polars_delta", None)
+    monkeypatch.setattr(_plugin, "_warned", False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert_frame_equal(pl.scan_delta(path).collect(), expected)
