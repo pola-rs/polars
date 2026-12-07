@@ -23,6 +23,10 @@ update together. Mark Complete only against the exit checks. If blocked, record 
 counterexample, decision needed and remaining safe work. Do not mark deferred tracks active without
 approval.
 
+For every milestone, record the [validation loop](VALIDATION.md): the focused case that first
+failed, the focused and full-suite results, and any original unit-test node IDs promoted to typing
+regressions. Say explicitly if the big suite ran without shadow observation.
+
 Append these headings to the milestone file when reporting work: **Implemented** (paths and scope),
 **Evidence** (baseline, commands, results including mismatches), **Decisions/deviations**, and
 **Still unsupported / next action**. Record checkpoint SHAs in later handoffs if useful; do not

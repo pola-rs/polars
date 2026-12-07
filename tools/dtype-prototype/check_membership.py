@@ -57,6 +57,7 @@ def test_incompatible_membership(element, needle):
     assert isinstance(result, pl.exceptions.InvalidOperationError)
 
 
+@pytest.mark.resolver_only
 def test_string_membership_outside_numeric_rules():
     assert resolve("list.contains", [pl.List(pl.String), pl.String]) == (
         "unsupported",

@@ -51,6 +51,11 @@ delivery path.
 
 ## Validation and handoff
 
+Each milestone follows the
+[typing suite → full unit suite → minimized regression loop](VALIDATION.md). Enable shadow
+observation across the existing unit suite as soon as the first native path works; T6 is the
+enforcement gate, not the first full-suite run.
+
 Use the [checkout build and two engine commands](../README.md#run-it). Keep explicit expectations
 for the oracle, planning and successful execution. Report invalidity disagreements, value-dependent
 errors, unsupported cases, and harness/environment failures separately. Add a value regression where

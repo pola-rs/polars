@@ -121,6 +121,7 @@ def test_unsupported_is_not_rejection():
     assert result.dtype.is_(pl.Int128)
 
 
+@pytest.mark.resolver_only
 def test_resolver_boundaries():
     assert resolve("concat_arr", [pl.List(pl.Unknown)])[0] == "unsupported"
     assert resolve("concat_arr", [pl.List(pl.Array)])[0] == "unsupported"
@@ -178,6 +179,7 @@ def test_unmaterialized_literal_31298():
     assert_typed((spec, planned, result), pl.List(pl.UInt16))
 
 
+@pytest.mark.resolver_only
 @pytest.mark.parametrize(
     ("literal", "element"),
     [(255, pl.UInt8), (256, pl.UInt16), (-1, pl.Int16), (65536, pl.UInt32)],

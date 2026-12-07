@@ -19,12 +19,21 @@ make requirements PYTHON=python3.14
 CARGO_PRIMARY_PACKAGE=1 make build
 
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Cargo.toml --uv
-POLARS_ENGINE_AFFINITY=streaming .venv/bin/pytest -q -rx tools/dtype-prototype/check_*.py
-POLARS_ENGINE_AFFINITY=in-memory .venv/bin/pytest -q -rx tools/dtype-prototype/check_*.py
+.venv/bin/pytest -q -rx tools/dtype-prototype
 ```
 
 The private module lives in `.venv`, not in Python Polars. The crate is a non-default workspace
 member; `--workspace` checks compile it. The comparison suite is opt-in.
+
+This directory is the focused typing suite. Pytest discovers `check_*.py` here, separately from
+`py-polars/tests/unit`. Pass `-k <case>` while iterating, or `-m resolver_only` to run only contract
+checks that don't plan or execute a query. Run the whole directory before switching to the big
+suite. For an engine-specific reproduction, prefix the pytest command with
+`POLARS_ENGINE_AFFINITY=streaming` or `POLARS_ENGINE_AFFINITY=in-memory`. Reinstall the private
+module after changing its Rust rules.
+
+See the [milestone validation loop](implementation/VALIDATION.md) for when to run each suite and how
+to turn a full-suite failure into a focused regression.
 
 ## Try a rule
 

@@ -50,6 +50,7 @@ def test_nested_struct_cast_28587(strict, fields, expected):
         assert assert_typed(observed, target).to_list() == [[expected]]
 
 
+@pytest.mark.resolver_only
 def test_cast_coverage():
     assert resolve("cast", [pl.List(pl.Int8)], target=pl.List)[0] == "unsupported"
     assert (
