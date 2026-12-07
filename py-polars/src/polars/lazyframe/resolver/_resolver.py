@@ -72,12 +72,12 @@ class LazyFrameResolver(abc.ABC):
             re-resolving.
         """
 
-    def arrow_fields(self) -> tuple[list[str], list[str]]:
+    def arrow_fields(self) -> tuple[list[str], list[str], bool]:
         """
         Names of the fields by their physical Arrow type, for pyarrow filters.
 
-        Returns a tuple `(native_temporal, extension)`. This is only called when there
-        are filters to convert.
+        Returns a tuple `(native_temporal, extension, lance_semantics)`. This is
+        only called when there are filters to convert.
 
         `native_temporal` has the fields that are physically `timestamp[ms/us/ns]` or
         `date32`. The schema alone cannot tell these apart from `date64`,
@@ -88,8 +88,15 @@ class LazyFrameResolver(abc.ABC):
         may load as its storage type, but pyarrow has no kernels comparing it with a
         scalar of that type, and its null kernels can differ from Polars. Filters on
         these fields stay in Polars.
+
+        `lance_semantics` is set by the Lance resolver. Lance converts timestamp
+        literals to nanoseconds, so zoned literals beyond that range, which would
+        overflow, stay in Polars, and zoned `is_in` lists of whole microseconds are given
+        in microseconds, the only form it can use an index for. Its `IN` list never
+        matches a null, so an `is_in` with `nulls_equal` and a null in the list stays in
+        Polars.
         """
-        return [], []
+        return [], [], False
 
     def cse_eq(self, other: object) -> bool:  # noqa: ARG002
         """
