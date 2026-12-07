@@ -95,8 +95,8 @@ impl InitializedState {
     }
 
     /// Whether the file is read through the async prefetch pipeline. Uncompressed in-memory data
-    /// (memory-mapped local files, or small cloud files fetched during initialization) is read
-    /// directly.
+    /// (in-memory or memory-mapped input, or small cloud files fetched during initialization) is
+    /// read directly.
     pub(crate) fn uses_async_prefetch(&self) -> bool {
         !(matches!(self.byte_source.as_ref(), DynByteSource::Buffer(_))
             && self.compression.is_none())
@@ -146,8 +146,8 @@ pub struct ChunkPrefetchSync {
     pub(crate) prev_all_spawned: Option<WaitGroup>,
     /// Dropped once the current reader has finished spawning prefetches.
     pub(crate) current_all_spawned: Option<WaitToken>,
-    /// Bytes of files that Progressive fetches spawned to the end. A later file starts its window
-    /// there, so a slice over many files does not start small in each.
+    /// Bytes of files that a growing window read to the end, `Eager` files excepted. A later file
+    /// starts its window there.
     pub(crate) progressive_carry: Arc<AtomicUsize>,
 }
 

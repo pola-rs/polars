@@ -15,7 +15,7 @@ pub struct PrefetchedChunk {
     pub handle: tokio_handle_ext::AbortOnDropHandle<PolarsResult<Buffer<u8>>>,
     /// One of the scan's chunks in flight.
     pub chunk_permit: OwnedSemaphorePermit,
-    /// The read in its file's window: one chunk (Eager, local files) or its KiB (Progressive).
+    /// The read in its file's window: one chunk, or its KiB in a growing window.
     pub file_permit: Option<OwnedSemaphorePermit>,
 }
 

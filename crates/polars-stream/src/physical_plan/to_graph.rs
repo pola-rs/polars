@@ -1130,6 +1130,7 @@ fn to_graph_rec<'a>(
             file_schema,
             disable_morsel_split,
             maintain_order,
+            consumer_reads_all,
         } => {
             let hive_parts = hive_parts.clone();
 
@@ -1227,6 +1228,7 @@ fn to_graph_rec<'a>(
             let table_statistics = table_statistics.clone();
             let disable_morsel_split = *disable_morsel_split;
             let maintain_order = *maintain_order;
+            let consumer_reads_all = *consumer_reads_all;
 
             let verbose = config::verbose();
             let reader_name = file_reader_builder.reader_name()?;
@@ -1259,6 +1261,7 @@ fn to_graph_rec<'a>(
                             max_concurrent_scans: RelaxedCell::new_usize(0),
                             disable_morsel_split,
                             maintain_order,
+                            consumer_reads_all,
                             verbose,
                         }),
                         registry,
@@ -2172,6 +2175,7 @@ fn to_graph_rec<'a>(
             let table_statistics = None;
             let disable_morsel_split = false;
             let maintain_order = true;
+            let consumer_reads_all = false;
             let verbose = config::verbose();
             let reader_name = file_reader_builder.reader_name()?;
 
@@ -2203,6 +2207,7 @@ fn to_graph_rec<'a>(
                             max_concurrent_scans: RelaxedCell::new_usize(0),
                             disable_morsel_split,
                             maintain_order,
+                            consumer_reads_all,
                             verbose,
                         }),
                         registry,

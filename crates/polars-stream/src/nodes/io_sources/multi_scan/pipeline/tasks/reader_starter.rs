@@ -54,6 +54,8 @@ pub struct ReaderStarter {
     pub ordered_reader_slots: Option<Arc<Semaphore>>,
     pub skip_files_mask: Option<SkipFilesMask>,
     pub extra_ops: ExtraOperations,
+    /// See `MultiScanConfig::consumer_reads_all`.
+    pub consumer_reads_all: bool,
     pub constant_args: StartReaderArgsConstant,
     pub verbose: bool,
 }
@@ -80,6 +82,7 @@ impl ReaderStarter {
             ordered_reader_slots,
             skip_files_mask,
             extra_ops,
+            consumer_reads_all,
             constant_args,
             verbose,
         } = self;
@@ -379,8 +382,8 @@ impl ReaderStarter {
 
             reader.prepare_read()?;
 
-            // A bounded slice may stop early. One that reaches the known end reads the whole file,
-            // as does a negative slice (read from the end) that counts all rows for a row index.
+            // A bounded slice needs a known number of rows. A negative slice that counts all rows
+            // and a scan whose consumer reads every row need the whole file.
             let fetch_strategy = match pre_slice_this_file.as_ref().map(|x| x.slice) {
                 Some(slice @ Slice::Positive { .. })
                     if n_rows_in_file.as_ref().is_none_or(|n| {
@@ -389,15 +392,17 @@ impl ReaderStarter {
                             .is_some_and(|end| end < n.num_physical_rows())
                     }) =>
                 {
-                    FetchStrategy::Progressive
+                    FetchStrategy::ProgressiveKnown
                 },
                 Some(Slice::Negative { .. })
                     if extra_ops_this_file.row_index.is_none()
                         && callbacks.row_position_on_end_tx.is_none() =>
                 {
-                    FetchStrategy::Progressive
+                    FetchStrategy::ProgressiveKnown
                 },
-                _ => FetchStrategy::Eager,
+                Some(Slice::Negative { .. }) => FetchStrategy::Eager,
+                _ if consumer_reads_all => FetchStrategy::Eager,
+                _ => FetchStrategy::ProgressiveUnknown,
             };
 
             let start_args_this_file = StartReaderArgsPerFile {

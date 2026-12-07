@@ -73,6 +73,7 @@ pub trait FileReader: Send + Sync {
             // Passing 0-0 slice indicates to the reader that we want the full row count, but it can
             // skip actually reading the data if it is able to.
             pre_slice: Some(Slice::Positive { offset: 0, len: 0 }),
+            fetch_strategy: FetchStrategy::Eager,
             callbacks: FileReaderCallbacks {
                 n_rows_in_file_tx: Some(tx),
                 ..Default::default()
@@ -139,14 +140,16 @@ pub trait FileReader: Send + Sync {
     }
 }
 
-/// How a sequential reader (CSV, NDJSON, lines) reads ahead of its consumer.
+/// How much of a file a scan needs. Sequential readers (CSV, NDJSON, lines) read ahead by it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FetchStrategy {
-    /// Fill the read-ahead window right away.
-    #[default]
+    /// The whole file.
     Eager,
-    /// Start small and grow read-ahead with the bytes received. Local files only.
-    Progressive,
+    /// A bounded number of rows, from the start or the end of the file.
+    ProgressiveKnown,
+    /// Not known: a consumer may stop the scan early.
+    #[default]
+    ProgressiveUnknown,
 }
 
 #[derive(Debug)]
@@ -182,7 +185,7 @@ pub struct BeginReadArgs {
     /// file-level parallelism already saturates the pipeline and per-file last-morsel
     /// splitting just inflates metadata overhead.
     pub last_morsel_pipelines: usize,
-    /// The read-ahead the multi-scan asks for. Only local files read with `pread` apply it.
+    /// How much of the file the multi-scan needs.
     pub fetch_strategy: FetchStrategy,
     pub callbacks: FileReaderCallbacks,
     // TODO
@@ -207,7 +210,7 @@ impl Default for BeginReadArgs {
             disable_morsel_split: false,
             maintain_order: true,
             last_morsel_pipelines: 1,
-            fetch_strategy: FetchStrategy::Eager,
+            fetch_strategy: FetchStrategy::ProgressiveUnknown,
             callbacks: FileReaderCallbacks::default(),
         }
     }

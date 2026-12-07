@@ -443,6 +443,10 @@ impl FileByteSource {
         &self.io_metrics
     }
 
+    pub fn file(&self) -> &Arc<std::fs::File> {
+        &self.file
+    }
+
     /// Whether every page of `ranges` is in the page cache. `false` when the OS cannot tell
     /// (non-Linux, kernels before 6.5) and under direct I/O.
     pub fn is_cached(&self, ranges: &[Range<usize>]) -> bool {

@@ -1118,14 +1118,15 @@ print("OK", end="")
 @pytest.mark.parametrize(
     ("scan_kwargs", "query", "strategy"),
     [
-        ({}, lambda lf: lf.head(5), "Progressive"),
-        ({}, lambda lf: lf.with_row_index().head(5), "Progressive"),
+        ({}, lambda lf: lf.head(5), "ProgressiveKnown"),
+        ({}, lambda lf: lf.with_row_index().head(5), "ProgressiveKnown"),
         # Applied after the reader, which gets no slice.
-        ({"comment_prefix": "#"}, lambda lf: lf.head(5), "Progressive"),
+        ({"comment_prefix": "#"}, lambda lf: lf.head(5), "ProgressiveKnown"),
         # After the row count, ending before the end of the file.
-        ({}, lambda lf: lf.slice(-150, 5), "Progressive"),
+        ({}, lambda lf: lf.slice(-150, 5), "ProgressiveKnown"),
         # After the row count, reaching the end of the file.
         ({}, lambda lf: lf.tail(5), "Eager"),
+        # No bound on the rows.
         ({}, lambda lf: lf.slice(5), "Eager"),
         ({}, lambda lf: lf, "Eager"),
     ],
@@ -1233,10 +1234,10 @@ def test_scan_csv_local_read_ahead_cap(
     )
 
     queries: dict[str, tuple[Callable[[pl.LazyFrame], pl.LazyFrame], pl.DataFrame]] = {
-        # Past the cap, so the Progressive window reaches it.
-        "progressive": (lambda lf: lf.head(n), df.head(n)),
-        # Not pushed into the reader: Eager with an early stop.
-        "eager": (lambda lf: lf.filter(pl.col("a") >= 0).head(5), df.head(5)),
+        # Past the cap, so the window of a known slice reaches it.
+        "known": (lambda lf: lf.head(n), df.head(n)),
+        # Not pushed into the reader: no slice, with an early stop.
+        "unknown": (lambda lf: lf.filter(pl.col("a") >= 0).head(5), df.head(5)),
     }
     requested: dict[tuple[str, str], int] = {}
     limits: dict[str, tuple[int, int]] = {}

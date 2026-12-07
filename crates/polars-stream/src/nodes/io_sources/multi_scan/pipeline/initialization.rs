@@ -541,6 +541,7 @@ async fn finish_initialize_multi_scan_pipeline(
             ordered_reader_slots,
             skip_files_mask,
             extra_ops,
+            consumer_reads_all: config.consumer_reads_all,
             constant_args: StartReaderArgsConstant {
                 hive_parts,
                 final_output_schema,

@@ -453,7 +453,7 @@ def test_scan_ndjson_progressive_infer_schema_cut_off_compressed_file(
 @pytest.mark.write_disk
 @pytest.mark.parametrize("reader", ["ndjson", "lines"])
 @pytest.mark.parametrize(
-    ("chunk_size", "one_chunk_in_flight"), [(16, False), (1000, False), (16, True)]
+    ("chunk_size", "one_chunk_in_flight"), [(16, False), (3000, False), (16, True)]
 )
 @pytest.mark.parametrize("read_size", [1, None])
 @pytest.mark.parametrize(("eol", "trailing_eol"), [("\n", True), ("\r\n", False)])
@@ -481,7 +481,8 @@ def test_scan_ndjson_lines_chunk_boundaries(
             plmonkeypatch.setenv(var, "1")
 
     rows = [json.dumps({"a": i, "s": "x" * (i * 7 % 40)}) for i in range(60)]
-    rows[30] = json.dumps({"a": 30, "s": "y" * (2 * chunk_size + 500)})
+    # A read of a local file is a whole number of KiB.
+    rows[30] = json.dumps({"a": 30, "s": "y" * (2 * max(chunk_size, 1024) + 500)})
     lines = [*rows[:10], "", "   ", *rows[10:]]
     data = (eol.join(lines) + (eol if trailing_eol else "")).encode()
     path = tmp_path / "a.ndjson"
@@ -555,18 +556,23 @@ print("OK", end="")
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson", "lines"])
 @pytest.mark.parametrize(
     ("query", "strategy"),
     [
-        (lambda lf: lf.head(5), "Progressive"),
+        (lambda lf: lf.head(5), "ProgressiveKnown"),
         # Read from the end of the file.
-        (lambda lf: lf.tail(5), "Progressive"),
-        (lambda lf: lf.slice(-1000, 5), "Progressive"),
+        (lambda lf: lf.tail(5), "ProgressiveKnown"),
+        (lambda lf: lf.slice(-1000, 5), "ProgressiveKnown"),
         # Counts all rows.
         (lambda lf: lf.with_row_index().tail(5), "Eager"),
+        # Read to the end by its consumer.
+        (lambda lf: lf, "Eager"),
+        (lambda lf: lf.select(pl.len()), "Eager"),
     ],
 )
-def test_scan_lines_slice_bytes_requested(
+def test_scan_ndjson_lines_slice_bytes_requested(
+    reader: str,
     query: Callable[[pl.LazyFrame], pl.LazyFrame],
     strategy: str,
     plmonkeypatch: PlMonkeyPatch,
@@ -585,10 +591,15 @@ def test_scan_lines_slice_bytes_requested(
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
     plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
     plmonkeypatch.setenv("POLARS_LINES_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
     plmonkeypatch.setenv("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
-    lf = pl.scan_lines(path)
-    expected = pl.DataFrame({"line": path.read_text().splitlines()})
+
+    if reader == "ndjson":
+        lf, expected = pl.scan_ndjson(path), df
+    else:
+        lf = pl.scan_lines(path)
+        expected = pl.DataFrame({"line": path.read_text().splitlines()})
 
     capfd.readouterr()
     out = query(lf).collect()
@@ -600,12 +611,61 @@ def test_scan_lines_slice_bytes_requested(
         int(m)
         for m in re.findall(r"^multi-scan.*total_bytes_requested=(\d+)", capture, re.M)
     )
-    if strategy == "Progressive":
-        # Main reads about the whole file.
+    if strategy == "ProgressiveKnown":
+        # At most half a read-ahead window, of a file larger than two windows.
         assert 0 < requested <= read_ahead_window // 2
     else:
         # Once, besides the compression check.
         assert path.stat().st_size <= requested < path.stat().st_size + 1024
+
+
+@pytest.mark.write_disk
+def test_scan_ndjson_reads_ramp_up(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    # A full scan starts with small reads.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    # The rows parsed before the stop grow with the threads.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.delenv("POLARS_NDJSON_CHUNK_SIZE", raising=False)
+    path = tmp_path / "a.ndjson"
+    df = pl.select(a=pl.int_range(150_000), s=pl.lit("x" * 50))
+    df.write_ndjson(path)
+
+    # Rows that span reads of different sizes.
+    assert_frame_equal(pl.scan_ndjson(path).collect(), df)
+
+    # A scan with no slice that stops early has requested less than half its window.
+    chunk_size, prefetch_limit = 256 * 1024, 32
+    read_ahead_window = chunk_size * prefetch_limit
+    assert path.stat().st_size > read_ahead_window
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    plmonkeypatch.setenv("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    plmonkeypatch.setenv("POLARS_FORCE_NDJSON_READ_SIZE", "1024")
+
+    def requested(lf: pl.LazyFrame, expected: pl.DataFrame) -> int:
+        capfd.readouterr()
+        # The in-memory engine reads the scan to its end: its slice is not pushed down.
+        out = lf.collect(engine="streaming")
+        capture = capfd.readouterr().err
+        assert_frame_equal(out, expected)
+        pattern = r"^multi-scan.*total_bytes_requested=(\d+)"
+        return sum(int(m) for m in re.findall(pattern, capture, re.M))
+
+    # The filter is not pushed into the reader.
+    lf = pl.scan_ndjson(path).filter(pl.col("a") >= 0).head(5)
+    assert 0 < requested(lf, df.head(5)) <= read_ahead_window // 2
+
+    # The row count of a negative slice does not widen the read-ahead of its rows.
+    plmonkeypatch.delenv("POLARS_FORCE_NDJSON_READ_SIZE")
+    lf = pl.scan_ndjson([path, path]).slice(-2 * df.height + 10, 5)
+    counted = 2 * path.stat().st_size
+    excess = requested(lf, df.slice(10, 5)) - counted
+    assert 0 < excess <= read_ahead_window // 2
 
 
 @pytest.mark.write_disk
@@ -633,3 +693,63 @@ def test_scan_lines_slice_ramp_spans_files(
 
     lf = pl.scan_lines(paths)
     assert morsels(lf.head(10**9)) < 2 * morsels(lf)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson", "lines"])
+def test_scan_ndjson_lines_direct_io(
+    reader: str, plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Unaligned ranges from either end. A file handle stays buffered.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", "10000")
+    plmonkeypatch.setenv("POLARS_DIRECT_IO", "1")
+    path = tmp_path / "a.ndjson"
+    df = pl.select(a=pl.int_range(20_011), s=pl.lit("x" * 13))
+    df.write_ndjson(path)
+
+    scan: Callable[[Path | IO[bytes]], pl.LazyFrame]
+    if reader == "ndjson":
+        scan, expected = pl.scan_ndjson, df
+    else:
+        scan = pl.scan_lines
+        expected = pl.DataFrame({"line": path.read_text().splitlines()})
+
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda lf: lf,
+        lambda lf: lf.head(7),
+        lambda lf: lf.tail(7),
+        lambda lf: lf.slice(-5_000, 7),
+        lambda lf: lf.with_row_index().tail(7),
+    ]
+    for q in queries:
+        assert_frame_equal(q(scan(path)).collect(), q(expected.lazy()).collect())
+        with path.open("rb") as f:
+            assert_frame_equal(q(scan(f)).collect(), q(expected.lazy()).collect())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="named pipe")
+def test_scan_ndjson_named_pipe_raises(tmp_path: Path) -> None:
+    # A pipe has no size: it is not read as empty, and not opened again.
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    script = f"""\
+import threading
+import polars as pl
+
+def write():
+    with open({str(path)!r}, "w") as f:
+        f.write('{{"a": 1}}\\n')
+
+threading.Thread(target=write, daemon=True).start()
+try:
+    pl.scan_ndjson({str(path)!r}, schema={{"a": pl.Int64}}).collect()
+except OSError:
+    print("OK", end="")
+"""
+    out = subprocess.check_output(
+        [sys.executable, "-c", script],
+        env={**os.environ, "POLARS_FORCE_ASYNC": "0"},
+        timeout=10,
+    )
+    assert out == b"OK"

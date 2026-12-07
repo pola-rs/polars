@@ -471,6 +471,8 @@ pub enum PhysNodeKind {
         disable_morsel_split: bool,
         /// If false, rows within a file may be emitted in any order.
         maintain_order: bool,
+        /// Hint that nothing downstream stops the scan early, see `mark_fully_consumed_scans`.
+        consumer_reads_all: bool,
     },
 
     #[cfg(feature = "python")]
@@ -1246,6 +1248,45 @@ fn rechunk_group_by_inputs(
     });
 }
 
+/// Marks the multi-scans whose consumer reads every row: only nodes that read their whole input
+/// sit between such a scan and its sink. A shared scan sits below a multiplexer and stays
+/// unmarked.
+///
+/// Not exhaustive: the walk follows a few node kinds, so a scan that is read to its end can stay
+/// unmarked. The mark is a hint: a wrong one costs read-ahead, never results.
+fn mark_fully_consumed_scans(root: PhysNodeKey, phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>) {
+    let sinks = match phys_sm[root].kind() {
+        PhysNodeKind::SinkMultiple { sinks } => sinks.clone(),
+        _ => vec![root],
+    };
+
+    for sink in sinks {
+        let mut node = match phys_sm[sink].kind() {
+            PhysNodeKind::InMemorySink { input }
+            | PhysNodeKind::FileSink { input, .. }
+            | PhysNodeKind::PartitionedSink { input, .. } => input.node,
+            _ => continue,
+        };
+
+        loop {
+            node = match phys_sm[node].kind_mut() {
+                PhysNodeKind::MultiScan {
+                    consumer_reads_all, ..
+                } => {
+                    *consumer_reads_all = true;
+                    break;
+                },
+                PhysNodeKind::Select { input, .. }
+                | PhysNodeKind::SimpleProjection { input, .. }
+                | PhysNodeKind::WithRowIndex { input, .. }
+                | PhysNodeKind::Filter { input, .. }
+                | PhysNodeKind::Reduce { input, .. } => input.node,
+                _ => break,
+            };
+        }
+    }
+}
+
 pub fn build_physical_plan(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -1284,6 +1325,9 @@ pub fn build_physical_plan(
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);
+
+    // After the multiplexers are in: they end the walk from a sink to a shared scan.
+    mark_fully_consumed_scans(phys_root.node, phys_sm);
 
     Ok((phys_root.node, phys_to_ir))
 }

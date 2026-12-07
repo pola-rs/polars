@@ -10,6 +10,7 @@ use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 #[cfg(feature = "json")]
 use polars_io::metrics::IOMetrics;
+use polars_io::utils::byte_source::FileReadContext;
 use polars_plan::dsl::{ExtraColumnsPolicy, NDJsonReadOptions, ScanSource};
 #[cfg(feature = "json")]
 use polars_utils::pl_str::PlSmallStr;
@@ -37,6 +38,8 @@ pub struct NDJsonReaderBuilder {
     pub slice_ramp_batches: Arc<std::sync::atomic::AtomicUsize>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
+    /// Shared with every file in the scan. Only relevant for `DynByteSourceBuilder::FilePread`.
+    pub file_read_context: std::sync::OnceLock<FileReadContext>,
 }
 
 impl std::fmt::Debug for NDJsonReaderBuilder {
@@ -46,6 +49,7 @@ impl std::fmt::Debug for NDJsonReaderBuilder {
             .field("prefetch_limit", &self.prefetch_limit)
             .field("local_prefetch_limit", &self.local_prefetch_limit)
             .field("prefetch_semaphore", &self.prefetch_semaphore)
+            .field("file_read_context", &self.file_read_context)
             .finish()
     }
 }
@@ -124,8 +128,13 @@ impl FileReaderBuilder for NDJsonReaderBuilder {
         let byte_source_builder =
             if scan_source.is_cloud_url() || polars_config::config().force_async() {
                 DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
-            } else {
+            } else if scan_source.is_buffer() {
                 DynByteSourceBuilder::Mmap
+            } else {
+                let read_context = self
+                    .file_read_context
+                    .get_or_init(|| FileReadContext::from_config("NDJsonReaderBuilder"));
+                DynByteSourceBuilder::FilePread(read_context.clone())
             };
 
         let reader = NDJsonFileReader {

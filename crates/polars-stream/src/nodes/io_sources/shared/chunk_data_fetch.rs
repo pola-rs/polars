@@ -1,3 +1,14 @@
+//! Fetches the bytes of a file ahead of its reader. Terms, here and in the readers:
+//!
+//! - Chunk: the bytes of one read, at most `chunk_size`.
+//! - In flight: a chunk that is being fetched, or fetched and not yet received.
+//! - Received: the reader took the chunk from the channel. Its permits return to the fetcher.
+//! - Window: the bytes of one local file that may be in flight, `local_prefetch_limit` chunks at
+//!   most. A growing window starts small and follows the bytes received, see [`FetchMode`].
+//! - Carry: bytes of the scan's earlier files, from which the window of a later file starts.
+//! - Batch: whole lines that a reader cuts from its chunks for one worker. While its batches are
+//!   small a reader takes few chunks, so a growing window stays small.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14,9 +25,22 @@ use crate::nodes::io_sources::multi_scan::reader_interface::FetchStrategy;
 use crate::utils::tokio_handle_ext;
 
 const KIB: usize = 1024;
-/// First read and smallest window of a Progressive fetch, in KiB. Small, so `head(n)` on a slow
-/// disk reads little. The window doubles per round trip, so a larger start saves few steps.
-const PROGRESSIVE_START_KIB: u32 = 256;
+/// Smallest read and window of the growing modes, in KiB. Small, so `head(n)` reads little.
+const WINDOW_START_KIB: u32 = 256;
+/// The largest read of [`FetchMode::RampUp`] starts here.
+pub(crate) const RAMP_UP_START: usize = WINDOW_START_KIB as usize * KIB;
+/// KiB in flight per KiB received in [`FetchMode::RampUp`].
+const RAMP_UP_GROWTH: u32 = 4;
+
+/// How the fetcher reads ahead: what it does with a [`FetchStrategy`] on its source.
+enum FetchMode {
+    /// Chunk-size reads, as many in flight as the limits allow.
+    Unramped,
+    /// A window of [`RAMP_UP_GROWTH`] times the bytes received, and a largest read that doubles.
+    RampUp,
+    /// A window of the bytes received.
+    InStep,
+}
 
 pub(crate) struct ChunkDataFetcher {
     pub(crate) memory_prefetch_func: fn(&[u8]) -> (),
@@ -30,9 +54,11 @@ pub(crate) struct ChunkDataFetcher {
     pub(crate) prefetch_semaphore: Arc<Semaphore>,
     pub(crate) prefetch_current_all_spawned: Option<WaitToken>,
     pub(crate) strategy: FetchStrategy,
-    /// Limit on the chunks of a local file (`DynByteSource::File`) in flight. Eager takes a permit
-    /// before each read, and Progressive caps its window at this many chunks.
+    /// Limit on the chunks of a local file (`DynByteSource::File`) in flight.
     pub(crate) local_prefetch_limit: usize,
+    /// `Eager` and `ProgressiveUnknown` on a local file are [`FetchMode::RampUp`].
+    // @TODO: Ramp up CSV too, once its first batches are small.
+    pub(crate) ramp_local_reads: bool,
     /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
     pub(crate) progressive_carry: Arc<AtomicUsize>,
     /// Read a local file from its end: its chunks arrive last to first.
@@ -46,14 +72,26 @@ impl ChunkDataFetcher {
                 || (self.prefix.is_none()
                     && matches!(self.byte_source.as_ref(), DynByteSource::File(_)))
         );
-        let progressive = self.strategy == FetchStrategy::Progressive
-            && self.prefix.is_none()
-            && matches!(self.byte_source.as_ref(), DynByteSource::File(_));
+        // Only a local file without a fetched prefix has a window that grows.
+        let growable =
+            self.prefix.is_none() && matches!(self.byte_source.as_ref(), DynByteSource::File(_));
+        let mode = match self.strategy {
+            _ if !growable => FetchMode::Unramped,
+            FetchStrategy::ProgressiveKnown => FetchMode::InStep,
+            FetchStrategy::Eager | FetchStrategy::ProgressiveUnknown if self.ramp_local_reads => {
+                FetchMode::RampUp
+            },
+            FetchStrategy::Eager | FetchStrategy::ProgressiveUnknown => FetchMode::Unramped,
+        };
+        // A read of the whole file starts with a full window, and leaves the scan's carry alone.
+        if self.strategy == FetchStrategy::Eager {
+            self.progressive_carry = Arc::new(AtomicUsize::new(self.file_size));
+        }
 
-        if progressive {
-            self.run_progressive().await;
-        } else {
-            self.run_eager().await;
+        match mode {
+            FetchMode::Unramped => self.run_unramped().await,
+            FetchMode::RampUp => self.run_growing_window(RAMP_UP_GROWTH, true).await,
+            FetchMode::InStep => self.run_growing_window(1, false).await,
         }
 
         drop(self.prefetch_current_all_spawned.take());
@@ -61,7 +99,7 @@ impl ChunkDataFetcher {
         Ok(())
     }
 
-    async fn run_eager(&mut self) {
+    async fn run_unramped(&mut self) {
         let mut byte_offset = 0;
         let file_size = self.file_size;
 
@@ -109,17 +147,17 @@ impl ChunkDataFetcher {
         }
     }
 
-    /// Sizes reads by a [`ProgressiveWindow`]: it starts at 256 KiB and grows to the KiB the
-    /// reader has received, so read-ahead about doubles per round trip, up to the Eager window.
-    /// Each read also takes a chunk permit, as in Eager.
-    async fn run_progressive(&mut self) {
+    /// Sizes reads by a [`ByteWindow`]. With `ramp` the largest read doubles up to the chunk size.
+    async fn run_growing_window(&mut self, growth: u32, ramp: bool) {
         let file_size = self.file_size;
-        let mut window = ProgressiveWindow::new(
+        let mut window = ByteWindow::new(
             self.chunk_size,
             self.local_prefetch_limit,
             self.progressive_carry.load(Ordering::Relaxed),
+            growth,
         );
         let byte_window = Arc::new(Semaphore::new(window.granted as usize));
+        let mut max_read = if ramp { window.start } else { window.chunk };
         let mut byte_offset = 0;
 
         while byte_offset < file_size {
@@ -132,21 +170,11 @@ impl ChunkDataFetcher {
                 .await
                 .unwrap();
 
-            let add = window.grow(available_kib(&byte_window), min_read);
-            if add > 0 {
-                byte_window.add_permits(add as usize);
-            }
-
-            let extra = window.extra(min_read, available_kib(&byte_window), left);
-            if extra > 0 {
-                // One permit for the whole read. Nothing else takes permits, so these are free.
-                bytes_permit.merge(byte_window.clone().try_acquire_many_owned(extra).unwrap());
-            }
-
             if self.prefetch_send.is_closed() {
                 break;
             }
 
+            // Before the read is sized, so that it takes what the reader received meanwhile.
             let fetch_permit = self
                 .prefetch_semaphore
                 .clone()
@@ -156,6 +184,18 @@ impl ChunkDataFetcher {
 
             if self.prefetch_send.is_closed() {
                 break;
+            }
+
+            let add = window.grow(available_kib(&byte_window), min_read);
+            if add > 0 {
+                byte_window.add_permits(add as usize);
+            }
+
+            let extra = window.extra(min_read, max_read, available_kib(&byte_window), left);
+            max_read = max_read.saturating_mul(2).min(window.chunk);
+            if extra > 0 {
+                // One permit for the whole read. Nothing else takes permits, so these are free.
+                bytes_permit.merge(byte_window.clone().try_acquire_many_owned(extra).unwrap());
             }
 
             let read_kib = bytes_permit.num_permits();
@@ -238,38 +278,40 @@ impl ChunkDataFetcher {
 }
 
 fn available_kib(semaphore: &Semaphore) -> u32 {
-    // At most `ProgressiveWindow::cap`, a `u32`.
+    // At most `ByteWindow::cap`, a `u32`.
     semaphore.available_permits() as u32
 }
 
-/// Read-ahead of a Progressive fetch in KiB (tokio permits are `u32`, reads round up to a KiB).
-/// The window grows to the KiB received, from `max(start, carry)` up to `cap`, so an early stop
-/// has spawned at most received + min(cap, max(start, carry, received)).
-struct ProgressiveWindow {
+/// Read-ahead of the growing modes in KiB (tokio permits are `u32`, reads round up to a KiB).
+/// An early stop has spawned at most received + min(cap, max(start, carry, growth * received)).
+struct ByteWindow {
     /// First read and smallest window.
     start: u32,
     /// The largest read.
     chunk: u32,
-    /// The largest window: the Eager window.
+    /// The largest window: `chunk_limit` chunks.
     cap: u32,
+    /// KiB in flight per KiB received.
+    growth: u32,
     /// Permits given to the semaphore so far. Never shrinks. As KiB in a `u32`, up to 4 TiB.
     granted: u32,
     /// KiB of the reads spawned so far.
     spawned: u64,
 }
 
-impl ProgressiveWindow {
+impl ByteWindow {
     /// The window starts at `carry`, the bytes of earlier files spawned to the end, and grows to at
     /// most `chunk_limit` chunks.
-    fn new(chunk_size: usize, chunk_limit: usize, carry: usize) -> Self {
+    fn new(chunk_size: usize, chunk_limit: usize, carry: usize, growth: u32) -> Self {
         let to_kib = |bytes: usize| u32::try_from(bytes.div_ceil(KIB)).unwrap_or(u32::MAX);
         let chunk = to_kib(chunk_size).max(1);
-        let start = chunk.min(PROGRESSIVE_START_KIB);
+        let start = chunk.min(WINDOW_START_KIB);
         let cap = chunk.saturating_mul(u32::try_from(chunk_limit.max(1)).unwrap_or(u32::MAX));
         Self {
             start,
             chunk,
             cap,
+            growth,
             granted: cap.min(start.max(to_kib(carry))),
             spawned: 0,
         }
@@ -287,16 +329,20 @@ impl ProgressiveWindow {
         let total = self.spawned + u64::from(available) + u64::from(min_read);
         debug_assert!(total >= u64::from(self.granted));
         let received = total.saturating_sub(u64::from(self.granted));
-        let target = u64::from(self.start).max(received).min(u64::from(self.cap)) as u32;
+        let target = received.saturating_mul(u64::from(self.growth));
+        let target = u64::from(self.start).max(target).min(u64::from(self.cap)) as u32;
         let add = target.saturating_sub(self.granted);
         self.granted += add;
         add
     }
 
-    /// Permits to take on top of `min_read`: what is free, up to one chunk and the KiB left.
-    fn extra(&self, min_read: u32, available: u32, left: u64) -> u32 {
+    /// Permits to take on top of `min_read`: what is free, up to `max_read` and the KiB left.
+    fn extra(&self, min_read: u32, max_read: u32, available: u32, left: u64) -> u32 {
         let left_after = (left - u64::from(min_read)).try_into().unwrap_or(u32::MAX);
-        (self.chunk - min_read).min(available).min(left_after)
+        max_read
+            .saturating_sub(min_read)
+            .min(available)
+            .min(left_after)
     }
 
     fn spawned(&mut self, kib: u32) {

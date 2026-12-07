@@ -27,8 +27,10 @@ use polars_utils::slice_enum::Slice;
 use row_index_limit_pass::ApplyRowIndexOrLimit;
 
 use super::multi_scan::reader_interface::output::FileReaderOutputRecv;
-use super::multi_scan::reader_interface::{BeginReadArgs, FileReader, FileReaderCallbacks};
-use super::shared::chunk_data_fetch::ChunkDataFetcher;
+use super::multi_scan::reader_interface::{
+    BeginReadArgs, FetchStrategy, FileReader, FileReaderCallbacks,
+};
+use super::shared::chunk_data_fetch::{ChunkDataFetcher, RAMP_UP_START};
 use super::shared::file_init::{ChunkPrefetchSync, InitializedState};
 use crate::morsel::SourceToken;
 use crate::nodes::compute_node_prelude::*;
@@ -70,15 +72,32 @@ impl FileReader for NDJsonFileReader {
             return Ok(());
         }
 
-        self.init_data = Some(
-            InitializedState::initialize(
-                self.scan_source.clone(),
+        let mut init_data = InitializedState::initialize(
+            self.scan_source.clone(),
+            self.byte_source_builder.clone(),
+            self.cloud_options.clone(),
+            self.io_metrics.clone(),
+        )
+        .await?;
+
+        // A pipe, device or procfs file has no size to `pread`: memory-map the open file, which
+        // raises for those. Opening the path again would wait for a pipe's writer.
+        if init_data.file_size == 0
+            && let DynByteSource::File(file) = init_data.byte_source.as_ref()
+            && matches!(self.chunk_reader_builder, ChunkReaderBuilder::NDJson { .. })
+        {
+            let open_file = ScanSource::File(file.file().clone());
+            self.byte_source_builder = DynByteSourceBuilder::Mmap;
+            init_data = InitializedState::initialize(
+                open_file,
                 self.byte_source_builder.clone(),
                 self.cloud_options.clone(),
                 self.io_metrics.clone(),
             )
-            .await?,
-        );
+            .await?;
+        }
+
+        self.init_data = Some(init_data);
 
         Ok(())
     }
@@ -135,11 +154,13 @@ impl FileReader for NDJsonFileReader {
         };
 
         let is_empty_slice = pre_slice.as_ref().is_some_and(|x| x.is_empty());
+        // Only a row count passes an empty slice, and it reads the whole file.
+        debug_assert!(!is_empty_slice || fetch_strategy == FetchStrategy::Eager);
         let is_negative_slice = matches!(pre_slice, Some(Slice::Negative { .. }));
 
         // There are two byte sourcing strategies `ReaderSource`: (a) async parallel prefetch using a
         // streaming pipeline, or (b) an in-memory buffer, only to be used for uncompressed data
-        // that is memory-mapped (local files) or fully fetched during initialization (small cloud
+        // that is in memory or memory-mapped, or fully fetched during initialization (small cloud
         // files).
         // The `use_async_prefetch` flag controls the optional pipeline startup behavior.
         let use_async_prefetch = self.init_data.as_ref().unwrap().uses_async_prefetch();
@@ -397,10 +418,11 @@ impl FileReader for NDJsonFileReader {
                 })
                 .unwrap_or(DEFAULT_NDJSON_CHUNK_SIZE);
 
+            // A growing window has more reads than chunks: its smallest read bounds the count.
             let prefetch_limit = self
                 .chunk_prefetch_sync
                 .prefetch_limit
-                .min(file_size.div_ceil(chunk_size))
+                .min(file_size.div_ceil(chunk_size.min(RAMP_UP_START)))
                 .max(1);
 
             let (prefetch_send, prefetch_recv) = tokio::sync::mpsc::channel(prefetch_limit);
@@ -429,6 +451,7 @@ impl FileReader for NDJsonFileReader {
                         prefetch_current_all_spawned,
                         strategy: fetch_strategy,
                         local_prefetch_limit,
+                        ramp_local_reads: true,
                         progressive_carry,
                         reverse: reverse_fetch,
                     };

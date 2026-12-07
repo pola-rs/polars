@@ -58,6 +58,9 @@ pub struct MultiScanConfig {
     pub disable_morsel_split: bool,
     /// If false, files and rows within files may be emitted in any order.
     pub maintain_order: bool,
+    /// Hint that nothing downstream stops the scan early. It only sizes the read-ahead: `false`
+    /// means not known, and results must not depend on it.
+    pub consumer_reads_all: bool,
 
     pub verbose: bool,
 }
