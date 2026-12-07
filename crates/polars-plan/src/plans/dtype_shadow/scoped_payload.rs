@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use polars_core::prelude::{DataType, InitHashMaps, PlIndexSet, PlSmallStr, Schema};
 use polars_utils::format_pl_smallstr;
 
@@ -10,7 +8,7 @@ use crate::constants::{POLARS_ELEMENT, POLARS_STRUCTFIELDS};
 use crate::dsl::{EvalVariant, Expr, RenameAliasFn, Selector};
 
 struct Payload<'a> {
-    body: &'a Arc<Expr>,
+    body: &'a Expr,
     names: Vec<&'a PlSmallStr>,
 }
 
@@ -73,7 +71,7 @@ pub(super) fn expand_projection(roots: &[Expr], schema: &Schema) -> Option<Vec<O
         .collect()
 }
 
-fn selection(root: &Expr) -> Option<(&PlSmallStr, &PlSmallStr, &Arc<Expr>)> {
+fn selection(root: &Expr) -> Option<(&PlSmallStr, &PlSmallStr, &Expr)> {
     let Expr::RenameAlias {
         expr,
         function: RenameAliasFn::Prefix(prefix),
@@ -102,21 +100,23 @@ fn selection(root: &Expr) -> Option<(&PlSmallStr, &PlSmallStr, &Arc<Expr>)> {
     let [excluded] = names.as_ref() else {
         return None;
     };
-    matches!(all.as_ref(), Selector::Wildcard).then_some((prefix, excluded, evaluation))
+    matches!(all.as_ref(), Selector::Wildcard).then_some((prefix, excluded, evaluation.as_ref()))
 }
 
 fn bind_payload(payload: Payload<'_>, schema: &Schema) -> Option<Vec<Node>> {
-    // Only the payload is a selector; the original body retains its lexical scope.
+    // Preflight charged the receivers, not repeated references to other frame columns.
     payload
         .names
         .into_iter()
         .map(|name| {
-            let bound = Expr::Eval {
-                expr: Arc::new(Expr::Column(name.clone())),
-                evaluation: payload.body.clone(),
-                variant: EvalVariant::ListAgg,
-            };
-            let node = evaluation::call(&bound, Binding::Frame(schema), 0)?;
+            let node = evaluation::eval(
+                &Expr::Column(name.clone()),
+                payload.body,
+                EvalVariant::ListAgg,
+                Binding::Frame(schema),
+                0,
+                None,
+            );
             (node.single && node.dtype().is_some() && node.name.as_ref() == Some(name))
                 .then_some(node)
         })

@@ -17,19 +17,13 @@ pub(super) fn bind(
         return None;
     }
 
-    let left = unaliased(left);
-    let right = unaliased(right);
-    let (value, peer, peer_dtype, index) = match (literal(left), literal(right)) {
-        (Some(value), None) => (value, right, right_dtype, 0),
-        (None, Some(value)) => (value, left, left_dtype, 1),
-        (None, None) | (Some(_), Some(_)) => return None,
-    };
-    if !value.is_finite() || !matches!(peer, Expr::Column(_)) {
+    let (index, value) = literal_with_bound_peer(left, right)?;
+    if !value.is_finite() {
         return None;
     }
 
-    // Narrow only when the literal can adopt its column's precision unchanged.
-    match peer_dtype {
+    // Narrow only when the literal can adopt its peer's precision unchanged.
+    match [right_dtype, left_dtype][index] {
         Some(DataType::Float32) if f64::from(value as f32) == value => {
             Some((index, DataType::Float32))
         },
@@ -48,10 +42,20 @@ pub(super) fn unaliased(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn literal(expr: &Expr) -> Option<f64> {
-    if let Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(value))) = expr {
-        Some(*value)
-    } else {
-        None
+pub(super) fn literal_with_bound_peer(left: &Expr, right: &Expr) -> Option<(usize, f64)> {
+    use DynLiteralValue::Float;
+    use Expr::Literal;
+    use LiteralValue::Dyn;
+
+    let (index, value, peer) = match (unaliased(left), unaliased(right)) {
+        (Literal(Dyn(Float(v))), peer) => (0, *v, peer),
+        (peer, Literal(Dyn(Float(v)))) => (1, *v, peer),
+        _ => return None,
+    };
+    match peer {
+        Expr::Column(_) | Expr::Element => Some((index, value)),
+        #[cfg(feature = "dtype-struct")]
+        Expr::Field(names) if names.len() == 1 => Some((index, value)),
+        _ => None,
     }
 }

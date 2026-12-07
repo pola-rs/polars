@@ -131,6 +131,10 @@ attributing partial results. The unchanged `test_list_eval_selector_23667` now h
 `List(Int64)` agreement instead of an opaque record. That eager test executes in-memory in both
 affinity runs; the lazy fixtures exercise both engines separately.
 
+[D38](milestones/D38.md) types nested List and Array eval receivers, inner element bindings, and
+per-row frame captures. The same 274 unchanged List/Array eval tests yielded **293** three-way eval
+comparisons per affinity versus **206** in D34, with 177 eval records still unsupported.
+
 **Latest completed full suite (D34, before D36):** 400,413/401,555 three-way agreements and
 123,532/122,361 unsupported observations on streaming/in-memory affinities. Both still have 65
 unexpected findings: 49 strict Struct casts and 16 calls with a planned dtype but rejected operands.

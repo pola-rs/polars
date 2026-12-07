@@ -159,14 +159,12 @@ def test_variable_length_body_needs_shape_only_for_agg_or_fixed_array(
         )
         for r in roots:
             assert r["source_path"] == f"Expr.Eval.{variant}"
-            if variant == "List" or r["parameters"].get("as_list"):
+            if variant != "Array" or r["parameters"]["as_list"]:
                 assert r["oracle"] == r["planned"] == "List(Int16)"
                 assert r["plan_matches"] is True
                 if lane == "records":
                     assert r["actual_matches"] is True
                 continue
-            assert r["inputs"][1] == {
-                "unavailable": "scoped body shape is not independently known"
-            }
-            assert r["diagnostic_kind"] == "Unsupported"
+            assert r["inputs"][1]["operation"] == "drop_nulls"
+            assert r["diagnostic_kind"] == "Invalid"
             assert r["oracle"] is r["plan_matches"] is r["actual_matches"] is None

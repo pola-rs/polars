@@ -85,7 +85,9 @@ def test_prefixed_list_agg_binds_each_materialized_group_payload(shadow_report):
                 assert r["actual_matches"] is True
 
 
-@pytest.mark.parametrize("kind", ["dynamic_selector", "variable_body"])
+@pytest.mark.parametrize(
+    "kind", ["dynamic_selector", "variable_body", "unbudgeted_capture"]
+)
 def test_scoped_payload_does_not_expand_unproved_selectors_or_bodies(
     shadow_report, kind
 ):
@@ -94,9 +96,13 @@ def test_scoped_payload_does_not_expand_unproved_selectors_or_bodies(
         payloads = ~cs.starts_with("key")
         body = pl.element().first()
         dtype, values = pl.Int64, (1, 2)
+    elif kind == "unbudgeted_capture":
+        payloads = ~cs.by_name("key")
+        body = pl.col("key")
+        dtype, values = pl.Int64, (1, 1)
     else:
         payloads = ~cs.by_name("key")
-        body = pl.element().mode()
+        body = pl.element().slice(0, 1)
         dtype, values = pl.List(pl.Int64), ([1], [2])
     q = frame.select(payloads.list.agg(body).name.prefix("p_"))
     assert q.collect_schema() == {"p_x": dtype, "p_y": dtype}

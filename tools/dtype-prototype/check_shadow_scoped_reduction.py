@@ -113,9 +113,5 @@ def test_variable_number_of_modes_is_not_a_scalar_reduction(shadow_report):
     assert [sorted(values) for values in q.collect()["x"].to_list()] == [[1, 2], [3]]
     for key in ("schema_records", "records"):
         (record,) = shadow_report()[key]
-        assert record["source_path"] == "Expr.Eval.ListAgg"
-        assert record["inputs"][1] == {
-            "unavailable": "scoped body shape is not independently known"
-        }
-        assert record["diagnostic_kind"] == "Unsupported"
-        assert record["oracle"] is None
+        _assert_eval(record, "ListAgg", "List(Int64)")
+        assert record["inputs"][1]["operation"] == "mode"

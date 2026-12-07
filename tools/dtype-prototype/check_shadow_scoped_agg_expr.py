@@ -178,7 +178,7 @@ def test_cumulative_eval_keeps_one_aggregate_result_per_prefix(shadow_report):
         _assert_body(prefix, "implode", {"maintain_order": True})
 
 
-def test_scoped_aggregate_does_not_bind_an_unproved_child(shadow_report):
+def test_scoped_sum_of_a_variable_sequence_is_scalar(shadow_report):
     q = pl.LazyFrame({"x": [[1, 1, 2], [3, 4]]}).select(
         pl.col("x").list.agg(pl.element().mode().sum())
     )
@@ -186,9 +186,8 @@ def test_scoped_aggregate_does_not_bind_an_unproved_child(shadow_report):
     assert q.collect()["x"].to_list() == [1, 7]
     for key in ("schema_records", "records"):
         (r,) = shadow_report()[key]
-        assert r["source_path"] == "Expr.Eval.ListAgg"
-        assert r["diagnostic_kind"] == "Unsupported"
-        assert r["oracle"] is None
-        assert r["inputs"][1] == {
-            "unavailable": "scoped body shape is not independently known"
-        }
+        _assert_eval(r, "ListAgg", "Int64")
+        body = r["inputs"][1]
+        assert (
+            body["operation"] == "agg.sum" and body["inputs"][0]["operation"] == "mode"
+        )

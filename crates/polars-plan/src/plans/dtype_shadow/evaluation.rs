@@ -6,10 +6,9 @@ use polars_dtype_spec::{
 };
 use serde_json::{Value, json};
 
-use super::{Node, child, describe};
-#[cfg(any(feature = "dtype-struct", feature = "moment"))]
-use crate::dsl::FunctionExpr;
-use crate::dsl::{EvalVariant, Expr};
+use super::{Node, child, comparable, describe};
+use crate::constants::{POLARS_ELEMENT, POLARS_STRUCTFIELDS};
+use crate::dsl::{EvalVariant, Expr, FunctionExpr};
 #[cfg(feature = "dtype-struct")]
 use crate::dsl::{StructEvalVariant, StructFunction};
 use crate::plans::LiteralValue;
@@ -17,14 +16,17 @@ use crate::plans::LiteralValue;
 #[derive(Clone, Copy)]
 pub(super) enum Binding<'a> {
     Frame(&'a Schema),
-    Element(&'a DataType),
+    Element {
+        dtype: &'a DataType,
+        row_columns: Option<&'a Schema>,
+    },
     #[cfg(feature = "dtype-struct")]
     Fields(&'a [Field]),
 }
 
 pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
     match (expr, scope) {
-        (Expr::Element, Binding::Element(dtype)) => Some(Node {
+        (Expr::Element, Binding::Element { dtype, .. }) => Some(Node {
             name: Some(PlSmallStr::EMPTY),
             single: true,
             operand: Some(Operand::Typed(dtype.clone())),
@@ -56,7 +58,24 @@ pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
         },
         #[cfg(feature = "dtype-struct")]
         (Expr::Field(_), _) => Some(Node::gap("field outside the supported struct scope")),
-        (Expr::Column(_), Binding::Element(_)) => {
+        (
+            Expr::Column(name),
+            Binding::Element {
+                row_columns: Some(schema),
+                ..
+            },
+        ) if !matches!(name.as_str(), POLARS_ELEMENT | POLARS_STRUCTFIELDS) => {
+            let Some(dt) = schema.get(name).filter(|dt| comparable(dt)) else {
+                return Some(Node::gap("row column has no independent dtype"));
+            };
+            Some(Node {
+                name: Some(name.clone()),
+                single: true,
+                operand: Some(Operand::Typed(dt.clone())),
+                description: json!({"binding": "row_column", "column": name.as_str(), "dtype": describe(dt)}),
+            })
+        },
+        (Expr::Column(_), Binding::Element { .. }) => {
             Some(Node::gap("column capture in element scope"))
         },
         #[cfg(feature = "dtype-struct")]
@@ -71,7 +90,17 @@ pub(super) fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node
             expr,
             evaluation,
             variant,
-        } => Some(eval(expr, evaluation, *variant, scope, depth)),
+        } => {
+            // Element is lexically rebound; named captures still refer to the same frame row.
+            let row_columns = match scope {
+                Binding::Frame(schema) if !matches!(variant, EvalVariant::Cumulative { .. }) => {
+                    Some(schema)
+                },
+                Binding::Element { row_columns, .. } => row_columns,
+                _ => None,
+            };
+            Some(eval(expr, evaluation, *variant, scope, depth, row_columns))
+        },
         #[cfg(feature = "dtype-struct")]
         Expr::StructEval {
             expr,
@@ -86,11 +115,16 @@ pub(super) fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node
 enum Shape {
     Scalar,
     Rows,
+    Variable,
 }
 
 impl Shape {
     fn broadcast(self, rhs: Shape) -> Shape {
-        if self == Self::Scalar { rhs } else { self }
+        match (self, rhs) {
+            (Self::Scalar, shape) | (shape, Self::Scalar) => shape,
+            (Self::Variable, _) | (_, Self::Variable) => Self::Variable,
+            (Self::Rows, Self::Rows) => Self::Rows,
+        }
     }
 }
 
@@ -104,15 +138,36 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         return shape(receiver);
     }
     match expr {
-        Expr::Element if matches!(scope, Binding::Element(_)) => Ok(Shape::Rows),
+        Expr::Element if matches!(scope, Binding::Element { .. }) => Ok(Shape::Rows),
         #[cfg(feature = "dtype-struct")]
         Expr::Field(names) if names.len() == 1 && matches!(scope, Binding::Fields(_)) => {
             Ok(Shape::Rows)
         },
         #[cfg(feature = "dtype-struct")]
         Expr::Field(_) => Err("field binding requires a single name in struct scope"),
+        Expr::Column(_)
+            if matches!(
+                scope,
+                Binding::Element {
+                    row_columns: Some(_),
+                    ..
+                }
+            ) =>
+        {
+            Ok(Shape::Scalar)
+        },
         Expr::Column(_) => Err("outer column capture in a scoped body"),
         Expr::Literal(LiteralValue::Scalar(_) | LiteralValue::Dyn(_)) => Ok(Shape::Scalar),
+        Expr::Filter { .. } => Ok(Shape::Variable),
+        Expr::Function {
+            function: FunctionExpr::DropNulls | FunctionExpr::Unique(_),
+            input,
+        } if input.len() == 1 => Ok(Shape::Variable),
+        #[cfg(feature = "mode")]
+        Expr::Function {
+            function: FunctionExpr::Mode { .. },
+            input,
+        } if input.len() == 1 => Ok(Shape::Variable),
         Expr::Alias(expr, _) | Expr::Cast { expr, .. } => shape(expr),
         Expr::BinaryExpr { left, right, .. } => Ok(shape(left)?.broadcast(shape(right)?)),
         Expr::Ternary {
@@ -145,6 +200,16 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
             [receiver] => shape(receiver),
             _ => Err("scoped field projection has no single receiver"),
         },
+        // A container produces one result per receiver, even when its inner sequence shrinks.
+        Expr::Eval {
+            expr,
+            variant:
+                EvalVariant::List
+                | EvalVariant::ListAgg
+                | EvalVariant::Array { .. }
+                | EvalVariant::ArrayAgg,
+            ..
+        } => shape(expr),
         Expr::Eval { .. } => Err("nested evaluation scope"),
         #[cfg(feature = "dtype-struct")]
         Expr::StructEval { .. } => Err("nested evaluation scope"),
@@ -202,12 +267,13 @@ fn finish(
     }
 }
 
-fn eval(
+pub(super) fn eval(
     expr: &Expr,
     evaluation: &Expr,
     variant: EvalVariant,
     scope: Binding<'_>,
     depth: usize,
+    row_columns: Option<&Schema>,
 ) -> Node {
     use EvalVariant::*;
     let parameters = match variant {
@@ -215,7 +281,7 @@ fn eval(
         Array { as_list } => json!({"as_list": as_list}),
         Cumulative { min_samples } => json!({"min_samples": min_samples}),
     };
-    if !matches!(scope, Binding::Frame(_)) {
+    if matches!(variant, Cumulative { .. }) && !matches!(scope, Binding::Frame(_)) {
         return finish(
             variant.to_name(),
             parameters,
@@ -247,7 +313,10 @@ fn eval(
                 );
             },
         };
-        let scope = Binding::Element(element);
+        let scope = Binding::Element {
+            dtype: element,
+            row_columns,
+        };
         if matches!(variant, List | Array { as_list: true }) {
             let mut body = child(evaluation, scope, depth + 1);
             // A variable-length list needs one output dtype, not a row-count proof.
@@ -265,15 +334,15 @@ fn eval(
         let shape = shape.ok_or_else(|| unsupported("scoped body shape is unresolved"))?;
         match (variant, payload, shape) {
             (ListAgg | ArrayAgg | Cumulative { .. }, _, Shape::Scalar) => Ok(body_dtype),
-            (Cumulative { .. }, _, Shape::Rows) => {
+            (Cumulative { .. }, _, Shape::Rows | Shape::Variable) => {
                 Err(invalid("cumulative evaluation requires a scalar body").operand(1))
             },
-            (ListAgg | ArrayAgg, _, Shape::Rows) => Ok(body_dtype.implode()),
+            (ListAgg | ArrayAgg, _, Shape::Rows | Shape::Variable) => Ok(body_dtype.implode()),
             #[cfg(feature = "dtype-array")]
             (Array { as_list: false }, DataType::Array(_, width), Shape::Rows) => {
                 Ok(DataType::Array(Box::new(body_dtype), *width))
             },
-            (Array { as_list: false }, _, Shape::Scalar) => Err(invalid(
+            (Array { as_list: false }, _, Shape::Scalar | Shape::Variable) => Err(invalid(
                 "fixed-width array evaluation requires a length-preserving body",
             )
             .operand(1)),
@@ -292,6 +361,11 @@ fn eval(
 
 fn scoped_body(expr: &Expr, scope: Binding<'_>, depth: usize) -> (Node, Option<Shape>) {
     match body_shape(expr, scope, depth) {
+        #[cfg(feature = "dtype-struct")]
+        Ok(Shape::Variable) if matches!(scope, Binding::Fields(_)) => (
+            Node::gap("variable-length field cannot be aligned to its struct"),
+            None,
+        ),
         Ok(shape) => (child(expr, scope, depth), Some(shape)),
         Err(reason) => (Node::gap(reason), None),
     }

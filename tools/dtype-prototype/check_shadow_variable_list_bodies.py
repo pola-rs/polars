@@ -69,7 +69,7 @@ def test_array_eval_as_list_preserves_body_dtype_without_preserving_width(
         assert unique["operation"] == "unique" and unique["oracle"] == "Int8"
 
 
-def test_variable_list_packaging_does_not_infer_an_agg_shape(shadow_report):
+def test_variable_list_packaging_for_a_sequence_of_modes(shadow_report):
     body = pl.element().mode()
     xs = pl.col("x").list
     q = pl.LazyFrame({"x": [[2, 2, 4], [3, 5]]}).select(
@@ -86,9 +86,7 @@ def test_variable_list_packaging_does_not_infer_an_agg_shape(shadow_report):
     for key in ("schema_records", "records"):
         evaluated, aggregated = shadow_report()[key]
         _assert_list_body(evaluated, "List", "mode", "Int64")
-        assert aggregated["source_path"] == "Expr.Eval.ListAgg"
-        assert aggregated["diagnostic_kind"] == "Unsupported"
-        assert aggregated["oracle"] is None
+        _assert_list_body(aggregated, "ListAgg", "mode", "Int64")
 
 
 def test_fixed_array_does_not_admit_variable_filter_body(shadow_report):
@@ -101,6 +99,7 @@ def test_fixed_array_does_not_admit_variable_filter_body(shadow_report):
     (r,) = shadow_report()["schema_records"]
     assert r["source_path"] == "Expr.Eval.Array"
     assert r["parameters"] == {"as_list": False}
+    assert r["diagnostic_kind"] == "Invalid"
     assert r["oracle"] is None and r["planned"] is None
 
 
