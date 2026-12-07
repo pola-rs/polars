@@ -3251,6 +3251,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-delta"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "polars-descriptions"
 version = "0.55.1"
 dependencies = [
