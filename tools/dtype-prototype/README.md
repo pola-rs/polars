@@ -16,7 +16,7 @@ From the repository root with this checkout's own environment:
 ```sh
 # For a fresh checkout only:
 make requirements PYTHON=python3.14
-CARGO_PRIMARY_PACKAGE=1 make build
+CARGO_PRIMARY_PACKAGE=1 make build ARGS='--features polars-python/dtype-trace'
 
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Cargo.toml --uv
 .venv/bin/pytest -q -rx tools/dtype-prototype
@@ -24,6 +24,10 @@ VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Carg
 
 The private module lives in `.venv`, not in Python Polars. The crate is a non-default workspace
 member; `--workspace` checks compile it. The comparison suite is opt-in.
+
+The lowering tests require the `dtype-trace` feature above. They run their queries in isolated
+processes with `POLARS_DTYPE_TRACE=1` and `0`. Set it to `1` before starting a process to see the
+select trace on stderr yourself. Ordinary `make build` omits the instrumentation.
 
 This directory is the focused typing suite. Pytest discovers `check_*.py` here, separately from
 `py-polars/tests/unit`. Pass `-k <case>` while iterating, or `-m resolver_only` to run only contract

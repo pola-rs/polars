@@ -15,7 +15,8 @@
     "py-polars/.mypy_cache/",
     "py-polars/.pytest_cache/",
     "py-polars/.ruff_cache/",
-    "py-polars/tests/unit/io/files/"
+    "py-polars/tests/unit/io/files/",
+    "tools/dtype-prototype/polars-type-system-design.md"
   ],
   "plugins": [
     "https://plugins.dprint.dev/json-0.19.3.wasm",

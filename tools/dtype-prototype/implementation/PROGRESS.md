@@ -1,12 +1,12 @@
 # Type system implementation tracker
 
-**Current:** planning handoff; no T milestone has started. **Next:** T1. The
+**Current:** T1 capture implemented; full unit-suite validation outstanding. The
 [prototype tracker](../PROGRESS.md) and its M0–M6 results are historical; they do not count as
 completion of the [implementation plan](PLAN.md).
 
 | ID / milestone file                            | State    | Exit evidence to record                                     |
 | ---------------------------------------------- | -------- | ----------------------------------------------------------- |
-| [T1 — Original calls](milestones/T1.md)        | Ready    | Pre/post-rewrite observations and observer-off control      |
+| [T1 — Original calls](milestones/T1.md)        | Active   | Pre/post-rewrite observations and observer-off control      |
 | [T2 — Rust contract](milestones/T2.md)         | Pending  | Native and Python agreement; explicit diagnostic boundaries |
 | [T3 — Signatures](milestones/T3.md)            | Pending  | Independent signature fixtures and overlap check            |
 | [T4 — Literals](milestones/T4.md)              | Pending  | Typed/untyped and folded/unfolded comparison                |

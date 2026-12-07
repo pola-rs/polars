@@ -1,5 +1,7 @@
 mod convert_utils;
 mod dsl_to_ir;
+#[cfg(feature = "dtype-trace")]
+mod dtype_trace;
 mod ir_to_dsl;
 mod stack_opt;
 

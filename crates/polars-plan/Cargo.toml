@@ -68,6 +68,7 @@ version_check = { workspace = true }
 [features]
 # debugging utility
 debugging = []
+dtype-trace = []
 python = ["dep:pyo3", "polars-utils/python", "polars-ffi", "polars-core/object", "serde"]
 serde = [
   "dep:serde",

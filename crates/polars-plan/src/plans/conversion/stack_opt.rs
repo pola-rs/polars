@@ -135,6 +135,10 @@ impl ConversionOptimizer {
             get_input_schema(ir_arena, current_ir_node)
         };
         let plan = ir_arena.get(current_ir_node);
+        #[cfg(feature = "dtype-trace")]
+        let trace = (!use_current_node_schema)
+            .then(|| super::dtype_trace::capture(plan, expr_arena, &schema))
+            .flatten();
         let is_filter = matches!(plan, IR::Filter { .. });
         let mut ctx = OptimizeExprContext {
             has_inputs: !get_input(ir_arena, current_ir_node).is_empty(),
@@ -266,6 +270,10 @@ impl ConversionOptimizer {
             })?;
         }
 
+        #[cfg(feature = "dtype-trace")]
+        if let Some(trace) = trace {
+            trace.finish(expr_arena, &schema);
+        }
         Ok(())
     }
 }
