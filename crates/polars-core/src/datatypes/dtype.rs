@@ -597,14 +597,8 @@ impl DataType {
                 }
                 false
             },
-            // A non-nested value is cast into the single field of the struct.
             #[cfg(feature = "dtype-struct")]
-            (from, D::Struct(fields)) if !from.is_nested() => match fields.as_slice() {
-                [field] => return from.can_cast_to(&field.dtype),
-                _ => false,
-            },
-            #[cfg(feature = "dtype-struct")]
-            (from, D::Struct(_)) if from.is_list() || from.is_array() => false,
+            (_, D::Struct(_)) => false,
 
             (D::Boolean, dt) | (dt, D::Boolean) => match dt {
                 dt if dt.is_primitive_numeric() => true,
@@ -647,11 +641,18 @@ impl DataType {
 
     /// Error if casting to `to` fails for every non-null value, see [`DataType::can_cast_to`].
     pub fn ensure_can_cast_to(&self, to: &DataType) -> PolarsResult<()> {
-        polars_ensure!(
-            self.can_cast_to(to) != Some(false),
-            InvalidOperation: "casting from {self:?} to {to:?} not supported"
-        );
-        Ok(())
+        if self.can_cast_to(to) != Some(false) {
+            return Ok(());
+        }
+        #[cfg(feature = "dtype-struct")]
+        if to.is_struct() && !self.is_struct() {
+            polars_bail!(
+                InvalidOperation: "casting from {self:?} to {to:?} not supported\n\
+                Hint: build the struct with `pl.struct`, e.g. \
+                `pl.struct(pl.col(\"a\").cast(T).alias(\"f\"))`."
+            );
+        }
+        polars_bail!(InvalidOperation: "casting from {self:?} to {to:?} not supported")
     }
 
     pub fn implode(self) -> DataType {

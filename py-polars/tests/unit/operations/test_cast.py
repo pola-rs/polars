@@ -1075,7 +1075,7 @@ def test_lit_cast_arithmetic_matrix_schema(
 
 
 def test_strict_cast_nested() -> None:
-    df = pl.DataFrame({"a": ["42", "10a"]})
+    df = pl.DataFrame({"a": [{"x": "42"}, {"x": "10a"}]})
     struct = pl.Struct({"x": pl.Int32})
     with pytest.raises(InvalidOperationError):
         df.cast(struct, strict=True)
@@ -1251,6 +1251,8 @@ def test_int_cast_multi_chunk_and_slice() -> None:
         (pl.Int64, pl.List(pl.Int64)),
         (pl.Date, pl.Array(pl.Date, 2)),
         (pl.Int64, pl.Struct({"a": pl.Int64, "b": pl.Int64})),
+        (pl.Int64, pl.Struct({"a": pl.Int64})),
+        (pl.Date, pl.Struct({"a": pl.Date})),
         (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
         (pl.Struct({"a": pl.List(pl.Int64)}), pl.Int64),
@@ -1302,9 +1304,6 @@ def test_cast_impossible_struct_field_without_values() -> None:
         (pl.Binary, pl.List(pl.UInt8)),
         (pl.List(pl.UInt8), pl.Binary),
         (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
-        (pl.Int64, pl.Struct({"a": pl.Int64})),
-        (pl.Int64, pl.Struct({"a": pl.Struct({"b": pl.Int64})})),
-        (pl.Date, pl.Struct({"a": pl.Date})),
         (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
         (
             pl.Struct({"a": pl.Int64, "b": pl.List(pl.Int64)}),
@@ -1336,16 +1335,6 @@ def test_cast_extension_any_raises_at_planning() -> None:
         q.collect_schema()
 
 
-@pytest.mark.parametrize("strict", [True, False])
-def test_cast_to_single_field_struct_uses_logical_cast(strict: bool) -> None:
-    s = pl.Series([1])
-    dtype = pl.Struct({"a": pl.Struct({"b": pl.Int64})})
-    assert s.cast(dtype, strict=strict).to_list() == [{"a": {"b": 1}}]
-
-    with pytest.raises(InvalidOperationError, match="Categorical"):
-        pl.Series([True]).cast(pl.Struct({"a": pl.Enum(["a", "b"])}), strict=strict)
-
-
 @pytest.mark.parametrize(
     "dtype", [pl.Date, pl.Datetime("us"), pl.Duration("us"), pl.Time]
 )
@@ -1366,23 +1355,12 @@ def test_cast_to_null_raises() -> None:
         pl.Series([1, None]).cast(pl.Null, strict=False)
 
 
-@pytest.mark.parametrize(
-    "s",
-    [
-        pl.Series([date(2020, 1, 1)]),
-        pl.Series([datetime(2020, 1, 1)]),
-        pl.Series([timedelta(days=1)]),
-        pl.Series([time(1)]),
-        pl.Series([Decimal("1.5")]),
-        pl.Series(["a"], dtype=pl.Categorical),
-        pl.Series(["a"], dtype=pl.Enum(["a"])),
-    ],
-)
-def test_cast_logical_to_single_field_struct(s: pl.Series) -> None:
-    dtype = pl.Struct({"f": s.dtype})
-    assert s.cast(dtype).to_list() == [{"f": s[0]}]
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_to_struct_raises(strict: bool) -> None:
+    dtype = pl.Struct({"f": pl.Int64})
+    with pytest.raises(InvalidOperationError, match=r"Hint: build the struct"):
+        pl.Series([1]).cast(dtype, strict=strict)
 
-    q = pl.LazyFrame({"a": s}).select(pl.col("a").cast(dtype))
-    out = q.collect()
-    assert out.schema == q.collect_schema() == {"a": dtype}
-    assert out["a"].to_list() == [{"f": s[0]}]
+    q = pl.LazyFrame({"a": [1]}).select(pl.col("a").cast(dtype, strict=strict))
+    with pytest.raises(InvalidOperationError, match=r"Hint: build the struct"):
+        q.collect_schema()
