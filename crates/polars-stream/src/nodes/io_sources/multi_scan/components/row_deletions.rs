@@ -171,7 +171,7 @@ impl DeletionFilesProvider {
                 })
             }),
             #[cfg(feature = "python")]
-            Some(DeletionFilesList::Delta(provider)) => {
+            Some(DeletionFilesList::DeltaPythonCallback(provider)) => {
                 let ScanSources::Paths(selected_paths) = selected_sources else {
                     polars_bail!(ComputeError: "delta deletion vectors require path-based scan sources");
                 };

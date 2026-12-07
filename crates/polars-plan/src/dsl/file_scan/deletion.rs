@@ -21,9 +21,9 @@ pub use super::python_delta_dv_provider::{
 pub enum DeletionFilesList {
     /// Iceberg deletes
     Iceberg(Arc<IcebergDeletionFiles>),
-    /// Delta deletion vector
+    /// Delta deletion vector, read through a Python callback
     #[cfg(feature = "python")]
-    Delta(DeltaDeletionVectorProvider),
+    DeltaPythonCallback(DeltaDeletionVectorProvider),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -206,7 +206,7 @@ impl DeletionFilesList {
         match this {
             Some(Iceberg(deletes)) => (!deletes.by_source.is_empty()).then_some(Iceberg(deletes)),
             #[cfg(feature = "python")]
-            Some(Delta(provider)) => Some(Delta(provider)),
+            Some(DeltaPythonCallback(provider)) => Some(DeltaPythonCallback(provider)),
             None => None,
         }
     }
@@ -218,7 +218,7 @@ impl DeletionFilesList {
         match self {
             Iceberg(deletes) => Some(deletes.by_source.len()),
             #[cfg(feature = "python")]
-            Delta(_) => None,
+            DeltaPythonCallback(_) => None,
         }
     }
 }
@@ -236,7 +236,7 @@ impl std::hash::Hash for DeletionFilesList {
                 deletes.equality_groups.len().hash(state);
             },
             #[cfg(feature = "python")]
-            Delta(provider) => provider.hash(state),
+            DeltaPythonCallback(provider) => provider.hash(state),
         }
     }
 }
@@ -264,7 +264,7 @@ impl std::fmt::Display for DeletionFilesList {
                 }
             },
             #[cfg(feature = "python")]
-            Delta(_) => {
+            DeltaPythonCallback(_) => {
                 write!(f, "delta-deletion-vector-python-callback")?;
             },
         }

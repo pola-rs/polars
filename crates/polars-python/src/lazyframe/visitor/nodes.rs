@@ -236,7 +236,7 @@ impl PyFileOptions {
                     .into_any()
                     .unbind()
             },
-            Some(DeletionFilesList::Delta(provider)) => {
+            Some(DeletionFilesList::DeltaPythonCallback(provider)) => {
                 ("delta-deletion-vector", provider.callback().0.clone_ref(py))
                     .into_pyobject(py)?
                     .into_any()
