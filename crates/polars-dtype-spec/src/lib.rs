@@ -1,24 +1,30 @@
+mod diagnostic;
 mod structural;
+mod validity;
 
-use std::collections::HashSet;
-
-use polars_compute::decimal::{DEC128_MAX_PREC, dec128_verify_prec_scale};
+pub use diagnostic::{Diagnostic, DiagnosticKind};
+use diagnostic::{invalid, malformed, unsupported};
+use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::DataType;
 
+#[derive(Debug)]
 pub enum Operand {
     Typed(DataType),
     IntLiteral(i128),
 }
 
 impl Operand {
-    fn dtype(&self) -> Result<&DataType, NotTyped> {
+    fn dtype(&self, index: usize) -> Result<&DataType, Diagnostic> {
         match self {
             Self::Typed(dt) => Ok(dt),
-            Self::IntLiteral(_) => Err(NotTyped::Unsupported("no literal rule for this operation")),
+            Self::IntLiteral(_) => {
+                Err(unsupported("no literal rule for this operation").operand(index))
+            },
         }
     }
 }
 
+#[derive(Debug)]
 pub enum Operation {
     ConcatArray,
     ArrayDot,
@@ -31,123 +37,98 @@ pub enum Operation {
     Cast { target: DataType, strict: bool },
 }
 
-pub enum NotTyped {
-    Invalid(&'static str),
-    Unsupported(&'static str),
-}
-
-type Resolution = Result<DataType, NotTyped>;
-
-// Keep equality and construction within dtype families whose metadata we understand.
-fn covered(dtype: &DataType) -> bool {
-    use DataType::*;
-    match dtype {
-        Array(inner, _) | List(inner) => covered(inner),
-        Struct(fields) => {
-            let mut names = HashSet::with_capacity(fields.len());
-            fields
-                .iter()
-                .all(|f| names.insert(f.name()) && covered(f.dtype()))
-        },
-        Decimal(p, s) => dec128_verify_prec_scale(*p, *s).is_ok(),
-        Boolean
-        | String
-        | Null
-        | Int8
-        | Int16
-        | Int32
-        | Int64
-        | UInt8
-        | UInt16
-        | UInt32
-        | UInt64
-        | Float16
-        | Float32
-        | Float64
-        | Date
-        | Datetime(_, None)
-        | Duration(_) => true,
-        _ => false,
-    }
-}
-
-pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
-    use DataType::*;
-    use NotTyped::*;
-    for arg in inputs {
-        if let Operand::Typed(dt) = arg {
-            if !dt.is_known() {
-                return Err(Unsupported("unresolved input"));
-            }
-            if !covered(dt) {
-                return Err(Unsupported("dtype family outside the prototype"));
-            }
+impl Operation {
+    pub fn check_arity(&self, n: usize) -> Result<(), Diagnostic> {
+        let valid = match self {
+            Self::ConcatArray | Self::ConcatList => n > 0,
+            Self::ListToArray { .. } | Self::Field(_) | Self::Cast { .. } => n == 1,
+            Self::ArrayDot | Self::Covariance | Self::TrueDivide | Self::ListContains => n == 2,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(malformed("wrong number of operands"))
         }
     }
+}
+
+type Resolution = Result<DataType, Diagnostic>;
+
+/// Resolve one original operation without consulting the planner or executing its operands.
+pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
+    op.check_arity(inputs.len())?;
+    for (index, arg) in inputs.iter().enumerate() {
+        if let Operand::Typed(dt) = arg {
+            validity::validate(dt).map_err(|e| e.operand(index))?;
+        }
+    }
+    if let Operation::Cast { target, .. } = &op {
+        validity::validate(target).map_err(|e| e.at("target"))?;
+    }
+    validity::checked_output(infer(op, inputs)?)
+}
+
+fn infer(op: Operation, inputs: &[Operand]) -> Resolution {
+    use DataType::*;
     match (op, inputs) {
-        (Operation::ConcatArray, []) => Err(Invalid("concat_arr requires at least one operand")),
         (Operation::ConcatArray, [first, rest @ ..]) => {
-            let (element, mut width) = concat_item(first.dtype()?);
-            for input in rest {
-                let (next, n) = concat_item(input.dtype()?);
+            let (element, mut width) = concat_item(first.dtype(0)?);
+            for (i, input) in rest.iter().enumerate() {
+                let (next, n) = concat_item(input.dtype(i + 1)?);
                 if element != next {
-                    return Err(Invalid("concat_arr element dtypes must match"));
+                    return Err(invalid("concat_arr element dtypes must match").operand(i + 1));
                 }
                 width = width
                     .checked_add(n)
-                    .ok_or(Invalid("array width overflow"))?;
+                    .ok_or_else(|| invalid("array width overflow"))?;
             }
             Ok(Array(Box::new(element.clone()), width))
         },
         (Operation::ArrayDot, [a, b]) => {
-            let (Array(a, n), Array(b, m)) = (a.dtype()?, b.dtype()?) else {
-                return Err(Invalid("arr.dot requires two arrays"));
+            let (Array(a, n), Array(b, m)) = (a.dtype(0)?, b.dtype(1)?) else {
+                return Err(invalid("arr.dot requires two arrays"));
             };
             if n != m {
-                return Err(Invalid("arr.dot requires equal widths"));
+                return Err(invalid("arr.dot requires equal widths"));
             }
             match (a.as_ref(), b.as_ref()) {
                 (Int8 | Int16, Int8 | Int16) | (UInt8 | UInt16, UInt8 | UInt16) => Ok(Int64),
                 (a @ (Int32 | Int64 | UInt32 | UInt64), b) if a == b => Ok(a.clone()),
                 (Float32 | Float64, Float32 | Float64) => float_result(a, b),
-                (Boolean, Boolean) | (Float16, Float16) => Err(Invalid("no dot kernel")),
-                _ => Err(Unsupported("dot element combination outside the prototype")),
+                _ => Err(unsupported("dot element combination outside the prototype")),
             }
         },
-        (Operation::ListToArray { width }, [arg]) => match arg.dtype()? {
+        (Operation::ListToArray { width }, [arg]) => match arg.dtype(0)? {
             List(inner) => Ok(Array(inner.clone(), width)),
-            _ => Err(Invalid("list.to_array requires a list")),
+            _ => Err(invalid("list.to_array requires a list").operand(0)),
         },
-        (Operation::Covariance, [a, b]) => float_result(a.dtype()?, b.dtype()?),
+        (Operation::Covariance, [a, b]) => float_result(a.dtype(0)?, b.dtype(1)?),
         (Operation::TrueDivide, [a, b]) => true_divide(a, b),
         (Operation::ConcatList, [a, b]) => integer_list(a, b),
-        (Operation::ConcatList, [_, ..]) => Err(Unsupported("only binary concat_list covered")),
+        (Operation::ConcatList, [_, ..]) => Err(unsupported("only binary concat_list covered")),
         (Operation::ListContains, [items, needle]) => {
-            list_contains(items.dtype()?, needle.dtype()?)
+            list_contains(items.dtype(0)?, needle.dtype(1)?)
         },
-        (Operation::Field(name), [arg]) => structural::field(arg.dtype()?, &name),
+        (Operation::Field(name), [arg]) => structural::field(arg.dtype(0)?, &name),
         (Operation::Cast { target, strict }, [arg]) => {
-            if !covered(&target) {
-                return Err(Unsupported("cast target outside the prototype"));
-            }
-            structural::check_cast(arg.dtype()?, &target, strict)?;
+            structural::check_cast(arg.dtype(0)?, &target, strict).map_err(|e| e.at("target"))?;
             Ok(target)
         },
-        _ => Err(Invalid("wrong number of operands")),
+        _ => Err(diagnostic::internal(
+            "no rule for validated operation and arity",
+        )),
     }
 }
 
 fn list_contains(items: &DataType, needle: &DataType) -> Resolution {
     let DataType::List(element) = items else {
-        return Err(NotTyped::Invalid("list.contains requires a list"));
+        return Err(invalid("list.contains requires a list").operand(0));
     };
     if !element.is_numeric() || !needle.is_numeric() {
-        return Err(NotTyped::Unsupported("only numeric membership covered"));
+        return Err(unsupported("only numeric membership covered"));
     }
     if element.is_float() != needle.is_float() {
-        return Err(NotTyped::Invalid(
-            "float membership requires two float dtypes",
-        ));
+        return Err(invalid("float membership requires two float dtypes"));
     }
     Ok(DataType::Boolean)
 }
@@ -175,7 +156,7 @@ fn true_divide(a: &Operand, b: &Operand) -> Resolution {
         | (Typed(Float32 | Float64), Typed(Decimal(..))) => Ok(Float64),
         (Typed(Float32), Typed(Int32 | UInt32 | Int64 | UInt64))
         | (Typed(Int32 | UInt32 | Int64 | UInt64), Typed(Float32)) => Ok(Float64),
-        _ => Err(NotTyped::Unsupported(
+        _ => Err(unsupported(
             "division operand combination outside the prototype",
         )),
     }
@@ -194,16 +175,14 @@ fn integer_bounds(dtype: &DataType) -> Option<(i128, i128)> {
 fn integer_list(a: &Operand, b: &Operand) -> Resolution {
     use DataType::*;
     if matches!((a, b), (Operand::IntLiteral(_), Operand::IntLiteral(_))) {
-        return Err(NotTyped::Unsupported("literal-only concat_list"));
+        return Err(unsupported("literal-only concat_list"));
     }
     let bounds = |arg: &Operand| match arg {
         Operand::IntLiteral(v) => Some((*v, *v)),
         Operand::Typed(dt) => integer_bounds(dt),
     };
     let (Some((al, ah)), Some((bl, bh))) = (bounds(a), bounds(b)) else {
-        return Err(NotTyped::Unsupported(
-            "only scalar integer concat_list covered",
-        ));
+        return Err(unsupported("only scalar integer concat_list covered"));
     };
     let (lo, hi) = (al.min(bl), ah.max(bh));
     let candidates: &[DataType] = if lo < 0 {
@@ -215,9 +194,7 @@ fn integer_list(a: &Operand, b: &Operand) -> Resolution {
         .iter()
         .find(|dt| integer_bounds(dt).is_some_and(|(min, max)| min <= lo && hi <= max))
         .map(|dt| List(Box::new(dt.clone())))
-        .ok_or(NotTyped::Unsupported(
-            "concat_list result outside covered integer widths",
-        ))
+        .ok_or_else(|| unsupported("concat_list result outside covered integer widths"))
 }
 
 fn float_result(a: &DataType, b: &DataType) -> Resolution {
@@ -225,6 +202,6 @@ fn float_result(a: &DataType, b: &DataType) -> Resolution {
     match (a, b) {
         (Float32, Float32) => Ok(Float32),
         (Float32 | Float64, Float32 | Float64) => Ok(Float64),
-        _ => Err(NotTyped::Unsupported("only Float32/64 pairs covered")),
+        _ => Err(unsupported("only Float32/64 pairs covered")),
     }
 }

@@ -136,8 +136,10 @@ def test_resolver_boundaries():
         assert resolve("concat_arr", [dtype])[0] == "unsupported"
     assert resolve("concat_arr", [pl.Binary])[0] == "unsupported"
     assert resolve("unknown_op", [pl.Int64])[0] == "unsupported"
-    assert resolve("concat_arr", [])[0] == "invalid"
-    assert resolve("arr.dot", [pl.Array(pl.Int64, 2)])[0] == "invalid"
+    with pytest.raises(ValueError, match="wrong number of operands"):
+        resolve("concat_arr", [])
+    with pytest.raises(ValueError, match="wrong number of operands"):
+        resolve("arr.dot", [pl.Array(pl.Int64, 2)])
     assert resolve("list.to_array", [pl.Int64], width=1)[0] == "invalid"
     assert resolve("concat_arr", [pl.Null, pl.Null]) == (
         "typed",
@@ -160,7 +162,7 @@ def test_unmaterialized_literal_31298():
     assert resolve("concat_arr", [df.schema["x"], pl.Unknown]) == (
         "unsupported",
         None,
-        "unresolved input",
+        "operand[1]: unresolved dtype",
     )
     typed = df.lazy().select(out=pl.concat_arr("x", pl.lit(1, pl.UInt8)))
     assert resolve("concat_arr", [df.schema["x"], pl.UInt8]) == (

@@ -167,6 +167,7 @@ polars-core = { version = "0.55.1", path = "crates/polars-core", default-feature
 polars-defs = { version = "0.55.1", path = "crates/polars-defs", default-features = false }
 polars-descriptions = { version = "0.55.1", path = "crates/polars-descriptions", default-features = false }
 polars-dtype = { version = "0.55.1", path = "crates/polars-dtype", default-features = false }
+polars-dtype-spec = { version = "0.55.1", path = "crates/polars-dtype-spec", default-features = false }
 polars-error = { version = "0.55.1", path = "crates/polars-error", default-features = false }
 polars-expr = { version = "0.55.1", path = "crates/polars-expr", default-features = false }
 polars-ffi = { version = "0.55.1", path = "crates/polars-ffi", default-features = false }

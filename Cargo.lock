@@ -1436,8 +1436,7 @@ dependencies = [
 name = "dtype-prototype"
 version = "0.1.0"
 dependencies = [
- "polars-compute",
- "polars-core",
+ "polars-dtype-spec",
  "pyo3",
  "pyo3-polars",
 ]
@@ -3297,6 +3296,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-dtype-spec"
+version = "0.55.1"
+dependencies = [
+ "polars-compute",
+ "polars-core",
+]
+
+[[package]]
 name = "polars-dylib"
 version = "0.55.1"
 dependencies = [
@@ -3683,6 +3690,7 @@ dependencies = [
  "polars-core",
  "polars-defs",
  "polars-descriptions",
+ "polars-dtype-spec",
  "polars-error",
  "polars-ffi",
  "polars-io",

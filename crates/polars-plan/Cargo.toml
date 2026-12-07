@@ -20,6 +20,7 @@ polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["algorithm_group_by", "lazy", "zip_with", "random"] }
 polars-defs = { workspace = true }
 polars-descriptions = { workspace = true }
+polars-dtype-spec = { workspace = true, optional = true }
 polars-error = { workspace = true }
 polars-ffi = { workspace = true, optional = true }
 polars-io = { workspace = true, features = ["lazy", "csv", "async"] }
@@ -69,6 +70,7 @@ version_check = { workspace = true }
 # debugging utility
 debugging = []
 dtype-trace = []
+dtype-shadow = ["dep:polars-dtype-spec", "cov"]
 python = ["dep:pyo3", "polars-utils/python", "polars-ffi", "polars-core/object", "serde"]
 serde = [
   "dep:serde",

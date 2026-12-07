@@ -1,0 +1,14 @@
+[package]
+name = "polars-dtype-spec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Experimental operation-local dtype rules"
+
+[dependencies]
+polars-compute = { workspace = true, features = ["dtype-decimal"] }
+polars-core = { workspace = true, features = ["dtype-array", "dtype-decimal", "dtype-struct"] }
+
+[lints]
+workspace = true

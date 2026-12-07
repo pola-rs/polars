@@ -16,7 +16,7 @@ From the repository root with this checkout's own environment:
 ```sh
 # For a fresh checkout only:
 make requirements PYTHON=python3.14
-CARGO_PRIMARY_PACKAGE=1 make build ARGS='--features polars-python/dtype-trace'
+CARGO_PRIMARY_PACKAGE=1 make build ARGS='--features polars-python/dtype-trace,polars-python/dtype-shadow'
 
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop -m tools/dtype-prototype/Cargo.toml --uv
 .venv/bin/pytest -q -rx tools/dtype-prototype
@@ -28,6 +28,10 @@ member; `--workspace` checks compile it. The comparison suite is opt-in.
 The lowering tests require the `dtype-trace` feature above. They run their queries in isolated
 processes with `POLARS_DTYPE_TRACE=1` and `0`. Set it to `1` before starting a process to see the
 select trace on stderr yourself. Ordinary `make build` omits the instrumentation.
+
+The covariance observation test requires `dtype-shadow`. Loading the external
+[pytest plugin](implementation/VALIDATION.md#running-the-t2-covariance-probe) turns it on for
+unchanged unit tests; building the feature alone does not activate it.
 
 This directory is the focused typing suite. Pytest discovers `check_*.py` here, separately from
 `py-polars/tests/unit`. Pass `-k <case>` while iterating, or `-m resolver_only` to run only contract
@@ -54,6 +58,24 @@ A dtype stands for a column or explicitly typed literal. An `int` operand is an 
 integer literal**, not a sampled column value. Field names, cast targets, strictness and array
 widths are keyword arguments. Malformed requests raise an exception; `invalid` means a rule rejects
 the supplied type combination and `unsupported` means the checker cannot decide.
+
+The private module adapts these calls to `polars_dtype_spec::resolve(Operation, &[Operand])`. Run
+its native consumer tests with `cargo test -p polars-dtype-spec`. The library depends on
+`polars-core` for logical `DataType` and `polars-compute` for decimal metadata; it has no Python or
+planner dependency.
+
+The native contract checks operand, cast target and result metadata recursively. Unknown metadata is
+a coverage gap, not `Null`; `Int128` is concrete, including inside containers. Diagnostic paths
+identify operands by zero-based index and descend through elements and named fields. Compared with
+the standalone prototype, wrong arity, duplicate fields and invalid decimal metadata now mean a
+malformed request (`ValueError`), not a type rejection or missing coverage. An absent dot kernel
+alone is not proof of invalidity. A rule producing an unvalidated dtype is a specification defect
+(`RuntimeError`), never an `invalid` observation about the query.
+
+The adapter distinguishes a bare dtype class such as `pl.Decimal` (unsupported) from an instantiated
+decimal with malformed precision or scale. If conversion to a Rust dtype fails, it can still report
+the path to a malformed decimal or array width inside Python lists, arrays and structs. It does not
+infer a concrete target from unrepresentable metadata.
 
 `harness.py` obtains original input types from the source frame, resolves the operation, then
 inspects `collect_schema()` and independently calls `collect()` on a clone. Each result is checked

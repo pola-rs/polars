@@ -144,6 +144,7 @@ version_check = { workspace = true }
 allocator = []
 backtrace_filter = ["dep:color-backtrace"]
 dtype-trace = ["polars-plan/dtype-trace"]
+dtype-shadow = ["polars-lazy/dtype-shadow"]
 c_api = []
 
 # Features below are only there to enable building a slim binary during development.

@@ -53,3 +53,70 @@ operands or diagnose a mismatched intermediate expression.
   exceptions are specific to the operation, inputs, context and outcomes, not a whole test or file.
   Keep direct/eager paths that bypass the hooks visible as gaps. Measure suite cost before requiring
   the lane by default.
+
+### Running the T2 covariance probe
+
+Use the checkout's [feature build](../README.md#run-it). Load `dtype_shadow` as an external pytest
+plugin; it is not installed with Polars. No change to a unit test or its `conftest.py` is needed.
+
+```sh
+node=py-polars/tests/unit/operations/test_statistics.py::test_cov_corr_mixed_float_schema
+# Same runtime, observation off:
+.venv/bin/pytest -q "$node"
+# All parameters, both engines, including the correlation coverage gaps:
+PYTHONPATH=tools/dtype-prototype .venv/bin/pytest -q -p dtype_shadow "$node"
+# Require BOTH selects and grouped aggregates for each covariance parameter:
+PYTHONPATH=tools/dtype-prototype .venv/bin/pytest -q -p dtype_shadow "$node" \
+  -k 'expr0 or expr1' --dtype-shadow-min-per-test=2
+```
+
+For the big suite, prefix each engine command above with `PYTHONPATH=tools/dtype-prototype` and add
+`-p dtype_shadow` to pytest. Do not set a per-test minimum for unrelated tests. Teardown (outside
+`pytest.raises`) reports discrepancies with pytest node ID, query number within the test, engine,
+output name, scope, `ddof`, original column names and dtypes, and the three observations. The
+summary counts complete comparisons, partial records, unsupported resolutions and local collects
+without records. Xdist workers send the counts through the ordinary pytest report.
+
+**Boundary:** T2 recognizes only direct (optionally aliased) `cov(column, column)` roots in a select
+or group aggregation over a `DataFrameScan`. The original DSL survives `collect_schema()` in the
+cached IR's `dsl`; the scan already owns the input schema. `ConversionOptimizer` does not have to
+reverse a cast, and cached IR need not be reconverted. The same `collect_with_engine` call reads the
+optimized IR root's named field before execution and the named column of the returned `DataFrame`
+afterward. The planned and actual types are **output field** types: covariance at a group root is a
+scalar per group. A nested covariance inside a list-producing aggregation is not compared to the
+resulting List column. No group wrapper is stripped.
+
+This hook is alongside the `QueryObserver` lifecycle, not another registered factory: that interface
+receives a plan description and an execution guard, not the original DSL or returned frame. No row
+work, replanning, schema-only query or second execution is added. Ordinary builds omit the
+dependency and hooks. With the feature compiled but off there is one thread-local check per local
+collect. With it on, each supported collect scans root expressions and keeps diagnostic metadata
+until test teardown.
+
+Schema/explain calls, intermediate expressions, casts/literals as arguments, non-frame-scan sources,
+post-opt/GPU callbacks, multi-sinks and paths bypassing synchronous local collect are not covered.
+Test attribution is local to the pytest thread, not inherited by user or engine worker threads. A
+test doing no observed collect is not evidence that all its operations agreed. Planning failures and
+execution failures never supply an actual dtype.
+
+**Mutation evidence** (local `rt32`, `test_cov_corr_mixed_float_schema` unchanged):
+
+| Native covariance rule | Plugin      | Outcome                                                                             |
+| ---------------------- | ----------- | ----------------------------------------------------------------------------------- |
+| Both operands          | Off         | 12 passed                                                                           |
+| Both operands          | On (`-n 2`) | 12 passed; 8 three-way comparisons, 16 unobserved correlation collects              |
+| First operand only     | Off         | 12 passed                                                                           |
+| First operand only     | On          | 12 test bodies passed; 2 teardown errors, 4 discrepant records out of 8 comparisons |
+
+For the control, temporarily replace just the `Operation::Covariance` arm of `infer` in
+`crates/polars-dtype-spec/src/lib.rs` with
+`(Operation::Covariance, [a, _]) => Ok(a.dtype(0)?.clone()),` and rebuild the feature runtime. Both
+`in-memory-expr0` and `streaming-expr0` reported query 1 (`select`) and query 2 (`group_by`): inputs
+`[Float32, Float64]`, oracle `Float32`, planned `Float64`, actual `Float64`. The reverse order still
+agreed. Restore the original arm and rebuild before any subsequent run. There is no mutation switch
+in the checker or in the shipped rule.
+
+The focused `check_shadow.py` first failed on the ordinary runtime because it had no observer. It
+checks attribution between two differently typed aliases in one group, a list-packaged covariance
+not returned directly, an intermediate covariance with a reused name in another query, and failures
+before/after planning. None of those latter paths supply a fictitious actual dtype.

@@ -1,17 +1,16 @@
 # Type system implementation tracker
 
-**Current:** T2 active. The native contract and private adapter are being implemented alongside the
-query observer for the unchanged covariance test. Integration requires the same build to demonstrate
-both the passing comparison and the faulty-rule control. The [prototype tracker](../PROGRESS.md) and
-its M0–M6 results are historical; they do not count as completion of the
-[implementation plan](PLAN.md).
+**Current integration gate:** T2. The native contract is under review. The worker's unchanged
+covariance test catches the deliberately wrong rule; the combined build still needs full-suite
+validation. T3 signature work has started in isolation against the native contract and will land
+after T2. The [prototype tracker](../PROGRESS.md) is historical.
 
 | ID / milestone file                            | State    | Exit evidence to record                                     |
 | ---------------------------------------------- | -------- | ----------------------------------------------------------- |
 | [T1 — Original calls](milestones/T1.md)        | Complete | Four traced cases; full-suite failures reproduced trace-off |
 | [T2 — Rust contract](milestones/T2.md)         | Active   | Native and Python agreement; explicit diagnostic boundaries |
-| [T3 — Signatures](milestones/T3.md)            | Pending  | Independent signature fixtures and overlap check            |
-| [T4 — Literals](milestones/T4.md)              | Pending  | Typed/untyped and folded/unfolded comparison                |
+| [T3 — Signatures](milestones/T3.md)            | Active   | Independent signature fixtures and overlap check            |
+| [T4 — Literals](milestones/T4.md)              | Active   | Isolated call-mapping work; integrates after T3             |
 | [T5 — Semantic coverage](milestones/T5.md)     | Pending  | Reviewed operation/domain ledger                            |
 | [T6 — Shadow validation](milestones/T6.md)     | Pending  | Coverage, mismatch and overhead report                      |
 | [T7 — Authority pilot](milestones/T7.md)       | Gated    | Explicit go/no-go and, only if approved, pilot results      |

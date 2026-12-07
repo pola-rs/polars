@@ -680,6 +680,11 @@ impl LazyFrame {
             o.on_query_started()
         }
 
+        #[cfg(feature = "dtype-shadow")]
+        let mut shadow = polars_plan::plans::dtype_shadow::Collect::capture(
+            &self.logical_plan,
+            engine.as_static_str(),
+        );
         let mut ir_plan = self.to_alp_optimized().inspect_err(|err| {
             if let Some(o) = observer.as_ref() {
                 o.on_query_failed(err)
@@ -687,7 +692,11 @@ impl LazyFrame {
         })?;
         ir_plan.ensure_root_node_is_sink();
 
-        match engine {
+        #[cfg(feature = "dtype-shadow")]
+        if let Some(shadow) = &mut shadow {
+            shadow.planned(&ir_plan);
+        }
+        let result = match engine {
             Engine::Streaming => feature_gated!("streaming", {
                 polars_stream::run_query(
                     ir_plan.lp_top,
@@ -704,7 +713,12 @@ impl LazyFrame {
                 observer,
             ),
             Engine::Auto => unreachable!(),
+        };
+        #[cfg(feature = "dtype-shadow")]
+        if let (Some(shadow), Ok(QueryResult::Single(df))) = (&mut shadow, &result) {
+            shadow.returned(df);
         }
+        result
     }
 
     pub fn explain_all(plans: Vec<DslPlan>, opt_state: OptFlags) -> PolarsResult<String> {

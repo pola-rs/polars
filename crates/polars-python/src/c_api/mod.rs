@@ -416,6 +416,13 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
 
     // Testing
+    #[cfg(feature = "dtype-shadow")]
+    {
+        m.add_wrapped(wrap_pyfunction!(testing::_dtype_shadow_start))
+            .unwrap();
+        m.add_wrapped(wrap_pyfunction!(testing::_dtype_shadow_finish))
+            .unwrap();
+    }
     m.add_wrapped(wrap_pyfunction!(testing::assert_series_equal_py))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_dataframe_equal_py))

@@ -57,7 +57,8 @@ def test_cast_coverage():
         resolve("cast", [pl.Int8], target=pl.Struct({"b": pl.Int8}))[0] == "unsupported"
     )
     dup = pl.Struct([pl.Field("x", pl.Int32), pl.Field("x", pl.Int16)])
-    assert resolve("struct.field", [dup], field="x")[0] == "unsupported"
+    with pytest.raises(ValueError, match="duplicate struct field"):
+        resolve("struct.field", [dup], field="x")
     assert (
         resolve("struct.field", [pl.Struct({"x": pl.Int8})], field="*")[0]
         == "unsupported"
