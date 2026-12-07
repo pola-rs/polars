@@ -21,6 +21,10 @@ pub struct PythonOptionsDsl {
     /// Either the schema fn or schema is set.
     pub schema_fn: Option<SpecialEq<Arc<Either<PythonFunction, SchemaRef>>>>,
     pub python_source: PythonScanSource,
+    /// Fields known to be native Arrow timestamp[ms] before importing the schema.
+    /// Deserialized plans have no physical type proof and keep this filtering in Polars.
+    #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+    pub arrow_timestamp_ms_fields: Option<Arc<[PlSmallStr]>>,
     pub validate_schema: bool,
     pub is_pure: bool,
     /// Optional custom name to display in explain output, eg: PYTHON[<name>].

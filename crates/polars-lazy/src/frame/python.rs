@@ -29,6 +29,7 @@ impl LazyFrame {
                 } else {
                     PythonScanSource::IOPlugin
                 },
+                arrow_timestamp_ms_fields: None,
                 validate_schema,
                 is_pure,
                 explain_name,

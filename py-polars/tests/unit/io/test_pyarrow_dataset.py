@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import ClosedInterval
+    from polars._typing import ClosedInterval, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -641,6 +642,194 @@ def test_scan_pyarrow_dataset_filter_with_timezone_26029() -> None:
     )
 
     assert_frame_equal(lf.collect(), pl.DataFrame(table))
+
+
+def _pyarrow_scan_matches_eager(
+    df: pl.DataFrame,
+    predicate: pl.Expr,
+    capfd: pytest.CaptureFixture[str] | None = None,
+) -> None:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    for expr in (predicate, ~predicate):
+        if capfd is not None:
+            capfd.readouterr()
+        result = dataset.filter(expr).collect()
+        if capfd is not None:
+            log = capfd.readouterr().err
+            assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
+            assert "residual predicate: None" in log
+        assert_frame_equal(result, df.filter(expr))
+
+
+def test_pyarrow_dataset_zoned_literal_is_the_same_instant(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    ny = "America/New_York"
+    df = pl.DataFrame(
+        {
+            "ts": pl.Series(
+                [
+                    datetime(2024, 1, 2, 16),
+                    datetime(2024, 1, 2, 17),
+                    datetime(2024, 3, 10, 6),  # 01:00 EST, before the DST change
+                    datetime(2024, 3, 10, 7),  # 03:00 EDT, the next local hour
+                ]
+            )
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone(ny)
+        }
+    )
+    literals = [
+        datetime(2024, 1, 2, 12, tzinfo=ZoneInfo(ny)),
+        datetime(2024, 3, 10, 3, tzinfo=ZoneInfo(ny)),
+    ]
+    for literal in literals:
+        _pyarrow_scan_matches_eager(df, pl.col("ts") == literal, capfd)
+        _pyarrow_scan_matches_eager(df, pl.col("ts") < literal, capfd)
+    _pyarrow_scan_matches_eager(df, pl.col("ts").is_in(literals), capfd)
+
+
+@pytest.mark.parametrize(
+    ("unit", "value"), [("us", 253_402_387_200_000_000), ("ns", 1)]
+)
+def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
+    unit: TimeUnit,
+    value: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # The first instant is outside Python datetime's year range, the second
+    # is between two whole microseconds.
+    dtype = pl.Datetime(unit, "America/New_York")
+    df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
+    column = pl.col("ts")
+    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
+    haystack = pl.Series([value, None], dtype=dtype)
+    _pyarrow_scan_matches_eager(
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+    )
+
+
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_pyarrow_dataset_arrow_seconds_comparisons_use_imported_values(
+    zone: str | None,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # This Arrow value imports as 0 ms, so Arrow cannot compare the raw seconds
+    # directly or safely promote them to milliseconds.
+    table = pa.table(
+        {
+            "t": pa.array([2**61, 1, 2, None], type=pa.timestamp("s", zone)),
+            "id": [0, 1, 2, 3],
+        }
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    dtype = pl.Datetime("ms", zone)
+    column = pl.col("t")
+    zero = pl.lit(0, dtype)
+    one_second = pl.lit(1000, dtype)
+    large_bound = pl.lit(253_402_300_800_001, dtype)
+    for predicate in (
+        column == zero,
+        column < one_second,
+        column < large_bound,
+        column.is_between(zero, one_second),
+        column.is_in(pl.lit(pl.Series([0], dtype=dtype)).implode()),
+    ):
+        capfd.readouterr()
+        result = scan.filter(predicate).collect()
+        assert (
+            "converted pyarrow predicate: <conversion failed>" in capfd.readouterr().err
+        )
+        assert_frame_equal(result, df.filter(predicate))
+
+    predicate = (column < large_bound) & (pl.col("id") > 0)
+    result = scan.filter(predicate).collect()
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in (
+        capfd.readouterr().err
+    )
+    assert_frame_equal(result, df.filter(predicate))
+
+    result = scan.filter(column.is_null()).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression is_null(t" in log
+    assert "residual predicate: None" in log
+    assert_frame_equal(result, df.filter(column.is_null()))
+
+
+class _TimestampExtension(pa.ExtensionType):
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "tests.timestamp")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _TimestampExtension:
+        return cls(storage_type)
+
+
+@pytest.mark.parametrize("unit", ["ms", "us"])
+def test_pyarrow_dataset_extension_timestamp_zoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # PyArrow has no kernel comparing an extension type to its timestamp storage.
+    storage = pa.array([1, 2, 3, None], type=pa.timestamp(unit, "UTC"))
+    ext = pa.ExtensionArray.from_storage(_TimestampExtension(storage.type), storage)
+    table = pa.table({"t": ext, "id": [0, 1, 2, 3]})
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    one = pl.lit(1, pl.Datetime(unit, "UTC"))
+    for predicate in (pl.col("t") == one, pl.col("t") > one, pl.col("t").is_null()):
+        capfd.readouterr()
+        result = scan.filter(predicate).collect()
+        assert_frame_equal(result, df.filter(predicate))
+    # The id predicate is still pushed next to the guarded comparison.
+    predicate = (pl.col("t") > one) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
+def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
+    class DateExtension(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.date32(), "tests.date")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> DateExtension:
+            return cls()
+
+    storage = pa.array([date(2024, 1, 1), date(2024, 1, 2), None], pa.date32())
+    table = pa.table(
+        {"d": pa.ExtensionArray.from_storage(DateExtension(), storage), "id": [0, 1, 2]}
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    for predicate in (
+        pl.col("d") == date(2024, 1, 2),
+        pl.col("d") > date(2024, 1, 1),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
 
 
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:

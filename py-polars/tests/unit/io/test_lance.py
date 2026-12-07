@@ -339,3 +339,44 @@ def test_scan_lance_filter_pushdown_skips_files(
 
     # Filter not supported by lance.
     assert_raises_not_found(pl.scan_lance(ds).filter(pl.col("b").str.starts_with("1")))
+
+
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_scan_lance_timestamp_ms_index_lookup_pushdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    zone: str | None,
+) -> None:
+    import datetime as dt
+
+    import polars.io.lance._reader as reader
+
+    ds_path = tmp_path / "dataset.lance"
+    times = [dt.datetime(2024, 1, 1) + dt.timedelta(seconds=i) for i in range(20)]
+    table = pa.table(
+        {"t": pa.array(times, pa.timestamp("ms", zone)), "id": list(range(20))}
+    )
+    lance.write_dataset(table, ds_path, max_rows_per_file=5)
+    ds = lance.dataset(ds_path)
+    ds.create_scalar_index(column="t", index_type="BTREE")
+    ds = lance.dataset(ds_path)
+
+    rows_from_lance = 0
+    convert = reader.process_arrow_batch_to_polars_df
+
+    def count_rows(*, pyarrow_batch: pa.RecordBatch, **kwargs: Any) -> pl.DataFrame:
+        nonlocal rows_from_lance
+        rows_from_lance += pyarrow_batch.num_rows
+        return convert(pyarrow_batch=pyarrow_batch, **kwargs)
+
+    monkeypatch.setattr(reader, "process_arrow_batch_to_polars_df", count_rows)
+    monkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    expected = pl.from_arrow(table)
+    needle = pl.lit(times[7], pl.Datetime("ms", zone))
+    q = pl.scan_lance(ds).filter(pl.col("t") == needle)
+    assert_frame_equal(q.collect(), expected.filter(pl.col("t") == needle))
+    assert "filters pushed to lance: 1 / 1" in capfd.readouterr().err
+    # The lookup reaches Polars as exactly one row, not the whole dataset.
+    assert rows_from_lance == 1
