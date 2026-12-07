@@ -27,6 +27,12 @@ the broad strict gate fail. [Dynamic arithmetic literals](milestones/C33.md) are
 typed scalars; [materialized unary results](milestones/C48.md) cannot always be fed back as typed
 operands. Keep such gaps visible. Do not switch production inference at [T7](milestones/T7.md).
 
+**Next domain work:** the [event-provenance audit](milestones/C49.md) separates a rule declining
+known operands from a parent blocked on an unknown child. Its five largest actionable families are
+integer-needle `index_of`, comparisons over labeled domains, Decimal/integer comparison, literal
+integer floor division and modulus, and explicit primitive casts. Repeated observations of the same
+input are not distinct cases. Work in progress on those families is not counted above.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
