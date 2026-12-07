@@ -52,6 +52,16 @@ class LanceScanResolver(LazyFrameResolver):
             or pa.types.is_date32(field.type)
         ]
 
+    def arrow_extension_fields(self) -> list[str]:
+        """Names of the fields whose Arrow type is an extension type."""
+        import pyarrow as pa
+
+        return [
+            field.name
+            for field in self.dataset().schema
+            if isinstance(field.type, pa.BaseExtensionType)
+        ]
+
     def cse_eq(self, other: object) -> bool:
         return (
             isinstance(other, LanceScanResolver)

@@ -723,11 +723,12 @@ pub fn aexpr_to_pyarrow<'py>(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
 ) -> Option<Bound<'py, PyAny>> {
-    aexpr_to_pyarrow_with_native_temporal_fields(py, pc, predicate, expr_arena, schema, &[])
+    aexpr_to_pyarrow_with_native_temporal_fields(py, pc, predicate, expr_arena, schema, &[], &[])
 }
 
 /// Lower a predicate using the fields known to be natively typed Arrow
-/// timestamp[ms/us/ns] or date32. Other temporal fields stay in Polars.
+/// timestamp[ms/us/ns] or date32. Other temporal fields stay in Polars, as does any use of a
+/// field whose Arrow type is an extension type, except for its null checks.
 pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
@@ -735,6 +736,7 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
 ) -> Option<Bound<'py, PyAny>> {
     aexpr_to_pyarrow_impl(
         py,
@@ -743,6 +745,7 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
         expr_arena,
         schema,
         arrow_native_temporal_fields,
+        arrow_extension_fields,
         true,
     )
 }
@@ -756,6 +759,7 @@ fn aexpr_to_pyarrow_impl<'py>(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
     null_as_false: bool,
 ) -> Option<Bound<'py, PyAny>> {
     let convert_with_null_policy = |node, null_as_false| {
@@ -766,19 +770,27 @@ fn aexpr_to_pyarrow_impl<'py>(
             expr_arena,
             schema,
             arrow_native_temporal_fields,
+            arrow_extension_fields,
             null_as_false,
         )
     };
     let convert = |node| convert_with_null_policy(node, false);
     let is_native_temporal_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_native_temporal_fields.contains(name));
+    // PyArrow has no kernels comparing an extension type with its storage type, and a field
+    // loaded as its storage has no such marker left in the schema.
+    let is_extension_column = |node| {
+        matches!(
+            expr_arena.get(node),
+            AExpr::Column(name)
+                if arrow_extension_fields.contains(name)
+                    || matches!(schema.get(name), Some(DataType::Extension(..)))
+        )
+    };
     let is_comparable = |node| {
         let AExpr::Column(name) = expr_arena.get(node) else {
             return true;
         };
         match schema.get(name) {
-            // PyArrow has no kernels comparing an extension type to its storage
-            // type, and a field loaded as its storage has no such marker left.
-            Some(DataType::Extension(..)) => false,
             // Arrow date64 and timestamp[s] import as Datetime(ms) and Arrow can
             // compare their original values differently, or overflow scaling
             // seconds. Only fields known to be natively typed are pushed.
@@ -822,7 +834,12 @@ fn aexpr_to_pyarrow_impl<'py>(
             let r = convert_with_null_policy(*right, operand_null_as_false)?;
             l.call_method1(method, (r,)).ok()
         },
-        AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
+        AExpr::Column(name) => {
+            if is_extension_column(node) {
+                return None;
+            }
+            pc.call_method1("field", (name,)).ok()
+        },
         AExpr::Literal(LiteralValue::Series(_)) => None,
         AExpr::Literal(lv) => {
             let av = lv.to_any_value()?;
@@ -914,7 +931,21 @@ fn aexpr_to_pyarrow_impl<'py>(
                     return None;
                 }
             }
-            let input = convert(input.node())?;
+            // Null checks never look at the values, so they work on extension columns.
+            let input = if is_extension_column(input.node())
+                && matches!(
+                    function,
+                    IRFunctionExpr::Boolean(
+                        IRBooleanFunction::IsNull | IRBooleanFunction::IsNotNull
+                    )
+                ) {
+                let AExpr::Column(name) = expr_arena.get(input.node()) else {
+                    return None;
+                };
+                pc.call_method1("field", (name,)).ok()?
+            } else {
+                convert(input.node())?
+            };
 
             match function {
                 IRFunctionExpr::Boolean(IRBooleanFunction::Not) => {

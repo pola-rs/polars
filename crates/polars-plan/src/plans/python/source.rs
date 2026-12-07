@@ -25,8 +25,9 @@ pub struct PythonOptions {
     pub python_source: PythonScanSource,
     /// Fields known to be natively typed Arrow timestamp[ms/us/ns] or date32, before importing
     /// the schema (which loses the physical type of date64, timestamp[s] and extensions).
-    #[cfg_attr(feature = "ir_serde", serde(skip))]
     pub arrow_native_temporal_fields: Option<Arc<[PlSmallStr]>>,
+    /// Fields whose physical Arrow type is an extension type (see the DSL options).
+    pub arrow_extension_fields: Option<Arc<[PlSmallStr]>>,
     /// A `head` call passed to the reader.
     pub n_rows: Option<usize>,
     /// Optional predicate the reader must apply.

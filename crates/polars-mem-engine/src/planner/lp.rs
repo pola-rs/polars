@@ -226,6 +226,10 @@ pub fn python_scan_predicate(
                                     .arrow_native_temporal_fields
                                     .as_deref()
                                     .unwrap_or_default(),
+                                options
+                                    .arrow_extension_fields
+                                    .as_deref()
+                                    .unwrap_or_default(),
                             ) {
                                 convertible_nodes.push(node);
                                 // Combine with and operator:
