@@ -4,6 +4,11 @@ This is an executable experiment, not the dtype specification of Polars. No prod
 calls it. See [progress and milestone recaps](PROGRESS.md), the [research baseline](RESEARCH.md),
 and the [evaluation and next steps](milestones/M6.md).
 
+For the follow-on type system work, start with the [design](polars-type-system-design.md),
+[assessment against the design](implementation/ASSESSMENT.md),
+[implementation plan](implementation/PLAN.md) and [live tracker](implementation/PROGRESS.md). These
+are separate from the completed prototype milestones.
+
 ## Run it
 
 From the repository root with this checkout's own environment:
