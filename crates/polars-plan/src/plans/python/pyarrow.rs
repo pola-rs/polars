@@ -700,7 +700,7 @@ fn series_to_pyarrow_values<'py>(py: Python<'py>, s: &Series) -> Option<Bound<'p
     if let DataType::Datetime(unit, Some(zone)) = s.dtype() {
         let pa = py.import("pyarrow").ok()?;
         let dtype = pyarrow_timestamp_type(&pa, *unit, zone)?;
-        let values: Vec<Option<i64>> = s.datetime().ok()?.physical().into_iter().collect();
+        let values: Vec<Option<i64>> = s.datetime().ok()?.physical().iter().collect();
         return pa.call_method1("array", (values, dtype)).ok();
     }
 
