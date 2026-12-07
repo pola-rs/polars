@@ -42,10 +42,10 @@ opt in, or replace their value assertions with dtype assertions.
 
 ## What “shadow-enabled big suite” means
 
-**Today** the big-suite commands run ordinary Polars tests; they do not enable the new resolver. The
-existing `_check_lazy_collect_schema` fixture in `py-polars/tests/conftest.py` already compares
-legacy frame schemas on successful local collects. That is useful but cannot see original literal
-operands or diagnose a mismatched intermediate expression.
+**Without `-p dtype_shadow`** the big-suite commands run ordinary Polars tests; they do not enable
+the new resolver. The existing `_check_lazy_collect_schema` fixture in `py-polars/tests/conftest.py`
+already compares legacy frame schemas on successful local collects. That is useful but cannot see
+original literal operands or diagnose a mismatched intermediate expression.
 
 - **T1–T2:** prove that an unchanged existing covariance test produces a nonzero number of shadow
   comparisons. Deliberately substituting a first-input-only dtype rule must report Float32 versus
@@ -60,6 +60,67 @@ operands or diagnose a mismatched intermediate expression.
   exceptions are specific to the operation, inputs, context and outcomes, not a whole test or file.
   Keep direct/eager paths that bypass the hooks visible as gaps. Measure suite cost before requiring
   the lane by default.
+
+### T6: activate, gate and reproduce
+
+Build both the [feature runtime and private adapter](../README.md#run-it). The module is an external
+pytest plugin; importing Polars does not activate it. Run from the repository root:
+
+```sh
+export PYTHONPATH=tools/dtype-prototype POLARS_TIMEOUT_MS=60000
+for engine in streaming in-memory; do
+  POLARS_ENGINE_AFFINITY=$engine .venv/bin/pytest -n 2 -q -rx -p dtype_shadow \
+    --dtype-shadow-require-comparisons \
+    --dtype-shadow-require-family covariance --dtype-shadow-require-family literal \
+    --dtype-shadow-require-family structural --dtype-shadow-require-family arithmetic \
+    --dtype-shadow-require-family domain --dtype-shadow-report target/focused-$engine.json \
+    tools/dtype-prototype
+  POLARS_ENGINE_AFFINITY=$engine .venv/bin/pytest -n auto -m "" -p dtype_shadow \
+    --dtype-shadow-require-comparisons --dtype-shadow-report target/unit-$engine.json \
+    py-polars/tests/unit
+done
+```
+
+Keep the per-test covariance minimum in the
+[unchanged unit probe](#running-the-t2-covariance-probe); unrelated tests need not issue any covered
+query. `--dtype-shadow-require-family NAME` checks an aggregate of **agreeing, complete
+comparisons**, so schema-only work cannot satisfy it. Use `--dtype-shadow-report-only` for an
+exploratory run, not a gate: it reports disagreements without failing for them. It does not erase
+original test/teardown failures, observer defects or failed coverage minima. Default mode fails
+outside the query's exception path.
+
+**Outputs.** `--dtype-shadow-report PATH` writes a versioned JSON summary (`counts`, `operations`,
+`families`, `findings`, `coverage_errors`) and `PATH.jsonl` (one teardown payload per observed
+test). Both are written by the controller, including with xdist or `-p no:terminal`. A detailed
+record's identity is `(worker, nodeid, source, query, root_index)`. `output` is a diagnostic name,
+not an identity: failing projections can contain duplicate names. `source` is `collect` or `schema`;
+each has its own 1-based call ordinals. `engine` is the collect's resolved engine or `schema` for an
+engine-independent `collect_schema()`. Reproduce the reported node with the same affinity and flags.
+Use these counts as **record counts**, not numbers of tests or estimates of expressions in Polars.
+
+| Counter                                                                                                     | Meaning                                                                                                                                  |
+| ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `typed`, `Invalid`, `Unsupported`                                                                           | Independent root decision, regardless of what the engine did. `Malformed`/`Internal` are checker failures.                               |
+| `three-way`                                                                                                 | Root oracle, optimized field and returned column all agree under logical dtype equality.                                                 |
+| `plan-only`, `no-plan`, `no-result`                                                                         | Schema call with a plan; no plan observed; collect planned but no frame returned.                                                        |
+| `planning-error`, `execution-error`                                                                         | Query failed before/after plan observation. A sibling can cause either; neither proves a static rejection.                               |
+| `query-value-error`, `io-error`                                                                             | Identified query-level data error (currently the list-index OOB kernel) or I/O error. Unidentified errors stay unclassified.             |
+| `plan-mismatch`, `actual-mismatch`, `plan-actual-mismatch`                                                  | Independently failed comparisons, including a planned field despite a positive rejection and a plan/actual difference without an oracle. |
+| `known`, `unexpected`                                                                                       | Disagreeing records with/without an [exact reviewed exception](../shadow_exceptions.py). Both stay in the report.                        |
+| `collects-without-records`, `schemas-without-records`, `tests-without-local-collect`, `tests-without-query` | Unobserved sites, not passes. A schema-only test can have plan records and zero local collects.                                          |
+
+The raw native session (`_dtype_shadow_start()`, `_dtype_shadow_finish()`) returns `collects`,
+`records`, `schemas`, `schema_records`, `auto_streaming_bypasses`. If `POLARS_AUTO_STREAMING=1`
+short-circuits the requested engine, count that collect as a bypass; its speculative plan is never
+attached as the requested engine's plan. A test skipped before setup is not a lost report; a test
+that ran but lost its teardown payload fails the session gate even if other workers met the minimum.
+After transport, retained pytest properties keep counters and findings, not the full trees for
+successful comparisons. The schema hook observes the Python caller's actual `collect_schema()`
+return; it does not initiate planning or collection. If an existing pytest fixture itself requests a
+schema after a collect, both calls are recorded but only the collect can contribute a three-way
+comparison. Only the synchronous calling thread participates. Explain, async/background workers,
+unhandled selectors, IO plans and arbitrary intermediate fields remain outside this boundary. See
+[T6](milestones/T6.md) for the mapped source operations.
 
 ### Running the T2 covariance probe
 

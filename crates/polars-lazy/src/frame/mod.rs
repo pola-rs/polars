@@ -658,6 +658,8 @@ impl LazyFrame {
         {
             feature_gated!("streaming", {
                 if let Some(r) = self.clone()._collect_with_streaming_suppress_todo_panic() {
+                    #[cfg(feature = "dtype-shadow")]
+                    polars_plan::plans::dtype_shadow::Observation::auto_streaming_bypass();
                     return r;
                 }
             })
@@ -681,11 +683,15 @@ impl LazyFrame {
         }
 
         #[cfg(feature = "dtype-shadow")]
-        let mut shadow = polars_plan::plans::dtype_shadow::Collect::capture(
+        let mut shadow = polars_plan::plans::dtype_shadow::Observation::capture(
             &self.logical_plan,
-            engine.as_static_str(),
+            Some(engine.as_static_str()),
         );
         let mut ir_plan = self.to_alp_optimized().inspect_err(|err| {
+            #[cfg(feature = "dtype-shadow")]
+            if let Some(shadow) = &mut shadow {
+                shadow.failed(err);
+            }
             if let Some(o) = observer.as_ref() {
                 o.on_query_failed(err)
             }
@@ -694,7 +700,7 @@ impl LazyFrame {
 
         #[cfg(feature = "dtype-shadow")]
         if let Some(shadow) = &mut shadow {
-            shadow.planned(&ir_plan);
+            shadow.planned(&ir_plan.root().schema(&ir_plan.lp_arena));
         }
         let result = match engine {
             Engine::Streaming => feature_gated!("streaming", {
@@ -715,8 +721,12 @@ impl LazyFrame {
             Engine::Auto => unreachable!(),
         };
         #[cfg(feature = "dtype-shadow")]
-        if let (Some(shadow), Ok(QueryResult::Single(df))) = (&mut shadow, &result) {
-            shadow.returned(df);
+        if let Some(shadow) = &mut shadow {
+            match &result {
+                Ok(QueryResult::Single(df)) => shadow.returned(df),
+                Err(err) => shadow.failed(err),
+                _ => {},
+            }
         }
         result
     }

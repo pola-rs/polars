@@ -1634,7 +1634,21 @@ impl PyLazyFrame {
     }
 
     fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let schema = py.enter_polars(|| self.ldf.write().collect_schema())?;
+        let schema = py.enter_polars(|| {
+            let mut lf = self.ldf.write();
+            #[cfg(feature = "dtype-shadow")]
+            let shadow =
+                polars_plan::plans::dtype_shadow::Observation::capture(&lf.logical_plan, None);
+            let result = lf.collect_schema();
+            #[cfg(feature = "dtype-shadow")]
+            if let Some(mut shadow) = shadow {
+                match &result {
+                    Ok(schema) => shadow.planned(schema),
+                    Err(err) => shadow.failed(err),
+                }
+            }
+            result
+        })?;
 
         let schema_dict = PyDict::new(py);
         schema.iter_fields().for_each(|fld| {
