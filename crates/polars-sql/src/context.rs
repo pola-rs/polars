@@ -41,7 +41,9 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Token;
 
-use crate::action::{CatalogAction, ContextChange, SqlAction, TableContents};
+use crate::action::{
+    CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents, TableEdit,
+};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
@@ -72,7 +74,7 @@ use crate::lateral::series_call;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
-use crate::macros::{MacroOverload, MacroStatement, Macros, check_macro, is_callable_name};
+use crate::macros::{MacroStatement, Macros, check_macro, is_callable_name};
 use crate::params::{QueryParams, bind_params, check_no_params};
 use crate::positional_join::{has_positional_join, is_positional_join};
 use crate::show::{
@@ -1008,61 +1010,71 @@ impl SQLContext {
         })
     }
 
-    /// Make `change`, which [`SQLContext::resolve`] gave for this context. Returns what
-    /// [`SQLContext::execute`] returns for the statement: the table that the change sets, or a
-    /// response such as `CREATE VIEW v`.
-    pub fn apply(&mut self, change: ContextChange) -> PolarsResult<LazyFrame> {
-        let ContextChange { edit, response } = change;
-        let table = match edit {
-            ContextEdit::SetTable { key, plan, compute } => {
+    /// Make `change`, which `resolve` gave for this context. Returns what [`SQLContext::execute`]
+    /// returns for the statement: the table that the change sets, or a response such as
+    /// `CREATE VIEW v`.
+    pub(crate) fn apply(&mut self, change: ContextChange) -> PolarsResult<LazyFrame> {
+        match change.into_change() {
+            Change::Table(edit) => self.apply_table_edit(edit),
+            Change::Responding { edit, response } => {
+                self.apply_edit(edit)?;
+                Ok(*response)
+            },
+        }
+    }
+
+    /// Make `edit`, returning the table after it.
+    fn apply_table_edit(&mut self, edit: TableEdit) -> PolarsResult<LazyFrame> {
+        match edit {
+            TableEdit::Set { key, plan, compute } => {
                 let plan = if compute {
                     plan.collect()?.lazy()
                 } else {
                     *plan
                 };
                 self.table_map.write().unwrap().insert(key, plan.clone());
-                Some(plan)
+                Ok(plan)
             },
-            ContextEdit::AddRows {
+            TableEdit::AddRows {
                 key,
                 table,
                 rows,
                 compute,
                 overwrite,
-            } => Some(self.add_rows(key, *table, *rows, compute, overwrite)?),
+            } => self.add_rows(key, *table, *rows, compute, overwrite),
+        }
+    }
+
+    fn apply_edit(&mut self, edit: ContextEdit) -> PolarsResult<()> {
+        match edit {
+            // The response takes the place of the table.
+            ContextEdit::Table(edit) => {
+                let _table = self.apply_table_edit(edit)?;
+            },
             ContextEdit::RemoveTables(keys) => {
                 let mut table_map = self.table_map.write().unwrap();
                 for key in keys {
                     table_map.remove(&key);
                 }
-                None
             },
             ContextEdit::SetView { key, view } => {
                 self.views.write().unwrap().insert(key, view);
-                None
             },
             ContextEdit::RemoveViews(keys) => {
                 let mut views = self.views.write().unwrap();
                 for key in keys {
                     views.remove(&key);
                 }
-                None
             },
             ContextEdit::SetMacro {
                 name,
                 table,
                 overloads,
-            } => {
-                self.macros.set(&name, table, overloads);
-                None
-            },
-            ContextEdit::RemoveMacro { name, table } => {
-                self.macros.remove(&name, table);
-                None
-            },
-            ContextEdit::Nothing => None,
-        };
-        Ok(response.unwrap_or_else(|| table.expect("a change without a response sets a table")))
+            } => self.macros.set(&name, table, overloads),
+            ContextEdit::RemoveMacro { name, table } => self.macros.remove(&name, table),
+            ContextEdit::Nothing => {},
+        }
+        Ok(())
     }
 
     /// The action of a catalog statement, with the queries in it resolved.
@@ -3465,10 +3477,10 @@ impl SQLContext {
         // `catalog_statement_impl` took a DROP of catalog tables.
         let (names, if_exists, _) = drop_table_parts(stmt)?;
         let keys = names_to_drop(&self.table_map.read().unwrap(), names, if_exists, "table")?;
-        Ok(ContextChange {
-            edit: ContextEdit::RemoveTables(keys),
-            response: Some(DataFrame::empty().lazy()),
-        })
+        Ok(ContextChange::responding(
+            ContextEdit::RemoveTables(keys),
+            DataFrame::empty().lazy(),
+        ))
     }
 
     // DROP VIEW <view>
@@ -3476,10 +3488,10 @@ impl SQLContext {
         let (names, if_exists, purge) = drop_table_parts(stmt)?;
         polars_ensure!(!purge, SQLInterface: "`DROP VIEW ... PURGE` is not supported");
         let keys = names_to_drop(&self.views.read().unwrap(), names, if_exists, "view")?;
-        Ok(ContextChange {
-            edit: ContextEdit::RemoveViews(keys),
-            response: Some(DataFrame::empty().lazy()),
-        })
+        Ok(ContextChange::responding(
+            ContextEdit::RemoveViews(keys),
+            DataFrame::empty().lazy(),
+        ))
     }
 
     // CREATE [OR REPLACE] [TEMPORARY] VIEW [IF NOT EXISTS] <name> [(<columns>)] AS <query>
@@ -3534,20 +3546,20 @@ impl SQLContext {
         };
         if let Some(table) = key_ignoring_case(&self.table_map.read().unwrap(), &view_name)? {
             if *if_not_exists {
-                return Ok(ContextChange {
-                    edit: ContextEdit::Nothing,
-                    response: Some(response(table)?),
-                });
+                return Ok(ContextChange::responding(
+                    ContextEdit::Nothing,
+                    response(table)?,
+                ));
             }
             polars_bail!(SQLInterface: "'{}' is a table, not a view", table);
         }
         let existing = self.find_view(&view_name)?.map(|(key, _)| key);
         if let Some(existing) = &existing {
             if *if_not_exists {
-                return Ok(ContextChange {
-                    edit: ContextEdit::Nothing,
-                    response: Some(response(existing)?),
-                });
+                return Ok(ContextChange::responding(
+                    ContextEdit::Nothing,
+                    response(existing)?,
+                ));
             }
             polars_ensure!(
                 *or_replace,
@@ -3580,13 +3592,13 @@ impl SQLContext {
         let mut lf = self.plan_view(&key, &view)?;
         self.get_frame_schema(&mut lf)?;
         let response = response(&key)?;
-        Ok(ContextChange {
-            edit: ContextEdit::SetView {
+        Ok(ContextChange::responding(
+            ContextEdit::SetView {
                 key,
                 view: Arc::new(view),
             },
-            response: Some(response),
-        })
+            response,
+        ))
     }
 
     /// `COPY (<query>) TO '<file>'`: the plan that writes the file once it is collected.
@@ -3886,10 +3898,10 @@ impl SQLContext {
                 (edit, response)
             },
         };
-        Ok(ContextChange {
+        Ok(ContextChange::responding(
             edit,
-            response: Some(df! { "Response" => [response] }?.lazy()),
-        })
+            df! { "Response" => [response] }?.lazy(),
+        ))
     }
 
     /// The error of executing an `ALTER TABLE` of `name`, which only a catalog performs.
@@ -4036,16 +4048,13 @@ impl SQLContext {
         let Some(key) = key_ignoring_case(&self.table_map.read().unwrap(), tbl)?.cloned() else {
             polars_bail!(SQLInterface: "{} requires a registered table; '{}' is not one", added.statement, tbl)
         };
-        Ok(ContextChange {
-            edit: ContextEdit::AddRows {
-                key,
-                table: Box::new(table),
-                rows: Box::new(rows),
-                compute: added.now,
-                overwrite: added.overwrite,
-            },
-            response: None,
-        })
+        Ok(ContextChange::table(TableEdit::AddRows {
+            key,
+            table: Box::new(table),
+            rows: Box::new(rows),
+            compute: added.now,
+            overwrite: added.overwrite,
+        }))
     }
 
     /// Add `rows` to registered table `key`, whose frame is `table`, or replace its rows with
@@ -4231,14 +4240,11 @@ impl SQLContext {
         let Some(key) = key_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.cloned() else {
             polars_bail!(SQLInterface: "DELETE requires a registered table; '{}' is not one", tbl)
         };
-        Ok(ContextChange {
-            edit: ContextEdit::SetTable {
-                key,
-                plan: Box::new(remaining),
-                compute: reads_target,
-            },
-            response: None,
-        })
+        Ok(ContextChange::table(TableEdit::Set {
+            key,
+            plan: Box::new(remaining),
+            compute: reads_target,
+        }))
     }
 
     /// The rows of `lf`, the table that a `DELETE` changes, that its condition leaves.
@@ -4385,14 +4391,11 @@ impl SQLContext {
         let Some(key) = key_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.cloned() else {
             polars_bail!(SQLInterface: "UPDATE requires a registered table; '{}' is not one", tbl)
         };
-        Ok(ContextChange {
-            edit: ContextEdit::SetTable {
-                key,
-                plan: Box::new(table),
-                compute: false,
-            },
-            response: None,
-        })
+        Ok(ContextChange::table(TableEdit::Set {
+            key,
+            plan: Box::new(table),
+            compute: false,
+        }))
     }
 
     /// The catalog statement of a `MERGE`, if its target resolves to a catalog table.
@@ -4432,20 +4435,17 @@ impl SQLContext {
         match key_ignoring_case(&table_map, &tbl)?.cloned() {
             Some(key) => {
                 let plan = Box::new(table_map[&key].clone().clear());
-                Ok(ContextChange {
-                    edit: ContextEdit::SetTable {
-                        key,
-                        plan,
-                        compute: false,
-                    },
-                    response: None,
-                })
+                Ok(ContextChange::table(TableEdit::Set {
+                    key,
+                    plan,
+                    compute: false,
+                }))
             },
             // `TRUNCATE TABLE IF EXISTS <tbl>` is a no-op on a missing table.
-            None if if_exists => Ok(ContextChange {
-                edit: ContextEdit::Nothing,
-                response: Some(DataFrame::empty().lazy()),
-            }),
+            None if if_exists => Ok(ContextChange::responding(
+                ContextEdit::Nothing,
+                DataFrame::empty().lazy(),
+            )),
             None => polars_bail!(SQLInterface: "table '{}' does not exist", tbl),
         }
     }
@@ -7850,12 +7850,10 @@ impl SQLContext {
             if let Some(existing) = &existing {
                 if *if_not_exists {
                     // `IF NOT EXISTS` leaves the existing table as it is.
-                    return Ok(ContextChange {
-                        edit: ContextEdit::Nothing,
-                        response: Some(
-                            df! { "Response" => [format!("CREATE TABLE {existing}")] }?.lazy(),
-                        ),
-                    });
+                    return Ok(ContextChange::responding(
+                        ContextEdit::Nothing,
+                        df! { "Response" => [format!("CREATE TABLE {existing}")] }?.lazy(),
+                    ));
                 }
                 polars_ensure!(
                     !self.views.read().unwrap().contains_key(existing),
@@ -7923,14 +7921,14 @@ impl SQLContext {
                 },
             };
             let response = df! { "Response" => [format!("CREATE TABLE {tbl_name}")] }?.lazy();
-            Ok(ContextChange {
-                edit: ContextEdit::SetTable {
+            Ok(ContextChange::responding(
+                ContextEdit::Table(TableEdit::Set {
                     key: tbl_name.to_owned(),
                     plan: Box::new(lf),
                     compute: false,
-                },
-                response: Some(response),
-            })
+                }),
+                response,
+            ))
         } else {
             unreachable!()
         }
@@ -11923,43 +11921,6 @@ enum StatementKind {
     WriteFile,
     /// It changes the tables, views or macros of the context.
     Context,
-}
-
-/// What a [`ContextChange`] changes. Table and view keys are spelled as the context holds them.
-#[derive(Clone)]
-pub(crate) enum ContextEdit {
-    /// Register `plan` as table `key`, replacing a table of that name. With `compute`, its rows
-    /// are computed first.
-    SetTable {
-        key: String,
-        plan: Box<LazyFrame>,
-        compute: bool,
-    },
-    /// Add `rows` to registered table `key`, whose frame is `table` (see `SQLContext::add_rows`).
-    AddRows {
-        key: String,
-        table: Box<LazyFrame>,
-        rows: Box<LazyFrame>,
-        compute: bool,
-        overwrite: bool,
-    },
-    RemoveTables(Vec<String>),
-    SetView {
-        key: String,
-        view: Arc<View>,
-    },
-    RemoveViews(Vec<String>),
-    SetMacro {
-        name: Ident,
-        table: bool,
-        overloads: Vec<MacroOverload>,
-    },
-    RemoveMacro {
-        name: Ident,
-        table: bool,
-    },
-    /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
-    Nothing,
 }
 
 /// The error that [`SQLContext::execute`] gives for `statement`, which the caller performs on

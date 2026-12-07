@@ -1,10 +1,14 @@
 //! What a SQL statement does, as [`SQLContext::resolve`](crate::SQLContext::resolve) gives it.
 
+use std::sync::Arc;
+
 use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
+use sqlparser::ast::Ident;
 
 use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable};
-use crate::context::ContextEdit;
+use crate::context::View;
+use crate::macros::MacroOverload;
 
 /// What a SQL statement does, resolved without running anything. The caller performs it.
 #[derive(Clone)]
@@ -20,16 +24,90 @@ pub enum SqlAction {
 }
 
 /// A change to the tables, views or macros of a [`SQLContext`](crate::SQLContext), resolved
-/// against that context. [`SQLContext::apply`](crate::SQLContext::apply) makes it.
-///
-/// Apply it to the context that resolved it, before any other change to that context: it holds
-/// the tables as they were then.
+/// against that context. [`SQLContext::execute`](crate::SQLContext::execute) makes it right after
+/// resolving it.
 #[derive(Clone)]
 pub struct ContextChange {
-    pub(crate) edit: ContextEdit,
-    /// The frame that `apply` returns, such as the `CREATE VIEW v` response. With `None`, `apply`
-    /// returns the table that `edit` registers, so `edit` must be `SetTable` or `AddRows`.
-    pub(crate) response: Option<LazyFrame>,
+    change: Change,
+}
+
+impl ContextChange {
+    /// A change to a table, which returns the table after the change.
+    pub(crate) fn table(edit: TableEdit) -> Self {
+        Self {
+            change: Change::Table(edit),
+        }
+    }
+
+    /// A change that returns `response`, such as the rows `CREATE VIEW v`.
+    pub(crate) fn responding(edit: ContextEdit, response: LazyFrame) -> Self {
+        Self {
+            change: Change::Responding {
+                edit,
+                response: Box::new(response),
+            },
+        }
+    }
+
+    pub(crate) fn into_change(self) -> Change {
+        self.change
+    }
+}
+
+/// What a [`ContextChange`] does, and what making it returns.
+#[derive(Clone)]
+pub(crate) enum Change {
+    /// A change to a table. Making it returns the table after the change.
+    Table(TableEdit),
+    /// Any change, returning `response`.
+    Responding {
+        edit: ContextEdit,
+        response: Box<LazyFrame>,
+    },
+}
+
+/// A change to one registered table. `key` is spelled as the context holds it.
+#[derive(Clone)]
+pub(crate) enum TableEdit {
+    /// Register `plan` as table `key`, replacing a table of that name. With `compute`, its rows
+    /// are computed first.
+    Set {
+        key: String,
+        plan: Box<LazyFrame>,
+        compute: bool,
+    },
+    /// Add `rows` to registered table `key`, whose frame is `table` (see `SQLContext::add_rows`).
+    AddRows {
+        key: String,
+        table: Box<LazyFrame>,
+        rows: Box<LazyFrame>,
+        compute: bool,
+        overwrite: bool,
+    },
+}
+
+/// A change to the tables, views or macros of a context. Keys are spelled as the context holds
+/// them.
+#[derive(Clone)]
+pub(crate) enum ContextEdit {
+    Table(TableEdit),
+    RemoveTables(Vec<String>),
+    SetView {
+        key: String,
+        view: Arc<View>,
+    },
+    RemoveViews(Vec<String>),
+    SetMacro {
+        name: Ident,
+        table: bool,
+        overloads: Vec<MacroOverload>,
+    },
+    RemoveMacro {
+        name: Ident,
+        table: bool,
+    },
+    /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
+    Nothing,
 }
 
 /// A change to a catalog, for the caller to perform.
@@ -86,4 +164,124 @@ pub enum TableContents {
     Empty(Schema),
     /// The rows of `CREATE TABLE ... AS`. The columns of the table are those of the rows.
     Filled(Box<LazyFrame>),
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_core::prelude::*;
+    use polars_lazy::prelude::*;
+
+    use super::{ContextChange, SqlAction};
+    use crate::{QueryParams, SQLContext};
+
+    fn context() -> SQLContext {
+        let ctx = SQLContext::new();
+        ctx.register("df", df! { "a" => [1i64, 2, 3] }.unwrap().lazy());
+        ctx
+    }
+
+    fn no_params() -> QueryParams {
+        QueryParams::default()
+    }
+
+    fn one_param() -> QueryParams {
+        QueryParams::Positional(vec![Scalar::new(DataType::Int64, AnyValue::Int64(1))])
+    }
+
+    fn context_change(ctx: &mut SQLContext, query: &str, params: &QueryParams) -> ContextChange {
+        match ctx.resolve(query, vec![], params) {
+            Ok(SqlAction::Context(change)) => *change,
+            Ok(_) => panic!("{query}: expected a context change"),
+            Err(e) => panic!("{query}: {e}"),
+        }
+    }
+
+    #[test]
+    fn resolve_context_change_applied() {
+        let mut ctx = context();
+        let change = context_change(&mut ctx, "INSERT INTO df VALUES ($1)", &one_param());
+        // Resolving changes nothing; applying does.
+        assert_eq!(table_a(&mut ctx, "df"), [Some(1), Some(2), Some(3)]);
+        let table = ctx.apply(change).unwrap().collect().unwrap();
+        assert_eq!(table.height(), 4);
+        assert_eq!(
+            table_a(&mut ctx, "df"),
+            [Some(1), Some(1), Some(2), Some(3)]
+        );
+
+        // The new rows read the table, so applying computes them first.
+        let change = context_change(
+            &mut ctx,
+            "INSERT INTO df SELECT a + 10 AS a FROM df",
+            &no_params(),
+        );
+        ctx.apply(change).unwrap().collect().unwrap();
+        assert_eq!(table_a(&mut ctx, "df").len(), 8);
+
+        let change = context_change(
+            &mut ctx,
+            "CREATE TABLE t AS SELECT a FROM df WHERE a > 10",
+            &no_params(),
+        );
+        assert_eq!(ctx.get_tables(), ["df"]);
+        let response = ctx.apply(change).unwrap().collect().unwrap();
+        assert_eq!(response, df! { "Response" => ["CREATE TABLE t"] }.unwrap());
+        assert_eq!(
+            table_a(&mut ctx, "t"),
+            [Some(11), Some(11), Some(12), Some(13)]
+        );
+
+        let change = context_change(&mut ctx, "DROP TABLE t", &no_params());
+        ctx.apply(change).unwrap().collect().unwrap();
+        assert_eq!(ctx.get_tables(), ["df"]);
+    }
+
+    #[test]
+    #[cfg(feature = "csv")]
+    fn resolve_copy_from_applied() {
+        let name = format!("polars_sql_copy_from_{}.csv", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Without a header, as `COPY ... FROM` reads CSV by default.
+        std::fs::write(&path, "7\n8\n").unwrap();
+        let file = path.to_str().unwrap().replace('\\', "/");
+        let mut ctx = context();
+        let change = context_change(&mut ctx, &format!("COPY df FROM '{file}'"), &no_params());
+        assert_eq!(table_a(&mut ctx, "df").len(), 3);
+        ctx.apply(change).unwrap().collect().unwrap();
+        assert_eq!(table_a(&mut ctx, "df").len(), 5);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The rows of these changes are computed when the change is applied: only `apply` fails.
+    #[test]
+    fn resolve_computes_nothing() {
+        let file =
+            std::env::temp_dir().join(format!("polars_sql_copy_bad_{}.csv", std::process::id()));
+        std::fs::write(&file, "x\n").unwrap();
+        let file = file.to_str().unwrap().replace('\\', "/");
+        for query in [
+            "INSERT INTO t (a) VALUES (2147483648)".to_string(),
+            "INSERT INTO t SELECT CAST(s AS INT) AS a, s FROM t".to_string(),
+            "DELETE FROM t WHERE a IN (SELECT CAST(s AS INT) FROM t)".to_string(),
+            #[cfg(feature = "csv")]
+            format!("COPY t (a) FROM '{file}'"),
+        ] {
+            let mut ctx = SQLContext::new();
+            let t = df! { "a" => [1i32], "s" => ["x"] }.unwrap();
+            ctx.register("t", t.lazy());
+            let change = context_change(&mut ctx, &query, &no_params());
+            assert!(ctx.apply(change).is_err(), "{query}");
+            let a = ctx.execute("SELECT a FROM t").unwrap().collect().unwrap();
+            assert_eq!(a, df! { "a" => [1i32] }.unwrap(), "{query}");
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    fn table_a(ctx: &mut SQLContext, table: &str) -> Vec<Option<i64>> {
+        let rows = ctx
+            .execute(&format!("SELECT a FROM {table} ORDER BY a"))
+            .unwrap();
+        let rows = rows.collect().unwrap();
+        rows.column("a").unwrap().i64().unwrap().to_vec()
+    }
 }
