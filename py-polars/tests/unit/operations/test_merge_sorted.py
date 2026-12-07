@@ -636,8 +636,8 @@ def test_merge_sorted_maintain_order_leading_nulls_across_morsels(
 
 
 def test_merge_sorted_maintain_order_trailing_nulls_across_morsels() -> None:
-    # Note that this behavior is *not* actually supported by polars. We just want to get a
-    # heads-up when it breaks.
+    # Note that this behavior is *not* actually supported by polars. We just want to
+    # get a heads-up when it breaks.
     left = pl.DataFrame(
         {"k": [1] * 4 + [None] * 1020, "side": "l"},
         schema={"k": pl.Int64, "side": pl.String},
