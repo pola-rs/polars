@@ -32,6 +32,7 @@ mod index_search;
 mod input_schema;
 mod integer_literals;
 mod list;
+mod literal_boolean;
 mod literal_origin;
 #[cfg(feature = "dtype-map")]
 mod map;
@@ -443,6 +444,9 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                     bytes::infer,
                 )),
                 FunctionExpr::Boolean(f) => {
+                    if let Some(node) = literal_boolean::call(f, input, scope, depth) {
+                        return Some(node);
+                    }
                     let output = input.is_empty().then(|| f.to_string().into());
                     Some(function_call(
                         f,

@@ -1,4 +1,5 @@
 use polars_core::prelude::DataType;
+use polars_core::utils::materialize_dyn_int;
 use polars_dtype_spec::{Diagnostic, Operand, unsupported};
 
 use super::representation::dtype_enabled;
@@ -8,15 +9,28 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType,
     if !matches!(op, Operator::FloorDivide | Operator::Modulus) {
         return None;
     }
+    if matches!(op, Operator::FloorDivide) && !cfg!(feature = "round_series") {
+        return None;
+    }
+    if let [Operand::IntLiteral(a), Operand::IntLiteral(b)] = inputs {
+        let stable = [a, b]
+            .into_iter()
+            .all(|v| materialize_dyn_int(*v).dtype() == DataType::Int32)
+            && !(op == Operator::FloorDivide && *a == i128::from(i32::MIN) && *b == -1);
+        return Some(if stable {
+            Ok(DataType::Int32)
+        } else {
+            Err(unsupported(
+                "literal pair has no proven stable default integer width",
+            ))
+        });
+    }
     let (peer, value, index) = match inputs {
         [Operand::Typed(peer), Operand::IntLiteral(value)] => (peer, *value, 1),
         [Operand::IntLiteral(value), Operand::Typed(peer)] => (peer, *value, 0),
         _ => return None,
     };
     let (lo, hi) = int_bounds(peer)?;
-    if matches!(op, Operator::FloorDivide) && !cfg!(feature = "round_series") {
-        return Some(Err(unsupported("floor division needs round_series")));
-    }
     if !dtype_enabled(peer) {
         return Some(Err(
             unsupported("typed integer lane is not enabled").operand(1 - index)

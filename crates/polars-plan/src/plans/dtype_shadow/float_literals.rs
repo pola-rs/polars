@@ -38,7 +38,7 @@ pub(super) fn bind(
     }
 }
 
-fn unaliased(mut expr: &Expr) -> &Expr {
+pub(super) fn unaliased(mut expr: &Expr) -> &Expr {
     for _ in 0..8 {
         let Expr::Alias(input, _) = expr else {
             break;

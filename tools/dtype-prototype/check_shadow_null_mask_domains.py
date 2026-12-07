@@ -142,9 +142,7 @@ def test_binary_offset_via_explicit_storage_producer(shadow_report):
             pl.lit(""), [False], {"typed": "String"}, False, id="string-scalar"
         ),
         pytest.param(pl.lit(-2), [False], {"int": "-2"}, False, id="dynamic-integer"),
-        pytest.param(
-            pl.lit(1.5), [False], {"float": "1.5"}, True, id="dynamic-float-gap"
-        ),
+        pytest.param(pl.lit(1.5), [False], {"float": "1.5"}, False, id="dynamic-float"),
         pytest.param(
             pl.lit(pl.Series([float("nan"), None], dtype=pl.Float32)),
             [False, True],

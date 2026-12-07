@@ -36,6 +36,9 @@ pub(super) fn primitive_pair(
     if matches!(op, TruncDivide) && !cfg!(feature = "round_series") {
         return Some(Err(unsupported("truncating division needs round_series")));
     }
+    if op.is_comparison() && lhs.is_integer() != rhs.is_integer() {
+        return Some(Ok(DataType::Boolean));
+    }
 
     // True division intentionally produces a floating result even when a wide
     // integer cannot be represented exactly as Float64.

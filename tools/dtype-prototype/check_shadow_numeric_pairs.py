@@ -144,7 +144,9 @@ def test_float_trunc_and_rust_division_differ(
     assert values == expected
 
 
-def test_no_exact_comparison_domain_for_wide_integer_and_float(shadow_report):
+def test_wide_integer_float_comparison_does_not_need_a_common_storage_dtype(
+    shadow_report,
+):
     q = pl.LazyFrame(
         {"a": [2**53 + 1], "b": [float(2**53)]}, schema={"a": pl.Int64, "b": pl.Float64}
     ).select(out=A == B)
@@ -152,7 +154,7 @@ def test_no_exact_comparison_domain_for_wide_integer_and_float(shadow_report):
     (r,) = shadow_report()["schema_records"]
     assert r["source_path"] == "Expr.BinaryExpr.Eq"
     assert r["planned"] == "Boolean"
-    assert r["oracle"] is None and r["diagnostic_kind"] == "Unsupported"
+    assert r["oracle"] == "Boolean" and r["plan_matches"] is True
 
 
 def test_typed_float_compares_exactly_with_narrow_integer(shadow_report):
