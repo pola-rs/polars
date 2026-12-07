@@ -585,6 +585,7 @@ def _scan_with_equality_deletes(
     include_file_paths: str | None = None,
     extra_columns: Literal["ignore", "raise"] = "ignore",
     parallel: Literal["auto", "columns", "row_groups"] = "auto",
+    file_row_position: str | None = None,
 ) -> pl.LazyFrame:
     from polars.io.scan_options.cast_options import ScanCastOptions
 
@@ -602,6 +603,7 @@ def _scan_with_equality_deletes(
             "iceberg",
             (position_deletes or {}, {}, (groups, files)),
         ),
+        _file_row_position=file_row_position,
     )
 
 
@@ -1488,3 +1490,285 @@ def test_scan_row_deletions_invalid_position_delete_file(
 
     with pytest.raises(pl.exceptions.ComputeError, match=match):
         q.collect()
+
+
+def _position_scan(
+    tmp_path: Path, write_position_deletes: WritePositionDeletes, with_deletes: bool
+) -> tuple[pl.LazyFrame, pl.DataFrame]:
+    """A scan of four files with file paths and positions, and its live rows."""
+    # Row groups of 2 rows, so the reader skips row groups and emits several morsels.
+    sizes = [7, 0, 3, 6]
+    sources = []
+    for i, n in enumerate(sizes):
+        path = tmp_path / f"d{i}.parquet"
+        pl.DataFrame({"v": [10 * i + j for j in range(n)]}).write_parquet(
+            path, row_group_size=2
+        )
+        sources.append(str(path))
+    # File 2 loses every row.
+    deletes = {0: [1, 2, 5], 2: [0, 1, 2], 3: [0, 4]} if with_deletes else {}
+    q = pl.scan_parquet(
+        sources,
+        include_file_paths="path",
+        _deletion_files=(  # type: ignore[arg-type]
+            "iceberg",
+            (
+                {i: [write_position_deletes(pl.Series(p))] for i, p in deletes.items()},
+                {},
+            ),
+        ),
+        _file_row_position="pos",
+    )
+    expect = pl.DataFrame(
+        [
+            (10 * i + j, sources[i], j)
+            for i, n in enumerate(sizes)
+            for j in range(n)
+            if j not in deletes.get(i, [])
+        ],
+        schema={"v": pl.Int64, "path": pl.String, "pos": pl.get_index_type()},
+        orient="row",
+    )
+    return q, expect
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("force_empty_capabilities", ["0", "1"])
+@pytest.mark.parametrize("with_deletes", [False, True])
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda q: q,
+        lambda q: q.select("pos"),
+        lambda q: q.select("v"),
+        lambda q: q.with_row_index(offset=5),
+        # Without deletes, the reader filters and skips row groups.
+        lambda q: q.filter(pl.col("v") >= 33),
+        lambda q: q.filter(pl.col("v") >= 33).select("pos"),
+        lambda q: q.with_row_index().filter(pl.col("v") >= 33),
+        lambda q: q.filter(pl.col("pos") == 3),
+        lambda q: q.filter(pl.col("pos") == 3).select("v"),
+        lambda q: q.slice(2, 4),
+        lambda q: q.with_row_index().tail(3),
+        # Without deletes, the two scans merge.
+        lambda q: pl.concat([q, q]),
+    ],
+    ids=[
+        "all",
+        "position_only",
+        "position_dropped",
+        "row_index",
+        "filter",
+        "filter_position_only",
+        "row_index_filter",
+        "filter_on_position",
+        "position_only_in_filter",
+        "slice",
+        "row_index_tail",
+        "concat",
+    ],
+)
+def test_scan_file_row_position(
+    tmp_path: Path,
+    write_position_deletes: WritePositionDeletes,
+    plmonkeypatch: PlMonkeyPatch,
+    force_empty_capabilities: str,
+    with_deletes: bool,
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+) -> None:
+    plmonkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", force_empty_capabilities
+    )
+    q, expect = _position_scan(tmp_path, write_position_deletes, with_deletes)
+    assert_frame_equal(query(q).collect(), query(expect.lazy()).collect())
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("force_empty_capabilities", ["0", "1"])
+def test_scan_file_row_position_single_file_tail(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, force_empty_capabilities: str
+) -> None:
+    plmonkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", force_empty_capabilities
+    )
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [10, 11, 12]}).write_parquet(path)
+    q = pl.scan_parquet(path, _file_row_position="pos").with_row_index().tail(2)
+
+    expect = pl.DataFrame(
+        {"index": [1, 2], "v": [11, 12], "pos": [1, 2]},
+        schema={
+            "index": pl.get_index_type(),
+            "v": pl.Int64,
+            "pos": pl.get_index_type(),
+        },
+    )
+    assert_frame_equal(q.collect(), expect)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("force_empty_capabilities", ["0", "1"])
+def test_scan_file_row_position_name_in_file_under_mapping(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, force_empty_capabilities: str
+) -> None:
+    import pyarrow as pa
+
+    from polars.io.scan_options.cast_options import ScanCastOptions
+
+    plmonkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", force_empty_capabilities
+    )
+    # Renamed columns: the file still stores `pos` and the internal position name.
+    path = _iceberg_parquet(
+        tmp_path / "d.parquet",
+        row_group_size=2,
+        pos=(1, pa.array([7, 7, 7, 7, 7], pa.int64())),
+        __POLARS_PHYSICAL_POSITION=(2, pa.array([8, 8, 8, 8, 8], pa.int64())),
+    )
+    table_schema = _iceberg_schema(a=(1, pa.int64()), b=(2, pa.int64()))
+    q = pl.scan_parquet(
+        path,
+        schema={"a": pl.Int64, "b": pl.Int64},
+        cast_options=ScanCastOptions._default_iceberg(),
+        _column_mapping=("iceberg-column-mapping", table_schema, None),  # type: ignore[arg-type]
+        _file_row_position="pos",
+    )
+
+    expect = pl.LazyFrame(
+        {"a": [7] * 5, "b": [8] * 5, "pos": [0, 1, 2, 3, 4]},
+        schema={"a": pl.Int64, "b": pl.Int64, "pos": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect(), expect.collect())
+    filtered = q.filter(pl.col("pos") >= 3).select("a")
+    assert_frame_equal(
+        filtered.collect(), expect.filter(pl.col("pos") >= 3).select("a").collect()
+    )
+
+
+@pytest.mark.write_disk
+def test_scan_file_row_position_name_conflict(tmp_path: Path) -> None:
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [1]}).write_parquet(path)
+
+    with pytest.raises(pl.exceptions.DuplicateError):
+        pl.scan_parquet(path, _file_row_position="v").collect()
+    # A user schema adds the row index after the check against the schema.
+    with pytest.raises(pl.exceptions.DuplicateError):
+        pl.scan_parquet(
+            path, schema={"v": pl.Int64}, row_index_name="p", _file_row_position="p"
+        ).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_file_ids(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    paths = []
+    for i in range(3):
+        paths.append(tmp_path / f"d{i}.parquet")
+        pl.DataFrame({"v": [10 * i, 10 * i + 1, 10 * i + 2]}).write_parquet(paths[-1])
+    deletes = tmp_path / "p.parquet"
+    pl.DataFrame({"file_path": [""], "pos": [1]}).write_parquet(deletes)
+    # Statistics that skip the first file on `v >= 10`.
+    idx = pl.get_index_type()
+    stats = pl.DataFrame(
+        {"len": [3] * 3, "v_nc": [0] * 3, "v_min": [0, 10, 20], "v_max": [2, 12, 22]},
+        schema={"len": idx, "v_nc": idx, "v_min": pl.Int64, "v_max": pl.Int64},
+    )
+    q = pl.scan_parquet(
+        paths,
+        _expand_paths=False,
+        _table_statistics=stats,
+        _deletion_files=("iceberg", ({2: [str(deletes)]}, {})),
+        _file_row_position="p",
+        _file_ids=("f", [7, 8, 9]),
+    )
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    out = q.filter(pl.col("v") >= 10).collect()
+    assert "allows skipping 1 / 3 files" in capfd.readouterr().err
+    expect = pl.DataFrame(
+        {"v": [10, 11, 12, 20, 22], "p": [0, 1, 2, 0, 2], "f": [8, 8, 8, 9, 9]},
+        schema={"v": pl.Int64, "p": idx, "f": pl.UInt32},
+    )
+    assert_frame_equal(out, expect)
+    ids = pl.DataFrame({"f": [7, 7, 7, 8, 8, 8, 9, 9]}, schema={"f": pl.UInt32})
+    assert_frame_equal(q.select("f").collect(), ids)
+    assert_frame_equal(q.filter(pl.col("f") == 9).collect(), expect.tail(2))
+    with pytest.raises(pl.exceptions.ShapeError):
+        pl.scan_parquet(paths, _expand_paths=False, _file_ids=("f", [0, 1])).collect()
+    # Ids follow the given paths, which expansion could change.
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        pl.scan_parquet(paths, _file_ids=("f", [0, 1, 2])).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_file_row_position_ignores_statistics_of_file_column(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [1, 2], "pos": [7, 7]}).write_parquet(path)
+    # Statistics of the file's own `pos` column, which the scan does not read.
+    stats = pl.DataFrame(
+        {"len": [2], "pos_min": [7], "pos_max": [7], "pos_nc": [0]},
+        schema={
+            "len": pl.get_index_type(),
+            "pos_min": pl.get_index_type(),
+            "pos_max": pl.get_index_type(),
+            "pos_nc": pl.get_index_type(),
+        },
+    )
+    q = pl.scan_parquet(
+        path,
+        schema={"v": pl.Int64},
+        extra_columns="ignore",
+        _table_statistics=stats,
+        _file_row_position="pos",
+    )
+
+    out = q.filter(pl.col("pos") == 0).collect()
+    expect = pl.DataFrame(
+        {"v": [1], "pos": [0]}, schema={"v": pl.Int64, "pos": pl.get_index_type()}
+    )
+    assert_frame_equal(out, expect)
+
+
+@pytest.mark.write_disk
+def test_scan_file_row_position_equality_deletes(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import pyarrow as pa
+
+    sources = [
+        _iceberg_parquet(
+            tmp_path / f"d{i}.parquet",
+            row_group_size=2,
+            id=(1, pa.array(ids, pa.int64())),
+        )
+        for i, ids in enumerate([[1, 2, 3, 4], [5, 6, 7]])
+    ]
+    schema = _iceberg_schema(id=(1, pa.int64()))
+    delete = _iceberg_parquet(
+        tmp_path / "e.parquet", id=(1, pa.array([2, 7], pa.int64()))
+    )
+    q = _scan_with_equality_deletes(
+        sources,
+        schema,
+        [(schema, None, [(delete, 2)])],
+        {0: (1, [0]), 1: (1, [0])},
+        file_row_position="pos",
+    )
+
+    expect = pl.DataFrame(
+        {"id": [1, 3, 4, 5, 6], "pos": [0, 2, 3, 0, 1]},
+        schema={"id": pl.Int64, "pos": pl.get_index_type()},
+    )
+    out, log = _collect_verbose(q, plmonkeypatch, capfd)
+    assert_frame_equal(out, expect)
+    assert _probe_lines(log) == {0: "single pass", 1: "single pass"}
+    assert_frame_equal(_two_passes(q).collect(), expect)
+    # The post stage attaches the position before the probe.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+    assert_frame_equal(q.collect(), expect)

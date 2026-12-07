@@ -13,6 +13,7 @@ use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_ensure};
+use polars_io::RowIndex;
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
 use polars_plan::dsl::{MissingColumnsPolicy, ScanSource};
 use polars_utils::IdxSize;
@@ -27,6 +28,9 @@ use crate::nodes::io_sources::multi_scan::components::equality_keys::{
     EqualityProbeInit, EqualityProbeRead,
 };
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
+use crate::nodes::io_sources::multi_scan::components::physical_position::{
+    DerivedColumn, DerivedColumns, DerivedKind, PhysicalPosition, hidden_position_name,
+};
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::components::reader_operation_pushdown::ReaderOperationPushdown;
@@ -484,6 +488,8 @@ async fn start_reader_impl(
     args_this_file: StartReaderArgsPerFile,
 ) -> PolarsResult<StartedReaderState> {
     let StartReaderArgsConstant {
+        file_row_position,
+        source_metadata,
         hive_parts,
         final_output_schema,
         output_schema_after_predicate,
@@ -551,12 +557,71 @@ async fn start_reader_impl(
 
     let mut extra_ops_post = extra_ops_this_file;
 
+    let mut derived = Vec::new();
+    if let Some(name) = file_row_position.filter(|name| final_output_schema.contains(name)) {
+        derived.push(DerivedColumn {
+            name,
+            kind: DerivedKind::Position,
+        });
+    }
+    if let Some(file_ids) = source_metadata
+        .file_ids
+        .filter(|f| final_output_schema.contains(&f.name))
+    {
+        derived.push(DerivedColumn {
+            kind: DerivedKind::FileId(file_ids.ids[scan_source_idx]),
+            name: file_ids.name,
+        });
+    }
+
+    // The position takes the reader's row-index slot if it has one, else post attaches it.
+    let mut physical_position = None;
+    let position = if derived.iter().any(|d| d.kind.needs_position()) {
+        let physical_schema = reader.file_schema().await?;
+        let name = hidden_position_name(|name| {
+            physical_schema.contains(name)
+                || final_output_schema.contains(name)
+                || equality_probe
+                    .as_ref()
+                    .is_some_and(|p| p.key_names().iter().any(|k| k.as_str() == name))
+        });
+        Some(
+            if reader_capabilities.contains(ReaderCapabilities::ROW_INDEX) {
+                physical_position = Some(RowIndex {
+                    name: name.clone(),
+                    offset: 0,
+                });
+                PhysicalPosition::Reader(name)
+            } else {
+                PhysicalPosition::Post(name)
+            },
+        )
+    } else {
+        None
+    };
+    let position_in_post = position.as_ref().is_some_and(|p| p.is_post());
+    let derived_columns = (!derived.is_empty()).then_some(DerivedColumns {
+        position,
+        columns: derived,
+    });
+
+    // Derived columns exist only in post.
+    let predicate_reads_derived = derived_columns.as_ref().is_some_and(|c| {
+        c.columns.iter().any(|d| {
+            extra_ops_post
+                .predicate
+                .as_ref()
+                .is_some_and(|p| p.scan_io_predicate.reads_column(&d.name))
+        })
+    });
     // With a probe, the reader may only run an infallible predicate, as it sees deleted rows.
-    let keep_predicate_in_post = equality_probe.is_some()
+    let fallible_with_probe = equality_probe.is_some()
         && extra_ops_post
             .predicate
             .as_ref()
             .is_some_and(|p| p.fallible);
+    // A reader filter would drop rows before post attaches the position.
+    let keep_predicate_in_post = predicate_reads_derived || position_in_post || fallible_with_probe;
 
     let (
         mut projection_to_reader,
@@ -567,6 +632,7 @@ async fn start_reader_impl(
         external_filter_mask,
     ) = ReaderOperationPushdown {
         file_projection: file_projection.clone(),
+        physical_position,
         reader_capabilities,
         external_filter_mask: external_filter_mask.clone(),
         keep_predicate_in_post,
@@ -579,7 +645,7 @@ async fn start_reader_impl(
             (false, false) => None,
             (true, false) => Some("reader"),
             (true, true) => Some("reader and after probe"),
-            (false, true) if keep_predicate_in_post => Some("after probe (fallible)"),
+            (false, true) if fallible_with_probe => Some("after probe (fallible)"),
             (false, true) => Some("after probe"),
         };
     }
@@ -818,6 +884,7 @@ async fn start_reader_impl(
 
     // Post-applied row index, slice and row deletions depend on the row position.
     let maintain_order = maintain_order
+        || position_in_post
         || extra_ops_post.row_index.is_some()
         || extra_ops_post.pre_slice.is_some()
         || external_filter_mask.is_some();
@@ -873,6 +940,7 @@ async fn start_reader_impl(
         }
 
         ApplyExtraOps::Uninitialized {
+            derived_columns,
             final_output_schema,
             projection: projection_to_post,
             cast_columns_policy,

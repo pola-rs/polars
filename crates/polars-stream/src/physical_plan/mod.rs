@@ -25,7 +25,7 @@ use polars_plan::dsl::StrptimeOptions;
 use polars_plan::dsl::deletion::DeletionFilesList;
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnsUdf, ExtraColumnsPolicy, FileSinkOptions, MissingColumnsPolicy,
-    PartitionedSinkOptionsIR, PredicateFileSkip, ScanSources, TableStatistics,
+    PartitionedSinkOptionsIR, PredicateFileSkip, ScanSources, SourceMetadata, TableStatistics,
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
@@ -458,6 +458,8 @@ pub enum PhysNodeKind {
 
         hive_parts: Option<HivePartitionsDf>,
         include_file_paths: Option<PlSmallStr>,
+        file_row_position: Option<PlSmallStr>,
+        source_metadata: Box<SourceMetadata>,
         cast_columns_policy: CastColumnsPolicy,
         extra_columns_policy: ExtraColumnsPolicy,
         missing_columns_policy: MissingColumnsPolicy,

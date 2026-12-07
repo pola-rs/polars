@@ -650,6 +650,11 @@ pub(crate) fn into_py(py: Python<'_>, plan: &IR) -> PyResult<Py<PyAny>> {
             unified_scan_args,
             maintain_order: _,
         } => {
+            if unified_scan_args.derived_columns().next().is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "scan with scan-derived columns",
+                ));
+            }
             Scan {
                 paths: {
                     let paths = sources

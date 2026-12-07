@@ -8,6 +8,7 @@ pub mod equality_deletes;
 pub mod equality_keys;
 pub mod errors;
 pub mod forbid_extra_columns;
+pub mod physical_position;
 pub mod physical_slice;
 pub mod predicate;
 pub mod projection;

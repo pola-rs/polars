@@ -917,6 +917,8 @@ fn lower_ir_inner(
                     "pre_slice"
                 } else if unified_scan_args.include_file_paths.is_some() {
                     "include_file_paths"
+                } else if unified_scan_args.derived_columns().next().is_some() {
+                    "scan-derived columns"
                 } else if unified_scan_args.row_index.is_some() {
                     "row_index"
                 } else if predicate.is_some() {
@@ -1131,6 +1133,10 @@ fn lower_ir_inner(
                     let cloud_options = unified_scan_args.cloud_options.clone().map(Arc::new);
                     let file_schema = file_info.schema;
 
+                    let derived_columns: Vec<&str> = unified_scan_args
+                        .derived_columns()
+                        .map(|(name, _)| name.as_str())
+                        .collect();
                     let (projected_schema, file_schema) =
                         multi_scan::functions::resolve_projections::resolve_projections(
                             &output_schema,
@@ -1145,6 +1151,7 @@ fn lower_ir_inner(
                                 .include_file_paths
                                 .as_ref()
                                 .map(|x| x.as_str()),
+                            &derived_columns,
                         );
 
                     let file_projection_builder = ProjectionBuilder::new(
@@ -1216,6 +1223,8 @@ fn lower_ir_inner(
                         missing_columns_policy: unified_scan_args.missing_columns_policy,
                         forbid_extra_columns,
                         include_file_paths: unified_scan_args.include_file_paths,
+                        file_row_position: unified_scan_args.file_row_position,
+                        source_metadata: Box::new(unified_scan_args.source_metadata),
                         deletion_files,
                         table_statistics: unified_scan_args.table_statistics,
                         file_schema,

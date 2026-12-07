@@ -25,7 +25,7 @@ use polars_utils::python_function::PythonObject;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonScanSource;
-use crate::dsl::{DslPlan, FileScanIR, UnifiedScanArgs};
+use crate::dsl::{DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
 use crate::plans::hive::HivePartitionsDf;
 #[cfg(feature = "python")]
 use crate::plans::iterator::ArenaLpIter;
@@ -647,8 +647,6 @@ fn rebuild_scan_from_expanded(
     expanded_dsl: &DslPlan,
     row_index_in_live_filter: bool,
 ) -> PolarsResult<()> {
-    use crate::dsl::FileScanDsl;
-
     let IR::Scan {
         sources,
         scan_type,
@@ -658,7 +656,7 @@ fn rebuild_scan_from_expanded(
         hive_parts,
         predicate: _,
         predicate_file_skip_applied: _,
-        output_schema: _,
+        output_schema,
         maintain_order: _,
     } = scan_ir
     else {
@@ -695,6 +693,8 @@ fn rebuild_scan_from_expanded(
         missing_columns_policy,
         extra_columns_policy,
         include_file_paths: _include_file_paths @ None,
+        file_row_position,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions,
@@ -721,6 +721,15 @@ fn rebuild_scan_from_expanded(
     unified_scan_args.table_statistics = table_statistics.clone();
     unified_scan_args.row_count = *row_count;
     unified_scan_args.normalize_deletes(resolved_sources.len())?;
+    unified_scan_args.file_row_position = file_row_position.clone();
+    unified_scan_args.source_metadata = source_metadata.clone();
+    // Also the values of columns pruned below.
+    (unified_scan_args.source_metadata).validate(resolved_sources.len())?;
+    // After projection pushdown, keep only the computed columns it kept.
+    if let Some(output_schema) = output_schema.as_ref() {
+        (unified_scan_args.file_row_position).take_if(|n| !output_schema.contains(n));
+        (unified_scan_args.source_metadata.file_ids).take_if(|f| !output_schema.contains(&f.name));
+    }
 
     // Without statistics (e.g. `use_metadata_statistics=False`) no files are skipped.
     if row_index_in_live_filter
@@ -842,6 +851,38 @@ fn rebuild_scan_from_expanded(
             },
             hive_options.try_parse_dates,
         )?;
+    }
+
+    if unified_scan_args.derived_columns().next().is_some() {
+        #[cfg(feature = "parquet")]
+        let is_parquet = matches!(**resolved_scan_type, FileScanDsl::Parquet { .. });
+        #[cfg(not(feature = "parquet"))]
+        let is_parquet = false;
+        // Hive columns, given or parsed from the paths, hold other values.
+        let hive_schema = hive_parts.as_ref().map(|h| h.schema().clone());
+        let hive_names: Vec<&str> = hive_schema
+            .iter()
+            .flat_map(|s| s.iter_names().map(|n| n.as_str()))
+            .collect();
+        unified_scan_args.resolve_derived_columns(
+            is_parquet,
+            sources.len(),
+            Arc::make_mut(&mut file_info.schema),
+            true,
+            &hive_names,
+        )?;
+        // The provider's request kept these names: the scan computes them.
+        let derived: Vec<PlSmallStr> = unified_scan_args
+            .derived_columns()
+            .map(|(name, _)| name.clone())
+            .collect();
+        if let Some(projection) = unified_scan_args.projection.as_mut() {
+            *projection = projection
+                .iter()
+                .filter(|n| !derived.contains(n))
+                .cloned()
+                .collect();
+        }
     }
     Ok(())
 }
