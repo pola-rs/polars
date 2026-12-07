@@ -26,6 +26,7 @@ pub enum Operation {
     Covariance,
     TrueDivide,
     ConcatList,
+    ListContains,
     Field(String),
     Cast { target: DataType, strict: bool },
 }
@@ -121,6 +122,9 @@ pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
         (Operation::TrueDivide, [a, b]) => true_divide(a, b),
         (Operation::ConcatList, [a, b]) => integer_list(a, b),
         (Operation::ConcatList, [_, ..]) => Err(Unsupported("only binary concat_list covered")),
+        (Operation::ListContains, [items, needle]) => {
+            list_contains(items.dtype()?, needle.dtype()?)
+        },
         (Operation::Field(name), [arg]) => structural::field(arg.dtype()?, &name),
         (Operation::Cast { target, strict }, [arg]) => {
             if !covered(&target) {
@@ -131,6 +135,21 @@ pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
         },
         _ => Err(Invalid("wrong number of operands")),
     }
+}
+
+fn list_contains(items: &DataType, needle: &DataType) -> Resolution {
+    let DataType::List(element) = items else {
+        return Err(NotTyped::Invalid("list.contains requires a list"));
+    };
+    if !element.is_numeric() || !needle.is_numeric() {
+        return Err(NotTyped::Unsupported("only numeric membership covered"));
+    }
+    if element.is_float() != needle.is_float() {
+        return Err(NotTyped::Invalid(
+            "float membership requires two float dtypes",
+        ));
+    }
+    Ok(DataType::Boolean)
 }
 
 fn concat_item(dt: &DataType) -> (&DataType, usize) {

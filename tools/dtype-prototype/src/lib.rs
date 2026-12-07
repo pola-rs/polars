@@ -63,6 +63,7 @@ fn resolve(
             "cov" => Operation::Covariance,
             "truediv" => Operation::TrueDivide,
             "concat_list" => Operation::ConcatList,
+            "list.contains" => Operation::ListContains,
             _ => return Ok(("unsupported", None, Some("operation outside the prototype"))),
         },
         _ => return Err(PyValueError::new_err("unexpected static parameters")),
