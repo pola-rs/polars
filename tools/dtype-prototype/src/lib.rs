@@ -104,6 +104,8 @@ fn resolve(
                 return Err(PyValueError::new_err("missing static parameter"));
             },
             "arr.dot" => Operation::ArrayDot,
+            "add" => Operation::Add,
+            "list.get" => Operation::ListGet,
             "concat_arr" => Operation::ConcatArray,
             "cov" => Operation::Covariance,
             "truediv" => Operation::TrueDivide,

@@ -1,4 +1,5 @@
 mod diagnostic;
+mod signatures;
 mod structural;
 mod validity;
 
@@ -27,6 +28,8 @@ impl Operand {
 #[derive(Debug)]
 pub enum Operation {
     ConcatArray,
+    Add,
+    ListGet,
     ArrayDot,
     ListToArray { width: usize },
     Covariance,
@@ -42,6 +45,7 @@ impl Operation {
         let valid = match self {
             Self::ConcatArray | Self::ConcatList => n > 0,
             Self::ListToArray { .. } | Self::Field(_) | Self::Cast { .. } => n == 1,
+            Self::Add | Self::ListGet => n == 2,
             Self::ArrayDot | Self::Covariance | Self::TrueDivide | Self::ListContains => n == 2,
         };
         if valid {
@@ -71,18 +75,10 @@ pub fn resolve(op: Operation, inputs: &[Operand]) -> Resolution {
 fn infer(op: Operation, inputs: &[Operand]) -> Resolution {
     use DataType::*;
     match (op, inputs) {
-        (Operation::ConcatArray, [first, rest @ ..]) => {
-            let (element, mut width) = concat_item(first.dtype(0)?);
-            for (i, input) in rest.iter().enumerate() {
-                let (next, n) = concat_item(input.dtype(i + 1)?);
-                if element != next {
-                    return Err(invalid("concat_arr element dtypes must match").operand(i + 1));
-                }
-                width = width
-                    .checked_add(n)
-                    .ok_or_else(|| invalid("array width overflow"))?;
-            }
-            Ok(Array(Box::new(element.clone()), width))
+        (Operation::ConcatArray, [first, rest @ ..]) => signatures::concat_array(first, rest),
+        (Operation::Add, [a, b]) => signatures::add(a.dtype(0)?, b.dtype(1)?),
+        (Operation::ListGet, [items, index]) => {
+            signatures::list_get(items.dtype(0)?, index.dtype(1)?)
         },
         (Operation::ArrayDot, [a, b]) => {
             let (Array(a, n), Array(b, m)) = (a.dtype(0)?, b.dtype(1)?) else {
@@ -131,13 +127,6 @@ fn list_contains(items: &DataType, needle: &DataType) -> Resolution {
         return Err(invalid("float membership requires two float dtypes"));
     }
     Ok(DataType::Boolean)
-}
-
-fn concat_item(dt: &DataType) -> (&DataType, usize) {
-    match dt {
-        DataType::Array(inner, n) => (inner, *n),
-        dt => (dt, 1),
-    }
 }
 
 fn true_divide(a: &Operand, b: &Operand) -> Resolution {
