@@ -91,6 +91,22 @@ completed full **D16** streaming run had 388,247 three-way agreements, 131,572 u
 events, 65 unexpected findings and no observer errors. Full-suite status is distinct from the
 focused validation.
 
+**D27–D31:** the [scoped-operation audit](milestones/D27.md) distinguished missing selector binding
+from missing proofs about the number of values returned.
+[List and array evaluation](milestones/D29.md) can reuse row-count proofs for direct element
+transforms. Where the output is always a variable-length [List](milestones/D30.md), only the dtype
+of a single body output is needed. A [window fill](milestones/D31.md) can broadcast a scalar group
+reduction across a column without losing its row shape. Separately,
+[conditional alignment](milestones/D28.md) admits weak integer literals that fit the aligned typed
+integer domain. It does not choose an order-dependent wider dtype.
+
+The strict focused suite passed **1,263/1,264** tests on streaming/in-memory, with 36 unchanged
+replay tests and 437/437 path witnesses per affinity. Ten additional unchanged Polars cases passed
+per affinity. They yielded 2,745/2,912 three-way window-fill records and 191/185 three-way
+`list.eval` records for a `unique` body. These are counts from generated inputs, not numbers of
+newly covered domains. The preceding full D25 streaming run still had 65 unexpected observations,
+126,680 unsupported root records, 49 failed tests and 32 teardown errors; it was not green.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass

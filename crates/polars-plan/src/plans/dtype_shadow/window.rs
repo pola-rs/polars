@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::evaluation::Binding;
 use super::{Node, aggregate, child, observe};
-use crate::dsl::{Expr, WindowMapping};
+use crate::dsl::{Expr, FunctionExpr, WindowMapping};
 
 #[derive(Clone, Copy)]
 enum PayloadShape {
@@ -36,12 +36,14 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
             mapping,
             may_reorder,
         } => {
-            let shape = payload_shape(function).or_else(|| {
-                unalias(function)
-                    .and_then(super::group_output::row_transform_input)
-                    .filter(|input| is_column(input))
-                    .map(|_| PayloadShape::Rows)
-            });
+            let shape = payload_shape(function)
+                .or_else(|| {
+                    unalias(function)
+                        .and_then(super::group_output::row_transform_input)
+                        .filter(|input| is_column(input))
+                        .map(|_| PayloadShape::Rows)
+                })
+                .or_else(|| fill_null_shape(function));
             let mut args =
                 Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
             args.push(argument(function));
@@ -157,6 +159,22 @@ fn payload_shape(expr: &Expr) -> Option<PayloadShape> {
         Expr::Agg(agg) if is_column(aggregate::describe(agg).2) => Some(PayloadShape::Scalar),
         _ => None,
     }
+}
+
+fn fill_null_shape(expr: &Expr) -> Option<PayloadShape> {
+    let Expr::Function {
+        function: FunctionExpr::FillNull,
+        input,
+    } = unalias(expr)?
+    else {
+        return None;
+    };
+    let [receiver, fill] = input.as_slice() else {
+        return None;
+    };
+    // The fill value broadcasts within the group; the receiver supplies its row count.
+    (is_column(receiver) && matches!(payload_shape(fill), Some(PayloadShape::Scalar)))
+        .then_some(PayloadShape::Rows)
 }
 
 fn payload(
