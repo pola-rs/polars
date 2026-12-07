@@ -125,6 +125,7 @@ fn to_py_resolve_dsl_args<'py>(
         filters,
         filter_columns,
         filter_drop_columns_idx,
+        branch: _,
     } = resolve_dsl_args;
 
     let py_resolve_dsl_kwargs: Bound<'py, PyDict> = PyDict::new(py);
