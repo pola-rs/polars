@@ -35,8 +35,17 @@ _MAX_READER_VERSION = 3
 # Reader version 2 tables may use column mapping (v3 lists it as a feature), which is
 # not supported: data files then store columns under physical names.
 _UNSUPPORTED_READER_VERSION = 2
+# `v2Checkpoint` and `vacuumProtocolCheck` change how the log is read and what vacuum
+# checks, not the data files.
 _SUPPORTED_FEATURES = frozenset(
-    {"deletionVectors", "timestampNtz", "variantType", "variantType-preview"}
+    {
+        "deletionVectors",
+        "timestampNtz",
+        "variantType",
+        "variantType-preview",
+        "v2Checkpoint",
+        "vacuumProtocolCheck",
+    }
 )
 
 

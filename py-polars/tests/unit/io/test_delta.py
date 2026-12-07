@@ -2267,3 +2267,35 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "features",
+    [["v2Checkpoint"], ["vacuumProtocolCheck"]],
+)
+@pytest.mark.write_disk
+def test_scan_delta_log_only_reader_features(
+    tmp_path: Path, features: list[str]
+) -> None:
+    # These features change how the log is read and what vacuum checks, not the data.
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    df.write_delta(tmp_path)
+
+    entry = tmp_path / "_delta_log" / f"{0:020}.json"
+    lines = []
+    for line in entry.read_text().splitlines():
+        action = json.loads(line)
+        if "protocol" in action:
+            action["protocol"] = {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": features,
+                "writerFeatures": features,
+            }
+        lines.append(json.dumps(action))
+    entry.write_text("\n".join(lines) + "\n")
+
+    assert_frame_equal(pl.read_delta(tmp_path), df)
+    assert_frame_equal(
+        pl.scan_delta(tmp_path).filter(pl.col("a") > 1).collect(), df[1:]
+    )
