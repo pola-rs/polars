@@ -5,6 +5,7 @@ use crate::dsl::{DataTypeExpr, DataTypeSelector};
 #[derive(PartialEq, Clone, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum DataTypeFunction {
     /// Get a `str` repr of the DataType expression.
     Display(DataTypeExpr),
@@ -32,6 +33,7 @@ pub enum DataTypeFunction {
 #[derive(PartialEq, Clone, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum ArrayDataTypeFunction {
     Width,
     /// Get a list literal with the dimensions of array nestings.
@@ -41,6 +43,7 @@ pub enum ArrayDataTypeFunction {
 #[derive(PartialEq, Clone, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum StructDataTypeFunction {
     FieldNames,
 }

@@ -7,6 +7,11 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagno
     let [left, right] = inputs else {
         return Err(malformed("binary operator requires two operands"));
     };
+    if let (Operand::Typed(a), Operand::Typed(b)) = (left, right)
+        && let Some(result) = super::numeric_pairs::primitive_pair(op, a, b)
+    {
+        return result;
+    }
     let same = match (left, right) {
         (Operand::Typed(a), Operand::Typed(b)) if a == b => Some(a),
         _ => None,

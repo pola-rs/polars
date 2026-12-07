@@ -46,7 +46,10 @@ def test_original_division_and_parent_cast(shadow_report, typed, reverse):
     assert result.schema["parent"] == pl.Float64
     report = shadow_report()
     assert report["collects"] == 1
-    (record,) = report["records"]
+    record, cast = report["records"]
+    assert cast["operation"] == "cast" and cast["output"] == "parent"
+    assert cast["inputs"][0]["operation"] == "truediv"
+    assert cast["oracle"] == "Float64" and cast["actual_matches"] is True
     assert (record["operation"], record["output"]) == ("truediv", name)
     inputs = [
         {"column": "f", "dtype": "Float32"},
@@ -68,6 +71,18 @@ def test_i128_identity_survives_float_division(shadow_report):
     (record,) = shadow_report()["records"]
     assert record["inputs"][0] == {"int": str(value)}
     assert record["oracle"] == record["planned"] == record["actual"] == "Float32"
+
+
+def test_original_float_divided_by_float32(shadow_report):
+    q = pl.LazyFrame({"flt": [3.0]}, schema={"flt": pl.Float32}).select(
+        (1.5 / pl.col("flt")).alias("flt")
+    )
+    result = q.collect()["flt"]
+    assert result.dtype == pl.Float32 and result.item() == 0.5
+    (record,) = shadow_report()["records"]
+    assert record["inputs"] == [{"float": "1.5"}, {"column": "flt", "dtype": "Float32"}]
+    assert record["planned"] == "Float64" and record["actual"] == "Float32"
+    assert record["oracle"] == "Float32" and record["plan_actual_matches"] is False
 
 
 @pytest.mark.parametrize(

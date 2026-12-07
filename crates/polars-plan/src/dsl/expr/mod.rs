@@ -65,6 +65,7 @@ pub enum AggExpr {
 #[must_use]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum Expr {
     /// Values in a `eval` context.
     ///
@@ -616,6 +617,7 @@ impl Expr {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum StructEvalVariant {
     /// `struct.with_fields`: retain the input fields, overwriting on name collision.
     WithFields,
@@ -636,6 +638,7 @@ impl StructEvalVariant {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum EvalVariant {
     /// `list.eval`
     List,

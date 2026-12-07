@@ -89,6 +89,7 @@ use super::*;
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum DecimalArithOp {
     Mul,
     Div,
@@ -115,6 +116,7 @@ impl Display for DecimalArithOp {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum TruncArithOp {
     /// The remainder with the dividend's sign.
     Rem,

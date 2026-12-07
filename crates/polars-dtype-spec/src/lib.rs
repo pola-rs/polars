@@ -3,7 +3,7 @@ mod signatures;
 mod structural;
 mod validity;
 
-pub use diagnostic::{Diagnostic, DiagnosticKind, invalid, malformed, unsupported};
+pub use diagnostic::{Diagnostic, DiagnosticKind, internal, invalid, malformed, unsupported};
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::DataType;
 pub use validity::validate_concrete;

@@ -72,7 +72,12 @@ def classify(r):
     if r.get("plan_actual_matches") is False:
         counts["plan-actual-mismatch"] += 1
     if r["plan_matches"] is True and r["actual_matches"] is True:
-        counts["three-way"] += 1
+        outcome = (
+            "group-output-three-way"
+            if r.get("comparison") == "group_output"
+            else "three-way"
+        )
+        counts[outcome] += 1
     if any(
         counts[key]
         for key in ("plan-mismatch", "actual-mismatch", "plan-actual-mismatch")

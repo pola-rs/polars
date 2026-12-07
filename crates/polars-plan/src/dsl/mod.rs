@@ -58,6 +58,8 @@ pub use arity::*;
 #[cfg(feature = "dtype-array")]
 pub use array::*;
 pub use datatype_expr::DataTypeExpr;
+#[cfg(feature = "dtype-shadow")]
+pub(crate) use datatype_expr::{IntDataTypeExpr, SequenceKind, StructDataTypeExpr};
 pub use expr::*;
 #[cfg(feature = "dtype-extension")]
 pub use extension::*;

@@ -71,6 +71,6 @@ pub fn malformed(reason: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Malformed, reason)
 }
 
-pub(super) fn internal(reason: &'static str) -> Diagnostic {
+pub fn internal(reason: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Internal, reason)
 }

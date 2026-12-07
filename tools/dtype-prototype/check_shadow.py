@@ -22,8 +22,10 @@ def test_covariance_shadow_attribution(shadow_report):
 
     assert result.schema["packed"] == pl.List(pl.Float64)
     assert report["collects"] == 2
-    records = report["records"]
+    records = [r for r in report["records"] if r["operation"] == "cov"]
     assert len(records) == 2
+    (downstream,) = (r for r in report["records"] if r["query"] == 2)
+    assert downstream["operation"] == "cast" and downstream["input_steps"] == ["Select"]
     by_name = {r["output"]: r for r in records}
     for name, inputs, ddof, dtype in (
         ("wide", [("b", "Float64"), ("a", "Float32")], 1, "Float64"),
@@ -50,7 +52,15 @@ def test_failed_collect_has_no_actual_covariance(shadow_report):
     assert [
         (r["query"], r["phase"], r["oracle"], r["planned"], r["actual"])
         for r in records
+        if r["operation"] == "cov"
     ] == [
         (1, "planning", "Float64", None, None),
         (2, "planned", "Float64", "Float64", None),
     ]
+    (cast,) = (r for r in records if r["operation"] == "cast")
+    assert (cast["query"], cast["phase"], cast["oracle"], cast["actual"]) == (
+        2,
+        "planned",
+        "Int64",
+        None,
+    )

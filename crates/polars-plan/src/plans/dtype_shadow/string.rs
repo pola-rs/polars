@@ -163,12 +163,12 @@ pub(super) fn infer(f: &StringFunction, inputs: &[Operand]) -> Result<DataType, 
         #[cfg(feature = "string_to_integer")]
         S::ToInteger { dtype, .. } => {
             integer_arguments(inputs, 2)?;
-            let dtype = dtype.clone().unwrap_or(Int64);
-            validate_concrete(&dtype).map_err(|e| e.at("target"))?;
+            let dtype = dtype.as_ref().unwrap_or(&Int64);
+            validate_concrete(dtype).map_err(|e| e.at("target"))?;
             if !dtype.is_integer() {
                 return Err(invalid("integer parsing requires an integer target").at("target"));
             }
-            Ok(dtype)
+            Ok(dtype.clone())
         },
         #[cfg(feature = "dtype-decimal")]
         S::ToDecimal { scale } => {

@@ -75,7 +75,7 @@ def test_map_get_and_contains_distinguish_misses_and_null_values(shadow_report):
         assert_typed(value, "List(Int16)")
 
 
-def test_map_get_does_not_inherit_the_contains_key_domain(shadow_report):
+def test_map_get_and_contains_share_the_enum_domain(shadow_report):
     domain = pl.Enum(["second", "first"])
     lf = pl.LazyFrame(
         {"m": [{"first": 5}, {"first": 5}], "key": ["first", "second"]},
@@ -92,9 +92,7 @@ def test_map_get_does_not_inherit_the_contains_key_domain(shadow_report):
             "column": "key",
             "dtype": {"Enum": ["second", "first"]},
         }
-        assert value["diagnostic_kind"] == "Unsupported"
-        assert value["oracle"] is None
-        assert value["plan_matches"] is None and value["actual_matches"] is None
+        assert_typed(value, "Int8")
 
 
 def test_map_contains_rejects_different_enum_domains(shadow_report):
@@ -205,7 +203,7 @@ def test_struct_json_encode_nested_map_and_nonstruct_gap(shadow_report):
         assert scalar["oracle"] is None
 
 
-def test_struct_selector_and_callback_do_not_supply_shadow_fields(shadow_report):
+def test_struct_wildcard_is_observed_but_callback_is_not(shadow_report):
     lf = pl.LazyFrame({"s": [{"x": 1, "y": "two"}]})
     s = pl.col("s")
     expanded = lf.select(s.struct.field("*"))
@@ -217,14 +215,16 @@ def test_struct_selector_and_callback_do_not_supply_shadow_fields(shadow_report)
     }
     assert renamed.collect().rows() == [({"X": 1, "Y": "two"},)]
     for key in ("schema_records", "records"):
-        selector, callback = shadow_report()[key]
-        for record in (selector, callback):
-            assert record["diagnostic_kind"] == "Unsupported"
-            assert record["oracle"] is None
-            assert record["planned"] is None and record["actual"] is None
+        x, y, callback = shadow_report()[key]
+        assert_typed(x, "Int64")
+        assert_typed(y, "String")
+        assert [x["expansion_index"], y["expansion_index"]] == [0, 1]
+        assert callback["diagnostic_kind"] == "Unsupported"
+        assert callback["oracle"] is None
+        assert callback["planned"] is None and callback["actual"] is None
 
 
-def test_struct_new_transforms_do_not_widen_historical_field_rule(shadow_report):
+def test_struct_transform_and_projection_preserve_enum_metadata(shadow_report):
     lf = pl.LazyFrame(
         {"s": [{"x": "b"}]}, schema={"s": pl.Struct({"x": pl.Enum(["b", "a"])})}
     )
@@ -238,5 +238,4 @@ def test_struct_new_transforms_do_not_widen_historical_field_rule(shadow_report)
     for key in ("schema_records", "records"):
         renamed, projected = shadow_report()[key]
         assert_typed(renamed, {"Struct": [["p_x", {"Enum": ["b", "a"]}]]})
-        assert projected["diagnostic_kind"] == "Unsupported"
-        assert projected["oracle"] is None
+        assert_typed(projected, {"Enum": ["b", "a"]})

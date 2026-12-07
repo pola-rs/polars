@@ -1,5 +1,5 @@
 use polars_core::prelude::{DataType, IDX_DTYPE, TimeUnit};
-use polars_dtype_spec::{Diagnostic, Operand, Operation, invalid, malformed, resolve, unsupported};
+use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
 use serde_json::{Value, json};
 
 use crate::prelude::ListFunction;
@@ -8,16 +8,12 @@ pub(super) fn infer(f: &ListFunction, inputs: &[Operand]) -> Result<DataType, Di
     use ListFunction as L;
 
     match f {
-        L::Concat if inputs.is_empty() => return Err(malformed("expected at least one operand")),
-        L::Concat if inputs.len() != 2 => {
-            return Err(unsupported("only binary concat_list covered"));
-        },
-        L::Concat => return resolve(Operation::ConcatList, inputs),
-        L::Get(_) => return resolve(Operation::ListGet, inputs),
+        L::Concat => return super::container_signatures::concat_list(inputs),
+        L::Get(_) => return super::container_signatures::list_get(inputs),
         #[cfg(feature = "is_in")]
-        L::Contains { .. } => return resolve(Operation::ListContains, inputs),
+        L::Contains { .. } => return super::container_signatures::list_contains(inputs),
         #[cfg(feature = "dtype-array")]
-        L::ToArray(width) => return resolve(Operation::ListToArray { width: *width }, inputs),
+        L::ToArray(width) => return super::container_signatures::list_to_array(*width, inputs),
         _ => {},
     }
 

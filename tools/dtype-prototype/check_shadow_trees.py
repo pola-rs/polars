@@ -132,8 +132,6 @@ print(plr._dtype_shadow_finish())
 
 def test_domain_metadata_survives_nested_lookup(shadow_report):
     domain = pl.Enum(["no", "yes"])
-    # Structural projection has no enum contract; the equality rule must not
-    # backfill the child with the planner's field, even when both domains match.
     q = pl.LazyFrame(
         {"s": [{"x": "no"}], "y": ["yes"]},
         schema={"s": pl.Struct({"x": domain}), "y": domain},
@@ -141,13 +139,13 @@ def test_domain_metadata_survives_nested_lookup(shadow_report):
     assert q.collect()["out"].to_list() == [False]
     (record,) = shadow_report()["records"]
     assert record["operation"] == "eq"
-    assert record["diagnostic_kind"] == "Unsupported"
+    assert record["diagnostic_kind"] is None
     left, right = record["inputs"]
-    assert left["diagnostic_kind"] == "Unsupported"
+    assert left["oracle"] == {"Enum": ["no", "yes"]}
     assert left["inputs"][0]["dtype"] == {"Struct": [["x", {"Enum": ["no", "yes"]}]]}
     assert right == {"column": "y", "dtype": {"Enum": ["no", "yes"]}}
     assert record["plan_actual_matches"] is True
-    assert record["actual_matches"] is None
+    assert record["actual_matches"] is True
 
 
 def test_decimal_result_feeds_coalesce(shadow_report):

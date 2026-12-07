@@ -1,7 +1,7 @@
 use polars_core::prelude::{DataType, IDX_DTYPE};
 #[cfg(feature = "array_to_struct")]
 use polars_core::prelude::{Field, PlSmallStr};
-use polars_dtype_spec::{Diagnostic, Operand, Operation, invalid, malformed, resolve, unsupported};
+use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
 use polars_utils::slice_enum::Slice;
 use serde_json::{Value, json};
 
@@ -12,8 +12,8 @@ pub(super) fn infer(f: &ArrayFunction, inputs: &[Operand]) -> Result<DataType, D
     use DataType::*;
 
     match f {
-        F::Dot => return resolve(Operation::ArrayDot, inputs),
-        F::Concat => return resolve(Operation::ConcatArray, inputs),
+        F::Dot => return super::container_signatures::array_dot(inputs),
+        F::Concat => return super::container_signatures::concat_arr(inputs),
         _ => {},
     }
 

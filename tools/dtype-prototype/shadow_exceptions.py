@@ -1,6 +1,8 @@
 """Reviewed exceptions at concrete query boundaries; no pytest IDs or wildcards."""
 
 import json
+from area_rejections import entries as area_entries
+from expression_rejections import entries as expression_entries
 
 from late_fields import eager_unary_cases
 
@@ -10,6 +12,9 @@ _KEY = (
     "engine",
     "scope",
     "input_steps",
+    "expansion_index",
+    "name_wrappers",
+    "comparison",
     "root_count",
     "aliases",
     "output",
@@ -38,6 +43,8 @@ def col(name, dtype):
 
 
 def _entries():
+    yield from area_entries()
+    yield from expression_entries()
     for engine in ("streaming", "in-memory"):
         base = dict(
             source="collect",
@@ -48,6 +55,84 @@ def _entries():
             engine=engine,
         )
         column = {"column": "x", "dtype": "UInt8"}
+        reverse_div = dict(
+            base,
+            root_count=8,
+            output="div_left",
+            aliases=["div_left"],
+            operation="truediv",
+            inputs=[{"float": "1.5"}, col("f", "Float32")],
+            oracle="Float32",
+            planned="Float64",
+            plan_matches=False,
+        )
+        yield (
+            "C33: reversed literal declares Float64",
+            dict(
+                reverse_div,
+                phase="returned",
+                actual="Float32",
+                actual_matches=True,
+                plan_actual_matches=False,
+            ),
+        )
+        if engine == "in-memory":
+            yield (
+                "C33: reversed literal declares Float64",
+                dict(reverse_div, source="schema", engine="schema", phase="planned"),
+            )
+        for operation, inputs, params, reason, planned in (
+            (
+                "sin",
+                [col("x", "Null")],
+                {},
+                "operand[0]: expected a primitive numeric operand",
+                "Float64",
+            ),
+            (
+                "gather",
+                [col("x", "Int16"), col("i", "Float64")],
+                {"returns_scalar": False, "null_on_oob": False},
+                "operand[1]: gather index must be integral",
+                "Int16",
+            ),
+        ):
+            yield (
+                "C32: planned field before invalid operand rejection",
+                dict(
+                    base,
+                    aliases=["out"],
+                    output="out",
+                    operation=operation,
+                    inputs=inputs,
+                    parameters=params,
+                    phase="planned",
+                    diagnostic_kind="Invalid",
+                    diagnostic=reason,
+                    planned=planned,
+                    error="InvalidOperation",
+                ),
+            )
+        # A one-root reduction and the original eager multi-root reference projection.
+        for root_count in [1, 11] if engine == "in-memory" else [1]:
+            yield (
+                "C12–16: dynamic float division planning/materialization",
+                dict(
+                    base,
+                    root_count=root_count,
+                    operation="truediv",
+                    output="flt",
+                    aliases=["flt"],
+                    inputs=[{"float": "1.5"}, col("flt", "Float32")],
+                    oracle="Float32",
+                    planned="Float64",
+                    actual="Float32",
+                    phase="returned",
+                    plan_matches=False,
+                    actual_matches=True,
+                    plan_actual_matches=False,
+                ),
+            )
         yield (
             "C12: window/index unit mismatch deferred to execution",
             dict(

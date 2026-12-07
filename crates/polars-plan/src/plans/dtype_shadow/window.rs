@@ -1,0 +1,205 @@
+use polars_core::prelude::DataType;
+#[cfg(feature = "dynamic_group_by")]
+use polars_defs::time::duration::{Duration, ensure_duration_matches_dtype};
+use polars_dtype_spec::{Diagnostic, Operand, resolve_builtin, unsupported};
+use serde_json::json;
+
+use super::evaluation::Binding;
+use super::{Node, aggregate, child, observe};
+use crate::dsl::{Expr, WindowMapping};
+
+#[derive(Clone, Copy)]
+enum PayloadShape {
+    Scalar,
+    Rows,
+}
+
+impl PayloadShape {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Rows => "rows",
+        }
+    }
+}
+
+pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<Node> {
+    if depth != 0 || !matches!(binding, Binding::Frame(_)) {
+        return None;
+    }
+    let argument = |e: &Expr| child(e, binding, depth + 1);
+    match expr {
+        Expr::Over {
+            function,
+            partition_by,
+            order_by,
+            mapping,
+            may_reorder,
+        } => {
+            let shape = payload_shape(function);
+            let mut args =
+                Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
+            args.push(argument(function));
+            args.extend(partition_by.iter().map(argument));
+            if let Some((e, _)) = order_by {
+                args.push(argument(e));
+            }
+            let parameters = json!({
+                "mapping": <&'static str>::from(mapping),
+                "payload_shape": shape.map(PayloadShape::label),
+                "partition_count": partition_by.len(),
+                "order_by": order_by.as_ref().map(|(_, options)| json!({
+                    "descending": options.descending,
+                    "nulls_last": options.nulls_last,
+                    "maintain_order": options.maintain_order,
+                })),
+                "may_reorder": may_reorder,
+            });
+            Some(observe(
+                "over",
+                "window",
+                parameters,
+                None,
+                args.into_iter(),
+                |inputs| {
+                    resolve_builtin(inputs, |inputs| {
+                        if *may_reorder
+                            || partition_by.is_empty()
+                            || !partition_by.iter().all(partition_key)
+                            || order_by.as_ref().is_some_and(|(e, _)| !is_column(e))
+                        {
+                            return Err(unsupported(
+                                "window partition or ordering outside the root contract",
+                            ));
+                        }
+                        let (dt, shape) = payload(inputs, shape)?;
+                        match (mapping, shape) {
+                            // The legacy empty-input execution branch can add a list even
+                            // when the payload is scalar, unlike the planned window dtype.
+                            (WindowMapping::Join, PayloadShape::Scalar) => {
+                                Err(unsupported("window Join with a scalar payload"))
+                            },
+                            (WindowMapping::Join, PayloadShape::Rows) => Ok(pack(dt)),
+                            (WindowMapping::GroupsToRows | WindowMapping::Explode, _) => {
+                                Ok(dt.clone())
+                            },
+                        }
+                    })
+                },
+            ))
+        },
+        #[cfg(feature = "dynamic_group_by")]
+        Expr::Rolling {
+            function,
+            index_column,
+            period,
+            offset,
+            closed_window,
+        } => {
+            let shape = payload_shape(function);
+            let parameters = json!({
+                "payload_shape": shape.map(PayloadShape::label),
+                "period": duration_parameter(period),
+                "offset": duration_parameter(offset),
+                "closed": <&'static str>::from(closed_window),
+            });
+            Some(observe(
+                "rolling",
+                "window",
+                parameters,
+                None,
+                [argument(function), argument(index_column)].into_iter(),
+                |inputs| {
+                    resolve_builtin(inputs, |inputs| {
+                        if !is_column(index_column) {
+                            return Err(unsupported("rolling needs a row index column").operand(1));
+                        }
+                        validate_index(inputs.get(1), *period, *offset)?;
+                        let (dt, shape) = payload(inputs, shape)?;
+                        Ok(match shape {
+                            PayloadShape::Scalar => dt.clone(),
+                            PayloadShape::Rows => pack(dt),
+                        })
+                    })
+                },
+            ))
+        },
+        _ => None,
+    }
+}
+
+fn unalias(mut expr: &Expr) -> Option<&Expr> {
+    for _ in 0..=8 {
+        match expr {
+            Expr::Alias(input, _) => expr = input,
+            _ => return Some(expr),
+        }
+    }
+    None
+}
+
+fn is_column(expr: &Expr) -> bool {
+    matches!(unalias(expr), Some(Expr::Column(_)))
+}
+
+fn partition_key(expr: &Expr) -> bool {
+    match unalias(expr) {
+        Some(Expr::Column(_)) => true,
+        Some(Expr::Literal(lit)) => lit.is_scalar(),
+        _ => false,
+    }
+}
+
+fn payload_shape(expr: &Expr) -> Option<PayloadShape> {
+    match unalias(expr)? {
+        Expr::Column(_) => Some(PayloadShape::Rows),
+        Expr::Agg(agg) if is_column(aggregate::describe(agg).2) => Some(PayloadShape::Scalar),
+        _ => None,
+    }
+}
+
+fn payload(
+    inputs: &[Operand],
+    shape: Option<PayloadShape>,
+) -> Result<(&DataType, PayloadShape), Diagnostic> {
+    let shape =
+        shape.ok_or_else(|| unsupported("window payload shape is not independently known"))?;
+    let Some(Operand::Typed(dt)) = inputs.first() else {
+        return Err(unsupported("window needs a concrete payload dtype").operand(0));
+    };
+    Ok((dt, shape))
+}
+
+fn pack(dt: &DataType) -> DataType {
+    DataType::List(Box::new(dt.clone()))
+}
+
+#[cfg(feature = "dynamic_group_by")]
+fn duration_parameter(d: &Duration) -> serde_json::Value {
+    json!({
+        "months": d.months(), "weeks": d.weeks(), "days": d.days(),
+        "nanoseconds": d.nanoseconds(), "negative": d.negative(), "parsed_int": d.parsed_int,
+    })
+}
+
+#[cfg(feature = "dynamic_group_by")]
+fn validate_index(
+    index: Option<&Operand>,
+    period: Duration,
+    offset: Duration,
+) -> Result<(), Diagnostic> {
+    use DataType::*;
+    let Some(Operand::Typed(index @ (Int32 | Int64 | UInt32 | UInt64 | Date | Datetime(..)))) =
+        index
+    else {
+        return Err(unsupported("rolling index dtype outside the root contract").operand(1));
+    };
+    if period.negative() || period.is_zero() {
+        return Err(unsupported("rolling needs a positive period").at("period"));
+    }
+    for (name, value) in [("period", period), ("offset", offset)] {
+        ensure_duration_matches_dtype(value, index, name)
+            .map_err(|_| unsupported("rolling duration units do not match index dtype").at(name))?;
+    }
+    Ok(())
+}

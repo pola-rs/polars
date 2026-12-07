@@ -150,16 +150,15 @@ def test_legacy_list_signatures(shadow_report):
     assert all(r["actual_matches"] is True for r in (concat, contains))
 
 
-def test_list_membership_gap_is_not_rejected(shadow_report):
+def test_list_membership_accepts_string_literal(shadow_report):
     q = pl.LazyFrame({"words": [["a", "b"]]}).select(
         found=pl.col("words").list.contains("a")
     )
     assert q.collect()["found"].to_list() == [True]
     (r,) = shadow_report()["records"]
     assert r["operation"] == "list.contains"
-    assert r["diagnostic_kind"] == "Unsupported"
-    assert r["oracle"] is None
-    assert r["planned"] == r["actual"] == "Boolean"
+    assert r["diagnostic_kind"] is None
+    assert r["oracle"] == r["planned"] == r["actual"] == "Boolean"
 
 
 def test_list_array_width_is_not_a_value_guarantee(shadow_report):

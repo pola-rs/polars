@@ -112,6 +112,9 @@ def test_grouped_boolean_reductions_and_rowwise_negative_control(shadow_report):
     ]
     report = shadow_report()
     for records in (report["schema_records"], report["records"]):
+        *records, mask = records
+        assert mask["output"] == "mask" and mask["comparison"] == "group_output"
+        assert mask["group_output_oracle"] == {"List": "Boolean"}
         assert [
             (r["output"], r["operation"], r["parameters"]) for r in records
         ] == expected

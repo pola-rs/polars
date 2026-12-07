@@ -1,5 +1,5 @@
 use polars_core::prelude::{DataType, Field, PlIndexSet};
-use polars_dtype_spec::{Diagnostic, Operand, Operation, invalid, malformed, resolve, unsupported};
+use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
 use polars_utils::format_pl_smallstr;
 use serde_json::{Value, json};
 
@@ -29,7 +29,7 @@ pub(super) fn infer(f: &StructFunction, inputs: &[Operand]) -> Result<DataType, 
         return Err(malformed("wrong number of Struct operands"));
     };
     match f {
-        FieldByName(name) => return resolve(Operation::Field(name.to_string()), inputs),
+        FieldByName(name) => return super::domain_lookup::struct_field(name, inputs),
         SelectFields(_) => return Err(unsupported("struct field selector expansion")),
         MapFieldNames(_) => return Err(unsupported("struct field names supplied by a callback")),
         #[cfg(feature = "json")]

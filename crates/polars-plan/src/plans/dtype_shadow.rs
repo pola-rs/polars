@@ -12,26 +12,62 @@ mod boolean;
 #[cfg(feature = "business")]
 mod business;
 mod bytes;
+mod casts;
 #[cfg(feature = "dtype-categorical")]
 mod categories;
+mod conditional;
+mod container_signatures;
+#[cfg(any(feature = "dtype-map", feature = "dtype-struct"))]
+mod domain_lookup;
+mod evaluation;
+mod expanded;
+#[cfg(feature = "dtype-struct")]
+mod expanded_struct;
+mod float_literals;
+mod group_output;
+mod horizontal;
+mod input_schema;
 mod list;
+mod literal_origin;
 #[cfg(feature = "dtype-map")]
 mod map;
 mod math;
+mod naming;
+mod numeric;
+mod numeric_pairs;
+mod order_stats;
 #[cfg(feature = "range")]
 mod range;
+mod representation;
+#[cfg(feature = "peaks")]
+mod residual;
 #[cfg(any(feature = "rolling_window", feature = "rolling_window_by"))]
 mod rolling;
+mod selection;
 mod source_path;
+#[cfg(any(
+    feature = "interpolate",
+    feature = "interpolate_by",
+    feature = "ewma",
+    feature = "ewma_by",
+    feature = "hist",
+    feature = "cutqcut",
+    feature = "rle"
+))]
+mod stat_transforms;
 #[cfg(feature = "strings")]
 mod string;
 #[cfg(feature = "dtype-struct")]
 mod struct_fields;
 #[cfg(feature = "temporal")]
 mod temporal;
+mod transforms;
+mod type_expr;
+mod window;
 
+use evaluation::Binding;
 use polars_core::prelude::*;
-use polars_dtype_spec::{Diagnostic, Operand, Operation, resolve, resolve_builtin};
+use polars_dtype_spec::{Diagnostic, Operand, resolve_builtin};
 use serde_json::{Value, json};
 
 use crate::prelude::*;
@@ -93,24 +129,6 @@ fn original(mut plan: &DslPlan) -> &DslPlan {
     plan
 }
 
-/// Follow only row operations whose output field names and logical dtypes are unchanged.
-fn frame_input(mut input: &DslPlan) -> Option<(&Schema, Vec<&'static str>)> {
-    let mut steps = Vec::new();
-    loop {
-        let plan = original(input);
-        input = match plan {
-            DslPlan::DataFrameScan { schema, .. } => return Some((schema, steps)),
-            DslPlan::Filter { input, .. }
-            | DslPlan::Sort { input, .. }
-            | DslPlan::Slice { input, .. }
-            | DslPlan::Cache { input, .. }
-            | DslPlan::Distinct { input, .. } => input,
-            _ => return None,
-        };
-        steps.push(<&'static str>::from(plan));
-    }
-}
-
 // This metadata is diagnostic only. Never call an extension's formatter or read
 // a category mapping (it can grow with the observed data).
 fn describe(d: &DataType) -> Value {
@@ -147,6 +165,13 @@ struct Node {
 }
 
 impl Node {
+    fn dtype(&self) -> Option<&DataType> {
+        match &self.operand {
+            Some(Operand::Typed(dt)) => Some(dt),
+            _ => None,
+        }
+    }
+
     fn gap(reason: &str) -> Self {
         Self {
             name: None,
@@ -157,17 +182,23 @@ impl Node {
     }
 }
 
-fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
+fn child(expr: &Expr, scope: Binding<'_>, depth: usize) -> Node {
     if depth > 8 {
         return Node::gap("tree depth limit");
     }
+    if let Some(node) = evaluation::binding(expr, scope) {
+        return node;
+    }
     match expr {
         Expr::Column(name) => {
+            let Binding::Frame(schema) = scope else {
+                return Node::gap("column outside the frame scope");
+            };
             let dt = schema.get(name);
             Node {
                 name: Some(name.clone()),
                 single: true,
-                operand: dt.cloned().map(Operand::Typed),
+                operand: dt.filter(|dt| comparable(dt)).cloned().map(Operand::Typed),
                 description: json!({"column": name.as_str(), "dtype": dt.map(describe)}),
             }
         },
@@ -176,12 +207,15 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
                 LiteralValue::Dyn(DynLiteralValue::Int(v)) => {
                     (Some(Operand::IntLiteral(*v)), json!({"int": v.to_string()}))
                 },
+                LiteralValue::Dyn(DynLiteralValue::Float(v)) => {
+                    (None, json!({"float": v.to_string()}))
+                },
                 LiteralValue::Scalar(s) => (
-                    Some(Operand::Typed(s.dtype().clone())),
+                    comparable(s.dtype()).then(|| Operand::Typed(s.dtype().clone())),
                     json!({"typed": describe(s.dtype())}),
                 ),
                 LiteralValue::Series(s) => (
-                    Some(Operand::Typed(s.dtype().clone())),
+                    comparable(s.dtype()).then(|| Operand::Typed(s.dtype().clone())),
                     json!({"series": describe(s.dtype())}),
                 ),
                 _ => (None, json!({"unavailable": "unsupported literal"})),
@@ -193,39 +227,109 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
                 description,
             }
         },
-        Expr::Alias(expr, alias) => {
-            let mut node = child(expr, schema, depth + 1);
-            node.name = Some(alias.clone());
-            let aliases = node
-                .description
-                .as_object_mut()
-                .unwrap()
-                .entry("aliases")
-                .or_insert_with(|| json!([]));
-            aliases.as_array_mut().unwrap().push(json!(alias.as_str()));
+        wrapper if let Some(inner) = naming::inner(wrapper) => {
+            let mut node = child(inner, scope, depth + 1);
+            node.name = naming::output_name(wrapper, node.name);
+            if let Expr::Alias(_, alias) = wrapper {
+                let aliases = node
+                    .description
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("aliases")
+                    .or_insert_with(|| json!([]));
+                aliases.as_array_mut().unwrap().push(json!(alias.as_str()));
+            } else {
+                node.description["naming_wrapper"] = json!(<&str>::from(wrapper));
+                node.single &= node.name.is_some();
+            }
             node
         },
-        _ => call(expr, schema, depth).unwrap_or_else(|| Node::gap("opaque expression")),
+        _ => {
+            let mut node =
+                call(expr, scope, depth).unwrap_or_else(|| Node::gap("opaque expression"));
+            // A standalone default width is not proof of the dtype a parent will consume.
+            if literal_origin::is_unmaterialized_literal_result(expr) {
+                node.operand = None;
+            }
+            node
+        },
     }
 }
 
-fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
-    let mut parameters = json!({});
-    let output = None;
-    let argument = |arg: &Expr| child(arg, schema, depth + 1);
-    let (name, family, op, args): (_, _, _, Vec<&Expr>) = match expr {
+fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
+    let argument = |arg: &Expr| child(arg, scope, depth + 1);
+    match expr {
+        Expr::Len
+        | Expr::Slice { .. }
+        | Expr::Sort { .. }
+        | Expr::SortBy { .. }
+        | Expr::Filter { .. }
+        | Expr::Explode { .. }
+        | Expr::Gather { .. } => selection::call(expr, scope, depth),
+        Expr::Cast {
+            expr,
+            dtype,
+            options,
+        } => {
+            let mut params = casts::parameters(dtype, *options);
+            if dtype.as_literal().is_none() {
+                params["target"] = type_expr::describe(dtype);
+            }
+            Some(observe(
+                "cast",
+                "cast",
+                params,
+                None,
+                std::iter::once(argument(expr)),
+                |args| {
+                    resolve_builtin(args, |args| {
+                        if let Binding::Frame(schema) = scope
+                            && dtype.as_literal().is_none()
+                        {
+                            let target = type_expr::resolve(dtype, schema, None, depth + 1)?;
+                            casts::infer(&DataTypeExpr::Literal(target), *options, args)
+                        } else {
+                            casts::infer(dtype, *options, args)
+                        }
+                    })
+                },
+            ))
+        },
+        Expr::Ternary {
+            predicate,
+            truthy,
+            falsy,
+        } => {
+            let arms = [argument(predicate), argument(truthy), argument(falsy)];
+            let output = arms[1].name.clone();
+            Some(observe(
+                "ternary",
+                "conditional",
+                json!({}),
+                output,
+                arms.into_iter(),
+                |args| resolve_builtin(args, conditional::infer_ternary),
+            ))
+        },
         Expr::Agg(f) => {
             let (name, params, input) = aggregate::describe(f);
-            return Some(observe(
+            Some(observe(
                 name,
                 "aggregate",
                 params,
                 None,
                 std::iter::once(argument(input)),
                 |args| resolve_builtin(args, |args| aggregate::infer(f, args)),
-            ));
+            ))
         },
         Expr::BinaryExpr { left, op, right } => {
+            let mut children = [argument(left), argument(right)];
+            if let Some((index, dt)) =
+                float_literals::bind(*op, left, right, children[0].dtype(), children[1].dtype())
+                && children[index].description.get("float").is_some()
+            {
+                children[index].operand = Some(Operand::Typed(dt));
+            }
             let (name, family) = match op {
                 Operator::Plus => ("add", "structural"),
                 Operator::Minus => ("sub", "arithmetic"),
@@ -235,167 +339,153 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 Operator::LogicalOr => ("logical_or", "binary"),
                 _ => (&*op.to_string(), "binary"),
             };
-            return Some(observe(
+            Some(observe(
                 name,
                 family,
-                parameters,
+                json!({}),
                 None,
-                [left, right]
-                    .into_iter()
-                    .map(|arg| child(arg, schema, depth + 1)),
+                children.into_iter(),
                 |args| resolve_builtin(args, |args| binary::infer(*op, args)),
-            ));
+            ))
         },
         Expr::Function { input, function } => {
             use FunctionExpr as F;
             let args = input.iter().map(argument);
-            let (name, family, op) = match function {
+            match function {
                 #[cfg(feature = "range")]
-                F::Range(f) => {
-                    return Some(function_call(
-                        f,
-                        "range",
-                        range::parameters(f),
-                        None,
-                        args,
-                        range::infer,
-                    ));
-                },
-                F::Pow(f) => {
-                    return Some(function_call(f, "math", json!({}), None, args, math::pow));
-                },
+                F::Range(f) => Some(function_call(
+                    f,
+                    "range",
+                    range::parameters(f),
+                    None,
+                    args,
+                    range::infer,
+                )),
+                F::Pow(f) => Some(function_call(f, "math", json!({}), None, args, math::pow)),
                 #[cfg(feature = "trigonometry")]
                 F::Trigonometry(f) => {
-                    return Some(function_call(f, "math", json!({}), None, args, math::trig));
+                    Some(function_call(f, "math", json!({}), None, args, math::trig))
                 },
                 #[cfg(feature = "trigonometry")]
-                F::Atan2 => {
-                    return Some(observe("arctan2", "math", json!({}), None, args, |args| {
-                        resolve_builtin(args, math::atan2)
-                    }));
-                },
+                F::Atan2 => Some(observe("arctan2", "math", json!({}), None, args, |args| {
+                    resolve_builtin(args, math::atan2)
+                })),
                 #[cfg(feature = "bitwise")]
-                F::Bitwise(f) => {
-                    return Some(function_call(
-                        f,
-                        "bitwise",
-                        json!({}),
-                        None,
-                        args,
-                        bitwise::infer,
-                    ));
-                },
+                F::Bitwise(f) => Some(function_call(
+                    f,
+                    "bitwise",
+                    json!({}),
+                    None,
+                    args,
+                    bitwise::infer,
+                )),
                 #[cfg(feature = "dtype-categorical")]
-                F::Categorical(f) => {
-                    return Some(function_call(
-                        f,
-                        "categorical",
-                        categories::parameters(f),
-                        None,
-                        args,
-                        categories::infer,
-                    ));
-                },
+                F::Categorical(f) => Some(function_call(
+                    f,
+                    "categorical",
+                    categories::parameters(f),
+                    None,
+                    args,
+                    categories::infer,
+                )),
                 #[cfg(feature = "business")]
-                F::Business(f) => {
-                    return Some(function_call(
-                        f,
-                        "business",
-                        business::parameters(f),
-                        None,
-                        args,
-                        business::infer,
-                    ));
-                },
+                F::Business(f) => Some(function_call(
+                    f,
+                    "business",
+                    business::parameters(f),
+                    None,
+                    args,
+                    business::infer,
+                )),
                 #[cfg(feature = "rolling_window")]
                 F::RollingExpr {
                     function: f,
                     options,
-                } => {
-                    return Some(function_call(
-                        f,
-                        "rolling",
-                        rolling::parameters(f, options),
-                        None,
-                        args,
-                        |f, args| rolling::infer(f, options, args),
-                    ));
-                },
+                } => Some(function_call(
+                    f,
+                    "rolling",
+                    rolling::parameters(f, options),
+                    None,
+                    args,
+                    |f, args| rolling::infer(f, options, args),
+                )),
                 #[cfg(feature = "rolling_window_by")]
                 F::RollingExprBy {
                     function_by: f,
                     options,
-                } => {
-                    return Some(function_call(
-                        f,
-                        "rolling",
-                        rolling::parameters_by(options),
-                        None,
-                        args,
-                        |f, args| rolling::infer_by(f, options, args),
-                    ));
-                },
+                } => Some(function_call(
+                    f,
+                    "rolling",
+                    rolling::parameters_by(options),
+                    None,
+                    args,
+                    |f, args| rolling::infer_by(f, options, args),
+                )),
                 #[cfg(feature = "dtype-array")]
-                F::ArrayExpr(f) => {
-                    return Some(function_call(
-                        f,
-                        "array",
-                        array::parameters(f),
-                        None,
-                        args,
-                        array::infer,
-                    ));
-                },
-                F::BinaryExpr(f) => {
-                    return Some(function_call(
-                        f,
-                        "bytes",
-                        bytes::parameters(f),
-                        None,
-                        args,
-                        bytes::infer,
-                    ));
-                },
+                F::ArrayExpr(f) => Some(function_call(
+                    f,
+                    "array",
+                    array::parameters(f),
+                    None,
+                    args,
+                    array::infer,
+                )),
+                F::BinaryExpr(f) => Some(function_call(
+                    f,
+                    "bytes",
+                    bytes::parameters(f),
+                    None,
+                    args,
+                    bytes::infer,
+                )),
                 FunctionExpr::Boolean(f) => {
                     let output = input.is_empty().then(|| f.to_string().into());
-                    return Some(function_call(
+                    Some(function_call(
                         f,
                         "boolean",
                         boolean::parameters(f),
                         output,
                         args,
                         boolean::infer,
-                    ));
+                    ))
                 },
                 #[cfg(feature = "strings")]
                 FunctionExpr::StringExpr(f) => {
                     let output = (input.is_empty() && matches!(f, StringFunction::Format { .. }))
                         .then(crate::constants::get_literal_name);
-                    return Some(function_call(
+                    Some(function_call(
                         f,
                         "string",
                         string::parameters(f),
                         output,
                         args,
                         string::infer,
-                    ));
+                    ))
                 },
                 #[cfg(feature = "temporal")]
-                FunctionExpr::TemporalExpr(f) => {
-                    return Some(function_call(
-                        f,
-                        "temporal",
-                        temporal::parameters(f),
+                FunctionExpr::TemporalExpr(f) => Some(function_call(
+                    f,
+                    "temporal",
+                    temporal::parameters(f),
+                    None,
+                    args,
+                    temporal::infer,
+                )),
+                F::Correlation { method } => {
+                    let (name, family) = match method {
+                        CorrelationMethod::Covariance(_) => ("cov", "covariance"),
+                        _ => (&*method.to_string(), "correlation"),
+                    };
+                    Some(observe(
+                        name,
+                        family,
+                        numeric_pairs::correlation_parameters(method),
                         None,
                         args,
-                        temporal::infer,
-                    ));
-                },
-                FunctionExpr::Correlation {
-                    method: CorrelationMethod::Covariance(ddof),
-                } => {
-                    parameters = json!({"ddof": ddof});
-                    ("cov", "covariance", Operation::Covariance)
+                        |args| {
+                            resolve_builtin(args, |args| numeric_pairs::correlation(method, args))
+                        },
+                    ))
                 },
                 F::ListExpr(f) => {
                     let (name, family) = match f {
@@ -403,17 +493,29 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                         ListFunction::Get(_) => ("list.get", "structural"),
                         _ => (&*f.to_string(), "list"),
                     };
-                    return Some(observe(
+                    Some(observe(
                         name,
                         family,
                         list::parameters(f),
                         None,
                         args,
                         |args| resolve_builtin(args, |args| list::infer(f, args)),
-                    ));
+                    ))
                 },
-                FunctionExpr::Coalesce if input.len() == 2 => {
-                    ("coalesce", "arithmetic", Operation::Coalesce)
+                F::Coalesce | F::FillNull | F::FillNullWithStrategy(_) => {
+                    let name = match function {
+                        F::Coalesce => "coalesce",
+                        F::FillNull => "fill_null",
+                        _ => "fill_null_with_strategy",
+                    };
+                    Some(observe(
+                        name,
+                        "conditional",
+                        conditional::parameters(function),
+                        None,
+                        args,
+                        |args| resolve_builtin(args, |args| conditional::infer(function, args)),
+                    ))
                 },
                 #[cfg(feature = "dtype-map")]
                 F::MapExpr(f) => {
@@ -422,10 +524,13 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                     } else {
                         "map"
                     };
-                    return Some(function_call(f, family, json!({}), None, args, map::infer));
+                    Some(function_call(f, family, json!({}), None, args, map::infer))
                 },
                 #[cfg(feature = "dtype-struct")]
                 F::StructExpr(f) => {
+                    if matches!(f, StructFunction::SelectFields(_)) {
+                        return None;
+                    }
                     let (name, family, output) = match f {
                         StructFunction::FieldByName(field) => {
                             ("struct.field", "structural", Some(field.clone()))
@@ -446,24 +551,18 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                     ) {
                         node.single = false;
                     }
-                    return Some(node);
+                    Some(node)
                 },
                 // Outside the currently observed families. Keep this explicit: a new DSL
                 // operation must either acquire a rule or be recorded as unobserved.
-                F::Sql(_)
-                | F::TruncArith(_)
-                | F::Correlation { .. }
-                | F::Coalesce
-                | F::Negate
-                | F::NullCount
-                | F::Mm3Hash
-                | F::FillNull
-                | F::FillNullWithStrategy(_)
-                | F::Append { .. }
-                | F::ShiftAndFill
-                | F::Shift
-                | F::DropNans
-                | F::DropNulls
+                F::Sql(_) | F::FoldHorizontal { .. } | F::ReduceHorizontal { .. } => None,
+                F::Mm3Hash | F::RaiseError | F::ToPhysical | F::RowEncode { .. } => {
+                    Some(representation_node(function, args))
+                },
+                F::TruncArith(_) | F::Negate | F::UpperBound | F::LowerBound => {
+                    numeric_node(function, args)
+                },
+                F::NullCount
                 | F::Quantile { .. }
                 | F::ArgUnique
                 | F::ArgMin
@@ -472,89 +571,88 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 | F::MinBy
                 | F::MaxBy
                 | F::Product
+                | F::Unique(_) => order_node(function, args),
+                F::Append { .. }
+                | F::ShiftAndFill
+                | F::Shift
+                | F::DropNans
+                | F::DropNulls
                 | F::Repeat
-                | F::AsList
                 | F::Reverse
-                | F::Unique(_)
-                | F::RaiseError
-                | F::UpperBound
-                | F::LowerBound
-                | F::ConcatExpr(_)
-                | F::ToPhysical
                 | F::SetSortedFlag(_)
-                | F::FoldHorizontal { .. }
-                | F::ReduceHorizontal { .. }
+                | F::GatherEvery { .. }
+                | F::ExtendConstant => transform_node(function, args),
+                F::AsList
+                | F::ConcatExpr(_)
                 | F::MaxHorizontal
                 | F::MinHorizontal
                 | F::SumHorizontal { .. }
-                | F::MeanHorizontal { .. }
-                | F::GatherEvery { .. }
-                | F::ExtendConstant
-                | F::RowEncode { .. } => return None,
+                | F::MeanHorizontal { .. } => Some(horizontal_node::<false>(function, args)),
                 #[cfg(feature = "dtype-array")]
-                F::Reshape(_) => return None,
+                F::Reshape(_) => transform_node(function, args),
                 #[cfg(feature = "dtype-struct")]
-                F::AsStruct
-                | F::ValueCounts { .. }
-                | F::CumReduceHorizontal { .. }
-                | F::CumFoldHorizontal { .. }
-                | F::CumSumHorizontal
-                | F::RowDecode { .. } => return None,
+                F::AsStruct | F::CumSumHorizontal => Some(horizontal_node::<true>(function, args)),
+                #[cfg(feature = "dtype-struct")]
+                F::ValueCounts { .. } => order_node(function, args),
+                #[cfg(feature = "dtype-struct")]
+                F::CumReduceHorizontal { .. } | F::CumFoldHorizontal { .. } => None,
+                #[cfg(feature = "dtype-struct")]
+                F::RowDecode { .. } => Some(representation_node(function, args)),
                 #[cfg(feature = "dtype-decimal")]
-                F::DecimalArith { .. } => return None,
+                F::DecimalArith { .. } => numeric_node(function, args),
                 #[cfg(feature = "dtype-extension")]
-                F::Extension(_) => return None,
+                F::Extension(_) => None,
                 #[cfg(feature = "abs")]
-                F::Abs => return None,
+                F::Abs => numeric_node(function, args),
                 #[cfg(feature = "hist")]
-                F::Hist { .. } => return None,
+                F::Hist { .. } => stat_node(function, args),
                 #[cfg(feature = "row_hash")]
-                F::Hash(_) => return None,
+                F::Hash(_) => Some(representation_node(function, args)),
                 #[cfg(feature = "arg_where")]
-                F::ArgWhere => return None,
+                F::ArgWhere => order_node(function, args),
                 #[cfg(feature = "index_of")]
-                F::IndexOf => return None,
+                F::IndexOf => order_node(function, args),
                 #[cfg(feature = "search_sorted")]
-                F::SearchSorted { .. } => return None,
+                F::SearchSorted { .. } => order_node(function, args),
                 #[cfg(feature = "sign")]
-                F::Sign => return None,
+                F::Sign => numeric_node(function, args),
                 #[cfg(feature = "mode")]
-                F::Mode { .. } => return None,
+                F::Mode { .. } => order_node(function, args),
                 #[cfg(feature = "moment")]
-                F::Skew(_) | F::Kurtosis(..) => return None,
+                F::Skew(_) | F::Kurtosis(..) => order_node(function, args),
                 #[cfg(feature = "repeat_by")]
-                F::RepeatBy => return None,
+                F::RepeatBy => transform_node(function, args),
                 #[cfg(feature = "rank")]
-                F::Rank { .. } => return None,
+                F::Rank { .. } => order_node(function, args),
                 #[cfg(feature = "round_series")]
                 F::Clip { .. }
                 | F::Round { .. }
                 | F::RoundSF { .. }
                 | F::Truncate { .. }
                 | F::Floor
-                | F::Ceil => return None,
+                | F::Ceil => numeric_node(function, args),
                 #[cfg(feature = "top_k")]
-                F::TopK { .. } | F::TopKBy { .. } => return None,
+                F::TopK { .. } | F::TopKBy { .. } => order_node(function, args),
                 #[cfg(feature = "cum_agg")]
                 F::CumCount { .. }
                 | F::CumSum { .. }
                 | F::CumProd { .. }
                 | F::CumMin { .. }
-                | F::CumMax { .. } => return None,
+                | F::CumMax { .. } => transform_node(function, args),
                 #[cfg(feature = "unique_counts")]
-                F::UniqueCounts => return None,
+                F::UniqueCounts => order_node(function, args),
                 #[cfg(feature = "approx_unique")]
-                F::ApproxNUnique => return None,
+                F::ApproxNUnique => order_node(function, args),
                 #[cfg(feature = "approx_quantile")]
-                F::ApproxQuantile { .. } => return None,
+                F::ApproxQuantile { .. } => order_node(function, args),
                 #[cfg(feature = "diff")]
-                F::Diff(_) => return None,
+                F::Diff(_) => transform_node(function, args),
                 #[cfg(feature = "pct_change")]
-                F::PctChange => return None,
+                F::PctChange => transform_node(function, args),
                 #[cfg(feature = "interpolate")]
-                F::Interpolate(_) => return None,
+                F::Interpolate(_) => stat_node(function, args),
                 #[cfg(feature = "interpolate_by")]
-                F::InterpolateBy => return None,
+                F::InterpolateBy => stat_node(function, args),
                 #[cfg(feature = "log")]
                 F::Entropy { .. }
                 | F::XLogY { .. }
@@ -562,69 +660,76 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 | F::Log1p
                 | F::Exp
                 | F::Erf
-                | F::Erfc => return None,
+                | F::Erfc => numeric_node(function, args),
                 #[cfg(feature = "peaks")]
-                F::PeakMin | F::PeakMax => return None,
+                F::PeakMin | F::PeakMax => Some(function_call(
+                    function,
+                    "residual",
+                    json!({}),
+                    None,
+                    args,
+                    residual::infer,
+                )),
                 #[cfg(feature = "cutqcut")]
-                F::Cut { .. } | F::QCut { .. } | F::Bin(_) => return None,
+                F::Cut { .. } | F::QCut { .. } | F::Bin(_) => stat_node(function, args),
                 #[cfg(feature = "rle")]
-                F::RLE | F::RLEID => return None,
+                F::RLE | F::RLEID => stat_node(function, args),
                 #[cfg(feature = "random")]
-                F::Random { .. } => return None,
+                F::Random { .. } => transform_node(function, args),
                 #[cfg(feature = "ffi_plugin")]
-                F::FfiPlugin { .. } => return None,
+                F::FfiPlugin { .. } => None,
                 #[cfg(feature = "ewma")]
                 F::EwmMean { .. } | F::EwmSum { .. } | F::EwmStd { .. } | F::EwmVar { .. } => {
-                    return None;
+                    stat_node(function, args)
                 },
                 #[cfg(feature = "ewma_by")]
-                F::EwmMeanBy { .. } | F::EwmSumBy { .. } => return None,
+                F::EwmMeanBy { .. } | F::EwmSumBy { .. } => stat_node(function, args),
                 #[cfg(feature = "replace")]
-                F::Replace | F::ReplaceStrict { .. } => return None,
+                F::Replace | F::ReplaceStrict { .. } => Some(representation_node(function, args)),
                 #[cfg(feature = "reinterpret")]
-                F::Reinterpret(..) => return None,
-            };
-            (name, family, op, input.iter().collect())
+                F::Reinterpret(..) => Some(representation_node(function, args)),
+            }
         },
         // These bind operands or name outputs rather than providing a call to check.
         Expr::Element
         | Expr::Alias(..)
         | Expr::Column(_)
         | Expr::Literal(_)
-        | Expr::Selector(_) => {
-            return None;
-        },
+        | Expr::Selector(_) => None,
         #[cfg(feature = "dtype-struct")]
-        Expr::Field(_) | Expr::StructEval { .. } => return None,
+        Expr::Field(_) => None,
+        #[cfg(feature = "dtype-struct")]
+        Expr::StructEval { .. } => evaluation::call(expr, scope, depth),
         #[cfg(feature = "dynamic_group_by")]
-        Expr::Rolling { .. } => return None,
-        Expr::DataTypeFunction(_)
-        | Expr::Cast { .. }
-        | Expr::Sort { .. }
-        | Expr::Gather { .. }
-        | Expr::SortBy { .. }
-        | Expr::Ternary { .. }
-        | Expr::Explode { .. }
-        | Expr::Filter { .. }
-        | Expr::Over { .. }
-        | Expr::Slice { .. }
-        | Expr::KeepName(_)
-        | Expr::Len
+        Expr::Rolling { .. } => window::call(expr, scope, depth),
+        Expr::Over { .. } => window::call(expr, scope, depth),
+        Expr::Eval { .. } => evaluation::call(expr, scope, depth),
+        Expr::DataTypeFunction(f) => Some(observe(
+            representation::dtype_name(f),
+            "representation",
+            representation::dtype_parameters(f),
+            Some(crate::constants::get_literal_name()),
+            std::iter::empty(),
+            |args| resolve_builtin(args, |_| representation::dtype_function(f)),
+        )),
+        Expr::KeepName(_)
         | Expr::AnonymousFunction { .. }
-        | Expr::Eval { .. }
         | Expr::SubPlan(..)
         | Expr::RenameAlias { .. }
         | Expr::PipeWithDtype { .. }
-        | Expr::Display { .. } => return None,
-    };
-    Some(observe(
-        name,
-        family,
-        parameters,
-        output,
-        args.into_iter().map(|arg| child(arg, schema, depth + 1)),
-        |args| resolve(op, args),
-    ))
+        | Expr::Display { .. } => None,
+    }
+}
+
+fn representation_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Node {
+    function_call(
+        f,
+        "representation",
+        representation::parameters(f),
+        None,
+        args,
+        representation::infer,
+    )
 }
 
 fn function_call<F: std::fmt::Display>(
@@ -640,14 +745,103 @@ fn function_call<F: std::fmt::Display>(
     })
 }
 
+#[cfg(any(
+    feature = "interpolate",
+    feature = "interpolate_by",
+    feature = "ewma",
+    feature = "ewma_by",
+    feature = "hist",
+    feature = "cutqcut",
+    feature = "rle"
+))]
+fn stat_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Option<Node> {
+    let (name, params) = stat_transforms::describe(f)?;
+    Some(observe(
+        name,
+        "stat_transforms",
+        params,
+        None,
+        args,
+        |args| resolve_builtin(args, |args| stat_transforms::infer(f, args)),
+    ))
+}
+
+fn numeric_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Option<Node> {
+    Some(observe(
+        numeric::name(f)?,
+        "numeric",
+        numeric::parameters(f),
+        None,
+        args,
+        |args| resolve_builtin(args, |args| numeric::infer(f, args)),
+    ))
+}
+
+fn transform_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Option<Node> {
+    let (name, params) = transforms::describe(f)?;
+    Some(observe(name, "transforms", params, None, args, |args| {
+        resolve_builtin(args, |args| transforms::infer(f, args))
+    }))
+}
+
+fn order_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Option<Node> {
+    let (name, params) = order_stats::describe(f)?;
+    #[cfg(feature = "dtype-struct")]
+    if matches!(f, FunctionExpr::ValueCounts { .. }) {
+        return Some(observe_named::<true>(
+            name,
+            "order_stats",
+            params,
+            None,
+            args,
+            |args, names| {
+                resolve_builtin(args, |args| {
+                    order_stats::infer(f, args, names.first().and_then(Option::as_ref))
+                })
+            },
+        ));
+    }
+    Some(observe(name, "order_stats", params, None, args, |args| {
+        resolve_builtin(args, |args| order_stats::infer(f, args, None))
+    }))
+}
+
+fn horizontal_node<const NAMES: bool>(
+    f: &FunctionExpr,
+    args: impl ExactSizeIterator<Item = Node>,
+) -> Node {
+    observe_named::<NAMES>(
+        &f.to_string(),
+        "horizontal",
+        horizontal::parameters(f),
+        None,
+        args,
+        |args, names| resolve_builtin(args, |args| horizontal::infer(f, args, names)),
+    )
+}
+
 fn observe(
+    name: &str,
+    family: &str,
+    parameters: Value,
+    output: Option<PlSmallStr>,
+    args: impl ExactSizeIterator<Item = Node>,
+    infer: impl FnOnce(&[Operand]) -> Result<DataType, Diagnostic>,
+) -> Node {
+    observe_named::<false>(name, family, parameters, output, args, |args, _| {
+        infer(args)
+    })
+}
+
+fn observe_named<const NAMES: bool>(
     name: &str,
     family: &str,
     parameters: Value,
     mut output: Option<PlSmallStr>,
     args: impl ExactSizeIterator<Item = Node>,
-    infer: impl FnOnce(&[Operand]) -> Result<DataType, Diagnostic>,
+    infer: impl FnOnce(&[Operand], &[Option<PlSmallStr>]) -> Result<DataType, Diagnostic>,
 ) -> Node {
+    let mut names = Vec::with_capacity(if NAMES { args.len() } else { 0 });
     let mut inputs = Vec::with_capacity(args.len());
     let mut operands = Vec::with_capacity(args.len());
     let mut folded = false;
@@ -663,6 +857,9 @@ fn observe(
                 format!("operand[{i}]: {}", node.description["diagnostic"]),
             ));
         }
+        if NAMES {
+            names.push(node.name.clone());
+        }
         if i == 0 && output.is_none() {
             output = node.name;
         }
@@ -675,6 +872,7 @@ fn observe(
             && i == 1
             && desc["operation"] == "add"
             && desc.get("aliases").is_none()
+            && desc.get("naming_wrapper").is_none()
             && desc["inputs"].as_array().is_some_and(|xs| {
                 xs.len() == 2
                     && xs
@@ -688,7 +886,7 @@ fn observe(
             inputs.push(desc);
         }
     }
-    let family = if matches!(name, "add" | "truediv")
+    let family = if matches!(name, "add" | "truediv" | "coalesce")
         && operands
             .iter()
             .any(|o| matches!(o, Operand::Typed(dt) if dt.is_decimal() || dt.is_temporal()))
@@ -711,7 +909,7 @@ fn observe(
             Some(reason.to_owned()),
         )
     } else {
-        match infer(&operands) {
+        match infer(&operands, &names) {
             Ok(dt) => (Some(dt), None, None),
             Err(d) => (None, Some(format!("{:?}", d.kind)), Some(d.to_string())),
         }
@@ -794,30 +992,72 @@ impl Observation {
             } => (aggs, input, "group_by"),
             _ => return None,
         };
-        let (schema, input_steps) = frame_input(input)?;
+        let (schema, input_steps) = input_schema::recover(input)?;
+        let schema = schema.as_ref();
         let mut calls = Vec::new();
         for (root_index, root) in exprs.iter().enumerate() {
             let mut expr = root;
             let mut aliases = Vec::new();
-            while let Expr::Alias(inner, name) = expr {
-                aliases.push(name);
+            let mut wrappers = Vec::new();
+            while let Some(inner) = naming::inner(expr) {
+                if let Expr::Alias(_, name) = expr {
+                    aliases.push(name);
+                }
+                wrappers.push(expr);
                 expr = inner;
             }
-            if scope == "group_by" && !group_scalar(expr) {
+            let packaged =
+                scope == "group_by" && group_output::is_implicit_list(original(plan), root);
+            if scope == "group_by" && !packaged && !group_scalar(expr) {
                 continue;
             }
-            let Some(node) = call(expr, schema, 0) else {
-                continue;
+            let expanded = if scope == "select" && exprs.len() == 1 && wrappers.is_empty() {
+                let nodes = expanded::expand(root, schema);
+                #[cfg(feature = "dtype-struct")]
+                let nodes = nodes.or_else(|| expanded_struct::expand(root, schema));
+                nodes
+            } else {
+                None
             };
-            let output = aliases.first().map(|name| (*name).clone()).or(node.name);
-            let mut record = node.description;
-            if !input_steps.is_empty() {
-                record["input_steps"] = json!(input_steps);
-            }
-            if record["operation"] == "cov" {
-                record["ddof"] = record["parameters"]["ddof"].clone();
-            }
-            record.as_object_mut().unwrap().extend(
+            let is_expanded = expanded.is_some();
+            let single_node = if is_expanded {
+                None
+            } else {
+                call(expr, Binding::Frame(schema), 0)
+            };
+            for (expansion_index, node) in expanded
+                .into_iter()
+                .flatten()
+                .chain(single_node)
+                .enumerate()
+            {
+                let output = wrappers.iter().rev().fold(node.name, |name, wrapper| {
+                    naming::output_name(wrapper, name)
+                });
+                let mut record = node.description;
+                if is_expanded {
+                    record["expansion_index"] = json!(expansion_index);
+                }
+                if wrappers.iter().any(|e| !matches!(e, Expr::Alias(..))) {
+                    record["name_wrappers"] = json!(
+                        wrappers
+                            .iter()
+                            .map(|e| <&str>::from(*e))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if output.is_none() && !wrappers.is_empty() && record["diagnostic_kind"].is_null() {
+                    record["oracle"] = Value::Null;
+                    record["diagnostic_kind"] = json!("Unsupported");
+                    record["diagnostic"] = json!("no independent output name");
+                }
+                if !input_steps.is_empty() {
+                    record["input_steps"] = json!(input_steps);
+                }
+                if record["operation"] == "cov" {
+                    record["ddof"] = record["parameters"]["ddof"].clone();
+                }
+                record.as_object_mut().unwrap().extend(
                 json!({
                     "query": query, "scope": scope, "engine": engine.unwrap_or("schema"),
                     "source_path": source_path::path(expr),
@@ -832,17 +1072,26 @@ impl Observation {
                 .unwrap()
                 .clone(),
             );
-            let oracle = match node.operand {
-                Some(Operand::Typed(dt)) => Some(dt),
-                _ => None,
-            };
-            let output = output.filter(|_| node.single);
-            calls.push(Call {
-                output,
-                oracle,
-                planned: None,
-                record,
-            });
+                let oracle = match node.operand {
+                    Some(Operand::Typed(dt)) => Some(dt),
+                    _ => None,
+                };
+                let oracle = if packaged {
+                    let grouped = oracle.map(group_output::pack);
+                    record["comparison"] = json!("group_output");
+                    record["group_output_oracle"] = json!(grouped.as_ref().map(describe));
+                    grouped
+                } else {
+                    oracle
+                };
+                let output = output.filter(|_| node.single);
+                calls.push(Call {
+                    output,
+                    oracle,
+                    planned: None,
+                    record,
+                });
+            }
         }
         (!calls.is_empty()).then_some(Self {
             schema_only: engine.is_none(),
@@ -906,11 +1155,23 @@ impl Observation {
 
 fn group_scalar(expr: &Expr) -> bool {
     match expr {
+        Expr::Len => true,
         Expr::Agg(f) => matches!(aggregate::describe(f).2, Expr::Column(_)),
-        Expr::Function { function, .. } => match function {
-            FunctionExpr::Correlation {
-                method: CorrelationMethod::Covariance(_),
-            } => true,
+        Expr::Function { function, input } => match function {
+            FunctionExpr::NullCount
+            | FunctionExpr::ArgMin
+            | FunctionExpr::ArgMax
+            | FunctionExpr::Product => matches!(input.as_slice(), [Expr::Column(_)]),
+            FunctionExpr::MinBy | FunctionExpr::MaxBy => {
+                matches!(input.as_slice(), [Expr::Column(_), Expr::Column(_)])
+            },
+            #[cfg(feature = "moment")]
+            FunctionExpr::Skew(_) | FunctionExpr::Kurtosis(..) => {
+                matches!(input.as_slice(), [Expr::Column(_)])
+            },
+            #[cfg(feature = "approx_unique")]
+            FunctionExpr::ApproxNUnique => matches!(input.as_slice(), [Expr::Column(_)]),
+            FunctionExpr::Correlation { .. } => true,
             FunctionExpr::Boolean(f) => boolean::group_scalar(f),
             #[cfg(feature = "bitwise")]
             FunctionExpr::Bitwise(f) => bitwise::group_scalar(f),
