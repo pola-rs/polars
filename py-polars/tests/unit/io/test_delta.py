@@ -37,7 +37,7 @@ from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_frame_not_equal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from polars._typing import TimeUnit
     from tests.conftest import PlMonkeyPatch
@@ -1688,16 +1688,14 @@ def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
         merged, mode="append", delta_write_options={"schema_mode": "merge"}
     )
 
-    skips = []
-    original = polars.io.delta._dataset._pyarrow_predicate_skips_files
+    pushed = []
+    original = polars.io.delta._dataset._safe_pyarrow_predicate
 
-    def spy(table: DeltaTable, predicate: str) -> bool:
-        skips.append(original(table, predicate))
-        return skips[-1]
+    def spy(table: DeltaTable, predicate: str) -> str | None:
+        pushed.append(original(table, predicate))
+        return pushed[-1]
 
-    plmonkeypatch.setattr(
-        polars.io.delta._dataset, "_pyarrow_predicate_skips_files", spy
-    )
+    plmonkeypatch.setattr(polars.io.delta._dataset, "_safe_pyarrow_predicate", spy)
 
     for table, predicate in [
         (path, pl.col("b") > 15),
@@ -1709,16 +1707,16 @@ def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
         df = pl.read_delta(table)
         out = pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect()
         assert_frame_equal(out, df.filter(predicate), check_row_order=False)
-    assert skips == [True] * 5
+    assert pushed == [None, None, "(pa.compute.field('a') > 0)", None, None]
 
     # Every file has statistics for `a`: the PyArrow predicate is kept.
-    skips.clear()
+    pushed.clear()
     predicate = pl.col("a") > 1
     out = pl.scan_delta(path, use_pyarrow=True).filter(predicate).collect()
     assert_frame_equal(
         out, pl.read_delta(path).filter(predicate), check_row_order=False
     )
-    assert skips == [False]
+    assert pushed == ["(pa.compute.field('a') > 1)"]
 
 
 @pytest.mark.write_disk
@@ -1748,6 +1746,52 @@ def test_scan_delta_use_pyarrow_keeps_files_without_bounds(tmp_path: Path) -> No
     ]:
         actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
         assert_frame_equal(actual, df.filter(predicate))
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_preserves_safe_conjuncts(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from polars.io.pyarrow_dataset import anonymous_scan
+
+    df = pl.DataFrame({"région": [0, 0, 1, 1], "flag": [True, False, True, False]})
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["région"]})
+    log = tmp_path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    for action in actions:
+        if "add" in action and action["add"]["partitionValues"]["région"] == "0":
+            stats = json.loads(action["add"]["stats"])
+            stats["minValues"].pop("flag", None)
+            stats["maxValues"].pop("flag", None)
+            action["add"]["stats"] = json.dumps(stats)
+    log.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    scanned: list[tuple[pa.compute.Expression | None, int]] = []
+    original = anonymous_scan._scan_pyarrow_dataset_impl
+
+    def spy(
+        dataset: pa.dataset.Dataset,
+        *args: Any,
+        predicate: pa.compute.Expression | None,
+        **kwargs: Any,
+    ) -> tuple[Iterator[pl.DataFrame], bool]:
+        scanned.append(
+            (predicate, sum(1 for _ in dataset.get_fragments(filter=predicate)))
+        )
+        return original(dataset, *args, predicate=predicate, **kwargs)
+
+    plmonkeypatch.setattr(anonymous_scan, "_scan_pyarrow_dataset_impl", spy)
+    partition = pl.col("région") == 1
+    flag = pl.col("flag").is_in([True])
+    for predicate in [partition & flag, partition | flag, ~(partition & flag)]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate), check_row_order=False)
+
+    pushed, fragments = scanned[0]
+    assert pushed is not None
+    assert pushed.equals(pa.compute.field("région") == 1)
+    assert fragments == 1
+    assert scanned[1:] == [(None, 2), (None, 2)]
 
 
 @pytest.mark.write_disk
