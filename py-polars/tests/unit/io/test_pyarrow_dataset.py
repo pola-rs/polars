@@ -637,8 +637,23 @@ def test_pyarrow_dataset_negated_float_comparisons_parquet_statistics(
         f != 1.0,
         ~(f == 1.0),
         (f > 0.5) ^ (pl.col("i") > 5),
+        (f == 1.0) == (pl.col("i") > 5),
+        (f == 1.0) < (pl.col("i") > 0),
+        (pl.col("i") > 0) > (f == 1.0),
     ):
         assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_pyarrow_dataset_boolean_comparison_of_float_test_row_groups(
+    tmp_path: Path,
+) -> None:
+    df = pl.DataFrame({"f": [1.0, float("nan"), 1.0, 1.0], "i": [1, 1, 9, 9]})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=2)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    predicate = (pl.col("f") == 1.0) == (pl.col("i") > 5)
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    assert df.filter(predicate).height == 3
 
 
 def test_pyarrow_dataset_is_in_float16() -> None:

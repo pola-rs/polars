@@ -857,7 +857,12 @@ fn aexpr_to_pyarrow_impl<'py>(
             }
 
             let method = binary_op_method(op)?;
-            if matches!(op, Operator::NotEq) && has_float_test(node, expr_arena, schema) {
+            // Comparing two boolean expressions can negate a float test (`(f == 1) == (i > 5)`).
+            if (matches!(op, Operator::NotEq) && has_float_test(node, expr_arena, schema))
+                || (op.is_comparison()
+                    && (has_float_test(*left, expr_arena, schema)
+                        || has_float_test(*right, expr_arena, schema)))
+            {
                 return None;
             }
             if op.is_comparison()
