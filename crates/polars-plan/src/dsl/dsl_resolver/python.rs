@@ -15,14 +15,14 @@ use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule};
+use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyString};
 use pyo3::{Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python, intern};
 
 use crate::dsl::Expr;
 #[cfg(feature = "python")]
 use crate::dsl::dsl_resolver::DslResolverVariant;
 use crate::dsl::dsl_resolver::{DslResolver, DslResolverTrait, ResolveDslArgs, ResolvedDsl};
-use crate::plans::pyarrow::{aexpr_to_pyarrow_with_timestamp_ms_fields, predicate_to_pa};
+use crate::plans::pyarrow::{aexpr_to_pyarrow_with_native_temporal_fields, predicate_to_pa};
 use crate::plans::{AExpr, ExprIR};
 
 pub static PY_DSL_RESOLVER_VTABLE: OnceLock<PyDslResolverVTable> = OnceLock::new();
@@ -61,6 +61,7 @@ impl DslResolver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn expr_to_py_filter_expr(
     py: Python<'_>,
     expr: &Expr,
@@ -68,7 +69,8 @@ pub fn expr_to_py_filter_expr(
     expr_arena: &Arena<AExpr>,
     pyarrow_compute: &PyResult<Bound<'_, PyModule>>,
     resolver_schema: &Schema,
-    arrow_timestamp_ms_fields: &[PlSmallStr],
+    arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
 ) -> PyResult<Py<PyAny>> {
     let kwargs = PyDict::new(py);
     kwargs.set_item(
@@ -78,13 +80,14 @@ pub fn expr_to_py_filter_expr(
     kwargs.set_item(
         intern!(py, "_pyarrow_expr"),
         match pyarrow_compute.as_ref() {
-            Ok(pc) => aexpr_to_pyarrow_with_timestamp_ms_fields(
+            Ok(pc) => aexpr_to_pyarrow_with_native_temporal_fields(
                 py,
                 pc,
                 ae_node,
                 expr_arena,
                 resolver_schema,
-                arrow_timestamp_ms_fields,
+                arrow_native_temporal_fields,
+                arrow_extension_fields,
             )
             .into_py_any(py)?,
             Err(e) => e.into_py_any(py)?,
@@ -110,6 +113,7 @@ pub fn expr_to_py_filter_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn to_py_resolve_dsl_args<'py>(
     py: Python<'py>,
     resolve_dsl_args: &ResolveDslArgs,
@@ -117,7 +121,8 @@ fn to_py_resolve_dsl_args<'py>(
     filters_eir: &[ExprIR],
     expr_arena: &Arena<AExpr>,
     resolver_schema: &Schema,
-    arrow_timestamp_ms_fields: &[PlSmallStr],
+    arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
 ) -> PolarsResult<Bound<'py, PyDict>> {
     let ResolveDslArgs {
         projection,
@@ -150,7 +155,8 @@ fn to_py_resolve_dsl_args<'py>(
             expr_arena,
             &pyarrow_compute,
             resolver_schema,
-            arrow_timestamp_ms_fields,
+            arrow_native_temporal_fields,
+            arrow_extension_fields,
         )?)?;
     }
 
@@ -209,21 +215,24 @@ impl DslResolverTrait for PythonDslResolver {
         >,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
         let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
-            // Fields the resolver knows to be native Arrow timestamp[ms], which the
-            // schema alone cannot tell apart from date64 and timestamp[s].
-            let arrow_timestamp_ms_fields: Vec<PlSmallStr> = if self
-                .resolver
-                .getattr(py, intern!(py, "arrow_timestamp_ms_fields"))
-                .is_ok()
+            // Fields the resolver knows to be natively typed Arrow timestamps or date32, and
+            // those that are extension types, which the schema alone cannot tell apart from
+            // date64, timestamp[s] and extension types loaded as their storage. The lookup can
+            // cost a dataset fetch, so it only happens when there is a predicate to convert.
+            let arrow_fields_method = intern!(py, "arrow_fields");
+            let (arrow_native_temporal_fields, arrow_extension_fields) = if args.filters.is_empty()
+                || self.resolver.getattr(py, arrow_fields_method).is_err()
             {
-                self.resolver
-                    .call_method0(py, intern!(py, "arrow_timestamp_ms_fields"))?
-                    .extract::<Vec<PyBackedStr>>(py)?
-                    .iter()
-                    .map(|name| PlSmallStr::from(&**name))
-                    .collect()
+                (Vec::new(), Vec::new())
             } else {
-                Vec::new()
+                let to_names = |names: Vec<PyBackedStr>| -> Vec<PlSmallStr> {
+                    names.iter().map(|name| PlSmallStr::from(&**name)).collect()
+                };
+                let (native_temporal, extension) = self
+                    .resolver
+                    .call_method0(py, arrow_fields_method)?
+                    .extract::<(Vec<PyBackedStr>, Vec<PyBackedStr>)>(py)?;
+                (to_names(native_temporal), to_names(extension))
             };
             PolarsResult::Ok((
                 self.resolver
@@ -235,7 +244,8 @@ impl DslResolverTrait for PythonDslResolver {
                     &filters_eir,
                     expr_arena,
                     &resolver_schema,
-                    &arrow_timestamp_ms_fields,
+                    &arrow_native_temporal_fields,
+                    &arrow_extension_fields,
                 )?
                 .unbind(),
             ))

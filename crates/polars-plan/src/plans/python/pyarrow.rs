@@ -639,6 +639,18 @@ fn pyarrow_timestamp_type<'py>(
         .ok()
 }
 
+/// Whether the instant is representable in nanoseconds. Some consumers (Lance) convert
+/// every timestamp predicate to nanoseconds and overflow outside this range, silently
+/// matching other rows.
+#[cfg(feature = "dtype-datetime")]
+fn fits_in_nanoseconds(value: i64, unit: TimeUnit) -> bool {
+    match unit {
+        TimeUnit::Nanoseconds => true,
+        TimeUnit::Microseconds => value.checked_mul(1_000).is_some(),
+        TimeUnit::Milliseconds => value.checked_mul(1_000_000).is_some(),
+    }
+}
+
 // The main engine of converting AnyValue to a python object
 fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, PyAny>> {
     use pyo3::IntoPyObjectExt;
@@ -660,6 +672,9 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
         #[cfg(feature = "dtype-datetime")]
         AnyValue::Datetime(value, time_unit, time_zone) => {
             // Use the physical epoch count so Arrow gets the exact instant and dtype.
+            if !fits_in_nanoseconds(value, time_unit) {
+                return None;
+            }
             let pa = py.import("pyarrow").ok()?;
             let dtype = pyarrow_timestamp_type(&pa, time_unit, time_zone)?;
             pa.call_method1("scalar", (value, dtype)).ok()
@@ -739,6 +754,13 @@ fn series_to_pyarrow_isin<'py>(
         let pa = py.import("pyarrow").ok()?;
         let dtype = pyarrow_timestamp_type(&pa, *unit, zone.as_ref())?;
         let values: Vec<Option<i64>> = haystack.datetime().ok()?.physical().iter().collect();
+        if values
+            .iter()
+            .flatten()
+            .any(|v| !fits_in_nanoseconds(*v, *unit))
+        {
+            return None;
+        }
         let values = pa.call_method1("array", (values, &dtype)).ok()?;
         return needle.call_method1("isin", (values,)).ok();
     }
@@ -770,17 +792,20 @@ pub fn aexpr_to_pyarrow<'py>(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
 ) -> Option<Bound<'py, PyAny>> {
-    aexpr_to_pyarrow_with_timestamp_ms_fields(py, pc, predicate, expr_arena, schema, &[])
+    aexpr_to_pyarrow_with_native_temporal_fields(py, pc, predicate, expr_arena, schema, &[], &[])
 }
 
-/// Lower a predicate using the fields known to be native Arrow timestamp[ms].
-pub fn aexpr_to_pyarrow_with_timestamp_ms_fields<'py>(
+/// Lower a predicate using the fields known to be natively typed Arrow
+/// timestamp[ms/us/ns] or date32. Other temporal fields stay in Polars, as does any use of a
+/// field whose Arrow type is an extension type.
+pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
     predicate: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
-    arrow_timestamp_ms_fields: &[PlSmallStr],
+    arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
 ) -> Option<Bound<'py, PyAny>> {
     aexpr_to_pyarrow_impl(
         py,
@@ -788,20 +813,23 @@ pub fn aexpr_to_pyarrow_with_timestamp_ms_fields<'py>(
         predicate,
         expr_arena,
         schema,
-        arrow_timestamp_ms_fields,
+        arrow_native_temporal_fields,
+        arrow_extension_fields,
         true,
     )
 }
 
 // `null_as_false` is set when a null result filters out the row just like
 // `false` does, so the conversion may give `false` where Polars gives null.
+#[allow(clippy::too_many_arguments)]
 fn aexpr_to_pyarrow_impl<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
     node: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
-    arrow_timestamp_ms_fields: &[PlSmallStr],
+    arrow_native_temporal_fields: &[PlSmallStr],
+    arrow_extension_fields: &[PlSmallStr],
     null_as_false: bool,
 ) -> Option<Bound<'py, PyAny>> {
     let convert_with_null_policy = |node, null_as_false| {
@@ -811,29 +839,34 @@ fn aexpr_to_pyarrow_impl<'py>(
             node,
             expr_arena,
             schema,
-            arrow_timestamp_ms_fields,
+            arrow_native_temporal_fields,
+            arrow_extension_fields,
             null_as_false,
         )
     };
     let convert = |node| convert_with_null_policy(node, false);
-    let is_native_millisecond_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_timestamp_ms_fields.contains(name));
-    // PyArrow has no kernels comparing an extension type to its storage type.
+    let is_native_temporal_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_native_temporal_fields.contains(name));
+    // PyArrow has no kernels comparing an extension type with its storage type, and a field
+    // loaded as its storage has no such marker left in the schema.
     let is_extension_column = |node| {
         matches!(
             expr_arena.get(node),
             AExpr::Column(name)
-                if matches!(schema.get(name), Some(DataType::Extension(..)))
+                if arrow_extension_fields.contains(name)
+                    || schema.get(name).is_some_and(DataType::is_extension)
         )
     };
     let is_comparable = |node| {
-        // Arrow date64 and timestamp[s] both import as Datetime(ms). Arrow
-        // can compare the original values differently or overflow scaling seconds.
-        !is_extension_column(node)
-            && (!matches!(
-                expr_arena.get(node),
-                AExpr::Column(name)
-                    if matches!(schema.get(name), Some(DataType::Datetime(TimeUnit::Milliseconds, _)))
-            ) || is_native_millisecond_field(node))
+        let AExpr::Column(name) = expr_arena.get(node) else {
+            return true;
+        };
+        match schema.get(name) {
+            // Arrow date64 and timestamp[s] import as Datetime(ms) and Arrow can
+            // compare their original values differently, or overflow scaling
+            // seconds. Only fields known to be natively typed are pushed.
+            Some(DataType::Datetime(..) | DataType::Date) => is_native_temporal_field(node),
+            _ => true,
+        }
     };
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
@@ -886,7 +919,12 @@ fn aexpr_to_pyarrow_impl<'py>(
             let r = convert_with_null_policy(*right, operand_null_as_false)?;
             l.call_method1(method, (r,)).ok()
         },
-        AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
+        AExpr::Column(name) => {
+            if is_extension_column(node) {
+                return None;
+            }
+            pc.call_method1("field", (name,)).ok()
+        },
         AExpr::Literal(LiteralValue::Series(_)) => None,
         AExpr::Literal(lv) => {
             let av = lv.to_any_value()?;
@@ -901,7 +939,7 @@ fn aexpr_to_pyarrow_impl<'py>(
             ..
         } => {
             let needle_node = input.first()?.node();
-            if is_extension_column(needle_node) {
+            if !is_comparable(needle_node) {
                 return None;
             }
             let col = convert(needle_node)?;
@@ -919,14 +957,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                 Some(LIST_ITEM_LIMIT),
             )? {
                 IsInHaystack::Empty => pc.call_method1("scalar", (false,)).ok()?,
-                IsInHaystack::Series(s) => {
-                    if matches!(needle, DataType::Datetime(TimeUnit::Milliseconds, _))
-                        && !is_native_millisecond_field(needle_node)
-                    {
-                        return None;
-                    }
-                    series_to_pyarrow_isin(py, &col, &s)?
-                },
+                IsInHaystack::Series(s) => series_to_pyarrow_isin(py, &col, &s)?,
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
             // Plain `isin` is kept where possible, as readers such as Lance only

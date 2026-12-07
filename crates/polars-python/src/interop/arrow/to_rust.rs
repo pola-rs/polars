@@ -29,25 +29,36 @@ pub fn pyarrow_schema_to_rust(obj: &Bound<'_, PyList>) -> PyResult<Schema> {
     obj.into_iter().map(field_to_rust).collect()
 }
 
-pub fn pyarrow_schema_to_rust_with_timestamp_ms_fields(
+pub fn pyarrow_schema_to_rust_with_native_temporal_fields(
     obj: &Bound<'_, PyList>,
-) -> PyResult<(Schema, Vec<PlSmallStr>)> {
+) -> PyResult<(Schema, Vec<PlSmallStr>, Vec<PlSmallStr>)> {
     let mut schema = Schema::with_capacity(obj.len());
-    let mut timestamp_ms_fields = Vec::new();
+    let mut native_temporal_fields = Vec::new();
+    let mut extension_fields = Vec::new();
     for value in obj.iter() {
         let field = field_to_rust_arrow(value)?;
         let dtype = DataType::from_arrow_field(&field);
         if schema.insert(field.name.clone(), dtype).is_some() {
             // An Arrow field reference is ambiguous when the name is duplicated.
-            timestamp_ms_fields.retain(|name| name != &field.name);
+            native_temporal_fields.retain(|name| name != &field.name);
+            if matches!(field.dtype(), ArrowDataType::Extension(..))
+                && !extension_fields.contains(&field.name)
+            {
+                extension_fields.push(field.name);
+            }
         } else if matches!(
             field.dtype(),
-            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, _)
+            ArrowDataType::Timestamp(
+                ArrowTimeUnit::Millisecond | ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond,
+                _
+            ) | ArrowDataType::Date32
         ) {
-            timestamp_ms_fields.push(field.name);
+            native_temporal_fields.push(field.name);
+        } else if matches!(field.dtype(), ArrowDataType::Extension(..)) {
+            extension_fields.push(field.name);
         }
     }
-    Ok((schema, timestamp_ms_fields))
+    Ok((schema, native_temporal_fields, extension_fields))
 }
 
 pub fn array_to_rust(obj: &Bound<PyAny>) -> PyResult<ArrayRef> {
