@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
 import polars as pl
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import ClosedInterval, TimeUnit
+    from polars._typing import ClosedInterval, EngineType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -906,6 +908,88 @@ def test_pyarrow_dataset_extension_as_storage_date_comparisons_stay_in_polars() 
     ):
         assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
         assert df.filter(predicate)["id"].to_list() == [1]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    ("storage", "predicates"),
+    [
+        (
+            pa.array([0, 1, 2, None], pa.int64()),
+            [
+                pl.col("t") == 1,
+                pl.col("t").is_in([1]),
+                pl.col("t").is_between(1, 1),
+                pl.col("t").is_null(),
+                pl.col("t").is_not_null(),
+            ],
+        ),
+        (
+            pa.array(["a", "b", None]),
+            [pl.col("t") == "b", pl.col("t").is_in(["b"])],
+        ),
+        (
+            pa.array([0.0, 1.0, float("nan"), None]),
+            [pl.col("t") == 1.0, pl.col("t").is_nan(), pl.col("t").is_not_nan()],
+        ),
+        (
+            pa.array([True, False, None]),
+            [pl.col("t"), pl.col("t") == True],  # noqa: E712
+        ),
+    ],
+    ids=["int64", "string", "float64", "bool"],
+)
+def test_pyarrow_dataset_extension_as_storage_filters_stay_in_polars(
+    storage: pa.Array, predicates: list[pl.Expr], engine: EngineType
+) -> None:
+    table = _storage_extension_table(storage)
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    for predicate in predicates:
+        assert_frame_equal(
+            scan.filter(predicate).collect(engine=engine), df.filter(predicate)
+        )
+        # Not vacuous: each predicate keeps some rows and drops some.
+        assert 0 < df.filter(predicate).height < df.height
+
+
+def test_pyarrow_dataset_serialized_plan_keeps_predicate_pushdown(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    table = pa.table(
+        {
+            "d": pa.array([date(2024, 1, 1), date(2024, 1, 2)], pa.date32()),
+            "ts": pa.array(
+                [datetime(2024, 1, 1), datetime(2024, 1, 2)], pa.timestamp("us")
+            ),
+        }
+    )
+    # An in-memory dataset cannot be pickled.
+    pq.write_table(table, tmp_path / "data.parquet")
+    lf = pl.scan_pyarrow_dataset(ds.dataset(tmp_path))
+    restored = pl.LazyFrame.deserialize(io.BytesIO(lf.serialize()))
+    for predicate in (
+        pl.col("d") == date(2024, 1, 2),
+        pl.col("ts") > datetime(2024, 1, 1),
+    ):
+        capfd.readouterr()
+        result = restored.filter(predicate).collect()
+        assert "converted pyarrow predicate" in capfd.readouterr().err
+        assert result.height == 1
+
+
+def test_pyarrow_dataset_serialized_plan_keeps_extension_fields(tmp_path: Path) -> None:
+    table = _storage_extension_table(pa.array([0, 1, 2, None], pa.int64()))
+    with pa.ipc.new_file(tmp_path / "data.arrow", table.schema) as writer:
+        writer.write_table(table)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(tmp_path, format="ipc"))
+    restored = pl.LazyFrame.deserialize(io.BytesIO(lf.serialize()))
+    predicate = pl.col("t") == 1
+    assert_frame_equal(
+        restored.filter(predicate).collect(), lf.filter(predicate).collect()
+    )
 
 
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
