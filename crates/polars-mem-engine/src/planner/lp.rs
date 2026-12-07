@@ -230,6 +230,8 @@ pub fn python_scan_predicate(
                                     .arrow_extension_fields
                                     .as_deref()
                                     .unwrap_or_default(),
+                                // Plain PyArrow datasets keep timestamps in their own unit.
+                                false,
                             ) {
                                 convertible_nodes.push(node);
                                 // Combine with and operator:
