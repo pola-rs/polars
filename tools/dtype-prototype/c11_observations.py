@@ -97,10 +97,34 @@ def per_test_counts(lines, allowed):
 
 
 def observations(path: Path, rows: list[dict]) -> dict:
+    # These roots are observed only for independently bound payloads/layouts, not for
+    # every window or evaluation context.
+    scoped = {
+        "Expr.Over",
+        "Expr.Rolling",
+        "Expr.Eval.List",
+        "Expr.Eval.ListAgg",
+        "Expr.Eval.Array",
+        "Expr.Eval.ArrayAgg",
+        "Expr.Eval.Cumulative",
+        "Expr.StructEval.Select",
+        "Expr.StructEval.WithFields",
+        "Expr.Function.StructExpr.SelectFields",
+    }
     allowed = {
         row["path"]
         for row in rows
-        if row["path"].startswith("Expr.") and row["kind"] == "op"
+        if row["path"].startswith("Expr.")
+        and (
+            row["kind"] == "op"
+            or (
+                row["kind"] == "deferred-op"
+                and (
+                    row["path"] in scoped
+                    or row["path"].startswith("Expr.DataTypeFunction.")
+                )
+            )
+        )
     }
     try:
         with path.open(encoding="utf-8") as file:
@@ -120,6 +144,9 @@ def observations(path: Path, rows: list[dict]) -> dict:
         "paths_seen": sum(entry["records"] > 0 for entry in counts.values()),
         "paths_with_three_way": sum(
             entry.get("three-way", 0) > 0 for entry in counts.values()
+        ),
+        "scoped_paths_with_three_way": sum(
+            counts[path].get("three-way", 0) > 0 for path in scoped if path in counts
         ),
         "attributed_records": records,
         "unattributed_records": unattributed,
