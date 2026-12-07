@@ -1,5 +1,182 @@
 {
   "runs": {
+    "default-ci-markers-strict": {
+      "counts": {
+        "Invalid": 17,
+        "Unsupported": 30375,
+        "auto-streaming-bypasses": 5,
+        "collects": 942401,
+        "collects-without-records": 925262,
+        "execution-error": 382,
+        "known": 16,
+        "no-plan": 2325,
+        "no-result": 382,
+        "plan-mismatch": 16,
+        "plan-only": 12541,
+        "planning-error": 2325,
+        "pytest-call-failed": 7,
+        "query-value-error": 13,
+        "schemas": 287133,
+        "schemas-without-records": 275202,
+        "tests-without-local-collect": 9637,
+        "tests-without-query": 9211,
+        "tests-without-session": 807,
+        "three-way": 985,
+        "typed": 1230
+      },
+      "families": {
+        "arithmetic": {
+          "Invalid": 16,
+          "Unsupported": 7741,
+          "execution-error": 74,
+          "known": 16,
+          "no-plan": 2013,
+          "no-result": 74,
+          "plan-mismatch": 16,
+          "plan-only": 3091,
+          "planning-error": 2013,
+          "three-way": 59,
+          "typed": 171
+        },
+        "covariance": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "domain": {
+          "Unsupported": 8033,
+          "execution-error": 263,
+          "no-plan": 21,
+          "no-result": 263,
+          "plan-only": 2473,
+          "planning-error": 21,
+          "three-way": 205,
+          "typed": 208
+        },
+        "literal": {
+          "Unsupported": 7135,
+          "execution-error": 1,
+          "no-plan": 160,
+          "no-result": 1,
+          "plan-only": 3820,
+          "planning-error": 160,
+          "three-way": 31,
+          "typed": 92
+        },
+        "structural": {
+          "Invalid": 1,
+          "Unsupported": 7453,
+          "execution-error": 44,
+          "no-plan": 131,
+          "no-result": 44,
+          "plan-only": 3136,
+          "planning-error": 131,
+          "query-value-error": 13,
+          "three-way": 681,
+          "typed": 734
+        }
+      },
+      "operations": {
+        "add": {
+          "Unsupported": 7564,
+          "execution-error": 20,
+          "no-plan": 615,
+          "no-result": 20,
+          "plan-only": 3103,
+          "planning-error": 615,
+          "three-way": 64,
+          "typed": 151
+        },
+        "coalesce": {
+          "Unsupported": 39,
+          "execution-error": 6,
+          "no-plan": 1,
+          "no-result": 6,
+          "plan-only": 15,
+          "planning-error": 1,
+          "three-way": 1,
+          "typed": 3
+        },
+        "concat_list": {
+          "Unsupported": 47,
+          "execution-error": 1,
+          "no-result": 1,
+          "plan-only": 7,
+          "three-way": 5,
+          "typed": 11
+        },
+        "cov": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "eq": {
+          "Unsupported": 7810,
+          "execution-error": 262,
+          "no-plan": 18,
+          "no-result": 262,
+          "plan-only": 2456,
+          "planning-error": 18,
+          "three-way": 200,
+          "typed": 200
+        },
+        "list.get": {
+          "Unsupported": 108,
+          "execution-error": 13,
+          "no-result": 13,
+          "plan-only": 4,
+          "query-value-error": 13,
+          "three-way": 6,
+          "typed": 10
+        },
+        "map.get": {
+          "Unsupported": 223,
+          "execution-error": 1,
+          "no-plan": 3,
+          "no-result": 1,
+          "plan-only": 17,
+          "planning-error": 3,
+          "three-way": 5,
+          "typed": 8
+        },
+        "struct.field": {
+          "Invalid": 1,
+          "Unsupported": 443,
+          "execution-error": 14,
+          "no-plan": 1,
+          "no-result": 14,
+          "plan-only": 195,
+          "planning-error": 1,
+          "three-way": 644,
+          "typed": 670
+        },
+        "sub": {
+          "Invalid": 16,
+          "Unsupported": 5548,
+          "execution-error": 63,
+          "known": 16,
+          "no-plan": 457,
+          "no-result": 63,
+          "plan-mismatch": 16,
+          "plan-only": 2622,
+          "planning-error": 457,
+          "three-way": 16,
+          "typed": 48
+        },
+        "truediv": {
+          "Unsupported": 8580,
+          "execution-error": 2,
+          "no-plan": 1230,
+          "no-result": 2,
+          "plan-only": 4101,
+          "planning-error": 1230,
+          "three-way": 35,
+          "typed": 104
+        }
+      }
+    },
     "in-memory-focused-strict": {
       "counts": {
         "Invalid": 23,
@@ -168,6 +345,183 @@
           "plan-only": 10,
           "three-way": 16,
           "typed": 26
+        }
+      }
+    },
+    "in-memory-full-strict": {
+      "counts": {
+        "Invalid": 17,
+        "Unsupported": 30441,
+        "auto-streaming-bypasses": 5,
+        "collects": 953554,
+        "collects-without-records": 936366,
+        "execution-error": 382,
+        "known": 16,
+        "no-plan": 2325,
+        "no-result": 382,
+        "plan-mismatch": 16,
+        "plan-only": 12541,
+        "planning-error": 2325,
+        "pytest-call-failed": 5,
+        "query-value-error": 13,
+        "schemas": 288363,
+        "schemas-without-records": 276432,
+        "tests-without-local-collect": 9635,
+        "tests-without-query": 9209,
+        "tests-without-session": 807,
+        "three-way": 968,
+        "typed": 1213
+      },
+      "families": {
+        "arithmetic": {
+          "Invalid": 16,
+          "Unsupported": 7741,
+          "execution-error": 74,
+          "known": 16,
+          "no-plan": 2013,
+          "no-result": 74,
+          "plan-mismatch": 16,
+          "plan-only": 3091,
+          "planning-error": 2013,
+          "three-way": 59,
+          "typed": 171
+        },
+        "covariance": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "domain": {
+          "Unsupported": 8051,
+          "execution-error": 263,
+          "no-plan": 21,
+          "no-result": 263,
+          "plan-only": 2473,
+          "planning-error": 21,
+          "three-way": 205,
+          "typed": 208
+        },
+        "literal": {
+          "Unsupported": 7135,
+          "execution-error": 1,
+          "no-plan": 160,
+          "no-result": 1,
+          "plan-only": 3820,
+          "planning-error": 160,
+          "three-way": 31,
+          "typed": 92
+        },
+        "structural": {
+          "Invalid": 1,
+          "Unsupported": 7501,
+          "execution-error": 44,
+          "no-plan": 131,
+          "no-result": 44,
+          "plan-only": 3136,
+          "planning-error": 131,
+          "query-value-error": 13,
+          "three-way": 664,
+          "typed": 717
+        }
+      },
+      "operations": {
+        "add": {
+          "Unsupported": 7564,
+          "execution-error": 20,
+          "no-plan": 615,
+          "no-result": 20,
+          "plan-only": 3103,
+          "planning-error": 615,
+          "three-way": 64,
+          "typed": 151
+        },
+        "coalesce": {
+          "Unsupported": 39,
+          "execution-error": 6,
+          "no-plan": 1,
+          "no-result": 6,
+          "plan-only": 15,
+          "planning-error": 1,
+          "three-way": 1,
+          "typed": 3
+        },
+        "concat_list": {
+          "Unsupported": 47,
+          "execution-error": 1,
+          "no-result": 1,
+          "plan-only": 7,
+          "three-way": 5,
+          "typed": 11
+        },
+        "cov": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "eq": {
+          "Unsupported": 7828,
+          "execution-error": 262,
+          "no-plan": 18,
+          "no-result": 262,
+          "plan-only": 2456,
+          "planning-error": 18,
+          "three-way": 200,
+          "typed": 200
+        },
+        "list.get": {
+          "Unsupported": 108,
+          "execution-error": 13,
+          "no-result": 13,
+          "plan-only": 4,
+          "query-value-error": 13,
+          "three-way": 6,
+          "typed": 10
+        },
+        "map.get": {
+          "Unsupported": 223,
+          "execution-error": 1,
+          "no-plan": 3,
+          "no-result": 1,
+          "plan-only": 17,
+          "planning-error": 3,
+          "three-way": 5,
+          "typed": 8
+        },
+        "struct.field": {
+          "Invalid": 1,
+          "Unsupported": 491,
+          "execution-error": 14,
+          "no-plan": 1,
+          "no-result": 14,
+          "plan-only": 195,
+          "planning-error": 1,
+          "three-way": 627,
+          "typed": 653
+        },
+        "sub": {
+          "Invalid": 16,
+          "Unsupported": 5548,
+          "execution-error": 63,
+          "known": 16,
+          "no-plan": 457,
+          "no-result": 63,
+          "plan-mismatch": 16,
+          "plan-only": 2622,
+          "planning-error": 457,
+          "three-way": 16,
+          "typed": 48
+        },
+        "truediv": {
+          "Unsupported": 8580,
+          "execution-error": 2,
+          "no-plan": 1230,
+          "no-result": 2,
+          "plan-only": 4101,
+          "planning-error": 1230,
+          "three-way": 35,
+          "typed": 104
         }
       }
     },
@@ -505,6 +859,183 @@
           "three-way": 16,
           "typed": 48,
           "unexpected": 16
+        },
+        "truediv": {
+          "Unsupported": 8580,
+          "execution-error": 2,
+          "no-plan": 1230,
+          "no-result": 2,
+          "plan-only": 4101,
+          "planning-error": 1230,
+          "three-way": 35,
+          "typed": 104
+        }
+      }
+    },
+    "streaming-full-strict": {
+      "counts": {
+        "Invalid": 17,
+        "Unsupported": 30368,
+        "auto-streaming-bypasses": 5,
+        "collects": 952029,
+        "collects-without-records": 934894,
+        "execution-error": 382,
+        "known": 16,
+        "no-plan": 2325,
+        "no-result": 382,
+        "plan-mismatch": 16,
+        "plan-only": 12540,
+        "planning-error": 2325,
+        "pytest-call-failed": 33,
+        "query-value-error": 13,
+        "schemas": 288207,
+        "schemas-without-records": 276277,
+        "tests-without-local-collect": 9653,
+        "tests-without-query": 9227,
+        "tests-without-session": 807,
+        "three-way": 987,
+        "typed": 1232
+      },
+      "families": {
+        "arithmetic": {
+          "Invalid": 16,
+          "Unsupported": 7741,
+          "execution-error": 74,
+          "known": 16,
+          "no-plan": 2013,
+          "no-result": 74,
+          "plan-mismatch": 16,
+          "plan-only": 3091,
+          "planning-error": 2013,
+          "three-way": 59,
+          "typed": 171
+        },
+        "covariance": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "domain": {
+          "Unsupported": 8021,
+          "execution-error": 263,
+          "no-plan": 21,
+          "no-result": 263,
+          "plan-only": 2473,
+          "planning-error": 21,
+          "three-way": 205,
+          "typed": 208
+        },
+        "literal": {
+          "Unsupported": 7135,
+          "execution-error": 1,
+          "no-plan": 160,
+          "no-result": 1,
+          "plan-only": 3820,
+          "planning-error": 160,
+          "three-way": 31,
+          "typed": 92
+        },
+        "structural": {
+          "Invalid": 1,
+          "Unsupported": 7458,
+          "execution-error": 44,
+          "no-plan": 131,
+          "no-result": 44,
+          "plan-only": 3135,
+          "planning-error": 131,
+          "query-value-error": 13,
+          "three-way": 683,
+          "typed": 736
+        }
+      },
+      "operations": {
+        "add": {
+          "Unsupported": 7562,
+          "execution-error": 20,
+          "no-plan": 615,
+          "no-result": 20,
+          "plan-only": 3102,
+          "planning-error": 615,
+          "three-way": 64,
+          "typed": 151
+        },
+        "coalesce": {
+          "Unsupported": 39,
+          "execution-error": 6,
+          "no-plan": 1,
+          "no-result": 6,
+          "plan-only": 15,
+          "planning-error": 1,
+          "three-way": 1,
+          "typed": 3
+        },
+        "concat_list": {
+          "Unsupported": 47,
+          "execution-error": 1,
+          "no-result": 1,
+          "plan-only": 7,
+          "three-way": 5,
+          "typed": 11
+        },
+        "cov": {
+          "Unsupported": 13,
+          "plan-only": 21,
+          "three-way": 9,
+          "typed": 25
+        },
+        "eq": {
+          "Unsupported": 7798,
+          "execution-error": 262,
+          "no-plan": 18,
+          "no-result": 262,
+          "plan-only": 2456,
+          "planning-error": 18,
+          "three-way": 200,
+          "typed": 200
+        },
+        "list.get": {
+          "Unsupported": 108,
+          "execution-error": 13,
+          "no-result": 13,
+          "plan-only": 4,
+          "query-value-error": 13,
+          "three-way": 6,
+          "typed": 10
+        },
+        "map.get": {
+          "Unsupported": 223,
+          "execution-error": 1,
+          "no-plan": 3,
+          "no-result": 1,
+          "plan-only": 17,
+          "planning-error": 3,
+          "three-way": 5,
+          "typed": 8
+        },
+        "struct.field": {
+          "Invalid": 1,
+          "Unsupported": 450,
+          "execution-error": 14,
+          "no-plan": 1,
+          "no-result": 14,
+          "plan-only": 195,
+          "planning-error": 1,
+          "three-way": 646,
+          "typed": 672
+        },
+        "sub": {
+          "Invalid": 16,
+          "Unsupported": 5548,
+          "execution-error": 63,
+          "known": 16,
+          "no-plan": 457,
+          "no-result": 63,
+          "plan-mismatch": 16,
+          "plan-only": 2622,
+          "planning-error": 457,
+          "three-way": 16,
+          "typed": 48
         },
         "truediv": {
           "Unsupported": 8580,

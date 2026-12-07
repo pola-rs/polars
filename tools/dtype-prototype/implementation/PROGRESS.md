@@ -1,15 +1,18 @@
 # Type system implementation tracker
 
-**Current integration gate:** T6 strict full-suite validation. T3 (`117234a8ec`), T4 (`20deecabb9`)
-and T5 (`3833b6c1d5`) completed their two-engine validation loops. T6's observer (`30c5e578fe`),
-manual workflow (`88538f0673`) and five-family gates (`7eb12762f3`) are published. Its strict
-focused suite and release planning benchmark are complete. The [prototype tracker](../PROGRESS.md)
-is historical.
+**Status:** T1–T6 shadow implementation and validation complete. [T7](milestones/T7.md) is a **no-go
+for a production switch**. No production inference rule, public Python API or default CI lane has
+been changed. T8–T10 remain separate proposals; no further implementation is queued. The
+[prototype tracker](../PROGRESS.md) is historical.
 
-**Validation queue:** serialize full runs on the shared machine. The final T6 lanes use strict
-gates, not report-only. T3's and T4's first streaming runs were stopped under host contention; they
-are not counted. Use the bounded settings in [VALIDATION.md](VALIDATION.md). Keep uncontrolled
-timing observations separate from measured release-build planning overhead.
+**Final result:** the strict focused suite passed on both affinities (181 passed, 10 documented
+xfails each). Every full T6 lane met all five family gates, with 16 exact known findings, zero
+unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass overall:
+all failing node IDs reproduced with observation off. See the
+[final integration results](milestones/T6.md#final-integration-strict-gate-on-existing-unit-tests),
+[coverage ledger](COVERAGE-v1.md),
+[planning benchmark](T6-validation-tooling.md#integrated-t6-release-measurement) and
+[run instructions](VALIDATION.md#t6-activate-gate-and-reproduce).
 
 | ID / milestone file                            | State    | Exit evidence to record                                         |
 | ---------------------------------------------- | -------- | --------------------------------------------------------------- |
@@ -18,8 +21,8 @@ timing observations separate from measured release-build planning overhead.
 | [T3 — Signatures](milestones/T3.md)            | Complete | Disjoint signatures, two array-width regressions, full runs     |
 | [T4 — Literals](milestones/T4.md)              | Complete | Six focused discrepancies; 49 broad comparisons per engine      |
 | [T5 — Semantic coverage](milestones/T5.md)     | Complete | Experimental domain ledger, malformed input controls, full runs |
-| [T6 — Shadow validation](milestones/T6.md)     | Active   | Coverage, mismatch and overhead report                          |
-| [T7 — Authority pilot](milestones/T7.md)       | Gated    | Explicit go/no-go and, only if approved, pilot results          |
+| [T6 — Shadow validation](milestones/T6.md)     | Complete | Strict full runs, five-family CI gate, measured planning cost   |
+| [T7 — Authority pilot](milestones/T7.md)       | No-go    | No migration; exact named-field projection for possible review  |
 | [T8 — Shape/context](milestones/T8.md)         | Deferred | Separate proposal and scope-aware shape evidence                |
 | [T9 — Properties/effects](milestones/T9.md)    | Deferred | A conditional property with a tested consumer                   |
 | [T10 — Extension contracts](milestones/T10.md) | Deferred | Explicit trust boundary and validation tests                    |
