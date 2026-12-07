@@ -5,7 +5,7 @@ use polars_dtype_spec::{Diagnostic, Operand, invalid, unsupported, validate_conc
 use polars_utils::unitvec;
 use serde_json::{Value, json};
 
-use super::expanded::bound_metadata;
+use super::name_binding::bound_metadata;
 use super::{Binding, aggregate, child};
 use crate::dsl::{DataTypeExpr, Expr, IntDataTypeExpr, SequenceKind};
 #[cfg(feature = "dtype-struct")]

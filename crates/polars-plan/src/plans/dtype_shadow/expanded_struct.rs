@@ -1,8 +1,8 @@
-use polars_core::prelude::{DataType, InitHashMaps, PlIndexSet, Schema};
+use polars_core::prelude::{DataType, Schema};
 use polars_dtype_spec::{Operand, validate_concrete};
 use serde_json::json;
 
-use super::expanded::{MAX_METADATA, MAX_OUTPUTS, bound_metadata};
+use super::name_binding::{MAX_METADATA, Selection, bound_metadata};
 use super::{Node, describe, domain_lookup};
 use crate::dsl::{Expr, FunctionExpr, Selector, StructFunction};
 
@@ -24,36 +24,18 @@ pub(super) fn expand(root: &Expr, schema: &Schema) -> Option<Vec<Node>> {
     };
     let mut budget = MAX_METADATA.checked_sub(column.len())?;
     bound_metadata(dtype, 0, &mut budget)?;
-    let (kind, names) = match selector {
-        Selector::Wildcard if (1..=MAX_OUTPUTS).contains(&fields.len()) => (
-            "wildcard",
-            fields.iter().map(|f| f.name()).collect::<Vec<_>>(),
-        ),
-        Selector::ByName {
-            names,
-            strict: true,
-        } if (1..=MAX_OUTPUTS).contains(&names.len()) => {
-            let mut seen = PlIndexSet::with_capacity(names.len());
-            if names.iter().any(|name| !seen.insert(name)) {
-                return None;
-            }
-            let selected = if schema_order {
-                let selected: Vec<_> = fields
-                    .iter()
-                    .map(|f| f.name())
-                    .filter(|name| seen.contains(name))
-                    .collect();
-                if selected.len() != names.len() {
-                    return None;
-                }
-                selected
-            } else {
-                names.iter().collect()
-            };
-            ("by_name", selected)
-        },
-        _ => return None,
+    let selection = Selection::simple(selector, schema_order)?;
+    let kind = if matches!(selection, Selection::Wildcard) {
+        "wildcard"
+    } else {
+        "by_name"
     };
+    let names = selection.bind(fields.iter().map(|f| f.name()), |name| {
+        fields.iter().any(|f| f.name() == name)
+    })?;
+    if names.is_empty() {
+        return None;
+    }
 
     // Each record repeats the receiver, and selected outputs together fit within one receiver.
     let receiver_cost = MAX_METADATA - budget;

@@ -40,6 +40,7 @@ mod literal_origin;
 #[cfg(feature = "dtype-map")]
 mod map;
 mod math;
+mod name_binding;
 mod naming;
 mod numeric;
 mod numeric_pairs;

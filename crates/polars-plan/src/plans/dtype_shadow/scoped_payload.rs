@@ -5,7 +5,7 @@ use polars_utils::format_pl_smallstr;
 
 use super::Node;
 use super::evaluation::{self, Binding};
-use super::expanded::{MAX_METADATA, MAX_OUTPUTS, bound_metadata};
+use super::name_binding::{MAX_METADATA, MAX_OUTPUTS, Selection, bound_metadata};
 use crate::constants::{POLARS_ELEMENT, POLARS_STRUCTFIELDS};
 use crate::dsl::{EvalVariant, Expr, RenameAliasFn, Selector};
 
@@ -28,12 +28,11 @@ pub(super) fn expand_projection(roots: &[Expr], schema: &Schema) -> Option<Vec<O
     let mut payloads = Vec::with_capacity(roots.len());
     for root in roots {
         if let Some((prefix, excluded, body)) = selection(root) {
-            if schema.len() > MAX_OUTPUTS || !schema.contains(excluded.as_str()) {
-                return None;
-            }
             budget = budget.checked_sub(excluded.len())?;
-            let mut names = Vec::new();
-            for (name, dtype) in schema.iter().filter(|(name, _)| *name != excluded) {
+            let names = Selection::Except(excluded)
+                .bind(schema.iter_names(), |name| schema.contains(name.as_str()))?;
+            for name in &names {
+                let dtype = schema.get(name.as_str())?;
                 if !matches!(dtype, DataType::List(_)) || outputs.len() == MAX_OUTPUTS {
                     return None;
                 }
@@ -42,7 +41,6 @@ pub(super) fn expand_projection(roots: &[Expr], schema: &Schema) -> Option<Vec<O
                 if !outputs.insert(format_pl_smallstr!("{prefix}{name}")) {
                     return None;
                 }
-                names.push(name);
             }
             payloads.push(Some(Payload { body, names }));
         } else {
