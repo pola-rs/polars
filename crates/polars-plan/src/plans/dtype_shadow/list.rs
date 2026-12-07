@@ -120,13 +120,6 @@ fn infer_list(
             };
             Ok(List(Box::new(out)))
         },
-        #[cfg(feature = "list_sets")]
-        (L::SetOperation(_), [Operand::Typed(other)])
-            if list == other
-                && (inner.is_primitive_numeric() || matches!(inner, String | Binary)) =>
-        {
-            Ok(list.clone())
-        },
         (L::Join(_), [Operand::Typed(String)]) if matches!(inner, String) => Ok(String),
         (L::Join(_), [_]) if !matches!(inner, String) => {
             Err(invalid("list.join requires string elements").operand(0))
@@ -153,8 +146,6 @@ fn infer_list(
         (L::Gather(_), [_]) | (L::GatherEvery, [_, _]) => gap(),
         #[cfg(feature = "list_count")]
         (L::CountMatches, [_]) => gap(),
-        #[cfg(feature = "list_sets")]
-        (L::SetOperation(_), [_]) => gap(),
         (L::Concat | L::Get(_), _) => unreachable!(),
         #[cfg(feature = "is_in")]
         (L::Contains { .. }, _) => unreachable!(),
@@ -188,7 +179,7 @@ fn infer_list(
         #[cfg(feature = "diff")]
         (L::Diff { .. }, _) => Err(malformed("wrong number of list operands")),
         #[cfg(feature = "list_sets")]
-        (L::SetOperation(_), _) => Err(malformed("wrong number of list operands")),
+        (L::SetOperation(_), _) => unreachable!(),
         #[cfg(feature = "list_to_struct")]
         (L::ToStruct(_), _) => Err(malformed("wrong number of list operands")),
         #[cfg(feature = "dtype-map")]

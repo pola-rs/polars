@@ -32,6 +32,8 @@ mod index_search;
 mod input_schema;
 mod integer_literals;
 mod list;
+#[cfg(feature = "list_sets")]
+mod list_sets;
 mod literal_boolean;
 mod literal_origin;
 #[cfg(feature = "dtype-map")]
@@ -66,6 +68,7 @@ mod string;
 mod struct_fields;
 #[cfg(feature = "temporal")]
 mod temporal;
+mod temporal_comparison;
 mod transforms;
 mod type_expr;
 mod window;
@@ -507,7 +510,15 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                         list::parameters(f),
                         None,
                         args,
-                        |args| resolve_builtin(args, |args| list::infer(f, args)),
+                        |args| {
+                            resolve_builtin(args, |args| {
+                                #[cfg(feature = "list_sets")]
+                                if matches!(f, ListFunction::SetOperation(_)) {
+                                    return list_sets::infer(args, input);
+                                }
+                                list::infer(f, args)
+                            })
+                        },
                     ))
                 },
                 F::Coalesce | F::FillNull | F::FillNullWithStrategy(_) => {

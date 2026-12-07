@@ -13,6 +13,9 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagno
     if let Some(result) = super::domain_comparison::infer(op, inputs) {
         return result;
     }
+    if let Some(result) = super::temporal_comparison::infer(op, inputs) {
+        return result;
+    }
     if let (Operand::Typed(a), Operand::Typed(b)) = (left, right)
         && op.is_comparison()
         && ((a.is_decimal() && b.is_integer()) || (b.is_decimal() && a.is_integer()))

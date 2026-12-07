@@ -45,6 +45,33 @@ def col(name, dtype):
 def _entries():
     yield from area_entries()
     yield from expression_entries()
+    intersection = dict(
+        scope="select",
+        root_count=1,
+        aliases=["out"],
+        output="out",
+        operation="list.intersection",
+        parameters={"set_operation": "intersection"},
+        inputs=[col("n", {"List": "Null"}), col("v", "List(Int64)")],
+        oracle="List(Int64)",
+        planned={"List": "Null"},
+        plan_matches=False,
+    )
+    reason = "D11: plan uses left List(Null), execution specializes its element dtype"
+    yield reason, dict(intersection, source="schema", engine="schema", phase="planned")
+    for engine in ("streaming", "in-memory"):
+        yield (
+            reason,
+            dict(
+                intersection,
+                source="collect",
+                engine=engine,
+                phase="returned",
+                actual="List(Int64)",
+                actual_matches=True,
+                plan_actual_matches=False,
+            ),
+        )
     for engine in ("streaming", "in-memory"):
         base = dict(
             source="collect",

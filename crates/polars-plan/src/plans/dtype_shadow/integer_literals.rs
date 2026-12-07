@@ -6,13 +6,17 @@ use super::representation::dtype_enabled;
 use crate::dsl::Operator;
 
 pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType, Diagnostic>> {
-    if !matches!(op, Operator::FloorDivide | Operator::Modulus) {
+    let comparison = op.is_comparison();
+    if !comparison && !matches!(op, Operator::FloorDivide | Operator::Modulus) {
         return None;
     }
     if matches!(op, Operator::FloorDivide) && !cfg!(feature = "round_series") {
         return None;
     }
     if let [Operand::IntLiteral(a), Operand::IntLiteral(b)] = inputs {
+        if comparison {
+            return None;
+        }
         let stable = [a, b]
             .into_iter()
             .all(|v| materialize_dyn_int(*v).dtype() == DataType::Int32)
@@ -40,7 +44,19 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType,
     // Cover the full peer domain, not only the values in a particular query.
     let lo = lo.min(value);
     let hi = hi.max(value.max(0) as u128);
-    Some(cover_int_where(lo, hi, dtype_enabled).ok_or_else(|| {
+    let lane = cover_int_where(lo, hi, dtype_enabled);
+    if comparison {
+        return Some(
+            if lane.is_some() && !materialize_dyn_int(value).dtype().is_null() {
+                Ok(DataType::Boolean)
+            } else {
+                Err(unsupported(
+                    "integer literal comparison has no proven exact native lane",
+                ))
+            },
+        );
+    }
+    Some(lane.ok_or_else(|| {
         unsupported("no enabled exact integer domain for literal and peer").operand(index)
     }))
 }

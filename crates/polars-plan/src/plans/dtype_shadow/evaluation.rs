@@ -7,9 +7,11 @@ use polars_dtype_spec::{
 use serde_json::{Value, json};
 
 use super::{Node, child, describe};
+#[cfg(any(feature = "dtype-struct", feature = "moment"))]
+use crate::dsl::FunctionExpr;
 use crate::dsl::{AggExpr, EvalVariant, Expr};
 #[cfg(feature = "dtype-struct")]
-use crate::dsl::{FunctionExpr, StructEvalVariant, StructFunction};
+use crate::dsl::{StructEvalVariant, StructFunction};
 use crate::plans::LiteralValue;
 
 #[derive(Clone, Copy)]
@@ -120,6 +122,17 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         Expr::Agg(AggExpr::First(expr) | AggExpr::Last(expr)) => {
             shape(expr)?;
             Ok(Shape::Scalar)
+        },
+        #[cfg(feature = "moment")]
+        Expr::Function {
+            function: FunctionExpr::Skew(_) | FunctionExpr::Kurtosis(..),
+            input,
+        } => match input.as_slice() {
+            [receiver] => {
+                shape(receiver)?;
+                Ok(Shape::Scalar)
+            },
+            _ => Err("scoped moment reduction requires a single receiver"),
         },
         #[cfg(feature = "dtype-struct")]
         Expr::Function {

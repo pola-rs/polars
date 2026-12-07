@@ -57,6 +57,14 @@ require a shared storage dtype for comparison.
 null masks for all 29 admitted logical constructors on the full-feature rt32 profile. Its combined
 56 tests passed on each affinity. This does not certify every operation, placement or feature build.
 
+The [list set rule](milestones/D11.md) now uses the resolved element domain in either operand order,
+including when the left list has Null element dtype. The [temporal](milestones/D13.md) and
+[literal integer](milestones/D14.md) comparison rules return Boolean for their documented domains.
+[Scoped skew and kurtosis](milestones/D16.md) compare a `list.agg` result to the scalar body's
+independently computed dtype, not to an implicitly packed list. This batch's strict focused runs
+passed (1,085 streaming; 1,086 in-memory), with zero unexpected disagreements and all 437 path
+witnesses retained after unit-test replay.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
