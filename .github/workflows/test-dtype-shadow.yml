@@ -48,6 +48,10 @@ jobs:
           uv pip install --no-deps -e .
       - name: Set up Rust
         run: rustup show
+      - name: Check expression inventory against Rust declarations
+        run: |
+          uv pip install -r tools/dtype-prototype/c0-requirements.txt
+          python -m unittest discover -s tools/dtype-prototype -p test_c0_inventory.py -v
       - uses: Swatinem/rust-cache@v2
         with:
           env-vars: ImageVersion

@@ -1,0 +1,48 @@
+{
+  "counts": {
+    "AExpr.agg": {
+      "op": 15,
+      "wrapper": 1
+    },
+    "AExpr.expr-form": {
+      "deferred-form": 5,
+      "deferred-op": 9,
+      "excluded": 2,
+      "op": 9,
+      "wrapper": 2
+    },
+    "AExpr.function": {
+      "deferred-op": 5,
+      "excluded": 6,
+      "op": 375,
+      "wrapper": 27
+    },
+    "AExpr.operator": {
+      "op": 21,
+      "wrapper": 1
+    },
+    "Expr.agg": {
+      "op": 15,
+      "wrapper": 1
+    },
+    "Expr.expr-form": {
+      "deferred-form": 5,
+      "deferred-op": 17,
+      "excluded": 6,
+      "op": 9,
+      "wrapper": 5
+    },
+    "Expr.function": {
+      "deferred-op": 16,
+      "excluded": 6,
+      "op": 378,
+      "wrapper": 28
+    },
+    "Expr.operator": {
+      "op": 21,
+      "wrapper": 1
+    }
+  },
+  "detail_sha256": "a8a1e206a6c6c32bbaa646b7959b65aebb42c4c0dea9067d82fd5d8a43f780e3",
+  "version": 1
+}

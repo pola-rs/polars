@@ -1,0 +1,77 @@
+{
+  "historical_counts": "implementation/milestones/T6-counts.json",
+  "fixture_domains": {
+    "Expr.BinaryExpr.Eq": {
+      "fixture": "check_families.py",
+      "domain": "Same Enum or Categorical domain; selected different-domain rejection controls."
+    },
+    "Expr.BinaryExpr.Minus": {
+      "fixture": "check_families.py",
+      "domain": "Datetime minus Duration, selected units, naive and UTC; reverse ordering rejected by the contract."
+    },
+    "Expr.BinaryExpr.Plus": {
+      "fixture": "check_signatures.py",
+      "domain": "Selected integer pairs and equal-width integer arrays. See check_families.py for Decimal/Int64 and Datetime/Duration."
+    },
+    "Expr.BinaryExpr.TrueDivide": {
+      "fixture": "check_resolver.py",
+      "domain": "Selected float/literal and decimal division cases; not a claim about all numeric partners or lowering routes."
+    },
+    "Expr.Cast": {
+      "fixture": "check_structural.py",
+      "domain": "Selected nested Struct missing/reordered field cases. See check_families.py for strict/permissive List(Struct) string-to-int casts."
+    },
+    "Expr.Function.ArrayExpr.Concat": {
+      "fixture": "check_resolver.py",
+      "domain": "Selected equal logical element types across scalars/arrays and checked output widths."
+    },
+    "Expr.Function.ArrayExpr.Dot": {
+      "fixture": "check_resolver.py",
+      "domain": "Selected numeric fixed-size arrays, equal widths; width mismatch controls."
+    },
+    "Expr.Function.Coalesce": {
+      "fixture": "check_families.py",
+      "domain": "Binary Decimal operands with selected precision/scale pairs."
+    },
+    "Expr.Function.Correlation.Covariance": {
+      "fixture": "check_resolver.py",
+      "domain": "Float32/Float64 operand pairs, select and scalar grouped covariance."
+    },
+    "Expr.Function.ListExpr.Concat": {
+      "fixture": "check_resolver.py",
+      "domain": "Selected integer list/operand pairs, including literal-boundary cases; not arbitrary arity."
+    },
+    "Expr.Function.ListExpr.Contains": {
+      "fixture": "check_membership.py",
+      "domain": "Selected integer, float and decimal element/needle pairs with exact comparisons."
+    },
+    "Expr.Function.ListExpr.Get": {
+      "fixture": "check_signatures.py",
+      "domain": "Integral index and selected concrete nested element dtypes, plus out-of-domain controls."
+    },
+    "Expr.Function.ListExpr.ToArray": {
+      "fixture": "check_resolver.py",
+      "domain": "List(Float32) to fixed-width Array(Float32, 2), including row-width execution failure."
+    },
+    "Expr.Function.MapExpr.Get": {
+      "fixture": "check_families.py",
+      "domain": "Map(Int8, V) with a typed Int64 needle, no default, concrete V; requires dtype-map."
+    },
+    "Expr.Function.StructExpr.FieldByName": {
+      "fixture": "check_structural.py",
+      "domain": "Exact static field name on selected concrete Structs; not selector or index projection."
+    }
+  },
+  "shadow_paths": {
+    "add": "Expr.BinaryExpr.Plus",
+    "coalesce": "Expr.Function.Coalesce",
+    "concat_list": "Expr.Function.ListExpr.Concat",
+    "cov": "Expr.Function.Correlation.Covariance",
+    "eq": "Expr.BinaryExpr.Eq",
+    "list.get": "Expr.Function.ListExpr.Get",
+    "map.get": "Expr.Function.MapExpr.Get",
+    "struct.field": "Expr.Function.StructExpr.FieldByName",
+    "sub": "Expr.BinaryExpr.Minus",
+    "truediv": "Expr.BinaryExpr.TrueDivide"
+  }
+}
