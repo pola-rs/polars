@@ -1485,7 +1485,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     use crate::dsl::sink::SinkedPathsCallback;
 
                     let py_sink_state = match &payload {
-                        SinkType::Iceberg(state) => state.clone().into_sink_state_obj()?,
+                        SinkType::Iceberg(state) => state.as_ref().clone().into_sink_state_obj()?,
                         SinkType::Delta(state) => state.clone().into_sink_state_obj()?,
                         _ => unreachable!(),
                     };

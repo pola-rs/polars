@@ -233,7 +233,7 @@ pub enum SinkType {
     Callback(CallbackSinkType),
     File(FileSinkOptions),
     Partitioned(PartitionedSinkOptions),
-    Iceberg(IcebergSinkState),
+    Iceberg(Box<IcebergSinkState>),
     Delta(DeltaSinkState),
 }
 
