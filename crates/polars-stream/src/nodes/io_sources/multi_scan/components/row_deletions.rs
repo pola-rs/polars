@@ -8,17 +8,20 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{BooleanChunked, DataType, NamedFrom};
+use polars_core::prelude::{BooleanChunked, DataType, NamedFrom, PlIndexMap};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
-use polars_error::{PolarsResult, feature_gated, polars_bail, polars_err};
+use polars_error::{PolarsResult, feature_gated, polars_bail, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::utils::byte_source::{ByteSource, DynByteSourceBuilder};
-use polars_plan::dsl::deletion::DeletionFilesList;
 #[cfg(feature = "python")]
 use polars_plan::dsl::deletion::DeltaDeletionVectorProvider;
+use polars_plan::dsl::deletion::{
+    DELTA_DV_MAX_SERIALIZED_BYTES, DeletionFilesList, DeltaDeletionVector,
+    DeltaDeletionVectorDecoder, DeltaDeletionVectorLocation, require_delta_deletion_vector_decoder,
+};
 use polars_plan::dsl::{CastColumnsPolicy, ScanSource, ScanSources};
 #[cfg(feature = "parquet")]
 use polars_utils::aliases::PlHashSet;
@@ -68,6 +71,14 @@ pub enum DeletionFilesProvider {
         /// Shared delete files, loaded once per scan.
         shared_position_deletes:
             Arc<parking_lot::Mutex<PlHashMap<PlRefPath, SharedPositionDeletes>>>,
+    },
+    DeltaNative {
+        vectors: Arc<PlIndexMap<usize, DeltaDeletionVector>>,
+        /// Resolved once per scan, and only when there are vectors: a missing decoder fails
+        /// before any file is read, but a table without any vector needs none.
+        decoder: Option<Arc<dyn DeltaDeletionVectorDecoder>>,
+        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        io_metrics: Option<Arc<IOMetrics>>,
     },
     #[cfg(feature = "python")]
     DeltaDeletionVector {
@@ -170,9 +181,12 @@ impl DeletionFilesProvider {
                     shared_position_deletes: Default::default(),
                 })
             }),
-            Some(DeletionFilesList::Delta(_)) => {
-                polars_bail!(ComputeError: "reading native Delta deletion vectors is not supported yet")
-            },
+            Some(DeletionFilesList::Delta(vectors)) => Ok(Self::DeltaNative {
+                decoder: delta_native_decoder(&vectors)?,
+                vectors,
+                task_metrics: execution_state.task_metrics.clone(),
+                io_metrics,
+            }),
             #[cfg(feature = "python")]
             Some(DeletionFilesList::DeltaPythonCallback(provider)) => {
                 let ScanSources::Paths(selected_paths) = selected_sources else {
@@ -507,6 +521,65 @@ impl DeletionFilesProvider {
                     },
                 ));
 
+                FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
+            },
+
+            Self::DeltaNative {
+                vectors,
+                decoder,
+                task_metrics,
+                io_metrics,
+            } => {
+                let Some(vector) = vectors.get(&scan_source_idx).cloned() else {
+                    return FileDeletesInit::default();
+                };
+                let io_metrics = io_metrics.clone();
+                let decoder = decoder.clone().ok_or_else(
+                    || polars_err!(ComputeError: "Delta deletion vector decoder was not resolved"),
+                );
+                let handle = AbortOnDropHandle::new(executor::spawn(
+                    TaskPriority::Low,
+                    task_metrics.as_deref(),
+                    async move {
+                        // The one host-side check of the untrusted size, for both locations.
+                        polars_ensure!(
+                            vector.size_in_bytes as usize <= DELTA_DV_MAX_SERIALIZED_BYTES,
+                            ComputeError: "deletion vector exceeds 512 MiB serialized size resource limit"
+                        );
+                        let decoder = decoder?;
+                        let max_rows = deletion_vector_max_rows();
+                        let max_bytes = DELTA_DV_MAX_SERIALIZED_BYTES;
+                        let bitmap = match vector.location {
+                            DeltaDeletionVectorLocation::Inline(bytes) => decoder.decode_inline(
+                                &bytes,
+                                vector.size_in_bytes,
+                                vector.cardinality,
+                                max_rows,
+                                max_bytes,
+                            )?,
+                            DeltaDeletionVectorLocation::File { path, offset } => {
+                                let frame = read_deletion_vector_file(
+                                    path,
+                                    offset,
+                                    vector.size_in_bytes,
+                                    cloud_options.as_deref(),
+                                    io_metrics,
+                                )
+                                .await?;
+                                decoder.decode_frame(
+                                    &frame,
+                                    vector.size_in_bytes,
+                                    vector.cardinality,
+                                    max_rows,
+                                    max_bytes,
+                                )?
+                            },
+                        };
+                        Ok(ExternalFilterMask::DeltaDeletionVector {
+                            mask: BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap),
+                        })
+                    },
+                ));
                 FileDeletesInit::mask(RowDeletionsInit::Initializing(handle))
             },
 
@@ -1202,6 +1275,71 @@ fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinD
     }
 }
 
+/// The decoder of a native Delta scan, resolved only when some vector needs it: a table with the
+/// `deletionVectors` feature but no vector at its snapshot must not require `polars-delta`.
+fn delta_native_decoder(
+    vectors: &PlIndexMap<usize, DeltaDeletionVector>,
+) -> PolarsResult<Option<Arc<dyn DeltaDeletionVectorDecoder>>> {
+    (!vectors.is_empty())
+        .then(require_delta_deletion_vector_decoder)
+        .transpose()
+}
+
+// Keep corrupt or highly sparse vectors from driving an unbounded dense allocation. This is a
+// per-mask limit, not an aggregate budget.
+fn deletion_vector_max_rows() -> usize {
+    ((DELTA_DV_MAX_SERIALIZED_BYTES as u128 * 8)
+        .min(u128::from(polars_core::prelude::IdxSize::MAX))) as usize
+}
+
+/// Read the frame (`size + 8` bytes) at `offset` of a deletion vector file, after checking its
+/// version byte; a frame follows that byte, so `offset` is at least 1. A range past the end of the
+/// file is a `ComputeError`, whatever the store does with it.
+async fn read_deletion_vector_file(
+    path: PlRefPath,
+    offset: u64,
+    size: u32,
+    cloud_options: Option<&CloudOptions>,
+    io_metrics: Option<Arc<IOMetrics>>,
+) -> PolarsResult<Buffer<u8>> {
+    polars_ensure!(
+        offset >= 1,
+        ComputeError: "Delta deletion vector offset must follow version byte"
+    );
+    let range = usize::try_from(offset)
+        .ok()
+        .and_then(|start| Some(start..start.checked_add(size as usize)?.checked_add(8)?))
+        .ok_or_else(|| polars_err!(ComputeError: "deletion vector frame outside file bounds"))?;
+    let cloud_options = cloud_options.cloned();
+    let handle = polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle(
+        polars_core::runtime::ASYNC.spawn(async move {
+            let source = DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
+                .try_build_from_path(path, cloud_options.as_ref(), io_metrics)
+                .await?;
+            let get = |r: std::ops::Range<usize>| {
+                let source = &source;
+                async move {
+                    let bytes = source.get_range(r.clone()).await?;
+                    polars_ensure!(
+                        bytes.len() == r.len(),
+                        ComputeError:
+                        "deletion vector file is shorter than the vector: read {} of {} bytes",
+                        bytes.len(), r.len()
+                    );
+                    PolarsResult::Ok(bytes)
+                }
+            };
+            let header = get(0..1).await?;
+            polars_ensure!(
+                header.as_ref() == [1],
+                ComputeError: "unsupported Delta deletion vector file version"
+            );
+            get(range).await
+        }),
+    );
+    handle.await.unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use polars_utils::slice_enum::Slice;
@@ -1224,6 +1362,115 @@ mod tests {
         };
 
         (mask.into_iter().collect(), slice)
+    }
+
+    /// A fake decoder, injected into the provider, whose inline bytes are the deleted row
+    /// indices; rows after the last one are kept.
+    #[test]
+    fn native_deletion_vectors_delete_rows() {
+        use polars_core::df;
+        use polars_core::runtime::ASYNC;
+        use polars_plan::dsl::deletion::DeltaDeletionVectorDecoder;
+
+        use super::*;
+
+        struct Fake;
+        impl DeltaDeletionVectorDecoder for Fake {
+            fn decode_inline(
+                &self,
+                data: &[u8],
+                _: u32,
+                _: u64,
+                _: usize,
+                _: usize,
+            ) -> PolarsResult<Bitmap> {
+                let len = data.iter().max().map_or(0, |m| *m as usize + 1);
+                Ok(Bitmap::from_iter(
+                    (0..len).map(|i| !data.contains(&(i as u8))),
+                ))
+            }
+            fn decode_frame(
+                &self,
+                _: &[u8],
+                _: u32,
+                _: u64,
+                _: usize,
+                _: usize,
+            ) -> PolarsResult<Bitmap> {
+                unreachable!("only inline vectors are used")
+            }
+        }
+
+        let vectors: Arc<PlIndexMap<usize, DeltaDeletionVector>> = Arc::new(
+            [(
+                0,
+                DeltaDeletionVector {
+                    location: DeltaDeletionVectorLocation::Inline(Buffer::from(vec![1u8, 3])),
+                    size_in_bytes: 2,
+                    cardinality: 2,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let provider = DeletionFilesProvider::DeltaNative {
+            vectors,
+            decoder: Some(Arc::new(Fake)),
+            task_metrics: None,
+            io_metrics: None,
+        };
+        let delete = |source_idx: usize| {
+            let init = provider.spawn_row_deletions_init(source_idx, None, 1, false);
+            let Some(init) = init.mask else {
+                return vec![0, 1, 2, 3, 4];
+            };
+            let mask = ASYNC.block_on(init.into_external_filter_mask()).unwrap();
+            let mut df = df!("a" => [0i64, 1, 2, 3, 4]).unwrap();
+            mask.filter_df(&mut df).unwrap();
+            df["a"].i64().unwrap().into_no_null_iter().collect()
+        };
+
+        assert_eq!(delete(0), [0, 2, 4]);
+        assert_eq!(delete(1), [0, 1, 2, 3, 4]); // no vector for this source
+    }
+
+    #[test]
+    fn delta_native_decoder_is_only_required_for_vectors() {
+        use super::*;
+
+        // No decoder is registered in this test binary.
+        assert!(
+            delta_native_decoder(&PlIndexMap::default())
+                .unwrap()
+                .is_none()
+        );
+        let vectors = [(
+            0,
+            DeltaDeletionVector {
+                location: DeltaDeletionVectorLocation::Inline(Buffer::from(vec![1u8])),
+                size_in_bytes: 1,
+                cardinality: 1,
+            },
+        )]
+        .into_iter()
+        .collect();
+        assert!(delta_native_decoder(&vectors).is_err());
+    }
+
+    #[test]
+    fn deletion_vector_file_checks_precede_any_read() {
+        use polars_core::runtime::ASYNC;
+
+        use super::*;
+
+        let read = |path: &str, offset| {
+            let path = PlRefPath::new(path);
+            ASYNC
+                .block_on(read_deletion_vector_file(path, offset, 4, None, None))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(read("/nonexistent/dv.bin", 0).contains("offset must follow version byte"));
     }
 
     #[test]
