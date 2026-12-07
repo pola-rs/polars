@@ -24,6 +24,7 @@ mod evaluation;
 mod expanded;
 #[cfg(feature = "dtype-struct")]
 mod expanded_struct;
+mod float_literal_comparison;
 mod float_literals;
 mod group_output;
 mod horizontal;
@@ -50,6 +51,7 @@ mod representation;
 mod residual;
 #[cfg(any(feature = "rolling_window", feature = "rolling_window_by"))]
 mod rolling;
+mod scoped_payload;
 mod selection;
 mod source_path;
 #[cfg(any(
@@ -347,13 +349,15 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                 Operator::LogicalOr => ("logical_or", "binary"),
                 _ => (&*op.to_string(), "binary"),
             };
-            Some(observe(
+            let proof = float_literal_comparison::infer(*op, left, right, &children);
+            Some(observe_named::<false>(
                 name,
                 family,
                 json!({}),
                 None,
                 children.into_iter(),
-                |args| resolve_builtin(args, |args| binary::infer(*op, args)),
+                proof,
+                |args, _| resolve_builtin(args, |args| binary::infer(*op, args)),
             ))
         },
         Expr::Function { input, function } => {
@@ -447,8 +451,26 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                     bytes::infer,
                 )),
                 FunctionExpr::Boolean(f) => {
-                    if let Some(node) = literal_boolean::call(f, input, scope, depth) {
-                        return Some(node);
+                    if let [arg] = input.as_slice()
+                        && matches!(
+                            float_literals::unaliased(arg),
+                            Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_)))
+                        )
+                    {
+                        let node = argument(arg);
+                        let proof = node
+                            .description
+                            .get("float")
+                            .and_then(|_| literal_boolean::infer(f));
+                        return Some(observe_named::<false>(
+                            &f.to_string(),
+                            "boolean",
+                            boolean::parameters(f),
+                            None,
+                            std::iter::once(node),
+                            proof,
+                            |args, _| resolve_builtin(args, |args| boolean::infer(f, args)),
+                        ));
                     }
                     let output = input.is_empty().then(|| f.to_string().into());
                     Some(function_call(
@@ -813,6 +835,7 @@ fn order_node(f: &FunctionExpr, args: impl ExactSizeIterator<Item = Node>) -> Op
             params,
             None,
             args,
+            None,
             |args, names| {
                 resolve_builtin(args, |args| {
                     order_stats::infer(f, args, names.first().and_then(Option::as_ref))
@@ -835,6 +858,7 @@ fn horizontal_node<const NAMES: bool>(
         horizontal::parameters(f),
         None,
         args,
+        None,
         |args, names| resolve_builtin(args, |args| horizontal::infer(f, args, names)),
     )
 }
@@ -847,7 +871,7 @@ fn observe(
     args: impl ExactSizeIterator<Item = Node>,
     infer: impl FnOnce(&[Operand]) -> Result<DataType, Diagnostic>,
 ) -> Node {
-    observe_named::<false>(name, family, parameters, output, args, |args, _| {
+    observe_named::<false>(name, family, parameters, output, args, None, |args, _| {
         infer(args)
     })
 }
@@ -858,6 +882,7 @@ fn observe_named<const NAMES: bool>(
     parameters: Value,
     mut output: Option<PlSmallStr>,
     args: impl ExactSizeIterator<Item = Node>,
+    literal_proof: Option<DataType>,
     infer: impl FnOnce(&[Operand], &[Option<PlSmallStr>]) -> Result<DataType, Diagnostic>,
 ) -> Node {
     let mut names = Vec::with_capacity(if NAMES { args.len() } else { 0 });
@@ -916,6 +941,8 @@ fn observe_named<const NAMES: bool>(
     };
     let (dtype, kind, diagnostic) = if let Some((kind, message)) = defect {
         (None, Some(kind), Some(message))
+    } else if let Some(dtype) = literal_proof {
+        (Some(dtype), None, None)
     } else if inputs.len() != operands.len() {
         let reason = if folded {
             "#31386: unresolved typing of a folded integer subtree"
@@ -1000,7 +1027,8 @@ impl Observation {
             *count += 1;
             Some(*count)
         })?;
-        let (exprs, input, scope) = match original(plan) {
+        let plan = original(plan);
+        let (exprs, input, scope) = match plan {
             DslPlan::Select { expr, input, .. } => (expr, input, "select"),
             DslPlan::HStack { exprs, input, .. } => (exprs, input, "with_columns"),
             DslPlan::GroupBy {
@@ -1013,6 +1041,19 @@ impl Observation {
         };
         let (schema, input_steps) = input_schema::recover(input)?;
         let schema = schema.as_ref();
+        let mut scoped = match plan {
+            DslPlan::Select { options, .. }
+                if options.run_parallel
+                    && options.duplicate_check
+                    && options.should_broadcast
+                    && !options.maintain_dataframe_height =>
+            {
+                scoped_payload::expand_projection(exprs, schema)
+            },
+            _ => None,
+        }
+        .into_iter()
+        .flatten();
         let mut calls = Vec::new();
         for (root_index, root) in exprs.iter().enumerate() {
             let mut expr = root;
@@ -1025,19 +1066,20 @@ impl Observation {
                 wrappers.push(expr);
                 expr = inner;
             }
-            let packaged =
-                scope == "group_by" && group_output::is_implicit_list(original(plan), root);
+            let packaged = scope == "group_by" && group_output::is_implicit_list(plan, root);
             if scope == "group_by" && !packaged && !group_scalar(expr) {
                 continue;
             }
-            let expanded = if scope == "select" && exprs.len() == 1 && wrappers.is_empty() {
-                let nodes = expanded::expand(root, schema);
-                #[cfg(feature = "dtype-struct")]
-                let nodes = nodes.or_else(|| expanded_struct::expand(root, schema));
-                nodes
-            } else {
-                None
-            };
+            let expanded = scoped.next().flatten().or_else(|| {
+                if scope == "select" && exprs.len() == 1 && wrappers.is_empty() {
+                    let nodes = expanded::expand(root, schema);
+                    #[cfg(feature = "dtype-struct")]
+                    let nodes = nodes.or_else(|| expanded_struct::expand(root, schema));
+                    nodes
+                } else {
+                    None
+                }
+            });
             let is_expanded = expanded.is_some();
             let single_node = if is_expanded {
                 None

@@ -120,6 +120,7 @@ def test_integer_comparison_does_not_invent_literal_provenance(shadow_report):
         assert folded["inputs"][1]["operation"] == "add"
         assert folded["inputs"][1]["inputs"] == [{"int": "1"}, {"int": "1"}]
         assert float_peer["inputs"][1] == {"float": "1.5"}
+        assert float_peer["oracle"] == "Boolean" and float_peer["plan_matches"] is True
         assert opaque["inputs"][1] == {"unavailable": "opaque expression"}
-        for r in (folded, float_peer, opaque):
+        for r in (folded, opaque):
             assert r["diagnostic_kind"] == "Unsupported" and r["oracle"] is None

@@ -18,7 +18,8 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagno
     }
     if let (Operand::Typed(a), Operand::Typed(b)) = (left, right)
         && op.is_comparison()
-        && ((a.is_decimal() && b.is_integer()) || (b.is_decimal() && a.is_integer()))
+        && ((a.is_decimal() && (b.is_integer() || b.is_decimal()))
+            || (b.is_decimal() && a.is_integer()))
     {
         // An integer need not be representable as a Decimal to have an exact ordering.
         return Ok(DataType::Boolean);

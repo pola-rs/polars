@@ -74,6 +74,8 @@ fn check_pair(
     }
     match (source, target) {
         (String, Int64) if !wrapping => Ok(()),
+        (dt, String) if dt.is_integer() && super::representation::dtype_enabled(dt) => Ok(()),
+        (Boolean | Binary | BinaryOffset, String) => Ok(()),
         #[cfg(feature = "dtype-categorical")]
         (String, Enum(..) | Categorical(..)) | (Enum(..) | Categorical(..), String) => Ok(()),
         #[cfg(feature = "dtype-categorical")]
