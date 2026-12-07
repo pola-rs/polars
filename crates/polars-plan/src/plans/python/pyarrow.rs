@@ -771,20 +771,17 @@ fn aexpr_to_pyarrow_impl<'py>(
     let convert = |node| convert_with_null_policy(node, false);
     let is_native_millisecond_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_timestamp_ms_fields.contains(name));
     // PyArrow has no kernels comparing an extension type to its storage type.
-    let is_extension_timestamp = |node| {
+    let is_extension_column = |node| {
         matches!(
             expr_arena.get(node),
             AExpr::Column(name)
-                if matches!(
-                    schema.get(name),
-                    Some(DataType::Extension(_, storage)) if matches!(**storage, DataType::Datetime(..))
-                )
+                if matches!(schema.get(name), Some(DataType::Extension(..)))
         )
     };
     let is_comparable = |node| {
         // Arrow date64 and timestamp[s] both import as Datetime(ms). Arrow
         // can compare the original values differently or overflow scaling seconds.
-        !is_extension_timestamp(node)
+        !is_extension_column(node)
             && (!matches!(
                 expr_arena.get(node),
                 AExpr::Column(name)
@@ -842,7 +839,7 @@ fn aexpr_to_pyarrow_impl<'py>(
             ..
         } => {
             let needle_node = input.first()?.node();
-            if is_extension_timestamp(needle_node) {
+            if is_extension_column(needle_node) {
                 return None;
             }
             let col = convert(needle_node)?;

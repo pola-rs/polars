@@ -805,6 +805,33 @@ def test_pyarrow_dataset_extension_timestamp_zoned_comparisons_stay_in_polars(
     assert_frame_equal(result, df.filter(predicate))
 
 
+def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
+    class DateExtension(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.date32(), "tests.date")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: pa.DataType, serialized: bytes
+        ) -> DateExtension:
+            return cls()
+
+    storage = pa.array([date(2024, 1, 1), date(2024, 1, 2), None], pa.date32())
+    table = pa.table(
+        {"d": pa.ExtensionArray.from_storage(DateExtension(), storage), "id": [0, 1, 2]}
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    for predicate in (
+        pl.col("d") == date(2024, 1, 2),
+        pl.col("d") > date(2024, 1, 1),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
     table = pa.table(
         {
