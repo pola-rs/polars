@@ -99,10 +99,8 @@ impl FileReaderBuilder for LineReaderBuilder {
         let chunk_reader_builder = ChunkReaderBuilder::Lines;
         let verbose = config::verbose();
 
-        // Note: Unlike mmap, `pread` returns chunks backed by ordinary heap memory. The rows
-        // produced by `split_lines_to_rows()` point directly into those chunks, and keeping
-        // file-backed pages mapped for the lifetime of the output is more expensive than the
-        // anonymous memory that `pread` reads into.
+        // Note: Rows are split from a copy of each batch (see `ChunkReader::Lines`), so the output
+        // keeps neither the chunks that `pread` returns nor file-backed pages alive.
         let byte_source_builder =
             if scan_source.is_cloud_url() || polars_config::config().force_async() {
                 DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
