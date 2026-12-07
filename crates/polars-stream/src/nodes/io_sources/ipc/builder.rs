@@ -57,7 +57,7 @@ impl FileReaderBuilder for IpcReaderBuilder {
     fn reader_capabilities(&self) -> PolarsResult<ReaderCapabilities> {
         use ReaderCapabilities as RC;
 
-        Ok(RC::ROW_INDEX | RC::PRE_SLICE | RC::UNORDERED_FILES)
+        Ok(RC::ROW_INDEX | RC::PRE_SLICE | RC::PARTIAL_FILTER | RC::UNORDERED_FILES)
     }
 
     fn set_execution_state(&self, execution_state: &crate::execute::StreamingExecutionState) {

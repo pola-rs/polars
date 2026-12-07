@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use polars_arrow::bitmap::Bitmap;
 use polars_async::primitives::wait_group::WaitToken;
 use polars_buffer::Buffer;
 use polars_config::config;
@@ -73,6 +74,8 @@ pub(super) struct RecordBatchDataFetcher {
     /// Column indices. Full projection if `None`.
     pub(super) subset_projection_idxs: Option<Arc<[usize]>>,
     pub(super) pre_slice: Option<Slice>,
+    /// Record batches to skip, as set bits.
+    pub(super) skip_mask: Option<Bitmap>,
 
     pub(super) prefetch_send: Sender<(
         tokio_handle_ext::AbortOnDropHandle<PolarsResult<RecordBatchData>>,
@@ -95,6 +98,7 @@ impl RecordBatchDataFetcher {
 
             subset_projection_idxs,
             pre_slice,
+            skip_mask,
 
             prefetch_send,
             base_rb_metadata_fetch_count,
@@ -160,6 +164,13 @@ impl RecordBatchDataFetcher {
                         SplitSlicePosition::After => break,
                     }
                 }
+            }
+
+            if skip_mask
+                .as_ref()
+                .is_some_and(|mask| mask.get_bit(record_batch_idx))
+            {
+                continue;
             }
 
             #[derive(Debug, PartialEq)]
