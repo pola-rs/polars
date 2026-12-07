@@ -3,11 +3,15 @@ use polars_dtype_spec::{Diagnostic, Operand, Operation, malformed, resolve, unsu
 
 use crate::prelude::*;
 
-pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Result<DataType, Diagnostic> {
+pub(super) fn infer(
+    op: Operator,
+    inputs: &[Operand],
+    original: [&Expr; 2],
+) -> Result<DataType, Diagnostic> {
     let [left, right] = inputs else {
         return Err(malformed("binary operator requires two operands"));
     };
-    if let Some(result) = super::integer_literals::infer(op, inputs) {
+    if let Some(result) = super::integer_literals::infer(op, inputs, original) {
         return result;
     }
     if let Some(result) = super::domain_comparison::infer(op, inputs) {

@@ -3,18 +3,24 @@ use polars_core::utils::materialize_dyn_int;
 use polars_dtype_spec::{Diagnostic, Operand, unsupported};
 
 use super::representation::dtype_enabled;
-use crate::dsl::Operator;
+use crate::dsl::{Expr, Operator};
+use crate::plans::LiteralValue;
 
-pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType, Diagnostic>> {
+pub(super) fn infer(
+    op: Operator,
+    inputs: &[Operand],
+    original: [&Expr; 2],
+) -> Option<Result<DataType, Diagnostic>> {
     let comparison = op.is_comparison();
-    if !comparison && !matches!(op, Operator::FloorDivide | Operator::Modulus) {
+    let keeps_peer = matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply);
+    if !comparison && !keeps_peer && !matches!(op, Operator::FloorDivide | Operator::Modulus) {
         return None;
     }
     if matches!(op, Operator::FloorDivide) && !cfg!(feature = "round_series") {
         return None;
     }
     if let [Operand::IntLiteral(a), Operand::IntLiteral(b)] = inputs {
-        if comparison {
+        if comparison || keeps_peer {
             return None;
         }
         let stable = [a, b]
@@ -41,6 +47,26 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType,
         ));
     }
 
+    if keeps_peer {
+        if !is_arithmetic_peer(original[1 - index]) {
+            return Some(Err(unsupported(
+                "integer arithmetic requires an independently typed original peer",
+            )
+            .operand(1 - index)));
+        }
+        let fits = lo <= value && value.max(0) as u128 <= hi;
+        // Without Int128, native contextual materialization takes an i64.
+        let materializable = dtype_enabled(&DataType::Int128) || i64::try_from(value).is_ok();
+        return Some(if fits && materializable {
+            Ok(peer.clone())
+        } else {
+            Err(
+                unsupported("integer literal has no proven fit in the typed arithmetic lane")
+                    .operand(index),
+            )
+        });
+    }
+
     // Cover the full peer domain, not only the values in a particular query.
     let lo = lo.min(value);
     let hi = hi.max(value.max(0) as u128);
@@ -59,6 +85,17 @@ pub(super) fn infer(op: Operator, inputs: &[Operand]) -> Option<Result<DataType,
     Some(lane.ok_or_else(|| {
         unsupported("no enabled exact integer domain for literal and peer").operand(index)
     }))
+}
+
+fn is_arithmetic_peer(expr: &Expr) -> bool {
+    // A derived standalone dtype does not prove a contextual operand width.
+    match super::float_literals::unaliased(expr) {
+        Expr::Column(_) | Expr::Element | Expr::Literal(LiteralValue::Scalar(_)) => true,
+        #[cfg(feature = "dtype-struct")]
+        Expr::Field(names) => names.len() == 1,
+        Expr::Cast { dtype, .. } => dtype.as_literal().is_some(),
+        _ => false,
+    }
 }
 
 pub(super) fn int_bounds(dtype: &DataType) -> Option<(i128, u128)> {

@@ -193,8 +193,10 @@ impl Node {
     }
 }
 
+const MAX_CHILD_DEPTH: usize = 8;
+
 fn child(expr: &Expr, scope: Binding<'_>, depth: usize) -> Node {
-    if depth > 8 {
+    if depth > MAX_CHILD_DEPTH {
         return Node::gap("tree depth limit");
     }
     if let Some(node) = evaluation::binding(expr, scope) {
@@ -259,7 +261,7 @@ fn child(expr: &Expr, scope: Binding<'_>, depth: usize) -> Node {
             let mut node =
                 call(expr, scope, depth).unwrap_or_else(|| Node::gap("opaque expression"));
             // A standalone default width is not proof of the dtype a parent will consume.
-            if literal_origin::is_unmaterialized_literal_result(expr) {
+            if node.operand.is_some() && literal_origin::is_unmaterialized_literal_result(expr) {
                 node.operand = None;
             }
             node
@@ -358,7 +360,7 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                 None,
                 children.into_iter(),
                 proof,
-                |args, _| resolve_builtin(args, |args| binary::infer(*op, args)),
+                |args, _| resolve_builtin(args, |args| binary::infer(*op, args, [left, right])),
             ))
         },
         Expr::Function { input, function } => {
