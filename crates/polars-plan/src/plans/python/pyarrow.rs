@@ -396,13 +396,17 @@ fn to_pa(
             function, input, ..
         } => {
             let input = input.first()?;
-            // NaN stays in Polars: PyArrow has no `is_nan` for dictionary columns or
-            // half floats, and Parquet row group pruning ignores NaN statistics.
+            // Unlike the PyArrow object conversion below, this string form keeps NaN
+            // predicates: its consumer, Iceberg, prunes by NaN value counts, not by min/max
+            // statistics that ignore NaN.
             if matches!(
-                function,
+                function, // note: only applies to primitive (non-decimal) numeric types
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
-                return None;
+                let dtype = input.dtype(schema, expr_arena).ok()?;
+                if !dtype.is_primitive_numeric() && !dtype.is_null() {
+                    return None;
+                }
             }
             let input = to_pa(input.node(), expr_arena, schema, list_limit)?;
 
@@ -413,6 +417,12 @@ fn to_pa(
                 },
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNull) => {
                     Some(format!("~({input}).is_null()"))
+                },
+                IRFunctionExpr::Boolean(IRBooleanFunction::IsNan) => {
+                    Some(format!("({input}).is_nan()"))
+                },
+                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => {
+                    Some(format!("~({input}).is_nan()"))
                 },
                 _ => None,
             }
