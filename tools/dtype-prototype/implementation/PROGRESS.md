@@ -38,6 +38,25 @@ standalone three-way agreements per lane. Replaying the 36 unchanged tests prese
 witnesses per affinity. These are bounded domain extensions, not a percentage of complete type
 signatures.
 
+The [before/after audit](milestones/D12.md) pairs unchanged queries and original operand metadata,
+not random test run totals. The D1–D5 full streaming lane had 375,937 three-way agreements, 154,775
+unsupported root records, no observer errors, and the same 65 unexpected observations as the path
+checkpoint. Both the strict shadow gate and ordinary pytest still report failures.
+
+The next integrated batch covers [direct float predicates](milestones/D6.md),
+[mixed integer/float comparisons](milestones/D7.md),
+[default integer literal pairs](milestones/D8.md), [temporal casts](milestones/D9.md) and
+[label casts](milestones/D10.md). Strict focused validation: 1,013/1,014 passed on
+streaming/in-memory, 5 skipped, 17/16 expected failures, zero unexpected disagreements. A focused
+plus unchanged-test replay still witnesses 437/437 paths on both affinities. Agreement on Boolean
+**does not** prove a value comparison is right: typed `Int64(2**53 + 1)` and `Float64(2**53)`
+incorrectly compare equal in a real query. This is a loss of precision in execution, not a reason to
+require a shared storage dtype for comparison.
+
+**First bounded constructor slice verified:** [D15](milestones/D15.md) covers both direct-column
+null masks for all 29 admitted logical constructors on the full-feature rt32 profile. Its combined
+56 tests passed on each affinity. This does not certify every operation, placement or feature build.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
