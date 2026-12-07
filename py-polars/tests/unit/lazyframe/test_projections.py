@@ -960,6 +960,23 @@ def test_hconcat_zero_column_input_keeps_padding_height(
     assert lf.select(pl.len()).collect(engine=engine).item() == 3
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_hconcat_unit_height_zero_column_input_pads_empty_frame(
+    engine: Literal["in-memory", "streaming"],
+) -> None:
+    lf = pl.concat(
+        [
+            pl.LazyFrame(schema={"x": pl.Int64, "y": pl.Int64}),
+            pl.DataFrame(height=1).lazy(),
+        ],
+        how="horizontal_extend",
+    )
+    assert_frame_equal(
+        lf.select("x").collect(engine=engine),
+        pl.DataFrame({"x": [None]}, schema={"x": pl.Int64}),
+    )
+
+
 def test_projection_pushdown_non_projected_sort_column() -> None:
     lf = pl.LazyFrame({"a": [0, 1, 2], "b": [1, 2, 3]})
     q = lf.sort("a", descending=True).unique("b", maintain_order=True).drop("a")
