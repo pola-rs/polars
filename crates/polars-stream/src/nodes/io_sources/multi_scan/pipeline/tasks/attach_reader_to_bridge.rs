@@ -258,7 +258,8 @@ async fn run_unordered(
                         return Ok(());
                     }
 
-                    // Post work on the scan's shared budget, in the reader's morsel order.
+                    // Post work runs on the scan's shared budget. The pool keeps the file's morsel order:
+                    // nothing needs it, but sending morsels as they finish was not faster.
                     let mut pool =
                         OrderedPostPool::with_budget(post_budget, tx, verbose, pool_metrics);
                     // No error precedence across files.
