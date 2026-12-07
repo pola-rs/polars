@@ -954,6 +954,24 @@ def test_pyarrow_dataset_extension_as_storage_filters_stay_in_polars(
         assert 0 < df.filter(predicate).height < df.height
 
 
+def test_pyarrow_dataset_extension_dictionary_null_checks_stay_in_polars() -> None:
+    # The dictionary holds a null value, which PyArrow's null kernels do not see
+    # through the extension type.
+    storage = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 0, None], pa.int8()), pa.array([None, "b"])
+    )
+    table = _storage_extension_table(storage)
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    for predicate, expected in (
+        (pl.col("t").is_null(), [0, 2, 3]),
+        (pl.col("t").is_not_null(), [1]),
+    ):
+        assert df.filter(predicate)["id"].to_list() == expected
+        assert scan.filter(predicate).collect()["id"].to_list() == expected
+
+
 def test_pyarrow_dataset_serialized_plan_keeps_predicate_pushdown(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
