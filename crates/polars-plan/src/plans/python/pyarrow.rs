@@ -561,6 +561,18 @@ fn is_float64_arithmetic(
         && (matches!(left_dtype, DataType::Float64) || matches!(right_dtype, DataType::Float64))
 }
 
+/// The dtype of the expression at `node`, `None` if it cannot be determined.
+#[expect(
+    dead_code,
+    reason = "used by the exactness checks of the predicate translation"
+)]
+fn expr_dtype(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<DataType> {
+    expr_arena
+        .get(node)
+        .to_dtype(&ToFieldContext::new(expr_arena, schema))
+        .ok()
+}
+
 /// `None` if `op` is arithmetic that PyArrow may evaluate differently than
 /// Polars, `Some(())` otherwise (including for non-arithmetic operators).
 /// Shared by both lowering paths so they cannot diverge on what is safe to
