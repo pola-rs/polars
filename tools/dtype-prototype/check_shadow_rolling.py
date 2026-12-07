@@ -141,6 +141,44 @@ def test_weighted_rolling_is_an_explicit_coverage_gap(shadow_report):
     assert r["planned"] == r["actual"] == "Float64"
 
 
+def test_rolling_by_extrema_and_moments_have_deterministic_witnesses(shadow_report):
+    value = pl.col("value")
+    frame = pl.LazyFrame(
+        {"idx": [0, 1, 2], "value": [2, 6, 4]}, schema_overrides={"value": pl.Int16}
+    )
+    q = frame.select(
+        MinBy=value.rolling_min_by("idx", "2i"),
+        MaxBy=value.rolling_max_by("idx", "2i"),
+        QuantileBy=value.rolling_quantile_by(
+            "idx", "2i", quantile=0.5, interpolation="linear"
+        ),
+        VarBy=value.rolling_var_by("idx", "2i", ddof=0),
+        StdBy=value.rolling_std_by("idx", "2i", ddof=0),
+    )
+    expected = {
+        "MinBy": pl.Int16,
+        "MaxBy": pl.Int16,
+        "QuantileBy": pl.Float64,
+        "VarBy": pl.Float64,
+        "StdBy": pl.Float64,
+    }
+    assert q.collect_schema() == expected
+    result = q.collect()
+    assert result.schema == expected
+    assert result.rows() == [
+        (2, 2, 2.0, 0.0, 0.0),
+        (2, 6, 4.0, 4.0, 2.0),
+        (4, 6, 5.0, 1.0, 1.0),
+    ]
+    records = shadow_report()["records"]
+    assert [r["source_path"] for r in records] == [
+        f"Expr.Function.RollingExprBy.{name}" for name in expected
+    ]
+    for r in records:
+        assert r["oracle"] == str(expected[r["output"]])
+        assert r["plan_matches"] is True and r["actual_matches"] is True
+
+
 def test_rolling_by_rejects_mismatched_index_units(shadow_report):
     q = pl.LazyFrame({"n": [1, 2], "date": [date(2026, 2, d) for d in [1, 2]]}).select(
         out=pl.col("n").rolling_sum_by("date", "2i")

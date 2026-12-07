@@ -65,6 +65,15 @@ independently computed dtype, not to an implicitly packed list. This batch's str
 passed (1,085 streaming; 1,086 in-memory), with zero unexpected disagreements and all 437 path
 witnesses retained after unit-test replay.
 
+[D17](milestones/D17.md) is the family-level domain exit ledger. The next batch binds
+[selected list aggregation payloads](milestones/D18.md) only after proving output names cannot
+collide, and adds [casts to String](milestones/D19.md),
+[Decimal/Decimal comparisons](milestones/D20.md) and
+[numeric comparisons with an original float literal](milestones/D21.md). A float literal need not
+acquire a fixed width just to prove a Boolean result. The strict focused suite passed on each
+affinity (1,142 streaming; 1,143 in-memory). A deterministic rolling-by fixture replaces reliance on
+the random unit test selecting a quantile case in the fast path-witness replay.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
