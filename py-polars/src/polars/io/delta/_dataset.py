@@ -99,9 +99,8 @@ def _has_null_bound(bounds: pl.Series) -> bool:
     if bounds.has_nulls():
         return True
     if isinstance(bounds.dtype, pl.Struct):
-        return any(
-            _has_null_bound(bounds.struct.field(f)) for f in bounds.struct.fields
-        )
+        # `struct.field` reads names as regex or wildcard selectors: go by position.
+        return any(_has_null_bound(c) for c in bounds.struct.unnest().get_columns())
     return False
 
 
@@ -117,9 +116,12 @@ def _columns_with_incomplete_pyarrow_stats(
         if column is None:
             statistics.append({})
             continue
-        fields = column.struct
+        fields = column.struct.unnest()
         statistics.append(
-            {name: fields.field(name) for name in columns.intersection(fields.fields)}
+            {
+                name: fields.get_column(name)
+                for name in columns.intersection(fields.columns)
+            }
         )
     null_counts, minima, maxima = statistics
     num_records = add_actions.get_column("num_records", default=None)
