@@ -226,6 +226,15 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
             shape(super::aggregate::describe(aggregate).2)?;
             Ok(Shape::Scalar)
         },
+        #[cfg(feature = "rank")]
+        Expr::Function {
+            function: FunctionExpr::Rank { .. },
+            input,
+        } if input.len() == 1 => shape(&input[0]),
+        Expr::Function {
+            function: FunctionExpr::NullCount,
+            input,
+        } if input.len() == 1 => shape(&input[0]).map(|_| Shape::Scalar),
         #[cfg(feature = "moment")]
         Expr::Function {
             function: FunctionExpr::Skew(_) | FunctionExpr::Kurtosis(..),
