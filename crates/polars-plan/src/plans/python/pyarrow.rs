@@ -242,6 +242,12 @@ fn to_pa(
             },
             op => {
                 let symbol = binary_op_symbol(op)?;
+                if op.is_comparison()
+                    && (is_float16_column(*left, expr_arena, schema)
+                        || is_float16_column(*right, expr_arena, schema))
+                {
+                    return None;
+                }
                 reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
 
                 let mut lhs = to_pa(*left, expr_arena, schema, list_limit)?;
@@ -338,7 +344,9 @@ fn to_pa(
             input,
             ..
         } => {
-            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_)) {
+            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_))
+                || is_float16_column(input.first()?.node(), expr_arena, schema)
+            {
                 None
             } else {
                 let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
@@ -388,14 +396,13 @@ fn to_pa(
             function, input, ..
         } => {
             let input = input.first()?;
+            // NaN stays in Polars: PyArrow has no `is_nan` for dictionary columns or
+            // half floats, and Parquet row group pruning ignores NaN statistics.
             if matches!(
-                function, // note: only applies to primitive (non-decimal) numeric types
+                function,
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
             ) {
-                let dtype = input.dtype(schema, expr_arena).ok()?;
-                if !dtype.is_primitive_numeric() && !dtype.is_null() {
-                    return None;
-                }
+                return None;
             }
             let input = to_pa(input.node(), expr_arena, schema, list_limit)?;
 
@@ -406,12 +413,6 @@ fn to_pa(
                 },
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNull) => {
                     Some(format!("~({input}).is_null()"))
-                },
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNan) => {
-                    Some(format!("({input}).is_nan()"))
-                },
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => {
-                    Some(format!("~({input}).is_nan()"))
                 },
                 _ => None,
             }
@@ -674,23 +675,13 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
     }
 }
 
-/// `is_nan` of a float column. The Arrow field may be dictionary encoded, which
-/// has no `is_nan` kernel: casting to the float type is a no-op on a plain column
-/// and decodes a dictionary one. Other types are used as they are.
-fn float_is_nan<'py>(
-    py: Python<'py>,
-    column: &Bound<'py, PyAny>,
-    dtype: &DataType,
-) -> Option<Bound<'py, PyAny>> {
-    let pa = py.import("pyarrow").ok()?;
-    let column = match dtype {
-        DataType::Float16 => column.call_method1("cast", (pa.call_method0("float16").ok()?,)),
-        DataType::Float32 => column.call_method1("cast", (pa.call_method0("float32").ok()?,)),
-        DataType::Float64 => column.call_method1("cast", (pa.call_method0("float64").ok()?,)),
-        _ => Ok(column.clone()),
-    }
-    .ok()?;
-    column.call_method0("is_nan").ok()
+/// Whether the expression is a half float column. PyArrow has no kernels comparing
+/// one to a wider float.
+fn is_float16_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    matches!(
+        expr_arena.get(node),
+        AExpr::Column(name) if matches!(schema.get(name), Some(DataType::Float16))
+    )
 }
 
 #[cfg(feature = "is_in")]
@@ -698,8 +689,6 @@ fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
     needle: &Bound<'py, PyAny>,
     haystack: &Series,
-    needle_dtype: &DataType,
-    nulls_equal: bool,
 ) -> Option<Bound<'py, PyAny>> {
     #[cfg(feature = "dtype-datetime")]
     if let DataType::Datetime(unit, zone) = haystack.dtype() {
@@ -711,35 +700,17 @@ fn series_to_pyarrow_isin<'py>(
     }
 
     // Polars' membership matches every NaN, PyArrow's `isin` only one of the same
-    // bit pattern: test for NaN apart from the other values.
-    let mut has_nan = false;
+    // bit pattern, and neither `is_nan` nor Parquet row group pruning (which
+    // ignores NaN in the statistics) can stand in: keep NaN lists in Polars.
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
     for av in haystack.iter() {
         if av.is_nan() {
-            has_nan = true;
-            continue;
+            return None;
         }
         items.push(anyvalue_to_py(py, av)?);
     }
-    if !has_nan {
-        return needle
-            .call_method1("isin", (PyList::new(py, &items).ok()?,))
-            .ok();
-    }
-    // `is_nan` is only defined on floats. With `nulls_equal` a null would have to
-    // match itself, which readers applying SQL null semantics (Lance) get wrong.
-    if !needle_dtype.is_float() || nulls_equal {
-        return None;
-    }
-    let is_nan = float_is_nan(py, needle, needle_dtype)?;
-    if items.is_empty() {
-        return Some(is_nan);
-    }
-    // Kleene `or`: a null needle stays null unless `isin` matched it as a value.
     needle
         .call_method1("isin", (PyList::new(py, &items).ok()?,))
-        .ok()?
-        .call_method1("__or__", (is_nan,))
         .ok()
 }
 
@@ -840,7 +811,12 @@ fn aexpr_to_pyarrow_impl<'py>(
             }
 
             let method = binary_op_method(op)?;
-            if op.is_comparison() && !(is_comparable(*left) && is_comparable(*right)) {
+            if op.is_comparison()
+                && !(is_comparable(*left)
+                    && is_comparable(*right)
+                    && !is_float16_column(*left, expr_arena, schema)
+                    && !is_float16_column(*right, expr_arena, schema))
+            {
                 return None;
             }
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
@@ -895,7 +871,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                     {
                         return None;
                     }
-                    series_to_pyarrow_isin(py, &col, &s, needle, *nulls_equal)?
+                    series_to_pyarrow_isin(py, &col, &s)?
                 },
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
@@ -919,6 +895,7 @@ fn aexpr_to_pyarrow_impl<'py>(
             ..
         } => {
             if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_))
+                || is_float16_column(input.first()?.node(), expr_arena, schema)
                 || !input.iter().all(|expr| is_comparable(expr.node()))
             {
                 return None;
@@ -944,16 +921,12 @@ fn aexpr_to_pyarrow_impl<'py>(
             function, input, ..
         } => {
             let input = input.first()?;
-            let input_dtype = input
-                .dtype(schema, expr_arena)
-                .ok()
-                .unwrap_or(&DataType::Null);
+            // NaN stays in Polars: PyArrow has no `is_nan` for dictionary columns or
+            // half floats, and Parquet row group pruning ignores NaN statistics.
             if matches!(
-                function, // note: only applies to primitive (non-decimal) numeric types
+                function,
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
-            ) && !input_dtype.is_primitive_numeric()
-                && !input_dtype.is_null()
-            {
+            ) {
                 return None;
             }
             let input = convert(input.node())?;
@@ -971,14 +944,6 @@ fn aexpr_to_pyarrow_impl<'py>(
                     .ok()?
                     .call_method0("__invert__")
                     .ok(),
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNan) => {
-                    float_is_nan(py, &input, &input_dtype)
-                },
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => {
-                    float_is_nan(py, &input, &input_dtype)?
-                        .call_method0("__invert__")
-                        .ok()
-                },
                 _ => None,
             }
         },

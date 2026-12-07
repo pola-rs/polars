@@ -565,43 +565,58 @@ def test_pyarrow_dataset_is_in_nan_list() -> None:
                     assert_frame_equal(
                         lf.filter(predicate).collect(), df.filter(predicate)
                     )
-                    # Without null matching the membership reaches Arrow. With it
-                    # the list is kept in Polars (the result is checked either way).
-                    if not nulls_equal:
-                        assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
+                    # A list with NaN is kept in Polars.
+                    assert "is_in" not in _ARROW_CALLS[-1][0], (dtype, items, predicate)
 
 
-@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
-def test_pyarrow_dataset_is_in_nan_dictionary_encoded(dtype: pl.DataType) -> None:
-    # `is_nan` is not defined on a dictionary column.
-    df = pl.DataFrame(
-        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=dtype), "id": range(4)}
-    )
+def _dictionary_scan(df: pl.DataFrame) -> pl.LazyFrame:
     table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
     table = table.set_column(0, "f", table["f"].dictionary_encode())
     assert str(table.schema.field("f").type).startswith("dictionary")
-    lf = pl.scan_pyarrow_dataset(ds.dataset(table))
-    member = pl.col("f").is_in(pl.Series([float("nan"), 1.0], dtype=dtype).implode())
-    for predicate in (member, ~member):
-        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
-    assert lf.filter(member).collect()["id"].to_list() == [0, 1]
+    return pl.scan_pyarrow_dataset(ds.dataset(table))
 
 
-@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
-def test_pyarrow_dataset_is_nan_dictionary_encoded(dtype: pl.DataType) -> None:
-    df = pl.DataFrame(
-        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=dtype), "id": range(4)}
-    )
-    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
-    table = table.set_column(0, "f", table["f"].dictionary_encode())
-    lf = pl.scan_pyarrow_dataset(ds.dataset(table))
-    for predicate in (
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64, pl.Int64])
+def test_pyarrow_dataset_nan_dictionary_encoded(dtype: pl.DataType) -> None:
+    # PyArrow has no `is_nan` kernel for dictionaries.
+    values = [float("nan"), 1.0, 2.0, None] if dtype.is_float() else [3, 1, 2, None]
+    df = pl.DataFrame({"f": pl.Series(values, dtype=dtype), "id": range(4)})
+    lf = _dictionary_scan(df)
+    predicates = [
         pl.col("f").is_nan(),
         pl.col("f").is_not_nan(),
         ~pl.col("f").is_nan(),
-        ~pl.col("f").is_not_nan(),
+        pl.col("f").is_in(pl.Series([1.0, 2.0]).cast(dtype).implode()),
+    ]
+    if dtype.is_float():
+        member = pl.col("f").is_in(
+            pl.Series([float("nan"), 1.0], dtype=dtype).implode()
+        )
+        predicates += [member, ~member]
+    for predicate in predicates:
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan")]])
+def test_pyarrow_dataset_nan_parquet_row_group_statistics(
+    tmp_path: Path, values: list[float]
+) -> None:
+    # Row group statistics ignore NaN, so PyArrow would prune this row group.
+    df = pl.DataFrame({"f": values})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path)
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    nan = float("nan")
+    member = [pl.col("f").is_in([nan]), pl.col("f").is_in([nan, 1.0])]
+    for predicate in (
+        pl.col("f").is_nan(),
+        ~pl.col("f").is_nan(),
+        pl.col("f").is_not_nan(),
+        *member,
+        *(~m for m in member),
     ):
         assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    assert len(lf.filter(pl.col("f").is_nan()).collect()) == 1
 
 
 def test_pyarrow_dataset_is_in_float16() -> None:
@@ -624,6 +639,25 @@ def test_pyarrow_dataset_is_in_float16() -> None:
             assert_frame_equal(
                 dataset.filter(~predicate).collect(), df.filter(~predicate)
             )
+
+
+def test_pyarrow_dataset_float16_nan_and_comparison() -> None:
+    # PyArrow has no `is_nan` or half float vs. float comparison kernels.
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=pl.Float16)}
+    )
+    lf = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    f = pl.col("f")
+    for predicate in (
+        f.is_nan(),
+        f.is_not_nan(),
+        f == 1.0,
+        f < 2.0,
+        f.is_between(0.5, 1.5),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
 
 
 def test_pyarrow_dataset_is_in_float16_empty_after_null_removal() -> None:
@@ -1189,21 +1223,13 @@ def test_pyarrow_dataset_nan_predicate_pushdown(
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     df = pl.DataFrame({"value": pl.Series(values, dtype=dtype)})
     dset = ds.dataset(df.to_arrow())
-    if dtype == pl.Float64:
-        # Floats are cast first, as the field may be dictionary encoded.
-        cast = ds.field("value").cast(pa.float64())
-        pyarrow_repr = str(
-            cast.is_nan() if "invert" not in pyarrow_repr else ~cast.is_nan()
-        )
 
     capfd.readouterr()
     actual = pl.scan_pyarrow_dataset(dset).filter(predicate).collect()
     capture = capfd.readouterr().err
 
-    assert (
-        f"converted pyarrow predicate: <pyarrow.compute.Expression {pyarrow_repr}>, "
-        "residual predicate: None"
-    ) in capture
+    # NaN predicates stay in Polars (see the Parquet row group test below).
+    assert "converted pyarrow predicate: <conversion failed>" in capture
     assert_frame_equal(actual, df.filter(predicate))
 
 
