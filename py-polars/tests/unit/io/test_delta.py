@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import re
@@ -1718,6 +1719,50 @@ def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
         out, pl.read_delta(path).filter(predicate), check_row_order=False
     )
     assert skips == [False]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_files_without_bounds(tmp_path: Path) -> None:
+    df = pl.DataFrame({"flag": [True, False], "value": [10, 20], "other": [30, 40]})
+    df.write_delta(tmp_path)
+
+    # Spark omits Boolean min/max but records the null count. Also simulate
+    # one-sided numeric bounds, including a column with no null count.
+    log = tmp_path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    for action in actions:
+        if "add" in action:
+            stats = json.loads(action["add"]["stats"])
+            stats["minValues"].pop("flag", None)
+            stats["maxValues"].pop("flag", None)
+            stats["maxValues"].pop("value")
+            stats["minValues"].pop("other")
+            stats["nullCount"].pop("other")
+            action["add"]["stats"] = json.dumps(stats)
+    log.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    for predicate in [
+        pl.col("flag").is_in([True]),
+        pl.col("value") > 15,
+        pl.col("other") < 35,
+    ]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate))
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_empty(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    df = pl.DataFrame(schema={"value": pl.Int64})
+    DeltaTable.create(tmp_path, df.to_arrow().schema)
+
+    def get_add_actions(self: DeltaTable) -> None:
+        pytest.fail("get_add_actions() panics on empty tables in older deltalake")
+
+    plmonkeypatch.setattr(DeltaTable, "get_add_actions", get_add_actions)
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(pl.col("value") > 0)
+    assert_frame_equal(actual.collect(), df)
 
 
 @pytest.mark.write_disk

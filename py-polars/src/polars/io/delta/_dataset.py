@@ -93,20 +93,40 @@ def _pyarrow_predicate_skips_files(table: DeltaTable, predicate: str) -> bool:
     """
     Whether PyArrow may skip files that hold rows the predicate selects.
 
-    deltalake turns a missing statistic into the guarantee `column >= null`, so PyArrow
-    skips such a file for any filter it can simplify on that column.
+    deltalake can express a missing bound as `column >= null` or `column <= null`,
+    causing PyArrow to discard files even when the predicate matches rows.
     """
     add_actions = pl.DataFrame(table.get_add_actions())
-    if "null_count" not in add_actions:
-        return False
-
-    return any(
-        f"field('{name}'" in predicate and column.null_count() > 0
-        for name, column in add_actions["null_count"]
-        .struct.unnest()
-        .to_dict(as_series=True)
-        .items()
+    null_counts, minima, maxima = (
+        add_actions[stat].struct.unnest().to_dict(as_series=True)
+        if stat in add_actions
+        else {}
+        for stat in ("null_count", "min", "max")
     )
+    num_records = add_actions.get_column("num_records", default=None)
+    for name in null_counts.keys() | minima.keys() | maxima.keys():
+        if f"field('{name}'" not in predicate:
+            continue
+
+        null_count = null_counts.get(name)
+        if null_count is None or null_count.has_nulls():
+            return True
+        # Nested statistics do not produce PyArrow partition expressions.
+        if not null_count.dtype.is_integer():
+            continue
+
+        for values in (minima.get(name), maxima.get(name)):
+            if values is not None and not values.has_nulls():
+                continue
+            if num_records is None:
+                return True
+            # There is no non-null value to bound in an all-null file.
+            has_values = (null_count != num_records).fill_null(True)
+            missing = has_values if values is None else has_values & values.is_null()
+            if missing.any():
+                return True
+
+    return False
 
 
 @dataclass(kw_only=True)
@@ -180,8 +200,11 @@ class DeltaDataset:
 
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
 
-            if pyarrow_predicate is not None and _pyarrow_predicate_skips_files(
-                table, pyarrow_predicate
+            # deltalake 1.2.0 and 1.2.1 panic on get_add_actions() for an empty table.
+            if (
+                pyarrow_predicate is not None
+                and next(dataset.get_fragments(), None) is not None
+                and _pyarrow_predicate_skips_files(table, pyarrow_predicate)
             ):
                 # Polars still applies the whole predicate to what is read.
                 pyarrow_predicate = None
