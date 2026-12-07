@@ -9,9 +9,10 @@ debug rt32 with `dtype-trace` (lowering tests), `dtype-shadow` (observed collect
 (Python CI parity), plus the private adapter. It checks the resolver and shadow consumer with
 reduced Cargo features. There is no second runtime build between engine lanes.
 
-1. Run all `check_*.py` focused tests on the default affinity and on `in-memory`. Do not activate
-   the pytest plugin globally here: focused tests exercise the resolver independently, and observer
-   tests manage their own sessions.
+1. Run all `check_*.py` focused tests on both affinities with `-n 2 -p dtype_shadow`. The
+   [T6 focused gate](VALIDATION.md#t6-activate-gate-and-reproduce) requires complete comparisons for
+   covariance, literal, structural, arithmetic and domain in **each** engine lane. Resolver-only
+   tests need not issue a collect.
 2. Run the unmodified mixed-float covariance/correlation test on the same runtime without the
    plugin. With `-p dtype_shadow`, require two complete comparisons in **each** of its four
    covariance cases (both operand orders × both explicit engines). Missing node IDs, losing either
@@ -24,11 +25,12 @@ reduced Cargo features. There is no second runtime build between engine lanes.
    are eligible. This is neither the faster no-arguments developer selection nor the full local
    `-m ""` run, which also selects release, benchmark and docs markers. Platform, build and optional
    dependency skips can still apply. The lane installs the CI requirements and both IO plugins.
-4. Each full invocation requires complete comparisons including the demonstrated covariance family.
-   The command is blocking: ordinary failures and plugin failures both propagate through `tee`
-   (Actions `shell: bash` sets `pipefail`). Download `dtype-shadow-reports` for per-affinity JSON
-   reports and pytest output. A failing run is evidence for triage, **not** a new baseline. A
-   report-only diagnostic run cannot validate CI.
+4. Each full invocation requires complete comparisons in all five families demonstrated by the
+   [marker-matched witnesses](#existing-unit-suite-witnesses) below. The command is blocking:
+   ordinary failures and plugin failures both propagate through `tee` (Actions `shell: bash` sets
+   `pipefail`). Download `dtype-shadow-reports` for per-affinity JSON summaries, `.json.jsonl`
+   per-test details and pytest logs from both suites. A failing run is evidence for triage, **not**
+   a new baseline. A report-only diagnostic run cannot validate CI.
 
 The workflow's commands are also the reproduction recipe. Run pytest with the checkout's
 interpreter; from `py-polars`, make the plugin importable with
@@ -67,6 +69,73 @@ disabled control, one matching pair of timing callbacks per query, and, with sha
 completed `cov_ab` comparison per query ID. Samples alternate on/off order, discard the first pair
 and report raw batch means, actual comparison counts and the median of the paired differences in
 ns/query. The benchmark is not a pass/fail latency threshold.
+
+## Integrated T6 release measurement
+
+The T6 observer, including the T5 fixes, was built from worker version
+`c24a21df-4624-4bc9-8982-0248abe28106.1332401` with `CARGO_BUILD_JOBS=2 make build-release` and the
+shadow feature as above. Loaded rt32 matched the release library SHA-256
+`eab6575080ec30134d586710a0f41efffef91d13217800a791dd9152745e879c`. The T2 measurements below are
+from a **different implementation** and are not the disabled baseline.
+
+Used the same Apple M5 Pro, CPython 3.14.10 and rustc nightly `0dfb098f3`, in a separate time slot
+with other broad validation paused. Before/after load averages were 2.71, 8.45, 49.75 (1, 5, 15 min;
+18 logical CPUs). One Polars thread; 200 queries per batch, 10 measured pairs per engine. The on arm
+verified 200 complete records in every batch; both modes checked every optimized logical plan and
+returned value. All 10 pairs had longer planning intervals in the on arm, in each engine.
+
+| Engine    | Median off (µs/query) | Median on (µs/query) | Median paired on − off (µs/query) |
+| --------- | --------------------: | -------------------: | --------------------------------: |
+| In-memory |                 6.448 |                9.167 |                            +2.761 |
+| Streaming |                11.585 |               14.308 |                            +2.698 |
+
+Raw batch means in ns/query (odd pairs on first, even pairs off first):
+
+| Pair | In-memory off | In-memory on | Streaming off | Streaming on |
+| ---: | ------------: | -----------: | ------------: | -----------: |
+|    1 |      6701.640 |     9426.625 |     12020.190 |    15058.530 |
+|    2 |      6426.270 |     9440.010 |     11712.330 |    14731.090 |
+|    3 |      6492.260 |     9549.775 |     11841.870 |    14362.235 |
+|    4 |      6674.175 |     9116.035 |     11375.415 |    14420.625 |
+|    5 |      6421.880 |     9219.835 |     11484.950 |    14239.805 |
+|    6 |      6470.445 |     9150.255 |     11769.405 |    14124.355 |
+|    7 |      6365.400 |     9029.995 |     11343.485 |    14680.000 |
+|    8 |      6277.035 |     9112.530 |     11611.860 |    14253.730 |
+|    9 |      6473.350 |     9167.895 |     11558.115 |    14081.035 |
+|   10 |      6223.370 |     9166.615 |     11365.050 |    13994.185 |
+
+This is the cost of enabling shadowing in the monitored planning interval for the specified query.
+It is not a suite-wide overhead estimate, a collection-time measurement, or an adoption threshold.
+
+### Integrated focused gate
+
+On the same source, built the private adapter and a debug rt32 with the workflow's three features.
+Executed the focused and covariance Bash steps from the workflow on macOS, with this checkout's
+environment. Default and in-memory each gave **181 passed, 10 expected failures** with
+`report_only: false`, 0 unexpected records, 26 known records and no coverage errors. Each summary
+reported **90 complete comparisons**: arithmetic 43, covariance 8, domain 4, literal 23, structural
+12. Each `.json.jsonl` sidecar contained 191 per-test payloads. The unchanged covariance/correlation
+control passed 12 tests off, and the four required cases passed with the plugin on (8 complete, 16
+plan-only). These are focused and sentinel runs, not broad unit-suite results.
+
+### Existing unit-suite witnesses
+
+The discovery report identified five unchanged tests selected by
+`-m "not release and not benchmark and not docs"`. Ran just these nodes under each broad lane's
+command with `PYTEST_XDIST_AUTO_NUM_WORKERS=2`, substituting their node IDs for the directory. The
+default lane left `POLARS_ENGINE_AFFINITY` unset; the second set it to `in-memory`. Both passed all
+five tests with all five family requirements, no unexpected records or coverage errors, and 13
+complete comparisons. Counts below are three-way records, not thresholds. The covariance parameter
+explicitly selects in-memory under either affinity; the separate covariance probe gates both
+explicit engines. CI still runs **the entire eligible suite**, not these five nodes.
+
+| Family     | Node ID (from `py-polars`)                                                                    | Default | In-memory |
+| ---------- | --------------------------------------------------------------------------------------------- | ------: | --------: |
+| Structural | `tests/unit/datatypes/test_struct.py::test_struct_cols`                                       |       6 |         6 |
+| Arithmetic | `tests/unit/datatypes/test_decimal.py::test_decimal_integer_ops_mixed_scale`                  |       1 |         1 |
+| Domain     | `tests/unit/datatypes/test_map.py::test_map_get_inexact_literal_key_keeps_the_shape`          |       2 |         2 |
+| Literal    | `tests/unit/functions/as_datatype/test_concat_list.py::test_concat_list_with_lit`             |       2 |         2 |
+| Covariance | `tests/unit/operations/test_statistics.py::test_cov_corr_mixed_float_schema[in-memory-expr0]` |       2 |         2 |
 
 ## Local checks (T2 observer + T3 signatures snapshot)
 

@@ -58,14 +58,28 @@ jobs:
           cargo test --locked -p polars-dtype-spec --no-default-features
           cargo check --locked -p polars-lazy --no-default-features --features dtype-shadow
       - name: Build feature runtime and private typing adapter
+        id: build
         run: |
           make build ARGS='--locked --features numa,polars-python/dtype-trace,polars-python/dtype-shadow'
           maturin develop --locked --uv -m tools/dtype-prototype/Cargo.toml
-      - name: Run focused typing suite on both affinities
-        run: |
+      - name: Run focused typing suite (default engine)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
+        run: &focused-tests |
+          prefix="$REPORT_DIR/focused-${POLARS_ENGINE_AFFINITY:-default}"
           mkdir -p "$REPORT_DIR"
-          pytest -q -rx tools/dtype-prototype 2>&1 | tee "$REPORT_DIR/focused-default.log"
-          POLARS_ENGINE_AFFINITY=in-memory pytest -q -rx tools/dtype-prototype 2>&1 | tee "$REPORT_DIR/focused-in-memory.log"
+          pytest -n 2 -q -rx -p dtype_shadow --dtype-shadow-require-comparisons \
+            --dtype-shadow-require-family covariance --dtype-shadow-require-family literal \
+            --dtype-shadow-require-family structural --dtype-shadow-require-family arithmetic \
+            --dtype-shadow-require-family domain --dtype-shadow-report "$prefix.json" \
+            tools/dtype-prototype 2>&1 | tee "$prefix.log"
+          test -s "$prefix.json" && test -s "$prefix.json.jsonl"
+      - name: Run focused typing suite (in-memory engine)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
+          POLARS_ENGINE_AFFINITY: in-memory
+        run: *focused-tests
       - name: Install unit-suite IO plugins
         run: |
           make build-polars-iceberg build-polars-database
@@ -88,10 +102,12 @@ jobs:
         run: &unit-tests |
           lane="${POLARS_ENGINE_AFFINITY:-default}"
           pytest -n auto -m "not release and not benchmark and not docs" -p dtype_shadow \
-            --dtype-shadow-require-comparisons --dtype-shadow-require-family covariance \
-            --dtype-shadow-report "$REPORT_DIR/$lane.json" \
+            --dtype-shadow-require-comparisons \
+            --dtype-shadow-require-family covariance --dtype-shadow-require-family literal \
+            --dtype-shadow-require-family structural --dtype-shadow-require-family arithmetic \
+            --dtype-shadow-require-family domain --dtype-shadow-report "$REPORT_DIR/$lane.json" \
             tests/unit 2>&1 | tee "$REPORT_DIR/$lane.log"
-          test -s "$REPORT_DIR/$lane.json"
+          test -s "$REPORT_DIR/$lane.json" && test -s "$REPORT_DIR/$lane.json.jsonl"
       - name: Run eligible unit tests (in-memory engine)
         if: ${{ !cancelled() && steps.probe.outcome == 'success' }}
         working-directory: py-polars
