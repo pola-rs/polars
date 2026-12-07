@@ -61,6 +61,7 @@ impl DslResolver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn expr_to_py_filter_expr(
     py: Python<'_>,
     expr: &Expr,
@@ -112,6 +113,7 @@ pub fn expr_to_py_filter_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn to_py_resolve_dsl_args<'py>(
     py: Python<'py>,
     resolve_dsl_args: &ResolveDslArgs,

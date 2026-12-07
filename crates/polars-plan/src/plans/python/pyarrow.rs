@@ -752,6 +752,7 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
 
 // `null_as_false` is set when a null result filters out the row just like
 // `false` does, so the conversion may give `false` where Polars gives null.
+#[allow(clippy::too_many_arguments)]
 fn aexpr_to_pyarrow_impl<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
