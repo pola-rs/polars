@@ -94,6 +94,17 @@ def _source_sizes(
 _PYARROW_FIELD = re.compile(r"pa\.compute\.field\('([^']*)'")
 
 
+def _has_null_bound(bounds: pl.Series) -> bool:
+    """Whether a bound, or any field of a struct bound, is null."""
+    if bounds.has_nulls():
+        return True
+    if isinstance(bounds.dtype, pl.Struct):
+        return any(
+            _has_null_bound(bounds.struct.field(f)) for f in bounds.struct.fields
+        )
+    return False
+
+
 def _columns_with_incomplete_pyarrow_stats(
     table: DeltaTable, columns: set[str]
 ) -> set[str]:
@@ -118,8 +129,14 @@ def _columns_with_incomplete_pyarrow_stats(
         if null_count is None or null_count.has_nulls():
             incomplete.add(name)
             continue
-        # Nested statistics do not produce PyArrow partition expressions.
         if not null_count.dtype.is_integer():
+            # A struct column whose fields are all null in a file has a null struct
+            # bound, which PyArrow compares against, dropping that file's null
+            # structs from `is_null`. Leave such columns to Polars.
+            for values in (minima.get(name), maxima.get(name)):
+                if values is None or _has_null_bound(values):
+                    incomplete.add(name)
+                    break
             continue
 
         for values in (minima.get(name), maxima.get(name)):

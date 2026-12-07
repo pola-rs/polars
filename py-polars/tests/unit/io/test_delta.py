@@ -1749,6 +1749,45 @@ def test_scan_delta_use_pyarrow_keeps_files_without_bounds(tmp_path: Path) -> No
 
 
 @pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_null_structs(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import polars.io.delta._dataset
+
+    # Every field of the struct is null, so the file's struct bounds are null and
+    # PyArrow would drop the null struct row from `is_null`.
+    dtype = pl.Struct({"a": pl.Int64})
+    df = pl.DataFrame({"s": pl.Series([{"a": None}, None], dtype=dtype), "id": [1, 2]})
+    df.write_delta(tmp_path)
+
+    pushed = []
+    original = polars.io.delta._dataset._safe_pyarrow_predicate
+
+    def spy(table: DeltaTable, predicate: str) -> str | None:
+        pushed.append(original(table, predicate))
+        return pushed[-1]
+
+    plmonkeypatch.setattr(polars.io.delta._dataset, "_safe_pyarrow_predicate", spy)
+
+    for predicate in [
+        pl.col("s").is_null(),
+        pl.col("s").is_not_null(),
+        ~pl.col("s").is_null(),
+    ]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate))
+    assert pushed == [None, None, None]
+
+    # The conjunct on another column is still pushed.
+    pushed.clear()
+    predicate = pl.col("s").is_null() & (pl.col("id") > 0)
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(actual, df.filter(predicate))
+    assert pushed == ["(pa.compute.field('id') > 0)"]
+    assert actual["id"].to_list() == [2]
+
+
+@pytest.mark.write_disk
 def test_scan_delta_use_pyarrow_preserves_safe_conjuncts(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
