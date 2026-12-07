@@ -163,7 +163,6 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
     lf_one = pl.LazyFrame({"s": ["a"]}, schema={"s": dtype})
 
     per_row = pl.Series(["unused", "b", "a"])
-    nested = pl.List(dtype)
     replace = pl.col("s").replace_strict
     replace_cat = partial(replace, return_dtype=dtype)
 
@@ -181,12 +180,6 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
             replace_cat({"a": None, "b": "a"}, default=per_row),
             [None, "a", "a"],
             dtype,
-        ),
-        (
-            lf_one,
-            replace(["a", "x"], [["a"], ["unused"]], return_dtype=nested),
-            [["a"]],
-            nested,
         ),
     ]
     for frame, expr, expected, out_dtype in cases:
@@ -208,6 +201,17 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
     assert out.to_list() == [None]
     assert out.dtype == pl.Int32
     assert cats.to_series().to_list() == ["a", "b"]
+
+    # Nested `new` values, and an unused `default`, are still cast and checked in full.
+    nested = pl.Struct({"c": dtype, "n": pl.UInt8})
+    new = [{"c": "a", "n": 1}, {"c": "y", "n": 300}]
+    ints = pl.LazyFrame({"s": [1, 2]})
+    for frame, expr in [
+        (lf_one, replace(["a", "x"], new, return_dtype=nested)),
+        (ints, replace([1, 2], [3, 4], default=b"x", return_dtype=pl.Int64)),
+    ]:
+        with pytest.raises(InvalidOperationError, match=r"failed|not supported"):
+            frame.select(expr).collect(engine=engine)
 
 
 def test_replace_strict_int_to_int_null() -> None:

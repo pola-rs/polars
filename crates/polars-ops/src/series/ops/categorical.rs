@@ -17,11 +17,8 @@ pub fn lookup_categories<T: PolarsCategoricalType>(
 /// Converts strings to the Categorical or Enum `dtype` without adding categories: a string with
 /// no category becomes null.
 pub fn to_known_categories(ca: &StringChunked, dtype: &DataType) -> PolarsResult<Series> {
-    let (DataType::Categorical(_, mapping) | DataType::Enum(_, mapping)) = dtype else {
-        polars_bail!(InvalidOperation: "expected a Categorical or Enum dtype, got {dtype}")
-    };
     with_match_categorical_physical_type!(dtype.cat_physical()?, |$C| {
-        let cats = lookup_categories::<$C>(ca, mapping, None);
+        let cats = lookup_categories::<$C>(ca, dtype.cat_mapping()?, None);
         Ok(CategoricalChunked::<$C>::from_cats_and_dtype(cats, dtype.clone()).into_series())
     })
 }
