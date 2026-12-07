@@ -658,6 +658,41 @@ def test_pyarrow_dataset_boolean_comparison_of_float_test_row_groups(
     assert df.filter(predicate).height == 3
 
 
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [1.0, float("nan")]])
+def test_pyarrow_dataset_float_test_consumed_by_other_than_and_or(
+    tmp_path: Path, values: list[float]
+) -> None:
+    # The statistics of this row group ignore the NaN, so PyArrow takes `f == 1.0` to
+    # hold for all of its rows. Whatever consumes that but `&` and `|` must stay in
+    # Polars: the NaN row has `f == 1.0` false.
+    df = pl.DataFrame({"f": values, "i": [1] * len(values)})
+    path = tmp_path / "nan.parquet"
+    df.write_parquet(path, row_group_size=len(values))
+    lf = pl.scan_pyarrow_dataset(ds.dataset(path))
+    f = pl.col("f")
+    i = pl.col("i")
+    false = pl.Series([False]).implode()
+    for predicate in (
+        (f == 1.0).is_in(false),
+        (f == 1.0).is_in(false, nulls_equal=True),
+        (f > 1.5).is_in(pl.Series([True]).implode()),
+        (f.is_in([1.0])).is_in(false),
+        f.is_between(0.5, 1.5).is_in(false),
+        (f == 1.0).fill_null(False).not_(),
+        (f == 1.0).is_null(),
+        ~((f == 1.0) | (i > 5)),
+        ~((f == 1.0) & (i > 0)),
+        ((f == 1.0) & (i > 0)).is_in(false),
+        ((f == 1.0) | (i > 5)).is_in(false),
+        (f == 1.0) != (i > 5),
+        ((f == 1.0) ^ (i > 5)) | (i > 5),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    # Below `&` and `|` alone a float test is still pushed.
+    predicate = ((f == 1.0) & (i > 0)) | ((f > 5.0) & (i > 5))
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_pyarrow_dataset_is_in_float16() -> None:
     # PyArrow has no `is_in` kernel for half floats.
     df = pl.DataFrame(
