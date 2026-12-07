@@ -587,6 +587,23 @@ def test_pyarrow_dataset_is_in_nan_dictionary_encoded(dtype: pl.DataType) -> Non
     assert lf.filter(member).collect()["id"].to_list() == [0, 1]
 
 
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_pyarrow_dataset_is_nan_dictionary_encoded(dtype: pl.DataType) -> None:
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), 1.0, 2.0, None], dtype=dtype), "id": range(4)}
+    )
+    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
+    table = table.set_column(0, "f", table["f"].dictionary_encode())
+    lf = pl.scan_pyarrow_dataset(ds.dataset(table))
+    for predicate in (
+        pl.col("f").is_nan(),
+        pl.col("f").is_not_nan(),
+        ~pl.col("f").is_nan(),
+        ~pl.col("f").is_not_nan(),
+    ):
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_pyarrow_dataset_is_in_float16() -> None:
     # PyArrow has no `is_in` kernel for half floats.
     df = pl.DataFrame(
@@ -1172,6 +1189,12 @@ def test_pyarrow_dataset_nan_predicate_pushdown(
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     df = pl.DataFrame({"value": pl.Series(values, dtype=dtype)})
     dset = ds.dataset(df.to_arrow())
+    if dtype == pl.Float64:
+        # Floats are cast first, as the field may be dictionary encoded.
+        cast = ds.field("value").cast(pa.float64())
+        pyarrow_repr = str(
+            cast.is_nan() if "invert" not in pyarrow_repr else ~cast.is_nan()
+        )
 
     capfd.readouterr()
     actual = pl.scan_pyarrow_dataset(dset).filter(predicate).collect()
