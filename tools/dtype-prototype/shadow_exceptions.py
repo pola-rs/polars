@@ -9,6 +9,7 @@ _KEY = (
     "source",
     "engine",
     "scope",
+    "input_steps",
     "root_count",
     "aliases",
     "output",
@@ -47,6 +48,67 @@ def _entries():
             engine=engine,
         )
         column = {"column": "x", "dtype": "UInt8"}
+        yield (
+            "C12: window/index unit mismatch deferred to execution",
+            dict(
+                base,
+                operation="rolling_sum_by",
+                output="out",
+                aliases=["out"],
+                inputs=[col("n", "Int64"), col("date", "Date")],
+                parameters={
+                    "window_size": {
+                        "months": 0,
+                        "weeks": 0,
+                        "days": 0,
+                        "nanoseconds": 2,
+                        "parsed_int": True,
+                        "negative": False,
+                    },
+                    "min_samples": 0,
+                    "closed": "right",
+                    "fn_params": None,
+                },
+                diagnostic_kind="Invalid",
+                diagnostic="window_size: rolling-by duration units must match the index dtype",
+                phase="planned",
+                planned="Int64",
+                error="InvalidOperation",
+            ),
+        )
+        for op, inputs, params, reason, planned, error in (
+            (
+                "is_business_day",
+                [col("d", "Date"), {"typed": {"List": "Date"}}],
+                {"week_mask": [False] * 7},
+                "week_mask: week mask must contain a business day",
+                "Boolean",
+                "ComputeError",
+            ),
+            (
+                "add_business_days",
+                [col("d", "Date"), col("n", "Int16"), {"typed": {"List": "Date"}}],
+                {"roll": "raise", "week_mask": [True] * 5 + [False] * 2},
+                "operand[1]: expected Int32, Int64, UInt32 or UInt64 offset",
+                "Date",
+                "InvalidOperation",
+            ),
+        ):
+            yield (
+                "C15: business-date field before argument rejection",
+                dict(
+                    base,
+                    operation=op,
+                    output="d",
+                    inputs=inputs,
+                    parameters=params,
+                    diagnostic_kind="Invalid",
+                    diagnostic=reason,
+                    phase="planned",
+                    planned=planned,
+                    error=error,
+                ),
+            )
         yield (
             "C8: arr.join field before element rejection",
             dict(

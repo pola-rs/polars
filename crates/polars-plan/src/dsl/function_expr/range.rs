@@ -56,6 +56,7 @@ impl DateRangeArgs {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Debug, Hash)]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum RangeFunction {
     IntRange {
         step: i64,

@@ -23,8 +23,16 @@ paths per engine (375 passed, 14 expected failures). The first full streaming ru
 comparisons on 220 paths; its two checker errors were the same duplicate-field diagnosis in schema
 and collect. These are counts of paths exercised, **not** fully covered type domains.
 
-**In parallel (implementation, not validated coverage):** C12 rolling reductions; C13 bitwise; C14
-trigonometry and powers; C15 categorical and business-date functions; C16 ranges.
+**C12–C16 in integration:** [rolling](milestones/C12.md), [bitwise](milestones/C13.md),
+[trigonometry and powers](milestones/C14.md), [categorical and business dates](milestones/C15.md),
+and [ranges](milestones/C16.md). Input schemas can now be traced through row-only filter, sort,
+slice, distinct and cache nodes to the original scan, but not through a replacement or callback. The
+duplicate-name regression from the previous batch and its original unit test now pass on the rebuilt
+runtime. The first strict focused streaming run passed (464 passed, 14 expected failures).
+
+**In parallel:** selection expressions, numeric functions, conditionals, order statistics, casts,
+row/cumulative transforms, window roots, horizontal constructors/reductions, statistical transforms,
+and scoped evaluation. These work items are not counted as integrated coverage.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

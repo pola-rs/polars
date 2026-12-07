@@ -6,11 +6,22 @@ mod aggregate;
 #[cfg(feature = "dtype-array")]
 mod array;
 mod binary;
+#[cfg(feature = "bitwise")]
+mod bitwise;
 mod boolean;
+#[cfg(feature = "business")]
+mod business;
 mod bytes;
+#[cfg(feature = "dtype-categorical")]
+mod categories;
 mod list;
 #[cfg(feature = "dtype-map")]
 mod map;
+mod math;
+#[cfg(feature = "range")]
+mod range;
+#[cfg(any(feature = "rolling_window", feature = "rolling_window_by"))]
+mod rolling;
 mod source_path;
 #[cfg(feature = "strings")]
 mod string;
@@ -82,6 +93,24 @@ fn original(mut plan: &DslPlan) -> &DslPlan {
     plan
 }
 
+/// Follow only row operations whose output field names and logical dtypes are unchanged.
+fn frame_input(mut input: &DslPlan) -> Option<(&Schema, Vec<&'static str>)> {
+    let mut steps = Vec::new();
+    loop {
+        let plan = original(input);
+        input = match plan {
+            DslPlan::DataFrameScan { schema, .. } => return Some((schema, steps)),
+            DslPlan::Filter { input, .. }
+            | DslPlan::Sort { input, .. }
+            | DslPlan::Slice { input, .. }
+            | DslPlan::Cache { input, .. }
+            | DslPlan::Distinct { input, .. } => input,
+            _ => return None,
+        };
+        steps.push(<&'static str>::from(plan));
+    }
+}
+
 // This metadata is diagnostic only. Never call an extension's formatter or read
 // a category mapping (it can grow with the observed data).
 fn describe(d: &DataType) -> Value {
@@ -145,22 +174,22 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
         Expr::Literal(lit) => {
             let (operand, description) = match lit {
                 LiteralValue::Dyn(DynLiteralValue::Int(v)) => {
-                    (Operand::IntLiteral(*v), json!({"int": v.to_string()}))
+                    (Some(Operand::IntLiteral(*v)), json!({"int": v.to_string()}))
                 },
                 LiteralValue::Scalar(s) => (
-                    Operand::Typed(s.dtype().clone()),
+                    Some(Operand::Typed(s.dtype().clone())),
                     json!({"typed": describe(s.dtype())}),
                 ),
                 LiteralValue::Series(s) => (
-                    Operand::Typed(s.dtype().clone()),
+                    Some(Operand::Typed(s.dtype().clone())),
                     json!({"series": describe(s.dtype())}),
                 ),
-                _ => return Node::gap("unsupported literal"),
+                _ => (None, json!({"unavailable": "unsupported literal"})),
             };
             Node {
                 name: Some(lit.output_column_name()),
                 single: true,
-                operand: Some(operand),
+                operand,
                 description,
             }
         },
@@ -221,6 +250,91 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
             use FunctionExpr as F;
             let args = input.iter().map(argument);
             let (name, family, op) = match function {
+                #[cfg(feature = "range")]
+                F::Range(f) => {
+                    return Some(function_call(
+                        f,
+                        "range",
+                        range::parameters(f),
+                        None,
+                        args,
+                        range::infer,
+                    ));
+                },
+                F::Pow(f) => {
+                    return Some(function_call(f, "math", json!({}), None, args, math::pow));
+                },
+                #[cfg(feature = "trigonometry")]
+                F::Trigonometry(f) => {
+                    return Some(function_call(f, "math", json!({}), None, args, math::trig));
+                },
+                #[cfg(feature = "trigonometry")]
+                F::Atan2 => {
+                    return Some(observe("arctan2", "math", json!({}), None, args, |args| {
+                        resolve_builtin(args, math::atan2)
+                    }));
+                },
+                #[cfg(feature = "bitwise")]
+                F::Bitwise(f) => {
+                    return Some(function_call(
+                        f,
+                        "bitwise",
+                        json!({}),
+                        None,
+                        args,
+                        bitwise::infer,
+                    ));
+                },
+                #[cfg(feature = "dtype-categorical")]
+                F::Categorical(f) => {
+                    return Some(function_call(
+                        f,
+                        "categorical",
+                        categories::parameters(f),
+                        None,
+                        args,
+                        categories::infer,
+                    ));
+                },
+                #[cfg(feature = "business")]
+                F::Business(f) => {
+                    return Some(function_call(
+                        f,
+                        "business",
+                        business::parameters(f),
+                        None,
+                        args,
+                        business::infer,
+                    ));
+                },
+                #[cfg(feature = "rolling_window")]
+                F::RollingExpr {
+                    function: f,
+                    options,
+                } => {
+                    return Some(function_call(
+                        f,
+                        "rolling",
+                        rolling::parameters(f, options),
+                        None,
+                        args,
+                        |f, args| rolling::infer(f, options, args),
+                    ));
+                },
+                #[cfg(feature = "rolling_window_by")]
+                F::RollingExprBy {
+                    function_by: f,
+                    options,
+                } => {
+                    return Some(function_call(
+                        f,
+                        "rolling",
+                        rolling::parameters_by(options),
+                        None,
+                        args,
+                        |f, args| rolling::infer_by(f, options, args),
+                    ));
+                },
                 #[cfg(feature = "dtype-array")]
                 F::ArrayExpr(f) => {
                     return Some(function_call(
@@ -336,8 +450,7 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 },
                 // Outside the currently observed families. Keep this explicit: a new DSL
                 // operation must either acquire a rule or be recorded as unobserved.
-                F::Pow(_)
-                | F::Sql(_)
+                F::Sql(_)
                 | F::TruncArith(_)
                 | F::Correlation { .. }
                 | F::Coalesce
@@ -389,14 +502,8 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 | F::RowDecode { .. } => return None,
                 #[cfg(feature = "dtype-decimal")]
                 F::DecimalArith { .. } => return None,
-                #[cfg(feature = "dtype-categorical")]
-                F::Categorical(_) => return None,
                 #[cfg(feature = "dtype-extension")]
                 F::Extension(_) => return None,
-                #[cfg(feature = "bitwise")]
-                F::Bitwise(_) => return None,
-                #[cfg(feature = "business")]
-                F::Business(_) => return None,
                 #[cfg(feature = "abs")]
                 F::Abs => return None,
                 #[cfg(feature = "hist")]
@@ -409,16 +516,8 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 F::IndexOf => return None,
                 #[cfg(feature = "search_sorted")]
                 F::SearchSorted { .. } => return None,
-                #[cfg(feature = "range")]
-                F::Range(_) => return None,
-                #[cfg(feature = "trigonometry")]
-                F::Trigonometry(_) | F::Atan2 => return None,
                 #[cfg(feature = "sign")]
                 F::Sign => return None,
-                #[cfg(feature = "rolling_window")]
-                F::RollingExpr { .. } => return None,
-                #[cfg(feature = "rolling_window_by")]
-                F::RollingExprBy { .. } => return None,
                 #[cfg(feature = "mode")]
                 F::Mode { .. } => return None,
                 #[cfg(feature = "moment")]
@@ -534,7 +633,7 @@ fn function_call<F: std::fmt::Display>(
     parameters: Value,
     output: Option<PlSmallStr>,
     args: impl ExactSizeIterator<Item = Node>,
-    rule: fn(&F, &[Operand]) -> Result<DataType, Diagnostic>,
+    rule: impl FnOnce(&F, &[Operand]) -> Result<DataType, Diagnostic>,
 ) -> Node {
     observe(&f.to_string(), family, parameters, output, args, |args| {
         resolve_builtin(args, |args| rule(f, args))
@@ -695,9 +794,7 @@ impl Observation {
             } => (aggs, input, "group_by"),
             _ => return None,
         };
-        let DslPlan::DataFrameScan { schema, .. } = original(input) else {
-            return None;
-        };
+        let (schema, input_steps) = frame_input(input)?;
         let mut calls = Vec::new();
         for (root_index, root) in exprs.iter().enumerate() {
             let mut expr = root;
@@ -714,6 +811,9 @@ impl Observation {
             };
             let output = aliases.first().map(|name| (*name).clone()).or(node.name);
             let mut record = node.description;
+            if !input_steps.is_empty() {
+                record["input_steps"] = json!(input_steps);
+            }
             if record["operation"] == "cov" {
                 record["ddof"] = record["parameters"]["ddof"].clone();
             }
@@ -812,6 +912,8 @@ fn group_scalar(expr: &Expr) -> bool {
                 method: CorrelationMethod::Covariance(_),
             } => true,
             FunctionExpr::Boolean(f) => boolean::group_scalar(f),
+            #[cfg(feature = "bitwise")]
+            FunctionExpr::Bitwise(f) => bitwise::group_scalar(f),
             _ => false,
         },
         _ => false,

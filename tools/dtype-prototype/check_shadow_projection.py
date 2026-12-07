@@ -29,3 +29,34 @@ def test_typed_float_literal_keeps_its_dtype(shadow_report):
     (r,) = shadow_report()["records"]
     assert r["inputs"][1] == {"typed": "Float64"}
     assert r["plan_matches"] is True and r["actual_matches"] is True
+
+
+def test_original_column_schema_survives_row_only_steps(shadow_report):
+    lf = pl.LazyFrame({"n": [2, 1, 2]}, schema={"n": pl.UInt8})
+    q = (
+        lf.filter(pl.col("n") > 0)
+        .sort("n")
+        .slice(0, 3)
+        .unique()
+        .cache()
+        .select(total=pl.col("n").sum())
+    )
+    assert q.collect_schema() == {"total": pl.Int64}
+    assert q.collect()["total"].item() == 3
+    report = shadow_report()
+    (schema,) = report["schema_records"]
+    (returned,) = report["records"]
+    assert schema["plan_matches"] and returned["actual_matches"]
+    assert returned["inputs"] == [{"column": "n", "dtype": "UInt8"}]
+    assert returned["input_steps"] == ["Cache", "Distinct", "Slice", "Sort", "Filter"]
+
+
+def test_row_only_steps_do_not_look_through_a_replacement(shadow_report):
+    lf = pl.LazyFrame({"n": [2]}, schema={"n": pl.UInt8})
+    q = (
+        lf.with_columns(n=pl.col("n").cast(pl.Float32))
+        .sort("n")
+        .select(pl.col("n").sum())
+    )
+    assert q.collect().schema == {"n": pl.Float32}
+    assert not shadow_report()["records"]

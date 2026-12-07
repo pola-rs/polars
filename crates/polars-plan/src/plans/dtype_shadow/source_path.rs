@@ -12,6 +12,28 @@ pub(super) fn path(mut expr: &Expr) -> Option<String> {
             use FunctionExpr as F;
 
             let leaf = match function {
+                #[cfg(feature = "range")]
+                F::Range(f) => <&str>::from(f),
+                #[cfg(feature = "bitwise")]
+                F::Bitwise(f) => super::bitwise::source_variant(f),
+                #[cfg(feature = "trigonometry")]
+                F::Trigonometry(f) => <&str>::from(f),
+                #[cfg(feature = "trigonometry")]
+                F::Atan2 => return Some(format!("Expr.Function.{}", <&str>::from(function))),
+                F::Pow(f) => <&str>::from(f),
+                #[cfg(feature = "business")]
+                F::Business(f) => <&str>::from(f),
+                #[cfg(feature = "dtype-categorical")]
+                F::Categorical(f) => <&str>::from(f),
+                #[cfg(feature = "rolling_window")]
+                F::RollingExpr {
+                    function: crate::dsl::RollingFunction::Map(_),
+                    ..
+                } => return None,
+                #[cfg(feature = "rolling_window")]
+                F::RollingExpr { function: f, .. } => <&str>::from(f),
+                #[cfg(feature = "rolling_window_by")]
+                F::RollingExprBy { function_by: f, .. } => <&str>::from(f),
                 F::Boolean(inner) => <&str>::from(inner),
                 #[cfg(feature = "strings")]
                 F::StringExpr(inner) => <&str>::from(inner),
