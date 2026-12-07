@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import PolarsInefficientMapWarning
+from polars.exceptions import InvalidOperationError, PolarsInefficientMapWarning
 from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import NUMERIC_DTYPES, TEMPORAL_DTYPES
 
@@ -541,3 +541,51 @@ def test_polars_map_elements_with_list_of_structs_in_group_by(
         2 * elements_in_each_group,
         0,
     ]
+
+
+def test_map_elements_infer_all_null_dummy_output_31401() -> None:
+    # Functions that return `None` for the dummy values used to infer the output dtype
+    # (e.g. `if s` or `if x > 1` guards) used to infer `Null`, which then silently
+    # discarded every real value. Inference must fail instead, prompting the user to
+    # set `return_dtype`.
+    df = pl.DataFrame({"name": ["alice", "", "bob"], "n": [4, 1, 9]})
+    lf = df.lazy().select(
+        upper=pl.col("name").map_elements(lambda s: s.upper() if s else None),
+        ratio=pl.col("n").map_elements(lambda x: 12 // (x - 1) if x > 1 else None),
+    )
+    with pytest.raises(
+        InvalidOperationError,
+        match="UDF called without return type, but was not able to infer the output type",
+    ):
+        lf.collect()
+
+    # The same function on a Series keeps the values, as the dtype is inferred from
+    # the actual values rather than from dummy data.
+    assert df["name"].map_elements(lambda s: s.upper() if s else None).to_list() == [
+        "ALICE",
+        None,
+        "BOB",
+    ]
+
+    # Passing an explicit output dtype also keeps the values.
+    out = df.select(
+        upper=pl.col("name").map_elements(
+            lambda s: s.upper() if s else None, return_dtype=pl.String
+        ),
+        ratio=pl.col("n").map_elements(
+            lambda x: 12 // (x - 1) if x > 1 else None, return_dtype=pl.Int64
+        ),
+    )
+    expected = pl.DataFrame({"upper": ["ALICE", None, "BOB"], "ratio": [4, None, 1]})
+    assert_frame_equal(out, expected)
+
+
+def test_map_elements_return_null_dtype_raises_31401() -> None:
+    # A non-null value cannot be represented by a `Null` Series; strict construction
+    # must raise instead of turning it into null.
+    df = pl.DataFrame({"a": [1, 2]})
+    with pytest.raises(
+        pl.exceptions.SchemaError,
+        match="unexpected value while building Series of type Null",
+    ):
+        df.select(pl.col("a").map_elements(lambda _: "x", return_dtype=pl.Null))

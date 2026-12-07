@@ -5604,7 +5604,8 @@ class Expr(metaclass=_Meta):
 
             It is recommended to set this whenever possible. If this is `None`, it tries
             to infer the datatype by calling the function with dummy data and looking at
-            the output.
+            the output. An error is raised if the datatype cannot be inferred this way
+            (for example, when the function returns `None` for the dummy data).
         is_elementwise
             Set to true if the operations is elementwise for better performance
             and optimization.
@@ -5759,7 +5760,8 @@ class Expr(metaclass=_Meta):
 
             It is recommended to set this whenever possible. If this is `None`, it tries
             to infer the datatype by calling the function with dummy data and looking at
-            the output.
+            the output. An error is raised if the datatype cannot be inferred this way
+            (for example, when the function returns `None` for the dummy data).
         skip_nulls
             Don't map the function over values that contain nulls (this is faster).
         pass_name

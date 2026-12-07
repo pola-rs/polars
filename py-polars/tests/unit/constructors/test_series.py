@@ -61,6 +61,19 @@ def test_series_mixed_dtypes_object() -> None:
     assert s[1] == b"foo"
 
 
+def test_series_null_dtype_strict_31401() -> None:
+    # A `Null` Series cannot hold the value "ALICE"; strict construction must raise
+    # rather than silently turning it into null.
+    with pytest.raises(
+        TypeError, match="unexpected value while building Series of type Null"
+    ):
+        pl.Series([None, "ALICE"], dtype=pl.Null)
+
+    s = pl.Series([None, "ALICE"], dtype=pl.Null, strict=False)
+    assert s.dtype == pl.Null
+    assert s.to_list() == [None, None]
+
+
 # https://github.com/pola-rs/polars/issues/15139
 @pytest.mark.parametrize("dtype", [pl.List(pl.Int64), None])
 def test_sequence_of_series_with_dtype(dtype: PolarsDataType | None) -> None:

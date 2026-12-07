@@ -81,7 +81,15 @@ pub fn infer_udf_output_dtype(
 
         let params = params?;
         if let Ok(c) = f(&params) {
-            return Some(c.dtype().clone());
+            let dtype = c.dtype();
+            // A `Null` output only means the function returned null for these particular dummy
+            // values, not that it returns null for every input. Using it as the output dtype
+            // would silently turn all real values into null, so treat it as a failure to infer
+            // (unless the inputs themselves are all-null, in which case the output is genuinely
+            // all-null).
+            if !dtype.is_null() || input_fields.iter().all(|f| f.dtype().is_null()) {
+                return Some(dtype.clone());
+            }
         }
     }
     None
@@ -100,4 +108,28 @@ pub fn try_infer_udf_output_dtype(
             "UDF called without return type, but was not able to infer the output type.\n\nThis used to be allowed but led to unpredictable results. To fix this problem, either provide a return datatype or execute the UDF in an eager context (e.g. in `map_columns`)."
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn null_column(_: &[Column]) -> PolarsResult<Column> {
+        Ok(Column::full_null("a".into(), 2, &DataType::Null))
+    }
+
+    #[test]
+    fn test_infer_rejects_null_dummy_output() {
+        // The dummy call returning all nulls does not tell us the output dtype: the function
+        // may still return values for other inputs. Inferring `Null` would discard those.
+        let fields = [Field::new("a".into(), DataType::String)];
+        assert_eq!(infer_udf_output_dtype(&null_column, &fields), None);
+
+        // If the inputs themselves are null, an all-null output is expected.
+        let fields = [Field::new("a".into(), DataType::Null)];
+        assert_eq!(
+            infer_udf_output_dtype(&null_column, &fields),
+            Some(DataType::Null)
+        );
+    }
 }

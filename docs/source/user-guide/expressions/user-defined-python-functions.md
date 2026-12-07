@@ -153,9 +153,12 @@ to stream results into the function, which means it might not get all values at 
 ## Return types
 
 Custom Python functions are often black boxes; Polars doesn't know what your function is doing or
-what it will return. The return data type is therefore automatically inferred. We do that by waiting
-for the first non-null value. That value will then be used to determine the type of the resulting
-`Series`.
+what it will return. The return data type is therefore automatically inferred. For
+`Series.map_elements` we do that by waiting for the first non-null value. That value will then be
+used to determine the type of the resulting `Series`. For expressions, the output type must be
+known before execution, so the function is called on dummy data and the type of its output is used.
+If that does not yield a usable type (for example, because the function returns `None` for the
+dummy values), an error is raised. Pass `return_dtype` to avoid relying on inference.
 
 The mapping of Python types to Polars data types is as follows:
 

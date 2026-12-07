@@ -266,7 +266,16 @@ impl Series {
             DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
-            DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
+            DataType::Null => {
+                // A `Null` Series holds no values. Like the other dtypes, strict construction
+                // must not silently discard non-null values.
+                if mode != Strictness::NonStrict
+                    && let Some(av) = values.iter().find(|av| !av.is_null())
+                {
+                    return Err(invalid_value_error(&DataType::Null, av));
+                }
+                Series::new_null(PlSmallStr::EMPTY, values.len())
+            },
             dt => {
                 polars_bail!(
                     InvalidOperation:
@@ -1234,4 +1243,35 @@ fn invalid_value_error(dtype: &DataType, value: &AnyValue) -> PolarsError {
         value.dtype(),
         value
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_null_dtype_strict_does_not_discard_values() {
+        let values = [AnyValue::Null, AnyValue::String("a")];
+
+        let err = Series::from_any_values_and_dtype("s".into(), &values, &DataType::Null, true)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unexpected value while building Series of type Null"),
+            "{err}"
+        );
+
+        // Non-strict construction may discard the values.
+        let s =
+            Series::from_any_values_and_dtype("s".into(), &values, &DataType::Null, false).unwrap();
+        assert_eq!(s.dtype(), &DataType::Null);
+        assert_eq!(s.null_count(), 2);
+
+        // All-null values are fine in strict mode.
+        let values = [AnyValue::Null, AnyValue::Null];
+        let s =
+            Series::from_any_values_and_dtype("s".into(), &values, &DataType::Null, true).unwrap();
+        assert_eq!(s.dtype(), &DataType::Null);
+        assert_eq!(s.null_count(), 2);
+    }
 }

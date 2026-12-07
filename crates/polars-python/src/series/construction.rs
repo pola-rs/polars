@@ -402,7 +402,20 @@ impl PySeries {
     }
 
     #[staticmethod]
-    fn new_null(name: &str, values: &Bound<PyAny>, _strict: bool) -> PyResult<Self> {
+    fn new_null(name: &str, values: &Bound<PyAny>, strict: bool) -> PyResult<Self> {
+        if strict {
+            for value in values.try_iter()? {
+                if !value?.is_none() {
+                    // Produce the same error as the generic AnyValue constructor.
+                    return Self::new_from_any_values_and_dtype(
+                        name,
+                        values,
+                        Wrap(DataType::Null),
+                        strict,
+                    );
+                }
+            }
+        }
         let len = values.len()?;
         Ok(Series::new_null(name.into(), len).into())
     }
