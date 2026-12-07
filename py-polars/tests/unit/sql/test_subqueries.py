@@ -408,7 +408,7 @@ def test_scalar_subquery_with_limit() -> None:
 
 def test_scalar_subquery_with_head() -> None:
     df = pl.DataFrame({"x": range(10)})
-    small = pl.DataFrame({"y": [1, 5, 3]})  # noqa: F841
+    small = pl.DataFrame({"y": [1, 5, 3]})
     lf = pl.sql("SELECT x, (SELECT MAX(y) FROM small) AS m FROM df", eager=False)
     expected = pl.DataFrame({"x": range(4), "m": [5] * 4})
     assert_frame_equal(lf.head(4).collect(), expected)
@@ -430,12 +430,18 @@ def test_scalar_subquery_with_head_bounds_rows_read() -> None:
 
     big = register_io_source(source, schema={"a": pl.Int64})
     ctx = pl.SQLContext(big=big)
-    lf = ctx.execute(
-        "SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)"
-    ).head(4)
-    # The slice stays above the broadcasting concat, and the large input only reads what it needs.
+    lf = ctx.execute("SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)").head(4)
+    # The slice stays above the broadcasting concat, and the large input only reads
+    # what it needs.
     assert_frame_equal(lf.collect(engine="in-memory"), pl.DataFrame({"a": range(4)}))
     assert rows_read == 4
+
+    # A head of one row still bounds the input, to two rows: one row could turn a
+    # height-two input into a unit-length one.
+    rows_read = 0
+    lf = ctx.execute("SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)").head(1)
+    assert_frame_equal(lf.collect(engine="in-memory"), pl.DataFrame({"a": [0]}))
+    assert 1 <= rows_read <= 2
 
 
 def test_derived_table_without_alias() -> None:

@@ -853,16 +853,16 @@ impl SlicePushDown {
                 // Nor can the slice move below a concat that broadcasts unit-length
                 // inputs: the one holding the unit value would become empty, and be
                 // null-extended instead of broadcast. It stays above, but each input
-                // only needs its first `offset + len` rows: a row `j < offset + len` of
-                // an input exists as before, and an input only becomes unit-length when
-                // `offset + len == 1`, and then it would broadcast over an empty input
-                // instead of being null-extended, so a bound of 1 is not pushed. A
-                // strict concat is left alone, as truncating could hide a height error.
+                // only needs its first `offset + len` rows, and at least two: that
+                // keeps every input's height class (0, 1, 2 or more) as it was, so
+                // the broadcast and the null-extension are unchanged. A strict concat
+                // is left alone, as truncating could hide a height error.
                 let bound = inner_state
                     .is_positive()
-                    .then(|| inner_state.bounding_limit())
+                    .then(|| inner_state.end_position())
                     .flatten()
-                    .filter(|b| !options.strict && b.end_position().is_some_and(|e| e >= 2));
+                    .filter(|_| !options.strict)
+                    .map(|end| Slice::head(end.max(2)));
                 if let Some(bound) = bound {
                     for input in &inputs {
                         let input_lp = self.pushdown(*input, Some(bound), lp_arena, expr_arena)?;
