@@ -103,6 +103,40 @@ def test_pre_epoch_truncate_17581() -> None:
     assert_series_equal(result, expected)
 
 
+def test_truncate_date_pre_epoch_31333() -> None:
+    # `dt.truncate` on a pre-1970 `Date` used to return the day after the
+    # bucket start for hour-based widths: the bucket start in milliseconds
+    # was converted back to days with truncating `/` instead of floor
+    # division. Whole-day widths were unaffected.
+    df = pl.DataFrame(
+        {"d": [date(1969, 12, 28), date(1969, 12, 31), date(1970, 1, 3)]}
+    )
+    result = df.select(pl.col("d").dt.truncate("36h"))["d"]
+    expected = pl.Series(
+        "d", [date(1969, 12, 27), date(1969, 12, 30), date(1970, 1, 2)]
+    )
+    assert_series_equal(result, expected)
+
+    result = df.select(pl.col("d").dt.truncate("60h"))["d"]
+    expected = pl.Series(
+        "d", [date(1969, 12, 27), date(1969, 12, 29), date(1970, 1, 1)]
+    )
+    assert_series_equal(result, expected)
+
+    result = df.select(pl.col("d").dt.truncate("5h"))["d"]
+    expected = pl.Series(
+        "d", [date(1969, 12, 27), date(1969, 12, 30), date(1970, 1, 2)]
+    )
+    assert_series_equal(result, expected)
+
+    # Per-row `every` (broadcast path).
+    result = df.select(pl.col("d").dt.truncate(pl.Series(["36h"] * 3)))["d"]
+    expected = pl.Series(
+        "d", [date(1969, 12, 27), date(1969, 12, 30), date(1970, 1, 2)]
+    )
+    assert_series_equal(result, expected)
+
+
 @given(
     datetimes=st.lists(
         st.datetimes(min_value=datetime(1960, 1, 1), max_value=datetime(1980, 1, 1)),
