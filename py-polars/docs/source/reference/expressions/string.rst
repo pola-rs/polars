@@ -48,6 +48,7 @@ The following methods are available under the `expr.str` attribute.
     Expr.str.strip_suffix
     Expr.str.strptime
     Expr.str.tail
+    Expr.str.to_code_point
     Expr.str.to_date
     Expr.str.to_datetime
     Expr.str.to_decimal

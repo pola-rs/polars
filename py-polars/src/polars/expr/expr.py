@@ -566,9 +566,13 @@ class Expr(metaclass=_Meta):
 
         def function(s: Series) -> Series:  # pragma: no cover
             args: list[Any] = []
-            for i, expr in enumerate(exprs):
+            # The struct holds only the expression inputs, so its field index
+            # skips the constants.
+            field_index = 0
+            for expr in exprs:
                 if expr[1] and num_expr > 1:
-                    args.append(s.struct[i])
+                    args.append(s.struct[field_index])
+                    field_index += 1
                 elif expr[1]:
                     args.append(s)
                 else:
@@ -7614,7 +7618,7 @@ class Expr(metaclass=_Meta):
             print(fmt.format(s))
             return s
 
-        return self.map_batches(inspect, return_dtype=F.dtype_of(self))
+        return self.map_batches(inspect, return_dtype=F.self_dtype())
 
     def interpolate(self, method: InterpolationMethod = "linear") -> Expr:
         """

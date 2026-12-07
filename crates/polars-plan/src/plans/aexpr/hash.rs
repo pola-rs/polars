@@ -27,6 +27,7 @@ impl Hash for AExpr {
                 fmt_str,
                 function,
                 input: _,
+                output_field: _,
             } => {
                 fmt_str.hash(state);
                 options.hash(state);

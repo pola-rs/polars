@@ -217,6 +217,13 @@ impl IRFunctionExpr {
             Product => mapper.map_dtype(|dtype| {
                 use DataType as T;
                 match dtype {
+                    T::Unknown(UnknownKind::Int(v)) => match materialize_dyn_int(*v).dtype() {
+                        T::UInt64 => T::UInt64,
+                        #[cfg(feature = "dtype-i128")]
+                        T::Int128 => T::Int128,
+                        _ => T::Int64,
+                    },
+                    T::Unknown(UnknownKind::Float) => T::Float64,
                     #[cfg(feature = "dtype-f16")]
                     T::Float16 => T::Float16,
                     T::Float32 => T::Float32,
@@ -453,6 +460,7 @@ impl IRFunctionExpr {
                     _ => mapper.map_to_supertype(),
                 }
             },
+            RaiseError => mapper.with_dtype(DataType::Null),
             #[cfg(feature = "fused")]
             Fused(_) => mapper.map_to_supertype(),
             ConcatExpr { .. } => mapper.map_to_supertype(),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 import re
 from functools import reduce
 
@@ -188,3 +189,77 @@ def test_removed_no_optimizations_parameter() -> None:
     )
     with pytest.raises(ArgumentRemovedError, match=re.escape(msg)):
         lf.map_batches(lambda df: df, no_optimizations=True)  # type: ignore[call-arg]
+
+
+def test_map_batches_reused_expr_resolves_dtype_per_use() -> None:
+    e = pl.col("x").map_batches(
+        lambda s: s, return_dtype=pl.self_dtype(), is_elementwise=True
+    )
+    inferred = pl.col("x").map_elements(lambda v: v)
+
+    for expr in [e, inferred]:
+        assert pl.DataFrame({"x": [1]}).select(expr).dtypes == [pl.Int64]
+        assert pl.DataFrame({"x": ["a"]}).select(expr).dtypes == [pl.String]
+
+    lf = (
+        pl.LazyFrame({"x": [1]}).select(e).select(pl.col("x").cast(pl.String)).select(e)
+    )
+    assert lf.collect_schema() == {"x": pl.String}
+    assert_frame_equal(lf.collect(), pl.DataFrame({"x": ["1"]}))
+
+    e = pl.all().map_batches(lambda s: s, return_dtype=pl.self_dtype())
+    lf = pl.LazyFrame({"a": [1], "b": ["s"], "c": [1.0]})
+    expected = {"a": pl.Int64, "b": pl.String, "c": pl.Float64}
+    assert lf.select(e).collect_schema() == expected
+    assert lf.select(pickle.loads(pickle.dumps(e))).collect().schema == expected
+
+    e = pl.all().map_batches(lambda s: s if s.name == "a" else s.cast(pl.String))
+    lf = pl.LazyFrame({"a": [1], "b": [1]})
+    assert lf.select(e).collect().schema == {"a": pl.Int64, "b": pl.String}
+
+
+def test_map_batches_reused_expr_cse() -> None:
+    calls = []
+
+    def record(s: pl.Series) -> pl.Series:
+        calls.append(s.name)
+        return s
+
+    e = pl.all().map_batches(record, return_dtype=pl.self_dtype(), is_elementwise=True)
+    lf = pl.LazyFrame({"a": [1], "b": ["s"], "c": [1.0]})
+    lf.select(e.name.suffix("1"), e.name.suffix("2")).collect()
+    assert sorted(calls) == ["a", "b", "c"]
+
+
+def test_map_batches_inference_not_repeated_by_inspect() -> None:
+    calls = []
+
+    def record(s: pl.Series) -> pl.Series:
+        calls.append(s.name)
+        return s
+
+    e = pl.col("x").map_batches(record)
+    lf = pl.LazyFrame({"x": [1]})
+    lf.select(e).collect_schema()
+    base = len(calls)
+
+    for _ in range(6):
+        e = e.inspect()
+    calls.clear()
+    assert lf.select(e).collect_schema() == {"x": pl.Int64}
+    assert len(calls) == base
+
+
+def test_map_batches_output_dtype_errors() -> None:
+    lf = pl.LazyFrame()
+    assert lf.select(pl.lit(1).inspect()).collect_schema() == {"literal": pl.Int32}
+
+    e = pl.col("s").str.json_decode(pl.Unknown).inspect()
+    with pytest.raises(
+        InvalidOperationError, match="could not resolve the output dtype"
+    ):
+        pl.LazyFrame({"s": ["2"]}).select(e).collect_schema()
+
+    e = pl.map_batches([], lambda _: pl.Series([1]), return_dtype=pl.Int64)
+    with pytest.raises(ComputeError, match="didn't get any inputs"):
+        lf.select(e).collect_schema()

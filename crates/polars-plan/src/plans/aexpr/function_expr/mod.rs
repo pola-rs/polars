@@ -165,6 +165,8 @@ pub enum IRFunctionExpr {
     SearchSorted {
         side: SearchSortedSide,
         descending: bool,
+        /// Whether the search value is a scalar.
+        returns_scalar: bool,
     },
     #[cfg(feature = "range")]
     Range(IRRangeFunction),
@@ -323,6 +325,7 @@ pub enum IRFunctionExpr {
         scale: usize,
     },
     TruncArith(TruncArithOp),
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -383,7 +386,7 @@ pub enum IRFunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -522,9 +525,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "index_of")]
             IndexOf => {},
             #[cfg(feature = "search_sorted")]
-            SearchSorted { side, descending } => {
+            SearchSorted {
+                side,
+                descending,
+                returns_scalar,
+            } => {
                 side.hash(state);
                 descending.hash(state);
+                returns_scalar.hash(state);
             },
             #[cfg(feature = "random")]
             Random { method, .. } => method.hash(state),
@@ -733,6 +741,7 @@ impl Hash for IRFunctionExpr {
                 scale.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -1043,6 +1052,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]
@@ -1299,9 +1309,16 @@ impl IRFunctionExpr {
                 FunctionOptions::aggregation().with_casting_rules(CastingRules::FirstArgLossless)
             },
             #[cfg(feature = "search_sorted")]
-            F::SearchSorted { .. } => FunctionOptions::groupwise().with_supertyping(
-                (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
-            ),
+            F::SearchSorted { returns_scalar, .. } => {
+                let options = if *returns_scalar {
+                    FunctionOptions::aggregation()
+                } else {
+                    FunctionOptions::groupwise()
+                };
+                options.with_supertyping(
+                    (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
+                )
+            },
             #[cfg(feature = "trigonometry")]
             F::Trigonometry(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "trigonometry")]
@@ -1449,6 +1466,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),
             F::ConcatExpr { .. } => FunctionOptions::groupwise()

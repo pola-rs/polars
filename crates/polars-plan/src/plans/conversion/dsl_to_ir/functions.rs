@@ -1,4 +1,6 @@
 use polars_arrow::legacy::error::PolarsResult;
+#[cfg(feature = "cutqcut")]
+use polars_core::chunked_array::ops::binning;
 use polars_core::utils::{SuperTypeFlags, try_get_supertype, try_get_supertype_with_options};
 use polars_utils::arena::Node;
 use polars_utils::format_pl_smallstr;
@@ -353,6 +355,7 @@ pub(super) fn convert_functions(
                 S::LenBytes => IS::LenBytes,
                 S::LenChars => IS::LenChars,
                 S::FromCodePoint => IS::FromCodePoint,
+                S::ToCodePoint => IS::ToCodePoint,
                 S::Lowercase => IS::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
                 S::JsonDecode(dtype) => IS::JsonDecode(dtype.into_datatype(ctx.schema)?),
@@ -704,7 +707,11 @@ pub(super) fn convert_functions(
         #[cfg(feature = "index_of")]
         F::IndexOf => I::IndexOf,
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => I::SearchSorted { side, descending },
+        F::SearchSorted { side, descending } => I::SearchSorted {
+            side,
+            descending,
+            returns_scalar: e.get(1).is_some_and(|value| value.is_scalar(ctx.arena)),
+        },
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
@@ -1057,6 +1064,7 @@ pub(super) fn convert_functions(
             ));
         },
         F::TruncArith(op) => I::TruncArith(op),
+        F::RaiseError => I::RaiseError,
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => I::RoundSF { digits },
         #[cfg(feature = "round_series")]
@@ -1172,7 +1180,7 @@ pub(super) fn convert_functions(
                                         e[0] = ExprIR::new(node, e[0].output_name_inner().clone());
                                     }
 
-                                    input_breaks.cast(&supertype)?
+                                    binning::cast_breaks(&input_breaks, &supertype, right_closed)?
                                 } else {
                                     // Take care to not convert Enum to String.
                                     input_breaks.strict_cast(&input_dtype)?

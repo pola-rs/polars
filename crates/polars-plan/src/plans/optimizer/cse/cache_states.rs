@@ -233,63 +233,61 @@ pub(crate) fn set_cache_states(
         lp.copy_inputs(scratch);
 
         if let IR::Cache { input, id, .. } = lp {
-            if frame.parent[0].is_some() {
-                // Projection pushdown has already run and blocked on cache nodes
-                // the pushed down columns are projected just above this cache
-                // if there were no pushed down column, we just take the current
-                // nodes schema
-                // we never want to naively take parents, as a join or aggregate for instance
-                // change the schema
+            // Projection pushdown has already run and blocked on cache nodes
+            // the pushed down columns are projected just above this cache
+            // if there were no pushed down column, we just take the current
+            // nodes schema
+            // we never want to naively take parents, as a join or aggregate for instance
+            // change the schema
 
-                let v = cache_schema_and_children.get_mut(id).unwrap();
-                v.children.push(*input);
-                v.parents.push(frame.parent);
-                v.cache_nodes.push(frame.current);
+            let v = cache_schema_and_children.get_mut(id).unwrap();
+            v.children.push(*input);
+            v.parents.push(frame.parent);
+            v.cache_nodes.push(frame.current);
 
-                let mut found_required_columns = false;
+            let mut found_required_columns = false;
 
-                for parent_node in frame.parent.into_iter().flatten() {
-                    let keep_going = get_upper_projections(
-                        parent_node,
-                        lp_arena,
-                        expr_arena,
-                        &mut names_scratch,
-                        &mut found_required_columns,
-                    );
-                    if !names_scratch.is_empty() {
-                        v.names_union.extend(names_scratch.drain(..));
-                    }
-                    // We stop early as we want to find the first projection node above the cache.
-                    if !keep_going {
-                        break;
+            for parent_node in frame.parent.into_iter().flatten() {
+                let keep_going = get_upper_projections(
+                    parent_node,
+                    lp_arena,
+                    expr_arena,
+                    &mut names_scratch,
+                    &mut found_required_columns,
+                );
+                if !names_scratch.is_empty() {
+                    v.names_union.extend(names_scratch.drain(..));
+                }
+                // We stop early as we want to find the first projection node above the cache.
+                if !keep_going {
+                    break;
+                }
+            }
+
+            for parent_node in frame.parent.into_iter().flatten() {
+                let keep_going = get_upper_predicates(
+                    parent_node,
+                    lp_arena,
+                    expr_arena,
+                    &mut predicates_scratch,
+                );
+                if !predicates_scratch.is_empty() {
+                    for pred in predicates_scratch.drain(..) {
+                        let count = v.predicate_union.entry(pred).or_insert(0);
+                        *count += 1;
                     }
                 }
-
-                for parent_node in frame.parent.into_iter().flatten() {
-                    let keep_going = get_upper_predicates(
-                        parent_node,
-                        lp_arena,
-                        expr_arena,
-                        &mut predicates_scratch,
-                    );
-                    if !predicates_scratch.is_empty() {
-                        for pred in predicates_scratch.drain(..) {
-                            let count = v.predicate_union.entry(pred).or_insert(0);
-                            *count += 1;
-                        }
-                    }
-                    // We stop early as we want to find the first predicate node above the cache.
-                    if !keep_going {
-                        break;
-                    }
+                // We stop early as we want to find the first predicate node above the cache.
+                if !keep_going {
+                    break;
                 }
+            }
 
-                // There was no explicit projection and we must take
-                // all columns
-                if !found_required_columns {
-                    let schema = lp.schema(lp_arena);
-                    v.names_union.extend(schema.iter_names_cloned());
-                }
+            // There was no explicit projection and we must take
+            // all columns
+            if !found_required_columns {
+                let schema = lp.schema(lp_arena);
+                v.names_union.extend(schema.iter_names_cloned());
             }
             frame.cache_id = Some(*id);
 

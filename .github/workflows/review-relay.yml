@@ -1,0 +1,38 @@
+name: Review relay
+
+on:
+  issue_comment:
+    types:
+      - created
+
+permissions: {}
+
+jobs:
+  forward:
+    if: >-
+      ${{ github.event.issue.pull_request
+          && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+          && (toJSON(github.event.comment.body) == '"/review"'
+              || startsWith(toJSON(github.event.comment.body), '"/review ')
+              || startsWith(toJSON(github.event.comment.body), '"/review\')) }}
+    runs-on: ubuntu-latest
+    environment: review-relay
+    timeout-minutes: 5
+    steps:
+      - name: Mint the relay token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.REVIEW_RELAY_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_RELAY_PRIVATE_KEY }}
+          owner: polars-inc
+          repositories: polars-ci
+          permission-actions: write
+
+      - name: Dispatch the review bot
+        run: |
+          gh workflow run review-bot.yaml -f pr_id="$PR_NUMBER" -f comment_id="$COMMENT_ID" --repo polars-inc/polars-ci
+        env:
+          COMMENT_ID: ${{ github.event.comment.id }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
