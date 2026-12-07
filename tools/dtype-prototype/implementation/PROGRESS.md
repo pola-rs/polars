@@ -8,7 +8,7 @@ The IR inventory is not added to this denominator. Production inference is uncha
 
 | Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
 | ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D43/D44)                                      | 1,418 passed, 8 skipped, 17 xfailed | 1,419 passed, 8 skipped, 16 xfailed |
+| Strict focused suite (D45/D46)                                      | 1,441 passed, 8 skipped, 17 xfailed | 1,442 passed, 8 skipped, 16 xfailed |
 | Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
@@ -174,6 +174,15 @@ regressions are gone. All 65 remaining unexpected records per lane match D34 whe
 worker, query and engine labels; there were no observer errors or coverage-gate gaps. Full pytest
 was not green: 49/19 failed tests and 32 teardown errors per lane. Generated-input totals are not a
 before/after count of newly supported type signatures.
+
+The D44 full run again had 65 unexpected observations, no observer errors, and 32 teardown errors
+per affinity; pytest had 48/20 failed tests. The largest remaining child gap included successful
+queries with no attributable output field. [D45](milestones/D45.md) binds the strict first-column
+selector in a single frame binary projection. [D46](milestones/D46.md) binds a wildcard to the
+ordered inputs of one row encoder. With seed 9346, the two selected upstream tests generated the
+same 3,680 row-encode collects per affinity before and after the change: 2,800 now have a three-way
+comparison, 880 still do not. In the pinned first-column/`Int8` floor-divide signature, two returned
+and two schema-only records now agree. No output was matched just by its position.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
