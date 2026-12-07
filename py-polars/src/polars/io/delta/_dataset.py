@@ -337,12 +337,12 @@ class DeltaDataset:
                 # describe for the same file paths (files are immutable). A file they
                 # do not know keeps the predicate in Polars; Polars still applies the
                 # whole predicate to what is read.
-                add_actions, all_found = _add_actions_by_path(
+                dataset_actions, all_found = _add_actions_by_path(
                     pl.DataFrame(table.get_add_actions()), fragment_paths
                 )
                 stable = stable and all_found
                 pyarrow_predicate = _safe_pyarrow_predicate(
-                    add_actions if all_found else None, pyarrow_predicate
+                    dataset_actions if all_found else None, pyarrow_predicate
                 )
             if not stable:
                 version_key = f"{version_key}:unstable:{uuid4().hex}"
