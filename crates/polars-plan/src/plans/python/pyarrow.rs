@@ -787,7 +787,7 @@ fn aexpr_to_pyarrow_impl<'py>(
             expr_arena.get(node),
             AExpr::Column(name)
                 if arrow_extension_fields.contains(name)
-                    || matches!(schema.get(name), Some(DataType::Extension(..)))
+                    || schema.get(name).is_some_and(DataType::is_extension)
         )
     };
     let is_comparable = |node| {
