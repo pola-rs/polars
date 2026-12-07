@@ -208,6 +208,7 @@ impl FileReader for CsvFileReader {
                         strategy: fetch_strategy,
                         local_prefetch_limit,
                         progressive_carry,
+                        reverse: false,
                     };
 
                     if let Some(prefetch_prev_all_spawned) = prefetch_prev_all_spawned {

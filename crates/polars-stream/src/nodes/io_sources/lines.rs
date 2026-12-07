@@ -27,6 +27,8 @@ pub struct LineReaderBuilder {
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
     /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
     pub progressive_carry: Arc<std::sync::atomic::AtomicUsize>,
+    /// Batches sent by the scan's sliced reads, see `NDJsonFileReader::slice_ramp_batches`.
+    pub slice_ramp_batches: Arc<std::sync::atomic::AtomicUsize>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
@@ -132,6 +134,7 @@ impl FileReaderBuilder for LineReaderBuilder {
             init_data: None,
             io_metrics: OptIOMetrics(self.io_metrics.get().cloned()),
             task_metrics: self.task_metrics.get().cloned(),
+            slice_ramp_batches: Arc::clone(&self.slice_ramp_batches),
         };
 
         Ok(Box::new(reader) as _)
