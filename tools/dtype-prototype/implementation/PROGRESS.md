@@ -1,18 +1,19 @@
 # Type system implementation tracker
 
-**Current integration gate:** T2. The native contract is under review. The worker's unchanged
-covariance test catches the deliberately wrong rule; the combined build still needs full-suite
-validation. T3 signature work has started in isolation against the native contract and will land
-after T2. The [prototype tracker](../PROGRESS.md) is historical.
+**Current integration gate:** T3 full-suite triage. T2 completed with nine real covariance
+comparisons per all-marker run and no shadow mismatches; see its recap for the ordinary failures. T4
+original-literal capture, T5 typed domain rules and T6 CI/reporting are being developed in separate
+worktrees. They must pass their own integration gates in order; an active row is not a claim of
+coverage. The [prototype tracker](../PROGRESS.md) is historical.
 
 | ID / milestone file                            | State    | Exit evidence to record                                     |
 | ---------------------------------------------- | -------- | ----------------------------------------------------------- |
 | [T1 — Original calls](milestones/T1.md)        | Complete | Four traced cases; full-suite failures reproduced trace-off |
-| [T2 — Rust contract](milestones/T2.md)         | Active   | Native and Python agreement; explicit diagnostic boundaries |
+| [T2 — Rust contract](milestones/T2.md)         | Complete | Native/Python parity; faulty rule detected by ordinary test |
 | [T3 — Signatures](milestones/T3.md)            | Active   | Independent signature fixtures and overlap check            |
 | [T4 — Literals](milestones/T4.md)              | Active   | Isolated call-mapping work; integrates after T3             |
-| [T5 — Semantic coverage](milestones/T5.md)     | Pending  | Reviewed operation/domain ledger                            |
-| [T6 — Shadow validation](milestones/T6.md)     | Pending  | Coverage, mismatch and overhead report                      |
+| [T5 — Semantic coverage](milestones/T5.md)     | Active   | Reviewed operation/domain ledger                            |
+| [T6 — Shadow validation](milestones/T6.md)     | Active   | Coverage, mismatch and overhead report                      |
 | [T7 — Authority pilot](milestones/T7.md)       | Gated    | Explicit go/no-go and, only if approved, pilot results      |
 | [T8 — Shape/context](milestones/T8.md)         | Deferred | Separate proposal and scope-aware shape evidence            |
 | [T9 — Properties/effects](milestones/T9.md)    | Deferred | A conditional property with a tested consumer               |
