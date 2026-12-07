@@ -22,7 +22,9 @@ use crate::dsl::Expr;
 #[cfg(feature = "python")]
 use crate::dsl::dsl_resolver::DslResolverVariant;
 use crate::dsl::dsl_resolver::{DslResolver, DslResolverTrait, ResolveDslArgs, ResolvedDsl};
-use crate::plans::pyarrow::{aexpr_to_pyarrow_with_timestamp_ms_fields, predicate_to_pa};
+use crate::plans::pyarrow::{
+    PaTarget, aexpr_to_pyarrow_with_timestamp_ms_fields, predicate_to_pa,
+};
 use crate::plans::{AExpr, ExprIR};
 
 pub static PY_DSL_RESOLVER_VTABLE: OnceLock<PyDslResolverVTable> = OnceLock::new();
@@ -92,7 +94,8 @@ pub fn expr_to_py_filter_expr(
     )?;
     kwargs.set_item(
         intern!(py, "pyarrow_str"),
-        predicate_to_pa(ae_node, expr_arena, resolver_schema),
+        // No in-tree consumer: user resolvers evaluate it as a PyArrow expression.
+        predicate_to_pa(ae_node, expr_arena, resolver_schema, PaTarget::PyArrow),
     )?;
 
     return py_filter_dataclass(py).call(py, (), Some(&kwargs));

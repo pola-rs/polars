@@ -10,7 +10,7 @@ use polars_core::chunked_array::cast::CastOptions;
 #[cfg(feature = "cutqcut")]
 use polars_plan::dsl::{BinMethod, BinOptions, DslIntervalSpec, FractionSpec};
 use polars_plan::plans::predicates::aexpr_to_skip_batch_predicate;
-use polars_plan::plans::python::pyarrow::predicate_to_pa_with_list_limit;
+use polars_plan::plans::python::pyarrow::{PaTarget, predicate_to_pa_with_list_limit};
 #[cfg(feature = "is_in")]
 use polars_plan::plans::{AExpr, ArenaExprIter, IRBooleanFunction, IRFunctionExpr};
 use polars_plan::plans::{
@@ -1187,13 +1187,15 @@ impl PyExpr {
     /// The predicate is type-coerced as in a Polars filter, so that operands
     /// Polars casts (e.g. a `Float32` column compared to a `Float64` literal)
     /// show up as casts, which are not converted. `list_limit` caps the length of
-    /// `is_in` lists (`None`: any length).
-    #[pyo3(signature = (schema, list_limit))]
+    /// `is_in` lists (`None`: any length). `iceberg` writes float comparisons for Iceberg's
+    /// converter rather than for evaluation as a PyArrow expression.
+    #[pyo3(signature = (schema, list_limit, iceberg=false))]
     fn to_pyarrow_predicate(
         &self,
         py: Python<'_>,
         schema: Wrap<Schema>,
         list_limit: Option<usize>,
+        iceberg: bool,
     ) -> PyResult<Option<String>> {
         py.enter_polars(|| {
             let plan = DataFrame::empty_with_schema(&schema.0)
@@ -1233,6 +1235,11 @@ impl PyExpr {
             }) {
                 return Ok(None);
             }
+            let target = if iceberg {
+                PaTarget::Iceberg
+            } else {
+                PaTarget::PyArrow
+            };
             // Filters lower in the plan are applied first.
             let converted = predicates
                 .iter()
@@ -1243,6 +1250,7 @@ impl PyExpr {
                         &plan.expr_arena,
                         &schema.0,
                         list_limit,
+                        target,
                     )
                 })
                 .collect::<Option<Vec<_>>>();

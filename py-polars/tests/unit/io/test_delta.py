@@ -2030,3 +2030,28 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("values", [[float("nan"), 1.0], [float("nan"), 1.0, 2.0]])
+def test_scan_delta_pyarrow_nan_statistics(tmp_path: Path, values: list[float]) -> None:
+    # The file statistics ignore NaN, and PyArrow takes them as exact: whatever consumes
+    # a float test but `&` and `|` stays in Polars, as do `!=`, NaN and `is_nan`.
+    df = pl.DataFrame({"f": values, "i": [1] * len(values)})
+    df.write_delta(tmp_path)
+    lf = pl.scan_delta(tmp_path, use_pyarrow=True)
+    f, i, nan = pl.col("f"), pl.col("i"), float("nan")
+    predicates = [
+        ~(f == 1.0),
+        f != 1.0,
+        ~((f == 1.0) | (i > 5)),
+        ~f.is_in([1.0]),
+        f == nan,
+        f >= nan,
+        f.is_nan(),
+        ~f.is_nan(),
+        (f > 0.5) & (i > 0),
+        (f == 1.0) | (i > 5),
+    ]
+    for predicate in predicates:
+        assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
