@@ -679,6 +679,8 @@ fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
     needle: &Bound<'py, PyAny>,
     haystack: &Series,
+    needle_is_float: bool,
+    nulls_equal: bool,
 ) -> Option<Bound<'py, PyAny>> {
     #[cfg(feature = "dtype-datetime")]
     if let DataType::Datetime(unit, zone) = haystack.dtype() {
@@ -689,17 +691,43 @@ fn series_to_pyarrow_isin<'py>(
         return needle.call_method1("isin", (values,)).ok();
     }
 
+    // Polars' membership matches every NaN, PyArrow's `isin` only one of the same
+    // bit pattern: test for NaN apart from the other values.
+    let mut has_nan = false;
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
     for av in haystack.iter() {
-        // Polars' membership matches every NaN, PyArrow's only one of the same
-        // bit pattern, so a list with a NaN is declined.
         if av.is_nan() {
-            return None;
+            has_nan = true;
+            continue;
         }
         items.push(anyvalue_to_py(py, av)?);
     }
+    if !has_nan {
+        return needle
+            .call_method1("isin", (PyList::new(py, &items).ok()?,))
+            .ok();
+    }
+    // `is_nan` is only defined on floats.
+    if !needle_is_float {
+        return None;
+    }
+    let mut is_nan = needle.call_method0("is_nan").ok()?;
+    if nulls_equal {
+        // `is_nan` of a null is null, but a null needle is simply not a NaN: `false`.
+        is_nan = needle
+            .call_method0("is_valid")
+            .ok()?
+            .call_method1("__and__", (is_nan,))
+            .ok()?;
+    }
+    if items.is_empty() {
+        return Some(is_nan);
+    }
+    // Kleene `or`: a null needle stays null unless `isin` matched it as a value.
     needle
         .call_method1("isin", (PyList::new(py, &items).ok()?,))
+        .ok()?
+        .call_method1("__or__", (is_nan,))
         .ok()
 }
 
@@ -855,7 +883,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                     {
                         return None;
                     }
-                    series_to_pyarrow_isin(py, &col, &s)?
+                    series_to_pyarrow_isin(py, &col, &s, needle.is_float(), *nulls_equal)?
                 },
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
