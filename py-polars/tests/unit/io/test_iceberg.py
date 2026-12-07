@@ -803,6 +803,12 @@ def test_convert_nan_predicate(
     assert try_convert_pyarrow_predicate(predicate) == expected_factory()
 
 
+def test_iceberg_scan_resolver_declares_pyarrow_predicate_target() -> None:
+    # The engine writes the string predicate for Iceberg's converter only for a dataset
+    # that declares it: any other gets the one evaluated as a PyArrow expression.
+    assert IcebergScanResolver._pyarrow_predicate_target == "iceberg"
+
+
 @dataclass(kw_only=True)
 class _TableDataAllTypes:
     iceberg_schema: IcebergSchema
