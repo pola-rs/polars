@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import ClosedInterval
+    from polars._typing import ClosedInterval, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -644,15 +644,25 @@ def test_scan_pyarrow_dataset_filter_with_timezone_26029() -> None:
     assert_frame_equal(lf.collect(), pl.DataFrame(table))
 
 
-def _pyarrow_scan_matches_eager(df: pl.DataFrame, predicate: pl.Expr) -> None:
+def _assert_pushed_pyarrow_predicate(
+    df: pl.DataFrame, predicate: pl.Expr, capfd: pytest.CaptureFixture[str]
+) -> None:
     dataset = pl.scan_pyarrow_dataset(
         ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
     )
-    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
-    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+    for expr in (predicate, ~predicate):
+        capfd.readouterr()
+        result = dataset.filter(expr).collect()
+        log = capfd.readouterr().err
+        assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
+        assert "residual predicate: None" in log
+        assert_frame_equal(result, df.filter(expr))
 
 
-def test_pyarrow_dataset_zoned_literal_is_the_same_instant() -> None:
+def test_pyarrow_dataset_zoned_literal_is_the_same_instant(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     ny = "America/New_York"
     df = pl.DataFrame(
         {
@@ -673,9 +683,31 @@ def test_pyarrow_dataset_zoned_literal_is_the_same_instant() -> None:
         datetime(2024, 3, 10, 3, tzinfo=ZoneInfo(ny)),
     ]
     for literal in literals:
-        _pyarrow_scan_matches_eager(df, pl.col("ts") == literal)
-        _pyarrow_scan_matches_eager(df, pl.col("ts") < literal)
-    _pyarrow_scan_matches_eager(df, pl.col("ts").is_in(literals))
+        _assert_pushed_pyarrow_predicate(df, pl.col("ts") == literal, capfd)
+        _assert_pushed_pyarrow_predicate(df, pl.col("ts") < literal, capfd)
+    _assert_pushed_pyarrow_predicate(df, pl.col("ts").is_in(literals), capfd)
+
+
+@pytest.mark.parametrize(
+    ("unit", "value"), [("us", 253_402_387_200_000_000), ("ns", 1)]
+)
+def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
+    unit: TimeUnit,
+    value: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # The first instant is outside Python datetime's year range, the second
+    # is between two whole microseconds.
+    dtype = pl.Datetime(unit, "America/New_York")
+    df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
+    column = pl.col("ts")
+    _assert_pushed_pyarrow_predicate(df, column == pl.lit(value, dtype), capfd)
+    haystack = pl.Series([value, None], dtype=dtype)
+    _assert_pushed_pyarrow_predicate(
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+    )
 
 
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
