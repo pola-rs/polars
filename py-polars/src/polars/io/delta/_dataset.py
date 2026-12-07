@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from functools import partial
@@ -89,6 +90,110 @@ def _source_sizes(
     return out
 
 
+# The resolver emits single-quoted field names with no escapes.
+_PYARROW_FIELD = re.compile(r"pa\.compute\.field\('([^']*)'")
+
+
+def _has_null_bound(bounds: pl.Series) -> bool:
+    """Whether a bound, or any field of a struct bound, is null."""
+    if bounds.has_nulls():
+        return True
+    if isinstance(bounds.dtype, pl.Struct):
+        return any(
+            _has_null_bound(bounds.struct.field(f)) for f in bounds.struct.fields
+        )
+    return False
+
+
+def _columns_with_incomplete_pyarrow_stats(
+    table: DeltaTable, columns: set[str]
+) -> set[str]:
+    """Find columns whose file statistics could cause PyArrow to drop matches."""
+    # deltalake can turn missing bounds into comparisons against null.
+    add_actions = pl.DataFrame(table.get_add_actions())
+    statistics = []
+    for key in ("null_count", "min", "max"):
+        column = add_actions.get_column(key, default=None)
+        if column is None:
+            statistics.append({})
+            continue
+        fields = column.struct
+        statistics.append(
+            {name: fields.field(name) for name in columns.intersection(fields.fields)}
+        )
+    null_counts, minima, maxima = statistics
+    num_records = add_actions.get_column("num_records", default=None)
+    incomplete = set()
+    for name in null_counts.keys() | minima.keys() | maxima.keys():
+        null_count = null_counts.get(name)
+        if null_count is None or null_count.has_nulls():
+            incomplete.add(name)
+            continue
+        if not null_count.dtype.is_integer():
+            # A struct column whose fields are all null in a file has a null struct
+            # bound, which PyArrow compares against, dropping that file's null
+            # structs from `is_null`. Leave such columns to Polars.
+            for values in (minima.get(name), maxima.get(name)):
+                if values is None or _has_null_bound(values):
+                    incomplete.add(name)
+                    break
+            continue
+
+        for values in (minima.get(name), maxima.get(name)):
+            if values is not None and not values.has_nulls():
+                continue
+            if num_records is None:
+                incomplete.add(name)
+                break
+            # There is no non-null value to bound in an all-null file.
+            has_values = (null_count != num_records).fill_null(True)
+            missing = has_values if values is None else has_values & values.is_null()
+            if missing.any():
+                incomplete.add(name)
+                break
+
+    return incomplete
+
+
+def _safe_pyarrow_predicate(table: DeltaTable, predicate: str) -> str | None:
+    """Keep the conjuncts that PyArrow can use without dropping matching rows."""
+    columns = set(_PYARROW_FIELD.findall(predicate))
+    if not columns:
+        return predicate
+    incomplete = _columns_with_incomplete_pyarrow_stats(table, columns)
+    if not incomplete:
+        return predicate
+
+    # The resolver emits one line. Bound parsing work for large predicates and
+    # let Polars handle the whole filter if there are no safe conjuncts.
+    if "&" not in predicate or len(predicate) > 16_384 or "\n" in predicate:
+        return None
+
+    import ast
+
+    try:
+        root = ast.parse(predicate, mode="eval").body
+    except (SyntaxError, RecursionError):
+        return None
+
+    source = predicate.encode()
+    pending = [root]
+    safe = []
+    while pending:
+        term = pending.pop()
+        if isinstance(term, ast.BinOp) and isinstance(term.op, ast.BitAnd):
+            pending.extend((term.right, term.left))
+            continue
+
+        assert term.end_col_offset is not None
+        # The AST stores UTF-8 byte offsets.
+        text = source[term.col_offset : term.end_col_offset].decode()
+        if incomplete.isdisjoint(_PYARROW_FIELD.findall(text)):
+            safe.append(f"({text})")
+
+    return " & ".join(safe) if safe else None
+
+
 @dataclass(kw_only=True)
 class DeltaDataset:
     """Dataset interface for Delta."""
@@ -159,6 +264,14 @@ class DeltaDataset:
             from polars.lazyframe.frame import LazyFrame
 
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+
+            # deltalake 1.2.0 and 1.2.1 panic on get_add_actions() for an empty table.
+            if (
+                pyarrow_predicate is not None
+                and next(dataset.get_fragments(), None) is not None
+            ):
+                # Polars still applies the whole predicate to what is read.
+                pyarrow_predicate = _safe_pyarrow_predicate(table, pyarrow_predicate)
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
