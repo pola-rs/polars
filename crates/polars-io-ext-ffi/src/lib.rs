@@ -33,6 +33,8 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod common;
+#[cfg(feature = "delta")]
+pub mod delta_v1;
 #[cfg(feature = "file_reader")]
 pub mod file_reader_v1;
 #[cfg(feature = "iceberg")]

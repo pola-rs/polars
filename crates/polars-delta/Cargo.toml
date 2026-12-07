@@ -16,7 +16,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 crc32fast = "1"
-polars-io-ext-ffi = { workspace = true, optional = true }
+polars-io-ext-ffi = { workspace = true, optional = true, features = ["delta"] }
 
 [features]
 default = []
