@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{Node, child, describe};
 #[cfg(any(feature = "dtype-struct", feature = "moment"))]
 use crate::dsl::FunctionExpr;
-use crate::dsl::{AggExpr, EvalVariant, Expr};
+use crate::dsl::{EvalVariant, Expr};
 #[cfg(feature = "dtype-struct")]
 use crate::dsl::{StructEvalVariant, StructFunction};
 use crate::plans::LiteralValue;
@@ -119,8 +119,8 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         } => Ok(shape(predicate)?
             .broadcast(shape(truthy)?)
             .broadcast(shape(falsy)?)),
-        Expr::Agg(AggExpr::First(expr) | AggExpr::Last(expr)) => {
-            shape(expr)?;
+        Expr::Agg(aggregate) => {
+            shape(super::aggregate::describe(aggregate).2)?;
             Ok(Shape::Scalar)
         },
         #[cfg(feature = "moment")]

@@ -1,4 +1,4 @@
-use polars_core::prelude::{DataType, PlIndexSet};
+use polars_core::prelude::{DataType, FillNullStrategy, PlIndexSet};
 
 use crate::dsl::{BooleanFunction, DslPlan, Expr, FunctionExpr};
 
@@ -19,30 +19,36 @@ pub(super) fn is_implicit_list(plan: &DslPlan, root: &Expr) -> bool {
     }
 
     let (expr, alias) = unalias(root);
-    // These functions cannot change a direct column's per-group cardinality.
-    let Expr::Function {
-        function:
-            FunctionExpr::Boolean(BooleanFunction::IsNull | BooleanFunction::IsNotNull)
-            | FunctionExpr::Negate
-            | FunctionExpr::Reverse,
-        input,
-    } = expr
-    else {
-        return false;
-    };
-    let [input] = input.as_slice() else {
-        return false;
-    };
-    let Some(input_name) = column_name(input) else {
+    let Some(input_name) = row_transform_input(expr).and_then(column_name) else {
         return false;
     };
     let output_name = alias.unwrap_or(input_name);
-
     // A name-based schema lookup must not resolve this aggregation to a grouping key.
     let mut key_names = PlIndexSet::default();
     keys.iter().all(|key| {
         column_name(key).is_some_and(|name| name != output_name && key_names.insert(name))
     })
+}
+
+/// Return the operand when the transform preserves its row count.
+pub(super) fn row_transform_input(expr: &Expr) -> Option<&Expr> {
+    let Expr::Function {
+        function:
+            FunctionExpr::Boolean(BooleanFunction::IsNull | BooleanFunction::IsNotNull)
+            | FunctionExpr::Negate
+            | FunctionExpr::FillNullWithStrategy(
+                FillNullStrategy::Forward(_) | FillNullStrategy::Backward(_),
+            )
+            | FunctionExpr::Reverse,
+        input,
+    } = expr
+    else {
+        return None;
+    };
+    match input.as_slice() {
+        [arg] => Some(arg),
+        _ => None,
+    }
 }
 
 pub(super) fn pack(intrinsic: DataType) -> DataType {

@@ -165,8 +165,9 @@ def test_cast_target_and_literal_gaps_do_not_borrow_planner_answers(shadow_repor
 
 
 @pytest.mark.parametrize("names", [("b", "a"), ("a", "missing")])
+@pytest.mark.shadow_finding_probe
 def test_strict_nested_cast_field_mismatches(shadow_report, request, names):
-    if not request.config.getoption("--dtype-shadow-report-only"):
+    if not request.config.getoption("--dtype-shadow-report-only", default=False):
         pytest.skip("report-only fixture for #28587")
     frame = pl.LazyFrame(
         {"rows": [[{"a": 1, "b": 2}]]},

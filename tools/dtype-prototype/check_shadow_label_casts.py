@@ -151,8 +151,9 @@ def test_empty_enum_domain_is_valid_for_typed_string_cast(shadow_report, values)
 @pytest.mark.parametrize(
     "values", [[True], [None], []], ids=["value", "all-null", "empty"]
 )
+@pytest.mark.shadow_finding_probe
 def test_boolean_is_not_a_label_source(shadow_report, request, values):
-    if not request.config.getoption("--dtype-shadow-report-only"):
+    if not request.config.getoption("--dtype-shadow-report-only", default=False):
         pytest.skip("report-only fixture for dtype rejection after planning")
     target = pl.Enum(["true", "false"])
     q = pl.LazyFrame({"s": values}, schema={"s": pl.Boolean}).select(

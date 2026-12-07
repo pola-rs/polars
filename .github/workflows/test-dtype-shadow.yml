@@ -93,9 +93,20 @@ jobs:
           POLARS_ENGINE_AFFINITY: in-memory
         run: *focused-tests
       - name: Install unit-suite IO plugins
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           make build-polars-iceberg build-polars-database
           python -c 'import polars_iceberg, polars_database'
+      - name: Record empty-input and late-rejection findings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
+        run: |
+          for affinity in streaming in-memory; do
+            POLARS_ENGINE_AFFINITY="$affinity" pytest -q -p dtype_shadow \
+              -m shadow_finding_probe --dtype-shadow-report-only \
+              --dtype-shadow-report "$REPORT_DIR/findings-$affinity.json" tools/dtype-prototype
+          done
       - name: Check unchanged covariance test with observation off and on
         id: probe
         working-directory: py-polars

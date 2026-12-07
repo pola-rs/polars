@@ -140,7 +140,7 @@ def test_window_known_payload_dtype_does_not_prove_shape(shadow_report):
     assert record["oracle"] is None and record["plan_matches"] is None
 
 
-def test_window_scalar_join_is_deferred_for_both_input_heights(shadow_report):
+def test_window_scalar_join_dtype_does_not_depend_on_input_height(shadow_report):
     df = pl.DataFrame({"g": ["a", "a", "b"], "x": [10, 20, 30]})
     root = pl.col("x").sum().over("g", mapping_strategy="join").alias("out")
     for frame in (df, df.clear()):
@@ -150,8 +150,7 @@ def test_window_scalar_join_is_deferred_for_both_input_heights(shadow_report):
     for record in report["schema_records"]:
         assert record["parameters"]["payload_shape"] == "scalar"
         assert record["parameters"]["mapping"] == "join"
-        assert record["diagnostic_kind"] == "Unsupported"
-        assert record["oracle"] is None and record["plan_matches"] is None
+        assert record["oracle"] == "Int64" and record["plan_matches"] is True
 
     if os.environ.get("POLARS_ENGINE_AFFINITY") == "in-memory":
         # Show the legacy discrepancy after ending observation, not as type evidence.

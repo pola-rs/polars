@@ -36,7 +36,12 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
             mapping,
             may_reorder,
         } => {
-            let shape = payload_shape(function);
+            let shape = payload_shape(function).or_else(|| {
+                unalias(function)
+                    .and_then(super::group_output::row_transform_input)
+                    .filter(|input| is_column(input))
+                    .map(|_| PayloadShape::Rows)
+            });
             let mut args =
                 Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
             args.push(argument(function));
@@ -74,13 +79,9 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
                         }
                         let (dt, shape) = payload(inputs, shape)?;
                         match (mapping, shape) {
-                            // The legacy empty-input execution branch can add a list even
-                            // when the payload is scalar, unlike the planned window dtype.
-                            (WindowMapping::Join, PayloadShape::Scalar) => {
-                                Err(unsupported("window Join with a scalar payload"))
-                            },
                             (WindowMapping::Join, PayloadShape::Rows) => Ok(pack(dt)),
-                            (WindowMapping::GroupsToRows | WindowMapping::Explode, _) => {
+                            (WindowMapping::Join, PayloadShape::Scalar)
+                            | (WindowMapping::GroupsToRows | WindowMapping::Explode, _) => {
                                 Ok(dt.clone())
                             },
                         }

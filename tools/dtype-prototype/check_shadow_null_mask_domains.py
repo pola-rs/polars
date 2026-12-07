@@ -46,90 +46,95 @@ def _index_metadata():
     return {pl.UInt32: "UInt32", pl.UInt64: "UInt64"}[pl.get_index_type()]
 
 
-@pytest.mark.parametrize(
-    ("dtype", "values", "metadata"),
-    [
-        pytest.param(pl.Null, [None, None], "Null", id="null-constructor"),
-        pytest.param(pl.Boolean, [False, None, True], "Boolean", id="boolean"),
-        pytest.param(pl.Int8, [-128, None, 0], "Int8", id="narrow-signed"),
-        pytest.param(pl.UInt128, [2**127, None, 0], "UInt128", id="wide-unsigned"),
-        pytest.param(pl.Float16, [float("nan"), None, 0.0], "Float16", id="half"),
-        pytest.param(pl.Float64, [float("inf"), None, -1.0], "Float64", id="double"),
-        pytest.param(
-            pl.Decimal(4, 2), [Decimal("0.00"), None], {"Decimal": [4, 2]}, id="decimal"
-        ),
-        pytest.param(pl.String, ["", None, "x"], "String", id="utf8"),
-        pytest.param(pl.Binary, [b"", None, b"\x00"], "Binary", id="binary"),
-        pytest.param(pl.Date, [date(1970, 1, 1), None], "Date", id="date"),
-        pytest.param(pl.Time, [time(0), None], "Time", id="time"),
-        pytest.param(
-            pl.Duration("ns"),
-            [timedelta(days=-1), None],
-            {"Duration": "ns"},
-            id="duration",
-        ),
-        pytest.param(
-            pl.Datetime("ms"),
-            [datetime(1970, 1, 1), None],
-            {"Datetime": ["ms", None]},
-            id="datetime-naive",
-        ),
-        pytest.param(
-            pl.Datetime("us", "UTC"),
-            [datetime(1970, 1, 1, tzinfo=UTC), None],
-            {"Datetime": ["us", "UTC"]},
-            id="datetime-zoned",
-        ),
-        pytest.param(
-            pl.List(pl.List(pl.Int16)),
-            [[[None]], [None], [], None],
-            {"List": "List(Int16)"},
-            id="list-of-lists",
-        ),
-        pytest.param(
-            pl.Array(pl.Int16, 2),
-            [[None, None], None, [1, 2]],
-            {"Array": ["Int16", 2]},
-            id="fixed-array",
-        ),
-        pytest.param(
-            pl.Struct({"name": pl.String, "n": pl.Int16}),
-            [{"name": None, "n": None}, None, {"name": "x", "n": None}],
-            {"Struct": [["name", "String"], ["n", "Int16"]]},
-            id="struct-with-null-children",
-        ),
-        pytest.param(
-            pl.Enum(["high", "low"]),
-            ["low", None, "high"],
-            {"Enum": ["high", "low"]},
-            id="frozen-enum",
-        ),
-        pytest.param(
-            pl.Categorical(pl.Categories("C37-labels", "dtype-shadow", pl.UInt16)),
-            ["", None, "x"],
-            {"Categorical": ["C37-labels", "dtype-shadow", "u16"]},
-            id="live-category-domain",
-        ),
-        pytest.param(
-            pl.Map(pl.String, pl.Int16),
-            [{"a": None}, None, {}],
-            {"Map": ["String", "Int16"]},
-            id="map-with-null-value",
-        ),
-    ],
-)
+CONCRETE_COLUMN_CASES = [
+    pytest.param(pl.Null, [None, None], "Null", id="null-constructor"),
+    pytest.param(pl.Boolean, [False, None, True], "Boolean", id="boolean"),
+    pytest.param(pl.Int8, [-128, None, 0], "Int8", id="narrow-signed"),
+    pytest.param(pl.UInt128, [2**127, None, 0], "UInt128", id="wide-unsigned"),
+    pytest.param(pl.Float16, [float("nan"), None, 0.0], "Float16", id="half"),
+    pytest.param(pl.Float32, [0.0, float("nan"), None], "Float32", id="single"),
+    pytest.param(pl.Float64, [float("inf"), None, -1.0], "Float64", id="double"),
+    pytest.param(
+        pl.Decimal(4, 2), [Decimal("0.00"), None], {"Decimal": [4, 2]}, id="decimal"
+    ),
+    pytest.param(pl.String, ["", None, "x"], "String", id="utf8"),
+    pytest.param(pl.Binary, [b"", None, b"\x00"], "Binary", id="binary"),
+    pytest.param(pl.Date, [date(1970, 1, 1), None], "Date", id="date"),
+    pytest.param(pl.Time, [time(0), None], "Time", id="time"),
+    pytest.param(
+        pl.Duration("ns"),
+        [timedelta(days=-1), None],
+        {"Duration": "ns"},
+        id="duration",
+    ),
+    pytest.param(
+        pl.Datetime("ms"),
+        [datetime(1970, 1, 1), None],
+        {"Datetime": ["ms", None]},
+        id="datetime-naive",
+    ),
+    pytest.param(
+        pl.Datetime("us", "UTC"),
+        [datetime(1970, 1, 1, tzinfo=UTC), None],
+        {"Datetime": ["us", "UTC"]},
+        id="datetime-zoned",
+    ),
+    pytest.param(
+        pl.List(pl.List(pl.Int16)),
+        [[[None]], [None], [], None],
+        {"List": "List(Int16)"},
+        id="list-of-lists",
+    ),
+    pytest.param(
+        pl.Array(pl.Int16, 2),
+        [[None, None], None, [1, 2]],
+        {"Array": ["Int16", 2]},
+        id="fixed-array",
+    ),
+    pytest.param(
+        pl.Struct({"name": pl.String, "n": pl.Int16}),
+        [{"name": None, "n": None}, None, {"name": "x", "n": None}],
+        {"Struct": [["name", "String"], ["n", "Int16"]]},
+        id="struct-with-null-children",
+    ),
+    pytest.param(
+        pl.Enum(["high", "low"]),
+        ["low", None, "high"],
+        {"Enum": ["high", "low"]},
+        id="frozen-enum",
+    ),
+    pytest.param(
+        pl.Categorical(pl.Categories("C37-labels", "dtype-shadow", pl.UInt16)),
+        ["", None, "x"],
+        {"Categorical": ["C37-labels", "dtype-shadow", "u16"]},
+        id="live-category-domain",
+    ),
+    pytest.param(
+        pl.Map(pl.String, pl.Int16),
+        [{"a": None}, None, {}],
+        {"Map": ["String", "Int16"]},
+        id="map-with-null-value",
+    ),
+]
+
+
+@pytest.mark.parametrize(("dtype", "values", "metadata"), CONCRETE_COLUMN_CASES)
 def test_concrete_column_validity(shadow_report, dtype, values, metadata):
     lf = pl.LazyFrame({"x": values}, schema={"x": dtype})
     _assert_masks(_mask_query(lf, pl.col("x")).collect(), [v is None for v in values])
     _assert_mask_records(shadow_report(), {"column": "x", "dtype": metadata})
 
 
-def test_binary_offset_via_explicit_storage_producer(shadow_report):
-    encoded = (
+def binary_offset_frame():
+    return (
         pl.LazyFrame({"s": ["", None]})
         .select(x=_row_encode(["s"], output="binary_offset", propagate_nulls=True))
         .collect()
     )
+
+
+def test_binary_offset_via_explicit_storage_producer(shadow_report):
+    encoded = binary_offset_frame()
     _assert_masks(_mask_query(encoded.lazy(), pl.col("x")).collect(), [False, True])
     _assert_mask_records(shadow_report(), {"column": "x", "dtype": "BinaryOffset"})
 
@@ -242,7 +247,6 @@ def test_window_counts_and_rowwise_masks_are_separate_placement_cases(shadow_rep
     assert r["oracle"] == r["planned"] == r["actual"] == _index_metadata()
     for output, metadata in (("missing", "Boolean"), ("joined", {"List": "Boolean"})):
         r = records[output]
-        assert r["diagnostic_kind"] == "Unsupported"
-        assert r["oracle"] is None
-        assert r["planned"] == r["actual"] == metadata
+        assert r["diagnostic_kind"] is None
+        assert r["oracle"] == r["planned"] == r["actual"] == metadata
         assert r["inputs"][0]["oracle"] == "Boolean"

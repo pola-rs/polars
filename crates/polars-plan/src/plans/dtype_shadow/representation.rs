@@ -518,9 +518,13 @@ fn replace(
     {
         return Err(unsupported("default cast to result dtype is not modeled").operand(3));
     }
-    if strict && default.is_none() && *output != input_dt && !matches!(old, Operand::IntLiteral(_))
+    if strict
+        && target.is_none()
+        && default.is_none()
+        && *output != input_dt
+        && !matches!(old, Operand::IntLiteral(_))
     {
-        // An empty old mapping on an all-null input can return the unchanged input dtype.
+        // Without an explicit target, an empty mapping can retain the input dtype.
         return Err(unsupported(
             "strict replacement needs a known nonempty mapping to change dtype",
         ));
