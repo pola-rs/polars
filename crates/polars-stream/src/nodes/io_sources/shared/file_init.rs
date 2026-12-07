@@ -110,10 +110,12 @@ impl InitializedState {
     }
 }
 
-/// Chunks in flight per local file by default, `POLARS_LOCAL_CHUNK_PREFETCH_LIMIT` sets it: 512 MiB
-/// at the default chunk size. Deeper read-ahead was not faster on NVMe, EBS or EFS, and holds more
-/// memory.
-const LOCAL_PREFETCH_LIMIT: usize = 16;
+/// Chunks in flight per local file by default, `POLARS_LOCAL_CHUNK_PREFETCH_LIMIT` sets it: 1 GiB
+/// at the default chunk size. 16 was up to 1.5x slower on one fast NVMe drive. More was not
+/// faster at the default chunk size and read concurrency, and holds more memory.
+// @TODO: Hold less. A chunk read as concurrent 2-16 MiB reads kept the speed with a 64-256 MiB
+// window on one NVMe drive, but was more than 2x slower on md RAID0 at 128 threads.
+const LOCAL_PREFETCH_LIMIT: usize = 32;
 
 /// The scan's prefetch limit, `env_var` or 2 per pipeline, and the one per local file, at most the
 /// scan's: `POLARS_LOCAL_CHUNK_PREFETCH_LIMIT` or [`LOCAL_PREFETCH_LIMIT`].
