@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
@@ -12,7 +12,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from polars._typing import ClosedInterval, TimeUnit
@@ -505,6 +505,114 @@ def test_pyarrow_dataset_is_in_predicate_pushdown_null_and_zero_30531() -> None:
         lf.filter(pl.col("f").is_in([0.0])).collect(),
         pl.DataFrame({"f": [-0.0, 0.0]}, schema=df.schema),
     )
+
+
+# Filters and row counts seen by `_RecordingDataset` (a module global: the scan
+# pickles its dataset, so a copy of it would not record into this one).
+_ARROW_CALLS: list[tuple[str, int]] = []
+
+
+class _RecordingDataset:
+    """Dataset that records the Arrow filter and the number of rows it yields."""
+
+    def __init__(self, dataset: ds.Dataset) -> None:
+        self.dataset = dataset
+        self.schema = dataset.schema
+
+    def to_batches(self, **kwargs: Any) -> Iterator[pa.RecordBatch]:
+        rows = 0
+        filter_ = str(kwargs.get("filter"))
+        for batch in self.dataset.to_batches(**kwargs):
+            rows += batch.num_rows
+            yield batch
+        _ARROW_CALLS.append((filter_, rows))
+
+
+def _scan_recording(df: pl.DataFrame) -> pl.LazyFrame:
+    dataset = ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    return pl.scan_pyarrow_dataset(_RecordingDataset(dataset))  # type: ignore[arg-type]
+
+
+def test_pyarrow_dataset_is_in_nan_list() -> None:
+    import struct
+
+    # PyArrow's `isin` matches only NaNs of the same bit pattern, Polars every NaN.
+    stored_nan = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000001))[0]
+    negative_nan = struct.unpack("<d", struct.pack("<Q", 0xFFF8000000000000))[0]
+    nan = float("nan")
+    values = [stored_nan, negative_nan, nan, -1.0, 0.0, -0.0, 1.0, 2.0, None]
+    other = pl.col("id") == 100
+    lists: list[list[float | None]] = [
+        [nan],
+        [nan, 1.0],
+        [nan, 0.0],
+        [nan, -0.0],
+        [nan, None],
+        [None, 1.0, nan],
+        [nan, nan],
+    ]
+    for dtype in (pl.Float64, pl.Float32):
+        df = pl.DataFrame(
+            {"f": pl.Series(values, dtype=dtype), "id": range(len(values))}
+        )
+        lf = _scan_recording(df)
+        for items in lists:
+            haystack = pl.Series(items, dtype=dtype)
+            for nulls_equal in (False, True):
+                member = pl.col("f").is_in(haystack.implode(), nulls_equal=nulls_equal)
+                for predicate in (member, ~member, member | other, ~(member | other)):
+                    _ARROW_CALLS.clear()
+                    assert_frame_equal(
+                        lf.filter(predicate).collect(), df.filter(predicate)
+                    )
+                    # Without null matching the membership reaches Arrow. With it
+                    # the list is kept in Polars (the result is checked either way).
+                    if not nulls_equal:
+                        assert _ARROW_CALLS[-1][0] != "None", (dtype, items, predicate)
+
+
+def test_pyarrow_dataset_is_in_float16() -> None:
+    # PyArrow has no `is_in` kernel for half floats.
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), -1.0, 0.0, 1.0, 2.0, None], dtype=pl.Float16)}
+    )
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    nan = float("nan")
+    for values in ([1.0, 2.0], [nan, 1.0], [nan, None]):
+        # The list is also widened to a wider float type than the column.
+        for dtype in (pl.Float16, pl.Float32, pl.Float64):
+            haystack = pl.Series(values, dtype=dtype).implode()
+            predicate = pl.col("f").is_in(haystack)
+            assert_frame_equal(
+                dataset.filter(predicate).collect(), df.filter(predicate)
+            )
+            assert_frame_equal(
+                dataset.filter(~predicate).collect(), df.filter(~predicate)
+            )
+
+
+def test_pyarrow_dataset_is_in_float16_empty_after_null_removal() -> None:
+    df = pl.DataFrame(
+        {"f": pl.Series([float("nan"), 1.0, None], dtype=pl.Float16), "id": range(3)}
+    )
+    lf = _scan_recording(df)
+    nulls = pl.Series([None], dtype=pl.Float16).implode()
+    for predicate in (
+        pl.col("f").is_in(nulls),
+        pl.col("f").is_in(pl.Series([], dtype=pl.Float16).implode()),
+    ):
+        _ARROW_CALLS.clear()
+        assert lf.filter(predicate).collect().is_empty()
+        # Arrow gets `false` and hands back no rows.
+        assert _ARROW_CALLS == [("false", 0)]
+
+    # Null values match each other here: Arrow has no half float kernel for that.
+    predicate = pl.col("f").is_in(nulls, nulls_equal=True)
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
+    predicate = ~pl.col("f").is_in(nulls)
+    assert_frame_equal(lf.filter(predicate).collect(), df.filter(predicate))
 
 
 def test_pyarrow_dataset_comm_subplan_elim(tmp_path: Path) -> None:
