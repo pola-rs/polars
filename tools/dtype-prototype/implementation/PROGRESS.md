@@ -8,7 +8,7 @@ The IR inventory is not added to this denominator. Production inference is uncha
 
 | Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
 | ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D45/D46)                                      | 1,441 passed, 8 skipped, 17 xfailed | 1,442 passed, 8 skipped, 16 xfailed |
+| Strict focused suite (D47)                                          | 1,456 passed, 8 skipped, 17 xfailed | 1,457 passed, 8 skipped, 16 xfailed |
 | Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
@@ -183,6 +183,11 @@ ordered inputs of one row encoder. With seed 9346, the two selected upstream tes
 same 3,680 row-encode collects per affinity before and after the change: 2,800 now have a three-way
 comparison, 880 still do not. In the pinned first-column/`Int8` floor-divide signature, two returned
 and two schema-only records now agree. No output was matched just by its position.
+
+[D47](milestones/D47.md) types an immediate direct-key `Over` operand of `First` or `Last` in a
+single frame projection, without opening general nested windows. Of 555 previously opaque `over_`
+verification records in the fixed-seed replay, 551 gained three-way agreement per affinity; four
+still had unsupported nested Extension metadata. All 555 computed `rolling_` records stayed opaque.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

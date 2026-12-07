@@ -1,4 +1,4 @@
-use polars_core::prelude::DataType;
+use polars_core::prelude::{DataType, Schema};
 #[cfg(feature = "dynamic_group_by")]
 use polars_defs::time::duration::{Duration, ensure_duration_matches_dtype};
 use polars_dtype_spec::{Diagnostic, Operand, resolve_builtin, unsupported};
@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::evaluation::Binding;
 use super::{Node, aggregate, child, observe};
-use crate::dsl::{Expr, FunctionExpr, WindowMapping};
+use crate::dsl::{AggExpr, Expr, FunctionExpr, WindowMapping};
 
 #[derive(Clone, Copy)]
 enum PayloadShape {
@@ -27,63 +27,8 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
     if depth != 0 || !matches!(binding, Binding::Frame(_)) {
         return None;
     }
-    let argument = |e: &Expr| child(e, binding, depth + 1);
     match expr {
-        Expr::Over {
-            function,
-            partition_by,
-            order_by,
-            mapping,
-            may_reorder,
-        } => {
-            let shape = over_shape(function);
-            let mut args =
-                Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
-            args.push(argument(function));
-            args.extend(partition_by.iter().map(argument));
-            if let Some((e, _)) = order_by {
-                args.push(argument(e));
-            }
-            let parameters = json!({
-                "mapping": <&'static str>::from(mapping),
-                "payload_shape": shape.map(PayloadShape::label),
-                "partition_count": partition_by.len(),
-                "order_by": order_by.as_ref().map(|(_, options)| json!({
-                    "descending": options.descending,
-                    "nulls_last": options.nulls_last,
-                    "maintain_order": options.maintain_order,
-                })),
-                "may_reorder": may_reorder,
-            });
-            Some(observe(
-                "over",
-                "window",
-                parameters,
-                None,
-                args.into_iter(),
-                |inputs| {
-                    resolve_builtin(inputs, |inputs| {
-                        if *may_reorder
-                            || partition_by.is_empty()
-                            || !partition_by.iter().all(partition_key)
-                            || order_by.as_ref().is_some_and(|(e, _)| !is_column(e))
-                        {
-                            return Err(unsupported(
-                                "window partition or ordering outside the root contract",
-                            ));
-                        }
-                        let (dt, shape) = payload(inputs, shape)?;
-                        match (mapping, shape) {
-                            (WindowMapping::Join, PayloadShape::Rows) => Ok(pack(dt)),
-                            (WindowMapping::Join, PayloadShape::Scalar)
-                            | (WindowMapping::GroupsToRows | WindowMapping::Explode, _) => {
-                                Ok(dt.clone())
-                            },
-                        }
-                    })
-                },
-            ))
-        },
+        Expr::Over { .. } => over(expr, binding, depth, false),
         #[cfg(feature = "dynamic_group_by")]
         Expr::Rolling {
             function,
@@ -92,6 +37,7 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
             offset,
             closed_window,
         } => {
+            let argument = |e: &Expr| child(e, binding, depth + 1);
             let shape = payload_shape(function);
             let parameters = json!({
                 "payload_shape": shape.map(PayloadShape::label),
@@ -122,6 +68,82 @@ pub(super) fn call(expr: &Expr, binding: Binding<'_>, depth: usize) -> Option<No
         },
         _ => None,
     }
+}
+
+pub(super) fn select_root(expr: &Expr, schema: &Schema) -> Option<Node> {
+    let Expr::Agg(agg @ (AggExpr::First(input) | AggExpr::Last(input))) = expr else {
+        return None;
+    };
+    let window = over(input, Binding::Frame(schema), 1, true)?;
+    Some(aggregate::call(agg, |_| window))
+}
+
+fn over(expr: &Expr, binding: Binding<'_>, depth: usize, direct_only: bool) -> Option<Node> {
+    let Expr::Over {
+        function,
+        partition_by,
+        order_by,
+        mapping,
+        may_reorder,
+    } = expr
+    else {
+        return None;
+    };
+    let shape = over_shape(function);
+    let key = if direct_only {
+        is_column
+    } else {
+        partition_key
+    };
+    let valid_keys = !*may_reorder
+        && !partition_by.is_empty()
+        && partition_by.iter().all(key)
+        && order_by.as_ref().is_none_or(|(e, _)| is_column(e));
+    // The Select exception only traverses windows with a proven payload shape and direct keys.
+    if direct_only && (!valid_keys || shape.is_none()) {
+        return None;
+    }
+
+    let argument = |e: &Expr| child(e, binding, depth + 1);
+    let mut args = Vec::with_capacity(1 + partition_by.len() + usize::from(order_by.is_some()));
+    args.push(argument(function));
+    args.extend(partition_by.iter().map(argument));
+    if let Some((e, _)) = order_by {
+        args.push(argument(e));
+    }
+    let parameters = json!({
+        "mapping": <&'static str>::from(mapping),
+        "payload_shape": shape.map(PayloadShape::label),
+        "partition_count": partition_by.len(),
+        "order_by": order_by.as_ref().map(|(_, options)| json!({
+            "descending": options.descending,
+            "nulls_last": options.nulls_last,
+            "maintain_order": options.maintain_order,
+        })),
+        "may_reorder": may_reorder,
+    });
+    Some(observe(
+        "over",
+        "window",
+        parameters,
+        None,
+        args.into_iter(),
+        |inputs| {
+            resolve_builtin(inputs, |inputs| {
+                if !valid_keys {
+                    return Err(unsupported(
+                        "window partition or ordering outside the root contract",
+                    ));
+                }
+                let (dt, shape) = payload(inputs, shape)?;
+                match (mapping, shape) {
+                    (WindowMapping::Join, PayloadShape::Rows) => Ok(pack(dt)),
+                    (WindowMapping::Join, PayloadShape::Scalar)
+                    | (WindowMapping::GroupsToRows | WindowMapping::Explode, _) => Ok(dt.clone()),
+                }
+            })
+        },
+    ))
 }
 
 fn unalias(mut expr: &Expr) -> Option<&Expr> {

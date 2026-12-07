@@ -1,10 +1,23 @@
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::{DataType, IDX_DTYPE, TimeUnit};
 use polars_core::utils::materialize_dyn_int;
-use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
+use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, resolve_builtin, unsupported};
 use serde_json::{Value, json};
 
+use super::{Node, observe};
 use crate::prelude::{AggExpr, Expr};
+
+pub(super) fn call(f: &AggExpr, argument: impl FnOnce(&Expr) -> Node) -> Node {
+    let (name, parameters, input) = describe(f);
+    observe(
+        name,
+        "aggregate",
+        parameters,
+        None,
+        std::iter::once(argument(input)),
+        |args| resolve_builtin(args, |args| infer(f, args)),
+    )
+}
 
 pub(super) fn infer(f: &AggExpr, inputs: &[Operand]) -> Result<DataType, Diagnostic> {
     use AggExpr as A;

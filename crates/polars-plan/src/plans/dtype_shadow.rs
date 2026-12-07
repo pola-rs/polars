@@ -324,17 +324,7 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                 |args| resolve_builtin(args, conditional::infer_ternary),
             ))
         },
-        Expr::Agg(f) => {
-            let (name, params, input) = aggregate::describe(f);
-            Some(observe(
-                name,
-                "aggregate",
-                params,
-                None,
-                std::iter::once(argument(input)),
-                |args| resolve_builtin(args, |args| aggregate::infer(f, args)),
-            ))
-        },
+        Expr::Agg(f) => Some(aggregate::call(f, argument)),
         Expr::BinaryExpr { left, op, right } => {
             let mut children = [argument(left), argument(right)];
             if let Some((index, dt)) =
@@ -1106,6 +1096,7 @@ impl Observation {
                 {
                     match expr {
                         Expr::BinaryExpr { .. } => binary::select_root(expr, schema),
+                        Expr::Agg(..) => window::select_root(expr, schema),
                         _ if wrappers.is_empty()
                             && input_steps.is_empty()
                             && !options.run_parallel
