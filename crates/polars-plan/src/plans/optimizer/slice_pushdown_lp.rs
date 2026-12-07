@@ -845,10 +845,35 @@ impl SlicePushDown {
                     options,
                 },
                 Some(inner_state),
-            ) if inner_state.is_negative() => {
+            ) if inner_state.is_negative() || options.broadcast_unit_length => {
                 // Negative offset cannot push through hconcat, as this would
                 // cause misalignment on inputs with non-equal lengths.
                 // https://github.com/pola-rs/polars/issues/27552
+                //
+                // Nor can the slice move below a concat that broadcasts unit-length
+                // inputs: the one holding the unit value would become empty, and be
+                // null-extended instead of broadcast. It stays above, but each input
+                // only needs its first `offset + len` rows: a row `j < offset + len` of
+                // an input exists as before, and an input only becomes unit-length when
+                // `offset + len == 1`, and then it would broadcast over an empty input
+                // instead of being null-extended, so a bound of 1 is not pushed. A
+                // strict concat is left alone, as truncating could hide a height error.
+                let bound = inner_state
+                    .is_positive()
+                    .then(|| inner_state.bounding_limit())
+                    .flatten()
+                    .filter(|b| !options.strict && b.end_position().is_some_and(|e| e >= 2));
+                if let Some(bound) = bound {
+                    for input in &inputs {
+                        let input_lp = self.pushdown(*input, Some(bound), lp_arena, expr_arena)?;
+                        lp_arena.replace(*input, input_lp);
+                    }
+                } else {
+                    for input in &inputs {
+                        let input_lp = self.pushdown(*input, None, lp_arena, expr_arena)?;
+                        lp_arena.replace(*input, input_lp);
+                    }
+                }
                 let lp = HConcat {
                     inputs,
                     schema,
