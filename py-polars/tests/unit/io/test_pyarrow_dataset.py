@@ -1045,15 +1045,60 @@ def test_pyarrow_dataset_nan_decimal_rejected(method: str) -> None:
         pl.scan_pyarrow_dataset(dset).filter(predicate).collect()
 
 
-def test_pyarrow_dataset_millisecond_literal_does_not_wrap() -> None:
-    df = pl.DataFrame({"t": pl.Series([datetime(1970, 1, 1, 0, 0, 0, 1000)])}).cast(
-        {"t": pl.Datetime("ms")}
+def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms.
+    value = 2**61 + 1
+    dtype = pl.Datetime("ms")
+    df = pl.DataFrame({"t": pl.Series([1, value, None], dtype=dtype)})
+    _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
+    haystack = pl.Series([value, None], dtype=dtype)
+    _pyarrow_scan_matches_eager(
+        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
-    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
-    # `2**61 + 1` ms times 1000 wraps to 1000 us, the stored value.
-    predicate = pl.col("t") == pl.lit(2**61 + 1, dtype=pl.Datetime("ms"))
-    assert_frame_equal(dataset.filter(predicate).collect(), df.filter(predicate))
-    assert_frame_equal(dataset.filter(~predicate).collect(), df.filter(~predicate))
+
+
+@pytest.mark.parametrize(("unit", "first_tick"), [("us", 1_000), ("ns", 1_000_000)])
+def test_pyarrow_dataset_millisecond_literal_against_finer_column(
+    unit: TimeUnit,
+    first_tick: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    df = pl.DataFrame(
+        {
+            "t": pl.Series(
+                [first_tick, first_tick + 1, 2 * first_tick], dtype=pl.Datetime(unit)
+            )
+        }
+    )
+    # The comparison includes the entire first millisecond, even for a
+    # nanosecond column. An unrepresentable literal must compare without overflow.
+    col = pl.col("t")
+    dtype = pl.Datetime("ms")
+    _pyarrow_scan_matches_eager(df, col == pl.lit(1, dtype), capfd)
+    _pyarrow_scan_matches_eager(df, col == pl.lit(2**61 + 1, dtype))
+
+
+def test_pyarrow_dataset_date64_membership_preserves_milliseconds(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # Arrow date64 stores whole days. The scan imports it as Datetime(ms),
+    # so a timestamp one millisecond past midnight must not match.
+    midnight = 253_402_300_800_000  # 10000-01-01
+    table = pa.table({"t": pa.array([midnight], type=pa.date64())})
+    haystack = pl.Series([midnight + 1], dtype=pl.Datetime("ms"))
+    predicate = pl.col("t").is_in(pl.lit(haystack).implode())
+    df = pl.from_arrow(table)
+    result = pl.scan_pyarrow_dataset(ds.dataset(table)).filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
+    assert "residual predicate: None" in log
+    assert_frame_equal(result, df.filter(predicate))
 
 
 def test_pyarrow_dataset_streaming_source() -> None:
