@@ -12,6 +12,7 @@ from polars.exceptions import (
     SQLInterfaceError,
     SQLSyntaxError,
 )
+from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -412,6 +413,29 @@ def test_scalar_subquery_with_head() -> None:
     expected = pl.DataFrame({"x": range(4), "m": [5] * 4})
     assert_frame_equal(lf.head(4).collect(), expected)
     assert_frame_equal(lf.slice(1, 2).collect(), expected.slice(1, 2))
+
+
+def test_scalar_subquery_with_head_bounds_rows_read() -> None:
+    rows_read = 0
+
+    def source(
+        with_columns: Any, predicate: Any, n_rows: int | None, batch_size: Any
+    ) -> Any:
+        nonlocal rows_read
+        stop = 10_000 if n_rows is None else min(10_000, n_rows)
+        for start in range(0, stop, 1_000):
+            end = min(start + 1_000, stop)
+            rows_read += end - start
+            yield pl.DataFrame({"a": range(start, end)})
+
+    big = register_io_source(source, schema={"a": pl.Int64})
+    ctx = pl.SQLContext(big=big)
+    lf = ctx.execute(
+        "SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)"
+    ).head(4)
+    # The slice stays above the broadcasting concat, and the large input only reads what it needs.
+    assert_frame_equal(lf.collect(engine="in-memory"), pl.DataFrame({"a": range(4)}))
+    assert rows_read == 4
 
 
 def test_derived_table_without_alias() -> None:
