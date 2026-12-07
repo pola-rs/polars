@@ -23,7 +23,7 @@ from polars.io.iceberg._cache import (
 from polars.io.iceberg._catalog_resolver import (
     CatalogDescriptor,
     catalog_from,
-    resolve_catalog_for_plan,
+    resolve_catalog,
 )
 from polars.io.iceberg._planning import (
     group_equality_deletes,
@@ -108,7 +108,7 @@ class IcebergCatalogTableDescriptor:
             return catalog
         # A catalog name is resolved each time: caching is up to the resolver.
         if isinstance(self.catalog_config, CatalogDescriptor):
-            resolved = resolve_catalog_for_plan(self.catalog_config)
+            resolved = resolve_catalog(self.catalog_config)
             self.catalog_config = CatalogDescriptor(
                 self.catalog_config.name, resolved.version
             )

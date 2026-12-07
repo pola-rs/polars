@@ -26,7 +26,6 @@ from polars.io.iceberg._catalog_resolver import (
     ResolvedCatalog,
     check_catalog_name,
     resolve_catalog,
-    resolve_catalog_for_plan,
     set_iceberg_catalog_resolver,
 )
 from polars.io.iceberg._sink import IcebergSinkState
@@ -90,7 +89,7 @@ def test_resolve_catalog_uses_installed_resolver(sales: SqlCatalog) -> None:
     resolver, names = recording_catalog_resolver(sales)
     set_iceberg_catalog_resolver(resolver)
 
-    assert resolve_catalog("sales") is sales
+    assert resolve_catalog(CatalogDescriptor("sales")).catalog is sales
     assert names == ["sales"]
 
 
@@ -107,7 +106,7 @@ def test_resolver_none_restores_default(
     set_iceberg_catalog_resolver(failing_catalog_resolver)
     set_iceberg_catalog_resolver(None)
 
-    assert resolve_catalog("sales") is sales
+    assert resolve_catalog(CatalogDescriptor("sales")).catalog is sales
     assert loaded == ["sales"]
 
 
@@ -121,8 +120,11 @@ def test_default_resolver_reads_pyiceberg_env(sales: SqlCatalog) -> None:
         "PYICEBERG_CATALOG__SALES__WAREHOUSE": sales.properties["warehouse"],
     }
     script = (
-        "from polars.io.iceberg._catalog_resolver import resolve_catalog\n"
-        "table = resolve_catalog('sales').load_table('ns.t')\n"
+        "from polars.io.iceberg._catalog_resolver import (\n"
+        "    CatalogDescriptor, resolve_catalog\n"
+        ")\n"
+        "catalog = resolve_catalog(CatalogDescriptor('sales')).catalog\n"
+        "table = catalog.load_table('ns.t')\n"
         "print(table.scan().to_arrow().num_rows)\n"
     )
 
@@ -146,7 +148,7 @@ def test_default_resolver_failure_is_compute_error(
     with pytest.raises(
         ComputeError, match="failed to load Iceberg catalog 'sales'"
     ) as excinfo:
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
     assert isinstance(excinfo.value.__cause__, ValueError)
 
 
@@ -159,7 +161,7 @@ def test_resolver_error_passes_through() -> None:
 
     # pytest matches against the message and its notes, so check each apart.
     with pytest.raises(ComputeError, match="not connected") as excinfo:
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
     assert str(excinfo.value) == "not connected"
     assert excinfo.value.__notes__ == [
         "raised by the Iceberg catalog resolver for catalog 'sales'"
@@ -172,7 +174,7 @@ def test_resolver_error_names_the_catalog() -> None:
     set_iceberg_catalog_resolver(catalogs.__getitem__)
 
     with pytest.raises(KeyError) as excinfo:
-        resolve_catalog("sale")
+        resolve_catalog(CatalogDescriptor("sale"))
     assert excinfo.value.__notes__ == [
         "raised by the Iceberg catalog resolver for catalog 'sale'"
     ]
@@ -185,35 +187,34 @@ def test_resolver_returning_bare_catalog_is_type_error(sales: SqlCatalog) -> Non
         TypeError,
         match="SqlCatalog' for catalog 'sales'; expected a ResolvedCatalog",
     ):
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
 
 
 def test_resolver_returning_non_catalog_is_type_error() -> None:
     set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(object(), "v1"))  # type: ignore[arg-type]
 
     with pytest.raises(TypeError, match="with a 'object' for catalog 'sales'"):
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
 
 
 def test_resolver_returning_noop_catalog_is_type_error() -> None:
     set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(NoopCatalog("x"), "v1"))
 
     with pytest.raises(TypeError, match="NoopCatalog for catalog 'sales'"):
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
 
 
 def test_resolver_returning_non_str_version_is_type_error(sales: SqlCatalog) -> None:
     set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(sales, 1))  # type: ignore[arg-type]
 
     with pytest.raises(TypeError, match="version of type 'int' for catalog 'sales'"):
-        resolve_catalog("sales")
+        resolve_catalog(CatalogDescriptor("sales"))
 
 
 def test_resolver_without_versions(sales: SqlCatalog) -> None:
     set_iceberg_catalog_resolver(lambda _: ResolvedCatalog(sales))
 
-    assert resolve_catalog("sales") is sales
-    resolved = resolve_catalog_for_plan(CatalogDescriptor("sales"))
+    resolved = resolve_catalog(CatalogDescriptor("sales"))
     assert resolved == ResolvedCatalog(sales, None)
 
     # A plan that was given a version does not lose its check.
@@ -222,7 +223,7 @@ def test_resolver_without_versions(sales: SqlCatalog) -> None:
         match="it resolved to version None, but the query was planned with "
         "version 'v1'",
     ):
-        resolve_catalog_for_plan(CatalogDescriptor("sales", "v1"))
+        resolve_catalog(CatalogDescriptor("sales", "v1"))
 
 
 def test_check_catalog_name_rejects_empty() -> None:
@@ -487,8 +488,8 @@ def test_resolve_for_plan_returns_the_version_to_keep(sales: SqlCatalog) -> None
     set_iceberg_catalog_resolver(resolver)
 
     resolved = ResolvedCatalog(sales, "v1")
-    assert resolve_catalog_for_plan(CatalogDescriptor("sales")) == resolved
-    assert resolve_catalog_for_plan(CatalogDescriptor("sales", "v1")) == resolved
+    assert resolve_catalog(CatalogDescriptor("sales")) == resolved
+    assert resolve_catalog(CatalogDescriptor("sales", "v1")) == resolved
     # The resolver is only ever given the name.
     assert names == ["sales", "sales"]
 
@@ -502,7 +503,7 @@ def test_resolve_for_plan_fails_on_another_version(sales: SqlCatalog) -> None:
         match="catalog 'sales' changed while it was in use: it resolved to "
         "version 'v2', but the query was planned with version 'v1'",
     ):
-        resolve_catalog_for_plan(CatalogDescriptor("sales", "v1"))
+        resolve_catalog(CatalogDescriptor("sales", "v1"))
 
 
 def test_default_resolver_has_no_version(
@@ -510,7 +511,7 @@ def test_default_resolver_has_no_version(
 ) -> None:
     monkeypatch.setattr(pyiceberg.catalog, "load_catalog", lambda name, **_: sales)
 
-    resolved = resolve_catalog_for_plan(CatalogDescriptor("sales"))
+    resolved = resolve_catalog(CatalogDescriptor("sales"))
     assert resolved == ResolvedCatalog(sales, None)
 
 

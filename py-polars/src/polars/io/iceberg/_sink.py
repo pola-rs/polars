@@ -16,7 +16,7 @@ from polars.io.cloud._utils import NoPickleOption
 from polars.io.iceberg._catalog_resolver import (
     CatalogDescriptor,
     check_catalog_name,
-    resolve_catalog_for_plan,
+    resolve_catalog,
 )
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
@@ -1868,7 +1868,7 @@ class IcebergSinkState:
 
                 if class_module is None and class_qualname is None:
                     # Only the catalog's name was kept: resolve it in this process.
-                    resolved = resolve_catalog_for_plan(
+                    resolved = resolve_catalog(
                         CatalogDescriptor(self.catalog_name, self.catalog_version)
                     )
                     catalog = resolved.catalog

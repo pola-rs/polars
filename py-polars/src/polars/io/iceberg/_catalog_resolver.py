@@ -86,20 +86,36 @@ def check_catalog_name(name: str) -> str:
     return name
 
 
-def resolve_catalog(name: str) -> pyiceberg.catalog.Catalog:
-    """Turn a catalog name into a PyIceberg catalog, with the current resolver."""
-    return _resolve(name).catalog
-
-
-def resolve_catalog_for_plan(descriptor: CatalogDescriptor) -> ResolvedCatalog:
+def resolve_catalog(descriptor: CatalogDescriptor) -> ResolvedCatalog:
     """
-    Turn the catalog name that a plan holds into a PyIceberg catalog.
+    Turn a catalog name into a PyIceberg catalog, with the current resolver.
 
-    Raises if the plan already holds another version than the name resolves to. A
-    plan that does not specify a version gets the version that is returned.
+    Raises if the descriptor holds another version than the name resolves to. A
+    descriptor without a version gets the version that is returned.
     """
+    import pyiceberg.catalog
+
     name = descriptor.name
-    resolved = _resolve(name)
+    resolver = ICEBERG_CATALOG_RESOLVER
+
+    if verbose():
+        eprint(
+            f"resolve_catalog: {name!r} with "
+            f"{'the default' if resolver is None else 'an installed'} resolver"
+        )
+
+    if resolver is None:
+        try:
+            resolved = ResolvedCatalog(pyiceberg.catalog.load_catalog(name))
+        except Exception as error:
+            msg = (
+                f"failed to load Iceberg catalog {name!r} ({error = }). "
+                "Configure it for PyIceberg (a .pyiceberg.yaml file or "
+                "PYICEBERG_CATALOG__* environment variables)."
+            )
+            raise ComputeError(msg) from error
+    else:
+        resolved = _call_resolver(resolver, name)
 
     if descriptor.version is not None and resolved.version != descriptor.version:
         msg = (
@@ -112,28 +128,9 @@ def resolve_catalog_for_plan(descriptor: CatalogDescriptor) -> ResolvedCatalog:
     return resolved
 
 
-def _resolve(name: str) -> ResolvedCatalog:
+def _call_resolver(resolver: IcebergCatalogResolver, name: str) -> ResolvedCatalog:
     import pyiceberg.catalog
     from pyiceberg.catalog.noop import NoopCatalog
-
-    resolver = ICEBERG_CATALOG_RESOLVER
-
-    if verbose():
-        eprint(
-            f"resolve_catalog: {name!r} with "
-            f"{'the default' if resolver is None else 'an installed'} resolver"
-        )
-
-    if resolver is None:
-        try:
-            return ResolvedCatalog(pyiceberg.catalog.load_catalog(name))
-        except Exception as error:
-            msg = (
-                f"failed to load Iceberg catalog {name!r} ({error = }). "
-                "Configure it for PyIceberg (a .pyiceberg.yaml file or "
-                "PYICEBERG_CATALOG__* environment variables)."
-            )
-            raise ComputeError(msg) from error
 
     # An installed resolver's errors are meant for the user as written; the note
     # says where they come from, as they may surface far from the scan.
@@ -180,5 +177,5 @@ def _resolve(name: str) -> ResolvedCatalog:
 def catalog_from(config: IcebergCatalogConfig | str) -> pyiceberg.catalog.Catalog:
     """A new catalog from its config, or by resolving its name."""
     if isinstance(config, str):
-        return resolve_catalog(config)
+        return resolve_catalog(CatalogDescriptor(config)).catalog
     return config.class_(config.name, **config.properties)
