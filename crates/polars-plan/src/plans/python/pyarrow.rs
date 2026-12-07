@@ -812,8 +812,17 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
 
 /// Whether the expression reads a float column.
 fn has_float_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
-    expr_arena.iter(node).any(|(_, ae)| {
-        matches!(ae, AExpr::Column(name) if schema.get(name).is_some_and(DataType::is_float))
+    expr_arena.iter(node).any(|(_, ae)| match ae {
+        AExpr::Column(name) => schema.get(name).is_some_and(DataType::is_float),
+        // A float field of a struct column (`s.x`, `s.t.x`) is a float column too.
+        #[cfg(feature = "dtype-struct")]
+        AExpr::Function {
+            function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+            ..
+        } => ae
+            .to_dtype(&ToFieldContext::new(expr_arena, schema))
+            .is_ok_and(|dtype| dtype.is_float()),
+        _ => false,
     })
 }
 
