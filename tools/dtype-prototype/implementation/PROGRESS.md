@@ -6,12 +6,13 @@ field, and returned dtype agree. SQL-only expressions (16), the rolling callback
 contracts (2) are tracked separately from the [456 original DSL operation paths](milestones/C0.md).
 The IR inventory is not added to this denominator. Production inference is unchanged.
 
-| Same-build validation                        |                Streaming affinity |                In-memory affinity |
-| -------------------------------------------- | --------------------------------: | --------------------------------: |
-| Strict focused suite                         | 883 passed, 2 skipped, 15 xfailed | 884 passed, 2 skipped, 14 xfailed |
-| Strict replay of unchanged Polars unit tests |                         36 passed |                         36 passed |
-| Distinct paths witnessed in the union        |                               437 |                               437 |
-| Separate observer-off/on execution controls  |                          3 passed |                          3 passed |
+| Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
+| ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
+| Strict focused suite (D34)                                          | 1,305 passed, 8 skipped, 17 xfailed | 1,306 passed, 8 skipped, 16 xfailed |
+| Strict replay of unchanged Polars unit tests                        |                           36 passed |                           36 passed |
+| Distinct paths witnessed in the union                               |                                 437 |                                 437 |
+| Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
+| Verified direct-column constructor cells ([D35](milestones/D35.md)) |                             116/116 |                             116/116 |
 
 [C42](milestones/C42.md) defines the count; [C44](milestones/C44.md), [C45](milestones/C45.md),
 [C43](milestones/C43.md) and [C46](milestones/C46.md) close the final missing statistics, list,
@@ -106,6 +107,17 @@ per affinity. They yielded 2,745/2,912 three-way window-fill records and 191/185
 `list.eval` records for a `unique` body. These are counts from generated inputs, not numbers of
 newly covered domains. The preceding full D25 streaming run still had 65 unexpected observations,
 126,680 unsupported root records, 49 failed tests and 32 teardown errors; it was not green.
+
+**D32–D34:** [First/Last windows over sorted or filtered columns](milestones/D32.md) retain a scalar
+result even when a group has no rows left.
+[Unfiltered Datetime and Duration classification](milestones/D34.md) returns Boolean without running
+the native selector in the checker. The 41 unchanged replay cases on each affinity yielded **881
+three-way window comparisons** (plus 880 schema-only matches) and **78 three-way classification
+comparisons**. The [shared name binder](milestones/D33.md) adds no new domain: its 48 parity tests
+produced the same 82 observation records on each affinity before and after the extraction, ignoring
+query IDs. The strict focused suite passed 1,305/1,306 cases, and the 36 unchanged path witnesses
+preserved 437/437 per affinity. The completed full D25 in-memory run also had 65 unexpected
+observations, 128,959 unsupported root records, 21 failed tests and 32 teardown errors.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

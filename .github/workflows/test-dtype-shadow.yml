@@ -54,6 +54,7 @@ jobs:
           python -m unittest discover -s tools/dtype-prototype -p test_c0_inventory.py -v
           python -m unittest discover -s tools/dtype-prototype -p test_c11_observations.py -v
           python -m unittest discover -s tools/dtype-prototype -p test_c42_coverage.py -v
+          python -m unittest discover -s tools/dtype-prototype -p test_d35_constructor_coverage.py -v
           python -m unittest discover -s tools/dtype-prototype -p test_shadow_triage.py -v
       - uses: Swatinem/rust-cache@v2
         with:
@@ -97,6 +98,22 @@ jobs:
         run: |
           make build-polars-iceberg build-polars-database
           python -c 'import polars_iceberg, polars_database'
+      - name: Verify the direct-column constructor slice
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype
+          POLARS_FORCE_PKG: 32
+        run: |
+          for affinity in streaming in-memory; do
+            POLARS_ENGINE_AFFINITY="$affinity" pytest -q -p dtype_shadow \
+              --dtype-shadow-require-comparisons --dtype-shadow-report "$REPORT_DIR/d35-$affinity.json" \
+              tools/dtype-prototype/check_shadow_null_mask_domains.py \
+              tools/dtype-prototype/check_shadow_null_mask_closure.py \
+              tools/dtype-prototype/check_shadow_preserving_projections.py
+          done
+          python tools/dtype-prototype/d35_constructor_coverage.py \
+            --in-memory "$REPORT_DIR/d35-in-memory.json" --streaming "$REPORT_DIR/d35-streaming.json" \
+            > "$REPORT_DIR/d35-closure.json"
       - name: Record empty-input and late-rejection findings
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
