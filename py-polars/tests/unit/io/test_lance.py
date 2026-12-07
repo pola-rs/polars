@@ -374,6 +374,7 @@ def test_scan_lance_timestamp_ms_index_lookup_pushdown(
     monkeypatch.setenv("POLARS_VERBOSE", "1")
 
     expected = pl.from_arrow(table)
+    assert isinstance(expected, pl.DataFrame)
     needle = pl.lit(times[7], pl.Datetime("ms", zone))
     q = pl.scan_lance(ds).filter(pl.col("t") == needle)
     assert_frame_equal(q.collect(), expected.filter(pl.col("t") == needle))
