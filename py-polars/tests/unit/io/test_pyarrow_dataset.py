@@ -764,6 +764,47 @@ def test_pyarrow_dataset_arrow_seconds_comparisons_use_imported_values(
     assert_frame_equal(result, df.filter(column.is_null()))
 
 
+class _TimestampExtension(pa.ExtensionType):
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "tests.timestamp")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _TimestampExtension:
+        return cls(storage_type)
+
+
+@pytest.mark.parametrize("unit", ["ms", "us"])
+def test_pyarrow_dataset_extension_timestamp_zoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # PyArrow has no kernel comparing an extension type to its timestamp storage.
+    storage = pa.array([1, 2, 3, None], type=pa.timestamp(unit, "UTC"))
+    ext = pa.ExtensionArray.from_storage(_TimestampExtension(storage.type), storage)
+    table = pa.table({"t": ext, "id": [0, 1, 2, 3]})
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    one = pl.lit(1, pl.Datetime(unit, "UTC"))
+    for predicate in (pl.col("t") == one, pl.col("t") > one, pl.col("t").is_null()):
+        capfd.readouterr()
+        result = scan.filter(predicate).collect()
+        assert_frame_equal(result, df.filter(predicate))
+    # The id predicate is still pushed next to the guarded comparison.
+    predicate = (pl.col("t") > one) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
     table = pa.table(
         {
