@@ -115,6 +115,13 @@ fn test_broadcast_hconcat_slice_stays_above_concat() -> PolarsResult<()> {
             (0, 1),
         ),
         (
+            vec![
+                chunked("a", &[0, 1], 1),
+                df!["c" => Vec::<i32>::new()].unwrap().lazy(),
+            ],
+            (0, 2),
+        ),
+        (
             vec![chunked("a", &[0, 1, 2], 1), zero_columns_height_two.clone()],
             (1, 2),
         ),
@@ -158,6 +165,37 @@ fn test_broadcast_hconcat_zero_column_input_with_height_pads() -> PolarsResult<(
         let out = collect_on(hconcat(inputs.clone(), false, true), streaming, true)?;
         assert_eq!(out.shape(), (5, 1), "streaming {streaming}");
         assert_eq!(out.column("a")?.null_count(), 2, "streaming {streaming}");
+    }
+    Ok(())
+}
+
+/// The slice stays above the concatenation, and each input is bounded to `offset + len` rows,
+/// which the normal pushdown carries further into the inputs (here, into their unions). A bound
+/// of one row is not pushed: an input of height two would become unit-length and broadcast over
+/// an empty one instead of being null-extended.
+#[test]
+fn test_broadcast_hconcat_bounds_inputs_below_slice() -> PolarsResult<()> {
+    let inputs = || vec![chunked("a", &[0, 1, 2, 3, 4, 5], 1), chunked("c", &[7], 1)];
+    let plan_of = |lf: LazyFrame| lf.describe_optimized_plan();
+
+    let plan = plan_of(hconcat(inputs(), false, true).slice((1i64, 2usize)))?;
+    assert!(plan.trim_start().starts_with("SLICE"), "{plan}");
+    // Both inputs carry the bound; the first one's frames beyond it are cut off further down.
+    assert_eq!(
+        plan.matches("SLICED UNION[maintain_order: true]: (0, 3)")
+            .count(),
+        4,
+        "{plan}"
+    );
+
+    // Bound of one row, negative offset and strict concatenation: inputs are not bounded.
+    for lf in [
+        hconcat(inputs(), false, true).slice((0i64, 1usize)),
+        hconcat(inputs(), false, true).slice((-2i64, 1usize)),
+        hconcat(inputs(), true, true).slice((1i64, 2usize)),
+    ] {
+        let plan = plan_of(lf)?;
+        assert!(!plan.contains("SLICED UNION"), "{plan}");
     }
     Ok(())
 }

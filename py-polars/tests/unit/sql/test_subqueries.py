@@ -394,6 +394,26 @@ def test_unaliased_scalar_subquery_in_select_list() -> None:
     assert res.to_series().to_list() == [3000, 3000, 3000]
 
 
+def test_scalar_subquery_with_limit() -> None:
+    df = pl.DataFrame({"x": range(10)})
+    small = pl.DataFrame({"y": [1, 5, 3]})
+    query = "SELECT x, (SELECT MAX(y) FROM small) AS m FROM df"
+
+    for suffix, rows in [("LIMIT 4", range(4)), ("LIMIT 2 OFFSET 3", range(3, 5))]:
+        expected = pl.DataFrame({"x": rows, "m": [5] * len(rows)})
+        out = pl.sql(f"{query} {suffix}", eager=True)
+        assert_frame_equal(out, expected)
+
+
+def test_scalar_subquery_with_head() -> None:
+    df = pl.DataFrame({"x": range(10)})
+    small = pl.DataFrame({"y": [1, 5, 3]})  # noqa: F841
+    lf = pl.sql("SELECT x, (SELECT MAX(y) FROM small) AS m FROM df", eager=False)
+    expected = pl.DataFrame({"x": range(4), "m": [5] * 4})
+    assert_frame_equal(lf.head(4).collect(), expected)
+    assert_frame_equal(lf.slice(1, 2).collect(), expected.slice(1, 2))
+
+
 def test_derived_table_without_alias() -> None:
     df = pl.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
 
