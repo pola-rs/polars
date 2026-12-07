@@ -678,9 +678,10 @@ fn series_to_pyarrow_isin<'py>(
     #[cfg(feature = "dtype-datetime")]
     if let DataType::Datetime(unit, zone) = haystack.dtype() {
         let pa = py.import("pyarrow").ok()?;
-        let dtype = pyarrow_timestamp_type(&pa, *unit, zone)?;
-        let values: Vec<Option<i64>> = s.datetime().ok()?.physical().iter().collect();
-        return pa.call_method1("array", (values, dtype)).ok();
+        let dtype = pyarrow_timestamp_type(&pa, *unit, zone.as_ref())?;
+        let values: Vec<Option<i64>> = haystack.datetime().ok()?.physical().iter().collect();
+        let values = pa.call_method1("array", (values, &dtype)).ok()?;
+        return needle.call_method1("isin", (values,)).ok();
     }
 
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
@@ -696,15 +697,13 @@ fn series_to_pyarrow_isin<'py>(
 //
 // `schema` is the scan output schema, used to resolve column dtypes so that
 // only arithmetic provably equivalent to Polars' is lowered (see
-// [`is_float64_arithmetic`]). `arrow_timestamp_ms_fields` identifies fields
-// whose Arrow representation is known to match Polars' millisecond storage.
+// [`is_float64_arithmetic`]).
 pub fn aexpr_to_pyarrow<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
     predicate: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
-    arrow_timestamp_ms_fields: &[PlSmallStr],
 ) -> Option<Bound<'py, PyAny>> {
     aexpr_to_pyarrow_with_timestamp_ms_fields(py, pc, predicate, expr_arena, schema, &[])
 }
@@ -846,8 +845,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                     {
                         return None;
                     }
-                    col.call_method1("isin", (series_to_pyarrow_values(py, &s)?,))
-                        .ok()?
+                    series_to_pyarrow_isin(py, &col, &s)?
                 },
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
