@@ -91,10 +91,10 @@ class LazyFrameResolver(abc.ABC):
 
         `lance_semantics` is set by the Lance resolver. Lance converts timestamp
         literals to nanoseconds, so zoned literals beyond that range, which would
-        overflow, stay in Polars, and zoned `is_in` lists of whole microseconds are given
-        in microseconds, the only form it can use an index for. Its `IN` list never
-        matches a null, so an `is_in` with `nulls_equal` and a null in the list stays in
-        Polars.
+        overflow, stay in Polars, and zoned `is_in` lists of whole microseconds are
+        given in microseconds, the only form it can use an index for. Its `IN` list
+        never matches a null, so an `is_in` with `nulls_equal` and a null in the list
+        stays in Polars.
         """
         return [], [], False
 
