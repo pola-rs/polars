@@ -1,8 +1,9 @@
 # Dtype resolver prototype
 
-This is an executable experiment, not the dtype specification of Polars. No production query path
-calls it. See [progress and milestone recaps](PROGRESS.md), the [research baseline](RESEARCH.md),
-and the [evaluation and next steps](milestones/M6.md).
+This is an experimental Rust dtype specification and an opt-in checker for Polars queries. It does
+not control planner or kernel behavior. An ordinary build has no shadow hooks. The
+[prototype milestones](PROGRESS.md) and [research baseline](RESEARCH.md) record the initial
+hand-built comparisons.
 
 For the follow-on type system work, start with the [design](polars-type-system-design.md),
 [assessment against the design](implementation/ASSESSMENT.md),
@@ -29,9 +30,21 @@ The lowering tests require the `dtype-trace` feature above. They run their queri
 processes with `POLARS_DTYPE_TRACE=1` and `0`. Set it to `1` before starting a process to see the
 select trace on stderr yourself. Ordinary `make build` omits the instrumentation.
 
-The covariance observation test requires `dtype-shadow`. Loading the external
-[pytest plugin](implementation/VALIDATION.md#running-the-t2-covariance-probe) turns it on for
-unchanged unit tests; building the feature alone does not activate it.
+`dtype-shadow` observes supported expressions in the unit tests' own schema and collect calls.
+Building the feature alone does not activate it. To try the pytest plugin against an unchanged test
+and fail if it makes zero comparisons:
+
+```sh
+PYTHONPATH=tools/dtype-prototype .venv/bin/pytest -q -p dtype_shadow \
+  --dtype-shadow-require-comparisons \
+  py-polars/tests/unit/operations/test_statistics.py::test_cov_corr_mixed_float_schema
+```
+
+See the
+[full-suite commands and report format](implementation/VALIDATION.md#t6-activate-gate-and-reproduce),
+the [coverage ledger](implementation/COVERAGE-v1.md) and the
+[manual CI lane](implementation/T6-validation-tooling.md). An unsupported operation or an unobserved
+collect is not an agreement.
 
 This directory is the focused typing suite. Pytest discovers `check_*.py` here, separately from
 `py-polars/tests/unit`. Pass `-k <case>` while iterating, or `-m resolver_only` to run only contract
