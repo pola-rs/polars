@@ -1788,6 +1788,24 @@ def test_scan_delta_use_pyarrow_keeps_null_structs(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("child", ["^z$", "*"])
+def test_scan_delta_use_pyarrow_struct_child_names_are_not_selectors(
+    tmp_path: Path, child: str
+) -> None:
+    # Child names such as a regex or `*` must not be read as column selectors.
+    dtype = pl.Struct({"x": pl.Int64, child: pl.Int64})
+    df = pl.DataFrame(
+        {"s": pl.Series([{"x": 1, child: 2}, None], dtype=dtype), "id": [1, 2]}
+    )
+    df.write_delta(tmp_path)
+
+    predicate = pl.col("s").is_null()
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(actual, df.filter(predicate))
+    assert actual["id"].to_list() == [2]
+
+
+@pytest.mark.write_disk
 def test_scan_delta_use_pyarrow_preserves_safe_conjuncts(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
