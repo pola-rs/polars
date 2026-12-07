@@ -71,6 +71,7 @@ pub fn expr_to_py_filter_expr(
     resolver_schema: &Schema,
     arrow_native_temporal_fields: &[PlSmallStr],
     arrow_extension_fields: &[PlSmallStr],
+    lance_semantics: bool,
 ) -> PyResult<Py<PyAny>> {
     let kwargs = PyDict::new(py);
     kwargs.set_item(
@@ -88,6 +89,7 @@ pub fn expr_to_py_filter_expr(
                 resolver_schema,
                 arrow_native_temporal_fields,
                 arrow_extension_fields,
+                lance_semantics,
             )
             .into_py_any(py)?,
             Err(e) => e.into_py_any(py)?,
@@ -123,6 +125,7 @@ fn to_py_resolve_dsl_args<'py>(
     resolver_schema: &Schema,
     arrow_native_temporal_fields: &[PlSmallStr],
     arrow_extension_fields: &[PlSmallStr],
+    lance_semantics: bool,
 ) -> PolarsResult<Bound<'py, PyDict>> {
     let ResolveDslArgs {
         projection,
@@ -157,6 +160,7 @@ fn to_py_resolve_dsl_args<'py>(
             resolver_schema,
             arrow_native_temporal_fields,
             arrow_extension_fields,
+            lance_semantics,
         )?)?;
     }
 
@@ -220,20 +224,25 @@ impl DslResolverTrait for PythonDslResolver {
             // date64, timestamp[s] and extension types loaded as their storage. The lookup can
             // cost a dataset fetch, so it only happens when there is a predicate to convert.
             let arrow_fields_method = intern!(py, "arrow_fields");
-            let (arrow_native_temporal_fields, arrow_extension_fields) = if args.filters.is_empty()
-                || self.resolver.getattr(py, arrow_fields_method).is_err()
-            {
-                (Vec::new(), Vec::new())
-            } else {
-                let to_names = |names: Vec<PyBackedStr>| -> Vec<PlSmallStr> {
-                    names.iter().map(|name| PlSmallStr::from(&**name)).collect()
+            let (arrow_native_temporal_fields, arrow_extension_fields, lance_semantics) =
+                if args.filters.is_empty()
+                    || self.resolver.getattr(py, arrow_fields_method).is_err()
+                {
+                    (Vec::new(), Vec::new(), false)
+                } else {
+                    let to_names = |names: Vec<PyBackedStr>| -> Vec<PlSmallStr> {
+                        names.iter().map(|name| PlSmallStr::from(&**name)).collect()
+                    };
+                    let (native_temporal, extension, lance_semantics) = self
+                        .resolver
+                        .call_method0(py, arrow_fields_method)?
+                        .extract::<(Vec<PyBackedStr>, Vec<PyBackedStr>, bool)>(py)?;
+                    (
+                        to_names(native_temporal),
+                        to_names(extension),
+                        lance_semantics,
+                    )
                 };
-                let (native_temporal, extension) = self
-                    .resolver
-                    .call_method0(py, arrow_fields_method)?
-                    .extract::<(Vec<PyBackedStr>, Vec<PyBackedStr>)>(py)?;
-                (to_names(native_temporal), to_names(extension))
-            };
             PolarsResult::Ok((
                 self.resolver
                     .getattr(py, intern!(py, "resolve_lazyframe"))?,
@@ -246,6 +255,7 @@ impl DslResolverTrait for PythonDslResolver {
                     &resolver_schema,
                     &arrow_native_temporal_fields,
                     &arrow_extension_fields,
+                    lance_semantics,
                 )?
                 .unbind(),
             ))

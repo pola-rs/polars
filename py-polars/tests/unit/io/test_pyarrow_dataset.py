@@ -955,22 +955,20 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # The first instant is outside Python datetime's year range, the second
-    # is between two whole microseconds. The first does not fit in nanoseconds,
-    # so it stays in Polars.
+    # The first instant is outside Python datetime's year range and does not fit in
+    # nanoseconds, the second is between two whole microseconds. Both are pushed to
+    # PyArrow, which keeps the unit; only Lance overflows past the nanosecond range.
     dtype = pl.Datetime(unit, "America/New_York")
     df = pl.DataFrame({"ts": pl.Series([0, value, None], dtype=dtype)})
     column = pl.col("ts")
-    pushed = unit == "ns"
+    _pyarrow_scan_matches_eager(df, column == pl.lit(value, dtype), capfd)
+    haystack = pl.Series([value], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column == pl.lit(value, dtype), capfd, pushed=pushed
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df,
-        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
-        capfd,
-        pushed=pushed,
+        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
 
@@ -1545,20 +1543,16 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. It does not fit in
-    # nanoseconds either, so it stays in Polars.
+    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. Compared in its own
+    # unit it is pushed to PyArrow, which gives the same rows (only Lance converts every
+    # timestamp to nanoseconds and overflows).
     value = 2**61 + 1
     dtype = pl.Datetime("ms")
     df = pl.DataFrame({"t": pl.Series([1, value, None], dtype=dtype)})
-    _pyarrow_scan_matches_eager(
-        df, pl.col("t") == pl.lit(value, dtype), capfd, pushed=False
-    )
+    _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df,
-        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
-        capfd,
-        pushed=False,
+        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
 
