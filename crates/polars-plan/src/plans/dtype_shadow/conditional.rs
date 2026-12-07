@@ -87,12 +87,31 @@ fn concrete(arg: &Operand, index: usize) -> Result<&DataType, Diagnostic> {
 
 fn align(inputs: &[Operand], start: usize) -> Result<DataType, Diagnostic> {
     let mut result = &DataType::Null;
+    let mut first_literal = None;
     for (i, operand) in inputs.iter().enumerate() {
+        if matches!(operand, Operand::IntLiteral(_)) {
+            first_literal.get_or_insert(i);
+            continue;
+        }
         let index = i + start;
         let next = concrete(operand, index)?;
         result = join(result, next).ok_or_else(|| {
             unsupported("conditional dtype pair outside the alignment contract").operand(index)
         })?;
+    }
+    if let Some(first) = first_literal {
+        let bounds = super::integer_literals::int_bounds(result)
+            .filter(|_| super::representation::dtype_enabled(result));
+        for (i, operand) in inputs.iter().enumerate().skip(first) {
+            if let Operand::IntLiteral(v) = operand
+                && !bounds.is_some_and(|(lo, hi)| lo <= *v && (*v < 0 || *v as u128 <= hi))
+            {
+                return Err(unsupported(
+                    "conditional literal does not fit the typed integer domain",
+                )
+                .operand(start + i));
+            }
+        }
     }
     Ok(result.clone())
 }

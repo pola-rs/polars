@@ -157,7 +157,7 @@ def test_fill_strategy_options_and_dtype_preservation(shadow_report):
             assert_typed(r, "Boolean" if name == "one" else "Int32")
 
 
-def test_unsupported_mixed_signs_and_dynamic_literals_can_succeed(shadow_report):
+def test_mixed_typed_signs_are_not_an_in_range_fill_literal(shadow_report):
     frame = pl.LazyFrame(
         {"choose": [True, False], "s": [1, None], "u": [4, 5]},
         schema={"choose": pl.Boolean, "s": pl.Int8, "u": pl.UInt8},
@@ -171,9 +171,9 @@ def test_unsupported_mixed_signs_and_dynamic_literals_can_succeed(shadow_report)
     for key in ("schema_records", "records"):
         mixed, filled = shadow_report()[key]
         assert filled["inputs"][1] == {"int": "7"}
-        for r in (mixed, filled):
-            assert r["diagnostic_kind"] == "Unsupported"
-            assert r["oracle"] is None
+        assert_typed(filled, "Int8")
+        assert mixed["diagnostic_kind"] == "Unsupported"
+        assert mixed["oracle"] is None
 
 
 def test_fill_with_deprecated_receiver_promotion_stays_unresolved(shadow_report):
