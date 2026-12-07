@@ -639,7 +639,7 @@ fn fits_in_nanoseconds(value: i64, unit: TimeUnit) -> bool {
 fn anyvalue_to_py<'py>(
     py: Python<'py>,
     av: AnyValue<'_>,
-    lance_semantics: bool,
+    #[cfg_attr(not(feature = "dtype-datetime"), allow(unused_variables))] lance_semantics: bool,
 ) -> Option<Bound<'py, PyAny>> {
     use pyo3::IntoPyObjectExt;
 
