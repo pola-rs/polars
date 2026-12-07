@@ -10,7 +10,9 @@ use crate::nodes::io_sources::multi_scan::components::bridge::BridgeRecvPort;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
     StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
-use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::OrderedPostPool;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::{
+    OrderedPostPool, PostBudget,
+};
 
 pub struct AttachReaderToBridge {
     /// Its capacity bounds concurrent readers when they carry no slot.
@@ -42,8 +44,9 @@ impl AttachReaderToBridge {
                 reader_starter_handle,
                 bridge_recv_port_tx,
                 unordered.merge_capacity,
+                unordered.post_budget,
                 verbose,
-                task_metrics.as_deref(),
+                task_metrics,
             )
             .await;
         }
@@ -141,18 +144,14 @@ async fn run_ordered(
                 }
             },
             None => {
-                let StartedReaderOutput::Bridge {
-                    bridge_recv_port,
-                    post_apply_pipeline_handle,
-                } = output
-                else {
+                let StartedReaderOutput::Bridge { bridge_recv_port } = output else {
                     unreachable!()
                 };
                 if bridge_recv_port_tx.send(bridge_recv_port).await.is_err() {
                     return Ok(());
                 }
                 drop(wait_token);
-                join_reader(reader_handle, post_apply_pipeline_handle).await?;
+                reader_handle.await?;
             },
         }
 
@@ -171,8 +170,9 @@ async fn run_unordered(
     mut reader_starter_handle: AbortOnDropHandle<PolarsResult<()>>,
     mut bridge_recv_port_tx: connector::Sender<BridgeRecvPort>,
     capacity: usize,
+    post_budget: PostBudget,
     verbose: bool,
-    task_metrics: Option<&TaskMetricAggregator>,
+    task_metrics: Option<Arc<TaskMetricAggregator>>,
 ) -> PolarsResult<()> {
     let (merged_tx, merged_rx) = tokio::sync::mpsc::channel(capacity);
     if bridge_recv_port_tx
@@ -229,35 +229,46 @@ async fn run_unordered(
                 }
 
                 let tx = merged_tx.clone();
+                let post_budget = post_budget.clone();
+                let pool_metrics = task_metrics.clone();
+                let metrics = task_metrics.as_deref();
 
                 // Forwarding runs in its own task, so readers don't share one poller.
-                let forward_handle = executor::spawn(TaskPriority::High, task_metrics, async move {
+                let forward_handle = executor::spawn(TaskPriority::High, metrics, async move {
                     let StartedReaderState {
-                        output:
-                            StartedReaderOutput::Bridge {
-                                mut bridge_recv_port,
-                                post_apply_pipeline_handle,
-                            },
+                        output,
                         reader_handle,
-                    } = handle.await?
-                    else {
-                        unreachable!("unordered files have a post stage per file")
-                    };
+                    } = handle.await?;
 
-                    while let Ok(morsel) = bridge_recv_port.recv().await {
-                        if tx.send(morsel).await.is_err() {
-                            break;
+                    if let StartedReaderOutput::Bridge {
+                        mut bridge_recv_port,
+                    } = output
+                    {
+                        while let Ok(morsel) = bridge_recv_port.recv().await {
+                            if tx.send(morsel).await.is_err() {
+                                break;
+                            }
                         }
+
+                        // Disconnect so the reader stops if the bridge is gone.
+                        drop(bridge_recv_port);
+                        drop(tx);
+
+                        reader_handle.await?;
+                        return Ok(());
                     }
 
-                    // Disconnect so the reader stops if the bridge is gone.
-                    drop(bridge_recv_port);
-                    drop(tx);
-
-                    join_reader(reader_handle, post_apply_pipeline_handle).await?;
+                    // Post work on the scan's shared budget, in the reader's morsel order.
+                    let mut pool =
+                        OrderedPostPool::with_budget(post_budget, tx, verbose, pool_metrics);
+                    // No error precedence across files.
+                    if !pool.run_file(output, reader_handle).await? {
+                        return Ok(());
+                    }
+                    // The reader is joined and the budget bounds the rest, so free the slot.
                     drop(slot);
                     drop(read_bytes);
-                    PolarsResult::Ok(())
+                    pool.finish().await
                 });
                 active.push(AbortOnDropHandle::new(forward_handle));
             },
@@ -284,17 +295,5 @@ async fn run_unordered(
         result?;
     }
 
-    Ok(())
-}
-
-/// Waits for a reader and its post-apply pipeline to finish.
-async fn join_reader(
-    reader_handle: AbortOnDropHandle<PolarsResult<()>>,
-    post_apply_pipeline_handle: Option<AbortOnDropHandle<PolarsResult<()>>>,
-) -> PolarsResult<()> {
-    reader_handle.await?;
-    if let Some(handle) = post_apply_pipeline_handle {
-        handle.await?;
-    }
     Ok(())
 }

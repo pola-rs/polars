@@ -31,6 +31,7 @@ use crate::nodes::io_sources::multi_scan::pipeline::models::{
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::attach_reader_to_bridge::AttachReaderToBridge;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::bridge::spawn_bridge;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::PostBudget;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::reader_starter::{
     InitializedReaderState, ReaderStarter,
 };
@@ -521,9 +522,19 @@ async fn finish_initialize_multi_scan_pipeline(
         && config.file_reader_builder.max_concurrent_scans().is_some())
     .then(|| Arc::new(Semaphore::new(max_concurrent_scans)));
 
-    let unordered_files = unordered_files.then(|| UnorderedFiles {
-        reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
-        merge_capacity: num_pipelines,
+    let unordered_files = unordered_files.then(|| {
+        // Shared by all files, so a busy file can use idle workers.
+        let (max_running, max_held) = (num_pipelines, 2 * num_pipelines);
+        if verbose {
+            eprintln!(
+                "[MultiScanTaskInit]: unordered post budget (max_running: {max_running}, max_held: {max_held})"
+            );
+        }
+        UnorderedFiles {
+            reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
+            post_budget: PostBudget::new(max_running, max_held),
+            merge_capacity: num_pipelines,
+        }
     });
 
     let reader_starter_handle = AbortOnDropHandle::new(executor::spawn(
@@ -554,7 +565,6 @@ async fn finish_initialize_multi_scan_pipeline(
                 num_pipelines,
                 disable_morsel_split,
                 maintain_order: config.maintain_order,
-                ordered_files: unordered_files.is_none(),
                 last_morsel_pipelines,
                 verbose,
                 task_metrics: execution_state.task_metrics.clone(),
