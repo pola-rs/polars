@@ -1720,6 +1720,49 @@ def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
 
 
 @pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_table_refreshed_during_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Version 2 has a file without statistics for `b`, which PyArrow would skip for
+    # any filter on `b`. Version 3 replaces both files with one with complete
+    # statistics.
+    path = tmp_path / "refreshed"
+    write_deltalake(
+        path,
+        pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    DeltaTable(path).alter.set_table_properties(
+        {"delta.dataSkippingNumIndexedCols": "2"}
+    )
+    write_deltalake(path, pa.table({"a": [4], "b": [40]}), mode="append")
+    write_deltalake(path, pa.table({"a": [99], "b": [99]}), mode="overwrite")
+
+    table = DeltaTable(path, version=2)
+    predicate = pl.col("b") > 15
+    expected = pl.DataFrame({"a": [2, 3, 4], "b": [20, 30, 40]})
+    assert_frame_equal(
+        pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect(),
+        expected,
+        check_row_order=False,
+    )
+
+    # Something else refreshes the table after its files were listed, before the
+    # statistics are read.
+    get_add_actions = DeltaTable.get_add_actions
+
+    def refreshing(self: DeltaTable, *args: Any, **kwargs: Any) -> Any:
+        self.load_as_version(3)
+        return get_add_actions(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaTable, "get_add_actions", refreshing)
+    table = DeltaTable(path, version=2)
+    out = pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(out, expected, check_row_order=False)
+    assert table.version() == 3
+
+
+@pytest.mark.write_disk
 def test_scan_delta_use_pyarrow_keeps_files_without_bounds(tmp_path: Path) -> None:
     df = pl.DataFrame({"flag": [True, False], "value": [10, 20], "other": [30, 40]})
     df.write_delta(tmp_path)

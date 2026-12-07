@@ -265,6 +265,10 @@ class DeltaDataset:
             import polars.io.pyarrow_dataset.anonymous_scan
             from polars.lazyframe.frame import LazyFrame
 
+            # A caller-supplied table can be refreshed while this runs. The files come
+            # from the table state at this version, so statistics of another version
+            # must not prune them.
+            dataset_version = table.version()
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
 
             # deltalake 1.2.0 and 1.2.1 panic on get_add_actions() for an empty table.
@@ -274,6 +278,8 @@ class DeltaDataset:
             ):
                 # Polars still applies the whole predicate to what is read.
                 pyarrow_predicate = _safe_pyarrow_predicate(table, pyarrow_predicate)
+                if table.version() != dataset_version:
+                    pyarrow_predicate = None
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
