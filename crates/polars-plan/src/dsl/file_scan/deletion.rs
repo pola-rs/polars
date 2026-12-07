@@ -12,16 +12,15 @@ pub use super::python_delta_dv_provider::{
     DELTA_DV_PROVIDER_VTABLE, DeltaDeletionVectorProvider, DeltaDeletionVectorProviderVTable,
 };
 
-// Note, there are a lot of single variant enums here, but the intention is that we'll support
-// Delta deletion vectors as well at some point in the future.
-
 #[derive(Debug, Clone, Eq, PartialEq, strum_macros::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum DeletionFilesList {
     /// Iceberg deletes
     Iceberg(Arc<IcebergDeletionFiles>),
-    /// Delta deletion vector, read through a Python callback
+    /// Native Delta deletion vectors, keyed by scan source index.
+    Delta(Arc<PlIndexMap<usize, DeltaDeletionVector>>),
+    /// Delta deletion vector
     #[cfg(feature = "python")]
     DeltaPythonCallback(DeltaDeletionVectorProvider),
 }
@@ -207,6 +206,7 @@ impl DeletionFilesList {
             Some(Iceberg(deletes)) => (!deletes.by_source.is_empty()).then_some(Iceberg(deletes)),
             #[cfg(feature = "python")]
             Some(DeltaPythonCallback(provider)) => Some(DeltaPythonCallback(provider)),
+            Some(Delta(vectors)) => (!vectors.is_empty()).then_some(Delta(vectors)),
             None => None,
         }
     }
@@ -219,6 +219,7 @@ impl DeletionFilesList {
             Iceberg(deletes) => Some(deletes.by_source.len()),
             #[cfg(feature = "python")]
             DeltaPythonCallback(_) => None,
+            Delta(vectors) => Some(vectors.len()),
         }
     }
 }
@@ -237,6 +238,12 @@ impl std::hash::Hash for DeletionFilesList {
             },
             #[cfg(feature = "python")]
             DeltaPythonCallback(provider) => provider.hash(state),
+            Delta(vectors) => {
+                for (k, v) in vectors.iter().take(8) {
+                    k.hash(state);
+                    v.hash(state);
+                }
+            },
         }
     }
 }
@@ -246,6 +253,7 @@ impl std::fmt::Display for DeletionFilesList {
         use DeletionFilesList::*;
 
         match self {
+            Delta(vectors) => write!(f, "delta-deletion-vector: {} sources", vectors.len())?,
             Iceberg(deletes) => {
                 let n = deletes.by_source.len();
                 let s = if n == 1 { "" } else { "s" };
@@ -272,3 +280,24 @@ impl std::fmt::Display for DeletionFilesList {
         Ok(())
     }
 }
+
+/// A Delta deletion vector, described by its add-action `deletionVector` fields.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct DeltaDeletionVector {
+    pub location: DeltaDeletionVectorLocation,
+    pub size_in_bytes: u32,
+    pub cardinality: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum DeltaDeletionVectorLocation {
+    Inline(Buffer<u8>),
+    File { path: PlRefPath, offset: u64 },
+}
+
+/// Per-vector resource limit on the serialized size of a Delta deletion vector (host policy).
+pub const DELTA_DV_MAX_SERIALIZED_BYTES: usize = 512 * 1024 * 1024;

@@ -2230,6 +2230,44 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                 }))
             },
 
+            "delta-deletion-vector-native" => {
+                use polars::prelude::deletion::{DeltaDeletionVector, DeltaDeletionVectorLocation};
+                let descriptors: Bound<'_, PyDict> = ob.extract()?;
+                let mut out = PlIndexMap::with_capacity(descriptors.len());
+                for (key, value) in descriptors.iter() {
+                    // (absolute path or inline bytes, offset, size, cardinality).
+                    let (location, offset, size_in_bytes, cardinality): (
+                        Bound<'_, PyAny>,
+                        u64,
+                        u32,
+                        u64,
+                    ) = value.extract()?;
+                    let location = if let Ok(bytes) = location.cast::<pyo3::types::PyBytes>() {
+                        let bytes = bytes.as_bytes();
+                        if bytes.len() != size_in_bytes as usize {
+                            return Err(PyValueError::new_err(
+                                "inline deletion vector size mismatch",
+                            ));
+                        }
+                        DeltaDeletionVectorLocation::Inline(bytes.to_vec().into())
+                    } else {
+                        DeltaDeletionVectorLocation::File {
+                            path: location.extract::<Wrap<PlRefPath>>()?.0,
+                            offset,
+                        }
+                    };
+                    out.insert(
+                        key.extract::<usize>()?,
+                        DeltaDeletionVector {
+                            location,
+                            size_in_bytes,
+                            cardinality,
+                        },
+                    );
+                }
+                DeletionFilesList::Delta(Arc::new(out))
+            },
+
             "delta-deletion-vector" => {
                 let callback: Py<PyAny> = ob.extract()?;
                 DeletionFilesList::DeltaPythonCallback(DeltaDeletionVectorProvider::new(
