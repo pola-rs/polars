@@ -6,19 +6,19 @@ use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::schema::types::{FieldInfo, GroupLogicalType, PrimitiveLogicalType};
 
 impl ParquetType {
-    /// Method to convert from Thrift. `unrecognized` holds the ascending `elements`
-    /// indices whose logical type the footer reader didn't recognise; it errors if
-    /// they aren't ascending.
-    pub fn try_from_thrift(
+    /// Method to convert from Thrift.
+    pub fn try_from_thrift(elements: &[SchemaElement]) -> ParquetResult<ParquetType> {
+        Self::try_from_thrift_with_unrecognized(elements, &[])
+    }
+
+    /// As [`Self::try_from_thrift`], given the ascending `elements` indices whose
+    /// logical type the footer reader didn't recognise (and so couldn't decode).
+    pub(crate) fn try_from_thrift_with_unrecognized(
         elements: &[SchemaElement],
         unrecognized: &[usize],
     ) -> ParquetResult<ParquetType> {
-        // looked up by binary search, which misses indices that are out of order
-        if !unrecognized.is_sorted() {
-            return Err(ParquetError::InvalidParameter(
-                "unrecognized logical type indices must be ascending".to_string(),
-            ));
-        }
+        // looked up by binary search; the footer reader collects them in order
+        debug_assert!(unrecognized.is_sorted());
         let mut index = 0;
         let mut schema_nodes = Vec::new();
         while index < elements.len() {
