@@ -138,6 +138,17 @@ def _distinct_label_comparisons():
 
 def entries():
     yield from _strict_nested_casts()
+    temporal = _list_struct(("n", "Int16"), ("d", {"Datetime": ["ms", None]}))
+    yield from _observed(
+        "#28587: a valid temporal leaf cannot reorder a strict Struct",
+        dict(
+            _strict_nested_cast(_list_struct(("d", "Date"), ("n", "Int16")), temporal),
+            output="bad",
+            aliases=["bad"],
+        ),
+        in_memory="InvalidOperation",
+        streaming="InvalidOperation",
+    )
     target = {"Struct": [["b", "Float32"], ["a", "Float32"]]}
     yield from _observed(
         "#28587: validating primitive leaves does not validate field order",

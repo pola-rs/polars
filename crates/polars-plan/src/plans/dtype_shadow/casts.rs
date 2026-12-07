@@ -74,10 +74,14 @@ fn check_pair(
     }
     match (source, target) {
         (String, Int64) if !wrapping => Ok(()),
+        #[cfg(feature = "dtype-categorical")]
+        (String, Enum(..) | Categorical(..)) | (Enum(..) | Categorical(..), String) => Ok(()),
+        #[cfg(feature = "dtype-categorical")]
+        (Boolean, Enum(..) | Categorical(..)) => Err(invalid("Boolean is not a label source")),
+        #[cfg(all(feature = "dtype-date", feature = "dtype-datetime"))]
+        (Date, Datetime(..)) | (Datetime(..), Date) if !wrapping => Ok(()),
         #[cfg(feature = "dtype-datetime")]
-        (Datetime(_, src_zone), Datetime(_, dst_zone)) if src_zone == dst_zone && !wrapping => {
-            Ok(())
-        },
+        (Datetime(..), Datetime(..)) if !wrapping => Ok(()),
         #[cfg(feature = "dtype-duration")]
         (Duration(_), Duration(_)) if !wrapping => Ok(()),
         // A List(Null) target may preserve the source element dtype instead.
