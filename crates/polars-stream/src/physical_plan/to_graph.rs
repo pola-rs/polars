@@ -1187,6 +1187,8 @@ fn to_graph_rec<'a>(
                                             output_schema.as_ref(),
                                             &[],
                                             &[],
+                                            // An external reader of unknown conversion rules: the cautious rules.
+                                            true,
                                         )?,
                                     )?;
                                 }
