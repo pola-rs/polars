@@ -15,7 +15,7 @@ use polars_utils::python_function::PythonObject;
 use polars_utils::python_interns;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule, PyString};
+use pyo3::types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule};
 use pyo3::{Bound, IntoPyObjectExt, Py, PyAny, PyResult, Python, intern};
 
 use crate::dsl::Expr;
