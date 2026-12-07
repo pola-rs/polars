@@ -8,8 +8,8 @@ The IR inventory is not added to this denominator. Production inference is uncha
 
 | Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
 | ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D34)                                          | 1,305 passed, 8 skipped, 17 xfailed | 1,306 passed, 8 skipped, 16 xfailed |
-| Strict replay of unchanged Polars unit tests                        |                           36 passed |                           36 passed |
+| Strict focused suite (D36/D37)                                      | 1,361 passed, 8 skipped, 17 xfailed | 1,362 passed, 8 skipped, 16 xfailed |
+| Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
 | Verified direct-column constructor cells ([D37](milestones/D37.md)) |                             203/203 |                             203/203 |
@@ -125,6 +125,17 @@ produces a single `UInt32`. A null outer List and a present List containing only
 contribute the same count. The four direct-column fixture files passed 147 tests on each affinity;
 each lane independently produced all 203 required cells. These are seven bounded contracts, not
 seven completely typed operations in arbitrary contexts.
+
+[D36](milestones/D36.md) binds a sole wildcard List receiver without rewriting `element()` or
+attributing partial results. The unchanged `test_list_eval_selector_23667` now has a standalone
+`List(Int64)` agreement instead of an opaque record. That eager test executes in-memory in both
+affinity runs; the lazy fixtures exercise both engines separately.
+
+**Latest completed full suite (D34, before D36):** 400,413/401,555 three-way agreements and
+123,532/122,361 unsupported observations on streaming/in-memory affinities. Both still have 65
+unexpected findings: 49 strict Struct casts and 16 calls with a planned dtype but rejected operands.
+Full pytest reported 48/20 failures plus 32 teardown errors per affinity. These runs had no observer
+errors. No exception was added and production inference remains unchanged.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
