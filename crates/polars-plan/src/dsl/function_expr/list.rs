@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "dtype-shadow", derive(strum_macros::IntoStaticStr))]
 pub enum ListFunction {
     Concat,
     #[cfg(feature = "is_in")]

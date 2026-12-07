@@ -176,6 +176,8 @@ class SessionReport:
         self.counts = Counter()
         self.operations = defaultdict(Counter)
         self.families = defaultdict(Counter)
+        self.source_paths = defaultdict(Counter)
+        self.unattributed_records = 0
         self.gaps = []
         self.active_tests = set()
         self.findings = []
@@ -213,6 +215,12 @@ class SessionReport:
             if self.details:
                 self.details.write(json.dumps(identity | data) + "\n")
             for r in data["records"]:
+                if self.details:
+                    if (path := r.get("source_path")) is None:
+                        self.unattributed_records += 1
+                    else:
+                        self.source_paths[path]["records"] += 1
+                        self.source_paths[path].update(r["outcomes"])
                 if {"known", "unexpected", "observer-error"}.intersection(
                     r["outcomes"]
                 ):
@@ -247,6 +255,8 @@ class SessionReport:
                         "counts": self.counts,
                         "operations": self.operations,
                         "families": self.families,
+                        "source_paths": self.source_paths,
+                        "unattributed_records": self.unattributed_records,
                         "coverage_errors": self.gaps,
                         "findings": self.findings,
                     },

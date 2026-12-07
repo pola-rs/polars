@@ -13,6 +13,19 @@ bypassing expressions, extension contracts, shape and effects are separate targe
 validated baseline; [T7](milestones/T7.md) remains a **no-go for a production switch**. The
 [prototype tracker](../PROGRESS.md) is historical.
 
+**Next integrated batch (validation in progress):** [List](milestones/C7.md),
+[Array](milestones/C8.md), [Binary](milestones/C9.md), [Map and Struct](milestones/C10.md), and
+[attribution to DSL variant paths](milestones/C11.md). Only records from the original DSL are joined
+to the inventory. Different output aliases for the same operation are not different paths.
+
+On the C7–C11 feature build, the focused suite recorded at least one complete comparison on 180 DSL
+paths per engine (375 passed, 14 expected failures). The first full streaming run recorded such
+comparisons on 220 paths; its two checker errors were the same duplicate-field diagnosis in schema
+and collect. These are counts of paths exercised, **not** fully covered type domains.
+
+**In parallel (implementation, not validated coverage):** C12 rolling reductions; C13 bitwise; C14
+trigonometry and powers; C15 categorical and business-date functions; C16 ranges.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass

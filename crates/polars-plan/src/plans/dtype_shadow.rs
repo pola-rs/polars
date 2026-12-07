@@ -3,10 +3,19 @@
 use std::cell::RefCell;
 
 mod aggregate;
+#[cfg(feature = "dtype-array")]
+mod array;
 mod binary;
 mod boolean;
+mod bytes;
+mod list;
+#[cfg(feature = "dtype-map")]
+mod map;
+mod source_path;
 #[cfg(feature = "strings")]
 mod string;
+#[cfg(feature = "dtype-struct")]
+mod struct_fields;
 #[cfg(feature = "temporal")]
 mod temporal;
 
@@ -15,6 +24,21 @@ use polars_dtype_spec::{Diagnostic, Operand, Operation, resolve, resolve_builtin
 use serde_json::{Value, json};
 
 use crate::prelude::*;
+
+#[cfg(any(
+    feature = "array_to_struct",
+    feature = "list_to_struct",
+    feature = "dtype-struct"
+))]
+fn check_field_names(names: &[PlSmallStr]) -> Result<(), Diagnostic> {
+    let mut seen = PlIndexSet::with_capacity(names.len());
+    for name in names {
+        if !seen.insert(name) {
+            return Err(polars_dtype_spec::invalid("duplicate output field name").at("fields"));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Session {
@@ -158,7 +182,7 @@ fn child(expr: &Expr, schema: &Schema, depth: usize) -> Node {
 
 fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
     let mut parameters = json!({});
-    let mut output = None;
+    let output = None;
     let argument = |arg: &Expr| child(arg, schema, depth + 1);
     let (name, family, op, args): (_, _, _, Vec<&Expr>) = match expr {
         Expr::Agg(f) => {
@@ -197,6 +221,27 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
             use FunctionExpr as F;
             let args = input.iter().map(argument);
             let (name, family, op) = match function {
+                #[cfg(feature = "dtype-array")]
+                F::ArrayExpr(f) => {
+                    return Some(function_call(
+                        f,
+                        "array",
+                        array::parameters(f),
+                        None,
+                        args,
+                        array::infer,
+                    ));
+                },
+                F::BinaryExpr(f) => {
+                    return Some(function_call(
+                        f,
+                        "bytes",
+                        bytes::parameters(f),
+                        None,
+                        args,
+                        bytes::infer,
+                    ));
+                },
                 FunctionExpr::Boolean(f) => {
                     let output = input.is_empty().then(|| f.to_string().into());
                     return Some(function_call(
@@ -238,33 +283,60 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                     parameters = json!({"ddof": ddof});
                     ("cov", "covariance", Operation::Covariance)
                 },
-                FunctionExpr::ListExpr(ListFunction::Concat) if input.len() == 2 => {
-                    ("concat_list", "literal", Operation::ConcatList)
-                },
-                FunctionExpr::ListExpr(ListFunction::Get(null_on_oob)) => {
-                    parameters = json!({"null_on_oob": null_on_oob});
-                    ("list.get", "structural", Operation::ListGet)
+                F::ListExpr(f) => {
+                    let (name, family) = match f {
+                        ListFunction::Concat => ("concat_list", "literal"),
+                        ListFunction::Get(_) => ("list.get", "structural"),
+                        _ => (&*f.to_string(), "list"),
+                    };
+                    return Some(observe(
+                        name,
+                        family,
+                        list::parameters(f),
+                        None,
+                        args,
+                        |args| resolve_builtin(args, |args| list::infer(f, args)),
+                    ));
                 },
                 FunctionExpr::Coalesce if input.len() == 2 => {
                     ("coalesce", "arithmetic", Operation::Coalesce)
                 },
                 #[cfg(feature = "dtype-map")]
-                FunctionExpr::MapExpr(MapFunction::Get) => ("map.get", "domain", Operation::MapGet),
+                F::MapExpr(f) => {
+                    let family = if matches!(f, MapFunction::Get) {
+                        "domain"
+                    } else {
+                        "map"
+                    };
+                    return Some(function_call(f, family, json!({}), None, args, map::infer));
+                },
                 #[cfg(feature = "dtype-struct")]
-                FunctionExpr::StructExpr(StructFunction::FieldByName(field)) => {
-                    parameters = json!({"field": field.as_str()});
-                    output = Some(field.clone());
-                    (
-                        "struct.field",
-                        "structural",
-                        Operation::Field(field.to_string()),
-                    )
+                F::StructExpr(f) => {
+                    let (name, family, output) = match f {
+                        StructFunction::FieldByName(field) => {
+                            ("struct.field", "structural", Some(field.clone()))
+                        },
+                        _ => (&*f.to_string(), "struct", None),
+                    };
+                    let mut node = observe(
+                        name,
+                        family,
+                        struct_fields::parameters(f),
+                        output,
+                        args,
+                        |args| resolve_builtin(args, |args| struct_fields::infer(f, args)),
+                    );
+                    if matches!(
+                        f,
+                        StructFunction::SelectFields(_) | StructFunction::MapFieldNames(_)
+                    ) {
+                        node.single = false;
+                    }
+                    return Some(node);
                 },
                 // Outside the currently observed families. Keep this explicit: a new DSL
                 // operation must either acquire a rule or be recorded as unobserved.
-                F::BinaryExpr(_)
-                | F::ListExpr(_)
-                | F::Pow(_)
+                F::Pow(_)
                 | F::Sql(_)
                 | F::TruncArith(_)
                 | F::Correlation { .. }
@@ -307,12 +379,9 @@ fn call(expr: &Expr, schema: &Schema, depth: usize) -> Option<Node> {
                 | F::ExtendConstant
                 | F::RowEncode { .. } => return None,
                 #[cfg(feature = "dtype-array")]
-                F::ArrayExpr(_) | F::Reshape(_) => return None,
-                #[cfg(feature = "dtype-map")]
-                F::MapExpr(_) => return None,
+                F::Reshape(_) => return None,
                 #[cfg(feature = "dtype-struct")]
-                F::StructExpr(_)
-                | F::AsStruct
+                F::AsStruct
                 | F::ValueCounts { .. }
                 | F::CumReduceHorizontal { .. }
                 | F::CumFoldHorizontal { .. }
@@ -651,6 +720,7 @@ impl Observation {
             record.as_object_mut().unwrap().extend(
                 json!({
                     "query": query, "scope": scope, "engine": engine.unwrap_or("schema"),
+                    "source_path": source_path::path(expr),
                     "root_index": root_index, "root_count": exprs.len(),
                     "aliases": aliases.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
                     "source": if engine.is_some() { "collect" } else { "schema" },

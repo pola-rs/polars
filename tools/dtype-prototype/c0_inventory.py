@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import tree_sitter_rust
+from c11_observations import observations
 from tree_sitter import Language, Node, Parser
 
 HERE = Path(__file__).resolve().parent
@@ -388,11 +389,21 @@ def main() -> int:
     output.add_argument(
         "--detail", action="store_true", help="print source-backed detail as JSONL"
     )
+    output.add_argument(
+        "--observations", type=Path, help="join a current shadow JSONL or JSON summary"
+    )
     options = args.parse_args()
     try:
         rows = inventory(read_definitions(ROOT))
         if options.baseline:
             print(json.dumps(baseline(rows), indent=2, sort_keys=True))
+            return 0
+        if options.observations:
+            print(
+                json.dumps(
+                    observations(options.observations, rows), indent=2, sort_keys=True
+                )
+            )
             return 0
         mappings, shadow, historical = historical_evidence(rows)
         if options.detail:

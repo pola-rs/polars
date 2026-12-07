@@ -52,6 +52,7 @@ jobs:
         run: |
           uv pip install -r tools/dtype-prototype/c0-requirements.txt
           python -m unittest discover -s tools/dtype-prototype -p test_c0_inventory.py -v
+          python -m unittest discover -s tools/dtype-prototype -p test_c11_observations.py -v
       - uses: Swatinem/rust-cache@v2
         with:
           env-vars: ImageVersion
@@ -66,6 +67,7 @@ jobs:
         run: |
           make build ARGS='--locked --features numa,polars-python/dtype-trace,polars-python/dtype-shadow'
           maturin develop --locked --uv -m tools/dtype-prototype/Cargo.toml
+          python -m unittest discover -s tools/dtype-prototype -p test_c11_runtime.py -v
       - name: Run focused typing suite (default engine)
         env:
           PYTHONPATH: ${{ github.workspace }}/tools/dtype-prototype

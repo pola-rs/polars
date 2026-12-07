@@ -200,6 +200,10 @@ def pytest_sessionfinish():
     assert summary["counts"]["three-way"] == 1
     assert summary["operations"]["concat_list"]["plan-actual-mismatch"] == 1
     assert summary["families"]["literal"]["three-way"] == 1
+    division = summary["source_paths"]["Expr.BinaryExpr.TrueDivide"]
+    assert division["records"] == division["three-way"] == 1
+    assert summary["source_paths"]["Expr.Function.ListExpr.Concat"]["unexpected"] == 1
+    assert summary["unattributed_records"] == 0
     if fixture_error:
         assert summary["counts"]["pytest-teardown-failed"] == 1
     (finding,) = summary["findings"]

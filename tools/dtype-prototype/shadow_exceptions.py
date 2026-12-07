@@ -47,6 +47,22 @@ def _entries():
             engine=engine,
         )
         column = {"column": "x", "dtype": "UInt8"}
+        yield (
+            "C8: arr.join field before element rejection",
+            dict(
+                base,
+                operation="arr.join",
+                output="out",
+                aliases=["out"],
+                parameters={"ignore_nulls": True},
+                inputs=[col("x", {"Array": ["Int64", 2]}), {"typed": "String"}],
+                diagnostic_kind="Invalid",
+                diagnostic="operand[0]: array join requires String elements",
+                planned="String",
+                error="InvalidOperation",
+                phase="planned",
+            ),
+        )
         # These queries acquire a field before a kernel rejects the dtype.
         for operation, params, operands, diagnostic in (
             (

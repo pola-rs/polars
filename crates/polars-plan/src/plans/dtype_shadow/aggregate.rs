@@ -34,18 +34,7 @@ pub(super) fn infer(f: &AggExpr, inputs: &[Operand]) -> Result<DataType, Diagnos
             },
             _ => dt.clone(),
         },
-        A::Sum(_) => match dt {
-            Boolean => IDX_DTYPE,
-            Int8 | Int16 | UInt8 | UInt16 => Int64,
-            Decimal(_, scale) => Decimal(DEC128_MAX_PREC, *scale),
-            Null | Duration(_) => dt.clone(),
-            _ if dt.is_primitive_numeric() => dt.clone(),
-            _ => {
-                return Err(
-                    invalid("sum requires numeric, boolean, duration, or null input").operand(0),
-                );
-            },
-        },
+        A::Sum(_) => sum_dtype(dt)?,
         A::Mean(_) | A::Median(_) | A::Std(..) | A::Var(..) => match dt {
             Null | Float16 | Float32 | Float64 => dt.clone(),
             Boolean | Decimal(..) => Float64,
@@ -62,6 +51,18 @@ pub(super) fn infer(f: &AggExpr, inputs: &[Operand]) -> Result<DataType, Diagnos
         },
     };
     Ok(out)
+}
+
+pub(super) fn sum_dtype(dt: &DataType) -> Result<DataType, Diagnostic> {
+    use DataType::*;
+    match dt {
+        Boolean => Ok(IDX_DTYPE),
+        Int8 | Int16 | UInt8 | UInt16 => Ok(Int64),
+        Decimal(_, scale) => Ok(Decimal(DEC128_MAX_PREC, *scale)),
+        Null | Duration(_) => Ok(dt.clone()),
+        _ if dt.is_primitive_numeric() => Ok(dt.clone()),
+        _ => Err(invalid("sum requires numeric, boolean, duration, or null input").operand(0)),
+    }
 }
 
 pub(super) fn describe(f: &AggExpr) -> (&'static str, Value, &Expr) {
