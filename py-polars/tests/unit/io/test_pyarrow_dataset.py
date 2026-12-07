@@ -1083,22 +1083,69 @@ def test_pyarrow_dataset_millisecond_literal_against_finer_column(
     _pyarrow_scan_matches_eager(df, col == pl.lit(2**61 + 1, dtype))
 
 
-def test_pyarrow_dataset_date64_membership_preserves_milliseconds(
-    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("arrow_type", "values", "member"),
+    [
+        # Arrow date64 stores whole days. 10000-01-01 midnight must not match
+        # the millisecond after it.
+        (pa.date64(), [253_402_300_800_000, None], 253_402_300_800_001),
+        # Polars imports this many seconds as 0 ms after the i64 scaling wraps.
+        (pa.timestamp("s"), [2**61, 1, None], 0),
+    ],
+)
+def test_pyarrow_dataset_normalized_millisecond_membership(
+    arrow_type: pa.DataType,
+    values: list[int | None],
+    member: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # Arrow date64 stores whole days. The scan imports it as Datetime(ms),
-    # so a timestamp one millisecond past midnight must not match.
-    midnight = 253_402_300_800_000  # 10000-01-01
-    table = pa.table({"t": pa.array([midnight], type=pa.date64())})
-    haystack = pl.Series([midnight + 1], dtype=pl.Datetime("ms"))
-    predicate = pl.col("t").is_in(pl.lit(haystack).implode())
+    table = pa.table({"t": pa.array(values, type=arrow_type)})
+    haystack = pl.Series([member, None], dtype=pl.Datetime("ms"))
+    predicate = pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True)
     df = pl.from_arrow(table)
-    result = pl.scan_pyarrow_dataset(ds.dataset(table)).filter(predicate).collect()
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    for expr in (predicate, ~predicate):
+        capfd.readouterr()
+        result = scan.filter(expr).collect()
+        log = capfd.readouterr().err
+        assert "converted pyarrow predicate: <conversion failed>" in log
+        assert_frame_equal(result, df.filter(expr))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_pyarrow_dataset_native_millisecond_membership_pruning(
+    zone: str | None,
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    dtype = pl.Datetime("ms", zone)
+    df = pl.DataFrame({"t": pl.Series([1, 2, 3, 4], dtype=dtype)})
+    path = tmp_path / "timestamps.parquet"
+    df.write_parquet(path, row_group_size=1)
+    dataset = ds.dataset(path, format="parquet")
+
+    arrow_dtype = pa.timestamp("ms", zone)
+    arrow_predicate = ds.field("t").isin(pa.array([3], type=arrow_dtype))
+    fragment = next(dataset.get_fragments())
+    assert isinstance(fragment, ds.ParquetFileFragment)
+    assert fragment.num_row_groups == 4
+    groups = fragment.split_by_row_group(filter=arrow_predicate)
+    assert [group.id for subfragment in groups for group in subfragment.row_groups] == [
+        2
+    ]
+
+    haystack = pl.Series([3], dtype=dtype)
+    predicate = pl.col("t").is_in(pl.lit(haystack).implode())
+    result = pl.scan_pyarrow_dataset(dataset).filter(predicate).collect()
     log = capfd.readouterr().err
-    assert "converted pyarrow predicate: <pyarrow.compute.Expression " in log
+    assert f"converted pyarrow predicate: {arrow_predicate!r}" in log
     assert "residual predicate: None" in log
-    assert_frame_equal(result, df.filter(predicate))
+    assert_frame_equal(result, df.slice(2, 1))
 
 
 def test_pyarrow_dataset_streaming_source() -> None:

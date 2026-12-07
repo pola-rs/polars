@@ -696,13 +696,15 @@ fn series_to_pyarrow_isin<'py>(
 //
 // `schema` is the scan output schema, used to resolve column dtypes so that
 // only arithmetic provably equivalent to Polars' is lowered (see
-// [`is_float64_arithmetic`]).
+// [`is_float64_arithmetic`]). `arrow_timestamp_ms_fields` identifies fields
+// whose Arrow representation is known to match Polars' millisecond storage.
 pub fn aexpr_to_pyarrow<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
     predicate: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
+    arrow_timestamp_ms_fields: &[PlSmallStr],
 ) -> Option<Bound<'py, PyAny>> {
     aexpr_to_pyarrow_with_timestamp_ms_fields(py, pc, predicate, expr_arena, schema, &[])
 }
