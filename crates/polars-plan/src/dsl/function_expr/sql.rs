@@ -21,6 +21,8 @@ pub enum SqlFunction {
     /// `ROUND`: decimals round half away from zero, as in Postgres.
     #[cfg(feature = "round_series")]
     Round { decimals: u32 },
+    /// `sum * rows` in the dtype of `sum`, or `sum` itself if that dtype is Null.
+    SumTimesRows,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -66,6 +68,7 @@ impl Display for SqlFunction {
             Self::ToFloat => "sql_to_float",
             #[cfg(feature = "round_series")]
             Self::Round { .. } => "sql_round",
+            Self::SumTimesRows => "sql_sum_times_rows",
         };
         f.write_str(name)
     }

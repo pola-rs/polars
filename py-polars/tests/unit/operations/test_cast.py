@@ -1239,3 +1239,150 @@ def test_int_cast_multi_chunk_and_slice() -> None:
     )
     assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
     assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [
+        (pl.List(pl.Int64), pl.Int64),
+        (pl.List(pl.Int64), pl.String),
+        (pl.List(pl.Int64), pl.Struct({"a": pl.Int64})),
+        (pl.Array(pl.Int64, 2), pl.Int64),
+        (pl.Int64, pl.List(pl.Int64)),
+        (pl.Date, pl.Array(pl.Date, 2)),
+        (pl.Int64, pl.Struct({"a": pl.Int64, "b": pl.Int64})),
+        (pl.List(pl.List(pl.Int64)), pl.List(pl.Int64)),
+        (pl.Struct({"a": pl.List(pl.Int64)}), pl.Struct({"a": pl.Int64})),
+        (pl.Struct({"a": pl.List(pl.Int64)}), pl.Int64),
+        (pl.Struct({"a": pl.Int64}), pl.Int64),
+        (pl.Struct({"a": pl.Boolean}), pl.Boolean),
+        (pl.List(pl.Int64), pl.Binary),
+        (pl.Binary, pl.List(pl.String)),
+        (pl.Array(pl.UInt8, 1), pl.Binary),
+        (pl.Binary, pl.Array(pl.UInt8, 1)),
+        (pl.Boolean, pl.Struct({"a": pl.Enum(["a", "b"])})),
+        (pl.Boolean, pl.Date),
+        (pl.Boolean, pl.Datetime("us")),
+        (pl.Boolean, pl.Duration("us")),
+        (pl.Boolean, pl.Time),
+        (pl.Int64, pl.Null),
+        (pl.Boolean, pl.Null),
+        (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Null})),
+        (pl.Extension("test.ext", pl.Int64), pl.Int64),
+        (pl.Extension("test.ext", pl.Int64), pl.Boolean),
+    ],
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_impossible_dtypes_without_values(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType, strict: bool
+) -> None:
+    for s in [
+        pl.Series([], dtype=from_dtype),
+        pl.Series([None], dtype=from_dtype),
+    ]:
+        with pytest.raises(InvalidOperationError, match="not supported"):
+            s.cast(to_dtype, strict=strict)
+
+    q = pl.LazyFrame(schema={"a": from_dtype}).select(
+        pl.col("a").cast(to_dtype, strict=strict)
+    )
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        q.collect_schema()
+
+
+def test_cast_impossible_struct_field_without_values() -> None:
+    s = pl.Series([{"a": None}], dtype=pl.Struct({"a": pl.List(pl.Int64)}))
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        s.cast(pl.Struct({"a": pl.Int64}))
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [
+        (pl.Binary, pl.List(pl.UInt8)),
+        (pl.List(pl.UInt8), pl.Binary),
+        (pl.Boolean, pl.Extension("test.ext", pl.Int64)),
+        (pl.Int64, pl.Struct({"a": pl.Int64})),
+        (pl.Int64, pl.Struct({"a": pl.Struct({"b": pl.Int64})})),
+        (pl.Date, pl.Struct({"a": pl.Date})),
+        (pl.Struct({"a": pl.Int64}), pl.Struct({"a": pl.Int64, "b": pl.Int64})),
+        (
+            pl.Struct({"a": pl.Int64, "b": pl.List(pl.Int64)}),
+            pl.Struct({"a": pl.Int64}),
+        ),
+        (pl.List(pl.Int64), pl.Array(pl.Int64, 2)),
+    ],
+)
+def test_cast_possible_dtypes_without_values(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType
+) -> None:
+    for s in [
+        pl.Series([], dtype=from_dtype),
+        pl.Series([None], dtype=from_dtype),
+    ]:
+        assert s.cast(to_dtype, strict=False).dtype == to_dtype
+
+    q = pl.LazyFrame(schema={"a": from_dtype}).select(
+        pl.col("a").cast(to_dtype, strict=False)
+    )
+    assert q.collect_schema() == {"a": to_dtype}
+
+
+def test_cast_extension_any_raises_at_planning() -> None:
+    q = pl.LazyFrame(schema={"a": pl.Extension("test.ext", pl.Int64)}).select(
+        pl.col("a").any()
+    )
+    with pytest.raises(InvalidOperationError, match="expected boolean input"):
+        q.collect_schema()
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_to_single_field_struct_uses_logical_cast(strict: bool) -> None:
+    s = pl.Series([1])
+    dtype = pl.Struct({"a": pl.Struct({"b": pl.Int64})})
+    assert s.cast(dtype, strict=strict).to_list() == [{"a": {"b": 1}}]
+
+    with pytest.raises(InvalidOperationError, match="Categorical"):
+        pl.Series([True]).cast(pl.Struct({"a": pl.Enum(["a", "b"])}), strict=strict)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date, pl.Datetime("us"), pl.Duration("us"), pl.Time]
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_boolean_to_temporal_raises(dtype: PolarsDataType, strict: bool) -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([True, None]).cast(dtype, strict=strict)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_cast_struct_to_non_struct_raises(strict: bool) -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([{"a": 1, "b": 2}]).cast(pl.Int64, strict=strict)
+
+
+def test_cast_to_null_raises() -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.Series([1, None]).cast(pl.Null, strict=False)
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        pl.Series([date(2020, 1, 1)]),
+        pl.Series([datetime(2020, 1, 1)]),
+        pl.Series([timedelta(days=1)]),
+        pl.Series([time(1)]),
+        pl.Series([Decimal("1.5")]),
+        pl.Series(["a"], dtype=pl.Categorical),
+        pl.Series(["a"], dtype=pl.Enum(["a"])),
+    ],
+)
+def test_cast_logical_to_single_field_struct(s: pl.Series) -> None:
+    dtype = pl.Struct({"f": s.dtype})
+    assert s.cast(dtype).to_list() == [{"f": s[0]}]
+
+    q = pl.LazyFrame({"a": s}).select(pl.col("a").cast(dtype))
+    out = q.collect()
+    assert out.schema == q.collect_schema() == {"a": dtype}
+    assert out["a"].to_list() == [{"f": s[0]}]

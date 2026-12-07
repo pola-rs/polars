@@ -259,6 +259,8 @@ def test_sum_avg_distinct_empty_table() -> None:
         "SUM(1) FILTER (WHERE g > 5)",
         "SUM(TRUE)",
         "SUM(NULL)",
+        "SUM(NULL + NULL)",
+        "SUM(DISTINCT NULL)",
         "SUM(CAST(NULL AS INT))",
         "SUM(DISTINCT CAST(NULL AS INT))",
         "MAX(CAST(NULL AS INT))",
@@ -327,6 +329,18 @@ def test_window_aggregate_of_constant(agg: str) -> None:
             compare_with="duckdb",
             engines=["in-memory", "streaming"],
         )
+
+
+def test_sum_of_null_constant() -> None:
+    df = pl.DataFrame({"g": [1, 2, 2]})
+    query = "SELECT SUM(NULL + NULL) AS a FROM self"
+    for out in [
+        df.sql(query),
+        pl.SQLContext(frames={"self": df}).execute(query, eager=True),
+        df.lazy().select(pl.sql_expr("SUM(NULL + NULL) AS a")).collect(),
+    ]:
+        assert out.schema == {"a": pl.Null}
+        assert out["a"].to_list() == [None]
 
 
 def test_aggregate_of_constant_not_read_per_row() -> None:

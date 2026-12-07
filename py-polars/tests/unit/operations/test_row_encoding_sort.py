@@ -401,9 +401,9 @@ def test_order_masked_array() -> None:
 
 
 def test_order_masked_struct() -> None:
-    dtype = pl.Array(pl.Int32, 3)
-    lhs = pl.Series("l", [1, 2, 3], pl.Int32).replace(1, None).reshape((1, 3))
-    rhs = pl.Series("r", [3, 2, 1], pl.Int32).replace(3, None).reshape((1, 3))
+    dtype = pl.Struct({"a": pl.Array(pl.Int32, 3)})
+    lhs = pl.Series("a", [1, 2, 3], pl.Int32).replace(1, None).reshape((1, 3))
+    rhs = pl.Series("a", [3, 2, 1], pl.Int32).replace(3, None).reshape((1, 3))
     assert_order_series(lhs.to_frame().to_struct(), rhs.to_frame().to_struct(), dtype)
 
 

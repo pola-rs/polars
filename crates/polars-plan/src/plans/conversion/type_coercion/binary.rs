@@ -250,6 +250,11 @@ pub(super) fn coerced_binop_dtype(
         return Ok(None);
     }
 
+    // Only arithmetic combines a struct with a non-struct, field by field.
+    if op.is_comparison_or_bitwise() && type_left.is_struct() != type_right.is_struct() {
+        polars_core::utils::try_get_supertype(type_left, type_right)?;
+    }
+
     // Coerce types:
     let st = unpack!(get_supertype(type_left, type_right));
     let mut st = modify_supertype(st, left, right, type_left, type_right);

@@ -150,12 +150,12 @@ impl OptimizationRule for TypeCoercionRule {
                 };
 
                 let input = expr_arena.get(input_expr).clone();
+                let cast_from = input
+                    .to_field(&ToFieldContext::new(expr_arena, schema))?
+                    .dtype;
+                cast_from.ensure_can_cast_to(&dtype)?;
                 if ctx.has_inputs {
                     if let CastOptions::Strict = options {
-                        let cast_from = expr_arena
-                            .get(input_expr)
-                            .to_field(&ToFieldContext::new(expr_arena, schema))?
-                            .dtype;
                         let cast_to = &dtype;
 
                         // A cast that changes struct fields stays strict, so it raises as in
@@ -1485,7 +1485,7 @@ fn cast_expr_ir(
         return Ok(());
     }
 
-    check_cast(from_dtype, to_dtype)?;
+    from_dtype.ensure_can_cast_to(to_dtype)?;
 
     if let AExpr::Literal(lv) = expr_arena.get(e.node()) {
         if let Some(literal) = try_inline_literal_cast(lv, to_dtype, options)? {
@@ -1551,14 +1551,6 @@ fn coerce_function_inputs(
         input,
         options,
     }))
-}
-
-fn check_cast(from: &DataType, to: &DataType) -> PolarsResult<()> {
-    polars_ensure!(
-        from.can_cast_to(to) != Some(false),
-        InvalidOperation: "casting from {from:?} to {to:?} not supported"
-    );
-    Ok(())
 }
 
 fn early_escape(type_self: &DataType, type_other: &DataType) -> Option<()> {

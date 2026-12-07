@@ -513,8 +513,8 @@ fn cast_literal_haystack(
     let Ok((casted, inexact)) = elements._cast_reporting_inexact(needle) else {
         return Ok(None);
     };
-    // Some casts keep the nesting, e.g. a Struct to `Null` gives a Struct of nulls. A haystack
-    // of another dtype would be rewritten again on every pass.
+    // Some casts don't give `needle`, e.g. a List cast to `List(Null)` keeps its inner dtype. A
+    // haystack of another dtype would be rewritten again on every pass.
     if casted.dtype() != needle {
         return Ok(None);
     }
