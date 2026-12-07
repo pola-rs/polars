@@ -21,7 +21,30 @@ pub(super) enum Binding<'a> {
         row_columns: Option<&'a Schema>,
     },
     #[cfg(feature = "dtype-struct")]
-    Fields(&'a [Field]),
+    Fields {
+        fields: &'a [Field],
+        frame_columns: Option<&'a Schema>,
+    },
+}
+
+impl<'a> Binding<'a> {
+    fn capture(self, name: &str) -> Option<(&'a Schema, Shape)> {
+        if matches!(name, POLARS_ELEMENT | POLARS_STRUCTFIELDS) {
+            return None;
+        }
+        match self {
+            Self::Element {
+                row_columns: Some(schema),
+                ..
+            } => Some((schema, Shape::Scalar)),
+            #[cfg(feature = "dtype-struct")]
+            Self::Fields {
+                frame_columns: Some(schema),
+                ..
+            } => Some((schema, Shape::Rows)),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
@@ -34,7 +57,7 @@ pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
         }),
         (Expr::Element, _) => Some(Node::gap("element outside the supported element scope")),
         #[cfg(feature = "dtype-struct")]
-        (Expr::Field(names), Binding::Fields(fields)) => {
+        (Expr::Field(names), Binding::Fields { fields, .. }) => {
             let [name] = names.as_ref() else {
                 return Some(Node::gap("multiple field bindings need expansion"));
             };
@@ -58,28 +81,29 @@ pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
         },
         #[cfg(feature = "dtype-struct")]
         (Expr::Field(_), _) => Some(Node::gap("field outside the supported struct scope")),
-        (
-            Expr::Column(name),
-            Binding::Element {
-                row_columns: Some(schema),
-                ..
-            },
-        ) if !matches!(name.as_str(), POLARS_ELEMENT | POLARS_STRUCTFIELDS) => {
+        (Expr::Column(name), _) if let Some((schema, shape)) = scope.capture(name) => {
             let Some(dt) = schema.get(name).filter(|dt| comparable(dt)) else {
-                return Some(Node::gap("row column has no independent dtype"));
+                return Some(Node::gap("captured column has no independent dtype"));
+            };
+            let binding = if shape == Shape::Scalar {
+                "row_column"
+            } else {
+                "frame_column"
             };
             Some(Node {
                 name: Some(name.clone()),
                 single: true,
                 operand: Some(Operand::Typed(dt.clone())),
-                description: json!({"binding": "row_column", "column": name.as_str(), "dtype": describe(dt)}),
+                description: json!({"binding": binding, "column": name.as_str(), "dtype": describe(dt)}),
             })
         },
         (Expr::Column(_), Binding::Element { .. }) => {
             Some(Node::gap("column capture in element scope"))
         },
         #[cfg(feature = "dtype-struct")]
-        (Expr::Column(_), Binding::Fields(_)) => Some(Node::gap("column capture in struct scope")),
+        (Expr::Column(_), Binding::Fields { .. }) => {
+            Some(Node::gap("column capture in struct scope"))
+        },
         _ => None,
     }
 }
@@ -140,23 +164,15 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
     match expr {
         Expr::Element if matches!(scope, Binding::Element { .. }) => Ok(Shape::Rows),
         #[cfg(feature = "dtype-struct")]
-        Expr::Field(names) if names.len() == 1 && matches!(scope, Binding::Fields(_)) => {
+        Expr::Field(names) if names.len() == 1 && matches!(scope, Binding::Fields { .. }) => {
             Ok(Shape::Rows)
         },
         #[cfg(feature = "dtype-struct")]
         Expr::Field(_) => Err("field binding requires a single name in struct scope"),
-        Expr::Column(_)
-            if matches!(
-                scope,
-                Binding::Element {
-                    row_columns: Some(_),
-                    ..
-                }
-            ) =>
-        {
-            Ok(Shape::Scalar)
-        },
-        Expr::Column(_) => Err("outer column capture in a scoped body"),
+        Expr::Column(name) => scope
+            .capture(name)
+            .map(|(_, shape)| shape)
+            .ok_or("outer column capture in a scoped body"),
         Expr::Literal(LiteralValue::Scalar(_) | LiteralValue::Dyn(_)) => Ok(Shape::Scalar),
         Expr::Filter { .. } => Ok(Shape::Variable),
         Expr::Function {
@@ -212,7 +228,7 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         } => shape(expr),
         Expr::Eval { .. } => Err("nested evaluation scope"),
         #[cfg(feature = "dtype-struct")]
-        Expr::StructEval { .. } => Err("nested evaluation scope"),
+        Expr::StructEval { expr, .. } => shape(expr),
         _ => Err("scoped body shape is not independently known"),
     }
 }
@@ -362,7 +378,7 @@ pub(super) fn eval(
 fn scoped_body(expr: &Expr, scope: Binding<'_>, depth: usize) -> (Node, Option<Shape>) {
     match body_shape(expr, scope, depth) {
         #[cfg(feature = "dtype-struct")]
-        Ok(Shape::Variable) if matches!(scope, Binding::Fields(_)) => (
+        Ok(Shape::Variable) if matches!(scope, Binding::Fields { .. }) => (
             Node::gap("variable-length field cannot be aligned to its struct"),
             None,
         ),
@@ -379,22 +395,21 @@ fn struct_eval(
     scope: Binding<'_>,
     depth: usize,
 ) -> Node {
-    if !matches!(scope, Binding::Frame(_)) {
-        return finish(
-            variant.to_name(),
-            json!({}),
-            Node::gap("nested evaluation scope"),
-            Vec::new(),
-            Err(unsupported("nested evaluation scope")),
-        );
-    }
     let payload = child(expr, scope, depth + 1);
     let mut bodies = Vec::with_capacity(evaluation.len());
     let output = (|| {
         let DataType::Struct(fields) = dtype(&payload, 0)? else {
             return Err(invalid("expected Struct payload").operand(0));
         };
-        let scope = Binding::Fields(fields);
+        // A direct struct column and its frame peers have the same height.
+        let frame_columns = match (scope, expr) {
+            (Binding::Frame(schema), Expr::Column(_)) => Some(schema),
+            _ => None,
+        };
+        let scope = Binding::Fields {
+            fields,
+            frame_columns,
+        };
         bodies.extend(
             evaluation
                 .iter()

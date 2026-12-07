@@ -135,6 +135,11 @@ affinity runs; the lazy fixtures exercise both engines separately.
 per-row frame captures. The same 274 unchanged List/Array eval tests yielded **293** three-way eval
 comparisons per affinity versus **206** in D34, with 177 eval records still unsupported.
 
+[D39](milestones/D39.md) distinguishes frame columns from same-named struct fields. On 46 unchanged
+struct/conditional cases, returned three-way struct-eval comparisons increased from 8 to 70 on each
+affinity. The remaining 16 unsupported records have a child dtype gap, not a missing struct-field
+binding.
+
 **Latest completed full suite (D34, before D36):** 400,413/401,555 three-way agreements and
 123,532/122,361 unsupported observations on streaming/in-memory affinities. Both still have 65
 unexpected findings: 49 strict Struct casts and 16 calls with a planned dtype but rejected operands.

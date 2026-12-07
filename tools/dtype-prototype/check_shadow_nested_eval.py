@@ -148,3 +148,42 @@ def test_contextual_float_uses_bound_element_and_field_dtypes(shadow_report):
         {"float": "2.5"},
     ]
     assert inexact["diagnostic_kind"] == "Unsupported" and inexact["oracle"] is None
+
+
+def test_frame_column_and_struct_field_with_same_name_do_not_alias(shadow_report):
+    f = pl.LazyFrame(
+        {"s": [{"v": 4}, None, {"v": 2}], "v": ["a", "b", "c"]},
+        schema={"s": pl.Struct({"v": pl.Int16}), "v": pl.String},
+    )
+    q = f.select(pl.col("s").struct.with_fields(v=pl.col("v"), original=pl.field("v")))
+    assert q.collect()["s"].to_list() == [
+        {"v": "a", "original": 4},
+        None,
+        {"v": "c", "original": 2},
+    ]
+    derived = f.select(pl.col("s").first().struct.eval(pl.col("v")))
+    assert derived.collect_schema() == {"s": pl.Struct({"v": pl.String})}
+    report = shadow_report()
+    (r,) = report["records"]
+    assert_typed(r, {"Struct": [["v", "String"], ["original", "Int16"]]})
+    col, field = r["inputs"][1:]
+    assert col["binding"] == "frame_column" and col["dtype"] == "String"
+    assert field["binding"] == "field" and field["dtype"] == "Int16"
+    (r,) = report["schema_records"]
+    assert r["diagnostic_kind"] == "Unsupported" and r["oracle"] is None
+
+
+def test_element_can_supply_a_struct_with_its_own_field_scope(shadow_report):
+    inner = pl.Struct({"x": pl.Int8})
+    e = pl.element()
+    f = pl.LazyFrame(
+        {"a": [[{"x": 4}, None]], "x": ["frame"]},
+        schema={"a": pl.Array(inner, 2), "x": pl.String},
+    )
+    q = f.select(pl.col("a").arr.eval(e.struct.eval(pl.field("x").cast(pl.Int16))))
+    assert q.collect()["a"].to_list() == [[{"x": 4}, None]]
+    (r,) = shadow_report()["records"]
+    assert_typed(r, {"Array": [{"Struct": [["x", "Int16"]]}, 2]})
+    receiver, field = r["inputs"][1]["inputs"]
+    assert receiver == {"binding": "element", "dtype": {"Struct": [["x", "Int8"]]}}
+    assert field["inputs"] == [{"binding": "field", "field": "x", "dtype": "Int8"}]

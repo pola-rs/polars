@@ -126,7 +126,7 @@ def test_struct_eval_rejects_missing_bound_field(shadow_report):
     assert record["inputs"][1]["field"] == "missing"
 
 
-def test_element_bindings_do_not_change_struct_capture_or_expansion(
+def test_scoped_bindings_do_not_expand_multiple_struct_fields(
     shadow_report,
 ):
     frame = pl.LazyFrame(
@@ -162,9 +162,14 @@ def test_element_bindings_do_not_change_struct_capture_or_expansion(
         ]
         assert_typed(records[0], {"List": "List(Int64)"})
         assert_typed(records[1], "List(Int64)")
-        for r in records[2:]:
-            assert r["diagnostic_kind"] == "Unsupported"
-            assert r["oracle"] is None and r["planned"] is None and r["actual"] is None
+        multiple = records[2]
+        assert multiple["diagnostic_kind"] == "Unsupported"
+        assert (
+            multiple["oracle"] is None
+            and multiple["planned"] is None
+            and multiple["actual"] is None
+        )
+        assert_typed(records[3], {"Struct": [["outer", "Int64"]]})
         assert records[1]["inputs"][1]["inputs"][1] == {
             "binding": "row_column",
             "column": "outer",
