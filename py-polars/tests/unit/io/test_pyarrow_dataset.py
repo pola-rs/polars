@@ -283,13 +283,27 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
 
     # Exactly-equivalent `Float64` arithmetic pushes fully, without a residual.
-    df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
+    # `>` and `>=` also match NaN, which Polars orders above all values. Parity is
+    # required throughout.
+    df = pl.DataFrame({"a": [1.0, 2.0, 3.0, float("nan")], "b": [10.0] * 4})
     dset = ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
 
     for pred, expected_expr in [
-        (pl.col("a") * 2 > 4.0, "(multiply_checked(a, 2) > 4)"),
-        (pl.col("a") + pl.col("b") > 25.0, "(add_checked(a, b) > 25)"),
-        (pl.col("b") - pl.col("a") > 18.0, "(subtract_checked(b, a) > 18)"),
+        (pl.col("a") * 2 < 4.0, "(multiply_checked(a, 2) < 4)"),
+        (pl.col("a") + pl.col("b") == 12.0, "(add_checked(a, b) == 12)"),
+        (pl.col("b") - pl.col("a") <= 8.0, "(subtract_checked(b, a) <= 8)"),
+        (
+            pl.col("a") * 2 > 4.0,
+            "((multiply_checked(a, 2) > 4) or is_nan(multiply_checked(a, 2)))",
+        ),
+        (
+            pl.col("a") + pl.col("b") > 25.0,
+            "((add_checked(a, b) > 25) or is_nan(add_checked(a, b)))",
+        ),
+        (
+            pl.col("b") - pl.col("a") >= 18.0,
+            "((subtract_checked(b, a) >= 18) or is_nan(subtract_checked(b, a)))",
+        ),
     ]:
         q = pl.scan_pyarrow_dataset(dset).filter(pred)
 
@@ -1343,3 +1357,124 @@ def test_pyarrow_dataset_categorical_literal() -> None:
             pl.col("s") < pl.lit("b", dtype),
         ]:
             assert_frame_equal(dataset.filter(predicate).collect(), df.head(1))
+
+
+def _pyarrow_pushed(
+    df: pl.DataFrame, predicate: pl.Expr, capfd: pytest.CaptureFixture[str]
+) -> bool:
+    dataset = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
+    capfd.readouterr()
+    result = dataset.filter(predicate).collect()
+    capture = capfd.readouterr().err
+    assert_frame_equal(result, df.filter(predicate))
+    return "residual predicate: None" in capture
+
+
+def test_pyarrow_dataset_zone_mismatch_raises_like_polars() -> None:
+    df = pl.DataFrame({"ts": pl.Series([datetime(2024, 1, 2, 17)])}).with_columns(
+        pl.col("ts").dt.replace_time_zone("UTC")
+    )
+    literal = datetime(2024, 1, 2, 12, tzinfo=ZoneInfo("America/New_York"))
+    dataset = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    with pytest.raises(pl.exceptions.SchemaError):
+        df.filter(pl.col("ts") == literal)
+    with pytest.raises(pl.exceptions.SchemaError):
+        dataset.filter(pl.col("ts") == literal).collect()
+
+
+def test_pyarrow_dataset_float_comparisons_order_nan_like_polars(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    nan = float("nan")
+    inf = float("inf")
+    df = pl.DataFrame(
+        {"f": [nan, -0.0, 0.0, 1.0, None, inf, -inf], "i": [1, 2, 3, 4, 5, 6, 7]},
+        schema={"f": pl.Float64, "i": pl.Int64},
+    )
+    f = pl.col("f")
+
+    # Comparisons with a number or NaN literal, on either side, are pushed in a form
+    # that matches Polars (NaN is the largest value and equal to itself) for NaN, null
+    # and numbers, also under `~`.
+    for c in [0.0, inf, nan]:
+        for pred in [
+            f < c,
+            f <= c,
+            f == c,
+            f != c,
+            f > c,
+            f >= c,
+            pl.lit(c) < f,
+            pl.lit(c) <= f,
+            pl.lit(c) == f,
+            pl.lit(c) != f,
+            pl.lit(c) > f,
+            pl.lit(c) >= f,
+        ]:
+            _pyarrow_scan_matches_eager(df, pred)
+            assert _pyarrow_pushed(df, pred, capfd), pred
+
+    df32 = df.with_columns(pl.col("f").cast(pl.Float32))
+    for pred in [f > 0.5, f >= nan, f < nan, f == nan, f != nan, f > nan, f <= nan]:
+        _pyarrow_scan_matches_eager(df32, pred)
+        assert _pyarrow_pushed(df32, pred, capfd), pred
+
+    # `is_between` with non-NaN bounds is false for NaN in every closed mode.
+    closed_modes: list[ClosedInterval] = ["both", "left", "right", "none"]
+    for closed in closed_modes:
+        pred = f.is_between(0.0, 1.0, closed=closed)
+        _pyarrow_scan_matches_eager(df, pred)
+        assert _pyarrow_pushed(df, pred, capfd), pred
+
+    # Everything else with a float operand stays in the engine.
+    for pred in [f.is_between(0.0, nan), f < pl.col("f")]:
+        _pyarrow_scan_matches_eager(df, pred)
+        assert not _pyarrow_pushed(df, pred, capfd), pred
+
+
+def test_pyarrow_predicate_string_float_comparisons_match_polars() -> None:
+    nan = float("nan")
+    inf = float("inf")
+    df = pl.DataFrame(
+        {"f": [nan, -0.0, 0.0, 1.0, None, inf, -inf]}, schema={"f": pl.Float64}
+    )
+    table = df.to_arrow(compat_level=pl.CompatLevel.oldest())
+    f = pl.col("f")
+
+    def string_filter(pred: pl.Expr) -> pl.DataFrame:
+        text = pred._pyexpr.to_pyarrow_predicate(df.schema, list_limit=None)
+        assert text is not None, pred
+        return pl.DataFrame(table.filter(eval(text, {"pa": pa})))
+
+    # `inf` has no Python literal, so only 0.0 and NaN are rendered.
+    for c in [0.0, nan]:
+        for pred in [
+            f > c,
+            f >= c,
+            f < c,
+            f <= c,
+            f == c,
+            f != c,
+            pl.lit(c) < f,
+            pl.lit(c) >= f,
+        ]:
+            assert_frame_equal(string_filter(pred), df.filter(pred))
+            assert_frame_equal(string_filter(~pred), df.filter(~pred))
+
+    # A NaN bound is not a Python literal.
+    pred = f.is_between(0.0, nan)
+    assert pred._pyexpr.to_pyarrow_predicate(df.schema, list_limit=None) is None
+
+
+def test_pyarrow_predicate_string_float_column_comparison_declined() -> None:
+    schema = {"a": pl.Float64, "b": pl.Float64}
+    a, b = pl.col("a"), pl.col("b")
+
+    # PyArrow never matches NaN, so neither side can be pushed down unless the
+    # other is a non-NaN literal.
+    for pred in [a > b, a >= b, b < a, a == b, a != b]:
+        assert pred._pyexpr.to_pyarrow_predicate(schema, list_limit=None) is None

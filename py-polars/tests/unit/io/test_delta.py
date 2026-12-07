@@ -1552,6 +1552,40 @@ def test_scan_delta_use_pyarrow_float_literals(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_nan_between_bound(tmp_path: Path) -> None:
+    df = pl.DataFrame({"f": [float("nan"), 1.0, None, 2.5]})
+    df.write_delta(tmp_path)
+
+    # The string predicate is `eval`ed, and NaN is not a Python literal.
+    for predicate in [
+        pl.col("f").is_between(0.0, float("nan")),
+        pl.col("f") > 1.0,
+        pl.col("f") <= float("nan"),
+    ]:
+        assert_frame_equal(
+            pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect(),
+            df.filter(predicate),
+            check_row_order=False,
+        )
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_float_column_comparison(tmp_path: Path) -> None:
+    nan = float("nan")
+    df = pl.DataFrame({"a": [nan, nan, 1.0, 2.0, None], "b": [1.0, nan, nan, 1.0, 1.0]})
+    df.write_delta(tmp_path)
+
+    # Polars orders NaN above all values, PyArrow's comparisons never match it.
+    a, b = pl.col("a"), pl.col("b")
+    for predicate in [a > b, a >= b, b < a, b <= a, a == b, a != b]:
+        assert_frame_equal(
+            pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect(),
+            df.filter(predicate),
+            check_row_order=False,
+        )
+
+
 def test_scan_delta_predicate_pushdown_struct_column_27857(tmp_path: Path) -> None:
     df = pl.DataFrame(
         {
