@@ -1298,20 +1298,16 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
-    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. It does not fit in
-    # nanoseconds either, so it stays in Polars.
+    # Multiplying this value by 1000 wraps to 1000 us, or 1 ms. Compared in its own
+    # unit it is pushed to PyArrow, which gives the same rows (only Lance converts every
+    # timestamp to nanoseconds and overflows).
     value = 2**61 + 1
     dtype = pl.Datetime("ms")
     df = pl.DataFrame({"t": pl.Series([1, value, None], dtype=dtype)})
-    _pyarrow_scan_matches_eager(
-        df, pl.col("t") == pl.lit(value, dtype), capfd, pushed=False
-    )
+    _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df,
-        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
-        capfd,
-        pushed=False,
+        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
 
 
