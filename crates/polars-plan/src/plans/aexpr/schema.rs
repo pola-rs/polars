@@ -9,6 +9,7 @@ use crate::constants::{
     POLARS_ELEMENT, POLARS_STRUCTFIELDS, get_literal_name, get_pl_element_name,
     get_pl_structfields_name,
 };
+use crate::plans::aexpr::function_expr::schema::SupertypeInputs;
 
 fn validate_expr(node: Node, ctx: &ToFieldContext) -> PolarsResult<()> {
     ctx.arena.get(node).to_field_impl(ctx).map(|_| ())
@@ -355,7 +356,7 @@ impl AExpr {
             Function {
                 function,
                 input,
-                options: _,
+                options,
             } => {
                 #[cfg(feature = "strings")]
                 {
@@ -383,7 +384,15 @@ impl AExpr {
                     )
                 }
 
-                let out = function.get_field(&fields)?;
+                let supertype_inputs = match options.cast_options {
+                    Some(CastingRules::Supertype(options)) => Some(SupertypeInputs {
+                        inputs: input,
+                        arena: ctx.arena,
+                        options,
+                    }),
+                    _ => None,
+                };
+                let out = function.get_field(&fields, supertype_inputs)?;
 
                 Ok(out)
             },

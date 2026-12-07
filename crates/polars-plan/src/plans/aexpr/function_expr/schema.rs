@@ -1,16 +1,23 @@
 #[cfg(feature = "dtype-decimal")]
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::chunked_array::ops::row_encode::rows_dtype;
-use polars_core::utils::materialize_dyn_int;
+use polars_core::utils::{SuperTypeOptions, materialize_dyn_int};
 
 use super::*;
-use crate::plans::conversion::type_coercion::fill_supertype;
+use crate::plans::conversion::type_coercion::{fill_supertype, function_supertype};
 
 impl IRFunctionExpr {
-    pub(crate) fn get_field(&self, fields: &[Field]) -> PolarsResult<Field> {
+    pub(crate) fn get_field(
+        &self,
+        fields: &[Field],
+        supertype_inputs: Option<SupertypeInputs>,
+    ) -> PolarsResult<Field> {
         use IRFunctionExpr::*;
 
-        let mapper = FieldsMapper { fields };
+        let mapper = FieldsMapper {
+            fields,
+            supertype_inputs,
+        };
         match self {
             // Namespaces
             #[cfg(feature = "dtype-array")]
@@ -694,13 +701,25 @@ impl IRFunctionExpr {
     }
 }
 
+/// The inputs of a function whose inputs type coercion casts to their supertype.
+#[derive(Clone, Copy)]
+pub(crate) struct SupertypeInputs<'a> {
+    pub inputs: &'a [ExprIR],
+    pub arena: &'a Arena<AExpr>,
+    pub options: SuperTypeOptions,
+}
+
 pub struct FieldsMapper<'a> {
     fields: &'a [Field],
+    supertype_inputs: Option<SupertypeInputs<'a>>,
 }
 
 impl<'a> FieldsMapper<'a> {
     pub fn new(fields: &'a [Field]) -> Self {
-        Self { fields }
+        Self {
+            fields,
+            supertype_inputs: None,
+        }
     }
 
     pub fn args(&self) -> &[Field] {
@@ -867,9 +886,23 @@ impl<'a> FieldsMapper<'a> {
         Ok(fld)
     }
 
-    /// Map the dtype to the "supertype" of all fields.
+    /// Map the dtype to the dtype that type coercion casts all fields to.
     pub fn map_to_supertype(&self) -> PolarsResult<Field> {
-        let st = args_to_supertype(self.fields)?;
+        let mut options = SuperTypeOptions::default();
+        let inputs = self.supertype_inputs.map(|s| {
+            // Dtypes the function's options forbid are left for type coercion to raise on.
+            options.flags |= s.options.flags;
+            (s.inputs, s.arena)
+        });
+        let mut st = function_supertype(self.fields, inputs, options)?;
+        if let DataType::Unknown(kind) = st {
+            match kind {
+                UnknownKind::Float => st = DataType::Float64,
+                UnknownKind::Int(v) => st = materialize_dyn_int(v).dtype(),
+                UnknownKind::Str => st = DataType::String,
+                _ => {},
+            }
+        }
         let mut first = self.fields[0].clone();
         first.set_dtype(st);
         Ok(first)
@@ -1072,30 +1105,4 @@ impl<'a> FieldsMapper<'a> {
 
         Ok(self)
     }
-}
-
-pub(crate) fn args_to_supertype<D: AsRef<DataType>>(dtypes: &[D]) -> PolarsResult<DataType> {
-    let mut st = dtypes[0].as_ref().clone();
-    for dt in &dtypes[1..] {
-        st = try_get_supertype(&st, dt.as_ref())?
-    }
-
-    match (dtypes[0].as_ref(), &st) {
-        #[cfg(feature = "dtype-categorical")]
-        (cat @ DataType::Categorical(_, _), DataType::String) => st = cat.clone(),
-        _ => {
-            if let DataType::Unknown(kind) = st {
-                match kind {
-                    UnknownKind::Float => st = DataType::Float64,
-                    UnknownKind::Int(v) => {
-                        st = materialize_dyn_int(v).dtype();
-                    },
-                    UnknownKind::Str => st = DataType::String,
-                    _ => {},
-                }
-            }
-        },
-    }
-
-    Ok(st)
 }
