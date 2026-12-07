@@ -1,17 +1,69 @@
 use polars_core::prelude::row_encode::rows_dtype;
-use polars_core::prelude::{DataType, IdxSize};
+use polars_core::prelude::{DataType, IdxSize, Schema};
 #[cfg(feature = "dtype-struct")]
 use polars_core::prelude::{Field, PlIndexSet};
 use polars_core::utils::materialize_dyn_int;
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported, validate_concrete};
 use serde_json::{Value, json};
 
-use super::describe;
+use super::name_binding::{MAX_METADATA, MAX_OUTPUTS, bound_metadata};
+use super::{Binding, Node, child, describe, representation_node};
+use crate::constants::{POLARS_ELEMENT, POLARS_STRUCTFIELDS};
 use crate::dsl::{
-    ArrayDataTypeFunction, DataTypeExpr, DataTypeFunction, DataTypeSelector, FunctionExpr as F,
-    StructDataTypeFunction,
+    ArrayDataTypeFunction, DataTypeExpr, DataTypeFunction, DataTypeSelector, Expr,
+    FunctionExpr as F, Selector, StructDataTypeFunction,
 };
 use crate::plans::{RowEncodingOutputType, RowEncodingVariant};
+
+/// Bind the wildcard as ordered inputs to one row encoder, not as output expansion.
+pub(super) fn observe_row_wildcard(root: &Expr, schema: &Schema) -> Option<Node> {
+    let Expr::Function {
+        input,
+        function:
+            function @ F::RowEncode {
+                variant:
+                    RowEncodingVariant::Ordered {
+                        descending,
+                        nulls_last,
+                    },
+                output: RowEncodingOutputType::AlwaysBinaryOffset,
+                encode_nulls,
+                ..
+            },
+    } = root
+    else {
+        return None;
+    };
+    if !matches!(input.as_slice(), [Expr::Selector(Selector::Wildcard)])
+        || schema.len() > MAX_OUTPUTS
+        || schema.contains(POLARS_ELEMENT)
+        || schema.contains(POLARS_STRUCTFIELDS)
+        || [descending, nulls_last, encode_nulls]
+            .into_iter()
+            .flatten()
+            .any(|flags| flags.len() > MAX_OUTPUTS)
+    {
+        return None;
+    }
+    let first = schema.iter_names().next()?;
+
+    let mut budget = MAX_METADATA;
+    for (name, dtype) in schema.iter() {
+        budget = budget.checked_sub(name.len())?;
+        bound_metadata(dtype, 0, &mut budget)?;
+    }
+
+    // The function inherits the first input's name.
+    let args = schema
+        .iter_names()
+        .map(|name| child(&Expr::Column(name.clone()), Binding::Frame(schema), 1));
+    let mut node = representation_node(function, args);
+    if !node.single || node.dtype().is_none() || node.name.as_ref() != Some(first) {
+        return None;
+    }
+    node.description["input_selector"] = json!({"kind": "Wildcard"});
+    Some(node)
+}
 
 pub(super) fn infer(f: &F, inputs: &[Operand]) -> Result<DataType, Diagnostic> {
     use DataType::*;

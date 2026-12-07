@@ -1100,7 +1100,27 @@ impl Observation {
             let single_node = if is_expanded {
                 None
             } else {
-                call(expr, Binding::Frame(schema), 0)
+                let bound = if let DslPlan::Select { options, .. } = plan
+                    && exprs.len() == 1
+                    && wrappers.iter().all(|e| matches!(e, Expr::Alias(..)))
+                {
+                    match expr {
+                        Expr::BinaryExpr { .. } => binary::select_root(expr, schema),
+                        _ if wrappers.is_empty()
+                            && input_steps.is_empty()
+                            && !options.run_parallel
+                            && options.duplicate_check
+                            && options.should_broadcast
+                            && !options.maintain_dataframe_height =>
+                        {
+                            representation::observe_row_wildcard(expr, schema)
+                        },
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                bound.or_else(|| call(expr, Binding::Frame(schema), 0))
             };
             for (expansion_index, node) in expanded
                 .into_iter()

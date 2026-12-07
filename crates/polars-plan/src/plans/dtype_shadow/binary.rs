@@ -1,7 +1,78 @@
-use polars_core::prelude::DataType;
-use polars_dtype_spec::{Diagnostic, Operand, Operation, malformed, resolve, unsupported};
+use std::sync::Arc;
 
+use polars_core::prelude::{DataType, Schema};
+use polars_dtype_spec::{Diagnostic, Operand, Operation, malformed, resolve, unsupported};
+use serde_json::json;
+
+use super::name_binding::{MAX_METADATA, bound_metadata};
+use super::{Binding, Node, call};
+use crate::constants::{POLARS_ELEMENT, POLARS_STRUCTFIELDS, get_literal_name};
 use crate::prelude::*;
+
+pub(super) fn select_root(expr: &Expr, schema: &Schema) -> Option<Node> {
+    let Expr::BinaryExpr { left, op, right } = expr else {
+        return None;
+    };
+    let first = |expr: &Expr| {
+        matches!(expr, Expr::Selector(Selector::ByIndex { indices, strict: true })
+            if indices.as_ref() == [0])
+    };
+    let (index, peer) = if first(left) {
+        (0, right.as_ref())
+    } else if first(right) {
+        (1, left.as_ref())
+    } else {
+        return None;
+    };
+
+    // Native expansion treats index zero as Element before dropping reserved fields.
+    if schema.contains(POLARS_ELEMENT) || schema.contains(POLARS_STRUCTFIELDS) {
+        return None;
+    }
+    let (name, dtype) = schema.get_at_index(0)?;
+    let mut budget = MAX_METADATA.checked_sub(name.len())?;
+    bound_metadata(dtype, 0, &mut budget)?;
+
+    let peer_dtype = match peer {
+        Expr::Column(name) => {
+            budget = budget.checked_sub(name.len())?;
+            Some(schema.get(name)?)
+        },
+        Expr::Literal(LiteralValue::Scalar(scalar)) => {
+            budget = budget.checked_sub(get_literal_name().len())?;
+            Some(scalar.dtype())
+        },
+        Expr::Literal(LiteralValue::Series(series)) => {
+            budget = budget.checked_sub(series.name().len())?;
+            Some(series.dtype())
+        },
+        Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(_) | DynLiteralValue::Float(_))) => {
+            // Enough for the full decimal spelling of an i128 or f64.
+            budget.checked_sub(get_literal_name().len() + 512)?;
+            None
+        },
+        _ => return None,
+    };
+    if let Some(dtype) = peer_dtype {
+        bound_metadata(dtype, 0, &mut budget)?;
+    }
+
+    let column = Arc::new(Expr::Column(name.clone()));
+    let (left, right) = if index == 0 {
+        (column, right.clone())
+    } else {
+        (left.clone(), column)
+    };
+    let bound = Expr::BinaryExpr {
+        left,
+        op: *op,
+        right,
+    };
+    let mut node = call(&bound, Binding::Frame(schema), 0)?;
+    node.description["inputs"][index]["selector"] =
+        json!({"kind": "ByIndex", "indices": [0], "strict": true});
+    Some(node)
+}
 
 pub(super) fn infer(
     op: Operator,
