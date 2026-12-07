@@ -432,7 +432,7 @@ class DeltaDataset:
         )
         # Partition values come from the log, as paths need not be hive-style, so
         # partitioned tables load the add actions even when statistics are not needed.
-        add_actions = None
+        add_actions: pl.DataFrame | None = None
         if load_statistics or partition_columns:
             # The files and their add actions are two reads of a table that may be
             # refreshed in between: pair them by path, not by position. A file
