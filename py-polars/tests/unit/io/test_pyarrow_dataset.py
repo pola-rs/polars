@@ -933,6 +933,43 @@ def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     assert_frame_equal(result, df.filter(predicate))
 
 
+@pytest.mark.parametrize(
+    ("unit", "value"), [("us", 253_402_300_800_000_000), ("ns", 1)]
+)
+def test_pyarrow_dataset_extension_as_storage_unzoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    value: int,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # The first value is year 10000, past Python's datetime range, the second
+    # is not a whole microsecond.
+    table = _storage_extension_table(
+        pa.array([0, value, 2 * value, None], type=pa.timestamp(unit))
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    dtype = pl.Datetime(unit)
+    column = pl.col("t")
+    lit = pl.lit(value, dtype)
+    for predicate in (
+        column == lit,
+        column.is_between(lit, lit),
+        column.is_in(pl.lit(pl.Series([value], dtype=dtype)).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+    predicate = (column == lit) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
     table = pa.table(
         {
