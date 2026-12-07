@@ -8,7 +8,7 @@ The IR inventory is not added to this denominator. Production inference is uncha
 
 | Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
 | ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D40–D42)                                      | 1,406 passed, 8 skipped, 17 xfailed | 1,407 passed, 8 skipped, 16 xfailed |
+| Strict focused suite (D43/D44)                                      | 1,418 passed, 8 skipped, 17 xfailed | 1,419 passed, 8 skipped, 16 xfailed |
 | Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
@@ -155,11 +155,25 @@ agreement on replay. A separate review probe found that a wrapper around a weak 
 its standalone `Int32` dtype to its parent, incorrectly predicting `Int32` instead of `UInt8`. The
 checker now declines that composition rather than guessing the contextual width.
 
+[D43](milestones/D43.md) covers typed float widening in `index_of`: the remaining 26 refusals in the
+two unchanged float lookup cases became 18 returned agreements and eight schema-only agreements per
+affinity. Typed narrowing is rejected even for a value that would fit. [D44](milestones/D44.md) uses
+scoped row or scalar shape for `fill_null` without assuming that two variable-length operands align.
+On the 274 unchanged List/Array eval tests, the joined build now has 405 returned three-way eval
+records and 37 unsupported per affinity (vs 206 and 320 in D34).
+
 **Earlier full suite (D34, before D36):** 400,413/401,555 three-way agreements and 123,532/122,361
 unsupported observations on streaming/in-memory affinities. Both still have 65 unexpected findings:
 49 strict Struct casts and 16 calls with a planned dtype but rejected operands. Full pytest reported
 48/20 failures plus 32 teardown errors per affinity. These runs had no observer errors. No exception
 was added and production inference remains unchanged.
+
+**Full suite after the D39 corrections and D40–D42:** 394,730/396,148 three-way agreements and
+116,965/115,390 unsupported root records (streaming/in-memory affinity). The three list-filter
+regressions are gone. All 65 remaining unexpected records per lane match D34 when compared without
+worker, query and engine labels; there were no observer errors or coverage-gate gaps. Full pytest
+was not green: 49/19 failed tests and 32 teardown errors per lane. Generated-input totals are not a
+before/after count of newly supported type signatures.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,

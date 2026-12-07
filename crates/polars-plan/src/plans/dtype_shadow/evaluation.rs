@@ -222,6 +222,21 @@ fn body_shape(expr: &Expr, scope: Binding<'_>, depth: usize) -> Result<Shape, &'
         } => Ok(shape(predicate)?
             .broadcast(shape(truthy)?)
             .broadcast(shape(falsy)?)),
+        Expr::Function {
+            function: FunctionExpr::FillNull,
+            input,
+        } => {
+            let [receiver, fill] = input.as_slice() else {
+                return Err("scoped fill_null requires a receiver and a fill value");
+            };
+            let (receiver, fill) = (shape(receiver)?, shape(fill)?);
+            match (receiver, fill) {
+                (Shape::Scalar, _) | (_, Shape::Scalar) | (Shape::Rows, Shape::Rows) => {
+                    Ok(receiver.broadcast(fill))
+                },
+                _ => Err("scoped fill_null cannot align variable-length non-scalar operands"),
+            }
+        },
         Expr::Agg(aggregate) => {
             shape(super::aggregate::describe(aggregate).2)?;
             Ok(Shape::Scalar)
