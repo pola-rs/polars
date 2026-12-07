@@ -674,6 +674,25 @@ fn anyvalue_to_py<'py>(py: Python<'py>, av: AnyValue<'_>) -> Option<Bound<'py, P
     }
 }
 
+/// `is_nan` of a float column. The Arrow field may be dictionary encoded, which
+/// has no `is_nan` kernel: casting to the float type is a no-op on a plain column
+/// and decodes a dictionary one. Other types are used as they are.
+fn float_is_nan<'py>(
+    py: Python<'py>,
+    column: &Bound<'py, PyAny>,
+    dtype: &DataType,
+) -> Option<Bound<'py, PyAny>> {
+    let pa = py.import("pyarrow").ok()?;
+    let column = match dtype {
+        DataType::Float16 => column.call_method1("cast", (pa.call_method0("float16").ok()?,)),
+        DataType::Float32 => column.call_method1("cast", (pa.call_method0("float32").ok()?,)),
+        DataType::Float64 => column.call_method1("cast", (pa.call_method0("float64").ok()?,)),
+        _ => Ok(column.clone()),
+    }
+    .ok()?;
+    column.call_method0("is_nan").ok()
+}
+
 #[cfg(feature = "is_in")]
 fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
@@ -712,21 +731,7 @@ fn series_to_pyarrow_isin<'py>(
     if !needle_dtype.is_float() || nulls_equal {
         return None;
     }
-    // The Arrow field may be dictionary encoded, which has no `is_nan` kernel.
-    // Casting to the float type is a no-op on a plain column and decodes a
-    // dictionary one.
-    let pa = py.import("pyarrow").ok()?;
-    let float_type = match needle_dtype {
-        DataType::Float16 => pa.call_method0("float16"),
-        DataType::Float32 => pa.call_method0("float32"),
-        _ => pa.call_method0("float64"),
-    }
-    .ok()?;
-    let is_nan = needle
-        .call_method1("cast", (float_type,))
-        .ok()?
-        .call_method0("is_nan")
-        .ok()?;
+    let is_nan = float_is_nan(py, needle, needle_dtype)?;
     if items.is_empty() {
         return Some(is_nan);
     }
@@ -939,14 +944,17 @@ fn aexpr_to_pyarrow_impl<'py>(
             function, input, ..
         } => {
             let input = input.first()?;
+            let input_dtype = input
+                .dtype(schema, expr_arena)
+                .ok()
+                .unwrap_or(&DataType::Null);
             if matches!(
                 function, // note: only applies to primitive (non-decimal) numeric types
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
-            ) {
-                let dtype = input.dtype(schema, expr_arena).ok()?;
-                if !dtype.is_primitive_numeric() && !dtype.is_null() {
-                    return None;
-                }
+            ) && !input_dtype.is_primitive_numeric()
+                && !input_dtype.is_null()
+            {
+                return None;
             }
             let input = convert(input.node())?;
 
@@ -964,13 +972,13 @@ fn aexpr_to_pyarrow_impl<'py>(
                     .call_method0("__invert__")
                     .ok(),
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan) => {
-                    input.call_method0("is_nan").ok()
+                    float_is_nan(py, &input, &input_dtype)
                 },
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => input
-                    .call_method0("is_nan")
-                    .ok()?
-                    .call_method0("__invert__")
-                    .ok(),
+                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => {
+                    float_is_nan(py, &input, &input_dtype)?
+                        .call_method0("__invert__")
+                        .ok()
+                },
                 _ => None,
             }
         },
