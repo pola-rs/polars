@@ -95,8 +95,8 @@ impl InitializedState {
     }
 
     /// Whether the file is read through the async prefetch pipeline. Uncompressed in-memory data
-    /// (memory-mapped local files, or small cloud files fetched during initialization) is read
-    /// directly.
+    /// (in-memory or memory-mapped input, or small cloud files fetched during initialization) is
+    /// read directly.
     pub(crate) fn uses_async_prefetch(&self) -> bool {
         !(matches!(self.byte_source.as_ref(), DynByteSource::Buffer(_))
             && self.compression.is_none())

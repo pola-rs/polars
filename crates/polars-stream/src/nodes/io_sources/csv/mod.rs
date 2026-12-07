@@ -207,6 +207,7 @@ impl FileReader for CsvFileReader {
                         prefetch_current_all_spawned,
                         strategy: fetch_strategy,
                         local_prefetch_limit,
+                        ramp_local_reads: false,
                         progressive_carry,
                         reverse: false,
                     };

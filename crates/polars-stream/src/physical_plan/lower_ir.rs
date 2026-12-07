@@ -1062,6 +1062,7 @@ fn lower_ir_inner(
                             slice_ramp_batches: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
+                            file_read_context: std::sync::OnceLock::new(),
                         },
                     ) as _,
                     #[cfg(feature = "python")]
