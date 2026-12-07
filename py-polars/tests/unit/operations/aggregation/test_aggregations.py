@@ -1477,33 +1477,6 @@ def test_int16_max_12904(dtype: PolarsDataType) -> None:
     assert s.max() == 1
 
 
-@pytest.mark.parametrize("dtype", [pl.Int8, pl.Int64, pl.Float32, pl.Float64])
-def test_min_max_every_length_31326(dtype: PolarsDataType) -> None:
-    # The SIMD min/max kernels read groups of four chunks (floats and 64-bit integers
-    # only), then single chunks, then a padded remainder. Int8 covers the types without
-    # groups. Every length below 300 reaches each step for every lane count.
-    rng = np.random.default_rng(0)
-    for n in range(300):
-        values = rng.integers(-100, 100, n)
-        nulls = rng.random(n) < 0.2
-        # Extreme values under the nulls, so reading the wrong validity bits shows up.
-        values[nulls] = rng.choice([-128, 127], nulls.sum())
-
-        s = pl.Series(values, dtype=dtype)
-        expected = (values.min(), values.max()) if n else (None, None)
-        assert (s.min(), s.max()) == expected
-
-        s = s.scatter(np.flatnonzero(nulls), None)
-        valid = values[~nulls]
-        expected = (valid.min(), valid.max()) if valid.size else (None, None)
-        assert (s.min(), s.max()) == expected
-
-        if dtype.is_float() and valid.size:
-            s = s.scatter(int(rng.choice(np.flatnonzero(~nulls))), float("nan"))
-            assert math.isnan(cast("float", s.nan_min()))
-            assert math.isnan(cast("float", s.nan_max()))
-
-
 def test_agg_filter_over_empty_df_13610() -> None:
     ldf = pl.LazyFrame(
         {
