@@ -835,6 +835,79 @@ def test_pyarrow_dataset_extension_date_comparisons_stay_in_polars() -> None:
         assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
 
 
+class _StorageExtension(pa.ExtensionType):  # type: ignore[misc]
+    def __init__(self, storage_type: pa.DataType) -> None:
+        super().__init__(storage_type, "tests.pyarrow_dataset_storage")
+
+    def __arrow_ext_serialize__(self) -> bytes:
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(
+        cls, storage_type: pa.DataType, serialized: bytes
+    ) -> _StorageExtension:
+        return cls(storage_type)
+
+
+# Polars loads this extension as its plain storage type, so only the Arrow field
+# still tells that PyArrow cannot compare it to a scalar.
+pl.register_extension_type("tests.pyarrow_dataset_storage", as_storage=True)
+
+
+def _storage_extension_table(storage: pa.Array) -> pa.Table:
+    ext = pa.ExtensionArray.from_storage(_StorageExtension(storage.type), storage)
+    return pa.table({"t": ext, "id": list(range(len(storage)))})
+
+
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_pyarrow_dataset_extension_as_storage_zoned_comparisons_stay_in_polars(
+    unit: TimeUnit,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    table = _storage_extension_table(
+        pa.array([0, 1, 2, None], type=pa.timestamp(unit, "UTC"))
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    assert scan.collect_schema()["t"] == pl.Datetime(unit, "UTC")
+    dtype = pl.Datetime(unit, "UTC")
+    column = pl.col("t")
+    one = pl.lit(1, dtype)
+    for predicate in (
+        column == one,
+        column.is_between(one, one),
+        column.is_in(pl.lit(pl.Series([1], dtype=dtype)).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+    predicate = (column == one) & (pl.col("id") > 0)
+    capfd.readouterr()
+    result = scan.filter(predicate).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in log
+    assert_frame_equal(result, df.filter(predicate))
+
+
+def test_pyarrow_dataset_extension_as_storage_date_comparisons_stay_in_polars() -> None:
+    table = _storage_extension_table(
+        pa.array([date(2024, 1, 1), date(2024, 1, 2), None], pa.date32())
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    column = pl.col("t")
+    for predicate in (
+        column == date(2024, 1, 2),
+        column.is_in(pl.lit(pl.Series([date(2024, 1, 2)])).implode()),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+        assert df.filter(predicate)["id"].to_list() == [1]
+
+
 @pytest.mark.parametrize("unit", ["ms", "us"])
 def test_pyarrow_dataset_extension_timestamp_unzoned_comparisons_stay_in_polars(
     unit: TimeUnit,
