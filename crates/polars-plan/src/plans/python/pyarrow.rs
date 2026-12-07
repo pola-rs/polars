@@ -641,7 +641,7 @@ fn fits_in_nanoseconds(value: i64, unit: TimeUnit) -> bool {
 fn anyvalue_to_py<'py>(
     py: Python<'py>,
     av: AnyValue<'_>,
-    lance_semantics: bool,
+    #[cfg_attr(not(feature = "dtype-datetime"), allow(unused_variables))] lance_semantics: bool,
 ) -> Option<Bound<'py, PyAny>> {
     use pyo3::IntoPyObjectExt;
 
@@ -765,7 +765,14 @@ pub fn aexpr_to_pyarrow<'py>(
     schema: &Schema,
 ) -> Option<Bound<'py, PyAny>> {
     aexpr_to_pyarrow_with_native_temporal_fields(
-        py, pc, predicate, expr_arena, schema, &[], &[], false,
+        py,
+        pc,
+        predicate,
+        expr_arena,
+        schema,
+        &[],
+        &[],
+        false,
     )
 }
 
@@ -935,7 +942,10 @@ fn aexpr_to_pyarrow_impl<'py>(
                     return None;
                 },
                 IsInHaystack::Series(s) => col
-                    .call_method1("isin", (series_to_pyarrow_values(py, &s, lance_semantics)?,))
+                    .call_method1(
+                        "isin",
+                        (series_to_pyarrow_values(py, &s, lance_semantics)?,),
+                    )
                     .ok()?,
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
