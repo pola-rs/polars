@@ -8,7 +8,7 @@ The IR inventory is not added to this denominator. Production inference is uncha
 
 | Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
 | ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D36/D37)                                      | 1,361 passed, 8 skipped, 17 xfailed | 1,362 passed, 8 skipped, 16 xfailed |
+| Strict focused suite (D40–D42)                                      | 1,406 passed, 8 skipped, 17 xfailed | 1,407 passed, 8 skipped, 16 xfailed |
 | Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
 | Distinct paths witnessed in the union                               |                                 437 |                                 437 |
 | Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
@@ -140,11 +140,26 @@ struct/conditional cases, returned three-way struct-eval comparisons increased f
 affinity. The remaining 16 unsupported records have a child dtype gap, not a missing struct-field
 binding.
 
-**Latest completed full suite (D34, before D36):** 400,413/401,555 three-way agreements and
-123,532/122,361 unsupported observations on streaming/in-memory affinities. Both still have 65
-unexpected findings: 49 strict Struct casts and 16 calls with a planned dtype but rejected operands.
-Full pytest reported 48/20 failures plus 32 teardown errors per affinity. These runs had no observer
-errors. No exception was added and production inference remains unchanged.
+**D40–D42:** The 325 unchanged tests covering eval, struct fields, float lookups, and three legacy
+list-filter regressions passed per affinity, with no unexpected comparisons. Within those tests,
+[integer literal typing](milestones/D40.md) converted the 16 remaining struct refusals into 16
+returned three-way comparisons. [Float lookup needles](milestones/D41.md) gained 128 returned
+comparisons and 64 schema-only matches. In the six unchanged rank/null-count parameter cases,
+[scoped shape proofs](milestones/D42.md) converted all 36 returned observations. Across the 274
+List/Array eval tests, there are now 391 returned three-way comparisons and 55 unsupported eval
+records per affinity. These are counts of observations, not distinct signatures.
+
+The pre-fix D39 full run reported three new disagreements on each affinity, all due to an empty
+column name being misinterpreted as a frame capture in an element body. All three now have three-way
+agreement on replay. A separate review probe found that a wrapper around a weak integer could pass
+its standalone `Int32` dtype to its parent, incorrectly predicting `Int32` instead of `UInt8`. The
+checker now declines that composition rather than guessing the contextual width.
+
+**Earlier full suite (D34, before D36):** 400,413/401,555 three-way agreements and 123,532/122,361
+unsupported observations on streaming/in-memory affinities. Both still have 65 unexpected findings:
+49 strict Struct casts and 16 calls with a planned dtype but rejected operands. Full pytest reported
+48/20 failures plus 32 teardown errors per affinity. These runs had no observer errors. No exception
+was added and production inference remains unchanged.
 
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
