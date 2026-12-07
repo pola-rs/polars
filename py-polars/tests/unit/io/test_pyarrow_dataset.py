@@ -714,6 +714,56 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     )
 
 
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_pyarrow_dataset_arrow_seconds_comparisons_use_imported_values(
+    zone: str | None,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+    # This Arrow value imports as 0 ms, so Arrow cannot compare the raw seconds
+    # directly or safely promote them to milliseconds.
+    table = pa.table(
+        {
+            "t": pa.array([2**61, 1, 2, None], type=pa.timestamp("s", zone)),
+            "id": [0, 1, 2, 3],
+        }
+    )
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.from_arrow(table)
+    dtype = pl.Datetime("ms", zone)
+    column = pl.col("t")
+    zero = pl.lit(0, dtype)
+    one_second = pl.lit(1000, dtype)
+    large_bound = pl.lit(253_402_300_800_001, dtype)
+    for predicate in (
+        column == zero,
+        column < one_second,
+        column < large_bound,
+        column.is_between(zero, one_second),
+        column.is_in(pl.lit(pl.Series([0], dtype=dtype)).implode()),
+    ):
+        capfd.readouterr()
+        result = scan.filter(predicate).collect()
+        assert (
+            "converted pyarrow predicate: <conversion failed>" in capfd.readouterr().err
+        )
+        assert_frame_equal(result, df.filter(predicate))
+
+    predicate = (column < large_bound) & (pl.col("id") > 0)
+    result = scan.filter(predicate).collect()
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression (id > 0)>" in (
+        capfd.readouterr().err
+    )
+    assert_frame_equal(result, df.filter(predicate))
+
+    result = scan.filter(column.is_null()).collect()
+    log = capfd.readouterr().err
+    assert "converted pyarrow predicate: <pyarrow.compute.Expression is_null(t" in log
+    assert "residual predicate: None" in log
+    assert_frame_equal(result, df.filter(column.is_null()))
+
+
 def test_scan_pyarrow_dataset_filter_slice_order() -> None:
     table = pa.table(
         {

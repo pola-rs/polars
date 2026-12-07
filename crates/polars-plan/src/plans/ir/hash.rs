@@ -35,6 +35,7 @@ impl IR {
                         output_schema,
                         with_columns,
                         python_source,
+                        arrow_timestamp_ms_fields,
                         n_rows,
                         predicate,
                         validate_schema,
@@ -55,6 +56,7 @@ impl IR {
                 output_schema.hash(state);
                 with_columns.hash(state);
                 python_source.hash(state);
+                arrow_timestamp_ms_fields.hash(state);
                 n_rows.hash(state);
                 std::mem::discriminant(predicate).hash(state);
                 match predicate {

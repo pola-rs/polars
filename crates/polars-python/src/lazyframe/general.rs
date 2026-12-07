@@ -33,7 +33,9 @@ use crate::expr::ToExprs;
 use crate::expr::datatype::PyDataTypeExpr;
 use crate::expr::selector::PySelector;
 use crate::interop::arrow::to_py::frame_to_struct_arrays;
-use crate::interop::arrow::to_rust::pyarrow_schema_to_rust;
+use crate::interop::arrow::to_rust::{
+    pyarrow_schema_to_rust, pyarrow_schema_to_rust_with_timestamp_ms_fields,
+};
 #[cfg(feature = "json")]
 use crate::io::cloud_options::OptPyCloudOptions;
 #[cfg(feature = "parquet")]
@@ -508,18 +510,27 @@ impl PyLazyFrame {
         explain_name: Option<PyBackedStr>,
         explain_detail: Option<PyBackedStr>,
     ) -> PyResult<Self> {
-        let schema = Arc::new(pyarrow_schema_to_rust(schema)?);
-
-        Ok(LazyFrame::scan_from_python_function(
-            Either::Right(schema),
+        let (schema, timestamp_ms_fields) = if pyarrow {
+            pyarrow_schema_to_rust_with_timestamp_ms_fields(schema)?
+        } else {
+            (pyarrow_schema_to_rust(schema)?, Vec::new())
+        };
+        let mut lf = LazyFrame::scan_from_python_function(
+            Either::Right(Arc::new(schema)),
             scan_fn,
             pyarrow,
             validate_schema,
             is_pure,
             explain_name.as_deref().map(Into::into),
             explain_detail.as_deref().map(Into::into),
-        )
-        .into())
+        );
+        if !timestamp_ms_fields.is_empty() {
+            let DslPlan::PythonScan { options } = &mut lf.logical_plan else {
+                unreachable!()
+            };
+            options.arrow_timestamp_ms_fields = Some(timestamp_ms_fields.into());
+        }
+        Ok(lf.into())
     }
 
     #[staticmethod]

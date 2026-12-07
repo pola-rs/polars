@@ -723,7 +723,27 @@ pub fn aexpr_to_pyarrow<'py>(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
 ) -> Option<Bound<'py, PyAny>> {
-    aexpr_to_pyarrow_impl(py, pc, predicate, expr_arena, schema, true)
+    aexpr_to_pyarrow_with_timestamp_ms_fields(py, pc, predicate, expr_arena, schema, &[])
+}
+
+/// Lower a predicate using the fields known to be native Arrow timestamp[ms].
+pub fn aexpr_to_pyarrow_with_timestamp_ms_fields<'py>(
+    py: Python<'py>,
+    pc: &Bound<'py, PyAny>,
+    predicate: Node,
+    expr_arena: &Arena<AExpr>,
+    schema: &Schema,
+    arrow_timestamp_ms_fields: &[PlSmallStr],
+) -> Option<Bound<'py, PyAny>> {
+    aexpr_to_pyarrow_impl(
+        py,
+        pc,
+        predicate,
+        expr_arena,
+        schema,
+        arrow_timestamp_ms_fields,
+        true,
+    )
 }
 
 // `null_as_false` is set when a null result filters out the row just like
@@ -734,9 +754,31 @@ fn aexpr_to_pyarrow_impl<'py>(
     node: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
+    arrow_timestamp_ms_fields: &[PlSmallStr],
     null_as_false: bool,
 ) -> Option<Bound<'py, PyAny>> {
-    let convert = |node: Node| aexpr_to_pyarrow_impl(py, pc, node, expr_arena, schema, false);
+    let convert_with_null_policy = |node, null_as_false| {
+        aexpr_to_pyarrow_impl(
+            py,
+            pc,
+            node,
+            expr_arena,
+            schema,
+            arrow_timestamp_ms_fields,
+            null_as_false,
+        )
+    };
+    let convert = |node| convert_with_null_policy(node, false);
+    let is_native_millisecond_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_timestamp_ms_fields.contains(name));
+    let is_comparable = |node| {
+        // Arrow date64 and timestamp[s] both import as Datetime(ms). Arrow
+        // can compare the original values differently or overflow scaling seconds.
+        !matches!(
+            expr_arena.get(node),
+            AExpr::Column(name)
+                if matches!(schema.get(name), Some(DataType::Datetime(TimeUnit::Milliseconds, _)))
+        ) || is_native_millisecond_field(node)
+    };
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
             if matches!(op, Operator::Xor) {
@@ -757,6 +799,9 @@ fn aexpr_to_pyarrow_impl<'py>(
             }
 
             let method = binary_op_method(op)?;
+            if op.is_comparison() && !(is_comparable(*left) && is_comparable(*right)) {
+                return None;
+            }
             reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
 
             // Under Kleene logic a null operand of `&` or `|` gives the same
@@ -766,10 +811,8 @@ fn aexpr_to_pyarrow_impl<'py>(
                     op,
                     Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
                 );
-            let l =
-                aexpr_to_pyarrow_impl(py, pc, *left, expr_arena, schema, operand_null_as_false)?;
-            let r =
-                aexpr_to_pyarrow_impl(py, pc, *right, expr_arena, schema, operand_null_as_false)?;
+            let l = convert_with_null_policy(*left, operand_null_as_false)?;
+            let r = convert_with_null_policy(*right, operand_null_as_false)?;
             l.call_method1(method, (r,)).ok()
         },
         AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
@@ -786,7 +829,8 @@ fn aexpr_to_pyarrow_impl<'py>(
             input,
             ..
         } => {
-            let col = convert(input.first()?.node())?;
+            let needle_node = input.first()?.node();
+            let col = convert(needle_node)?;
             let rhs_node = input.get(1)?.node();
 
             let AExpr::Literal(lv) = expr_arena.get(rhs_node) else {
@@ -801,9 +845,15 @@ fn aexpr_to_pyarrow_impl<'py>(
                 Some(LIST_ITEM_LIMIT),
             )? {
                 IsInHaystack::Empty => pc.call_method1("scalar", (false,)).ok()?,
-                IsInHaystack::Series(s) => col
-                    .call_method1("isin", (series_to_pyarrow_values(py, &s)?,))
-                    .ok()?,
+                IsInHaystack::Series(s) => {
+                    if matches!(needle, DataType::Datetime(TimeUnit::Milliseconds, _))
+                        && !is_native_millisecond_field(needle_node)
+                    {
+                        return None;
+                    }
+                    col.call_method1("isin", (series_to_pyarrow_values(py, &s)?,))
+                        .ok()?
+                },
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
             // Plain `isin` is kept where possible, as readers such as Lance only
@@ -825,7 +875,9 @@ fn aexpr_to_pyarrow_impl<'py>(
             input,
             ..
         } => {
-            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_)) {
+            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_))
+                || !input.iter().all(|expr| is_comparable(expr.node()))
+            {
                 return None;
             }
             let col = convert(input.first()?.node())?;

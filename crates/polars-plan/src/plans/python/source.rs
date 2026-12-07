@@ -23,6 +23,9 @@ pub struct PythonOptions {
     pub with_columns: Option<Arc<[PlSmallStr]>>,
     // Which interface is the python function.
     pub python_source: PythonScanSource,
+    /// Fields known to be native Arrow timestamp[ms] before importing the schema.
+    #[cfg_attr(feature = "ir_serde", serde(skip))]
+    pub arrow_timestamp_ms_fields: Option<Arc<[PlSmallStr]>>,
     /// A `head` call passed to the reader.
     pub n_rows: Option<usize>,
     /// Optional predicate the reader must apply.

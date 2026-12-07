@@ -24,9 +24,30 @@ pub fn field_to_rust(obj: Bound<'_, PyAny>) -> PyResult<Field> {
     field_to_rust_arrow(obj).map(|f| (&f).into())
 }
 
-// PyList<Field> which you get by calling `list(schema)`
+// PyList<Field> which you get by calling `list(schema)`.
 pub fn pyarrow_schema_to_rust(obj: &Bound<'_, PyList>) -> PyResult<Schema> {
     obj.into_iter().map(field_to_rust).collect()
+}
+
+pub fn pyarrow_schema_to_rust_with_timestamp_ms_fields(
+    obj: &Bound<'_, PyList>,
+) -> PyResult<(Schema, Vec<PlSmallStr>)> {
+    let mut schema = Schema::with_capacity(obj.len());
+    let mut timestamp_ms_fields = Vec::new();
+    for value in obj.iter() {
+        let field = field_to_rust_arrow(value)?;
+        let dtype = DataType::from_arrow_field(&field);
+        if schema.insert(field.name.clone(), dtype).is_some() {
+            // An Arrow field reference is ambiguous when the name is duplicated.
+            timestamp_ms_fields.retain(|name| name != &field.name);
+        } else if matches!(
+            field.dtype(),
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, _)
+        ) {
+            timestamp_ms_fields.push(field.name);
+        }
+    }
+    Ok((schema, timestamp_ms_fields))
 }
 
 pub fn array_to_rust(obj: &Bound<PyAny>) -> PyResult<ArrayRef> {

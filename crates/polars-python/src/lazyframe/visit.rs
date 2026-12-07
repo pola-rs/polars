@@ -165,6 +165,7 @@ impl NodeTraverser {
                 output_schema: None,
                 with_columns: None,
                 python_source: PythonScanSource::Cuda,
+                arrow_timestamp_ms_fields: None,
                 predicate: Default::default(),
                 n_rows: None,
                 validate_schema: false,
