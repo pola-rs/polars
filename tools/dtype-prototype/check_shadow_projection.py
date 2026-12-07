@@ -51,7 +51,7 @@ def test_original_column_schema_survives_row_only_steps(shadow_report):
     assert returned["input_steps"] == ["Cache", "Distinct", "Slice", "Sort", "Filter"]
 
 
-def test_row_only_steps_do_not_look_through_a_replacement(shadow_report):
+def test_row_only_steps_use_the_typed_replacement(shadow_report):
     lf = pl.LazyFrame({"n": [2]}, schema={"n": pl.UInt8})
     q = (
         lf.with_columns(n=pl.col("n").cast(pl.Float32))
@@ -59,4 +59,7 @@ def test_row_only_steps_do_not_look_through_a_replacement(shadow_report):
         .select(pl.col("n").sum())
     )
     assert q.collect().schema == {"n": pl.Float32}
-    assert not shadow_report()["records"]
+    (record,) = shadow_report()["records"]
+    assert record["input_steps"] == ["Sort", "HStack"]
+    assert record["inputs"] == [{"column": "n", "dtype": "Float32"}]
+    assert record["actual_matches"] is True

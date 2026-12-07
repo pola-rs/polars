@@ -54,9 +54,26 @@ fn check_pair(
         return Ok(());
     }
     let wrapping = matches!(options, CastOptions::Overflowing);
+    let standard_integer = |dt: &DataType| dt.is_integer() && !matches!(dt, Int128 | UInt128);
+    if super::representation::dtype_enabled(source) && super::representation::dtype_enabled(target)
+    {
+        if (standard_integer(source) && matches!(target, Float32 | Float64))
+            || (source.is_float() && target.is_float())
+        {
+            return Ok(());
+        }
+        if source.is_float() && standard_integer(target) {
+            return if wrapping {
+                Err(unsupported(
+                    "overflowing float-to-integer cast policy is not modeled",
+                ))
+            } else {
+                Ok(())
+            };
+        }
+    }
     match (source, target) {
-        (Float32, Float64) | (Float64, Float32) | (String, Int64) if !wrapping => Ok(()),
-        (UInt8 | UInt16 | UInt32 | Int8 | Int16 | Int32, Float64) if !wrapping => Ok(()),
+        (String, Int64) if !wrapping => Ok(()),
         #[cfg(feature = "dtype-datetime")]
         (Datetime(_, src_zone), Datetime(_, dst_zone)) if src_zone == dst_zone && !wrapping => {
             Ok(())
