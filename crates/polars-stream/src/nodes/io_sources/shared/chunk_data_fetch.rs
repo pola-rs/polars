@@ -35,10 +35,18 @@ pub(crate) struct ChunkDataFetcher {
     pub(crate) local_prefetch_limit: usize,
     /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
     pub(crate) progressive_carry: Arc<AtomicUsize>,
+    /// Read a local file (`DynByteSource::File`) from its end: each range is mirrored, so chunks
+    /// arrive in descending file order.
+    pub(crate) reverse: bool,
 }
 
 impl ChunkDataFetcher {
     pub(crate) async fn run(&mut self) -> PolarsResult<()> {
+        debug_assert!(
+            !self.reverse
+                || (self.prefix.is_none()
+                    && matches!(self.byte_source.as_ref(), DynByteSource::File(_)))
+        );
         let progressive = self.strategy == FetchStrategy::Progressive
             && self.prefix.is_none()
             && matches!(self.byte_source.as_ref(), DynByteSource::File(_));
@@ -84,7 +92,7 @@ impl ChunkDataFetcher {
             let range = byte_offset..std::cmp::min(file_size, byte_offset + chunk_size);
             let range_len = range.len();
 
-            let handle = self.spawn_fetch(range, prefix);
+            let handle = self.spawn_fetch(self.oriented(range), prefix);
             if self
                 .prefetch_send
                 .send(PrefetchedChunk {
@@ -157,7 +165,7 @@ impl ChunkDataFetcher {
                 byte_offset..byte_offset + std::cmp::min(file_size - byte_offset, read_kib * KIB);
             let range_end = range.end;
 
-            let handle = self.spawn_fetch(range, None);
+            let handle = self.spawn_fetch(self.oriented(range), None);
             if self
                 .prefetch_send
                 .send(PrefetchedChunk {
@@ -179,6 +187,15 @@ impl ChunkDataFetcher {
             _ = self
                 .progressive_carry
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        }
+    }
+
+    /// Maps a range counted from the start of the read to the file range.
+    fn oriented(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if self.reverse {
+            self.file_size - range.end..self.file_size - range.start
+        } else {
+            range
         }
     }
 

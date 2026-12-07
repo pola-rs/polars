@@ -1,5 +1,7 @@
 use std::cmp;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use polars_async::primitives::distributor_channel;
 use polars_buffer::Buffer;
@@ -24,7 +26,26 @@ pub(super) struct LineBatchDistributor {
     pub(super) use_async_prefetch: bool,
     /// Slice uncompressed input without copying it (local and in-memory input).
     pub(super) zero_copy: bool,
+    pub(super) slice_ramp: Option<SliceRamp>,
     pub(super) verbose: bool,
+}
+
+/// Read sizes of a slice that may end early. They grow once per round of `batches_per_round`
+/// batches sent, counted over the scan's files, instead of with every batch.
+pub(super) struct SliceRamp {
+    /// Batches sent so far by the scan's files while their read size grows.
+    pub(super) batches_sent: Arc<AtomicUsize>,
+    pub(super) batches_per_round: usize,
+}
+
+impl SliceRamp {
+    /// The read size after `batches_sent` batches.
+    fn read_size(&self, batches_sent: usize) -> usize {
+        // Two rounds reach the ideal size: the bound only keeps the shift small.
+        let rounds = (batches_sent / self.batches_per_round).min(8);
+        let initial = ByteSourceReader::<ReaderSource>::initial_read_size();
+        (initial << (2 * rounds)).min(ByteSourceReader::<ReaderSource>::ideal_read_size())
+    }
 }
 
 impl LineBatchDistributor {
@@ -43,7 +64,7 @@ impl LineBatchDistributor {
             eprintln!("[NDJsonFileReader]: Start line batch distributor direct");
         }
 
-        let reader = SliceSource::new(self.reader, self.compression, self.zero_copy)?;
+        let reader = SliceSource::new(self.reader, self.compression, self.zero_copy, self.reverse)?;
         let mut line_batch_tx = self.line_batch_distribute_tx;
         let use_prefetch_l2 = true;
 
@@ -53,6 +74,7 @@ impl LineBatchDistributor {
             self.row_skipper,
             self.uncompressed_file_size_hint,
             use_prefetch_l2,
+            self.slice_ramp,
             self.verbose,
         )?;
 
@@ -78,6 +100,7 @@ impl LineBatchDistributor {
             uncompressed_file_size_hint,
             use_async_prefetch: _,
             zero_copy,
+            slice_ramp,
             verbose,
         } = self;
 
@@ -87,7 +110,7 @@ impl LineBatchDistributor {
                     eprintln!("[NDJsonFileReader]: Start line batch distributor async");
                 }
 
-                let reader = SliceSource::new(reader_source, compression, zero_copy)?;
+                let reader = SliceSource::new(reader_source, compression, zero_copy, reverse)?;
                 let use_prefetch_l2 = false;
 
                 let mut producer = LineBatchProducer::new(
@@ -96,6 +119,7 @@ impl LineBatchDistributor {
                     row_skipper,
                     uncompressed_file_size_hint,
                     use_prefetch_l2,
+                    slice_ramp,
                     verbose,
                 )?;
 
@@ -117,7 +141,8 @@ impl LineBatchDistributor {
 
 /// The producer's input: chunks it slices without copying, or a reader that copies every slice.
 enum SliceSource {
-    /// Uncompressed local or in-memory input.
+    /// Uncompressed local or in-memory input. Chunks of a negative slice are in descending file
+    /// order.
     Chunks(ChunkSlicer),
     /// Compressed input, or input fetched from cloud storage.
     Reader(Box<ByteSourceReader<ReaderSource>>),
@@ -128,6 +153,7 @@ impl SliceSource {
         source: ReaderSource,
         compression: Option<SupportedCompression>,
         zero_copy: bool,
+        reverse: bool,
     ) -> PolarsResult<Self> {
         if !zero_copy || compression.is_some() {
             let reader = ByteSourceReader::try_new(source, compression)?;
@@ -137,20 +163,15 @@ impl SliceSource {
         Ok(Self::Chunks(match source {
             ReaderSource::Memory(cursor) => {
                 let pos = cursor.position() as usize;
-                ChunkSlicer::new(None, cursor.into_inner().sliced(pos..))
+                ChunkSlicer::new(None, cursor.into_inner().sliced(pos..), reverse)
             },
-            ReaderSource::Streaming(stream) => ChunkSlicer::new(Some(stream), Buffer::new()),
+            ReaderSource::Streaming(stream) => {
+                ChunkSlicer::new(Some(stream), Buffer::new(), reverse)
+            },
         }))
     }
 
-    fn is_compressed(&self) -> bool {
-        match self {
-            Self::Chunks(_) => false,
-            Self::Reader(reader) => reader.is_compressed(),
-        }
-    }
-
-    /// See [`ByteSourceReader::read_next_slice`].
+    /// Returns the next slice, see [`ChunkSlicer::next_slice`]. A reader only reads forward.
     fn next_slice(
         &mut self,
         prev_leftover: &Buffer<u8>,
@@ -166,36 +187,39 @@ impl SliceSource {
         }
     }
 
-    /// Returns the rest of the input.
-    fn read_to_end(&mut self, size_hint: Option<usize>) -> std::io::Result<Buffer<u8>> {
-        match self {
-            Self::Chunks(slicer) => slicer.read_to_end(size_hint),
-            Self::Reader(reader) => Ok(reader
-                .read_next_slice(&Buffer::new(), usize::MAX, size_hint)?
-                .0),
-        }
+    /// Returns the rest of the input of a reader.
+    fn read_to_end(
+        reader: &mut ByteSourceReader<ReaderSource>,
+        size_hint: Option<usize>,
+    ) -> std::io::Result<Buffer<u8>> {
+        Ok(reader
+            .read_next_slice(&Buffer::new(), usize::MAX, size_hint)?
+            .0)
     }
 }
 
 /// Slices uncompressed input as [`ByteSourceReader::read_next_slice`] does, returning the same
-/// bytes, but copies only a slice that crosses into another chunk.
+/// bytes, but copies only a slice that crosses into another chunk. Reversed, it slices from the
+/// end of the input, and the chunks come in descending file order.
 struct ChunkSlicer {
     /// The chunks after `chunk`, `None` for a single in-memory buffer.
     stream: Option<StreamBufReader>,
     /// The chunk after `chunk` if fetched already, empty at the end of the input.
     peeked: Option<Buffer<u8>>,
     chunk: Buffer<u8>,
-    /// Bytes of `chunk` returned so far.
+    /// Bytes of `chunk` returned so far, from its end if reversed.
     pos: usize,
+    reverse: bool,
 }
 
 impl ChunkSlicer {
-    fn new(stream: Option<StreamBufReader>, chunk: Buffer<u8>) -> Self {
+    fn new(stream: Option<StreamBufReader>, chunk: Buffer<u8>, reverse: bool) -> Self {
         Self {
             stream,
             peeked: None,
             chunk,
             pos: 0,
+            reverse,
         }
     }
 
@@ -221,9 +245,9 @@ impl ChunkSlicer {
         Ok(true)
     }
 
-    /// Returns `prev_leftover` followed by up to `read_size` new bytes, and the number of new
-    /// bytes, fewer only at the end of the input. `prev_leftover` is empty or a suffix of the last
-    /// slice returned.
+    /// Returns `prev_leftover` followed by up to `read_size` new bytes (preceded by them if
+    /// reversed), and the number of new bytes, fewer only at the end of the input.
+    /// `prev_leftover` is empty or a suffix (prefix if reversed) of the last slice returned.
     fn next_slice(
         &mut self,
         prev_leftover: &Buffer<u8>,
@@ -235,49 +259,55 @@ impl ChunkSlicer {
         }
 
         let left = self.chunk.len() - self.pos;
-        // The leftover is the bytes before `pos`, so the slice is a part of the chunk.
+        // The leftover is the last bytes taken from `chunk`, so the slice is a part of it.
         if prev_len <= self.pos && (left >= read_size || self.is_last_chunk()?) {
-            debug_assert_eq!(
-                &self.chunk[self.pos - prev_len..self.pos],
-                &prev_leftover[..]
-            );
             let n = left.min(read_size);
-            let slice = (self.chunk.clone()).sliced(self.pos - prev_len..self.pos + n);
+            let range = if self.reverse {
+                left - n..left + prev_len
+            } else {
+                self.pos - prev_len..self.pos + n
+            };
+            let slice = self.chunk.clone().sliced(range);
+            debug_assert!(if self.reverse {
+                slice[n..] == prev_leftover[..]
+            } else {
+                slice[..prev_len] == prev_leftover[..]
+            });
             self.pos += n;
             return Ok((slice, n));
         }
 
         // The slice spans chunks: copy it.
-        let mut buf = Vec::with_capacity(prev_len + read_size);
-        buf.extend_from_slice(prev_leftover);
+        let mut new_bytes = Vec::new();
         let mut n = 0;
         while n < read_size {
             if self.pos == self.chunk.len() && !self.next_chunk()? {
                 break;
             }
             let take = (read_size - n).min(self.chunk.len() - self.pos);
-            buf.extend_from_slice(&self.chunk[self.pos..self.pos + take]);
+            let range = if self.reverse {
+                let left = self.chunk.len() - self.pos;
+                left - take..left
+            } else {
+                self.pos..self.pos + take
+            };
+            new_bytes.push(self.chunk.clone().sliced(range));
             self.pos += take;
             n += take;
         }
+
+        let mut buf = Vec::with_capacity(prev_len + n);
+        if self.reverse {
+            new_bytes
+                .iter()
+                .rev()
+                .for_each(|x| buf.extend_from_slice(x));
+            buf.extend_from_slice(prev_leftover);
+        } else {
+            buf.extend_from_slice(prev_leftover);
+            new_bytes.iter().for_each(|x| buf.extend_from_slice(x));
+        }
         Ok((Buffer::from_vec(buf), n))
-    }
-
-    /// Returns the rest of the input, without copying a single in-memory buffer.
-    fn read_to_end(&mut self, size_hint: Option<usize>) -> std::io::Result<Buffer<u8>> {
-        let rest = self.chunk.clone().sliced(self.pos..);
-        self.pos = self.chunk.len();
-        if self.stream.is_none() {
-            return Ok(rest);
-        }
-
-        let mut buf = Vec::with_capacity(size_hint.unwrap_or(0));
-        buf.extend_from_slice(&rest);
-        while self.next_chunk()? {
-            buf.extend_from_slice(&self.chunk);
-            self.pos = self.chunk.len();
-        }
-        Ok(Buffer::from_vec(buf))
     }
 }
 
@@ -291,6 +321,8 @@ struct LineBatchProducer {
     full_input_opt: Option<(Buffer<u8>, usize)>,
     prev_leftover: Buffer<u8>,
     read_size: usize,
+    /// Without it, the read size grows with every slice read, skipped rows included.
+    slice_ramp: Option<SliceRamp>,
     chunk_idx: usize,
     finished: bool,
 }
@@ -302,6 +334,7 @@ impl LineBatchProducer {
         row_skipper: RowSkipper,
         uncompressed_file_size_hint: Option<usize>,
         use_prefetch_l2: bool,
+        slice_ramp: Option<SliceRamp>,
         verbose: bool,
     ) -> PolarsResult<Self> {
         let fixed_read_size = std::env::var("POLARS_FORCE_NDJSON_READ_SIZE")
@@ -312,9 +345,11 @@ impl LineBatchProducer {
             })
             .ok();
 
-        let read_size = fixed_read_size
-            .map(NonZeroUsize::get)
-            .unwrap_or_else(ByteSourceReader::<ReaderSource>::initial_read_size);
+        let read_size = match (fixed_read_size, &slice_ramp) {
+            (Some(x), _) => x.get(),
+            (None, Some(ramp)) => ramp.read_size(ramp.batches_sent.load(Ordering::Relaxed)),
+            (None, None) => ByteSourceReader::<ReaderSource>::initial_read_size(),
+        };
 
         if verbose {
             eprintln!(
@@ -326,19 +361,19 @@ impl LineBatchProducer {
             );
         }
 
-        let full_input_opt = if reverse {
-            // Since decompression doesn't support reverse decompression, we have to fully
-            // decompress the input. It's crucial for the streaming property that this doesn't get
-            // called in the non-reverse case.
-            debug_assert!(
-                !reader.is_compressed(),
-                "Negative slicing and decompression risk OOM, should be handled on higher level."
-            );
-            let full_input = reader.read_to_end(uncompressed_file_size_hint)?;
-            let offset = full_input.len();
-            Some((full_input, offset))
-        } else {
-            None
+        let full_input_opt = match &mut reader {
+            // A reader only reads forward, so a negative slice reads the whole input first.
+            SliceSource::Reader(byte_reader) if reverse => {
+                debug_assert!(
+                    !byte_reader.is_compressed(),
+                    "Negative slicing and decompression risk OOM, should be handled on higher level."
+                );
+                let full_input =
+                    SliceSource::read_to_end(byte_reader, uncompressed_file_size_hint)?;
+                let offset = full_input.len();
+                Some((full_input, offset))
+            },
+            _ => None,
         };
 
         Ok(Self {
@@ -350,6 +385,7 @@ impl LineBatchProducer {
             full_input_opt,
             prev_leftover: Buffer::new(),
             read_size,
+            slice_ramp,
             chunk_idx: 0,
             finished: false,
         })
@@ -361,19 +397,19 @@ impl LineBatchProducer {
         }
 
         loop {
-            let (mem_slice, bytes_read) = if self.reverse {
-                let (full_input, offset) = self.full_input_opt.as_mut().unwrap();
-                let new_offset = offset.saturating_sub(self.read_size);
-                let bytes_read = *offset - new_offset;
-                let new_slice = full_input
-                    .clone()
-                    .sliced(new_offset..(*offset + self.prev_leftover.len()));
-                *offset = new_offset;
-                (new_slice, bytes_read)
-            } else {
-                self.reader
-                    .next_slice(&self.prev_leftover, self.read_size)?
-            };
+            let (mem_slice, bytes_read) =
+                if let Some((full_input, offset)) = self.full_input_opt.as_mut() {
+                    let new_offset = offset.saturating_sub(self.read_size);
+                    let bytes_read = *offset - new_offset;
+                    let new_slice = full_input
+                        .clone()
+                        .sliced(new_offset..(*offset + self.prev_leftover.len()));
+                    *offset = new_offset;
+                    (new_slice, bytes_read)
+                } else {
+                    self.reader
+                        .next_slice(&self.prev_leftover, self.read_size)?
+                };
 
             if mem_slice.is_empty() {
                 self.finished = true;
@@ -415,7 +451,14 @@ impl LineBatchProducer {
             if self.read_size < ByteSourceReader::<ReaderSource>::ideal_read_size()
                 && self.fixed_read_size.is_none()
             {
-                self.read_size *= 4;
+                match &self.slice_ramp {
+                    None => self.read_size *= 4,
+                    Some(ramp) if batch.is_some() => {
+                        let sent = ramp.batches_sent.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.read_size = self.read_size.max(ramp.read_size(sent));
+                    },
+                    Some(_) => {},
+                }
             }
 
             if batch.is_some() {

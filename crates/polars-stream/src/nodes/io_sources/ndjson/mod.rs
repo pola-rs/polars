@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use async_trait::async_trait;
 use line_batch_processor::{LineBatchProcessor, LineBatchProcessorOutputPort};
@@ -34,7 +35,7 @@ use crate::nodes::compute_node_prelude::*;
 use crate::nodes::io_sources::multi_scan::reader_interface::Projection;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::ndjson::chunk_reader::ChunkReaderBuilder;
-use crate::nodes::io_sources::ndjson::line_batch_distributor::RowSkipper;
+use crate::nodes::io_sources::ndjson::line_batch_distributor::{RowSkipper, SliceRamp};
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext;
 pub(super) mod chunk_reader;
@@ -54,6 +55,8 @@ pub struct NDJsonFileReader {
     pub init_data: Option<InitializedState>,
     pub io_metrics: OptIOMetrics,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
+    /// Batches sent by the scan's sliced reads, see [`SliceRamp`].
+    pub slice_ramp_batches: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -140,6 +143,8 @@ impl FileReader for NDJsonFileReader {
         let use_async_prefetch = self.init_data.as_ref().unwrap().uses_async_prefetch();
         // Uncompressed local and in-memory input is sliced without copying; cloud reads copy.
         let zero_copy = compression.is_none() && !byte_source.is_cloud();
+        // A negative slice of a local file is fetched from the end of the file.
+        let reverse_fetch = is_negative_slice && zero_copy && use_async_prefetch;
 
         // NDJSON: We just use the projected schema - the parser will automatically append NULL if
         // the field is not found.
@@ -206,6 +211,14 @@ impl FileReader for NDJsonFileReader {
 
         // Rows before the offset of a positive slice are skipped by the line batch distributor.
         let limit = pre_slice.and_then(|x| x.len());
+        // Until the first rows pass the slice, each worker holds up to four batches: queued,
+        // parsing, and two in the linearizer. So a slice that may end early grows its batches once
+        // per round, to read little beyond its rows. Counting all rows reads everything.
+        let slice_ramp =
+            ((is_negative_slice || limit.is_some()) && !needs_total_row_count).then(|| SliceRamp {
+                batches_sent: Arc::clone(&self.slice_ramp_batches),
+                batches_per_round: 4 * num_pipelines,
+            });
         let needs_ordered_output = is_negative_slice || limit.is_some() || row_index.is_some();
 
         // Note: This counts from the end of file for negative slice.
@@ -416,6 +429,7 @@ impl FileReader for NDJsonFileReader {
                         strategy: fetch_strategy,
                         local_prefetch_limit,
                         progressive_carry,
+                        reverse: reverse_fetch,
                     };
 
                     if let Some(prefetch_prev_all_spawned) = prefetch_prev_all_spawned {
@@ -456,6 +470,7 @@ impl FileReader for NDJsonFileReader {
                 uncompressed_file_size_hint,
                 use_async_prefetch,
                 zero_copy,
+                slice_ramp,
                 verbose,
             }
             .run(),

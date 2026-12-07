@@ -142,7 +142,7 @@ pub trait FileReader: Send + Sync {
 /// How a sequential reader (CSV, NDJSON, lines) reads ahead of its consumer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FetchStrategy {
-    /// Fill the read-ahead window from the start.
+    /// Fill the read-ahead window right away.
     #[default]
     Eager,
     /// Start small and grow read-ahead with the bytes received. Local files only.
