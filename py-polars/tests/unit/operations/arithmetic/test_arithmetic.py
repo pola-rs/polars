@@ -634,6 +634,28 @@ def test_arithmetic_on_df() -> None:
         _ = df + [1]  # type: ignore[operator]
 
 
+def test_arithmetic_on_df_different_widths() -> None:
+    # More columns than rows.
+    wide = pl.DataFrame({"a": [1], "b": [2], "c": [3]})
+    narrow = pl.DataFrame({"a": [10]})
+    expected = pl.DataFrame(
+        {"a": [11], "b": [None], "c": [None]},
+        schema={"a": pl.Int64, "b": pl.Int64, "c": pl.Int64},
+    )
+    assert_frame_equal(wide + narrow, expected)
+    assert_frame_equal(narrow + wide, expected)
+
+    # More rows than columns.
+    wide = pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    narrow = pl.DataFrame({"a": [10, 20, 30]})
+    expected = pl.DataFrame(
+        {"a": [11, 22, 33], "b": [None, None, None]},
+        schema={"a": pl.Int64, "b": pl.Int64},
+    )
+    assert_frame_equal(wide + narrow, expected)
+    assert_frame_equal(narrow + wide, expected)
+
+
 def test_df_series_division() -> None:
     df = pl.DataFrame(
         {
