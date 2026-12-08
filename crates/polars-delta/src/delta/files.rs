@@ -99,6 +99,16 @@ impl Table {
     /// The file table at this snapshot. `stats_columns` are logical top-level column names;
     /// those without statistics (or not in the table) are ignored.
     pub fn files(&self, stats_columns: &[String], log: &dyn Fn(String)) -> PluginResult<Files> {
+        self.files_in(stats_columns, log, false)
+    }
+
+    /// `files`; `local_percent` admits a local add path with a `%` (see `file_uri`), for tests.
+    fn files_in(
+        &self,
+        stats_columns: &[String],
+        log: &dyn Fn(String),
+        local_percent: bool,
+    ) -> PluginResult<Files> {
         let t_all = std::time::Instant::now();
         let kernel_schema = self.snapshot.schema();
         let partition_columns = self
@@ -233,7 +243,7 @@ impl Table {
 
             let mut paths = Vec::with_capacity(rows.len());
             for f in &rows {
-                let path = file_uri(&table_root, &f.path)?;
+                let path = file_uri(&table_root, &f.path, local_percent)?;
                 // Main's route raises where a partitioned table's file_uris() do not end in
                 // the decoded log path (cloud URLs escape what the log leaves raw: a space, a
                 // non-ASCII character in a partition directory); that error is left to it.
@@ -429,10 +439,19 @@ fn decode(log_path: &str) -> String {
 /// The file's path as deltalake's `file_uris()` gives it, which is the form Polars' own route
 /// scans: the percent-decoded log path below the table root, as a plain filesystem path for a
 /// local table and as a URL (joined as delta-rs does) otherwise.
-fn file_uri(table_root: &url::Url, log_path: &str) -> PluginResult<String> {
+fn file_uri(table_root: &url::Url, log_path: &str, local_percent: bool) -> PluginResult<String> {
     let decoded = decode(log_path);
     let err = |e| from_kernel("file path", KernelError::InvalidUrl(e));
     if table_root.scheme() == "file" {
+        // Main's route does not decode a local add path: it reads the file named by the log's
+        // own characters, a `%09` included. That is a known gap there, left for later: this
+        // route does not read another file than main would, it leaves such a table to it.
+        if log_path.contains('%') && !local_percent {
+            return Err(FfiError::new(
+                FfiErrorKind::INVALID_OPERATION,
+                format!("delta: local file path {log_path:?} has a '%'"),
+            ));
+        }
         let root = table_root.to_file_path().map_err(|()| {
             from_kernel(
                 "file path",
@@ -459,7 +478,7 @@ mod tests {
         let host = TestHost::new();
         let table = Table::open(host.host(), &fixture(name), version, &[]).unwrap();
         let stats: Vec<_> = stats.iter().map(|s| s.to_string()).collect();
-        let f = table.files(&stats, &|_| {}).unwrap();
+        let f = table.files_in(&stats, &|_| {}, true).unwrap();
         let batch = concat_batches(&f.schema, &f.batches).unwrap();
         // Every path is an existing local file.
         for p in col::<StringViewArray>(&batch, "path").iter().flatten() {
@@ -652,18 +671,43 @@ mod tests {
     fn file_uri_forms() {
         let local = url::Url::parse("file:///t/x/").unwrap();
         assert_eq!(
-            file_uri(&local, "p=a%2520b/f.parquet").unwrap(),
+            file_uri(&local, "p=a%2520b/f.parquet", true).unwrap(),
             "/t/x/p=a%20b/f.parquet"
         );
         let s3 = url::Url::parse("s3://b/x/").unwrap();
         // Joined as delta-rs does: what the decoded path leaves raw is escaped, `%` is not.
         assert_eq!(
-            file_uri(&s3, "p=a%20b/f.parquet").unwrap(),
+            file_uri(&s3, "p=a%20b/f.parquet", false).unwrap(),
             "s3://b/x/p=a%20b/f.parquet"
         );
         assert_eq!(
-            file_uri(&s3, "p=a%2520b/f.parquet").unwrap(),
+            file_uri(&s3, "p=a%2520b/f.parquet", false).unwrap(),
             "s3://b/x/p=a%20b/f.parquet"
         );
+        // A local path with a `%` is left to main's route.
+        assert_eq!(
+            file_uri(&local, "tab%09file.parquet", false)
+                .unwrap_err()
+                .kind(),
+            FfiErrorKind::INVALID_OPERATION
+        );
+        assert_eq!(
+            file_uri(&local, "plain.parquet", false).unwrap(),
+            "/t/x/plain.parquet"
+        );
+    }
+
+    #[test]
+    fn a_local_table_with_a_percent_in_a_path_is_refused() {
+        let host = TestHost::new();
+        let table = Table::open(host.host(), &fixture("partitioned"), None, &[]).unwrap();
+        let err = table.files(&[], &|_| {}).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        // The version-0 file is `p=a%2520b/...` too.
+        let table = Table::open(host.host(), &fixture("partitioned"), Some(0), &[]).unwrap();
+        assert!(table.files(&[], &|_| {}).is_err());
+        // Without a `%` in any path the table is read.
+        let table = Table::open(host.host(), &fixture("spark-delta-table"), None, &[]).unwrap();
+        assert!(table.files(&[], &|_| {}).is_ok());
     }
 }
