@@ -101,6 +101,9 @@ class _DeltaScanInput:
     reader_features: Sequence[str] | None
     # Set if the table has deletion vectors: the `delta-deletion-vector` callback.
     deletion_vector_callback: Callable[[pl.DataFrame], pl.DataFrame] | None
+    # The `path` column and the `size` column (None unless every size is known) as
+    # Python lists, if the planner built `files` from them: no need to convert back.
+    path_lists: tuple[list[str], list[int] | None] | None = None
 
 
 def _check_deltalake_reads_deletion_vectors() -> None:
@@ -211,6 +214,7 @@ def _deltalake_scan_input(
         min_reader_version=protocol.min_reader_version,
         reader_features=reader_features,
         deletion_vector_callback=deletion_vector_callback,
+        path_lists=(paths, source_sizes),
     )
 
 
@@ -247,14 +251,20 @@ def _scan_delta_files(
             pl.col("partition").struct.field(*hive_schema)
         ).cast(hive_schema)
 
-    source_sizes = None if files["size"].null_count() > 0 else files["size"].to_list()
+    if scan_input.path_lists is not None:
+        paths, source_sizes = scan_input.path_lists
+    else:
+        paths = files["path"].to_list()
+        source_sizes = (
+            None if files["size"].null_count() > 0 else files["size"].to_list()
+        )
 
     deletion_files: DeletionFiles | None = None
     if scan_input.deletion_vector_callback is not None:
         deletion_files = ("delta-deletion-vector", scan_input.deletion_vector_callback)
 
     return scan_parquet(
-        files["path"].to_list(),
+        paths,
         hive_schema=hive_schema if len(partition_columns) > 0 else None,
         hive_partitioning=len(partition_columns) > 0,
         cast_options=ScanCastOptions._default_iceberg(),
