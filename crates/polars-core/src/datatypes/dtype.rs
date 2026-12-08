@@ -592,6 +592,10 @@ impl DataType {
             Array(dt, width) => Array(Box::new(dt.to_physical()), *width),
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
+            Struct(fields) if fields.iter_values().all(|dt| dt.to_physical() == *dt) => {
+                self.clone()
+            },
+            #[cfg(feature = "dtype-struct")]
             Struct(fields) => Struct(fields.map_values(|f| f.dtype().to_physical()).into()),
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
@@ -1798,6 +1802,9 @@ impl std::fmt::Debug for DataType {
 
 pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType> {
     use DataType::*;
+    if left == right {
+        return Ok(left.clone());
+    }
     Ok(match (left, right) {
         #[cfg(feature = "dtype-categorical")]
         (Categorical(cats_l, map), Categorical(cats_r, _)) => {
@@ -1834,7 +1841,6 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
             let merged = merge_dtypes(inner_l, inner_r)?;
             Array(Box::new(merged), *width_l)
         },
-        (left, right) if left == right => left.clone(),
         _ => polars_bail!(ComputeError: "unable to merge datatypes"),
     })
 }
