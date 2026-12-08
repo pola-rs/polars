@@ -599,8 +599,8 @@ where
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
     // TODO: correctly rounded result. This rounds multiple times.
-    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     let r = (x * POW10_F64[s]).round_ties_even();
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(r.abs() < POW10_F64[p]) {
         // Comparison will fail for NaN, making us return None.
         return None;
