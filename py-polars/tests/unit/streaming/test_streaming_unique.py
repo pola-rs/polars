@@ -150,7 +150,11 @@ def test_streaming_is_first_distinct_many_keys() -> None:
 
 
 @pytest.mark.parametrize("subset", [["k"], ["k", "g"], None])
-def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> None:
+def test_streaming_unique_keep_last_maintain_order(
+    subset: list[str] | None, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Small morsels make the node compact its buffer while it is still receiving.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     n = 200_000
     i = pl.int_range(n, eager=True)
     k = (i * 7919 % 50_000).scatter(range(0, n, 97), None)
@@ -161,6 +165,7 @@ def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> 
 
     dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert isinstance(dot, str)
+    assert "unique-last" in dot
     assert "in-memory-map" not in dot
 
     is_last = pl.struct(subset or ["k", "g"]).is_last_distinct()
@@ -179,3 +184,20 @@ def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
 
     expected = pl.DataFrame({"k": [None, 1, 2, 3], "v": [0, 2, 5, 6]})
     assert_frame_equal(q.collect(), expected)
+
+
+def test_streaming_unique_keep_last_maintain_order_object_key() -> None:
+    class Key:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __hash__(self) -> int:
+            return self.value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Key) and self.value == other.value
+
+    keys = pl.Series("k", [Key(1), Key(2), Key(1)], dtype=pl.Object)
+    lf = pl.LazyFrame([keys, pl.Series("v", [0, 1, 2])])
+    result = lf.unique("k", keep="last", maintain_order=True).collect()
+    assert result["v"].to_list() == [1, 2]

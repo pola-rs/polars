@@ -424,6 +424,12 @@ pub fn phys_props(
         ),
         PhysNodeKind::Rle(input, ..) => (PhysicalPropsDescription::Rle, vec![input.node]),
         PhysNodeKind::RleId(input, ..) => (PhysicalPropsDescription::RleId, vec![input.node]),
+        PhysNodeKind::UniqueLast { input, keys } => (
+            PhysicalPropsDescription::UniqueLast {
+                keys: keys.iter().map(ToString::to_string).collect(),
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::SortedUnique { input, keys, .. } => (
             PhysicalPropsDescription::SortedUnique {
                 keys: keys.iter().map(ToString::to_string).collect(),

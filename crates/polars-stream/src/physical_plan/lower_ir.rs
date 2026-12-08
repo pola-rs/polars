@@ -1821,6 +1821,22 @@ fn lower_ir_inner(
         IR::Distinct { input, options } => {
             let input = *input;
             let options = options.clone();
+
+            // The unique-last node doesn't support objects.
+            if options.maintain_order
+                && options.keep_strategy == UniqueKeepStrategy::Last
+                && output_schema.iter_values().any(|dt| dt.contains_objects())
+            {
+                return lower_subtree_to_inmem_engine(
+                    node,
+                    output_schema,
+                    ir_arena,
+                    expr_arena,
+                    phys_sm,
+                    ctx,
+                );
+            }
+
             let phys_input = lower_ir!(input)?;
 
             // We don't have a dedicated distinct operator (yet), lower to group
@@ -1923,11 +1939,25 @@ fn lower_ir_inner(
                 return Ok(stream);
             }
 
-            // The order-preserving group-by orders the groups by their first row, not their last.
-            let last_row_idx_name = (options.maintain_order
+            // With sorted keys the group-by below already orders the groups by their last row.
+            if options.maintain_order
                 && options.keep_strategy == UniqueKeepStrategy::Last
-                && !are_keys_sorted)
-                .then(unique_column_name);
+                && !are_keys_sorted
+            {
+                let unique_last_node = phys_sm.insert(PhysNode::new(
+                    input_schema.clone(),
+                    PhysNodeKind::UniqueLast {
+                        input: phys_input,
+                        keys: key_names,
+                    },
+                ));
+
+                let mut stream = PhysStream::first(unique_last_node);
+                if let Some(slice) = options.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
+                }
+                return Ok(stream);
+            }
 
             // Create aggregate expressions.
             let mut aggs = all_col_names
@@ -1958,21 +1988,12 @@ fn lower_ir_inner(
                 ));
             }
 
-            let mut phys_input = phys_input;
-            if let Some(name) = &last_row_idx_name {
-                group_by_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
-                let col_expr = expr_arena.add(AExpr::Column(name.clone()));
-                let agg_expr = expr_arena.add(AExpr::Agg(IRAggExpr::Last(col_expr)));
-                aggs.push(ExprIR::new(agg_expr, OutputName::ColumnLhs(name.clone())));
-                phys_input = build_row_idx_stream(phys_input, name.clone(), None, phys_sm);
-            }
-
             let mut stream = build_group_by_stream_with_key_ranges(
                 phys_input,
                 &keys,
                 &aggs,
                 Arc::new(group_by_output_schema),
-                options.maintain_order && last_row_idx_name.is_none(),
+                options.maintain_order,
                 Arc::new(GroupbyOptionsIR::default()),
                 None,
                 expr_arena,
@@ -1999,20 +2020,7 @@ fn lower_ir_inner(
                     build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_props, ctx)?;
             }
 
-            if let Some(name) = last_row_idx_name {
-                stream = build_sort_stream(
-                    stream,
-                    vec![ExprIR::from_column_name(name, expr_arena)],
-                    None,
-                    SortMultipleOptions::new(),
-                    expr_arena,
-                    phys_sm,
-                    expr_props,
-                    ctx,
-                )?;
-            }
-
-            // Restore column order and drop the temporary columns if any.
+            // Restore column order and drop the temporary length column if any.
             stream = build_select_stream(
                 stream,
                 &orig_col_exprs,

@@ -48,6 +48,7 @@ impl NodeStyle {
             | K::CrossJoin { .. }
             | K::Multiplexer { .. }
             | K::Window { .. }
+            | K::UniqueLast { .. }
             | K::Gather { .. } => Self::MemoryIntensive,
             #[cfg(feature = "iejoin")]
             K::RangeJoin { .. } => Self::MemoryIntensive,
@@ -609,6 +610,10 @@ fn visualize_plan_rec(
             }
             (out, &[*input][..])
         },
+        PhysNodeKind::UniqueLast { input, keys } => (
+            format!("unique-last\\nkey: {}", keys.join(", ")),
+            &[*input][..],
+        ),
         PhysNodeKind::PeakMinMax { input, is_peak_max } => (
             if *is_peak_max { "peak_max" } else { "peak_min" }.to_owned(),
             &[*input][..],

@@ -59,6 +59,7 @@ pub mod streaming_slice;
 ))]
 pub mod strptime_infer;
 pub mod top_k;
+pub mod unique_last;
 pub mod unordered_union;
 pub mod window;
 pub mod with_row_index;
