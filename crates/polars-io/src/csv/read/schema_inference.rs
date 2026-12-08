@@ -294,22 +294,18 @@ fn build_schema(
     };
 
     // `new_columns` replaces the (deduplicated) file headers, so names can repeat.
-    Schema::try_from_iter_check_duplicates(
-        headers
-            .iter()
-            .zip(column_types)
-            .map(|(field_name, type_possibilities)| {
-                let (name, dtype) = get_schema_overwrite(field_name).unwrap_or_else(|| {
-                    (
-                        field_name.clone(),
-                        finish_infer_field_schema(type_possibilities),
-                    )
-                });
+    Schema::try_from_iter_check_duplicates(headers.iter().zip(column_types).map(
+        |(field_name, type_possibilities)| {
+            let (name, dtype) = get_schema_overwrite(field_name).unwrap_or_else(|| {
+                (
+                    field_name.clone(),
+                    finish_infer_field_schema(type_possibilities),
+                )
+            });
 
-                Ok(Field::new(name, dtype))
-            }),
-        |name| polars_err!(duplicate = name),
-    )
+            Ok(Field::new(name, dtype))
+        },
+    ))
 }
 
 pub fn finish_infer_field_schema(possibilities: &PlIndexSet<DataType>) -> DataType {

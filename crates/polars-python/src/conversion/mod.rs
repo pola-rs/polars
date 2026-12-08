@@ -653,10 +653,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        let schema = Schema::try_from_iter_check_duplicates(fields.into_iter().map(Ok), |name| {
-            polars_err!(duplicate = name)
-        })
-        .map_err(PyPolarsErr::from)?;
+        let schema = Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?;
         Ok(Wrap(schema))
     }
 }

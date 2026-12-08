@@ -51,11 +51,9 @@ impl IRStructFunction {
             }),
             DropFields(names, strict) => mapper.try_map_dtype(|dt| match dt{
                 DataType::Struct(fields)=> {
-                    // Use PlIndexSets to prevent quadratic behavior
                     if *strict {
-                        let fields_set = PlIndexSet::from_iter(fields.iter_field_refs().map(|fld| fld.name()));
                         for name in names.iter() {
-                            polars_ensure!(fields_set.contains(name), StructFieldNotFound: "{name}");
+                            polars_ensure!(fields.contains(name), StructFieldNotFound: "{name}");
                         }
                     }
                     let names_set = PlIndexSet::from_iter(names.iter());

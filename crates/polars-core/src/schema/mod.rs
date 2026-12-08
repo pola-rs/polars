@@ -34,7 +34,6 @@ impl SchemaExt for Schema {
             value
                 .iter_values()
                 .map(|x| Ok((x.name.clone(), DataType::from_arrow_field(x)?))),
-            |name| polars_err!(duplicate = name),
         )
     }
 

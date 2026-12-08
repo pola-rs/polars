@@ -279,14 +279,10 @@ impl FieldSelection {
         match (dtype, target) {
             #[cfg(feature = "dtype-struct")]
             (DataType::Struct(fields), DataType::Struct(target_fields)) => {
-                let target_fields: PlIndexMap<&str, &DataType> = target_fields
-                    .iter_field_refs()
-                    .map(|f| (f.name().as_str(), f.dtype()))
-                    .collect();
                 let mut out = Self::validity_only();
                 let mut found = 0;
                 for field in fields.iter_field_refs() {
-                    if let Some(target) = target_fields.get(field.name().as_str()) {
+                    if let Some(target) = target_fields.get(field.name()) {
                         found += 1;
                         out.insert_child(
                             field.name().clone(),

@@ -75,7 +75,5 @@ pub fn import_struct_schema(schema: ArrowSchema, package: &str) -> PolarsResult<
             "{package} returned a non-struct schema: {:?}", field.dtype
         )
     };
-    Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from), |name| {
-        polars_err!(duplicate = name)
-    })
+    Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from))
 }

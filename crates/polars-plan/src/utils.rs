@@ -246,7 +246,7 @@ where
 {
     let mut expr_arena = Arena::with_capacity(4 * expr.len());
 
-    Schema::try_from_iter_check_duplicates(
+    Schema::try_from_iter_check_duplicates_with(
         expr.iter().map(|expr| {
             let mut field = expr.to_field_amortized(schema, &mut expr_arena)?;
             field.dtype = field.dtype.materialize_unknown(true)?;
@@ -296,21 +296,18 @@ pub(crate) fn expr_irs_to_schema<I: IntoIterator<Item = K>, K: AsRef<ExprIR>>(
     schema: &Schema,
     arena: &Arena<AExpr>,
 ) -> PolarsResult<Schema> {
-    Schema::try_from_iter_check_duplicates(
-        expr.into_iter().map(|e| {
-            let e = e.as_ref();
-            let field = e.field(schema, arena).map(move |mut field| {
-                // TODO! (can this be removed?)
-                if let Some(name) = e.get_alias() {
-                    field.name = name.clone()
-                }
-                field.dtype = field.dtype.materialize_unknown(true).unwrap();
-                field
-            })?;
-            Ok(field)
-        }),
-        |name| polars_err!(duplicate = name),
-    )
+    Schema::try_from_iter_check_duplicates(expr.into_iter().map(|e| {
+        let e = e.as_ref();
+        let field = e.field(schema, arena).map(move |mut field| {
+            // TODO! (can this be removed?)
+            if let Some(name) = e.get_alias() {
+                field.name = name.clone()
+            }
+            field.dtype = field.dtype.materialize_unknown(true).unwrap();
+            field
+        })?;
+        Ok(field)
+    }))
 }
 
 /// Concatenate multiple schemas into one, disallowing duplicate field names

@@ -13,7 +13,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, PlHashSet};
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
 use polars_core::schema::{Schema, SchemaRef};
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
@@ -420,7 +420,6 @@ impl EqualityDeletes {
         let output_schema: SchemaRef = Arc::new(Schema::try_from_iter_check_duplicates(
             keys.values()
                 .map(|c| Ok((c.name.clone(), c.type_.to_polars_dtype()?))),
-            |name| polars_err!(duplicate = name),
         )?);
         let column_mapping = ColumnMapping::Iceberg {
             schema: keys.clone(),

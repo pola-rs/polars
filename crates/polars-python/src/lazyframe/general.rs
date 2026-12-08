@@ -310,7 +310,6 @@ impl PyLazyFrame {
                             .iter_values()
                             .zip(new_names)
                             .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
-                        |name| polars_err!(duplicate = name),
                     )
                 })
             };

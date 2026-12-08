@@ -1133,18 +1133,11 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let incoming_fields_schema = PlIndexMap::from_iter(
-                incoming_fields
-                    .iter_field_refs()
-                    .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, fld.dtype))),
-            );
-
             let mut should_cast = incoming_fields.len() != target_fields.len();
 
             for (target_idx, target_field) in target_fields.iter_field_refs().enumerate() {
-                let Some((incoming_idx, incoming_field_dtype)) =
-                    incoming_fields_schema.get(target_field.name().as_str())
+                let Some((incoming_idx, _, incoming_field_dtype)) =
+                    incoming_fields.get_full(target_field.name())
                 else {
                     match self.missing_struct_fields {
                         MissingColumnsPolicy::Raise => {
@@ -1165,27 +1158,15 @@ impl CastColumnsPolicy {
                 // # Note
                 // We also need to cast if the struct fields are out of order. Currently there is
                 // no API parameter to control this - we always do this by default.
-                should_cast |= *incoming_idx != target_idx;
+                should_cast |= incoming_idx != target_idx;
 
                 should_cast |=
                     self.should_cast_column(column_name, target_field.dtype, incoming_field_dtype)?;
             }
 
             // Casting is also needed if there are extra fields, check them here.
-
-            // Take and re-use hashmap
-            let mut target_fields_schema = incoming_fields_schema;
-            target_fields_schema.clear();
-
-            target_fields_schema.extend(
-                target_fields
-                    .iter_field_refs()
-                    .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, fld.dtype))),
-            );
-
             for fld in incoming_fields.iter_field_refs() {
-                if !target_fields_schema.contains_key(fld.name.as_str()) {
+                if !target_fields.contains(fld.name) {
                     match self.extra_struct_fields {
                         ExtraColumnsPolicy::Ignore => {
                             should_cast = true;

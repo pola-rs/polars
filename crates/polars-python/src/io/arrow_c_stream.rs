@@ -36,10 +36,7 @@ impl PyArrowCStreamReader {
                 "Arrow C Stream schema must be a struct type",
             ));
         };
-        let schema =
-            Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from), |name| {
-                polars_err!(duplicate = name)
-            })
+        let schema = Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from))
             .map_err(PyPolarsErr::from)?;
 
         Ok(Self {

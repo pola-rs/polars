@@ -17,7 +17,7 @@ impl StructFields {
     }
 
     pub fn try_new(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
-        Schema::try_from_iter_check_duplicates(fields.into_iter().map(Ok), |name| {
+        Schema::try_from_iter_check_duplicates_with(fields.into_iter().map(Ok), |name| {
             polars_err!(duplicate_field = name)
         })
         .map(Self::from)

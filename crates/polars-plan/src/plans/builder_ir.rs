@@ -99,13 +99,10 @@ impl<'a> IRBuilder<'a> {
             Ok(self)
         } else {
             let input_schema = self.schema();
-            let schema = Schema::try_from_iter_check_duplicates(
-                names.map(|name| {
-                    let dtype = input_schema.try_get(name)?;
-                    Ok(Field::new(name.clone(), dtype.clone()))
-                }),
-                |_| polars_err!(Duplicate: "found duplicate columns"),
-            )?;
+            let schema = Schema::try_from_iter_check_duplicates(names.map(|name| {
+                let dtype = input_schema.try_get(name)?;
+                Ok(Field::new(name.clone(), dtype.clone()))
+            }))?;
 
             let lp = IR::SimpleProjection {
                 input: self.root,
@@ -128,14 +125,11 @@ impl<'a> IRBuilder<'a> {
             Ok(self)
         } else {
             let input_schema = self.schema();
-            let schema = Schema::try_from_iter_check_duplicates(
-                names.map(|name| {
-                    let name: PlSmallStr = name.into();
-                    let dtype = input_schema.try_get(name.as_str())?;
-                    Ok(Field::new(name, dtype.clone()))
-                }),
-                |_| polars_err!(Duplicate: "found duplicate columns"),
-            )?;
+            let schema = Schema::try_from_iter_check_duplicates(names.map(|name| {
+                let name: PlSmallStr = name.into();
+                let dtype = input_schema.try_get(name.as_str())?;
+                Ok(Field::new(name, dtype.clone()))
+            }))?;
 
             let lp = IR::SimpleProjection {
                 input: self.root,

@@ -166,7 +166,6 @@ fn unpivot_schema<'a>(
         args.index
             .iter()
             .map(|id| Ok(Field::new(id.clone(), input_schema.try_get(id)?.clone()))),
-        |name| polars_err!(duplicate = name),
     )?;
 
     new_schema.with_column(args.variable_name.clone(), DataType::String);

@@ -123,18 +123,26 @@ impl<Field, Metadata: Default> Schema<Field, Metadata> {
         }
     }
 
+    /// Errors on a repeated name.
     pub fn from_iter_check_duplicates<I, F>(iter: I) -> PolarsResult<Self>
     where
         I: IntoIterator<Item = F>,
         F: Into<(PlSmallStr, Field)>,
     {
-        Self::try_from_iter_check_duplicates(
-            iter.into_iter().map(PolarsResult::Ok),
-            |name: &str| polars_err!(Duplicate: "duplicate name when building schema '{}'", &name),
-        )
+        Self::try_from_iter_check_duplicates(iter.into_iter().map(PolarsResult::Ok))
     }
 
-    pub fn try_from_iter_check_duplicates<I, F, E>(iter: I, err_func: E) -> PolarsResult<Self>
+    /// Errors on a repeated name or on the first failing item.
+    pub fn try_from_iter_check_duplicates<I, F>(iter: I) -> PolarsResult<Self>
+    where
+        I: IntoIterator<Item = PolarsResult<F>>,
+        F: Into<(PlSmallStr, Field)>,
+    {
+        Self::try_from_iter_check_duplicates_with(iter, |name| polars_err!(duplicate = name))
+    }
+
+    /// [`Self::try_from_iter_check_duplicates`] with a custom error for a repeated name.
+    pub fn try_from_iter_check_duplicates_with<I, F, E>(iter: I, err_func: E) -> PolarsResult<Self>
     where
         I: IntoIterator<Item = PolarsResult<F>>,
         F: Into<(PlSmallStr, Field)>,
@@ -435,16 +443,12 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     /// Iterates over the `(&name, &dtype)` pairs in this schema.
     ///
     /// For an owned version, use [`iter_fields`][Self::iter_fields], which clones the data to iterate owned `Field`s
-    pub fn iter(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&PlSmallStr, &Field)> + DoubleEndedIterator + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&PlSmallStr, &Field)> + '_ {
         self.fields.iter()
     }
 
     /// Iterates over the fields in this schema as [`FieldRef`]s.
-    pub fn iter_field_refs(
-        &self,
-    ) -> impl ExactSizeIterator<Item = FieldRef<'_, Field>> + DoubleEndedIterator + '_ {
+    pub fn iter_field_refs(&self) -> impl ExactSizeIterator<Item = FieldRef<'_, Field>> + '_ {
         self.fields.iter().map(FieldRef::from)
     }
 
@@ -458,9 +462,7 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over references to the names in this schema.
-    pub fn iter_names(
-        &self,
-    ) -> impl '_ + ExactSizeIterator<Item = &PlSmallStr> + DoubleEndedIterator {
+    pub fn iter_names(&self) -> impl '_ + ExactSizeIterator<Item = &PlSmallStr> {
         self.fields.keys()
     }
 
@@ -469,7 +471,7 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over references to the dtypes in this schema.
-    pub fn iter_values(&self) -> impl '_ + ExactSizeIterator<Item = &Field> + DoubleEndedIterator {
+    pub fn iter_values(&self) -> impl '_ + ExactSizeIterator<Item = &Field> {
         self.fields.values()
     }
 
@@ -478,9 +480,7 @@ impl<Field, Metadata> Schema<Field, Metadata> {
     }
 
     /// Iterates over mut references to the dtypes in this schema.
-    pub fn iter_values_mut(
-        &mut self,
-    ) -> impl '_ + ExactSizeIterator<Item = &mut Field> + DoubleEndedIterator {
+    pub fn iter_values_mut(&mut self) -> impl '_ + ExactSizeIterator<Item = &mut Field> {
         self.fields.iter_mut().map(|(_name, dtype)| dtype)
     }
 
@@ -824,18 +824,6 @@ impl<Field, Metadata> IntoIterator for Schema<Field, Metadata> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.fields.into_iter()
-    }
-}
-
-impl<'a, Field, Metadata> IntoIterator for &'a Schema<Field, Metadata> {
-    type IntoIter = std::iter::Map<
-        indexmap::map::Iter<'a, PlSmallStr, Field>,
-        fn((&'a PlSmallStr, &'a Field)) -> FieldRef<'a, Field>,
-    >;
-    type Item = FieldRef<'a, Field>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.fields.iter().map(FieldRef::from)
     }
 }
 
