@@ -1,0 +1,213 @@
+//! Host functions of `delta.v1`: storage over `PolarsObjectStore` on the Polars IO runtime.
+//!
+//! Reuses the Iceberg host's helpers (`iceberg_plugin::v1::host`): URL resolution, the IO task
+//! and error plumbing. Each function maps to the `ObjectStore` method named in the contract.
+use std::ffi::c_void;
+use std::future::Future;
+use std::ops::Range;
+use std::sync::Arc;
+
+use futures::TryStreamExt;
+use object_store::{ObjectStore, ObjectStoreExt};
+use polars_error::PolarsResult;
+use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
+use polars_io::cloud::{CloudOptions, object_path_from_str};
+use polars_io_ext_ffi::common::{
+    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
+};
+use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, StorageHandle};
+use polars_utils::pl_path::PlRefPath;
+
+use crate::io::iceberg_plugin::v1::host::{
+    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg,
+};
+
+/// The host functions, for one `plan` call. They keep no state besides the storage objects.
+pub(super) fn host(io_error_kinds: &IoErrorKinds) -> Host {
+    Host {
+        // Storage objects take the error log from here.
+        ctx: io_error_kinds as *const IoErrorKinds as *const c_void,
+        get_storage,
+        storage_get,
+        storage_get_range,
+        storage_head,
+        storage_list,
+        storage_release,
+        log: host_log,
+    }
+}
+
+unsafe extern "C" fn get_storage(
+    ctx: *const c_void,
+    url: FfiStr,
+    options: FfiSlice<FfiOptionPair>,
+) -> FfiFuture<FfiResult<StorageHandle>> {
+    guard_future("get_storage", || {
+        // SAFETY: `ctx` is the `IoErrorKinds` of the current `plan` call.
+        let io_error_kinds = unsafe { &*(ctx as *const IoErrorKinds) }.clone();
+        ready((|| {
+            let url = str_arg(url)?;
+            let pairs = (options.as_slice().iter())
+                .map(|p| Ok((str_arg(p.key)?, str_arg(p.value)?)))
+                .collect::<Result<Vec<_>, FfiError>>()?;
+            let url = PlRefPath::new(&url);
+            url.to_absolute_path().map_err(polars_to_ffi_err)?;
+            let cloud_options = (!pairs.is_empty())
+                .then(|| CloudOptions::from_untyped_config(url.scheme(), pairs))
+                .transpose()
+                .map_err(polars_to_ffi_err)?;
+
+            let storage = Arc::new(HostStorage {
+                cloud_options,
+                metadata_cache: None,
+                io_error_kinds,
+            });
+            Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
+        })())
+    })
+}
+
+unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
+    // SAFETY: The handle comes from `Arc::into_raw` in `get_storage` and has not been released.
+    unsafe {
+        Arc::increment_strong_count(storage.0 as *const HostStorage);
+        Arc::from_raw(storage.0 as *const HostStorage)
+    }
+}
+
+unsafe extern "C" fn storage_release(storage: StorageHandle) {
+    unsafe { Arc::decrement_strong_count(storage.0 as *const HostStorage) };
+}
+
+type Resolved = crate::io::iceberg_plugin::v1::host::ResolvedLocation;
+
+/// Resolve `url` on the IO runtime, run `f` on it and convert the error. `f` also gets the URL.
+fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 'static>(
+    storage: StorageHandle,
+    name: &'static str,
+    url: FfiStr,
+    f: impl FnOnce(Arc<HostStorage>, Resolved, String) -> Fut + Send + 'static,
+) -> FfiFuture<FfiResult<T>> {
+    guard_future(name, || {
+        let storage = unsafe { storage_arc(storage) };
+        let url = str_arg(url);
+        spawn_io(async move {
+            let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
+            let url = url?;
+            let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
+            f(storage.clone(), loc, url).await.map_err(to_ffi_err)
+        })
+    })
+}
+
+/// `exec_with_rebuild_retry_on_err` without the rebuild for `NotFound`: Kernel reads optional
+/// files (`_last_checkpoint`) that are normally absent, and the retry would double the request.
+async fn exec_not_found_final<'s, O, Fut>(
+    store: &'s polars_io::cloud::PolarsObjectStore,
+    path: &object_store::path::Path,
+    mut func: impl FnMut(std::borrow::Cow<'s, Arc<dyn ObjectStore>>) -> Fut,
+) -> PolarsResult<O>
+where
+    Fut: Future<Output = object_store::Result<O>>,
+{
+    let out = store
+        .exec_with_rebuild_retry_on_err(path, |s| {
+            let fut = func(s);
+            async move {
+                match fut.await {
+                    Err(e @ object_store::Error::NotFound { .. }) => Ok(Err(e)),
+                    other => other.map(Ok),
+                }
+            }
+        })
+        .await?;
+    out.map_err(|e| store.error_context(path).attach_err_info(e).into())
+}
+
+unsafe extern "C" fn storage_get(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<FfiBuf>> {
+    on_store(storage, "storage_get", url, move |_, loc, _| async move {
+        let path = &loc.path;
+        let bytes = exec_not_found_final(&loc.store, path, |s| async move {
+            s.get(path).await?.bytes().await
+        })
+        .await?;
+        Ok(FfiBuf::from_owner(bytes))
+    })
+}
+
+unsafe extern "C" fn storage_get_range(
+    storage: StorageHandle,
+    url: FfiStr,
+    offset: u64,
+    length: u64,
+) -> FfiFuture<FfiResult<FfiBuf>> {
+    on_store(
+        storage,
+        "storage_get_range",
+        url,
+        move |_, loc, _| async move {
+            let path = &loc.path;
+            let range: Range<u64> = offset..offset.saturating_add(length);
+            let bytes = exec_not_found_final(&loc.store, path, |s| {
+                let range = range.clone();
+                async move { s.get_range(path, range).await }
+            })
+            .await?;
+            Ok(FfiBuf::from_owner(bytes))
+        },
+    )
+}
+
+unsafe extern "C" fn storage_head(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<u64>> {
+    on_store(storage, "storage_head", url, move |_, loc, _| async move {
+        let meta = loc.store.head(&loc.path, ConcurrencyStrategy::BytesBased);
+        Ok(meta.await?.size)
+    })
+}
+
+unsafe extern "C" fn storage_list(
+    storage: StorageHandle,
+    prefix: FfiStr,
+    after: FfiOption<FfiStr>,
+) -> FfiFuture<FfiResult<FfiVec<ListEntry>>> {
+    let after = after
+        .into_option()
+        .map(|a| str_arg(a).map_err(ffi_to_polars));
+    on_store(storage, "storage_list", prefix, |_, loc, _| async move {
+        // The offset is a key of the same store.
+        let after = after.map(|a| object_path_from_str(&a?)).transpose()?;
+        let (prefix, after) = (&loc.path, &after);
+        let metas = loc
+            .store
+            .exec_with_rebuild_retry_on_err(prefix, |s| async move {
+                match after {
+                    Some(after) => s.list_with_offset(Some(prefix), after),
+                    None => s.list(Some(prefix)),
+                }
+                .try_collect::<Vec<_>>()
+                .await
+            })
+            .await?;
+
+        Ok(FfiVec::from_vec(
+            metas
+                .into_iter()
+                .map(|m| ListEntry {
+                    path: FfiBuf::from_string(m.location.to_string()),
+                    size: m.size,
+                    last_modified_ms: m.last_modified.timestamp_millis(),
+                })
+                .collect(),
+        ))
+    })
+}
+
+fn ffi_to_polars(e: FfiError) -> polars_error::PolarsError {
+    polars_error::polars_err!(ComputeError: "{}", e.message())
+}

@@ -1,6 +1,6 @@
 //! Host of the contract `polars.io_plugin.iceberg.v1`.
-mod convert;
-mod host;
+pub(crate) mod convert;
+pub(crate) mod host;
 
 use std::sync::atomic::Ordering;
 
@@ -58,7 +58,7 @@ pub(super) fn scan(
     convert::build_scan(scan, cloud_options, cast_columns_policy, name_mapping)
 }
 
-fn ffi_to_polars_err(
+pub(crate) fn ffi_to_polars_err(
     e: FfiError,
     plugin: &str,
     io_kind: Option<std::io::ErrorKind>,

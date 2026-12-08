@@ -315,6 +315,14 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         crate::io::iceberg_plugin::_iceberg_plugin_scan
     ))
     .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet", feature = "io_plugin_ffi"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_plan
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet", feature = "io_plugin_ffi"))]
+    m.add_class::<crate::io::delta_plugin::PyDeltaSnapshot>()
+        .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_class::<crate::io::iceberg_plugin::metadata_cache::PyIcebergMetadataFileCache>()
         .unwrap();
