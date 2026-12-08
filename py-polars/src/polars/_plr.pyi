@@ -2549,7 +2549,6 @@ def _iceberg_plugin_scan(
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
 ) -> PyLazyFrame: ...
-
 def _delta_plugin_plan(
     *,
     table_uri: str,
