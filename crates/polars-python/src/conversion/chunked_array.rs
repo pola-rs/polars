@@ -1,12 +1,12 @@
 use chrono::NaiveTime;
 use polars_compute::decimal::DecimalFmtBuffer;
-use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date;
 use pyo3::BoundObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyNone};
 
 use super::datetime::{
-    datetime_to_py_object, elapsed_offset_to_timedelta, nanos_since_midnight_to_naivetime,
+    datetime_to_py_object, days_to_naive_date, elapsed_offset_to_timedelta,
+    nanos_since_midnight_to_naivetime,
 };
 use super::struct_dict;
 use crate::interned;
@@ -66,12 +66,17 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DurationChunked> {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let time_unit = self.0.time_unit();
-        let iter = self
+        let deltas = self
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(|v| elapsed_offset_to_timedelta(v, time_unit)));
-        PyList::new(py, iter)
+            .map(|opt_v| {
+                opt_v
+                    .map(|v| elapsed_offset_to_timedelta(v, time_unit))
+                    .transpose()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, deltas)
     }
 }
 
@@ -122,12 +127,13 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DateChunked> {
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        let iter = self
+        let dates = self
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(date32_to_date));
-        PyList::new(py, iter)
+            .map(|opt_v| opt_v.map(days_to_naive_date).transpose())
+            .collect::<PyResult<Vec<_>>>()?;
+        PyList::new(py, dates)
     }
 }
 
