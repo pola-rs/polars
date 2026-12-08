@@ -592,11 +592,22 @@ impl DataType {
             Array(dt, width) => Array(Box::new(dt.to_physical()), *width),
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) if fields.iter_values().all(|dt| dt.to_physical() == *dt) => {
-                self.clone()
+            Struct(fields) => {
+                let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
+                    let physical = dt.to_physical();
+                    (physical != *dt).then_some((i, physical))
+                });
+                let Some((i, physical)) = first_changed else {
+                    return self.clone();
+                };
+                let mut fields = fields.clone();
+                let mut dtypes = fields.make_mut().iter_values_mut().skip(i);
+                *dtypes.next().unwrap() = physical;
+                for dt in dtypes {
+                    *dt = dt.to_physical();
+                }
+                Struct(fields)
             },
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => Struct(fields.map_values(|f| f.dtype().to_physical()).into()),
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
             #[cfg(feature = "dtype-extension")]
