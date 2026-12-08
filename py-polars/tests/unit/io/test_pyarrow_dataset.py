@@ -1749,20 +1749,22 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
     df = pl.from_arrow(table)
     assert isinstance(df, pl.DataFrame)
     dataset = ds.dataset(table)
+    lazy = df.lazy()
+    schema = df.schema
 
     class Resolver(LazyFrameResolver):
         def __init__(self) -> None:
             self.filters: list[Any] = []
 
         def schema(self) -> Any:
-            return df.schema
+            return schema
 
         def arrow_fields(self) -> tuple[list[str], list[str], bool]:
             return ["t"], [], False
 
         def resolve_lazyframe(self, *, filters: list[Any], **_: Any) -> pl.LazyFrame:
             self.filters = filters
-            return df.lazy()
+            return lazy
 
     i, f, g, h, s, b, t = (pl.col(c) for c in "ifghsbt")
     x = pl.col("st").struct.field("x")
