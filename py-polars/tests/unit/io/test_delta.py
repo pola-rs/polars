@@ -2030,3 +2030,39 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.write_disk
+def test_deltalake_scan_input_rows_align(tmp_path: Path) -> None:
+    from polars.io.delta._dataset import _deltalake_scan_input
+
+    for i in range(2):
+        pl.DataFrame({"p": [i] * 3, "x": [i, i + 1, i + 2]}).write_delta(
+            tmp_path, mode="append", delta_write_options={"partition_by": "p"}
+        )
+
+    table = DeltaTable(tmp_path)
+    files = _deltalake_scan_input(
+        table, table_uri=table.table_uri, load_statistics=True, verbose=False
+    ).files
+
+    assert files.columns == [
+        "path",
+        "size",
+        "num_records",
+        "partition",
+        "min",
+        "max",
+        "null_count",
+    ]
+    assert files["size"].to_list() == [Path(p).stat().st_size for p in files["path"]]
+    assert files["num_records"].to_list() == [3, 3]
+    assert files["partition"].struct.field("p").sort().to_list() == [0, 1]
+    for path, p, x_min in zip(
+        files["path"],
+        files["partition"].struct.field("p"),
+        files["min"].struct.field("x"),
+        strict=True,
+    ):
+        assert f"p={p}" in path
+        assert x_min == p

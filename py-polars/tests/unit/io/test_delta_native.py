@@ -1,0 +1,449 @@
+"""Routing of `scan_delta` to the native planner (`polars_delta`), and its harness."""
+
+from __future__ import annotations
+
+import importlib.util
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pytest
+from deltalake import DeltaTable, write_deltalake
+
+import polars as pl
+import polars._plr as plr
+from polars.exceptions import ComputeError
+from polars.io.cloud._utils import NoPickleOption
+from polars.io.delta._dataset import (
+    DeltaDataset,
+    _deltalake_scan_input,
+)
+from polars.testing import assert_frame_equal
+from tests.unit.io.test_delta_deletion_vector import create_dv_table_multi
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from polars.io.delta._dataset import _DeltaScanInput
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(plr, "_delta_plugin_plan"), reason="no plugin support in this build"
+)
+HAS_PLUGIN = importlib.util.find_spec("polars_delta") is not None
+
+
+def _dataset(path: str | Path, **kwargs: Any) -> DeltaDataset:
+    fields: dict[str, Any] = {
+        "table_": NoPickleOption(None),
+        "table_uri_": str(path),
+        "version": None,
+        "storage_options": None,
+        "credential_provider_builder": None,
+        "delta_table_options": None,
+        "use_pyarrow": False,
+        "pyarrow_options": None,
+    }
+    return DeltaDataset(**{**fields, **kwargs})
+
+
+#
+# Routing, with a fake plugin
+#
+
+
+def _install_fake_plugin(monkeypatch: pytest.MonkeyPatch, plan: Any) -> None:
+    # The routing tests run in whichever planner mode the session is in.
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: object() if name == "polars_delta" else find_spec(name, *a),
+    )
+    monkeypatch.setattr(plr, "_delta_plugin_plan", plan, raising=False)
+
+
+@pytest.fixture
+def fake_plugin(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Pretend the plugin is installed; it cannot read any table. Returns its calls."""
+    calls: list[dict[str, Any]] = []
+
+    def plan(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        msg = "Kernel cannot read this table"
+        raise NotImplementedError(msg)
+
+    _install_fake_plugin(monkeypatch, plan)
+    return calls
+
+
+@pytest.fixture
+def table(tmp_path: Path) -> Path:
+    path = tmp_path / "t"
+    write_deltalake(path, pa.table({"a": [1, 2, 3]}))
+    write_deltalake(path, pa.table({"a": [4]}), mode="append")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "native"),
+    [
+        ({}, True),
+        ({"version": 0}, True),
+        ({"version": datetime(2100, 1, 1, tzinfo=UTC)}, True),
+        ({"use_pyarrow": True}, False),
+        ({"delta_table_options": {"without_files": False}}, False),
+        ({"storage_options": {"k": "v"}}, True),
+    ],
+)
+def test_routing_falls_back_on_not_implemented(
+    table: Path,
+    fake_plugin: list[dict[str, Any]],
+    kwargs: dict[str, Any],
+    native: bool,
+) -> None:
+    ds = _dataset(table, **kwargs)
+    assert (ds._native_state() is not None) is native
+    if not native:
+        return
+    # Kernel cannot read the table: deltalake's route answers, for this dataset only.
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
+    assert len(fake_plugin) == 1
+    assert ds._native_state() is None
+
+
+def test_routing_supplied_table_and_env(
+    table: Path, fake_plugin: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds = _dataset(None, table_=NoPickleOption(DeltaTable(table)), table_uri_=None)
+    assert ds._native_state() is None
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    assert _dataset(table)._native_state() is None
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    assert _dataset(f"gcs://b/{table}")._native_state() is None
+    assert _dataset(f"s3://b/{table}")._native_state() is not None
+    assert pl.scan_delta(table).collect().height == 4
+
+
+def test_fallback_after_native_schema_opens_the_resolved_version(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def plan(*, schema_only: bool, **_: Any) -> Any:
+        if not schema_only:
+            msg = "boom"
+            raise OSError(msg)
+        header = {
+            "version": 0,
+            "min_reader_version": 1,
+            "reader_features": None,
+            "partition_columns": [],
+        }
+        return header, {"a": pl.Int64}, None, object()
+
+    _install_fake_plugin(monkeypatch, plan)
+    ds = _dataset(table)
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
+    # Not the latest version (1): the scan sees the version `schema()` resolved.
+    lf, key = ds.to_dataset_scan() or (None, None)
+    assert ds.table().version() == 0
+    assert key == "0"
+    assert lf is not None
+    assert lf.collect().height == 3
+
+
+def test_strict_planner_does_not_fall_back(
+    table: Path,
+    fake_plugin: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    with pytest.raises(NotImplementedError, match="Kernel cannot"):
+        _dataset(table).schema()
+    with pytest.raises(ComputeError, match="cannot use the native planner"):
+        _dataset(table, use_pyarrow=True).schema()
+
+
+def test_unpickling_a_dataset_without_native_state(table: Path) -> None:
+    import pickle
+
+    ds = _dataset(table)
+    del ds.__dict__["native_"]  # as pickled before the native planner existed
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored._native_state() is not None
+    assert restored.schema() == pl.Schema({"a": pl.Int64})
+
+
+#
+# Differential harness: both routes, for the tables of the delta tests
+#
+
+
+def _dv_table(path: Path) -> None:
+    data = pa.table({"a": list(range(6)), "b": [f"b{i}" for i in range(6)]})
+    create_dv_table_multi(path, [(data, [1, 3]), (data, []), (data, [0, 5])])
+
+
+def _partitioned_table(path: Path) -> None:
+    df = pl.DataFrame(
+        {
+            "p": ["x", "x", "y", "z"],
+            "n": [1, 2, 3, None],
+            "s": ["a", "b", None, "d"],
+            "f": [1.5, float("nan"), 3.0, 4.0],
+        }
+    )
+    df.write_delta(path, delta_write_options={"partition_by": ["p"]})
+    df.write_delta(path, mode="append")
+
+
+def _partition_order_table(path: Path) -> None:
+    # `partitionColumns` order (b, a, c) differs from the schema's (a, x, b, c, d), with
+    # two String columns swapped: a positional pairing is silently wrong.
+    df = pl.DataFrame(
+        {
+            "a": ["a1", "a2", "a1", "a3"],
+            "x": [1, 2, 3, 4],
+            "b": ["b1", "b2", "b1", "b3"],
+            "c": [date(2024, 1, 1), date(2024, 1, 2), date(2024, 1, 1), None],
+            "d": [1.5, 2.5, 3.5, 4.5],
+        }
+    )
+    df.write_delta(path, delta_write_options={"partition_by": ["b", "a", "c"]})
+    df.write_delta(path, mode="append")
+
+
+def _partition_types_table(path: Path) -> None:
+    # A partition column of each type the native route reads.
+    utc = UTC
+    long = "L" * 70
+    df = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "i8": pl.Series([-128, 0, 127, None, 5], dtype=pl.Int8),
+            "i16": pl.Series([-32768, 0, 32767, None, 5], dtype=pl.Int16),
+            "i32": pl.Series([-1, 0, 1, None, 5], dtype=pl.Int32),
+            "i64": pl.Series([-(2**62), 0, 2**62, None, 5], dtype=pl.Int64),
+            "f32": pl.Series([1.5, -0.0, float("nan"), None, 5], dtype=pl.Float32),
+            "f64": pl.Series(
+                [float("inf"), -0.0, float("nan"), None, -float("inf")],
+                dtype=pl.Float64,
+            ),
+            "s": [long, "a b/c%d=e", "é+日本", None, "plain"],
+            "bin": [b"\x00\xff", b"ab", b"x y", None, b"/"],
+            "bool": [True, False, None, True, False],
+            "date": [
+                date(1970, 1, 1),
+                date(2024, 2, 29),
+                None,
+                date(1, 1, 1),
+                date(9999, 12, 31),
+            ],
+            "ts": pl.Series(
+                [datetime(2024, 1, 2, 3, 4, 5, 123456, utc), None]
+                + [datetime(1970, 1, 1, tzinfo=utc)] * 3,
+                dtype=pl.Datetime("us", "UTC"),
+            ),
+            "ntz": pl.Series(
+                [datetime(2024, 1, 2, 3, 4, 5, 123456), None]
+                + [datetime(1969, 12, 31, 23, 59, 59)] * 3,
+                dtype=pl.Datetime("us"),
+            ),
+            "dec": pl.Series(
+                [
+                    Decimal("1.25"),
+                    Decimal("-0.50"),
+                    None,
+                    Decimal("0.00"),
+                    Decimal("9.99"),
+                ],
+                dtype=pl.Decimal(10, 2),
+            ),
+        }
+    )
+    partition_by = [c for c in df.columns if c != "id"]
+    df.write_delta(path, delta_write_options={"partition_by": partition_by})
+
+
+def _empty_partition_values_table(path: Path) -> None:
+    import json
+
+    df = pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5],
+            "s": ["", "x", None, "", "y"],
+            "bin": [b"", b"x", None, b"", b"y"],
+            "n": [1, None, 3, None, 5],
+        }
+    )
+    df.write_delta(path, delta_write_options={"partition_by": ["s", "bin", "n"]})
+    # Empty partition values are null; a foreign writer may log them as `""`, which is
+    # what the columns' null values become in every other file here.
+    adds = 0
+    for f in sorted((path / "_delta_log").glob("*.json")):
+        actions = [json.loads(line) for line in f.read_text().splitlines()]
+        for a in actions:
+            if pv := a.get("add", {}).get("partitionValues"):
+                adds += 1
+                if adds % 2:
+                    pv.update({k: "" for k, v in pv.items() if v is None})
+        f.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+
+
+def _stats_types_table(path: Path) -> None:
+    # Statistics of each type the native route reads, in a column order that is not the
+    # order the harness requests them in.
+    utc = UTC
+    df = pl.DataFrame(
+        {
+            "i8": pl.Series([-128, 127], dtype=pl.Int8),
+            "i16": pl.Series([-32768, 32767], dtype=pl.Int16),
+            "i": [-(2**62), 5],
+            "f": [float("nan"), -0.0],
+            "f2": [float("inf"), -float("inf")],
+            "s": ["a" * 40 + "z", "é"],
+            "ts": [
+                datetime(2021, 1, 1, 0, 0, 0, 999999, utc),
+                datetime(2022, 1, 1, tzinfo=utc),
+            ],
+            "ntz": [datetime(2021, 1, 1, 0, 0, 0, 999999), datetime(2022, 1, 1)],
+            "d": [date(2021, 1, 1), date(2022, 1, 1)],
+            "dec": pl.Series(
+                [Decimal("1.25"), Decimal("-9.99")], dtype=pl.Decimal(10, 2)
+            ),
+            "n": pl.Series([None, None], dtype=pl.Int64),
+            "st": [{"a": 1, "b": "x"}, {"a": 7, "b": None}],
+        }
+    )
+    df.write_delta(path)
+    df.head(1).write_delta(path, mode="append")
+
+
+def _plain_table(path: Path) -> None:
+    pl.DataFrame({"a": [1, 2, 3], "d": [datetime(2020, 1, 1)] * 3}).write_delta(path)
+
+
+@pytest.fixture(
+    params=[
+        _dv_table,
+        _partitioned_table,
+        _partition_order_table,
+        _partition_types_table,
+        _empty_partition_values_table,
+        _stats_types_table,
+        _plain_table,
+    ]
+)
+def harness_table(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    path = tmp_path / "t"
+    request.param(path)
+    return path
+
+
+def _inputs(path: Path) -> tuple[_DeltaScanInput, _DeltaScanInput]:
+    """The scan builder's input from deltalake and from the plugin, all statistics."""
+    schema = DeltaTable(path).schema()
+    columns = [f.name for f in schema.fields][::-1]  # not in schema order
+    expected = _deltalake_scan_input(
+        DeltaTable(path), table_uri=str(path), load_statistics=True, verbose=False
+    )
+    ds = _dataset(path)
+    state = ds._native_state()
+    assert state is not None
+    return expected, ds._native_scan_input(state, stats_columns=columns)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_harness_file_tables_equal(
+    harness_table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    expected, actual = _inputs(harness_table)
+    assert actual.schema == expected.schema
+    assert actual.partition_columns == expected.partition_columns
+    assert actual.version == expected.version
+    assert actual.min_reader_version == expected.min_reader_version
+    assert actual.reader_features == expected.reader_features
+
+    cols = [c for c in expected.files.columns if c in actual.files.columns]
+    assert {"path", "size"} <= set(cols)
+    exp = expected.files.select(cols).sort("path")
+    act = actual.files.select(cols).sort("path")
+    assert_frame_equal(act, exp)
+
+    # Deletion vector masks per path.
+    assert (expected.deletion_vector_callback is None) == (
+        actual.deletion_vector_callback is None
+    )
+    if expected.deletion_vector_callback and actual.deletion_vector_callback:
+        paths = exp.select("path")
+        assert_frame_equal(
+            actual.deletion_vector_callback(paths),
+            expected.deletion_vector_callback(paths),
+        )
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_harness_query_results_equal(
+    harness_table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = pl.scan_delta(harness_table).collect_schema().names()[0]
+
+    def queries(lf: pl.LazyFrame) -> list[pl.DataFrame]:
+        return [
+            lf.sort(first).collect(),
+            lf.select(first).sort(first).collect(),
+            lf.filter(pl.col(first).is_not_null()).sort(first).collect(),
+            lf.sort(first).head(2).collect(),
+            lf.select(pl.len()).collect(),
+        ]
+
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    native = queries(pl.scan_delta(harness_table))
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    reference = queries(pl.scan_delta(harness_table))
+    for a, b in zip(native, reference, strict=True):
+        assert_frame_equal(a, b)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_harness_deletion_vector_without_num_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    path = tmp_path / "t"
+    _dv_table(path)
+    for f in (path / "_delta_log").glob("*.json"):
+        actions = [json.loads(line) for line in f.read_text().splitlines()]
+        for a in actions:
+            a.get("add", {}).pop("stats", None)
+        f.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+
+    # deltalake's route fails; the native planner leaves the table to it.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    with pytest.raises(Exception, match="numRecords") as expected:
+        pl.scan_delta(path).collect()
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    with pytest.raises(type(expected.value), match="numRecords"):
+        pl.scan_delta(path).collect()
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_type_allowlist_leaves_other_types_to_deltalake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t"
+    pl.DataFrame({"a": [1, 2, 3], "l": [[1], [1, 2], [1, 2, 3]]}).write_delta(path)
+
+    def scan() -> pl.DataFrame:
+        return pl.scan_delta(path).filter(pl.col("l").list.len() > 1).collect()
+
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    result = scan()
+    assert result["a"].to_list() == [2, 3]
+    # A list column that is not requested for statistics is fine natively.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    assert pl.scan_delta(path).filter(pl.col("a") > 1).collect().height == 2
+    with pytest.raises(NotImplementedError, match=r"'l'.*not read natively"):
+        scan()
