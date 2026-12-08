@@ -164,6 +164,7 @@ def test_strict_planner_does_not_fall_back(
         _dataset(table, use_pyarrow=True).schema()
 
 
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 def test_unpickling_a_dataset_without_native_state(table: Path) -> None:
     import pickle
 
