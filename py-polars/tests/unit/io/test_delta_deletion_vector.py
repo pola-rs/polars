@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import importlib.util
 import json
 import struct
 import sys
@@ -645,8 +644,6 @@ def test_scan_delta_dv_single(
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.xfail(
-    # The native route (the `polars_delta` plugin) reads this table correctly.
-    condition=importlib.util.find_spec("polars_delta") is None,
     strict=True,
     reason="canary: file_uris() and deletion_vector() both url-encode paths",
 )

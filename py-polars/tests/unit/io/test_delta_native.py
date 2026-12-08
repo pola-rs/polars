@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -20,7 +21,10 @@ from polars.io.delta._dataset import (
     _deltalake_scan_input,
 )
 from polars.testing import assert_frame_equal
-from tests.unit.io.test_delta_deletion_vector import create_dv_table_multi
+from tests.unit.io.test_delta_deletion_vector import (
+    create_dv_table,
+    create_dv_table_multi,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -502,6 +506,47 @@ def test_table_root_with_a_space_next_to_its_percent_spelling(
     assert_frame_equal(_collect_by_route(monkeypatch, None, scan), expected)
     # Strict: the native route itself opens the folder with the space, not its sibling.
     assert_frame_equal(_collect_by_route(monkeypatch, "native", scan), expected)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@pytest.mark.skipif(sys.platform == "win32", reason="uses posix paths")
+@pytest.mark.parametrize(
+    ("name", "reads"),
+    [
+        # Main reads the table but does not apply its deletion vector: left to it.
+        ("has#hash", True),
+        ("has%percent", True),
+        # Main cannot open these (it decodes the root's escapes, or splits at the backslash).
+        ("has%20escape", False),
+        ("has%23escape", False),
+        ("has%41escape", False),
+        ("back\\slash", False),
+    ],
+)
+def test_deletion_vectors_under_a_root_main_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, reads: bool
+) -> None:
+    built = tmp_path / "built"
+    create_dv_table(built, pa.table({"a": [0, 1, 2, 3, 4]}), deleted_rows=[1, 3])
+    root = tmp_path / name
+    built.rename(root)
+
+    def scan() -> pl.DataFrame:
+        return pl.scan_delta(str(root)).collect()
+
+    if reads:
+        main = _collect_by_route(monkeypatch, "deltalake", scan)
+        assert main["a"].to_list() == [0, 1, 2, 3, 4]
+        assert_frame_equal(_collect_by_route(monkeypatch, None, scan), main)
+        with pytest.raises(NotImplementedError, match="left to deltalake"):
+            _collect_by_route(monkeypatch, "native", scan)
+    else:
+        with pytest.raises(Exception, match="File not found") as main:
+            _collect_by_route(monkeypatch, "deltalake", scan)
+        with pytest.raises(type(main.value), match="File not found"):
+            _collect_by_route(monkeypatch, None, scan)
+        with pytest.raises(FileNotFoundError, match="polars_delta"):
+            _collect_by_route(monkeypatch, "native", scan)
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
