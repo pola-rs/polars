@@ -239,6 +239,7 @@ impl Dialect {
     }
 
     /// Whether a null result may be written as `false`: the rows are filtered out alike.
+    #[cfg_attr(not(feature = "is_in"), allow(dead_code))]
     fn null_as_false(self) -> bool {
         matches!(self, Dialect::PyArrow { and_or_only: true })
     }
@@ -284,6 +285,7 @@ fn to_pa(
     list_limit: Option<usize>,
     dialect: Dialect,
 ) -> Option<String> {
+    #[cfg_attr(not(feature = "is_in"), allow(unused_variables))]
     let node_dialect = dialect;
     // Operands of anything but `&` and `|` are no longer below `&`/`|` alone.
     let and_or_dialect = dialect.operands(true);
@@ -936,6 +938,7 @@ struct Lit {
 /// * For Lance a `nulls_equal` `is_in` list with a null stays in Polars (its `IN` never matches
 ///   a null), and one without needs `and_or_only` (its `IN` gives null for a null needle,
 ///   Polars `false`).
+#[cfg_attr(not(feature = "is_in"), allow(dead_code))]
 pub(crate) struct Allowlist<'a> {
     expr_arena: &'a Arena<AExpr>,
     schema: &'a Schema,
@@ -971,6 +974,7 @@ impl<'a> Allowlist<'a> {
     }
 
     /// Whether the predicate node may be pushed. `and_or_only`: every ancestor is `&` or `|`.
+    #[cfg_attr(not(feature = "is_in"), allow(unused_variables))]
     pub(crate) fn allows(&self, node: Node, and_or_only: bool) -> bool {
         match self.expr_arena.get(node) {
             AExpr::BinaryExpr { left, right, op } => match op {
