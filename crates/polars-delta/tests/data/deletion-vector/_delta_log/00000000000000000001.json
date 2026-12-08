@@ -1,0 +1,2 @@
+{"remove": {"path": "part-00000-test.snappy.parquet", "partitionValues": {}, "deletionTimestamp": 1000, "dataChange": true}}
+{"add": {"path": "part-00000-test.snappy.parquet", "partitionValues": {}, "size": 747, "modificationTime": 0, "dataChange": true, "stats": "{\"numRecords\": 6, \"tightBounds\": false, \"minValues\": {\"x\": 0, \"y\": \"0\"}, \"maxValues\": {\"x\": 5, \"y\": \"5\"}, \"nullCount\": {\"x\": 0, \"y\": 0}}", "deletionVector": {"storageType": "u", "pathOrInlineDv": "NB9%!*R(^lZqAtR/0{C?", "offset": 1, "sizeInBytes": 36, "cardinality": 2}}}

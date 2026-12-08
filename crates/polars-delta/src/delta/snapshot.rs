@@ -21,6 +21,7 @@ pub type Engine = DefaultEngine<TokioBackgroundExecutor>;
 /// A table opened at one version. The engine reads only through host storage.
 pub struct Table {
     pub engine: Arc<Engine>,
+    store: HostStore,
     pub snapshot: SnapshotRef,
 }
 
@@ -50,7 +51,21 @@ impl Table {
         let snapshot = builder
             .build(engine.as_ref())
             .map_err(|e| from_kernel("cannot open the snapshot", e))?;
-        Ok(Self { engine, snapshot })
+        Ok(Self {
+            engine,
+            store,
+            snapshot,
+        })
+    }
+
+    /// An engine that reads each object once (see [`HostStore::caching`]).
+    pub fn caching_engine(&self) -> (Arc<Engine>, Arc<crate::delta::store::ObjectCache>) {
+        let store = self.store.caching();
+        let cache = store.cache().expect("a caching store");
+        (
+            Arc::new(DefaultEngineBuilder::new(Arc::new(store)).build()),
+            cache,
+        )
     }
 
     pub fn header(&self) -> OutputHeader {

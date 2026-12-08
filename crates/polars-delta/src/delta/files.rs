@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, StringViewArray,
-    StructArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, LargeListArray, RecordBatch,
+    StringArray, StringViewArray, StructArray,
 };
+use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -180,10 +181,24 @@ impl Table {
                 fields.push(Field::new(name, dt.clone(), true));
             }
         }
+        // Only tables with the deletion vectors feature have the column (null for files without).
+        let has_dvs = (self.header().reader_features)
+            .is_some_and(|fs| fs.iter().any(|f| f == "deletionVectors"));
+        if has_dvs {
+            let item = Field::new("item", DataType::Boolean, true);
+            fields.push(Field::new(
+                "selection_vector",
+                DataType::LargeList(item.into()),
+                true,
+            ));
+        }
         let schema = Arc::new(Schema::new(fields));
 
         let engine = self.engine.as_ref();
-        let (mut t_replay, mut t_assemble) = (0.0, 0.0);
+        let dv_engine = has_dvs.then(|| self.caching_engine());
+        let (mut t_replay, mut t_assemble, mut t_dv) = (0.0, 0.0, 0.0);
+        let mut dv_files = 0usize;
+        let mut t_dv_decode = 0.0;
         let table_root = scan.table_root().clone();
         let mut batches = vec![];
         let mut sms = scan
@@ -247,6 +262,7 @@ impl Table {
                     })
                     .collect::<Int64Array>()
             };
+            let counts: Vec<Option<i64>> = num_records.iter().collect();
             let mut columns: Vec<ArrayRef> = vec![
                 Arc::new(StringViewArray::from_iter_values(&paths)),
                 Arc::new(rows.iter().map(|f| f.size).collect::<Int64Array>()),
@@ -287,15 +303,117 @@ impl Table {
                 }
             }
             t_assemble += ms(t_batch);
+            let t_batch = std::time::Instant::now();
+            if has_dvs {
+                let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
+                // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
+                // `DV_THREADS` threads (the caching engine reads each DV file once, however many
+                // threads ask for it).
+                let t_decode = std::time::Instant::now();
+                let items: Vec<_> = rows.iter().zip(&counts).collect();
+                let decoded = parallel_map(&items, DV_THREADS, |(f, count)| {
+                    let mask = (f
+                        .dv_info
+                        .get_selection_vector(dv_engine.as_ref(), &table_root))
+                    .map_err(|e| from_kernel("cannot read a deletion vector", e))?;
+                    let Some(mut mask) = mask else {
+                        return Ok(None);
+                    };
+                    // Kernel's mask ends at the last deleted row; rows after it are kept.
+                    // deltalake's own route pads to the row count too, and fails
+                    // without one: left to it.
+                    let Some(n) = count else {
+                        return Err(FfiError::new(
+                            FfiErrorKind::INVALID_OPERATION,
+                            "delta: missing numRecords for a file with a deletion vector"
+                                .to_string(),
+                        ));
+                    };
+                    mask.resize(mask.len().max(*n as usize), true);
+                    Ok(Some(BooleanArray::from(mask)))
+                });
+                t_dv_decode += ms(t_decode);
+                let mut lengths = Vec::with_capacity(decoded.len());
+                let mut valid = Vec::with_capacity(decoded.len());
+                let mut parts: Vec<BooleanArray> = vec![];
+                for mask in decoded {
+                    match mask? {
+                        Some(m) => {
+                            dv_files += 1;
+                            lengths.push(m.len());
+                            valid.push(true);
+                            parts.push(m);
+                        },
+                        None => {
+                            lengths.push(0);
+                            valid.push(false);
+                        },
+                    }
+                }
+                let values = if parts.is_empty() {
+                    Arc::new(BooleanArray::from(Vec::<bool>::new())) as ArrayRef
+                } else {
+                    let refs: Vec<&dyn Array> = parts.iter().map(|a| a as &dyn Array).collect();
+                    delta_kernel::arrow::compute::concat(&refs).map_err(arrow_err)?
+                };
+                let item = Field::new("item", DataType::Boolean, true);
+                let masks = LargeListArray::try_new(
+                    item.into(),
+                    OffsetBuffer::from_lengths(lengths),
+                    values,
+                    Some(NullBuffer::from(valid)),
+                )
+                .map_err(arrow_err)?;
+                columns.push(Arc::new(masks));
+            }
+            t_dv += ms(t_batch);
             batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(arrow_err)?);
         }
         log(format!(
             "delta: scan_metadata iteration {t_replay:.1} ms (Kernel log replay, visit, selection), \
              partition/stats/path assembly {t_assemble:.1} ms"
         ));
+        if let Some((_, cache)) = &dv_engine {
+            let (reads, bytes, read_ms) = cache.stats();
+            log(format!(
+                "delta: deletion vectors: {dv_files} files with one, {reads} DV files read ({bytes} bytes, \
+                 {read_ms:.1} ms summed read time), Kernel decode (parallel) {t_dv_decode:.1} ms, decode+build {t_dv:.1} ms total"
+            ));
+        }
         log(format!("delta: files() total {:.1} ms", ms(t_all)));
         Ok(Files { schema, batches })
     }
+}
+
+/// Deletion vectors decoded at once.
+const DV_THREADS: usize = 16;
+
+/// `f` over `items` on up to `threads` scoped threads, results in the order of `items`.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = vec![];
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break out };
+                        out.push((i, f(item)));
+                    }
+                })
+            })
+            .collect();
+        // A panic of `f` is the plugin's panic: it reaches `catch_panic`.
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    let mut all: Vec<(usize, R)> = parts.drain(..).flatten().collect();
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
 }
 
 fn ms(t: std::time::Instant) -> f64 {
@@ -494,6 +612,40 @@ mod tests {
         max.sort();
         assert_eq!(max, [10, 11, 12]);
         assert_eq!(files("checkpointed", Some(1), &[]).num_rows(), 2);
+    }
+
+    #[test]
+    fn deletion_vectors_are_decoded_to_keep_masks() {
+        use delta_kernel::arrow::array::{BooleanArray, LargeListArray};
+        let masks = |name| {
+            let b = files(name, None, &[]);
+            assert_eq!(names(&b).last(), Some(&"selection_vector"));
+            let l = col::<LargeListArray>(&b, "selection_vector");
+            (0..b.num_rows())
+                .map(|i| {
+                    l.is_valid(i).then(|| {
+                        let v = l.value(i);
+                        v.as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .unwrap()
+                            .iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            masks("deletion-vector"),
+            [Some(vec![true, false, true, true, false, true])]
+        );
+        // Partitioned, with an escaped value in the directory; the mask is as long as the file.
+        assert_eq!(
+            masks("deletion-vector-partitioned"),
+            [Some(vec![false, true, true, false])]
+        );
+        // A table without the feature has no column.
+        assert!(!names(&files("partitioned", None, &[])).contains(&"selection_vector"));
     }
 
     #[test]
