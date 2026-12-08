@@ -11540,6 +11540,7 @@ def _add_position_deletes(
     summary: dict[str, str] | None = None,
     equality_ids: list[int] | None = None,
     branch: str = "main",
+    file_format: Any = None,
 ) -> Any:
     """
     Commit a snapshot to `branch` adding one position delete file per data file.
@@ -11560,7 +11561,8 @@ def _add_position_deletes(
     `stale_deletion_vectors` adds another deletion vector of the data file before it,
     in the same Puffin file, which the delete file entry does not reference.
     With `referenced_data_file`, Parquet delete files of one data file set
-    `referenced_data_file` (in a format version 3 manifest).
+    `referenced_data_file` (in a format version 3 manifest). `file_format` only labels
+    the Parquet delete files.
 
     PyIceberg cannot write merge-on-read deletes, so the delete files, the delete
     manifest and the manifest list are written with its low-level writers.
@@ -11728,7 +11730,7 @@ def _add_position_deletes(
             ),
             equality_ids=equality_ids,
             file_path=path,
-            file_format=FileFormat.PARQUET,
+            file_format=FileFormat.PARQUET if file_format is None else file_format,
             partition=Record() if partition is None else partition,
             record_count=len(rows),
             file_size_in_bytes=Path(local_path).stat().st_size,
@@ -11930,15 +11932,21 @@ def _add_equality_deletes(
     data_file_format: Any = None,
     record_count: int | None = None,
     data_record_count: int | None = None,
+    data_partition: Any = None,
+    data_without_sequence_number: bool = False,
+    data_spec_id: int | None = None,
 ) -> Any:
     """
     Commit a snapshot adding an equality delete file holding `rows`.
 
     Without `partition`, the delete is global. `data` adds a data file in the same
-    snapshot (same sequence number); `position_deletes` maps "data" (that file) or a
-    data file path to deleted positions. `file_format` and `data_file_format` only label
-    the files, `record_count` and `data_record_count` replace their record counts.
-    PyIceberg cannot write delete files, so this uses its low-level writers.
+    snapshot (same sequence number), in `data_partition` (default: `partition`) of
+    spec `data_spec_id` (default: the delete's), or as an existing entry without
+    sequence number with `data_without_sequence_number`. `position_deletes` maps
+    "data" (that file) or a data file path to deleted positions.
+    `file_format` and `data_file_format` only label the files, `record_count` and
+    `data_record_count` replace their record counts. PyIceberg cannot write delete
+    files, so this uses its low-level writers.
     """
     import uuid
 
@@ -11983,6 +11991,12 @@ def _add_equality_deletes(
                 return entry
             return super().prepare_entry(entry)
 
+    class DataManifestWriter(ManifestWriterV2):  # type: ignore[misc]
+        def prepare_entry(self, entry: ManifestEntry) -> ManifestEntry:
+            if data_without_sequence_number:
+                return entry
+            return super().prepare_entry(entry)
+
     spec = tbl.specs()[tbl.spec().spec_id if spec_id is None else spec_id]
     partition = Record() if partition is None else partition
     parent = tbl.current_snapshot()
@@ -11997,10 +12011,12 @@ def _add_equality_deletes(
         pq.write_table(t.cast(schema), local)
         return path, Path(local).stat().st_size
 
-    def manifest(writer_cls: Any, files: list[Any], existing: bool = False) -> Any:
+    def manifest(
+        writer_cls: Any, files: list[Any], existing: bool = False, of_spec: Any = None
+    ) -> Any:
         path = f"{tbl.location()}/metadata/{uuid.uuid4()}-m.avro"
         with writer_cls(
-            spec=spec,
+            spec=spec if of_spec is None else of_spec,
             schema=tbl.schema(),
             output_file=tbl.io.new_output(path),
             snapshot_id=snapshot_id,
@@ -12062,14 +12078,22 @@ def _add_equality_deletes(
             file_format=FileFormat.PARQUET
             if data_file_format is None
             else data_file_format,
-            partition=partition,
+            partition=partition if data_partition is None else data_partition,
             record_count=data.num_rows
             if data_record_count is None
             else data_record_count,
             file_size_in_bytes=data_size,
         )
-        data_file.spec_id = spec.spec_id
-        new_manifests.append(manifest(ManifestWriterV2, [data_file]))
+        data_spec = spec if data_spec_id is None else tbl.specs()[data_spec_id]
+        data_file.spec_id = data_spec.spec_id
+        new_manifests.append(
+            manifest(
+                DataManifestWriter,
+                [data_file],
+                existing=data_without_sequence_number,
+                of_spec=data_spec,
+            )
+        )
 
         position_files = []
         for target, positions in (position_deletes or {}).items():

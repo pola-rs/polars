@@ -65,11 +65,16 @@ def _xfail_cases(
     f: Any,
     reason: str,
     cases: dict[str, type[BaseException] | tuple[type[BaseException], ...]],
+    expect: dict[str, Any] | None = None,
 ) -> Any:
-    # Strict xfail of the parametrized cases named by `case`; the others run as is.
+    # Strict xfail of the parametrized cases named by `case`. The others run as is, with
+    # the `expect` argument from `expect` for the cases it names.
     @functools.wraps(f)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if (raises := cases.get(kwargs.get("case", ""))) is None:
+        case = kwargs.get("case", "")
+        if expect is not None and case in expect:
+            kwargs["expect"] = expect[case]
+        if (raises := cases.get(case)) is None:
             return f(*args, **kwargs)
         try:
             f(*args, **kwargs)
@@ -116,11 +121,11 @@ else:
         test_scan_iceberg_equality_deletes_refused,  # noqa: F405
         "the plugin plans double partitions, and refuses an ORC data file itself",
         {
-            "nan_partition": pytest.fail.Exception,
-            "nested_float_partition": pytest.fail.Exception,
             # The plugin refuses the ORC file, the suite forbids the fallback.
             "reader_fallback": AssertionError,
         },
+        # The plugin plans the double partitions: the deletes apply.
+        expect={"nested_float_partition": [], "nan_partition": [(0, 1.0)]},
     )
 
 _in_engine_call = threading.local()
