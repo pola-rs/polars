@@ -1734,7 +1734,7 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
             "id": pa.array(range(6)),
             "i": pa.array([1, None, 3, 3, 0, 5]),
             "f": pa.array([1.0, nan, None, 2.0, 0.0, -1.0]),
-            # No NaN, which PyArrow's `>` and `>=` do not match as Polars does.
+            # No NaN, which `==` and `<` never match either way.
             "g": pa.array([1.0, 0.5, None, 2.0, 0.0, -1.0]),
             "h": pa.array([1.0, None, 2.0, nan, 0.0, 1.0], pa.float16()),
             "s": pa.array(["a", None, "b", "a", "c", None]),
@@ -1781,9 +1781,9 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         ~i.eq_missing(None),
         s.ne_missing("a"),
         ~s.eq_missing("a"),
-        g > 0.5,
-        (g > 0.5) | (i == 1),
-        (g > 0.5) & (i == 1),
+        g < 0.5,
+        (g <= 0.5) | (i == 1),
+        (g < 0.5) & (i == 1),
         g.is_in([1.0, 2.0]) | s.is_null(),
         g.is_between(0, 1.5) & b,
         f == 1.0,
@@ -1807,6 +1807,12 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
     declined = [
         f != 1.0,
         ~g.is_in([1.0]),
+        # NaN is greater than any number in Polars, but not in Arrow.
+        f > 0.5,
+        f >= 0.5,
+        (f > 0.5) | (i == 1),
+        ~(f <= 0.5),
+        ~f.is_between(0, 1),
         f.is_nan(),
         f == nan,
         f.eq_missing(1.0),
@@ -1850,3 +1856,16 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
                     filter=reduce(pa.compute.Expression.__and__, pa_exprs)
                 )
                 assert result["id"].to_pylist() == expected, predicate
+
+
+def test_pyarrow_dataset_float_greater_than_keeps_nan_rows() -> None:
+    # NaN is greater than any number in Polars, but not for Arrow's `>` and `>=`.
+    table = pa.table({"f": [1.0, float("nan"), None, 0.0]})
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    f = pl.col("f")
+    for predicate in (f > 0.5, f >= 0.5, ~(f <= 0.5), ~f.is_between(0, 1)):
+        assert_frame_equal(
+            scan.filter(predicate).collect(),
+            pl.from_arrow(table).filter(predicate),  # type: ignore[union-attr]
+        )
+    assert scan.filter(f > 0.5).collect().height == 2
