@@ -935,9 +935,8 @@ struct Lit {
 ///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself.
 /// * Float tests (comparison but `!=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
 ///   only if `and_or_only`, against finite literals; `is_in` lists without NaN.
-/// * For Lance a `nulls_equal` `is_in` list with a null stays in Polars (its `IN` never matches
-///   a null), and one without needs `and_or_only` (its `IN` gives null for a null needle,
-///   Polars `false`).
+/// * An `is_in` list with a null and `nulls_equal` stays in Polars; for Lance a `nulls_equal`
+///   `is_in` needs `and_or_only` (its `IN` gives null for a null needle, Polars `false`).
 #[cfg_attr(not(feature = "is_in"), allow(dead_code))]
 pub(crate) struct Allowlist<'a> {
     expr_arena: &'a Arena<AExpr>,
@@ -1177,9 +1176,14 @@ impl<'a> Allowlist<'a> {
             // The empty list is `false` (or null).
             return true;
         };
-        // Lance's `IN` never matches a null, and gives null for a null needle where
-        // `nulls_equal` gives `false`.
-        if self.lance && nulls_equal && (haystack.null_count() > 0 || !and_or_only) {
+        // A null in the list, matched by `nulls_equal` only, has no Arrow type of the
+        // column's (a list of nulls only is an Arrow null array), and Lance's `IN` never
+        // matches one.
+        if nulls_equal && haystack.null_count() > 0 {
+            return false;
+        }
+        // Lance's `IN` gives null for a null needle where `nulls_equal` gives `false`.
+        if self.lance && nulls_equal && !and_or_only {
             return false;
         }
         if kind == Kind::Float {
