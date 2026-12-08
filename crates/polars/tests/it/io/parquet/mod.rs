@@ -8,6 +8,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use polars::prelude::*;
+use polars_core::series::IsSorted;
 
 // The dynamic representation of values in native Rust. This is not exhaustive.
 // todo: maybe refactor this into serde/json?
@@ -204,6 +205,30 @@ fn test_vstack_empty_3220() -> PolarsResult<()> {
     ParquetWriter::new(&mut buf).finish(&mut stacked)?;
     let read_df = ParquetReader::new(buf).finish()?;
     assert!(stacked.equals(&read_df));
+    Ok(())
+}
+
+#[test]
+fn test_read_parquet_sorting_column_leaf() -> PolarsResult<()> {
+    // Written by pyarrow, as Polars does not write sorting columns. Its fields are
+    // `s {a, b}`, `x` and `y`, sorted on leaf 2: that is `x` (field 1), not `y` (field 2).
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../py-polars/tests/unit/io/files/sorting_column_leaf.parquet");
+
+    for parallel in [
+        ParallelStrategy::None,
+        ParallelStrategy::Columns,
+        ParallelStrategy::RowGroups,
+    ] {
+        let df = ParquetReader::new(std::fs::File::open(&path)?)
+            .with_columns(Some(vec!["x".into(), "y".into()]))
+            .read_parallel(parallel)
+            .finish()?;
+        let x = df.column("x")?.as_materialized_series();
+        let y = df.column("y")?.as_materialized_series();
+        assert_eq!(x.is_sorted_flag(), IsSorted::Ascending, "{parallel:?}");
+        assert_eq!(y.is_sorted_flag(), IsSorted::Not, "{parallel:?}");
+    }
     Ok(())
 }
 
