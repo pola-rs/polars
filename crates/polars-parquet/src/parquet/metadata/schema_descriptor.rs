@@ -100,7 +100,16 @@ impl SchemaDescriptor {
         &self.fields
     }
 
-    pub(crate) fn into_thrift(self) -> Vec<SchemaElement> {
+    /// Errors where [`Self::into_thrift`] would (e.g. on a logical type the reader didn't
+    /// recognise), without cloning the schema.
+    pub(crate) fn check_writable(&self) -> ParquetResult<()> {
+        // the root element that `into_thrift` adds can't fail
+        self.fields
+            .iter()
+            .try_for_each(|field| field.to_thrift().map(drop))
+    }
+
+    pub(crate) fn into_thrift(self) -> ParquetResult<Vec<SchemaElement>> {
         ParquetType::GroupType {
             field_info: FieldInfo {
                 name: self.name,
@@ -123,8 +132,11 @@ impl SchemaDescriptor {
         }
     }
 
-    pub(crate) fn try_from_thrift(elements: &[SchemaElement]) -> ParquetResult<Self> {
-        let schema = ParquetType::try_from_thrift(elements)?;
+    pub(crate) fn try_from_thrift(
+        elements: &[SchemaElement],
+        unrecognized: &[usize],
+    ) -> ParquetResult<Self> {
+        let schema = ParquetType::try_from_thrift(elements, unrecognized)?;
         Self::try_from_type(schema)
     }
 

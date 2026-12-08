@@ -7426,3 +7426,156 @@ def test_is_in_null_needle_page_without_validity(
     assert (
         pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
     )
+
+
+def _write_patched_parquet(
+    tbl: pa.Table, patches: dict[bytes, bytes], **kwargs: Any
+) -> io.BytesIO:
+    # write `tbl` (without an Arrow schema unless asked), then replace every
+    # occurrence of each key of `patches` (which must be present), in order,
+    # in the Thrift footer
+    buf = io.BytesIO()
+    pq.write_table(tbl, buf, **{"store_schema": False, **kwargs})
+    data = buf.getvalue()
+    footer_len = int.from_bytes(data[-8:-4], "little")
+    body, footer = data[: -8 - footer_len], data[-8 - footer_len : -8]
+    for old, new in patches.items():
+        assert old in footer
+        footer = footer.replace(old, new)
+    return io.BytesIO(body + footer + len(footer).to_bytes(4, "little") + b"PAR1")
+
+
+def _unrecognized_type(prev_field_id: int) -> bytes:
+    # `logical_type` (id 10) following field `prev_field_id` of a `SchemaElement`,
+    # set to an (empty) union variant (id 100) this reader doesn't know
+    header = (10 - prev_field_id) << 4 | 0x0C  # struct field
+    return bytes([header, 0x0C, 0xC8, 0x01, 0x00, 0x00])
+
+
+UINT64_TYPE, STRING_TYPE = b"\x4c\xac\x13\x40\x12\x00\x00", b"\x4c\x1c\x00\x00"
+UNRECOGNIZED_GROUP_X = b"\x18\x01x\x15\x02" + _unrecognized_type(5) + b"\x00"
+UNRECOGNIZED_X = b"\x18\x01x" + _unrecognized_type(4) + b"\x00"
+UNTYPED_GROUP_X = b"\x18\x01x\x15\x02\x00"
+UNTYPED_X = b"\x18\x01x\x00"
+
+
+@pytest.mark.parametrize(
+    ("values", "patches", "store_schema", "expected"),
+    [
+        pytest.param(
+            pa.array([2**64 - 1], pa.uint64()),
+            {UINT64_TYPE: _unrecognized_type(6)},  # keeps converted type UINT_64
+            False,
+            [-1],
+            id="variant",
+        ),
+        pytest.param(
+            pa.array(["a"]),
+            {STRING_TYPE: _unrecognized_type(6)},  # keeps converted type UTF8
+            True,  # nor does the stored Arrow schema's `string` type
+            [b"a"],
+            id="string-with-arrow-schema",
+        ),
+        pytest.param(
+            pa.array([{"a": 1}]),
+            {UNTYPED_GROUP_X: UNRECOGNIZED_GROUP_X},  # as with duckdb's VARIANT
+            False,
+            [{"a": 1}],
+            id="group",
+        ),
+    ],
+)
+def test_read_parquet_unrecognized_type_28627(
+    values: pa.Array,
+    patches: dict[bytes, bytes],
+    store_schema: bool,
+    expected: list[Any],
+) -> None:
+    # a field with a logical type polars doesn't recognise is read as if it had
+    # none, instead of erroring: a leaf by its physical type (whatever its
+    # converted type or Arrow schema type say), a group as a struct
+    f = _write_patched_parquet(
+        pa.table({"x": values}), patches, store_schema=store_schema
+    )
+    assert pl.read_parquet(f).to_series().to_list() == expected
+
+
+def test_read_parquet_logical_type_without_variant_28627() -> None:
+    # an empty `logical_type` union is malformed, rather than unrecognised
+    f = _write_patched_parquet(pa.table({"x": ["a"]}), {STRING_TYPE: b"\x4c\x00"})
+    with pytest.raises(pl.exceptions.ComputeError, match="union has no variant set"):
+        pl.read_parquet(f)
+
+
+def test_read_parquet_repeated_schema_unrecognized_type_28627() -> None:
+    # a footer that (wrongly) repeats its schema uses the last one, and
+    # the unrecognised types of an earlier one don't carry over to it
+    tbl = pa.table({"t": pa.array([10], pa.uint64())})
+    data = _write_patched_parquet(tbl, {}).getvalue()
+    footer = data[-8 - int.from_bytes(data[-8:-4], "little") : -8]
+
+    # `version` (id 1), then `schema` (id 2) up to `num_rows` (id 3) of 1
+    num_rows = b"\x16\x02\x19"
+    assert (footer[0], footer[2]) == (0x15, 0x19)
+    schema = footer[3 : footer.index(num_rows)]
+
+    # repeat `schema` (long field-header form) after one with an unrecognised type
+    repeated = {
+        UINT64_TYPE: _unrecognized_type(6),
+        num_rows: b"\x09\x04" + schema + num_rows,
+    }
+    f = _write_patched_parquet(tbl, repeated)
+    assert pl.read_parquet(f).schema == {"t": pl.UInt64}
+
+
+def test_read_parquet_unrecognized_type_keeps_extension_28627() -> None:
+    # an Arrow extension type stored over the physical type still describes those bytes
+    class BinaryExtension(pa.ExtensionType):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__(pa.binary(), "polars.test.binary")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type: Any, serialized: Any) -> Any:
+            return cls()
+
+    values = pa.ExtensionArray.from_storage(BinaryExtension(), pa.array([b"a"]))
+    tbl = pa.table({"x": values})
+    patched = _write_patched_parquet(
+        tbl, {UNTYPED_X: UNRECOGNIZED_X}, store_schema=True
+    )
+    schema = pl.read_parquet(_write_patched_parquet(tbl, {}, store_schema=True)).schema
+    assert schema["x"] != pl.Binary
+    assert pl.read_parquet(patched).schema == schema
+
+
+def test_read_parquet_unrecognized_type_ignores_bounds_28627() -> None:
+    # the min/max of a leaf with a logical type polars doesn't recognise should not
+    # be using metadata to prune rows based on bounds/ordering of the physical
+    # type - no guarantee that physical/logical values are ordered the same
+    patches = {
+        UNTYPED_X: UNRECOGNIZED_X,
+        # `column_orders` (id 7) of `x`: TYPE_ORDER -> IEEE_754_TOTAL_ORDER
+        b"\x19\x2c\x1c\x00\x00": b"\x19\x2c\x2c\x00\x00",
+        np.float64(2.5).tobytes(): np.float64(9.5).tobytes(),
+        np.float64(2.75).tobytes(): np.float64(9.75).tobytes(),
+    }
+    f = _write_patched_parquet(pa.table({"x": [2.5], "y": [2.75]}), patches)
+    assert pl.scan_parquet(f).filter(pl.col("x") == 2.5).collect().height == 1
+    assert pl.scan_parquet(f).filter(pl.col("y") == 2.75).collect().height == 0
+
+
+def test_read_parquet_unrecognized_type_ignores_sorting_columns_28627() -> None:
+    # rows sorted by a logical type polars doesn't recognise need not be
+    # sorted by the physical values it reads, nor by a later sorting column
+    tbl = pa.table({"x": pa.array([1, 2**64 - 1], pa.uint64()), "y": [2, 1]})
+    f = _write_patched_parquet(
+        tbl,
+        {UINT64_TYPE: _unrecognized_type(6)},
+        sorting_columns=[pq.SortingColumn(0), pq.SortingColumn(1)],
+    )
+    df = pl.read_parquet(f)
+    assert not df["x"].flags["SORTED_ASC"]
+    assert not df["y"].flags["SORTED_ASC"]

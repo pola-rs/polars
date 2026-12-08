@@ -1698,6 +1698,9 @@ impl ProjectionPushdownVisitor<'_, '_> {
                 let mut inputs = mem::take(inputs);
                 let strict = options.strict;
                 let hconcat_projected_names = self.names_vec_scratch.get();
+                let prune_strict_inputs = strict
+                    && polars_config::config().projection_pushdown_prune_strict_hconcat_inputs()
+                    && !self.maintain_errors;
 
                 assert_eq!(num_input_edges, inputs.len());
 
@@ -1719,6 +1722,10 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     'set_keep: {
                         if input_schema_arc.is_empty() {
+                            // A strict concat validates the height of every input, so keep a
+                            // zero-column one like any other, unless
+                            // `POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS` is set.
+                            keep = strict && !prune_strict_inputs;
                             break 'set_keep;
                         }
 
@@ -1730,11 +1737,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         );
 
                         if hconcat_projected_names.len() == base_new_names_len {
-                            if strict
-                                && polars_config::config()
-                                    .projection_pushdown_prune_strict_hconcat_inputs()
-                                && !self.maintain_errors
-                            {
+                            if prune_strict_inputs {
                                 break 'set_keep;
                             }
 

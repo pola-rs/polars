@@ -256,7 +256,8 @@ impl<W: Write> FileWriter<W> {
     /// Returns a new [`FileWriter`].
     ///
     /// # Errors
-    /// Returns an error if the encryption properties are set and not valid for the file schema.
+    /// Returns an error if the encryption properties are set and not valid for the file schema,
+    /// or if the schema cannot be written to the footer (e.g. an unrecognized logical type).
     pub fn try_new(
         writer: W,
         schema: SchemaDescriptor,
@@ -264,6 +265,8 @@ impl<W: Write> FileWriter<W> {
         created_by: Option<String>,
         encryption_properties: Option<Arc<FileEncryptionProperties>>,
     ) -> ParquetResult<Self> {
+        // fail before writing any data, rather than when writing the footer in `end`
+        schema.check_writable()?;
         let encryptor = encryption_properties
             .map(|properties| FileEncryptor::try_new_for_schema(properties, &schema))
             .transpose()?;
@@ -404,7 +407,7 @@ impl<W: Write> FileWriter<W> {
 
         let metadata = ThriftFileMetadata::new(
             self.options.version.into(),
-            self.schema.clone().into_thrift(),
+            self.schema.clone().into_thrift()?,
             num_rows,
             self.row_groups.clone(),
             key_value_metadata,
