@@ -12776,3 +12776,43 @@ def test_scan_iceberg_equality_deletes_join_runtime_filter(
     expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
     assert_frame_equal(query(q).collect(engine="streaming"), expect)
     assert_frame_equal(query(q.head(10**9)).collect(), expect)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("unsigned", "signed", "overflow"),
+    [(pl.UInt32, pl.Int32, 2**31), (pl.UInt64, pl.Int64, 2**63)],
+)
+def test_scan_iceberg_unsigned_parquet_fields(
+    tmp_path: Path, unsigned: pl.DataType, signed: pl.DataType, overflow: int
+) -> None:
+    # PyIceberg maps Arrow uint32/uint64 to Iceberg int/long but writes the
+    # Parquet field as unsigned.
+    catalog = SqlCatalog(
+        "default",
+        uri=f"sqlite:///{tmp_path / 'iceberg_catalog.sqlite'}",
+        warehouse=format_file_uri_iceberg(tmp_path),
+    )
+    catalog.create_namespace("ns")
+
+    df = pl.DataFrame({"a": [1, 2, None]}, schema={"a": unsigned})
+    tbl = catalog.create_table("ns.t", schema=df.to_arrow().schema)
+    tbl.append(df.to_arrow())
+
+    expected = df.cast(signed)
+    q = pl.scan_iceberg(tbl)
+    assert q.collect_schema() == {"a": signed}
+    assert_frame_equal(q.collect(), expected)
+    assert_frame_equal(q.filter(pl.col("a") > 1).collect(), expected.slice(1, 1))
+
+    # PyIceberg can't write stats for this, so add a stats-less file directly.
+    path = tmp_path / "overflow.parquet"
+    pq.write_table(
+        pl.DataFrame({"a": [overflow]}, schema={"a": unsigned}).to_arrow(),
+        path,
+        write_statistics=False,
+    )
+    tbl.add_files([str(path)])
+
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        pl.scan_iceberg(tbl).collect()

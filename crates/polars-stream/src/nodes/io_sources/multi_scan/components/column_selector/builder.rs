@@ -719,6 +719,21 @@ impl ColumnSelectorBuilder {
                         return mismatch_err("");
                     };
 
+                    // Iceberg has no unsigned types, but PyIceberg writes Arrow uint32/uint64
+                    // as unsigned Parquet fields of an int/long column. Values that don't fit
+                    // are invalid, so cast strictly.
+                    if matches!(
+                        (incoming_dtype, target_dtype),
+                        (DataType::UInt32, DataType::Int32) | (DataType::UInt64, DataType::Int64)
+                    ) {
+                        return Ok(ColumnTransform::Cast {
+                            dtype: target_dtype.clone(),
+                            options: CastOptions::Strict,
+                            preserves_null_count: true,
+                        }
+                        .into_selector(input_selector));
+                    }
+
                     // Primitive type defers to the native `attach_transforms()` function.
                     self.attach_transforms(
                         input_selector,
