@@ -23,6 +23,7 @@ from polars.testing import assert_frame_equal
 from tests.unit.io.test_delta_deletion_vector import create_dv_table_multi
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from polars.io.delta._dataset import _DeltaScanInput
@@ -341,6 +342,17 @@ def harness_table(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
     return path
 
 
+def _local_percent_in_add_path(path: Path) -> bool:
+    """Whether the log has an add path with a `%`, which the native route leaves to deltalake."""
+    import json
+
+    return any(
+        "%" in json.loads(line).get("add", {}).get("path", "")
+        for log in (path / "_delta_log").glob("*.json")
+        for line in log.read_text().splitlines()
+    )
+
+
 def _inputs(path: Path) -> tuple[_DeltaScanInput, _DeltaScanInput]:
     """The scan builder's input from deltalake and from the plugin, all statistics."""
     schema = DeltaTable(path).schema()
@@ -359,6 +371,10 @@ def test_harness_file_tables_equal(
     harness_table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    if _local_percent_in_add_path(harness_table):
+        with pytest.raises(NotImplementedError, match="has a '%'"):
+            _inputs(harness_table)
+        return
     expected, actual = _inputs(harness_table)
     assert actual.schema == expected.schema
     assert actual.partition_columns == expected.partition_columns
@@ -399,7 +415,11 @@ def test_harness_query_results_equal(
             lf.select(pl.len()).collect(),
         ]
 
-    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    if _local_percent_in_add_path(harness_table):
+        # Left to deltalake: the default route falls back, strict mode refuses.
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
     native = queries(pl.scan_delta(harness_table))
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     reference = queries(pl.scan_delta(harness_table))
@@ -448,3 +468,119 @@ def test_type_allowlist_leaves_other_types_to_deltalake(
     assert pl.scan_delta(path).filter(pl.col("a") > 1).collect().height == 2
     with pytest.raises(NotImplementedError, match=r"'l'.*not read natively"):
         scan()
+
+
+#
+# Where main's route and the native route could disagree (default route against deltalake's)
+#
+
+
+def _collect_by_route(
+    monkeypatch: pytest.MonkeyPatch, route: str | None, scan: Callable[[], pl.DataFrame]
+) -> pl.DataFrame:
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    return scan().sort(pl.all())
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_table_root_with_a_space_next_to_its_percent_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space, encoded = tmp_path / "has space", tmp_path / "has%20space"
+    write_deltalake(space, pa.table({"a": [1, 2]}))
+    write_deltalake(space, pa.table({"a": [3]}), mode="append")
+    write_deltalake(encoded, pa.table({"b": ["x", "y", "z", "w"]}))
+
+    def scan() -> pl.DataFrame:
+        return pl.scan_delta(space).collect()
+
+    expected = _collect_by_route(monkeypatch, "deltalake", scan)
+    assert expected["a"].to_list() == [1, 2, 3]
+    assert_frame_equal(_collect_by_route(monkeypatch, None, scan), expected)
+    # Strict: the native route itself opens the folder with the space, not its sibling.
+    assert_frame_equal(_collect_by_route(monkeypatch, "native", scan), expected)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_local_add_path_with_a_percent_is_main_s_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    table = tmp_path / "t"
+    write_deltalake(table, pa.table({"name": ["x"]}))
+    log = table / "_delta_log/00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    add = next(a["add"] for a in actions if "add" in a)
+    (table / add["path"]).rename(table / "tab%09file.parquet")
+    add["path"] = "tab%09file.parquet"
+    log.write_text("".join(json.dumps(a) + "\n" for a in actions))
+    # Both spellings on disk, with other rows in the decoded one.
+    pl.DataFrame({"name": ["tab"]}).write_parquet(table / "tab\tfile.parquet")
+
+    def scan() -> pl.DataFrame:
+        return pl.scan_delta(table).collect()
+
+    expected = _collect_by_route(monkeypatch, "deltalake", scan)
+    assert expected["name"].to_list() == ["x"]
+    assert_frame_equal(_collect_by_route(monkeypatch, None, scan), expected)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_relative_table_path_is_resolved_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in "AB":
+        (tmp_path / name).mkdir()
+        pl.DataFrame({"flag": [True], "s": [name]}).write_delta(tmp_path / name / "t")
+    (tmp_path / "empty").mkdir()
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    for destination in ("B", "empty"):
+        monkeypatch.chdir(tmp_path / "A")
+        lf = pl.scan_delta("t")
+        lf.collect_schema()
+        monkeypatch.chdir(tmp_path / destination)
+        # A filter on a boolean column is a fallback to deltalake; so is the plain scan after
+        # a failed native plan: both open the folder `t` named when the version was pinned.
+        assert lf.filter(pl.col("flag")).collect()["s"].to_list() == ["A"]
+        assert lf.collect()["s"].to_list() == ["A"]
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+def test_credential_provider_is_asked_once(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    monkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+    calls = 0
+
+    def provider() -> tuple[dict[str, str], None]:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            msg = "provider unavailable"
+            raise RuntimeError(msg)
+        return {}, None
+
+    lf = pl.scan_delta(table, credential_provider=provider)
+    assert lf.collect().height == 4
+    assert calls == 1
+    # The fallback (a boolean filter) opens the table with the options resolved before.
+    calls = 0
+    lf = pl.scan_delta(table, credential_provider=provider)
+    lf.collect_schema()
+    assert lf.collect().height == 4
+    assert calls == 1
+
+
+def test_strict_mode_refuses_every_time(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    ds = _dataset(table, use_pyarrow=True)
+    for _ in range(2):
+        with pytest.raises(ComputeError, match="cannot use the native planner"):
+            ds.schema()
