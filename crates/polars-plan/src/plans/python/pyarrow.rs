@@ -284,6 +284,7 @@ fn to_pa(
     list_limit: Option<usize>,
     dialect: Dialect,
 ) -> Option<String> {
+    let node_dialect = dialect;
     // Operands of anything but `&` and `|` are no longer below `&`/`|` alone.
     let and_or_dialect = dialect.operands(true);
     let dialect = dialect.operands(false);
@@ -411,9 +412,9 @@ fn to_pa(
             };
             // `isin` gives `false` for a null needle, Polars null: told apart only where the
             // result is not taken as `false` anyway.
-            if matches!(dialect, Dialect::PyArrow { .. })
+            if matches!(node_dialect, Dialect::PyArrow { .. })
                 && !*nulls_equal
-                && !dialect.null_as_false()
+                && !node_dialect.null_as_false()
             {
                 return Some(format!(
                     "pa.compute.if_else(({col}).is_null(), pa.scalar(None, pa.bool_()), {isin})"
@@ -921,7 +922,8 @@ struct Lit {
 /// * `&` and `|` anywhere. `~` only over a node that is exact when negated: the checks below
 ///   that need "every ancestor is `&` or `|`" (`and_or_only`) are false below a `~`.
 /// * An operand is a column or a chain of struct fields (`FieldByName`) of an integer,
-///   `Boolean`, `String`, `Date`, `Datetime` or (restricted below) `Float32`/`Float64` dtype,
+///   `Boolean`, `String`, `Date`, `Datetime` or (restricted below) `Float32`/`Float64` dtype
+///   (`is_null` takes any dtype but nested and extension ones),
 ///   a literal of the same kind on the other side (or, but for floats, a second operand of the
 ///   same dtype). Float16, Decimal, Categorical, Enum, Time, Duration, Binary, nested and
 ///   extension dtypes, casts, arithmetic, functions, Xor, and a comparison of tests stay in
@@ -931,8 +933,9 @@ struct Lit {
 ///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself.
 /// * Float tests (comparison but `!=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
 ///   only if `and_or_only`, against finite literals; `is_in` lists without NaN.
-/// * `is_in` lists with a null and `nulls_equal` stay in Polars; for Lance a `nulls_equal`
-///   `is_in` (its `IN` gives null for a null needle, Polars `false`) needs `and_or_only`.
+/// * For Lance a `nulls_equal` `is_in` list with a null stays in Polars (its `IN` never matches
+///   a null), and one without needs `and_or_only` (its `IN` gives null for a null needle,
+///   Polars `false`).
 pub(crate) struct Allowlist<'a> {
     expr_arena: &'a Arena<AExpr>,
     schema: &'a Schema,
@@ -986,17 +989,17 @@ impl<'a> Allowlist<'a> {
                 _ => false,
             },
             AExpr::Function {
-                function: IRFunctionExpr::Boolean(function),
+                function: function_expr @ IRFunctionExpr::Boolean(function),
                 input,
                 ..
             } => match (function, input.as_slice()) {
                 (IRBooleanFunction::Not, [input]) => self.allows(input.node(), false),
                 (IRBooleanFunction::IsNull | IRBooleanFunction::IsNotNull, [input]) => {
-                    self.operand(input.node()).is_some()
+                    self.nullable_operand(input.node())
                 },
                 #[cfg(feature = "is_in")]
                 (IRBooleanFunction::IsIn { nulls_equal, .. }, [needle, haystack]) => self.is_in(
-                    function,
+                    function_expr,
                     needle.node(),
                     haystack.node(),
                     *nulls_equal,
@@ -1015,8 +1018,8 @@ impl<'a> Allowlist<'a> {
         }
     }
 
-    /// The dtype and kind of a column or struct field operand.
-    fn operand(&self, node: Node) -> Option<(DataType, Kind)> {
+    /// The root column of an operand and its dtype.
+    fn operand_dtype(&self, node: Node) -> Option<(&'a PlSmallStr, bool, DataType)> {
         let (root, nested) = self.operand_root(node)?;
         if self.extension_fields.contains(root) {
             return None;
@@ -1029,6 +1032,19 @@ impl<'a> Allowlist<'a> {
         } else {
             self.schema.get(root)?.clone()
         };
+        Some((root, nested, dtype))
+    }
+
+    /// Whether `is_null` can be asked of the operand: which values are null does not
+    /// depend on the dtype, but for a nested one or an extension type.
+    fn nullable_operand(&self, node: Node) -> bool {
+        self.operand_dtype(node)
+            .is_some_and(|(_, _, dtype)| !dtype.is_nested() && !dtype.is_extension())
+    }
+
+    /// The dtype and kind of a column or struct field operand.
+    fn operand(&self, node: Node) -> Option<(DataType, Kind)> {
+        let (root, nested, dtype) = self.operand_dtype(node)?;
         let kind = kind_of(&dtype)?;
         // Other temporal fields of a scan may be stored as a type Arrow compares
         // differently (date64, timestamp[s]), and there is no telling for a struct field.
@@ -1157,11 +1173,9 @@ impl<'a> Allowlist<'a> {
             // The empty list is `false` (or null).
             return true;
         };
-        // A null in the list is matched by `nulls_equal` only.
-        if nulls_equal && haystack.null_count() > 0 {
-            return false;
-        }
-        if self.lance && nulls_equal && !and_or_only {
+        // Lance's `IN` never matches a null, and gives null for a null needle where
+        // `nulls_equal` gives `false`.
+        if self.lance && nulls_equal && (haystack.null_count() > 0 || !and_or_only) {
             return false;
         }
         if kind == Kind::Float {
