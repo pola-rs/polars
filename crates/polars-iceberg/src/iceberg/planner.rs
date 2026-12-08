@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
+use polars_io_ext_ffi::common::FfiError;
 use polars_utils::aliases::{PlHashMap, PlHashSet, PlIndexMap};
 
 use crate::iceberg::avro::Datum;
@@ -396,7 +397,7 @@ async fn plan_manifests(
                 .map(|(i, is_decimal)| {
                     let value = file.partition.get(*i).cloned().flatten();
                     match value {
-                        Some(Datum::Bytes(b)) if *is_decimal => {
+                        Some(Datum::Bytes(b) | Datum::Fixed(b)) if *is_decimal => {
                             Some(Datum::Bytes(minimal_twos_complement(&b).to_vec()))
                         },
                         v => v,
@@ -457,11 +458,7 @@ async fn plan_manifests(
                     let scope = if spec.fields.iter().all(|f| f.transform == Transform::Void) {
                         None
                     } else {
-                        Some(partition_keys.key(
-                            manifest.spec_id,
-                            &file.partition,
-                            &file.file_path,
-                        )?)
+                        Some(partition_keys.key(manifest.spec_id, &file.partition)?)
                     };
                     equality_index.add(scope, sequence_number, file);
                 },
@@ -481,12 +478,6 @@ async fn plan_manifests(
         .into_iter()
         .map(|(spec_id, sequence_number, file)| {
             if !equality_index.is_empty() {
-                let sequence_number = sequence_number.ok_or_else(|| {
-                    err_not_implemented(format!(
-                        "data file '{}' has no data sequence number",
-                        file.file_path
-                    ))
-                })?;
                 equality_starts.push(equality_index.starts(
                     &partition_keys,
                     spec_id,
@@ -657,28 +648,28 @@ impl EqualityIndex {
     }
 
     fn finish(self) -> SortedEqualityIndex {
-        let mut specs = PlHashSet::default();
+        let mut forms = DeleteKeyForms::default();
         let by_scope = self
             .by_scope
             .into_iter()
             .map(|(scope, files)| {
                 if let Some(key) = &scope {
-                    specs.insert(key.spec_id);
+                    forms.add(key);
                 }
                 let mut files: Vec<_> = files.into_values().collect();
                 files.sort_by_key(|(sequence_number, _)| *sequence_number);
                 (scope, files)
             })
             .collect();
-        SortedEqualityIndex { by_scope, specs }
+        SortedEqualityIndex { by_scope, forms }
     }
 }
 
 struct SortedEqualityIndex {
     /// Sorted by data sequence number.
     by_scope: PlHashMap<Scope, Vec<(i64, Arc<DataFile>)>>,
-    /// Specs with partition scopes.
-    specs: PlHashSet<i32>,
+    /// Of the partition scopes.
+    forms: DeleteKeyForms,
 }
 
 impl SortedEqualityIndex {
@@ -687,26 +678,48 @@ impl SortedEqualityIndex {
     }
 
     /// The scopes of a data file with deletes newer than it, each with the position of the
-    /// first of them.
+    /// first of them. Errors if the data file has no sequence number and a scope of it has
+    /// deletes.
     fn starts(
         &self,
         keys: &PartitionKeys,
         spec_id: i32,
-        sequence_number: i64,
+        sequence_number: Option<i64>,
         file: &DataFile,
     ) -> IcebergResult<Vec<(Scope, usize)>> {
         let mut scopes = vec![None];
-        if self.specs.contains(&spec_id) {
-            scopes.push(Some(keys.key(spec_id, &file.partition, &file.file_path)?));
+        if self.forms.contains(spec_id) {
+            let key = keys.key(spec_id, &file.partition)?;
+            // Refused only if a delete of an uncertain scope can apply.
+            for other in self.forms.uncertain(&key, self.by_scope.keys().flatten()) {
+                if let Some((s, delete)) = self
+                    .by_scope
+                    .get(&Some(other.clone()))
+                    .and_then(|d| d.last())
+                    && sequence_number.is_none_or(|n| *s > n)
+                {
+                    return Err(incomparable_partitions(delete, file));
+                }
+            }
+            scopes.push(Some(key));
         }
-        Ok(scopes
-            .into_iter()
-            .filter_map(|scope| {
-                let deletes = self.by_scope.get(&scope)?;
-                let start = deletes.partition_point(|(s, _)| *s <= sequence_number);
-                (start < deletes.len()).then_some((scope, start))
-            })
-            .collect())
+        let mut starts = vec![];
+        for scope in scopes {
+            let Some(deletes) = self.by_scope.get(&scope) else {
+                continue;
+            };
+            let sequence_number = sequence_number.ok_or_else(|| {
+                err_not_implemented(format!(
+                    "data file '{}' has no data sequence number",
+                    file.file_path
+                ))
+            })?;
+            let start = deletes.partition_point(|(s, _)| *s <= sequence_number);
+            if start < deletes.len() {
+                starts.push((scope, start));
+            }
+        }
+        Ok(starts)
     }
 
     /// The groups of the deletes that apply to the data files, and per data file its groups.
@@ -788,10 +801,11 @@ impl SortedEqualityIndex {
 #[derive(Default)]
 struct DeleteFileIndex {
     by_partition: PlHashMap<PartitionKey, PositionDeletes>,
-    /// Specs with an entry in `by_partition`.
-    specs: PlHashSet<i32>,
-    /// By referenced data file, then by partition.
-    by_path: PlHashMap<String, PlHashMap<PartitionKey, PositionDeletes>>,
+    /// Of the keys of `by_partition`.
+    forms: DeleteKeyForms,
+    /// By referenced data file, then by spec ID. The partition tuple is compared when the data
+    /// file is planned.
+    by_path: PlHashMap<String, PlHashMap<i32, PositionDeletes>>,
 }
 
 /// A delete file with its data sequence number.
@@ -837,16 +851,18 @@ impl DeleteFileIndex {
         file: DataFile,
     ) -> IcebergResult<()> {
         let file = Arc::new(file);
-        let key = keys.key(spec_id, &file.partition, &file.file_path)?;
         match referenced_data_file(&file) {
             Some(path) => self
                 .by_path
                 .entry(path)
                 .or_default()
-                .entry(key)
+                .entry(spec_id)
                 .or_default(),
             None => {
-                self.specs.insert(spec_id);
+                let key = keys.key(spec_id, &file.partition)?;
+                if !self.by_partition.contains_key(&key) {
+                    self.forms.add(&key);
+                }
                 self.by_partition.entry(key).or_default()
             },
         }
@@ -867,23 +883,39 @@ impl DeleteFileIndex {
         }
 
         let by_path = self.by_path.get_mut(&data_file.file_path);
-        if by_path.is_none() && !self.specs.contains(&spec_id) {
+        if by_path.is_none() && !self.forms.contains(spec_id) {
             return Ok(out);
         }
-        let key = keys.key(spec_id, &data_file.partition, &data_file.file_path)?;
-
-        if let Some(deletes) = self.by_partition.get_mut(&key) {
-            out.extend(
-                deletes
-                    .filter_by_seq(sequence_number)
-                    .filter(|d| applies_to_data_file(d, &data_file.file_path))
-                    .cloned(),
-            );
+        let key = keys.key(spec_id, &data_file.partition)?;
+        if self.forms.contains(spec_id) {
+            // Refused only if a delete of an uncertain partition can apply.
+            let uncertain: Vec<_> = (self.forms)
+                .uncertain(&key, self.by_partition.keys())
+                .into_iter()
+                .cloned()
+                .collect();
+            for other in uncertain {
+                if let Some(delete) = self.by_partition.get_mut(&other).and_then(|deletes| {
+                    deletes
+                        .filter_by_seq(sequence_number)
+                        .find(|d| applies_to_data_file(d, &data_file.file_path))
+                }) {
+                    return Err(incomparable_partitions(delete, data_file));
+                }
+            }
+            if let Some(deletes) = self.by_partition.get_mut(&key) {
+                out.extend(
+                    deletes
+                        .filter_by_seq(sequence_number)
+                        .filter(|d| applies_to_data_file(d, &data_file.file_path))
+                        .cloned(),
+                );
+            }
         }
 
         // Iceberg Java fails the scan on a delete that names this file under another spec or
         // partition, and on an older deletion vector of this file.
-        for (delete_key, deletes) in by_path.into_iter().flatten() {
+        for (delete_spec_id, deletes) in by_path.into_iter().flatten() {
             let (older, newer) = deletes.split_by_seq(sequence_number);
             if let Some((_, vector)) = older.iter().find(|(_, d)| d.file_format == "PUFFIN") {
                 return Err(err_not_implemented(format!(
@@ -891,13 +923,23 @@ impl DeleteFileIndex {
                     vector.file_path, data_file.file_path
                 )));
             }
-            if *delete_key == key {
-                out.extend(newer.iter().map(|(_, d)| d.clone()));
-            } else if let Some((_, delete)) = newer.first() {
-                return Err(err_not_implemented(format!(
-                    "delete file '{}' names data file '{}' of another partition spec or partition",
-                    delete.file_path, data_file.file_path
-                )));
+            for (_, delete) in newer {
+                let same_partition = if *delete_spec_id == spec_id {
+                    keys.key(spec_id, &delete.partition)?.equals(&key)
+                } else {
+                    Some(false)
+                };
+                match same_partition {
+                    Some(true) => out.push(delete.clone()),
+                    Some(false) => {
+                        return Err(err_not_implemented(format!(
+                            "delete file '{}' names data file '{}' of another partition spec \
+                            or partition",
+                            delete.file_path, data_file.file_path
+                        )));
+                    },
+                    None => return Err(incomparable_partitions(delete, data_file)),
+                }
             }
         }
 
@@ -912,11 +954,52 @@ impl DeleteFileIndex {
     }
 }
 
-/// A partition tuple of one spec, compared by logical value.
+/// A partition tuple of one spec, compared field by field. Keys that are `==` are equal
+/// partitions. [`PartitionKey::equals`] also tells the ones that cannot be compared.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PartitionKey {
     spec_id: i32,
     values: Vec<PartitionValue>,
+}
+
+impl PartitionKey {
+    /// Whether two partitions are equal, `None` if that cannot be told.
+    fn equals(&self, other: &PartitionKey) -> Option<bool> {
+        if self.spec_id != other.spec_id {
+            return Some(false);
+        }
+        let mut known = true;
+        for (a, b) in self.values.iter().zip(&other.values) {
+            match a.equals(b) {
+                Some(false) => return Some(false),
+                Some(true) => {},
+                None => known = false,
+            }
+        }
+        known.then_some(true)
+    }
+
+    fn has_stored_zero_or_nan(&self) -> bool {
+        self.values
+            .iter()
+            .any(|v| matches!(v, PartitionValue::Stored(s) if s.is_zero() || s.is_nan()))
+    }
+
+    /// The key with every stored zero or NaN float made `+0.0` or one NaN.
+    fn with_canonical_floats(&self) -> PartitionKey {
+        let values = self
+            .values
+            .iter()
+            .map(|v| match v {
+                PartitionValue::Stored(s) => PartitionValue::Stored(s.canonical()),
+                v => v.clone(),
+            })
+            .collect();
+        PartitionKey {
+            spec_id: self.spec_id,
+            values,
+        }
+    }
 }
 
 /// A partition value by its logical value: a writer may encode one value in several Avro types
@@ -932,6 +1015,190 @@ enum PartitionValue {
     Decimal(i128),
     String(String),
     Bytes(Vec<u8>),
+    /// A value of a field without a value class, as stored.
+    Stored(StoredValue),
+    /// A value that does not fit the value class of its field, as stored.
+    Unfit(StoredValue),
+}
+
+impl PartitionValue {
+    /// Whether two values of one field are equal, `None` if that cannot be told. Identical
+    /// values are equal. A value without a value class differs from another of its Avro type
+    /// and width, except `+0.0` from `-0.0` and a NaN from another NaN.
+    fn equals(&self, other: &PartitionValue) -> Option<bool> {
+        use PartitionValue as V;
+        if self == other {
+            return Some(true);
+        }
+        match (self, other) {
+            (V::Null, _) | (_, V::Null) => Some(false),
+            (V::Stored(a), V::Stored(b)) => (a.avro_type() == b.avro_type()
+                && !(a.is_zero() && b.is_zero())
+                && !(a.is_nan() && b.is_nan()))
+            .then_some(false),
+            (V::Stored(_) | V::Unfit(_), _) | (_, V::Stored(_) | V::Unfit(_)) => None,
+            _ => Some(false),
+        }
+    }
+}
+
+/// A partition value as stored, floats by their bits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum StoredValue {
+    Bool(bool),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    String(String),
+    Bytes(Vec<u8>),
+    Fixed(Vec<u8>),
+}
+
+impl StoredValue {
+    fn new(datum: &Datum) -> Self {
+        match datum {
+            Datum::Bool(v) => Self::Bool(*v),
+            Datum::Int(v) => Self::Int(*v),
+            Datum::Long(v) => Self::Long(*v),
+            Datum::Float(v) => Self::Float(v.to_bits()),
+            Datum::Double(v) => Self::Double(v.to_bits()),
+            Datum::String(v) => Self::String(v.clone()),
+            Datum::Bytes(v) => Self::Bytes(v.clone()),
+            Datum::Fixed(v) => Self::Fixed(v.clone()),
+        }
+    }
+
+    /// The Avro type, and the width of a `fixed`.
+    fn avro_type(&self) -> (u8, usize) {
+        match self {
+            Self::Bool(_) => (0, 0),
+            Self::Int(_) => (1, 0),
+            Self::Long(_) => (2, 0),
+            Self::Float(_) => (3, 0),
+            Self::Double(_) => (4, 0),
+            Self::String(_) => (5, 0),
+            Self::Bytes(_) => (6, 0),
+            Self::Fixed(v) => (7, v.len()),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        match self {
+            Self::Float(bits) => f32::from_bits(*bits) == 0.0,
+            Self::Double(bits) => f64::from_bits(*bits) == 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_nan(&self) -> bool {
+        match self {
+            Self::Float(bits) => f32::from_bits(*bits).is_nan(),
+            Self::Double(bits) => f64::from_bits(*bits).is_nan(),
+            _ => false,
+        }
+    }
+
+    /// `+0.0` for a zero, one NaN for a NaN, else the value.
+    fn canonical(&self) -> StoredValue {
+        match self {
+            Self::Float(_) if self.is_zero() => Self::Float(0.0f32.to_bits()),
+            Self::Float(_) if self.is_nan() => Self::Float(f32::NAN.to_bits()),
+            Self::Double(_) if self.is_zero() => Self::Double(0.0f64.to_bits()),
+            Self::Double(_) if self.is_nan() => Self::Double(f64::NAN.to_bits()),
+            v => v.clone(),
+        }
+    }
+}
+
+/// The partition keys of deletes, to find those a data file's key cannot be compared with.
+#[derive(Default)]
+struct DeleteKeyForms {
+    /// Per spec and field, the forms of the values.
+    by_spec: PlHashMap<i32, Vec<FieldForms>>,
+    /// The keys with a stored zero or NaN float, by [`PartitionKey::with_canonical_floats`].
+    by_canonical_floats: PlHashMap<PartitionKey, Vec<PartitionKey>>,
+}
+
+#[derive(Clone, Default)]
+struct FieldForms {
+    /// [`StoredValue::avro_type`] of each [`PartitionValue::Stored`], distinct.
+    stored_types: Vec<(u8, usize)>,
+    unfit: bool,
+}
+
+impl DeleteKeyForms {
+    /// Adds a key, once.
+    fn add(&mut self, key: &PartitionKey) {
+        let forms = self
+            .by_spec
+            .entry(key.spec_id)
+            .or_insert_with(|| vec![FieldForms::default(); key.values.len()]);
+        for (form, value) in forms.iter_mut().zip(&key.values) {
+            match value {
+                PartitionValue::Stored(v) if !form.stored_types.contains(&v.avro_type()) => {
+                    form.stored_types.push(v.avro_type())
+                },
+                PartitionValue::Unfit(_) => form.unfit = true,
+                _ => {},
+            }
+        }
+        if key.has_stored_zero_or_nan() {
+            self.by_canonical_floats
+                .entry(key.with_canonical_floats())
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
+    fn contains(&self, spec_id: i32) -> bool {
+        self.by_spec.contains_key(&spec_id)
+    }
+
+    /// The keys of `delete_keys`, the keys added, that `key` cannot be compared with. Only an
+    /// unfit value or another stored type scans `delete_keys`.
+    fn uncertain<'a>(
+        &'a self,
+        key: &PartitionKey,
+        delete_keys: impl IntoIterator<Item = &'a PartitionKey>,
+    ) -> Vec<&'a PartitionKey> {
+        let Some(forms) = self.by_spec.get(&key.spec_id) else {
+            return vec![];
+        };
+        let other_types = forms
+            .iter()
+            .zip(&key.values)
+            .any(|(form, value)| match value {
+                PartitionValue::Null => false,
+                PartitionValue::Unfit(_) => true,
+                PartitionValue::Stored(v) => form.stored_types.iter().any(|t| *t != v.avro_type()),
+                _ => form.unfit,
+            });
+        if other_types {
+            return delete_keys
+                .into_iter()
+                .filter(|k| k.equals(key).is_none())
+                .collect();
+        }
+        if !key.has_stored_zero_or_nan() {
+            return vec![];
+        }
+        self.by_canonical_floats
+            .get(&key.with_canonical_floats())
+            .into_iter()
+            .flatten()
+            .filter(|k| *k != key)
+            .collect()
+    }
+}
+
+/// The refusal of a delete whose partition cannot be compared with its data file's.
+fn incomparable_partitions(delete: &DataFile, data_file: &DataFile) -> FfiError {
+    err_not_implemented(format!(
+        "partition {:?} of delete file '{}' cannot be compared with partition {:?} of data file \
+        '{}'",
+        delete.partition, delete.file_path, data_file.partition, data_file.file_path
+    ))
 }
 
 /// How the values of a partition field are compared.
@@ -949,7 +1216,7 @@ enum ValueClass {
 }
 
 /// The value class of each field of each partition spec. `None` for a field whose class cannot
-/// be told: its values cannot be compared.
+/// be told: its values are compared as stored.
 pub struct PartitionKeys {
     by_spec: PlHashMap<i32, Vec<Option<ValueClass>>>,
 }
@@ -998,14 +1265,8 @@ impl PartitionKeys {
         Self { by_spec }
     }
 
-    /// The key of a partition tuple of spec `spec_id`. Errors with `NOT_IMPLEMENTED` if a value
-    /// cannot be compared; `path` names the file in the error.
-    pub fn key(
-        &self,
-        spec_id: i32,
-        partition: &[Option<Datum>],
-        path: &str,
-    ) -> IcebergResult<PartitionKey> {
+    /// The key of a partition tuple of spec `spec_id`.
+    pub fn key(&self, spec_id: i32, partition: &[Option<Datum>]) -> IcebergResult<PartitionKey> {
         let classes = self
             .by_spec
             .get(&spec_id)
@@ -1013,17 +1274,13 @@ impl PartitionKeys {
         let values = classes
             .iter()
             .zip(partition)
-            .map(|(class, value)| {
-                class
-                    .and_then(|class| partition_value(class, value.as_ref()))
-                    .ok_or_else(|| {
-                        err_not_implemented(format!(
-                            "partition value {value:?} of spec {spec_id} cannot be compared \
-                            ({path})"
-                        ))
-                    })
+            .map(|(class, value)| match (class, value) {
+                (_, None) => PartitionValue::Null,
+                (None, Some(value)) => PartitionValue::Stored(StoredValue::new(value)),
+                (Some(class), Some(value)) => partition_value(*class, Some(value))
+                    .unwrap_or_else(|| PartitionValue::Unfit(StoredValue::new(value))),
             })
-            .collect::<IcebergResult<_>>()?;
+            .collect();
         Ok(PartitionKey { spec_id, values })
     }
 }
@@ -1065,11 +1322,15 @@ fn partition_value(class: ValueClass, value: Option<&Datum>) -> Option<Partition
         (ValueClass::Float, Datum::Double(v)) => float(*v),
         (ValueClass::Decimal, Datum::Int(v)) => V::Decimal(i128::from(*v)),
         (ValueClass::Decimal, Datum::Long(v)) => V::Decimal(i128::from(*v)),
-        (ValueClass::Decimal, Datum::Bytes(b)) => V::Decimal(i128_from_be_bytes(b)?),
+        (ValueClass::Decimal, Datum::Bytes(b) | Datum::Fixed(b)) => {
+            V::Decimal(i128_from_be_bytes(b)?)
+        },
         (ValueClass::String, Datum::String(s)) => V::String(s.clone()),
-        (ValueClass::Uuid, Datum::Bytes(b)) if b.len() == 16 => V::Bytes(b.clone()),
+        (ValueClass::Uuid, Datum::Bytes(b) | Datum::Fixed(b)) if b.len() == 16 => {
+            V::Bytes(b.clone())
+        },
         (ValueClass::Uuid, Datum::String(s)) => V::Bytes(parse_uuid(s)?),
-        (ValueClass::Bytes, Datum::Bytes(b)) => V::Bytes(b.clone()),
+        (ValueClass::Bytes, Datum::Bytes(b) | Datum::Fixed(b)) => V::Bytes(b.clone()),
         (ValueClass::Bytes, Datum::String(s)) => V::Bytes(s.as_bytes().to_vec()),
         _ => return None,
     })
@@ -1287,7 +1548,7 @@ mod tests {
             equality_ids: vec![1],
             ..Default::default()
         };
-        let partition = |v: i64| Some(keys.key(1, &[Some(Datum::Long(v))], "f").unwrap());
+        let partition = |v: i64| Some(keys.key(1, &[Some(Datum::Long(v))]).unwrap());
         let mut index = EqualityIndex::default();
         index.add(None, 2, delete("global"));
         index.add(partition(7), 3, delete("p7"));
@@ -1302,12 +1563,12 @@ mod tests {
             ..Default::default()
         };
         // A delete applies to files with a smaller sequence number only.
-        let a = index.starts(&keys, 1, 2, &data(Some(7))).unwrap();
+        let a = index.starts(&keys, 1, Some(2), &data(Some(7))).unwrap();
         assert_eq!(a, [(partition(7), 0)]);
-        let b = index.starts(&keys, 1, 5, &data(Some(7))).unwrap();
+        let b = index.starts(&keys, 1, Some(5), &data(Some(7))).unwrap();
         assert!(b.is_empty());
         // Global deletes apply to every spec and partition.
-        let c = index.starts(&keys, 0, 1, &data(None)).unwrap();
+        let c = index.starts(&keys, 0, Some(1), &data(None)).unwrap();
         assert_eq!(c, [(None, 0)]);
 
         let (groups, per_file) = index.group(&[a, b, c]).unwrap();
@@ -1334,7 +1595,7 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        let key = |values: [Datum; 4]| keys.key(0, &values.map(Some), "f");
+        let key = |values: [Datum; 4]| keys.key(0, &values.map(Some));
         let uuid: Vec<u8> = (0..16).collect();
         let text = "00010203-0405-0607-0809-0a0b0c0d0e0f";
 
@@ -1371,20 +1632,45 @@ mod tests {
         );
         assert_eq!(float(f64::NAN), float(-f64::NAN));
         assert_ne!(float(-0.0), float(0.0));
-        // A value that does not fit its class is refused, not unequal.
-        assert!(
-            key([
-                Datum::String("not a uuid".into()),
-                Datum::Int(1),
-                Datum::Double(1.0),
-                Datum::Int(1),
-            ])
-            .is_err()
-        );
+        // A value that does not fit its class equals only the same stored value.
+        let unfit = key([
+            Datum::String("not a uuid".into()),
+            Datum::Int(1),
+            Datum::Double(1.0),
+            Datum::Int(1),
+        ])
+        .unwrap();
+        assert_eq!(unfit.equals(&unfit.clone()), Some(true));
+        assert_eq!(unfit.equals(&float(1.0)), None);
+        assert_eq!(unfit.equals(&float(2.0)), Some(false));
+        // An unknown transform: values compared as stored.
         let unknown = PartitionKeys {
             by_spec: [(0, vec![None])].into_iter().collect(),
         };
-        assert!(unknown.key(0, &[None], "f").is_err());
+        let equals = |a: Option<Datum>, b: Option<Datum>| {
+            let a = unknown.key(0, &[a]).unwrap();
+            a.equals(&unknown.key(0, &[b]).unwrap())
+        };
+        let (int, long) = (|v| Some(Datum::Int(v)), |v| Some(Datum::Long(v)));
+        let double = |v| Some(Datum::Double(v));
+        assert_eq!(equals(None, None), Some(true));
+        assert_eq!(equals(int(1), int(1)), Some(true));
+        assert_eq!(equals(double(f64::NAN), double(f64::NAN)), Some(true));
+        assert_eq!(equals(None, int(1)), Some(false));
+        assert_eq!(equals(int(1), int(2)), Some(false));
+        assert_eq!(equals(double(1.0), double(f64::NAN)), Some(false));
+        assert_eq!(equals(double(0.0), double(f64::NAN)), Some(false));
+        // Another Avro type or `fixed` width, opposite zeros or two NaNs cannot be compared.
+        let (bytes, fixed) = (
+            |v: &[u8]| Some(Datum::Bytes(v.into())),
+            |v: &[u8]| Some(Datum::Fixed(v.into())),
+        );
+        assert_eq!(equals(int(1), long(1)), None);
+        assert_eq!(equals(bytes(&[1, 2]), fixed(&[1, 2])), None);
+        assert_eq!(equals(fixed(&[0, 1]), fixed(&[0, 0, 1])), None);
+        assert_eq!(equals(fixed(&[0, 1]), fixed(&[0, 2])), Some(false));
+        assert_eq!(equals(double(0.0), double(-0.0)), None);
+        assert_eq!(equals(double(f64::NAN), double(-f64::NAN)), None);
     }
 
     #[test]

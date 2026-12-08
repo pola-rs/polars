@@ -75,7 +75,10 @@
 //!    dates, times, timestamps and bucket and time transform results by value, int and long
 //!    alike; decimals by unscaled value; strings by characters; uuid, fixed and binary by bytes
 //!    (a uuid written as text by its 16 bytes); floats widened to double, every NaN equal, -0.0
-//!    distinct from 0.0.
+//!    distinct from 0.0. Values of a transform the planner does not know are equal if stored
+//!    alike (Avro type, `fixed` width, value), else unequal if only the value differs, except
+//!    `+0.0` against `-0.0` and two NaNs of different bits, which like other stored types
+//!    cannot be compared (11).
 //! 4. A row of F is deleted if a file D of a group F references has a greater data sequence
 //!    number than F and a row equal to it on the group's key fields, null equal to null. A host
 //!    checks the sequence numbers per delete file: a group may hold files not newer than F.
@@ -124,7 +127,7 @@
 //!     scheme aliasing, slash cleanup or rewrite. Only to open a file does a host change a path
 //!     ([`path_to_open`]): `file://<drive letter>:` followed by `/` or `\` becomes
 //!     `file:///<drive letter>:...`; every other path is opened unchanged. A host checks that a
-//!     vector's blob is F's by comparing its referenced data file with F's `path`, both changed so.
+//!     vector's blob is F's by exact string equality of its referenced data file and F's `path`.
 //! 13. The values of `testing_fail` are defined by each plugin release, not by this contract.
 use crate::common::{ArrowArrayStream, ArrowSchema, FfiOption, FfiResult};
 use crate::iceberg_v1;

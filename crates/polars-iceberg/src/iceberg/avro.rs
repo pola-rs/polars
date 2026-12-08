@@ -679,6 +679,8 @@ pub enum Datum {
     Double(f64),
     String(String),
     Bytes(Vec<u8>),
+    /// Avro `fixed`, of its length.
+    Fixed(Vec<u8>),
 }
 
 /// Decode a primitive value, or `None` for null.
@@ -694,7 +696,7 @@ pub fn read_datum(schema: &Schema, buf: &mut &[u8]) -> IcebergResult<Option<Datu
         Schema::Double => Datum::Double(f64::from_le_bytes(take(buf, 8)?.try_into().unwrap())),
         Schema::String => Datum::String(read_str(buf)?.to_owned()),
         Schema::Bytes => Datum::Bytes(read_bytes(buf)?.to_vec()),
-        Schema::Fixed(n) => Datum::Bytes(take(buf, *n)?.to_vec()),
+        Schema::Fixed(n) => Datum::Fixed(take(buf, *n)?.to_vec()),
         other => {
             skip(other, buf)?;
             return Err(err_not_implemented(format!(

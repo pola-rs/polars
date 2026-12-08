@@ -276,9 +276,11 @@ pub async fn resolve(
             .record_counts
             .push(u64::try_from(file.record_count).ok());
         files.deletes.push(deletes.refs);
-        files.sequence_numbers.push(task.sequence_number);
-        files.first_row_ids.push(task.file.first_row_id);
-        files.equality_groups.push(task.equality_groups.clone());
+        if contract == Contract::V2 {
+            files.sequence_numbers.push(task.sequence_number);
+            files.first_row_ids.push(task.file.first_row_id);
+            files.equality_groups.push(task.equality_groups.clone());
+        }
         num_sources_with_equality_deletes += usize::from(!task.equality_groups.is_empty());
     }
 
@@ -604,7 +606,8 @@ struct FileDeletes {
 
 /// The position delete files and deletion vector of a task. `iceberg.v1` refuses position delete
 /// files that may hold rows of other data files; `iceberg.v2` lists them as `position_shared`,
-/// and a deletion vector supersedes the position delete files before they are looked at.
+/// and a deletion vector supersedes the position delete files of any format before they are
+/// looked at.
 fn file_deletes(task: &FileTask, contract: Contract) -> IcebergResult<FileDeletes> {
     let file = &task.file;
     let v2 = contract == Contract::V2;
@@ -616,8 +619,10 @@ fn file_deletes(task: &FileTask, contract: Contract) -> IcebergResult<FileDelete
     let mut vector_rows = None;
 
     for delete in &task.deletes {
+        if has_vector && delete.file_format != "PUFFIN" {
+            continue;
+        }
         match delete.file_format.as_str() {
-            "PARQUET" if has_vector => {},
             "PARQUET" => {
                 let kind = if referenced_data_file(delete).is_some() {
                     DeleteKind::Position
@@ -947,7 +952,7 @@ fn datum_to_bytes(d: &Datum, ty: &Type) -> Vec<u8> {
         Datum::Float(v) => v.to_le_bytes().to_vec(),
         Datum::Double(v) => v.to_le_bytes().to_vec(),
         Datum::String(s) => s.as_bytes().to_vec(),
-        Datum::Bytes(b) => b.clone(),
+        Datum::Bytes(b) | Datum::Fixed(b) => b.clone(),
     }
 }
 

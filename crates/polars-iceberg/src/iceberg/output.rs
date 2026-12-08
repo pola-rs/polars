@@ -66,11 +66,11 @@ pub struct FilesTable {
     pub constants_present: Vec<(i32, Box<dyn Array>)>,
     /// `None` if statistics were not requested.
     pub stats: Option<Vec<(String, Box<dyn Array>)>>,
-    /// Data sequence numbers; `None` if unknown.
+    /// Data sequence numbers, `None` if unknown (`iceberg.v2` only).
     pub sequence_numbers: Vec<Option<i64>>,
     /// First row IDs after inheritance (`iceberg.v2` only).
     pub first_row_ids: Vec<Option<i64>>,
-    /// Indices into [`Resolved::equality_groups`].
+    /// Indices into [`Resolved::equality_groups`] (`iceberg.v2` only).
     pub equality_groups: Vec<Vec<u32>>,
 }
 
