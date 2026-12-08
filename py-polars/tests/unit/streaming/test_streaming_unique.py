@@ -147,3 +147,35 @@ def test_streaming_is_first_distinct_many_keys() -> None:
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+@pytest.mark.parametrize("subset", [["k"], ["k", "g"], None])
+def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> None:
+    n = 200_000
+    i = pl.int_range(n, eager=True)
+    k = (i * 7919 % 50_000).scatter(range(0, n, 97), None)
+    lf = pl.LazyFrame({"k": k, "g": i % 3, "v": i, "s": i.cast(pl.String)})
+    if subset is None:
+        lf = lf.select("k", "g")
+    q = lf.unique(subset, keep="last", maintain_order=True)
+
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    assert "in-memory-map" not in dot
+
+    is_last = pl.struct(subset or ["k", "g"]).is_last_distinct()
+    assert_frame_equal(q.collect(), lf.filter(is_last).collect())
+
+
+def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
+    lf = pl.LazyFrame(
+        {"k": [None, 1, 1, 2, 2, 2, 3], "v": [0, 1, 2, 3, 4, 5, 6]}
+    ).set_sorted("k")
+    q = lf.unique("k", keep="last", maintain_order=True)
+
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    assert "in-memory-map" not in dot
+
+    expected = pl.DataFrame({"k": [None, 1, 2, 3], "v": [0, 2, 5, 6]})
+    assert_frame_equal(q.collect(), expected)
