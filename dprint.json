@@ -15,6 +15,7 @@
     "py-polars/.mypy_cache/",
     "py-polars/.pytest_cache/",
     "py-polars/.ruff_cache/",
+    "crates/polars-delta/tests/data/",
     "py-polars/tests/unit/io/files/"
   ],
   "plugins": [
