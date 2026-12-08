@@ -309,8 +309,13 @@ def _scan_iceberg_files(
     table: pyiceberg.table.Table,
     tasks: list[pyiceberg.table.FileScanTask],
     storage_options: StorageOptionsDict | None,
+    *,
+    positions: tuple[str, str] | None = None,
 ) -> LazyFrame:
     """Scan every row of exactly the files of `tasks`, planned on `table`.
+
+    With `positions` = (file id, position) names, each row also gets the index of its
+    task in `tasks` (UInt32) and its physical position in its file, before deletes.
 
     Raises a `ComputeError` when collected if the native reader can't read them.
     """
@@ -330,7 +335,9 @@ def _scan_iceberg_files(
         use_metadata_statistics=False,
         fast_deletion_count=False,
         use_pyiceberg_filter=False,
-        file_tasks=tasks,
+        # A copy: the ids index this list.
+        file_tasks=list(tasks),
+        file_positions=positions,
     )
     return wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
 

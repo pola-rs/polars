@@ -6650,6 +6650,41 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
+    from polars.sql.context import _merge_target
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE m (k INT, v STRING)")
+    for k in (1, 2, 3):
+        ctx.execute(f"INSERT INTO m VALUES ({k}, 'a'), ({k + 10}, 'a')")
+
+    def data_files() -> set[str]:
+        tasks = lake.load_table(("tpch", "m")).scan().plan_files()
+        return {task.file.file_path for task in tasks}
+
+    before = data_files()
+    # One scan reads every target file.
+    table = lake.load_table(("tpch", "m"))
+    plan = _merge_target(table, list(table.scan().plan_files()), None).explain()
+    assert plan.count("SCAN") == 1
+    assert "2 other sources" in plan
+    # The first and last file change, the middle one is kept.
+    ctx.execute(
+        "MERGE INTO m USING (VALUES (11, 'x'), (3, 'y')) AS s(k, v) ON m.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = s.v"
+    )
+    assert len(before & data_files()) == 1
+    assert table_rows(lake, "tpch", "m") == [
+        (1, "a"),
+        (2, "a"),
+        (3, "y"),
+        (11, "x"),
+        (12, "a"),
+        (13, "a"),
+    ]
+
+
+@pytest.mark.write_disk
 def test_merge_catalog_table_changed_twice(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
     ctx.register("dup", pl.DataFrame({"k": [2, 2], "v": ["X", "Y"]}))

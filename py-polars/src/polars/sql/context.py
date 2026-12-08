@@ -2288,7 +2288,7 @@ def _merge_catalog_table(
         empty = LazyFrame(schema=source_plan.collect_schema())
         _merge_check(
             plan_of(
-                _merge_target(table, [], target, storage_options),
+                _merge_target(table, [], storage_options),
                 empty.with_row_index(_MERGE_SOURCE_ROW),
             ),
             table,
@@ -2304,7 +2304,7 @@ def _merge_catalog_table(
 
         # execution A: the files to rewrite and the rows to insert
         pairs, inserts, matched, not_matched = plan_of(
-            _merge_target(table, tasks, target, storage_options), source.lazy()
+            _merge_target(table, tasks, storage_options), source.lazy()
         )
         modifying = [k for k, (kind, _, _) in enumerate(matched) if kind != "nothing"]
         changed = pairs.filter(col(_MERGE_ACTION).is_in(modifying))
@@ -2323,7 +2323,7 @@ def _merge_catalog_table(
         _check_changed_once(twice_df.item(), name)
         _check_not_null(inserted_df, table, name)
         affected = set(files_df[_MERGE_FILE])
-        replaced = [t for t in tasks if t.file.file_path in affected]
+        replaced = [t for i, t in enumerate(tasks) if i in affected]
         if not replaced and inserted_df.is_empty():
             return response
 
@@ -2333,7 +2333,7 @@ def _merge_catalog_table(
             rows.insert(
                 0,
                 _merge_rewritten_rows(
-                    _merge_target(table, replaced, target, storage_options),
+                    _merge_target(table, replaced, storage_options),
                     plan_of,
                     source.lazy(),
                     table,
@@ -2378,27 +2378,13 @@ def _check_changed_once(count: int, name: str) -> None:
 def _merge_target(
     table: pyiceberg.table.Table,
     tasks: list[FileScanTask],
-    schema: Schema,
     storage_options: StorageOptionsDict | None,
 ) -> LazyFrame:
-    """The rows of the files of `tasks`, each with its file and position in it."""
-    from polars.datatypes import String
-    from polars.functions import concat, lit
+    """The rows of the files of `tasks`, each with its task's index and its position."""
     from polars.io.iceberg.functions import _scan_iceberg_files
-    from polars.meta.index_type import get_index_type
 
-    parts = [
-        # directly on the scan, so that the reader numbers the rows and still prunes
-        _scan_iceberg_files(table, [task], storage_options)
-        .with_row_index(_MERGE_POS)
-        .with_columns(lit(task.file.file_path).alias(_MERGE_FILE))
-        for task in tasks
-    ]
-    if not parts:
-        return LazyFrame(
-            schema={_MERGE_POS: get_index_type(), **schema, _MERGE_FILE: String}
-        )
-    return concat(parts)
+    positions = (_MERGE_FILE, _MERGE_POS)
+    return _scan_iceberg_files(table, tasks, storage_options, positions=positions)
 
 
 def _merge_key_filter(

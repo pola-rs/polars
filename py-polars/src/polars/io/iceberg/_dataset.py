@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 import polars._reexport as pl
 from polars._dependencies import hashlib
+from polars._dependencies import pyarrow as pa
 from polars._utils.logging import eprint, verbose, verbose_print_sensitive
 from polars._utils.various import qualified_type_name
+from polars.datatypes import UInt32
 from polars.exceptions import ComputeError
 from polars.io.iceberg._cache import (
     describe_metadata_file_cache,
@@ -50,9 +52,9 @@ from polars.io.iceberg._utils import (
     try_convert_pyarrow_predicate,
 )
 from polars.io.scan_options.cast_options import ScanCastOptions
+from polars.meta.index_type import get_index_type
 
 if TYPE_CHECKING:
-    import pyarrow as pa
     import pyiceberg.catalog
     import pyiceberg.schema
     import pyiceberg.table
@@ -364,6 +366,9 @@ class IcebergScanResolver:
     )
     # The files to read, as planned by the caller: each is read in full.
     file_tasks: list[FileScanTask] | None = field(default=None, repr=False)
+    # (file id, position) column names: each row's index in `file_tasks` and its
+    # physical position in its file, before deletes.
+    file_positions: tuple[str, str] | None = field(default=None, repr=False)
     # A SQL time travel version, resolved to `snapshot_id` where the table loads.
     version: TableVersion | None = field(default=None, repr=False)
     # The schema `version` reads with, pinned with `snapshot_id` (None: the snapshot's).
@@ -434,9 +439,35 @@ class IcebergScanResolver:
             if self.schema_at_creation is None:
                 self.schema_at_creation = self.table.get().schema()
 
-            return schema_to_pyarrow(self.schema_at_creation)
+            arrow_schema = schema_to_pyarrow(self.schema_at_creation)
+        else:
+            arrow_schema = schema_to_pyarrow(self._snapshot_schema(self.table.get())[1])
+        return self._with_file_positions(arrow_schema)
 
-        return schema_to_pyarrow(self._snapshot_schema(self.table.get())[1])
+    def _file_position_names(self) -> tuple[str, str] | None:
+        """The (file id, position) names, after checking that the scan can read them."""
+        if self.file_positions is None:
+            return None
+        if self.file_tasks is None:
+            msg = "file ids and positions need the files planned by the caller"
+            raise ValueError(msg)
+        if self.use_metadata_statistics or self.reader_override != "native":
+            msg = "file ids and positions need the native reader without statistics"
+            raise ValueError(msg)
+        return self.file_positions
+
+    def _with_file_positions(self, arrow_schema: pa.Schema) -> pa.Schema:
+        """`arrow_schema` with the file id and position columns, if requested."""
+        if (names := self._file_position_names()) is None:
+            return arrow_schema
+        for name in names:
+            if name in arrow_schema.names:
+                msg = f"iceberg table column '{name}' conflicts with a computed column"
+                raise ValueError(msg)
+        index = pa.uint32() if get_index_type() == UInt32 else pa.uint64()
+        return arrow_schema.append(pa.field(names[0], pa.uint32())).append(
+            pa.field(names[1], index)
+        )
 
     def has_tight_statistics(self) -> bool:
         """Whether aggregates may be answered from the statistics. No I/O."""
@@ -456,6 +487,13 @@ class IcebergScanResolver:
         pyarrow_predicate: str | None = None,
     ) -> tuple[LazyFrame, str] | None:
         """Construct a LazyFrame scan."""
+        names = self._file_position_names() or ()
+        # Computed by the scan, not read from the table.
+        if names:
+            projection, filter_columns, statistics_columns = (
+                None if c is None else [n for n in c if n not in names]
+                for c in (projection, filter_columns, statistics_columns)
+            )
         if (
             scan_data := self._to_dataset_scan_impl(
                 existing_resolved_version_key=existing_resolved_version_key,
@@ -467,6 +505,12 @@ class IcebergScanResolver:
             )
         ) is None:
             return None
+
+        if names:
+            # The native reader is forced, see `_file_position_names`.
+            assert isinstance(scan_data, _NativeIcebergScanData)
+            scan_data.file_ids = (names[0], list(range(len(scan_data.sources))))
+            scan_data.file_row_position = names[1]
 
         return scan_data.to_lazyframe(), scan_data.snapshot_id_key
 
@@ -1222,6 +1266,9 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     # (physical, deleted)
     row_count: tuple[int, int] | None
     snapshot_id_key: str
+    # Computed columns, see `IcebergScanResolver.file_positions`.
+    file_row_position: str | None = None
+    file_ids: tuple[str, list[int]] | None = None
 
     def to_lazyframe(self) -> pl.LazyFrame:
         from polars.io.parquet.functions import scan_parquet
@@ -1252,6 +1299,8 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
             _table_statistics_tight=True,
             _row_count=self.row_count,
             _source_sizes=self.source_sizes,
+            _file_row_position=self.file_row_position,
+            _file_ids=self.file_ids,
         )
 
 

@@ -11117,6 +11117,45 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
+    from polars.io.iceberg.functions import _scan_iceberg_files
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "v", LongType()))
+    )
+    for i in range(3):
+        tbl.append(pa.table({"v": pa.array([10 * i, 10 * i + 1], pa.int64())}))
+    tbl = catalog.load_table(tbl.name())
+
+    def group(task: Any) -> int:
+        return int(_scan_iceberg_files(tbl, [task], None).collect()["v"][0]) // 10
+
+    path = next(t for t in tbl.scan().plan_files() if group(t) == 1).file.file_path
+    tbl = _add_position_deletes(tbl, {path: [0]})
+    tasks = list(tbl.scan().plan_files())
+    ids = {group(t): i for i, t in enumerate(tasks)}
+    lf = _scan_iceberg_files(tbl, tasks, None, positions=("f", "p"))
+
+    expect = pl.DataFrame({"v": [0, 1, 11, 20, 21]}).with_columns(
+        f=(pl.col("v") // 10).replace_strict(ids, return_dtype=pl.UInt32),
+        p=(pl.col("v") % 10).cast(pl.get_index_type()),
+    )
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # Again, through the cached expansion.
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # The row index moves after the deletes, next to the position.
+    full = lf.collect().with_row_index()
+    assert_frame_equal(lf.with_row_index().tail(2).collect(), full.tail(2))
+    assert_frame_equal(lf.select("f").collect().sort("f"), expect.select("f").sort("f"))
+    assert_frame_equal(lf.select("p").collect().sort("p"), expect.select("p").sort("p"))
+    assert_frame_equal(
+        lf.filter(pl.col("p") == 1).collect().sort("v"), expect[[1, 2, 4]]
+    )
+    with pytest.raises(ValueError):
+        _scan_iceberg_files(tbl, tasks, None, positions=("v", "p")).collect_schema()
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_name_mapping_projections(tmp_path: Path) -> None:
     # Projections that leave out (nested) columns of files without field IDs, or
     # project no column of the file at all.
