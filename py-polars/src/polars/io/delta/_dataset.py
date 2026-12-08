@@ -347,6 +347,7 @@ def _check_native_types(state: _NativeState, stats_columns: list[str]) -> None:
 
 _NATIVE_SCHEMES = frozenset({None, "file", "s3", "gs", "az", "abfs", "abfss"})
 _FALLBACK: Any = object()
+_UNRESOLVED: Any = object()
 
 
 @dataclass
@@ -363,6 +364,11 @@ class _NativeState:
     # dataset, as deltalake's route keeps one `DeltaTable`). Dropping it releases the
     # plugin's reference.
     snapshot: Any = None
+    # Where the table is, resolved once (a relative path names the folder it did when the
+    # version was pinned, whatever the working directory becomes), and the storage options
+    # resolved with it (the credential provider is asked once, as deltalake's route does).
+    location: str | None = None
+    storage_options: Any = _UNRESOLVED
 
 
 @dataclass(kw_only=True)
@@ -536,9 +542,14 @@ class DeltaDataset:
             from polars.io.delta._utils import _get_delta_lake_table
 
             assert self.table_uri_ is not None
+            state = self.native_.get()
 
             table = _get_delta_lake_table(
-                table_path=self.table_uri_,
+                table_path=(
+                    state.location
+                    if state is not None and state.location is not None
+                    else self.table_uri_
+                ),
                 version=self._pinned_version(),
                 storage_options=self._resolved_storage_options(),
                 delta_table_options=self.delta_table_options,
@@ -553,6 +564,16 @@ class DeltaDataset:
 
     def _resolved_storage_options(self) -> StorageOptionsDict | None:
         """The storage options with the credential provider's credentials in them."""
+        # Resolved once per dataset that has native state (the provider is asked once).
+        state = self.native_.get()
+        if state is not None and state.storage_options is not _UNRESOLVED:
+            return state.storage_options  # type: ignore[no-any-return]
+        resolved = self._resolve_storage_options()
+        if state is not None:
+            state.storage_options = resolved
+        return resolved
+
+    def _resolve_storage_options(self) -> StorageOptionsDict | None:
         credential_provider_creds = {}
 
         if self.credential_provider_builder and (
@@ -575,10 +596,13 @@ class DeltaDataset:
         if (state := self.native_.get()) is None:
             state = _NativeState(enabled=self._native_eligible())
             self.native_.set(state)
-            if not state.enabled and _native_planner() == "native":
+        if not state.enabled:
+            # Every use of the disabled state, not only its creation.
+            if _native_planner() == "native":
                 msg = "POLARS_DELTA_PLANNER=native: this scan cannot use the native planner"
                 raise ComputeError(msg)
-        return state if state.enabled else None
+            return None
+        return state
 
     def _native_fallback(self, state: _NativeState, e: Exception) -> None:
         """Hand this dataset to deltalake's route, which then raises its own errors."""
@@ -643,7 +667,9 @@ class DeltaDataset:
             for k, v in (self._resolved_storage_options() or {}).items()
             if k not in POLARS_STORAGE_CONFIG_KEYS
         }
-        uri = _resolve_delta_lake_uri(self.table_uri_)
+        if state.location is None:
+            state.location = _resolve_delta_lake_uri(self.table_uri_)
+        uri = state.location
         if _get_path_scheme(uri) is None:
             # The plugin takes a URL (the resolved path is absolute).
             uri = Path(uri).as_uri()
@@ -669,6 +695,9 @@ class DeltaDataset:
     def _native_resolve(self, state: _NativeState) -> int:
         """Pin the version (once) and load the schema, checking the protocol."""
         if state.version is None:
+            if state.location is None:
+                assert self.table_uri_ is not None
+                state.location = _resolve_delta_lake_uri(self.table_uri_)
             version = self.version
             if version is not None and not isinstance(version, int):
                 # A timestamp: deltalake resolves it, as on its own route.
