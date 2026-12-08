@@ -4,9 +4,11 @@ import io
 import os
 import re
 import sys
+from datetime import datetime
 from functools import partial
 from typing import IO, TYPE_CHECKING, Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from hypothesis import given
@@ -2369,3 +2371,225 @@ def test_multiscan_predicate_only_columns_missing_column_raises(
     lf = pl.scan_parquet([tmp_path / "0", tmp_path / "1"])
     with pytest.raises(pl.exceptions.ColumnNotFoundError):
         lf.filter(pl.col("b") > 1).select("a").collect(engine="streaming")
+
+
+def _post_ops_variants(capture: str) -> set[str]:
+    return set(re.findall(r"ApplyExtraOps::(\w+)", capture))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+def test_multiscan_post_column_only_ops(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    dfs = [
+        pl.DataFrame(
+            {
+                "a": range(i * 30, (i + 1) * 30),
+                "b": [x % 4 for x in range(30)],
+                "c": [f"s{i}_{x}" for x in range(30)],
+            }
+        )
+        for i in range(3)
+    ]
+    paths = [tmp_path / f"{i}" for i in range(3)]
+    for df, path in zip(dfs, paths, strict=True):
+        if scan is pl.scan_parquet:
+            # Several morsels per file.
+            df.write_parquet(path, row_group_size=7)
+        else:
+            write(df, path)
+    df = pl.concat(dfs)
+    df_fp = pl.concat(
+        [d.with_columns(f=pl.lit(str(p))) for d, p in zip(dfs, paths, strict=True)]
+    ).with_columns(normalize_path_separator_pl(pl.col("f")))
+
+    def check(q: pl.LazyFrame, expected: pl.DataFrame, variant: str) -> None:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, expected)
+        assert _post_ops_variants(capture) == {variant}
+
+    lf = scan(paths)
+    # The CSV reader emits the columns in projection order.
+    reorder = "Noop" if scan is pl.scan_csv else "Columns"
+    check(lf.select("c", "a"), df.select("c", "a"), reorder)
+    check(lf.select("a", "c"), df.select("a", "c"), "Noop")
+
+    lf_fp = scan(paths, include_file_paths="f")
+    check(lf_fp.select("f", "c", "a"), df_fp.select("f", "c", "a"), "Columns")
+
+    # Row-level work keeps the post stage.
+    pred = pl.col("b") == 1
+    pushdown = (
+        scan is pl.scan_parquet
+        and os.environ.get("POLARS_FORCE_EMPTY_READER_CAPABILITIES") != "1"
+    )
+    check(
+        lf.filter(pred).select("c", "a"),
+        df.filter(pred).select("c", "a"),
+        "Columns" if pushdown else "Initialized",
+    )
+
+    # The reader does the slice and row index.
+    if scan is pl.scan_parquet:
+        variant = "Columns" if pushdown else "Initialized"
+        check(
+            lf.select("c", "a").slice(20, 50),
+            df.select("c", "a").slice(20, 50),
+            variant,
+        )
+        # A row index only reaches the scan together with a predicate.
+        check(
+            lf.with_row_index().filter(pred).select("c", "index", "a"),
+            df.with_row_index().filter(pred).select("c", "index", "a"),
+            variant,
+        )
+
+
+@pytest.mark.write_disk
+def test_multiscan_post_column_only_ops_hive_missing(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    dfs = []
+    for h in range(3):
+        (tmp_path / f"h={h}").mkdir()
+        df = pl.DataFrame({"a": range(h * 10, h * 10 + 10), "b": [h] * 10})
+        df.write_parquet(tmp_path / f"h={h}" / "0.parquet", row_group_size=4)
+        dfs.append(df.with_columns(h=pl.lit(h, dtype=pl.Int64)))
+    df = pl.concat(dfs)
+
+    def check(
+        q: pl.LazyFrame, expected: pl.DataFrame, variant: str = "Columns"
+    ) -> None:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, expected)
+        assert _post_ops_variants(capture) == {variant}
+
+    lf = pl.scan_parquet(tmp_path, hive_partitioning=True)
+    check(lf.select("h", "a"), df.select("h", "a"))
+    # File skipping drops the predicate, leaving the narrowing.
+    pred = pl.col("h") > 0
+    check(lf.filter(pred).select("b", "a"), df.filter(pred).select("b", "a"))
+    # Narrowing to the columns as read changes nothing.
+    check(lf.filter(pred).select("a", "b"), df.filter(pred).select("a", "b"), "Noop")
+
+    # Column `b` is missing from the second file.
+    paths = [tmp_path / "0.parquet", tmp_path / "1.parquet"]
+    pl.DataFrame({"a": [1, 2], "b": [3, 4]}).write_parquet(paths[0])
+    pl.DataFrame({"a": [5, 6]}).write_parquet(paths[1])
+    check(
+        pl.scan_parquet(paths, missing_columns="insert").select("b", "a"),
+        pl.DataFrame({"b": [3, 4, None, None], "a": [1, 2, 5, 6]}),
+    )
+
+
+@pytest.mark.write_disk
+def test_multiscan_post_column_only_ops_mapped(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Mapped projections run in post.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    def field(name: str, dtype: pa.DataType, field_id: int) -> pa.Field:
+        return pa.field(name, dtype, metadata={b"PARQUET:field_id": str(field_id)})
+
+    path = tmp_path / "0.parquet"
+    file_schema = pa.schema([field("old", pa.int32(), 1), field("b", pa.int64(), 2)])
+    pq.write_table(pa.table({"old": [1, 2], "b": [3, 4]}, schema=file_schema), path)
+
+    def check(
+        table_schema: pa.Schema, expected: pl.DataFrame, variant: str, **kwargs: Any
+    ) -> None:
+        lf = pl.scan_parquet(
+            path,
+            schema=pl.DataFrame(table_schema.empty_table()).schema,
+            _column_mapping=("iceberg-column-mapping", table_schema),
+            **kwargs,
+        )
+        out, capture = _collect_verbose(lf.select("b", "new"), plmonkeypatch, capfd)
+        assert_frame_equal(out, expected)
+        assert _post_ops_variants(capture) == {variant}
+
+    # Rename only.
+    check(
+        pa.schema([field("new", pa.int32(), 1), field("b", pa.int64(), 2)]),
+        pl.DataFrame(
+            {"b": [3, 4], "new": [1, 2]}, schema={"b": pl.Int64, "new": pl.Int32}
+        ),
+        "Columns",
+    )
+    # A rename over a cast is row-level work.
+    check(
+        pa.schema([field("new", pa.int64(), 1), field("b", pa.int64(), 2)]),
+        pl.DataFrame({"b": [3, 4], "new": [1, 2]}),
+        "Initialized",
+        cast_options=pl.ScanCastOptions(integer_cast="upcast"),
+    )
+
+    # A failing cast on a dropped column still raises.
+    path = tmp_path / "t.parquet"
+    file_schema = pa.schema(
+        [field("a", pa.int64(), 1), field("t", pa.timestamp("us"), 2)]
+    )
+    pq.write_table(
+        pa.table({"a": [1], "t": [datetime(3000, 1, 1)]}, schema=file_schema), path
+    )
+    table_schema = pa.schema(
+        [field("a", pa.int64(), 1), field("t", pa.timestamp("ns"), 2)]
+    )
+    q = (
+        pl.scan_parquet(
+            path,
+            schema=pl.DataFrame(table_schema.empty_table()).schema,
+            cast_options=pl.ScanCastOptions(datetime_cast="microsecond-upcast"),
+            _column_mapping=("iceberg-column-mapping", table_schema),
+            _hive_partitions=pl.DataFrame({"h": [1]}),
+        )
+        .filter(pl.col("h") > 0)
+        .select("a")
+    )
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        q.collect(
+            engine="streaming",
+            optimizations=pl.QueryOptFlags(projection_pushdown=False),
+        )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write", "ext"), UNORDERED_FILES_SCAN_AND_WRITE)
+def test_multiscan_post_column_only_ops_unordered(
+    scan: Any,
+    write: Any,
+    ext: str,
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    sources, _ = _multiscan_unordered_sources(write, ext, tmp_path, plmonkeypatch)
+    lf = scan(sources, include_file_paths="p")
+
+    q = lf.group_by("p").agg(pl.col("a").sum(), pl.col("f").max())
+    out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+    _assert_files_order(capture, "unordered_files: true")
+    assert _post_ops_variants(capture) == {"Columns"}
+    # Each file's path lands on that file's rows.
+    expected = (
+        pl.concat(
+            [
+                d.with_columns(p=pl.lit(str(path)))
+                for d, path in zip(_multiscan_unordered_frames(), sources, strict=True)
+            ]
+        )
+        .with_columns(normalize_path_separator_pl(pl.col("p")))
+        .group_by("p")
+        .agg(pl.col("a").sum(), pl.col("f").max())
+    )
+    assert_frame_equal(out, expected, check_row_order=False)
