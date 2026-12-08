@@ -343,7 +343,7 @@ def harness_table(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
 
 
 def _local_percent_in_add_path(path: Path) -> bool:
-    """Whether the log has an add path with a `%`, which the native route leaves to deltalake."""
+    """Whether an add path of the log has a `%` (deltalake runs such a table)."""
     import json
 
     return any(
@@ -471,7 +471,7 @@ def test_type_allowlist_leaves_other_types_to_deltalake(
 
 
 #
-# Where main's route and the native route could disagree (default route against deltalake's)
+# Where main's route and the native route could disagree (default against deltalake's)
 #
 
 
@@ -543,8 +543,8 @@ def test_relative_table_path_is_resolved_once(
         lf = pl.scan_delta("t")
         lf.collect_schema()
         monkeypatch.chdir(tmp_path / destination)
-        # A filter on a boolean column is a fallback to deltalake; so is the plain scan after
-        # a failed native plan: both open the folder `t` named when the version was pinned.
+        # A filter on a boolean column falls back to deltalake; both it and the native
+        # plan use the folder `t` named when the version was pinned.
         assert lf.filter(pl.col("flag")).collect()["s"].to_list() == ["A"]
         assert lf.collect()["s"].to_list() == ["A"]
 

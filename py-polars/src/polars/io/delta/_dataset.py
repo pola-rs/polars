@@ -364,9 +364,10 @@ class _NativeState:
     # dataset, as deltalake's route keeps one `DeltaTable`). Dropping it releases the
     # plugin's reference.
     snapshot: Any = None
-    # Where the table is, resolved once (a relative path names the folder it did when the
-    # version was pinned, whatever the working directory becomes), and the storage options
-    # resolved with it (the credential provider is asked once, as deltalake's route does).
+    # Where the table is, resolved once (a relative path names the folder it did when
+    # the version was pinned, whatever the working directory becomes), and the storage
+    # options resolved with it (the credential provider is asked once, as deltalake's
+    # route does).
     location: str | None = None
     storage_options: Any = _UNRESOLVED
 
