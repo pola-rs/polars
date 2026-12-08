@@ -574,10 +574,43 @@ class Outcome:
     detail: str = ""
 
 
-def check(base: pl.DataFrame, scan: pl.LazyFrame, pred_code: str) -> Outcome | None:
+def _float_tests_ok(n: Node, negated: bool = False) -> bool:
+    """Float tests are only `>`, `>=`, `~(<)` or `~(<=)` (the accepted NaN limit)."""
+    if n[0] == "leaf":
+        if not any(SPECS[k].kind == "float" for k in n[2]):
+            return True
+        kind = str(n[3]).removesuffix("_rev")
+        return kind in (("lt", "le") if negated else ("gt", "ge"))
+    if n[0] == "not":
+        return _float_tests_ok(n[1], not negated)
+    return all(_float_tests_ok(c, negated) for c in n[1:] if isinstance(c, tuple))
+
+
+def _is_known_nan_limit(base: pl.DataFrame, tree: Node, out: Outcome) -> bool:
+    """A lazy subset of eager whose missing rows all hold NaN in a float column.
+
+    Accepted limit: statistics pruning of a float file or row group whose non-NaN
+    values are all equal loses the NaN row.
+    """
+    if out.kind != "wrong" or out.extra or not _float_tests_ok(tree):
+        return False
+    fcols = [k for k in cols_of(tree) if SPECS[k].kind == "float"]
+    if not fcols:
+        return False
+    rows = base.filter(pl.col("id").is_in(out.missing))
+    return all(
+        any(v is not None and v != v for v in vals)
+        for vals in zip(*(rows[k].to_list() for k in fcols), strict=True)
+    )
+
+
+def check(base: pl.DataFrame, scan: pl.LazyFrame, tree: Node) -> Outcome | None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return _check(base, scan, pred_code)
+        out = _check(base, scan, code(tree))
+    if out is not None and _is_known_nan_limit(base, tree, out):
+        return Outcome("known_nan")
+    return out
 
 
 def _check(base: pl.DataFrame, scan: pl.LazyFrame, pred_code: str) -> Outcome | None:
@@ -610,14 +643,14 @@ def _check(base: pl.DataFrame, scan: pl.LazyFrame, pred_code: str) -> Outcome | 
 
 
 def run_variant(
-    backend: str, variant: str, data: Data, pred_code: str
+    backend: str, variant: str, data: Data, tree: Node
 ) -> tuple[Outcome | None, pl.DataFrame]:
     d = Path(tempfile.mkdtemp())
     try:
         scans = BACKENDS[backend](file_frames(data), d, data.nrows)
         scan = scans[variant]
         base = scan.collect()
-        return check(base, scan, pred_code), base
+        return check(base, scan, tree), base
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -631,7 +664,7 @@ def shrink(
         nonlocal steps
         steps += 1
         try:
-            out, _ = run_variant(backend, variant, dt, code(tr))
+            out, _ = run_variant(backend, variant, dt, tr)
         except pytest.skip.Exception:
             raise
         except Exception:
@@ -743,6 +776,7 @@ def fuzz_backend(backend: str, iters: int, seed0: int, npreds: int) -> list[str]
     classes: dict[tuple[str, ...], list[Any]] = {}
     seen_quick: dict[tuple[str, ...], int] = {}
     seen_coarse: dict[tuple[str, ...], int] = {}
+    known_nan: dict[str, int] = {}
     total = 0
     for it in range(iters):
         seed = seed0 + it
@@ -760,8 +794,11 @@ def fuzz_backend(backend: str, iters: int, seed0: int, npreds: int) -> list[str]
             for _ in range(npreds):
                 tree = gen_tree(rng, keys, 2, backend == "lance")
                 for variant, scan in scans.items():
-                    out = check(bases[variant], scan, code(tree))
+                    out = check(bases[variant], scan, tree)
                     if out is None:
+                        continue
+                    if out.kind == "known_nan":
+                        known_nan[variant] = known_nan.get(variant, 0) + 1
                         continue
                     total += 1
                     qk = class_key(variant, tree, out)
@@ -771,7 +808,7 @@ def fuzz_backend(backend: str, iters: int, seed0: int, npreds: int) -> list[str]
                     if seen_quick[qk] > 3 or seen_coarse[coarse] > 25:
                         continue  # same shape already shrunk enough times
                     sd, st = shrink(backend, variant, data, tree, out.kind)
-                    o2, b2 = run_variant(backend, variant, sd, code(st))
+                    o2, b2 = run_variant(backend, variant, sd, st)
                     if o2 is None:  # flaky: keep the unshrunk case
                         sd, st, o2, b2 = data, tree, out, bases[variant]
                     k2 = class_key(variant, st, o2)
@@ -797,6 +834,7 @@ def fuzz_backend(backend: str, iters: int, seed0: int, npreds: int) -> list[str]
         report.append(
             f"[{backend}] iterations={iters} seeds={seed0}..{seed0 + iters - 1}"
             f" preds/dataset={npreds} failing_predicates={total}"
+            f" known_nan_limit_excluded={known_nan}"
         )
         report.append(
             "quick-key counts: "
