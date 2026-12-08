@@ -489,7 +489,12 @@ fn to_pa(
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
-            let needle = membership_dtype(input[0].dtype(schema, expr_arena).ok()?);
+            let needle = input[0].dtype(schema, expr_arena).ok()?;
+            // Iceberg does not match the strings of a `Categorical` or `Enum`, as before.
+            let needle = match node_dialect {
+                Dialect::PyArrow { .. } => membership_dtype(needle),
+                Dialect::Iceberg => needle.clone(),
+            };
             let isin = match needle_isin_haystack(function, &needle, lv, *nulls_equal, list_limit)?
             {
                 IsInHaystack::Empty => "pa.compute.scalar(False)".to_string(),
