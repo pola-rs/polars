@@ -113,10 +113,16 @@ fn import_output(
     );
 
     let keys = import_keys(keys)?;
+    let mut group_key_ids = PlHashSet::default();
     let groups = match struct_rows(import_struct_series(equality_groups)?, "equality_groups")? {
-        Some(groups) => import_groups(&groups, &keys, name_mapping)?,
+        Some(groups) => import_groups(&groups, &keys, name_mapping, &mut group_key_ids)?,
         None => vec![],
     };
+    if let Some(id) = keys.keys().filter(|id| !group_key_ids.contains(*id)).min() {
+        polars_bail!(
+            ComputeError: "iceberg plugin equality_keys: key {id} is in no equality group"
+        );
+    }
 
     let mut by_source: PlIndexMap<usize, IcebergFileDeletes> = position_deletes(&files, true)?
         .into_iter()
@@ -378,10 +384,12 @@ fn import_keys(schema: PolarsArrowSchema) -> PolarsResult<PlHashMap<u32, ArrowFi
         .collect()
 }
 
+/// The groups. Adds their key field IDs to `key_ids`.
 fn import_groups(
     groups: &polars_core::prelude::Series,
     keys: &PlHashMap<u32, ArrowField>,
     name_mapping: Option<&PlHashMap<u32, Vec<PlSmallStr>>>,
+    key_ids: &mut PlHashSet<u32>,
 ) -> PolarsResult<Vec<IcebergEqualityGroup>> {
     let columns = fields(groups)?;
     let column = |name: &str| {
@@ -430,6 +438,7 @@ fn import_groups(
                     data_sequence_number: *data_sequence_number,
                 })
                 .collect();
+            key_ids.extend(ids.iter().copied());
             let key_fields = ids
                 .iter()
                 .map(|id| {

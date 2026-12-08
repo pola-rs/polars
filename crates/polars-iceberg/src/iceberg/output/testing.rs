@@ -103,6 +103,10 @@ pub(super) fn malform(resolved: &mut Resolved, case: &str) {
         ("float_key", _, Some(_)) => {
             resolved.equality_keys[0].1 = Type::Primitive(PrimitiveType::Double)
         },
+        // A key field of no group, with or without groups.
+        ("unused_key", _, _) => resolved
+            .equality_keys
+            .push((i32::MAX, Type::Primitive(PrimitiveType::Long))),
         // Two rows, with a default of field `i32::MAX` if there is none.
         ("table_values_two_rows", _, _) => {
             if resolved.initial_defaults.is_empty() {
@@ -274,6 +278,7 @@ pub(super) fn malform_arrays(
         | "foreign_type"
         | "unlisted_type"
         | "float_key"
+        | "unused_key"
         | "table_values_two_rows"
         | "key_field_id_differs" => (files, groups),
         _ => {
