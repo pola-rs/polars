@@ -224,7 +224,7 @@ def test_unique_with_bad_subset(
 
 def test_unique_repeated_subset_column() -> None:
     lf = pl.LazyFrame({"a": [1, 1, 2], "b": [1, 2, 3]})
-    q = lf.unique(subset=[pl.col("a"), pl.col("a")], maintain_order=True)
+    q = lf.unique(subset=[pl.col("a"), pl.col("a")], keep="first", maintain_order=True)
     out = q.collect(optimizations=pl.QueryOptFlags.none())
     assert_frame_equal(out, pl.DataFrame({"a": [1, 2], "b": [1, 3]}))
 

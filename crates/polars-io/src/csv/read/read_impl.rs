@@ -286,6 +286,9 @@ impl<'a> CoreReader<'a> {
             .take()
             .map(|mut v| {
                 v.sort_unstable();
+                if let Some(w) = v.windows(2).find(|w| w[0] == w[1]) {
+                    polars_bail!(Duplicate: "projection index {} appears more than once", w[0]);
+                }
                 if let Some(idx) = v.last() {
                     polars_ensure!(*idx < self.schema.len(), OutOfBounds: "projection index: {} is out of bounds for csv schema with length: {}", idx, self.schema.len())
                 }

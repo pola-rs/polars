@@ -795,8 +795,11 @@ unsafe fn to_physical_and_dtype(
                     let mut values = Vec::with_capacity(_fields.len());
                     let mut dtypes = Vec::with_capacity(_fields.len());
                     for (value, field) in arr.values().iter().zip(_fields.iter()) {
-                        let (mut value, dtype) =
-                            to_physical_and_dtype(vec![value.clone()], field.metadata.as_deref())?;
+                        let (mut value, dtype) = to_physical_and_dtype(
+                            vec![value.clone()],
+                            field.metadata.as_deref(),
+                        )
+                        .map_err(|e| e.wrap_msg(|m| format!("field '{}': {m}", field.name)))?;
                         values.push(value.pop().unwrap());
                         dtypes.push(dtype);
                     }
