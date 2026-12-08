@@ -13,13 +13,13 @@ use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
-    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
+    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, StorageHandle};
 use polars_utils::pl_path::PlRefPath;
 
 use crate::io::iceberg_plugin::v1::host::{
-    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg,
+    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, spawn_io, str_arg,
 };
 
 /// The host functions, for one `plan` call. They keep no state besides the storage objects.
@@ -45,7 +45,7 @@ unsafe extern "C" fn get_storage(
     guard_future("get_storage", || {
         // SAFETY: `ctx` is the `IoErrorKinds` of the current `plan` call.
         let io_error_kinds = unsafe { &*(ctx as *const IoErrorKinds) }.clone();
-        ready((|| {
+        let storage = (|| {
             let url = str_arg(url)?;
             let pairs = (options.as_slice().iter())
                 .map(|p| Ok((str_arg(p.key)?, str_arg(p.value)?)))
@@ -62,8 +62,14 @@ unsafe extern "C" fn get_storage(
                 metadata_cache: None,
                 io_error_kinds,
             });
-            Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
-        })())
+            Ok(storage)
+        })();
+        // The future owns the storage until it is polled: a future dropped before that frees it
+        // (`storage_release` frees the handle it hands out).
+        async move {
+            FfiResult::from(storage.map(|s| StorageHandle(Arc::into_raw(s) as *const c_void)))
+        }
+        .into_ffi()
     })
 }
 
