@@ -315,6 +315,7 @@ impl Table {
             t_assemble += ms(t_batch);
             let t_batch = std::time::Instant::now();
             if has_dvs {
+                refuse_absolute_deletion_vectors(&batch)?;
                 let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
                 // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
                 // `DV_THREADS` threads (the caching engine reads each DV file once, however many
@@ -424,6 +425,30 @@ fn parallel_map<T: Sync, R: Send>(
     let mut all: Vec<(usize, R)> = parts.drain(..).flatten().collect();
     all.sort_unstable_by_key(|(i, _)| *i);
     all.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Kernel's own client reads an absolute deletion vector (`p`: its path or presigned URL),
+/// bypassing the host's storage; only table-relative (`u`) and inline (`i`) ones are read here.
+/// A table with another kind is left to deltalake.
+fn refuse_absolute_deletion_vectors(batch: &RecordBatch) -> PluginResult<()> {
+    let kinds = batch
+        .column_by_name("deletionVector")
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+        .and_then(|c| c.column_by_name("storageType"))
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let Some(kinds) = kinds else {
+        return Err(from_kernel(
+            "scan metadata",
+            KernelError::MissingColumn("deletionVector.storageType".into()),
+        ));
+    };
+    if let Some(kind) = kinds.iter().flatten().find(|k| !matches!(*k, "u" | "i")) {
+        return Err(FfiError::new(
+            FfiErrorKind::INVALID_OPERATION,
+            format!("delta: a deletion vector of storage type {kind:?} is not read natively"),
+        ));
+    }
+    Ok(())
 }
 
 fn ms(t: std::time::Instant) -> f64 {
@@ -665,6 +690,36 @@ mod tests {
         );
         // A table without the feature has no column.
         assert!(!names(&files("partitioned", None, &[])).contains(&"selection_vector"));
+    }
+
+    #[test]
+    fn absolute_deletion_vectors_are_refused() {
+        // A copy of the fixture whose vector is an absolute one.
+        let dir = tempfile::tempdir().unwrap();
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/deletion-vector");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(root.join("_delta_log")).unwrap();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), root.join(e.file_name())).unwrap();
+            }
+        }
+        let mut changed = 0;
+        for e in std::fs::read_dir(src.join("_delta_log")).unwrap().flatten() {
+            let log = std::fs::read_to_string(e.path()).unwrap();
+            let new = log.replace(r#""storageType": "u""#, r#""storageType": "p""#);
+            changed += usize::from(new != log);
+            std::fs::write(root.join("_delta_log").join(e.file_name()), new).unwrap();
+        }
+        assert_eq!(changed, 1);
+
+        let host = TestHost::new();
+        let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
+        let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
+        let err = table.files(&[], &|_| {}).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        assert!(err.message().contains("\"p\""), "{}", err.message());
     }
 
     #[test]

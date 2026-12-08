@@ -26,11 +26,15 @@ use url::Url;
 
 use crate::delta::host::Storage;
 
+/// What reading a whole object gave, kept for the life of the cache: a failed read is not
+/// retried by every descriptor that names the object.
+type CachedRead = Result<Bytes, (FfiErrorKind, String)>;
+
 /// Whole objects read through a caching [`HostStore`], with what was read (for the verbose log).
 #[derive(Default)]
 pub struct ObjectCache {
     // One slot per object, so concurrent readers of one object wait for the first read.
-    objects: Mutex<BTreeMap<String, Arc<futures::lock::Mutex<Option<Bytes>>>>>,
+    objects: Mutex<BTreeMap<String, Arc<futures::lock::Mutex<Option<CachedRead>>>>>,
     reads: AtomicU64,
     bytes: AtomicU64,
     read_ns: AtomicU64,
@@ -235,19 +239,28 @@ impl ObjectStore for HostStore {
                         .or_default()
                         .clone();
                     let mut slot = slot.lock().await;
-                    match &*slot {
-                        Some(bytes) => bytes.clone(),
+                    let read = match &*slot {
+                        Some(read) => read.clone(),
                         None => {
                             let t = std::time::Instant::now();
-                            let bytes = bytes_of(self.storage.get(&url).await.map_err(err)?);
-                            c.reads.fetch_add(1, Ordering::Relaxed);
-                            c.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            c.read_ns
-                                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            *slot = Some(bytes.clone());
-                            bytes
+                            let read = match self.storage.get(&url).await {
+                                Ok(buf) => {
+                                    let bytes = bytes_of(buf);
+                                    c.reads.fetch_add(1, Ordering::Relaxed);
+                                    c.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                    c.read_ns.fetch_add(
+                                        t.elapsed().as_nanos() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                    Ok(bytes)
+                                },
+                                Err(e) => Err((e.kind(), e.message())),
+                            };
+                            *slot = Some(read.clone());
+                            read
                         },
-                    }
+                    };
+                    read.map_err(|(kind, msg)| err(FfiError::new(kind, msg)))?
                 },
                 None => bytes_of(self.storage.get(&url).await.map_err(err)?),
             };
@@ -472,6 +485,28 @@ mod tests {
         let top = block_on(store.list_with_delimiter(Some(&b))).unwrap();
         assert_eq!(top.objects.len(), 1);
         assert_eq!(top.common_prefixes.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_read_is_cached() {
+        let (dir, store, _host) = fixture();
+        let store = store.caching();
+        let missing = base(&dir).join("nope.txt");
+        for _ in 0..2 {
+            assert!(matches!(
+                block_on(store.get(&missing)),
+                Err(object_store::Error::NotFound { .. })
+            ));
+        }
+        let cache = store.cache().unwrap();
+        let slots: Vec<_> = cache.objects.lock().unwrap().values().cloned().collect();
+        assert_eq!(slots.len(), 1);
+        let slot = block_on(slots[0].lock());
+        assert!(matches!(&*slot, Some(Err((k, _))) if *k == FfiErrorKind::NOT_FOUND));
+        // A read that works is cached too, and does not touch the failed one.
+        let x = base(&dir).join("a").join("x.txt");
+        assert_eq!(block_on(store.get(&x)).unwrap().meta.size, 10);
+        assert_eq!(cache.objects.lock().unwrap().len(), 2);
     }
 
     #[test]

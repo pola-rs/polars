@@ -76,7 +76,11 @@ impl Table {
         let store = self.store.caching();
         let cache = store.cache().expect("a caching store");
         (
-            Arc::new(DefaultEngineBuilder::new(Arc::new(store)).build()),
+            Arc::new(
+                DefaultEngineBuilder::new(Arc::new(store))
+                    .with_task_executor(executor())
+                    .build(),
+            ),
             cache,
         )
     }
