@@ -717,6 +717,45 @@ def test_cast_temporal_in_range_keeps_sorted_flag_30077(
     assert s.cast(to_dtype, strict=False).flags["SORTED_ASC"]
 
 
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    ("values", "from_dtype", "to_dtype"),
+    [
+        ([0, 1, 2**32], pl.Int64, pl.Int32),
+        ([1, 2, 2**31], pl.UInt32, pl.Int32),
+        ([1, 2, 256], pl.UInt64, pl.UInt8),
+        ([1.0, 2.0, float("nan")], pl.Float64, pl.Int32),
+    ],
+)
+def test_cast_wrapping_overflow_unsets_sorted_flag(
+    values: list[Any],
+    from_dtype: PolarsDataType,
+    to_dtype: PolarsDataType,
+    descending: bool,
+) -> None:
+    s = pl.Series(values, dtype=from_dtype).sort(descending=descending)
+    assert s.flags["SORTED_DESC" if descending else "SORTED_ASC"]
+
+    # the last value wraps (or NaN becomes 0), so the result is no longer sorted
+    result = s.cast(to_dtype, wrap_numerical=True)
+    assert not result.flags["SORTED_ASC"]
+    assert not result.flags["SORTED_DESC"]
+    assert result.min() == min(result.to_list())
+    assert result.max() == max(result.to_list())
+
+
+@pytest.mark.parametrize(
+    ("from_dtype", "to_dtype"),
+    [(pl.Int32, pl.Int64), (pl.UInt32, pl.Int64), (pl.UInt8, pl.UInt16)],
+)
+def test_cast_wrapping_lossless_keeps_sorted_flag(
+    from_dtype: PolarsDataType, to_dtype: PolarsDataType
+) -> None:
+    # scans cast to a lossless supertype with wrapping (to skip overflow checks)
+    s = pl.Series([None, 1, 2], dtype=from_dtype).sort()
+    assert s.cast(to_dtype, wrap_numerical=True).flags["SORTED_ASC"]
+
+
 def test_cast_integer_to_decimal() -> None:
     s = pl.Series([1, 2, 3])
     result = s.cast(pl.Decimal(10, 2))

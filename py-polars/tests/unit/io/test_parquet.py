@@ -2914,14 +2914,14 @@ def test_conserve_sortedness(
         }
     )
 
-    for col, descending, nulls_last in [("a", False, False), ("c", True, True)]:
+    for col, descending, nulls_first in [("a", False, False), ("c", True, True)]:
         col_idx = df.get_column_index(col)
         f.seek(0)
         pq.write_table(
             df.to_arrow(),
             f,
             sorting_columns=[
-                pq.SortingColumn(col_idx, descending, nulls_last),
+                pq.SortingColumn(col_idx, descending, nulls_first),
             ],
         )
         f.truncate()
@@ -2929,7 +2929,10 @@ def test_conserve_sortedness(
 
         plmonkeypatch.setenv("POLARS_VERBOSE", "1")
 
-        df = pl.scan_parquet(f, parallel=parallel).filter(pl.col.f > 1).collect()
+        # drop a middle row, so the null at either end is kept
+        out = pl.scan_parquet(f, parallel=parallel).filter(pl.col.f != 2).collect()
+        assert out[col].null_count() == 1
+        assert out[col].flags["SORTED_DESC" if descending else "SORTED_ASC"]
 
         captured = capfd.readouterr().err
 
