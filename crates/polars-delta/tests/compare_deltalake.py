@@ -12,10 +12,13 @@ from deltalake import DeltaTable
 
 DATA = Path(__file__).parent / "data"
 dump = Path(sys.argv[1])
+checked = 0
+total_diffs = 0
 for arrow_file in sorted(dump.glob("*.arrow")):
     name = arrow_file.stem
     ours = ipc.open_file(arrow_file).read_all()
     dt = DeltaTable(str(DATA / name))
+    checked += 1
     uris = dt.file_uris()
     actions = dt.get_add_actions(flatten=True)
     actions = pa.table(actions)
@@ -25,9 +28,10 @@ for arrow_file in sorted(dump.glob("*.arrow")):
     our_paths = ours["path"].to_pylist()
     # Ours are plain filesystem paths, like file_uris().
     decoded = list(our_paths)
+    paths_equal = set(decoded) == set(uris)
     print(
         "  paths equal as sets (ours URL-decoded):",
-        set(decoded) == set(uris),
+        paths_equal,
         "| same order:",
         decoded == uris,
     )
@@ -43,7 +47,7 @@ for arrow_file in sorted(dump.glob("*.arrow")):
         return p.rsplit("/", 1)[-1]
 
     theirs = {key(p): i for i, p in enumerate(actions["path"].to_pylist())}
-    diffs = 0
+    diffs = 0 if paths_equal else 1
 
     def cmp(label, a, b):
         global diffs
@@ -85,3 +89,9 @@ for arrow_file in sorted(dump.glob("*.arrow")):
                         f"   DIFF {key(p)[:20]} {col} [{f.type}]: ours={a!r} deltalake={b!r} ({actions.schema.field(col).type if col in names else 'n/a'})"
                     )
     print("  value differences:", diffs)
+    total_diffs += diffs
+
+if checked == 0:
+    sys.exit(f"no .arrow files in {dump}: nothing was compared")
+if total_diffs:
+    sys.exit(f"{total_diffs} difference(s) from deltalake")
