@@ -1,0 +1,35 @@
+[package]
+name = "polars-delta"
+# Released independently of Polars; compatibility is decided by the plugin IDs it exports (see
+# `polars-io-ext-ffi`), not by this version.
+version = "0.1.0"
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+repository = "https://github.com/pola-rs/polars"
+description = "Native Delta Lake scan planning plugin for Polars."
+
+# The Python package `polars-delta` is built from `py-polars/polars-delta`. Builds of the
+# Polars workspace exclude this crate by default.
+
+[lib]
+name = "polars_delta"
+crate-type = ["rlib"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+object_store = { workspace = true }
+polars-io-ext-ffi = { workspace = true, features = ["delta"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

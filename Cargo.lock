@@ -3251,6 +3251,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-delta"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "futures",
+ "object_store",
+ "polars-io-ext-ffi",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "polars-descriptions"
 version = "0.55.1"
 dependencies = [
