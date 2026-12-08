@@ -79,6 +79,15 @@ pub(crate) fn needle_isin_haystack(
     Some(IsInHaystack::Series(haystack_series))
 }
 
+/// A nanosecond timestamp as a typed scalar: `to_py_datetime` has microsecond precision.
+#[cfg(feature = "dtype-datetime")]
+fn to_pa_timestamp(v: i64, tu: &TimeUnit, tz: Option<&TimeZone>) -> String {
+    match tz {
+        None => format!("pa.scalar({v}, pa.timestamp('{}'))", tu.to_ascii()),
+        Some(tz) => format!("pa.scalar({v}, pa.timestamp('{}', '{tz}'))", tu.to_ascii()),
+    }
+}
+
 #[cfg(feature = "dtype-datetime")]
 fn to_py_datetime(v: i64, tu: &TimeUnit, tz: Option<&TimeZone>) -> String {
     // note: `to_py_datetime` and the `Datetime`
@@ -138,7 +147,23 @@ fn struct_field_path(node: Node, expr_arena: &Arena<AExpr>) -> Option<Vec<PlSmal
 ///
 /// Returns `None` for values we cannot faithfully (or safely) write out as
 /// source text.
-fn series_to_pyarrow_list(s: &Series) -> Option<String> {
+fn series_to_pyarrow_list(s: &Series, exact_ns: bool) -> Option<String> {
+    // The nanoseconds of a timestamp are kept by an array of the type.
+    #[cfg(feature = "dtype-datetime")]
+    if exact_ns && let DataType::Datetime(TimeUnit::Nanoseconds, tz) = s.dtype() {
+        let values = s
+            .datetime()
+            .ok()?
+            .physical()
+            .iter()
+            .map(|v| v.map_or_else(|| "None".to_string(), |v| v.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tz = tz.as_ref().map_or(String::new(), |tz| format!(", '{tz}'"));
+        return Some(format!("pa.array([{values}], pa.timestamp('ns'{tz}))"));
+    }
+    #[cfg(not(feature = "dtype-datetime"))]
+    let _ = exact_ns;
     let mut list_repr = String::with_capacity(s.len() * 5);
     list_repr.push('[');
     for av in s.iter() {
@@ -271,11 +296,34 @@ pub fn predicate_to_pa_with_list_limit(
     target: PaTarget,
 ) -> Option<String> {
     if matches!(target, PaTarget::PyArrow)
-        && !Allowlist::new(expr_arena, schema, false, None, &[], list_limit).allows(predicate, true)
+        && !Allowlist::new(expr_arena, schema, false, None, &[], list_limit, true)
+            .allows(predicate, true)
     {
         return None;
     }
     to_pa(predicate, expr_arena, schema, list_limit, target.into())
+}
+
+/// [`to_pa`] of an operand of a comparison with `other`. For PyArrow, an integer literal
+/// compared with a `UInt64` column is a `UInt64` scalar: Arrow compares it with an `Int64` one
+/// as `Int64` and fails for a value beyond that.
+fn to_pa_beside(
+    node: Node,
+    other: Node,
+    expr_arena: &Arena<AExpr>,
+    schema: &Schema,
+    list_limit: Option<usize>,
+    dialect: Dialect,
+) -> Option<String> {
+    if matches!(dialect, Dialect::PyArrow { .. })
+        && is_uint64(other, expr_arena, schema)
+        && let AExpr::Literal(lv) = expr_arena.get(node)
+        && let Some(av) = lv.to_any_value()
+        && any_value_dtype(&av).is_some_and(|dtype| dtype.is_integer())
+    {
+        return Some(format!("pa.scalar({}, pa.uint64())", av.extract::<u64>()?));
+    }
+    to_pa(node, expr_arena, schema, list_limit, dialect)
 }
 
 fn to_pa(
@@ -319,8 +367,22 @@ fn to_pa(
                 } else {
                     dialect
                 };
-                let mut lhs = to_pa(*left, expr_arena, schema, list_limit, operand_dialect)?;
-                let rhs = to_pa(*right, expr_arena, schema, list_limit, operand_dialect)?;
+                let mut lhs = to_pa_beside(
+                    *left,
+                    *right,
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    operand_dialect,
+                )?;
+                let rhs = to_pa_beside(
+                    *right,
+                    *left,
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    operand_dialect,
+                )?;
 
                 if op.is_arithmetic() {
                     // PyArrow expressions define no reflected arithmetic operators, so a
@@ -361,7 +423,13 @@ fn to_pa(
                 #[cfg(feature = "dtype-date")]
                 AnyValue::Date(v) => Some(format!("to_py_date({v})")),
                 #[cfg(feature = "dtype-datetime")]
-                AnyValue::Datetime(v, tu, tz) => Some(to_py_datetime(v, &tu, tz)),
+                AnyValue::Datetime(v, tu, tz) => Some(
+                    if tu == TimeUnit::Nanoseconds && matches!(dialect, Dialect::PyArrow { .. }) {
+                        to_pa_timestamp(v, &tu, tz)
+                    } else {
+                        to_py_datetime(v, &tu, tz)
+                    },
+                ),
                 AnyValue::Binary(_) | AnyValue::List(_) => None,
                 #[cfg(feature = "dtype-array")]
                 AnyValue::Array(_, _) => None,
@@ -404,11 +472,15 @@ fn to_pa(
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
-            let needle = input[0].dtype(schema, expr_arena).ok()?;
-            let isin = match needle_isin_haystack(function, needle, lv, *nulls_equal, list_limit)? {
+            let needle = membership_dtype(input[0].dtype(schema, expr_arena).ok()?);
+            let isin = match needle_isin_haystack(function, &needle, lv, *nulls_equal, list_limit)?
+            {
                 IsInHaystack::Empty => "pa.compute.scalar(False)".to_string(),
                 IsInHaystack::Series(s) => {
-                    let values = series_to_pyarrow_list(&s)?;
+                    let values = series_to_pyarrow_list(
+                        &s,
+                        matches!(node_dialect, Dialect::PyArrow { .. }),
+                    )?;
                     format!("({col}).isin({values})")
                 },
             };
@@ -451,15 +523,17 @@ fn to_pa(
                     ClosedInterval::Both | ClosedInterval::Right => Operator::LtEq,
                 };
 
-                let lower = to_pa(
+                let lower = to_pa_beside(
                     input.get(1)?.node(),
+                    input.first()?.node(),
                     expr_arena,
                     schema,
                     list_limit,
                     dialect,
                 )?;
-                let upper = to_pa(
+                let upper = to_pa_beside(
                     input.get(2)?.node(),
+                    input.first()?.node(),
                     expr_arena,
                     schema,
                     list_limit,
@@ -559,6 +633,7 @@ fn validity_comparison_to_pa(
     };
 
     let eq = matches!(op, Operator::EqValidity);
+    let column_node = column;
     let column = to_pa(column, expr_arena, schema, list_limit, dialect)?;
 
     Some(if lv.is_null() {
@@ -568,7 +643,14 @@ fn validity_comparison_to_pa(
             format!("~({column}).is_null()")
         }
     } else {
-        let literal = to_pa(literal, expr_arena, schema, list_limit, dialect)?;
+        let literal = to_pa_beside(
+            literal,
+            column_node,
+            expr_arena,
+            schema,
+            list_limit,
+            dialect,
+        )?;
 
         // A null column value is not equal to a non-null literal, whereas the
         // plain comparison would evaluate to null.
@@ -873,6 +955,32 @@ fn series_to_pyarrow_isin<'py>(
         .ok()
 }
 
+/// The dtype whose values a membership list holds: a `Categorical` or `Enum` is matched by its
+/// strings.
+fn membership_dtype(dtype: &DataType) -> DataType {
+    #[cfg(feature = "dtype-categorical")]
+    if matches!(dtype, DataType::Categorical(..) | DataType::Enum(..)) {
+        return DataType::String;
+    }
+    dtype.clone()
+}
+
+/// Whether the node is a column or struct field of dtype `UInt64`.
+fn is_uint64(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Column(name) => schema.get(name) == Some(&DataType::UInt64),
+        #[cfg(feature = "dtype-struct")]
+        AExpr::Function {
+            function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+            ..
+        } => expr_arena
+            .get(node)
+            .to_dtype(&ToFieldContext::new(expr_arena, schema))
+            .is_ok_and(|dtype| dtype == DataType::UInt64),
+        _ => false,
+    }
+}
+
 /// The class of values an operand holds, for the dtypes a predicate may be pushed on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -881,6 +989,10 @@ enum Kind {
     Float,
     Boolean,
     String,
+    /// `Categorical` and `Enum`: Arrow evaluates the comparison with a string on the
+    /// dictionary, which is `==`, `!=` and `is_in` only (the order of categories is not the
+    /// order of strings).
+    Categorical,
     Date,
     Datetime,
 }
@@ -898,6 +1010,8 @@ fn kind_of(dtype: &DataType) -> Option<Kind> {
         DataType::Float32 | DataType::Float64 => Kind::Float,
         DataType::Boolean => Kind::Boolean,
         DataType::String => Kind::String,
+        #[cfg(feature = "dtype-categorical")]
+        DataType::Categorical(..) | DataType::Enum(..) => Kind::Categorical,
         DataType::Date => Kind::Date,
         DataType::Datetime(..) => Kind::Datetime,
         _ => return None,
@@ -910,6 +1024,8 @@ struct Lit {
     is_null: bool,
     /// NaN or infinite.
     non_finite: bool,
+    /// An integer that is a `u64` (not negative).
+    fits_u64: bool,
 }
 
 /// The predicates pushed to PyArrow (the object converter, [`aexpr_to_pyarrow`], and the
@@ -927,12 +1043,17 @@ struct Lit {
 ///   `Boolean`, `String`, `Date`, `Datetime` or (restricted below) `Float32`/`Float64` dtype
 ///   (`is_null` takes any dtype but nested and extension ones),
 ///   a literal of the same kind on the other side (or, but for floats, a second operand of the
-///   same dtype). Float16, Decimal, Categorical, Enum, Time, Duration, Binary, nested and
-///   extension dtypes, casts, arithmetic, functions, Xor, and a comparison of tests stay in
-///   Polars.
+///   same dtype), or a `Categorical`/`Enum` operand and a string literal. Float16, Decimal,
+///   Time, Duration, Binary, nested and extension dtypes, casts, arithmetic, functions, Xor, and
+///   a comparison of tests stay in Polars.
 /// * `==`, `!=`, `<`, `<=`, `>`, `>=` (`==`, `!=` for `Boolean`), `eq_missing` and
 ///   `ne_missing` against a literal (for non-floats), `is_in` and `is_between` of an operand
-///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself.
+///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself. A `Categorical`
+///   or `Enum` operand only with `==`, `!=` and `is_in` of strings. Only the string form of
+///   PyArrow also has `starts_with` of a `String` operand and a literal.
+/// * Integer literals beside a `UInt64` operand must be non-negative, and are written as
+///   `UInt64` scalars (an `is_in` list holds values up to `i64::MAX`). The string form writes
+///   nanosecond timestamps as typed scalars, as it has no Python datetime for them.
 /// * Float tests (`==`, `<`, `<=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
 ///   only if `and_or_only`, against finite literals; `is_in` lists without NaN. Not `>` and
 ///   `>=` (NaN is greater than all in Polars, false in Arrow) or `!=`.
@@ -952,6 +1073,9 @@ pub(crate) struct Allowlist<'a> {
     /// comparing with the storage type.
     extension_fields: &'a [PlSmallStr],
     list_limit: Option<usize>,
+    /// Whether `starts_with` of a string operand and a literal is pushed: it is written by the
+    /// string form only.
+    starts_with: bool,
 }
 
 impl<'a> Allowlist<'a> {
@@ -962,6 +1086,7 @@ impl<'a> Allowlist<'a> {
         native_temporal_fields: Option<&'a [PlSmallStr]>,
         extension_fields: &'a [PlSmallStr],
         list_limit: Option<usize>,
+        starts_with: bool,
     ) -> Self {
         Self {
             expr_arena,
@@ -970,6 +1095,7 @@ impl<'a> Allowlist<'a> {
             native_temporal_fields,
             extension_fields,
             list_limit,
+            starts_with,
         }
     }
 
@@ -1012,6 +1138,23 @@ impl<'a> Allowlist<'a> {
                 #[cfg(feature = "is_between")]
                 (IRBooleanFunction::IsBetween { .. }, [input, lower, upper]) => {
                     self.is_between(input.node(), lower.node(), upper.node(), and_or_only)
+                },
+                _ => false,
+            },
+            #[cfg(feature = "strings")]
+            AExpr::Function {
+                function: IRFunctionExpr::StringExpr(IRStringFunction::StartsWith),
+                input,
+                ..
+            } => match input.as_slice() {
+                [operand, prefix] => {
+                    self.starts_with
+                        && self
+                            .operand(operand.node())
+                            .is_some_and(|(_, kind)| kind == Kind::String)
+                        && self
+                            .literal(prefix.node())
+                            .is_some_and(|lit| !lit.is_null && lit.dtype == DataType::String)
                 },
                 _ => false,
             },
@@ -1090,14 +1233,17 @@ impl<'a> Allowlist<'a> {
                 dtype: DataType::Null,
                 is_null: true,
                 non_finite: false,
+                fits_u64: false,
             });
         }
         let dtype = any_value_dtype(&av)?;
+        let fits_u64 = dtype.is_integer() && av.extract::<u64>().is_some();
         let non_finite = dtype.is_float() && av.extract::<f64>().is_none_or(|v| !v.is_finite());
         Some(Lit {
-            dtype,
             is_null: false,
             non_finite,
+            fits_u64,
+            dtype,
         })
     }
 
@@ -1107,10 +1253,12 @@ impl<'a> Allowlist<'a> {
             return false;
         }
         match kind {
-            Kind::Int => lit.dtype.is_integer(),
+            // Arrow compares a `UInt64` with an `Int64` as `Int64`, and fails for values beyond it:
+            // the literal is written as a `UInt64` (see `is_uint64`).
+            Kind::Int => lit.dtype.is_integer() && (*dtype != DataType::UInt64 || lit.fits_u64),
             Kind::Float => (lit.dtype.is_float() || lit.dtype.is_integer()) && !lit.non_finite,
             Kind::Boolean => lit.dtype == DataType::Boolean,
-            Kind::String => lit.dtype == DataType::String,
+            Kind::String | Kind::Categorical => lit.dtype == DataType::String,
             Kind::Date => lit.dtype == DataType::Date,
             Kind::Datetime => lit.dtype == *dtype,
         }
@@ -1131,7 +1279,7 @@ impl<'a> Allowlist<'a> {
             (self.operand(left), self.operand(right))
         {
             return l_dtype == r_dtype
-                && l_kind != Kind::Float
+                && !matches!(l_kind, Kind::Float | Kind::Categorical)
                 && (l_kind != Kind::Boolean || matches!(op, Operator::Eq | Operator::NotEq));
         }
         let Some(((dtype, kind), lit)) = self.operand_and_literal(left, right) else {
@@ -1151,7 +1299,7 @@ impl<'a> Allowlist<'a> {
         };
         Self::comparable(kind, &dtype, &lit)
             && match kind {
-                Kind::Boolean => matches!(op, Operator::Eq | Operator::NotEq),
+                Kind::Boolean | Kind::Categorical => matches!(op, Operator::Eq | Operator::NotEq),
                 // `!=` is the negation of `==`, and NaN is greater than every number in Polars
                 // where Arrow's `>` and `>=` are false for it.
                 Kind::Float => {
@@ -1165,7 +1313,8 @@ impl<'a> Allowlist<'a> {
         let Some(((dtype, kind), lit)) = self.operand_and_literal(left, right) else {
             return false;
         };
-        kind != Kind::Float && (lit.is_null || Self::comparable(kind, &dtype, &lit))
+        !matches!(kind, Kind::Float | Kind::Categorical)
+            && (lit.is_null || Self::comparable(kind, &dtype, &lit))
     }
 
     #[cfg(feature = "is_in")]
@@ -1183,9 +1332,13 @@ impl<'a> Allowlist<'a> {
         let AExpr::Literal(lv) = self.expr_arena.get(haystack) else {
             return false;
         };
-        let Some(haystack) =
-            needle_isin_haystack(function, &dtype, lv, nulls_equal, self.list_limit)
-        else {
+        let Some(haystack) = needle_isin_haystack(
+            function,
+            &membership_dtype(&dtype),
+            lv,
+            nulls_equal,
+            self.list_limit,
+        ) else {
             return false;
         };
         let IsInHaystack::Series(haystack) = haystack else {
@@ -1200,6 +1353,14 @@ impl<'a> Allowlist<'a> {
         }
         // Lance's `IN` gives null for a null needle where `nulls_equal` gives `false`.
         if self.lance && nulls_equal && !and_or_only {
+            return false;
+        }
+        // Written as a Python list of `int64`, which Arrow casts to the column's type.
+        if dtype == DataType::UInt64
+            && haystack
+                .iter()
+                .any(|av| !av.is_null() && av.extract::<i64>().is_none())
+        {
             return false;
         }
         if kind == Kind::Float {
@@ -1217,7 +1378,7 @@ impl<'a> Allowlist<'a> {
             return false;
         };
         (and_or_only || kind != Kind::Float)
-            && kind != Kind::Boolean
+            && !matches!(kind, Kind::Boolean | Kind::Categorical)
             && [lower, upper].into_iter().all(|bound| {
                 self.literal(bound)
                     .is_some_and(|lit| Self::comparable(kind, &dtype, &lit))
@@ -1273,6 +1434,7 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
         Some(arrow_native_temporal_fields),
         arrow_extension_fields,
         Some(LIST_ITEM_LIMIT),
+        false,
     )
     .allows(predicate, true)
     .then_some(())?;
@@ -1303,6 +1465,25 @@ fn aexpr_to_pyarrow_impl<'py>(
         )
     };
     let convert = |node| convert_below(node, false);
+    // An integer literal compared with a `UInt64` column is a `UInt64` scalar: Arrow compares
+    // it with an `Int64` one as `Int64` and fails for a value beyond that.
+    let convert_beside = |node, other, and_or_only| {
+        if is_uint64(other, expr_arena, schema)
+            && let AExpr::Literal(lv) = expr_arena.get(node)
+            && let Some(av) = lv.to_any_value()
+            && any_value_dtype(&av).is_some_and(|dtype| dtype.is_integer())
+        {
+            let pa = py.import("pyarrow").ok()?;
+            let scalar = pa
+                .call_method1(
+                    "scalar",
+                    (av.extract::<u64>()?, pa.call_method0("uint64").ok()?),
+                )
+                .ok()?;
+            return pc.call_method1("scalar", (scalar,)).ok();
+        }
+        convert_below(node, and_or_only)
+    };
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
             match op {
@@ -1322,7 +1503,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                             is_null.call_method0("__invert__").ok()
                         };
                     }
-                    let literal = convert(literal)?;
+                    let literal = convert_beside(literal, operand, false)?;
                     // A null operand is not equal to a non-null literal, whereas the plain
                     // comparison gives null.
                     return if eq {
@@ -1349,8 +1530,8 @@ fn aexpr_to_pyarrow_impl<'py>(
                 Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
             );
             let operands_and_or_only = and_or_only && is_and_or;
-            let l = convert_below(*left, operands_and_or_only)?;
-            let r = convert_below(*right, operands_and_or_only)?;
+            let l = convert_beside(*left, *right, operands_and_or_only)?;
+            let r = convert_beside(*right, *left, operands_and_or_only)?;
             l.call_method1(method, (r,)).ok()
         },
         AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
@@ -1383,10 +1564,10 @@ fn aexpr_to_pyarrow_impl<'py>(
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
-            let needle = input[0].dtype(schema, expr_arena).ok()?;
+            let needle = membership_dtype(input[0].dtype(schema, expr_arena).ok()?);
             let isin = match needle_isin_haystack(
                 function,
-                needle,
+                &needle,
                 lv,
                 *nulls_equal,
                 Some(LIST_ITEM_LIMIT),
@@ -1424,8 +1605,8 @@ fn aexpr_to_pyarrow_impl<'py>(
                 ClosedInterval::Both | ClosedInterval::Right => "__le__",
             };
 
-            let lower = convert(input.get(1)?.node())?;
-            let upper = convert(input.get(2)?.node())?;
+            let lower = convert_beside(input.get(1)?.node(), input.first()?.node(), false)?;
+            let upper = convert_beside(input.get(2)?.node(), input.first()?.node(), false)?;
 
             let lower_cmp = col.call_method1(left_method, (lower,)).ok()?;
             let upper_cmp = col.call_method1(right_method, (upper,)).ok()?;
