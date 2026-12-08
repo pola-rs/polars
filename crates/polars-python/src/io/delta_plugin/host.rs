@@ -13,13 +13,13 @@ use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
-    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
+    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, StorageHandle};
 use polars_utils::pl_path::PlRefPath;
 
 use crate::io::iceberg_plugin::v1::host::{
-    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg,
+    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, spawn_io, str_arg,
 };
 
 /// The host functions, for one `plan` call. They keep no state besides the storage objects.
@@ -45,7 +45,7 @@ unsafe extern "C" fn get_storage(
     guard_future("get_storage", || {
         // SAFETY: `ctx` is the `IoErrorKinds` of the current `plan` call.
         let io_error_kinds = unsafe { &*(ctx as *const IoErrorKinds) }.clone();
-        ready((|| {
+        let storage = (|| {
             let url = str_arg(url)?;
             let pairs = (options.as_slice().iter())
                 .map(|p| Ok((str_arg(p.key)?, str_arg(p.value)?)))
@@ -62,8 +62,14 @@ unsafe extern "C" fn get_storage(
                 metadata_cache: None,
                 io_error_kinds,
             });
-            Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
-        })())
+            Ok(storage)
+        })();
+        // The future owns the storage until it is polled: a future dropped before that frees it
+        // (`storage_release` frees the handle it hands out).
+        async move {
+            FfiResult::from(storage.map(|s| StorageHandle(Arc::into_raw(s) as *const c_void)))
+        }
+        .into_ffi()
     })
 }
 
@@ -90,7 +96,7 @@ fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 's
 ) -> FfiFuture<FfiResult<T>> {
     guard_future(name, || {
         let storage = unsafe { storage_arc(storage) };
-        let url = str_arg(url);
+        let url = str_arg(url).and_then(|u| decode_url_path(&u));
         spawn_io(async move {
             let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
             let url = url?;
@@ -210,4 +216,60 @@ unsafe extern "C" fn storage_list(
 
 fn ffi_to_polars(e: FfiError) -> polars_error::PolarsError {
     polars_error::polars_err!(ComputeError: "{}", e.message())
+}
+
+/// The URL the plugin sends names an object by its percent-encoded path; the host resolves
+/// object keys, which are the decoded segments (`has space`, not `has%20space`), as
+/// `object_store::path::Path::from_url_path` does.
+fn decode_url_path(url: &str) -> Result<String, FfiError> {
+    let path_start = url.find("://").map_or(0, |i| {
+        url[i + 3..].find('/').map_or(url.len(), |j| i + 3 + j)
+    });
+    let (head, path) = url.split_at(path_start);
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).and_then(|&b| hex(b)),
+            bytes.get(i + 2).and_then(|&b| hex(b)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            },
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            },
+        }
+    }
+    let path = String::from_utf8(out).map_err(|_| {
+        FfiError::new(
+            polars_io_ext_ffi::common::FfiErrorKind::INVALID_ARGUMENT,
+            format!("the path of {url} is not UTF-8 once decoded"),
+        )
+    })?;
+    Ok(format!("{head}{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_url_path;
+
+    #[test]
+    fn urls_are_decoded_to_object_keys() {
+        let d = |u| decode_url_path(u).unwrap();
+        assert_eq!(
+            d("file:///tmp/has%20space/_delta_log/"),
+            "file:///tmp/has space/_delta_log/"
+        );
+        assert_eq!(d("file:///tmp/has%2520space"), "file:///tmp/has%20space");
+        assert_eq!(d("s3://b%20k/a%C3%A9/x"), "s3://b%20k/a\u{e9}/x");
+        assert_eq!(d("s3://bucket"), "s3://bucket");
+        assert_eq!(d("/tmp/100%"), "/tmp/100%");
+        assert!(decode_url_path("file:///tmp/%FF").is_err());
+    }
 }
