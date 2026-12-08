@@ -971,7 +971,7 @@ pub fn aexpr_to_pyarrow<'py>(
 /// literals to nanoseconds, so zoned literals beyond that range stay in Polars and zoned
 /// `is_in` lists of whole microseconds are given in microseconds, the only form it can use
 /// its index for; and its `IN` list never matches a null, so a `nulls_equal` list with a
-/// null stays in Polars.
+/// null stays in Polars, as does one without a null unless every ancestor is `&` or `|`.
 #[allow(clippy::too_many_arguments)]
 pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     py: Python<'py>,
@@ -1144,6 +1144,11 @@ fn aexpr_to_pyarrow_impl<'py>(
                 IsInHaystack::Series(s)
                     if lance_semantics && *nulls_equal && s.null_count() > 0 =>
                 {
+                    return None;
+                },
+                // Lance gives null for a null needle where `nulls_equal` gives `false`, which
+                // only a filter that takes null as `false` does not tell apart.
+                IsInHaystack::Series(_) if lance_semantics && *nulls_equal && !null_as_false => {
                     return None;
                 },
                 IsInHaystack::Series(s) => series_to_pyarrow_isin(py, &col, &s, lance_semantics)?,
