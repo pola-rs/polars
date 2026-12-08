@@ -338,8 +338,8 @@ impl DataType {
                 check_allow_importing_interval_as_struct("month_day_millisecond_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())
             },
-            dt => panic!(
-                "Arrow datatype {dt:?} not supported by Polars. \
+            dt => polars_bail!(
+                ComputeError: "Arrow datatype {dt:?} not supported by Polars. \
                 You probably need to activate that data-type feature."
             ),
         })

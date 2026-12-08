@@ -684,6 +684,16 @@ def test_map_arrow_import_keeps_duplicate_keys() -> None:
     assert s.to_list() == [{"a": 2}]
 
 
+def test_map_arrow_import_unsupported_value_raises() -> None:
+    pa = pytest.importorskip("pyarrow")
+    union = pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [pa.array([1])])
+    arr = pa.MapArray.from_arrays(
+        pa.array([0, 1], pa.int32()), pa.array([1], pa.int32()), union
+    )
+    with pytest.raises(ComputeError, match="not supported by Polars"):
+        pl.from_arrow(arr)
+
+
 def test_map_scalar_materialization_keeps_entries() -> None:
     pa = pytest.importorskip("pyarrow")
     tbl = pa.table(

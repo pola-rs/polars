@@ -16,7 +16,7 @@ pub fn materialize_empty_df(
     row_index: Option<&RowIndex>,
 ) -> PolarsResult<DataFrame> {
     let schema = if let Some(projection) = projection {
-        Cow::Owned(apply_projection(reader_schema, projection))
+        Cow::Owned(apply_projection(reader_schema, projection)?)
     } else {
         Cow::Borrowed(reader_schema)
     };

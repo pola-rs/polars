@@ -28,7 +28,7 @@ use polars_plan::plans::{
     window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
-use polars_utils::aliases::PlIndexMap;
+use polars_utils::aliases::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
@@ -1842,7 +1842,12 @@ fn lower_ir_inner(
             // Create the key expressions.
             let all_col_names = input_schema.iter_names().cloned().collect_vec();
             let key_names = if let Some(subset) = &options.subset {
-                subset.to_vec()
+                subset
+                    .iter()
+                    .cloned()
+                    .collect::<PlIndexSet<_>>()
+                    .into_iter()
+                    .collect_vec()
             } else {
                 all_col_names.clone()
             };

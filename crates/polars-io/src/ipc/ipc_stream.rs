@@ -175,7 +175,7 @@ where
         }
 
         let schema = if let Some(projection) = &self.projection {
-            apply_projection(&metadata.schema, projection)
+            apply_projection(&metadata.schema, projection)?
         } else {
             metadata.schema.clone()
         };

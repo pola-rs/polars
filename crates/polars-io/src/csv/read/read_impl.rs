@@ -333,16 +333,7 @@ impl<'a> CoreReader<'a> {
             let mut df = if projection.len() == self.schema.len() {
                 DataFrame::empty_with_schema(self.schema.as_ref())
             } else {
-                DataFrame::empty_with_schema(
-                    &projection
-                        .iter()
-                        .map(|&i| self.schema.get_at_index(i).unwrap())
-                        .map(|(name, dtype)| Field {
-                            name: name.clone(),
-                            dtype: dtype.clone(),
-                        })
-                        .collect::<Schema>(),
-                )
+                DataFrame::empty_with_schema(&self.schema.try_project_indices(&projection)?)
             };
 
             cast_columns(&mut df, &self.to_cast, false, self.ignore_errors)?;

@@ -112,7 +112,7 @@ where
             for &index in projection.iter() {
                 prj[index] = true;
             }
-            (Some(prj), apply_projection(&schema, &projection))
+            (Some(prj), apply_projection(&schema, &projection)?)
         } else {
             (None, schema.clone())
         };
