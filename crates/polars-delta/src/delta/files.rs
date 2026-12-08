@@ -315,7 +315,7 @@ impl Table {
             t_assemble += ms(t_batch);
             let t_batch = std::time::Instant::now();
             if has_dvs {
-                refuse_absolute_deletion_vectors(&batch)?;
+                refuse_absolute_deletion_vectors(batch)?;
                 let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
                 // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
                 // `DV_THREADS` threads (the caching engine reads each DV file once, however many
