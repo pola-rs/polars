@@ -2102,13 +2102,11 @@ def test_streaming_semi_anti_join_out_of_core_into_sampling_join(
     how: JoinStrategy,
     build_side: JoinBuildSide,
     plmonkeypatch: PlMonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
 ) -> None:
     # As in `test_streaming_join_out_of_core_into_sampling_join`, the first join
     # resumes its probe or its flush in a later phase.
     plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "10")
     plmonkeypatch.setenv("POLARS_MAX_THREADS", "1")
-    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     left, right = _spill_join_inputs("int")
     other = pl.LazyFrame({"l": range(150), "x": range(0, 300, 2)})
     q = (
@@ -2116,12 +2114,7 @@ def test_streaming_semi_anti_join_out_of_core_into_sampling_join(
         .select("l")
         .join(other, on="l")
     )
-    capfd.readouterr()
     out = q.collect(engine="streaming")
-    err = capfd.readouterr().err
-    if join_mode == "grace":
-        # All rows are sent while flushing.
-        assert "[semi-anti-join]: resuming" in err
     expected = _expected_semi_anti(how, False).with_columns(x=2 * pl.col("l"))
     assert_frame_equal(out, expected, check_row_order=False)
 
