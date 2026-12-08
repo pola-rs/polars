@@ -264,12 +264,19 @@ pub(crate) fn position_deletes(
     let Some(deletes_col) = files.column("deletes") else {
         return Ok(out);
     };
-    // `iceberg.v2`: a delete row's `file_path` is matched to the data file's path as written
-    // (rule 12). `iceberg.v1` sends only `position` files.
+    // `iceberg.v2`: a delete row's `file_path` and a vector's referenced data file are matched
+    // to the data file's path as written (rule 12). `iceberg.v1` sends no `position_shared` file
+    // and no data file path for a vector.
     let data_file_paths = if v2 {
         Some(files.required("path")?.str()?.clone())
     } else {
         None
+    };
+    let data_file_path = |i: usize| {
+        data_file_paths
+            .as_ref()
+            .and_then(|paths| paths.get(i))
+            .map(PlSmallStr::from)
     };
     let lists = deletes_col.list()?;
     for (i, entries) in lists.series_iter().enumerate() {
@@ -339,6 +346,7 @@ pub(crate) fn position_deletes(
                     dv = Some(IcebergPositionDeletes::DeletionVector {
                         path: PlRefPath::new(&*path_to_open(path)),
                         content_offset: content_offsets.and_then(|c| c.get(j)),
+                        data_file_path: data_file_path(i),
                     })
                 },
                 "position_shared" if v2 => position.push(IcebergPositionDeleteFile {
@@ -359,10 +367,7 @@ pub(crate) fn position_deletes(
             i,
             dv.unwrap_or_else(|| IcebergPositionDeletes::PositionDeletes {
                 delete_files: Buffer::from(position),
-                data_file_path: data_file_paths
-                    .as_ref()
-                    .and_then(|paths| paths.get(i))
-                    .map(PlSmallStr::from),
+                data_file_path: data_file_path(i),
             }),
         );
     }

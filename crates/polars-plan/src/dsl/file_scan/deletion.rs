@@ -172,6 +172,9 @@ pub enum IcebergPositionDeletes {
         /// Offset of the blob in the Puffin file. Without it, the blob is found by its
         /// referenced data file, which must then be unique in the Puffin file.
         content_offset: Option<u64>,
+        /// Raw manifest path, matched exactly against the blob's referenced data file. Without
+        /// it, the referenced data file is matched as opened against the scan's path.
+        data_file_path: Option<PlSmallStr>,
     },
 }
 
