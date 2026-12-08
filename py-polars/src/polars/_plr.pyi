@@ -2550,6 +2550,19 @@ def _iceberg_plugin_scan(
     metadata_cache_scope: str | None,
 ) -> PyLazyFrame: ...
 
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    storage_options: dict[str, str] | None,
+    stats_columns: pylist[str],
+    schema_only: bool,
+    verbose: bool,
+    snapshot: PyDeltaSnapshot | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], PyDataFrame | None, PyDeltaSnapshot]: ...
+
+class PyDeltaSnapshot: ...
+
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
     @property
