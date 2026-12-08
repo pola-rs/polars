@@ -783,7 +783,7 @@ mod test {
         let fields = vec![Field::new(PlSmallStr::from_static("x"), DataType::String)];
         let out = s
             .cast_with_options(
-                &DataType::try_struct(fields).unwrap(),
+                &StructFields::try_new(fields).map(DataType::Struct).unwrap(),
                 CastOptions::NonStrict,
             )
             .unwrap();
@@ -793,7 +793,7 @@ mod test {
         let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
         let fields = vec![Field::new(PlSmallStr::from_static("v"), DataType::Int64)];
         let out = s
-            .strict_cast(&DataType::try_struct(fields).unwrap())
+            .strict_cast(&StructFields::try_new(fields).map(DataType::Struct).unwrap())
             .unwrap();
         let v = out.struct_().unwrap().fields_as_series()[0].clone();
         assert_eq!(v.i64().unwrap().to_vec(), [Some(42), Some(17)]);

@@ -2,8 +2,6 @@ mod column_expr;
 mod skip_batches;
 
 use std::borrow::Cow;
-#[cfg(feature = "dtype-struct")]
-use std::sync::Arc;
 
 pub use column_expr::*;
 #[cfg(feature = "is_in")]
@@ -28,7 +26,7 @@ pub fn null_count_dtype(dtype: &DataType) -> DataType {
     match dtype {
         #[cfg(feature = "dtype-struct")]
         DataType::Struct(fields) => {
-            DataType::Struct(Arc::new(fields.map_values(|f| null_count_dtype(f.dtype()))))
+            DataType::Struct(fields.map_values(|f| null_count_dtype(f.dtype())).into())
         },
         _ => IDX_DTYPE,
     }

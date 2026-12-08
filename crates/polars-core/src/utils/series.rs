@@ -82,12 +82,14 @@ pub fn match_struct_fields(input_dtype: &DataType, output_dtype: &DataType) -> D
             if !l_fields.iter_names().all(|l| r_fields.contains(l)) {
                 return input_dtype.clone();
             }
-            D::Struct(Arc::new(r_fields.map_values(
-                |r| match l_fields.get(r.name()) {
-                    Some(l) => match_struct_fields(l, r.dtype()),
-                    None => r.dtype().clone(),
-                },
-            )))
+            D::Struct(
+                r_fields
+                    .map_values(|r| match l_fields.get(r.name()) {
+                        Some(l) => match_struct_fields(l, r.dtype()),
+                        None => r.dtype().clone(),
+                    })
+                    .into(),
+            )
         },
         (D::List(l), D::List(r)) => D::List(Box::new(match_struct_fields(l, r))),
         #[cfg(feature = "dtype-array")]

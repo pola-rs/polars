@@ -46,7 +46,7 @@ fn to_aexpr_impl_materialized_lit(
 }
 
 pub struct ExprToIRContext<'a> {
-    pub(super) with_fields: Option<Schema>,
+    pub(super) with_fields: Option<StructFields>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
 
@@ -78,8 +78,7 @@ impl<'a> ExprToIRContext<'a> {
                 let DataType::Struct(fields) = &dtype else {
                     unreachable!()
                 };
-                let struct_schema = fields.as_ref().clone();
-                Some(struct_schema)
+                Some(fields.clone())
             },
             _ => None,
         };
@@ -570,7 +569,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 polars_bail!(op = variant.to_name(), expr_dtype);
             };
 
-            let struct_schema = fields.as_ref().clone();
+            let struct_fields = fields.clone();
             let mut eval_schema = ctx.schema.clone();
             eval_schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
 
@@ -579,7 +578,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let mut field_names = PlIndexSet::new();
             for e in evaluation {
                 let mut eval_ctx = ExprToIRContext {
-                    with_fields: Some(struct_schema.clone()),
+                    with_fields: Some(struct_fields.clone()),
                     arena: ctx.arena,
                     schema: &eval_schema,
                     allow_unknown: ctx.allow_unknown,

@@ -15,11 +15,6 @@ pub trait SchemaExt {
     where
         Self: Sized;
 
-    /// A schema of `fields`, which must have unique names.
-    fn try_from_fields(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self>
-    where
-        Self: Sized;
-
     fn get_field(&self, name: &str) -> Option<Field>;
 
     fn try_get_field(&self, name: &str) -> PolarsResult<Field>;
@@ -34,12 +29,6 @@ pub trait SchemaExt {
 }
 
 impl SchemaExt for Schema {
-    fn try_from_fields(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
-        Self::try_from_iter_check_duplicates(fields.into_iter().map(PolarsResult::Ok), |name| {
-            polars_err!(duplicate_field = name)
-        })
-    }
-
     fn from_arrow_schema(value: &ArrowSchema) -> PolarsResult<Self> {
         Self::try_from_iter_check_duplicates(
             value

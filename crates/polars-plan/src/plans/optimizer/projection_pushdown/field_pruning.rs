@@ -1476,11 +1476,11 @@ pub(super) fn pruning_select(
 fn intersect_dtype(a: &DataType, b: &DataType) -> Option<DataType> {
     Some(match (a, b) {
         #[cfg(feature = "dtype-struct")]
-        (DataType::Struct(a_fields), DataType::Struct(b_fields)) => {
-            DataType::Struct(Arc::new(a_fields.filter_map_values(|a| {
-                intersect_dtype(a.dtype(), b_fields.get(a.name())?)
-            })))
-        },
+        (DataType::Struct(a_fields), DataType::Struct(b_fields)) => DataType::Struct(
+            a_fields
+                .filter_map_values(|a| intersect_dtype(a.dtype(), b_fields.get(a.name())?))
+                .into(),
+        ),
         (DataType::List(a), DataType::List(b)) => DataType::List(Box::new(intersect_dtype(a, b)?)),
         #[cfg(feature = "dtype-array")]
         (DataType::Array(a, width), DataType::Array(b, _)) => {

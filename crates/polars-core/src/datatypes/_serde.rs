@@ -207,7 +207,7 @@ impl TryFrom<SerializableDataType> for DataType {
             Null => Self::Null,
             Unknown(kind) => Self::Unknown(kind),
             #[cfg(feature = "dtype-struct")]
-            Struct(flds) => Self::try_struct(flds)?,
+            Struct(flds) => DataType::Struct(StructFields::try_new(flds)?),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => {
                 Self::Map(Box::new((*key).try_into()?), Box::new((*value).try_into()?))

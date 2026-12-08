@@ -5,7 +5,7 @@ use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
     DataType, Field, IDX_DTYPE, InitHashMaps, PlHashSet, PlIndexMap, PlIndexSet,
-    SortMultipleOptions,
+    SortMultipleOptions, StructFields,
 };
 #[cfg(feature = "rolling_window")]
 use polars_core::prelude::{RollingFnParams, RollingOptionsFixedWindow, RollingRankMethod};
@@ -1125,13 +1125,13 @@ fn lower_exprs_with_ctx(
 
                 let output_schema = Schema::from_iter([(
                     value_key.clone(),
-                    DataType::new_struct(vec![
+                    DataType::Struct(StructFields::new(vec![
                         Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
                         Field::new(
                             PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME),
                             value_dtype.clone(),
                         ),
-                    ]),
+                    ])),
                 )]);
                 let node_key = ctx
                     .phys_sm

@@ -138,11 +138,12 @@ impl IRArrayFunction {
                     polars_bail!(InvalidOperation: "expected Array type, got: {dtype}")
                 };
 
-                DataType::try_struct(
+                StructFields::try_new(
                     fields
                         .iter()
                         .map(|name| Field::new(name.clone(), inner.as_ref().clone())),
                 )
+                .map(DataType::Struct)
             }),
         }
     }

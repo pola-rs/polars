@@ -332,14 +332,16 @@ impl AExpr {
                         for field in &eval_fields {
                             fields_map.insert(field.name(), field.dtype());
                         }
-                        DataType::new_struct(
+                        DataType::Struct(StructFields::new(
                             fields_map
                                 .iter()
                                 .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone())),
-                        )
+                        ))
                     },
                     // Drop the fields of the input Struct that are not selected.
-                    StructEvalVariant::Select => DataType::try_struct(eval_fields)?,
+                    StructEvalVariant::Select => {
+                        DataType::Struct(StructFields::try_new(eval_fields)?)
+                    },
                 };
 
                 let mut out = struct_field.clone();
@@ -564,7 +566,7 @@ pub(crate) fn get_struct_numeric_dtype(
             };
             Ok(dtype)
         })
-        .map(|fields| DataType::Struct(Arc::new(fields)))
+        .map(|fields| DataType::Struct(fields.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,7 +911,7 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 let field = Field::new(name, get_truediv_dtype(left, right)?);
                 fields.push(field);
             }
-            DataType::new_struct(fields)
+            DataType::Struct(StructFields::new(fields))
         },
         #[cfg(feature = "dtype-struct")]
         (Struct(fields), numeric) | (numeric, Struct(fields)) if numeric.is_primitive_numeric() => {

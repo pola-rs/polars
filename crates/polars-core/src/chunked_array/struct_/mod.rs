@@ -87,7 +87,9 @@ impl StructChunked {
         length: usize,
         fields: I,
     ) -> PolarsResult<Self> {
-        let dtype = DataType::try_struct(fields.clone().map(|s| s.field().into_owned()))?;
+        let dtype = DataType::Struct(StructFields::try_new(
+            fields.clone().map(|s| s.field().into_owned()),
+        )?);
 
         let mut needs_to_broadcast = false;
         for s in fields.clone() {
@@ -199,7 +201,7 @@ impl StructChunked {
         Ok(out)
     }
 
-    pub fn struct_fields(&self) -> &SchemaRef {
+    pub fn struct_fields(&self) -> &StructFields {
         let DataType::Struct(fields) = self.dtype() else {
             unreachable!()
         };

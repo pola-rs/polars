@@ -657,8 +657,7 @@ fn expand_expression_rec_inner(
                             let DataType::Struct(fields) = dtype else {
                                 polars_bail!(op = "struct.field", &dtype);
                             };
-                            let schema = Arc::unwrap_or_clone(fields);
-                            let fields = selector.into_columns(&schema, &Default::default())?;
+                            let fields = selector.into_columns(&fields, &Default::default())?;
                             out.extend(
                                 fields
                                     .into_iter()

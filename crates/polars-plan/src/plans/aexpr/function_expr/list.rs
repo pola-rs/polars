@@ -150,11 +150,12 @@ impl IRListFunction {
                 };
                 let inner_dtype = inner_dtype.as_ref();
 
-                DataType::try_struct(
+                StructFields::try_new(
                     names
                         .iter()
                         .map(|x| Field::new(x.clone(), inner_dtype.clone())),
                 )
+                .map(DataType::Struct)
             }),
             #[cfg(feature = "dtype-map")]
             ToMap => mapper.try_map_dtype(|dtype| {

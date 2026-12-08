@@ -8,13 +8,11 @@ use polars_utils::pl_str::PlSmallStr;
 use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
-use crate::datatypes::{PolarsObjectSafe, pf16};
+use crate::datatypes::{PolarsObjectSafe, StructFields, pf16};
 use crate::prelude::{
     AnyValue, ArrowDataType, ArrowField, DataType, Field, OwnedObject, PolarsObject, StructArray,
     TimeUnit,
 };
-#[cfg(feature = "dtype-struct")]
-use crate::schema::{Schema, SchemaRef};
 use crate::series::Series;
 
 // DataType Strategies
@@ -277,7 +275,7 @@ fn dtype_struct_strategy(
             .map(|(i, datatype)| Field::new(format!("field{i}").into(), datatype))
             .collect();
 
-        DataType::Struct(SchemaRef::new(Schema::from_iter(fields)))
+        DataType::Struct(StructFields::new(fields))
     })
 }
 
@@ -696,8 +694,8 @@ fn av_struct_strategy(
 
             let struct_array = StructArray::new_empty(ArrowDataType::Struct(arrow_fields));
             let leaked_struct: &'static StructArray = Box::leak(Box::new(struct_array));
-            let fields = SchemaRef::new(Schema::from_iter(fields));
-            let leaked_fields: &'static SchemaRef = Box::leak(Box::new(fields));
+            let fields = StructFields::new(fields);
+            let leaked_fields: &'static StructFields = Box::leak(Box::new(fields));
 
             AnyValue::Struct(0, leaked_struct, leaked_fields)
         })
@@ -716,7 +714,7 @@ fn av_struct_owned_strategy(
                 .enumerate()
                 .map(|(i, value)| Field::new(format!("field{i}").into(), value.dtype()))
                 .collect();
-            let fields = SchemaRef::new(Schema::from_iter(fields));
+            let fields = StructFields::new(fields);
 
             AnyValue::StructOwned(Box::new((field_values, fields)))
         })

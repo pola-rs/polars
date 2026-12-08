@@ -199,7 +199,7 @@ fn into_datatype_impl(
             )
         }),
         D::StructWithFields(field_exprs) => feature_gated!("dtype-struct", {
-            use polars_core::prelude::Field;
+            use polars_core::prelude::{Field, StructFields};
             let fields = field_exprs
                 .into_iter()
                 .map(|(name, dt_expr)| {
@@ -209,7 +209,7 @@ fn into_datatype_impl(
                     ))
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
-            DataType::try_struct(fields)?
+            DataType::Struct(StructFields::try_new(fields)?)
         }),
     };
 

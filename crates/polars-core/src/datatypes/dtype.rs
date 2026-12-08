@@ -136,7 +136,7 @@ pub enum DataType {
     #[cfg(feature = "dtype-categorical")]
     Enum(Arc<FrozenCategories>, Arc<CategoricalMapping>),
     #[cfg(feature = "dtype-struct")]
-    Struct(SchemaRef),
+    Struct(StructFields),
     /// A map from keys to values, keys are unique and non-null.
     #[cfg(feature = "dtype-map")]
     Map(Box<DataType>, Box<DataType>),
@@ -223,8 +223,7 @@ impl DataType {
                 matches!(other, Map(key_r, value_r) if key_l == key_r && value_l == value_r)
             },
             #[cfg(feature = "dtype-struct")]
-            Struct(fields_l) => matches!(other, Struct(fields_r) if
-                Arc::ptr_eq(fields_l, fields_r) || fields_l == fields_r),
+            Struct(fields_l) => matches!(other, Struct(fields_r) if fields_l == fields_r),
             #[cfg(feature = "dtype-categorical")]
             Categorical(cats_l, _) => {
                 matches!(other, Categorical(cats_r, _) if Arc::ptr_eq(cats_l, cats_r))
@@ -325,7 +324,7 @@ impl DataType {
                 DataType::Duration(TimeUnit::Nanoseconds),
             ),
         ];
-        DataType::new_struct(fields)
+        DataType::Struct(StructFields::new(fields))
     }
 
     /// Check if the whole dtype is known.
@@ -367,7 +366,7 @@ impl DataType {
             )),
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(mut fields) => {
-                for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                for dtype in fields.make_mut().iter_values_mut() {
                     *dtype = std::mem::replace(dtype, DataType::Null)
                         .materialize_unknown(allow_unknown)?;
                 }
@@ -477,7 +476,7 @@ impl DataType {
             Array(inner, size) => Array(Box::new(inner.map_leaves(f)), size),
             #[cfg(feature = "dtype-struct")]
             Struct(mut fields) => {
-                for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                for dtype in fields.make_mut().iter_values_mut() {
                     *dtype = std::mem::replace(dtype, Null).map_leaves(f);
                 }
                 Struct(fields)
@@ -593,7 +592,7 @@ impl DataType {
             Array(dt, width) => Array(Box::new(dt.to_physical()), *width),
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => Struct(Arc::new(fields.map_values(|f| f.dtype().to_physical()))),
+            Struct(fields) => Struct(fields.map_values(|f| f.dtype().to_physical()).into()),
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
             #[cfg(feature = "dtype-extension")]
@@ -725,18 +724,6 @@ impl DataType {
             DataType::Extension(_, storage) => storage.is_nested(),
             _ => false,
         }
-    }
-
-    /// A struct dtype with the given fields, which must have unique names.
-    #[cfg(feature = "dtype-struct")]
-    pub fn try_struct(fields: impl IntoIterator<Item = Field>) -> PolarsResult<DataType> {
-        Ok(DataType::Struct(Arc::new(Schema::try_from_fields(fields)?)))
-    }
-
-    /// A struct dtype with the given fields, panicking on a repeated name (see [`Self::try_struct`]).
-    #[cfg(feature = "dtype-struct")]
-    pub fn new_struct(fields: impl IntoIterator<Item = Field>) -> DataType {
-        DataType::Struct(Arc::new(Schema::from_iter(fields)))
     }
 
     /// Check if this [`DataType`] is a struct
@@ -891,7 +878,7 @@ impl DataType {
             (Array(inner, _), Array(other_inner, _)) => inner.merge_time_units(other_inner, pick),
             #[cfg(feature = "dtype-struct")]
             (Struct(fields), Struct(other_fields)) => {
-                for (name, dtype) in Arc::make_mut(fields).iter_mut() {
+                for (name, dtype) in fields.make_mut().iter_mut() {
                     if !dtype.contains_time_units() {
                         continue;
                     }
@@ -1138,10 +1125,10 @@ impl DataType {
     /// The canonical struct dtype of a `Map` entry.
     #[cfg(feature = "dtype-map")]
     fn map_entries(key: DataType, value: DataType) -> DataType {
-        DataType::new_struct([
+        DataType::Struct(StructFields::new([
             Field::new(MAP_KEY_NAME, key),
             Field::new(MAP_VALUE_NAME, value),
-        ])
+        ]))
     }
 
     /// The `Struct {key, value}` entries dtype of this `Map`. Returns `None` for any
@@ -1834,7 +1821,7 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
                 let merged = merge_dtypes(l.dtype(), r.dtype())?;
                 Ok(Field::new(l.name().clone(), merged))
             }).collect::<PolarsResult<Vec<_>>>()?;
-            DataType::try_struct(fields)?
+            DataType::Struct(StructFields::try_new(fields)?)
         },
         #[cfg(feature = "dtype-map")]
         (Map(key_l, value_l), Map(key_r, value_r)) => {
@@ -2009,7 +1996,7 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(_) => match dtype {
                 Cow::Owned(DataType::Struct(mut fields)) => {
-                    for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                    for dtype in fields.make_mut().iter_values_mut() {
                         self.visit_ref_mut(dtype)?;
                     }
 
@@ -2031,8 +2018,7 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
                         None => dtype,
                         Some((i, first)) => {
                             let mut new_fields = fields.clone();
-                            let mut dtypes =
-                                Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
+                            let mut dtypes = new_fields.make_mut().iter_values_mut().skip(i);
                             *dtypes.next().unwrap() = first;
 
                             for (new_dtype, f) in dtypes.zip(fields.iter_field_refs().skip(i + 1)) {

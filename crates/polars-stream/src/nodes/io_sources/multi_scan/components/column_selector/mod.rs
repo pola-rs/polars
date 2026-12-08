@@ -142,7 +142,7 @@ impl ColumnSelector {
 #[cfg(test)]
 mod tests {
     use polars_core::chunked_array::cast::CastOptions;
-    use polars_core::datatypes::{AnyValue, DataType, Field};
+    use polars_core::datatypes::{AnyValue, DataType, Field, StructFields};
 
     use super::*;
 
@@ -177,7 +177,7 @@ mod tests {
     }
 
     fn struct_dtype() -> DataType {
-        DataType::new_struct([Field::new("y".into(), DataType::Int64)])
+        DataType::Struct(StructFields::new([Field::new("y".into(), DataType::Int64)]))
     }
 
     #[test]

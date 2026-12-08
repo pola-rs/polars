@@ -47,7 +47,7 @@ impl DataType {
             D::Array(inner, _) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-struct")]
             D::Struct(fields) => {
-                D::Struct(Arc::new(fields.map_values(|f| f.dtype.json_decode_dtype())))
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
             },
             #[cfg(feature = "dtype-extension")]
             D::Extension(_, storage) => storage.json_decode_dtype(),

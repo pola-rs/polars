@@ -1858,7 +1858,7 @@ fn in_utc(dtype: &DataType) -> DataType {
         DataType::Array(inner, width) => DataType::Array(Box::new(in_utc(inner)), *width),
         DataType::Map(key, value) => DataType::Map(Box::new(in_utc(key)), Box::new(in_utc(value))),
         DataType::Struct(fields) => {
-            DataType::Struct(Arc::new(fields.map_values(|f| in_utc(f.dtype()))))
+            DataType::Struct(fields.map_values(|f| in_utc(f.dtype())).into())
         },
         dt => dt.clone(),
     }
@@ -3334,15 +3334,13 @@ fn fill_bigquery_unknown(dtype: &mut DataType, sampled: Option<&DataType>) -> Op
                 _ => PlHashMap::new(),
             };
             let mut observed = PlHashMap::new();
-            for (name, dtype) in Arc::make_mut(fields).iter_mut() {
+            for (name, dtype) in fields.make_mut().iter_mut() {
                 if let Some(o) = fill_bigquery_unknown(dtype, sampled.get(name).copied()) {
                     observed.insert(name.clone(), o);
                 }
             }
             (!observed.is_empty()).then(|| {
-                DataType::Struct(Arc::new(
-                    fields.filter_map_values(|f| observed.remove(f.name)),
-                ))
+                DataType::Struct(fields.filter_map_values(|f| observed.remove(f.name)).into())
             })
         },
         _ => None,

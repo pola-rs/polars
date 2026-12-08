@@ -826,7 +826,10 @@ unsafe fn to_physical_and_dtype(
                     }
                 }
 
-                Ok((out_arrays, DataType::try_struct(pl_fields.unwrap())?))
+                Ok((
+                    out_arrays,
+                    DataType::Struct(StructFields::try_new(pl_fields.unwrap())?),
+                ))
             })
         },
         // Use Series architecture to convert nested logical types to physical.

@@ -662,7 +662,9 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyDataType {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                DataType::try_struct(fields).map_err(PyPolarsErr::from)?
+                StructFields::try_new(fields)
+                    .map(DataType::Struct)
+                    .map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]

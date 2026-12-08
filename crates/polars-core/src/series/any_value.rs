@@ -263,7 +263,7 @@ impl Series {
                 .into_series()
                 .cast(&DataType::Array(inner.clone(), *size))?,
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => any_values_to_struct(values, Some(fields.as_ref()), mode)?,
+            DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
@@ -1144,7 +1144,7 @@ fn any_values_to_struct(
         _ => false,
     };
     if strict && let Some(av) = values.iter().find(|av| !av.is_null() && !is_valid(av)) {
-        let dtype = DataType::Struct(Arc::new(fields.into_owned()));
+        let dtype = DataType::Struct(fields.into_owned().into());
         return Err(invalid_value_error(&dtype, av));
     }
 

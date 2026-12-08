@@ -412,7 +412,7 @@ pub fn row_encoding_decode(
         StructChunked::from_chunks_and_dtype(
             rows.name().clone(),
             chunks,
-            DataType::try_struct(fields.iter().cloned())?,
+            DataType::Struct(StructFields::try_new(fields.iter().cloned())?),
         )
     })
 }

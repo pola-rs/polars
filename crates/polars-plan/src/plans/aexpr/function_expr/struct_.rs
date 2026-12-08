@@ -45,7 +45,7 @@ impl IRStructFunction {
                         .zip(names.as_ref())
                         .map(|(fld, name)| Field::new(name.clone(), fld.dtype().clone()))
                         .collect::<Vec<_>>();
-                    Ok(DataType::try_struct(fields)?)
+                    Ok(DataType::Struct(StructFields::try_new(fields)?))
                 },
                 _ => polars_bail!(op = "rename_fields", got = dt, expected = "Struct"),
             }),
@@ -59,9 +59,9 @@ impl IRStructFunction {
                         }
                     }
                     let names_set = PlIndexSet::from_iter(names.iter());
-                    Ok(DataType::Struct(Arc::new(fields.filter_map_values(|fld| {
+                    Ok(DataType::Struct(fields.filter_map_values(|fld| {
                         (!names_set.contains(fld.name())).then(|| fld.dtype().clone())
-                    }))))
+                    }).into()))
                 },
                 _ => polars_bail!(op = "struct.drop", got = dt, expected = "Struct"),
             }),
@@ -74,7 +74,7 @@ impl IRStructFunction {
                             Field::new(format_pl_smallstr!("{prefix}{name}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::try_struct(fields)?)
+                    Ok(DataType::Struct(StructFields::try_new(fields)?))
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),
@@ -87,7 +87,7 @@ impl IRStructFunction {
                             Field::new(format_pl_smallstr!("{name}{suffix}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::try_struct(fields)?)
+                    Ok(DataType::Struct(StructFields::try_new(fields)?))
                 },
                 _ => polars_bail!(op = "suffix_fields", got = dt, expected = "Struct"),
             }),
@@ -103,7 +103,7 @@ impl IRStructFunction {
                             Ok(Field::new(new_name, fld.dtype().clone()))
                         })
                         .collect::<PolarsResult<Vec<_>>>()?;
-                    Ok(DataType::try_struct(fields)?)
+                    Ok(DataType::Struct(StructFields::try_new(fields)?))
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),
