@@ -536,7 +536,7 @@ def test_cast_decimal_to_decimal_high_precision() -> None:
     assert result.to_list() == values
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 1e9, -1e9])
 def test_invalid_cast_float_to_decimal(value: float) -> None:
     s = pl.Series([value], dtype=pl.Float64)
     with pytest.raises(
