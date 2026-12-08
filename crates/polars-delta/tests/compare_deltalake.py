@@ -4,7 +4,6 @@ python compare_deltalake.py <dump dir>
 """
 
 import sys
-from urllib.parse import unquote, urlparse
 from pathlib import Path
 
 import pyarrow as pa
@@ -38,8 +37,11 @@ for arrow_file in sorted(dump.glob("*.arrow")):
         "deltalake",
         uris[-1].rsplit("/", 3)[-3:],
     )
+
     # Align rows by file name (the last path segment, unique).
-    key = lambda p: p.rsplit("/", 1)[-1]
+    def key(p):
+        return p.rsplit("/", 1)[-1]
+
     theirs = {key(p): i for i, p in enumerate(actions["path"].to_pylist())}
     diffs = 0
 
