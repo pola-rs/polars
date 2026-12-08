@@ -1931,6 +1931,48 @@ def test_pyarrow_dataset_dictionary_column_pushed_down(
     assert result.sort("v")["v"].to_list() == [1, 3]
 
 
+def test_pyarrow_dataset_temporal_literals_beyond_python_range() -> None:
+    # Python datetimes only have years 1 to 9999, and microsecond precision.
+    from polars._utils.convert import to_py_date, to_py_datetime
+
+    big = 2**63 - 1
+    table = pa.table(
+        {
+            "us": pa.array([big, -big, 0, None], pa.timestamp("us", "UTC")),
+            "ms": pa.array([big, -big, 0, None], pa.timestamp("ms")),
+            "d": pa.array([2**31 - 1, -(2**31) + 1, 0, None], pa.date32()),
+        }
+    )
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    us_dtype = pl.Datetime("us", "UTC")
+    predicates = [
+        pl.col("us") == pl.lit(big).cast(us_dtype),
+        pl.col("us") <= pl.lit(-big).cast(us_dtype),
+        pl.col("us").is_in(pl.Series([big, -big]).cast(us_dtype).implode()),
+        pl.col("ms") == pl.lit(big).cast(pl.Datetime("ms")),
+        pl.col("ms").is_between(
+            pl.lit(-big).cast(pl.Datetime("ms")), pl.lit(0).cast(pl.Datetime("ms"))
+        ),
+        pl.col("d") == pl.lit(2**31 - 1).cast(pl.Date),
+        pl.col("d").is_in(pl.Series([2**31 - 1, 0]).cast(pl.Date).implode()),
+    ]
+    namespace = {"pa": pa, "to_py_date": to_py_date, "to_py_datetime": to_py_datetime}
+    for predicate in predicates:
+        expected = df.filter(predicate)
+        assert expected.height >= 1
+        assert_frame_equal(scan.filter(predicate).collect(), expected)
+        string = predicate._pyexpr.to_pyarrow_predicate(
+            df.schema, list_limit=None, iceberg=False
+        )
+        assert string is not None
+        result = pl.from_arrow(
+            ds.dataset(table).to_table(filter=eval(string, namespace))
+        )
+        assert_frame_equal(result, expected)  # type: ignore[arg-type]
+
+
 def test_pyarrow_dataset_float_greater_than_keeps_nan_rows() -> None:
     # NaN is greater than any number in Polars, but not for Arrow's `>` and `>=`.
     df = pl.DataFrame({"f": [1.0, float("nan"), None, 0.0]})

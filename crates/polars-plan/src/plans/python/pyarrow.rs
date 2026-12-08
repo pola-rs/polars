@@ -79,7 +79,8 @@ pub(crate) fn needle_isin_haystack(
     Some(IsInHaystack::Series(haystack_series))
 }
 
-/// A nanosecond timestamp as a typed scalar: `to_py_datetime` has microsecond precision.
+/// A timestamp as a typed scalar: a Python datetime has microsecond precision and years 1 to
+/// 9999 only, which `to_py_datetime` raises for.
 #[cfg(feature = "dtype-datetime")]
 fn to_pa_timestamp(v: i64, tu: &TimeUnit, tz: Option<&TimeZone>) -> String {
     match tz {
@@ -147,10 +148,10 @@ fn struct_field_path(node: Node, expr_arena: &Arena<AExpr>) -> Option<Vec<PlSmal
 ///
 /// Returns `None` for values we cannot faithfully (or safely) write out as
 /// source text.
-fn series_to_pyarrow_list(s: &Series, exact_ns: bool) -> Option<String> {
+fn series_to_pyarrow_list(s: &Series, exact: bool) -> Option<String> {
     // The nanoseconds of a timestamp are kept by an array of the type.
     #[cfg(feature = "dtype-datetime")]
-    if exact_ns && let DataType::Datetime(TimeUnit::Nanoseconds, tz) = s.dtype() {
+    if exact && let DataType::Datetime(unit, tz) = s.dtype() {
         let values = s
             .datetime()
             .ok()?
@@ -160,10 +161,22 @@ fn series_to_pyarrow_list(s: &Series, exact_ns: bool) -> Option<String> {
             .collect::<Vec<_>>()
             .join(",");
         let tz = tz.as_ref().map_or(String::new(), |tz| format!(", '{tz}'"));
-        return Some(format!("pa.array([{values}], pa.timestamp('ns'{tz}))"));
+        let unit = unit.to_ascii();
+        return Some(format!("pa.array([{values}], pa.timestamp('{unit}'{tz}))"));
     }
-    #[cfg(not(feature = "dtype-datetime"))]
-    let _ = exact_ns;
+    #[cfg(feature = "dtype-date")]
+    if exact && matches!(s.dtype(), DataType::Date) {
+        let values = s
+            .date()
+            .ok()?
+            .physical()
+            .iter()
+            .map(|v| v.map_or_else(|| "None".to_string(), |v| v.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Some(format!("pa.array([{values}], pa.date32())"));
+    }
+    let _ = exact;
     let mut list_repr = String::with_capacity(s.len() * 5);
     list_repr.push('[');
     for av in s.iter() {
@@ -421,15 +434,19 @@ fn to_pa(
                     }
                 },
                 #[cfg(feature = "dtype-date")]
-                AnyValue::Date(v) => Some(format!("to_py_date({v})")),
+                AnyValue::Date(v) => Some(if matches!(dialect, Dialect::PyArrow { .. }) {
+                    format!("pa.scalar({v}, pa.date32())")
+                } else {
+                    format!("to_py_date({v})")
+                }),
                 #[cfg(feature = "dtype-datetime")]
-                AnyValue::Datetime(v, tu, tz) => Some(
-                    if tu == TimeUnit::Nanoseconds && matches!(dialect, Dialect::PyArrow { .. }) {
+                AnyValue::Datetime(v, tu, tz) => {
+                    Some(if matches!(dialect, Dialect::PyArrow { .. }) {
                         to_pa_timestamp(v, &tu, tz)
                     } else {
                         to_py_datetime(v, &tu, tz)
-                    },
-                ),
+                    })
+                },
                 AnyValue::Binary(_) | AnyValue::List(_) => None,
                 #[cfg(feature = "dtype-array")]
                 AnyValue::Array(_, _) => None,
@@ -1053,7 +1070,8 @@ struct Lit {
 ///   PyArrow also has `starts_with` of a `String` operand and a literal.
 /// * Integer literals beside a `UInt64` operand must be non-negative, and are written as
 ///   `UInt64` scalars (an `is_in` list holds values up to `i64::MAX`). The string form writes
-///   nanosecond timestamps as typed scalars, as it has no Python datetime for them.
+///   timestamps and dates as typed scalars and arrays, as Python datetimes have a smaller
+///   range and precision.
 /// * Float tests (`==`, `<`, `<=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
 ///   only if `and_or_only`, against finite literals; `is_in` lists without NaN. Not `>` and
 ///   `>=` (NaN is greater than all in Polars, false in Arrow) or `!=`.
