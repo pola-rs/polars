@@ -1185,6 +1185,10 @@ fn to_graph_rec<'a>(
                                             ctx.expr_arena,
                                             &pyarrow_compute,
                                             output_schema.as_ref(),
+                                            &[],
+                                            &[],
+                                            // An external reader of unknown conversion rules: the cautious rules.
+                                            true,
                                         )?,
                                     )?;
                                 }
