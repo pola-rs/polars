@@ -36,6 +36,10 @@ pytestmark = pytest.mark.skipif(
     not hasattr(plr, "_delta_plugin_plan"), reason="no plugin support in this build"
 )
 HAS_PLUGIN = importlib.util.find_spec("polars_delta") is not None
+# On Windows the native route leaves local paths to deltalake (`_native_eligible`).
+NATIVE_LOCAL = pytest.mark.skipif(
+    sys.platform == "win32", reason="the native route does not take local paths here"
+)
 
 
 def _dataset(path: str | Path, **kwargs: Any) -> DeltaDataset:
@@ -91,6 +95,7 @@ def table(tmp_path: Path) -> Path:
     return path
 
 
+@NATIVE_LOCAL
 @pytest.mark.parametrize(
     ("kwargs", "native"),
     [
@@ -131,6 +136,7 @@ def test_routing_supplied_table_and_env(
     assert pl.scan_delta(table).collect().height == 4
 
 
+@NATIVE_LOCAL
 def test_fallback_after_native_schema_opens_the_resolved_version(
     table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -157,6 +163,7 @@ def test_fallback_after_native_schema_opens_the_resolved_version(
     assert lf.collect().height == 3
 
 
+@NATIVE_LOCAL
 def test_strict_planner_does_not_fall_back(
     table: Path,
     fake_plugin: list[dict[str, Any]],
@@ -170,6 +177,7 @@ def test_strict_planner_does_not_fall_back(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_unpickling_a_dataset_without_native_state(table: Path) -> None:
     import pickle
 
@@ -371,6 +379,7 @@ def _inputs(path: Path) -> tuple[_DeltaScanInput, _DeltaScanInput]:
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_harness_file_tables_equal(
     harness_table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -405,6 +414,7 @@ def test_harness_file_tables_equal(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_harness_query_results_equal(
     harness_table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -432,6 +442,7 @@ def test_harness_query_results_equal(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_harness_deletion_vector_without_num_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,6 +466,7 @@ def test_harness_deletion_vector_without_num_records(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_type_allowlist_leaves_other_types_to_deltalake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -490,6 +502,7 @@ def _collect_by_route(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_table_root_with_a_space_next_to_its_percent_spelling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -509,14 +522,14 @@ def test_table_root_with_a_space_next_to_its_percent_spelling(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
-@pytest.mark.skipif(sys.platform == "win32", reason="uses posix paths")
+@NATIVE_LOCAL
 @pytest.mark.parametrize(
     ("name", "reads"),
     [
         # Main reads the table but does not apply its deletion vector: left to it.
         ("has#hash", True),
         ("has%percent", True),
-        # Main cannot open these (it decodes the root's escapes, or splits at the backslash).
+        # Main cannot open these: it decodes the root's escapes, or splits at the `\`.
         ("has%20escape", False),
         ("has%23escape", False),
         ("has%41escape", False),
@@ -550,6 +563,7 @@ def test_deletion_vectors_under_a_root_main_cannot_use(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_local_add_path_with_a_percent_is_main_s_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -575,6 +589,7 @@ def test_local_add_path_with_a_percent_is_main_s_file(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_relative_table_path_is_resolved_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -595,6 +610,7 @@ def test_relative_table_path_is_resolved_once(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_credential_provider_is_asked_once(
     table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
