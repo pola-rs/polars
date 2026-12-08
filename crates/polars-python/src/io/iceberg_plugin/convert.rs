@@ -264,9 +264,8 @@ pub(crate) fn position_deletes(
     let Some(deletes_col) = files.column("deletes") else {
         return Ok(out);
     };
-    // `iceberg.v2`: a delete row's `file_path` and a vector's referenced data file are matched
-    // to the data file's path as written (rule 12). `iceberg.v1` sends no `position_shared` file
-    // and no data file path for a vector.
+    // `iceberg.v2` matches deletes to the data file's path as written (rule 12). `iceberg.v1`
+    // sends no `position_shared` file and no vector data file path.
     let data_file_paths = if v2 {
         Some(files.required("path")?.str()?.clone())
     } else {

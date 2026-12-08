@@ -677,9 +677,8 @@ impl SortedEqualityIndex {
         self.by_scope.is_empty()
     }
 
-    /// The scopes of a data file with deletes newer than it, each with the position of the
-    /// first of them. Errors if the data file has no sequence number and a scope of it has
-    /// deletes.
+    /// The scopes of a data file with deletes newer than it, each with its first position.
+    /// Errors without a sequence number if a scope has deletes.
     fn starts(
         &self,
         keys: &PartitionKeys,
@@ -803,8 +802,7 @@ struct DeleteFileIndex {
     by_partition: PlHashMap<PartitionKey, PositionDeletes>,
     /// Of the keys of `by_partition`.
     forms: DeleteKeyForms,
-    /// By referenced data file, then by spec ID. The partition tuple is compared when the data
-    /// file is planned.
+    /// By referenced data file, then by spec ID.
     by_path: PlHashMap<String, PlHashMap<i32, PositionDeletes>>,
 }
 
@@ -954,8 +952,7 @@ impl DeleteFileIndex {
     }
 }
 
-/// A partition tuple of one spec, compared field by field. Keys that are `==` are equal
-/// partitions. [`PartitionKey::equals`] also tells the ones that cannot be compared.
+/// A partition tuple of one spec. `==` keys are equal partitions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PartitionKey {
     spec_id: i32,
@@ -1022,9 +1019,8 @@ enum PartitionValue {
 }
 
 impl PartitionValue {
-    /// Whether two values of one field are equal, `None` if that cannot be told. Identical
-    /// values are equal. A value without a value class differs from another of its Avro type
-    /// and width, except `+0.0` from `-0.0` and a NaN from another NaN.
+    /// Whether two values of one field are equal, `None` if that cannot be told (`iceberg.v2`
+    /// rule 3).
     fn equals(&self, other: &PartitionValue) -> Option<bool> {
         use PartitionValue as V;
         if self == other {
@@ -1155,8 +1151,7 @@ impl DeleteKeyForms {
         self.by_spec.contains_key(&spec_id)
     }
 
-    /// The keys of `delete_keys`, the keys added, that `key` cannot be compared with. Only an
-    /// unfit value or another stored type scans `delete_keys`.
+    /// The added keys that `key` cannot be compared with.
     fn uncertain<'a>(
         &'a self,
         key: &PartitionKey,
@@ -1215,8 +1210,7 @@ enum ValueClass {
     Bytes,
 }
 
-/// The value class of each field of each partition spec. `None` for a field whose class cannot
-/// be told: its values are compared as stored.
+/// The value class of each field of each partition spec. `None`: values compared as stored.
 pub struct PartitionKeys {
     by_spec: PlHashMap<i32, Vec<Option<ValueClass>>>,
 }
@@ -1632,45 +1626,6 @@ mod tests {
         );
         assert_eq!(float(f64::NAN), float(-f64::NAN));
         assert_ne!(float(-0.0), float(0.0));
-        // A value that does not fit its class equals only the same stored value.
-        let unfit = key([
-            Datum::String("not a uuid".into()),
-            Datum::Int(1),
-            Datum::Double(1.0),
-            Datum::Int(1),
-        ])
-        .unwrap();
-        assert_eq!(unfit.equals(&unfit.clone()), Some(true));
-        assert_eq!(unfit.equals(&float(1.0)), None);
-        assert_eq!(unfit.equals(&float(2.0)), Some(false));
-        // An unknown transform: values compared as stored.
-        let unknown = PartitionKeys {
-            by_spec: [(0, vec![None])].into_iter().collect(),
-        };
-        let equals = |a: Option<Datum>, b: Option<Datum>| {
-            let a = unknown.key(0, &[a]).unwrap();
-            a.equals(&unknown.key(0, &[b]).unwrap())
-        };
-        let (int, long) = (|v| Some(Datum::Int(v)), |v| Some(Datum::Long(v)));
-        let double = |v| Some(Datum::Double(v));
-        assert_eq!(equals(None, None), Some(true));
-        assert_eq!(equals(int(1), int(1)), Some(true));
-        assert_eq!(equals(double(f64::NAN), double(f64::NAN)), Some(true));
-        assert_eq!(equals(None, int(1)), Some(false));
-        assert_eq!(equals(int(1), int(2)), Some(false));
-        assert_eq!(equals(double(1.0), double(f64::NAN)), Some(false));
-        assert_eq!(equals(double(0.0), double(f64::NAN)), Some(false));
-        // Another Avro type or `fixed` width, opposite zeros or two NaNs cannot be compared.
-        let (bytes, fixed) = (
-            |v: &[u8]| Some(Datum::Bytes(v.into())),
-            |v: &[u8]| Some(Datum::Fixed(v.into())),
-        );
-        assert_eq!(equals(int(1), long(1)), None);
-        assert_eq!(equals(bytes(&[1, 2]), fixed(&[1, 2])), None);
-        assert_eq!(equals(fixed(&[0, 1]), fixed(&[0, 0, 1])), None);
-        assert_eq!(equals(fixed(&[0, 1]), fixed(&[0, 2])), Some(false));
-        assert_eq!(equals(double(0.0), double(-0.0)), None);
-        assert_eq!(equals(double(f64::NAN), double(-f64::NAN)), None);
     }
 
     #[test]

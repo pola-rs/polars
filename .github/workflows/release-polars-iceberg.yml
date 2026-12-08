@@ -209,8 +209,7 @@ jobs:
           name: wheel-polars-iceberg-${{ matrix.job_config }}
           path: dist/*.whl
 
-  # The linux-x64 wheel with released Polars versions, by the smoke test of this workflow's
-  # revision.
+  # Smoke test of the linux-x64 wheel with released Polars versions.
   test-released-polars:
     needs: [build-wheels]
     uses: ./.github/workflows/test-polars-iceberg.yml

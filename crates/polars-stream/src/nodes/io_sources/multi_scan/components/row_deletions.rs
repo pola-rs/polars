@@ -890,9 +890,8 @@ fn nth_set_bit_extend(mask: &Bitmap, n: usize) -> usize {
     }
 }
 
-/// `file://C:/x` → `file:///C:/x`: the referenced data file of a deletion vector as the scan opens
-/// data file paths, for a scan without the data files' manifest paths. Only a drive letter
-/// followed by `/` or `\` is rewritten, `file://h:8020/x` is kept.
+/// A referenced data file as the scan opens it, for scans without manifest paths:
+/// `file://C:/x` becomes `file:///C:/x`, `file://h:8020/x` is kept.
 #[cfg(any(feature = "python", test))]
 fn normalize_windows_file_uri(path: &str) -> std::borrow::Cow<'_, str> {
     match path.strip_prefix("file://") {
@@ -1229,8 +1228,7 @@ mod tests {
 
     #[test]
     fn deletion_vector_found_by_its_data_file() {
-        // A blob at offset 4 referencing `blob_path`, keyed as `load_iceberg_puffin_deletes`
-        // keys it.
+        // A blob at offset 4 referencing `blob_path`.
         let vectors = |blob_path: &str, as_opened| {
             let referenced = blob_key(blob_path, as_opened);
             let mask = ExternalFilterMask::Iceberg {

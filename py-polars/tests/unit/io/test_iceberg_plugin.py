@@ -2051,8 +2051,7 @@ def _check_conformance(
             assert len(refs["groups"]) == len(set(refs["groups"]))
             referenced.update(refs["groups"])
         assert referenced == set(range(len(groups)))
-        # Delete files as opened, counted per distinct manifest path: two manifest paths
-        # may open alike.
+        # Delete files as opened, at most as often as in the manifest.
         manifest_files = Counter(
             (_opened(p), seq)
             for p, seq in {e.data_file.file_path: e.sequence_number for e in eq}.items()
@@ -3043,8 +3042,7 @@ def test_iceberg_plugin_unknown_transform_partitions(
     case: str,
     expect: list[int] | str,
 ) -> None:
-    # Partition fields `q`, `p` and `d`, compared field by field. `q`, and `p` or `d` in
-    # the refused cases, get a transform no planner knows.
+    # `q`, and `p` or `d` in the refused cases, get a transform no planner knows.
     tbl, _ = new_iceberg_table(
         tmp_path,
         schema=IcebergSchema(

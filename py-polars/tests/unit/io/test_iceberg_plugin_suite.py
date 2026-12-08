@@ -67,8 +67,7 @@ def _xfail_cases(
     cases: dict[str, type[BaseException] | tuple[type[BaseException], ...]],
     expect: dict[str, Any] | None = None,
 ) -> Any:
-    # Strict xfail of the parametrized cases named by `case`. The others run as is, with
-    # the `expect` argument from `expect` for the cases it names.
+    # Strict xfail of the cases in `cases`. `expect` overrides the `expect` argument.
     @functools.wraps(f)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         case = kwargs.get("case", "")
