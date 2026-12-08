@@ -286,7 +286,7 @@ fn idx_null_count_dtype(dtype: &DataType) -> DataType {
 
 /// Read a stream of struct arrays into a `DataFrame` of its fields. `None` if the stream's
 /// struct has no fields.
-fn import_struct_stream(stream: ArrowArrayStream) -> PolarsResult<Option<DataFrame>> {
+pub(crate) fn import_struct_stream(stream: ArrowArrayStream) -> PolarsResult<Option<DataFrame>> {
     let stream: ffi::ArrowArrayStream = unsafe { stream.transmute_into() };
     let mut reader = unsafe { ffi::ArrowArrayStreamReader::try_new(Box::new(stream))? };
 
