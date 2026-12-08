@@ -193,14 +193,11 @@ mod tests {
         );
         let ca = s.str().unwrap();
 
-        let inner_dtype = DataType::Struct(Arc::new(Schema::from_iter([Field::new(
-            "c".into(),
-            DataType::Int64,
-        )])));
-        let expected_dtype = DataType::Struct(Arc::new(Schema::from_iter(vec![
+        let inner_dtype = DataType::new_struct([Field::new("c".into(), DataType::Int64)]);
+        let expected_dtype = DataType::new_struct(vec![
             Field::new("a".into(), DataType::Int64),
             Field::new("b".into(), DataType::List(Box::new(inner_dtype))),
-        ])));
+        ]);
 
         assert_eq!(ca.json_infer(None).unwrap(), expected_dtype);
         // Inferring with the first row will only see None

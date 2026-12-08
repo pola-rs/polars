@@ -314,7 +314,7 @@ impl IRFunctionExpr {
                         ));
                     }
                     fields.push(Field::new(PlSmallStr::from_static("count"), IDX_DTYPE));
-                    mapper.with_dtype(DataType::try_struct(fields)?)
+                    mapper.with_dtype(DataType::new_struct(fields))
                 } else {
                     mapper.with_dtype(IDX_DTYPE)
                 }
@@ -473,10 +473,10 @@ impl IRFunctionExpr {
                     cut_labels.iter().map(|s| s.as_str()),
                 )?);
                 if *include_breaks {
-                    let struct_dt = DataType::try_struct(vec![
+                    let struct_dt = DataType::new_struct(vec![
                         Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                         Field::new(PlSmallStr::from_static("category"), enum_dtype),
-                    ])?;
+                    ]);
                     mapper.with_dtype(struct_dt)
                 } else {
                     mapper.with_dtype(enum_dtype)
@@ -505,13 +505,13 @@ impl IRFunctionExpr {
                 include_breaks: true,
                 ..
             } => {
-                let struct_dt = DataType::try_struct(vec![
+                let struct_dt = DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                     Field::new(
                         PlSmallStr::from_static("category"),
                         DataType::from_categories(Categories::global()),
                     ),
-                ])?;
+                ]);
                 mapper.with_dtype(struct_dt)
             },
             #[cfg(feature = "cutqcut")]
@@ -535,15 +535,15 @@ impl IRFunctionExpr {
                 }
                 // The input has been converted to the correct type during DSL -> IR conversion.
                 let bound = mapper.args()[0].dtype().clone();
-                mapper.with_dtype(DataType::try_struct(vec![
+                mapper.with_dtype(DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("bin"), bin_dtype),
                     Field::new(PlSmallStr::from_static("left"), bound.clone()),
                     Field::new(PlSmallStr::from_static("right"), bound),
-                ])?)
+                ]))
             },
             #[cfg(feature = "rle")]
-            RLE => mapper.try_map_dtype(|dt| {
-                DataType::try_struct(vec![
+            RLE => mapper.map_dtype(|dt| {
+                DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("len"), IDX_DTYPE),
                     Field::new(PlSmallStr::from_static("value"), dt.clone()),
                 ])

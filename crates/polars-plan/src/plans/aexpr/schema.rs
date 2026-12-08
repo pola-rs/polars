@@ -343,11 +343,11 @@ impl AExpr {
                         for field in &eval_fields {
                             fields_map.insert(field.name(), field.dtype());
                         }
-                        DataType::try_struct(
+                        DataType::new_struct(
                             fields_map
                                 .iter()
                                 .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone())),
-                        )?
+                        )
                     },
                     // Drop the fields of the input Struct that are not selected.
                     StructEvalVariant::Select => DataType::try_struct(eval_fields)?,
@@ -920,7 +920,7 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 let field = Field::new(name, get_truediv_dtype(left, right)?);
                 fields.push(field);
             }
-            DataType::try_struct(fields)?
+            DataType::new_struct(fields)
         },
         #[cfg(feature = "dtype-struct")]
         (Struct(fields), numeric) | (numeric, Struct(fields)) if numeric.is_primitive_numeric() => {

@@ -96,11 +96,11 @@ mod test {
                 Field::new("fld_3".into(), DataType::String),
             ])),
         )));
-        let dtype = DataType::Struct(Arc::new(Schema::from_iter(vec![
+        let dtype = DataType::new_struct(vec![
             Field::new("fld_1".into(), DataType::String),
             Field::new("fld_2".into(), DataType::String),
             Field::new("fld_3".into(), DataType::String),
-        ])));
+        ]);
         let row_2 = AnyValue::StructOwned(Box::new((
             vec![
                 AnyValue::String("2:1"),

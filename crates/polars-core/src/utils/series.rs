@@ -79,10 +79,7 @@ pub fn match_struct_fields(input_dtype: &DataType, output_dtype: &DataType) -> D
     match (input_dtype, output_dtype) {
         #[cfg(feature = "dtype-struct")]
         (D::Struct(l_fields), D::Struct(r_fields)) => {
-            if !l_fields
-                .iter_field_refs()
-                .all(|l| r_fields.iter_field_refs().any(|r| r.name() == l.name()))
-            {
+            if !l_fields.iter_names().all(|l| r_fields.contains(l)) {
                 return input_dtype.clone();
             }
             D::Struct(Arc::new(r_fields.map_values(

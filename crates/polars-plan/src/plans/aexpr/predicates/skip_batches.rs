@@ -131,10 +131,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
             let DataType::Struct(fields) = dtype else {
                 return None;
             };
-            dtype = fields
-                .iter_field_refs()
-                .find(|f| f.name() == field)
-                .map(|f| f.dtype())?;
+            dtype = fields.get(field)?;
         }
     }
     Some(dtype)

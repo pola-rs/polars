@@ -4145,12 +4145,10 @@ fn nested_cast_mismatch(target: &DataType, source: &DataType) -> Option<NestedCa
         ) => within("list element".into(), nested_cast_mismatch(target, source)),
         (DataType::Struct(target_fields), DataType::Struct(source_fields)) => {
             target_fields.iter_field_refs().find_map(|field| {
-                let source_field = source_fields
-                    .iter_field_refs()
-                    .find(|f| f.name == field.name)?;
+                let source_dtype = source_fields.get(field.name)?;
                 within(
                     format!("field '{}'", field.name),
-                    nested_cast_mismatch(field.dtype, source_field.dtype),
+                    nested_cast_mismatch(field.dtype, source_dtype),
                 )
             })
         },

@@ -142,7 +142,7 @@ pub fn parse_type_json(type_json: &ColumnTypeJson) -> PolarsResult<DataType> {
                     )
                 })?;
 
-                DataType::List(Box::new(DataType::try_struct(vec![
+                DataType::List(Box::new(DataType::new_struct(vec![
                     Field::new(
                         PlSmallStr::from_static("key"),
                         parse_type_json_type(key_type)?,
@@ -151,7 +151,7 @@ pub fn parse_type_json(type_json: &ColumnTypeJson) -> PolarsResult<DataType> {
                         PlSmallStr::from_static("value"),
                         parse_type_json_type(value_type)?,
                     ),
-                ])?))
+                ])))
             },
 
             name => parse_type_text(name)?,

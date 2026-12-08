@@ -325,7 +325,7 @@ impl DataType {
                 DataType::Duration(TimeUnit::Nanoseconds),
             ),
         ];
-        DataType::Struct(Arc::new(Schema::from_iter(fields)))
+        DataType::new_struct(fields)
     }
 
     /// Check if the whole dtype is known.
@@ -733,6 +733,12 @@ impl DataType {
         Ok(DataType::Struct(Arc::new(Schema::try_from_fields(fields)?)))
     }
 
+    /// A struct dtype with the given fields, panicking on a repeated name (see [`Self::try_struct`]).
+    #[cfg(feature = "dtype-struct")]
+    pub fn new_struct(fields: impl IntoIterator<Item = Field>) -> DataType {
+        DataType::Struct(Arc::new(Schema::from_iter(fields)))
+    }
+
     /// Check if this [`DataType`] is a struct
     pub fn is_struct(&self) -> bool {
         #[cfg(feature = "dtype-struct")]
@@ -1132,10 +1138,10 @@ impl DataType {
     /// The canonical struct dtype of a `Map` entry.
     #[cfg(feature = "dtype-map")]
     fn map_entries(key: DataType, value: DataType) -> DataType {
-        DataType::Struct(Arc::new(Schema::from_iter([
+        DataType::new_struct([
             Field::new(MAP_KEY_NAME, key),
             Field::new(MAP_VALUE_NAME, value),
-        ])))
+        ])
     }
 
     /// The `Struct {key, value}` entries dtype of this `Map`. Returns `None` for any

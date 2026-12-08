@@ -323,6 +323,8 @@ impl TryFrom<SerializableScalar> for Scalar {
             },
             #[cfg(feature = "dtype-struct")]
             S::Struct(scs) => {
+                use crate::prelude::{Schema, SchemaExt};
+
                 let (avs, fields) = scs
                     .into_iter()
                     .map(|(name, scalar)| {
@@ -331,12 +333,11 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let dtype = DataType::try_struct(fields)?;
-                let DataType::Struct(fields) = &dtype else {
-                    unreachable!()
-                };
-                let fields = fields.clone();
-                Self::new(dtype, AnyValue::StructOwned(Box::new((avs, fields))))
+                let fields = std::sync::Arc::new(Schema::try_from_fields(fields)?);
+                Self::new(
+                    DataType::Struct(fields.clone()),
+                    AnyValue::StructOwned(Box::new((avs, fields))),
+                )
             },
         })
     }
