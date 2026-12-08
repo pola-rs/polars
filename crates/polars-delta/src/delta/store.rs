@@ -16,8 +16,8 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use url::Url;
@@ -155,8 +155,19 @@ impl ObjectStore for HostStore {
         let (size, range, bytes) = if options.head {
             let size = self.storage.head(&url).await.map_err(err)?;
             (size, 0..0, Bytes::new())
+        } else if let Some(GetRange::Bounded(r)) = options.range {
+            // One request: the host's range read clamps an end past the object's, and no reader
+            // here uses the size of a ranged get, so the meta's size is the end read.
+            let len = r.end.saturating_sub(r.start);
+            let buf = self
+                .storage
+                .get_range(&url, r.start, len)
+                .await
+                .map_err(err)?;
+            let end = r.start + buf.len() as u64;
+            (end, r.start..end, bytes_of(buf))
         } else if let Some(range) = options.range {
-            // The size is needed for the meta (and to resolve open-ended ranges).
+            // The size is needed to resolve an open-ended or suffix range (and for the meta).
             let size = self.storage.head(&url).await.map_err(err)?;
             let r = range
                 .as_range(size)
@@ -279,7 +290,7 @@ impl HostStore {
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
-    use object_store::{GetRange, ObjectStoreExt};
+    use object_store::ObjectStoreExt;
 
     use super::*;
     use crate::delta::test_host::TestHost;
