@@ -87,13 +87,17 @@ def _source_sizes(
     return out
 
 
+_STATISTICS_COLUMNS = ("num_records", "partition", "min", "max", "null_count")
+
+
 @dataclass(kw_only=True)
 class _DeltaScanInput:
     """What the scan builder needs, whichever planner produced it."""
 
     # One row per file in scan order: `path`, `size` (null if unknown), and when
     # loaded `num_records`, `partition`, `min`, `max`, `null_count` (those that exist).
-    files: pl.DataFrame
+    # deltalake's route does not build it unless asked (see `files`).
+    file_table: pl.DataFrame | None = None
     schema: Schema
     partition_columns: set[str]
     version: int
@@ -101,9 +105,30 @@ class _DeltaScanInput:
     reader_features: Sequence[str] | None
     # Set if the table has deletion vectors: the `delta-deletion-vector` callback.
     deletion_vector_callback: Callable[[pl.DataFrame], pl.DataFrame] | None
-    # The `path` column and the `size` column (None unless every size is known) as
-    # Python lists, if the planner built `files` from them: no need to convert back.
+    # What deltalake's route has instead of `file_table`: the `path` list, the `size`
+    # list (None unless every size is known) and the add actions, if loaded. The
+    # builder reads these directly: no conversion back and forth.
     path_lists: tuple[list[str], list[int] | None] | None = None
+    add_actions: pl.DataFrame | None = None
+
+    @property
+    def files(self) -> pl.DataFrame:
+        """The file table, built from the lists and add actions if need be."""
+        if self.file_table is None:
+            assert self.path_lists is not None
+            paths, sizes = self.path_lists
+            files = pl.DataFrame(
+                {"path": paths, "size": sizes or [None] * len(paths)},
+                schema={"path": pl.String, "size": pl.Int64},
+            )
+            if self.add_actions is not None:
+                files = files.with_columns(
+                    self.add_actions.select(
+                        c for c in _STATISTICS_COLUMNS if c in self.add_actions.columns
+                    )
+                )
+            self.file_table = files
+        return self.file_table
 
 
 def _check_deltalake_reads_deletion_vectors() -> None:
@@ -157,13 +182,9 @@ def _deltalake_scan_input(
             "cannot pair add file sizes with file_uris(), skipping sizes"
         )
 
-    files = pl.DataFrame(
-        {"path": paths, "size": source_sizes or [None] * len(paths)},
-        schema={"path": pl.String, "size": pl.Int64},
-    )
-
     # Partition values come from the log, as paths need not be hive-style, so
     # partitioned tables load the add actions even when statistics are not needed.
+    add_actions = None
     if load_statistics or partition_columns:
         add_actions = pl.DataFrame(table.get_add_actions())
         if partition_columns:
@@ -175,13 +196,6 @@ def _deltalake_scan_input(
             ):
                 msg = "delta add actions are not in file_uris() order"
                 raise ComputeError(msg)
-        files = files.with_columns(
-            add_actions.select(
-                c
-                for c in ("num_records", "partition", "min", "max", "null_count")
-                if c in add_actions.columns
-            )
-        )
 
     protocol = table.protocol()
     reader_features = protocol.reader_features
@@ -207,7 +221,6 @@ def _deltalake_scan_input(
             )
 
     return _DeltaScanInput(
-        files=files,
         schema=schema,
         partition_columns=partition_columns,
         version=table.version(),
@@ -215,6 +228,7 @@ def _deltalake_scan_input(
         reader_features=reader_features,
         deletion_vector_callback=deletion_vector_callback,
         path_lists=(paths, source_sizes),
+        add_actions=add_actions,
     )
 
 
@@ -229,7 +243,13 @@ def _scan_delta_files(
     verbose: bool,
 ) -> LazyFrame:
     """Build the `scan_parquet` of a file table, whichever planner produced it."""
-    files = scan_input.files
+    # The add actions where deltalake's route has them (as before the file table), else
+    # the file table: the statistics and partition columns are the same.
+    files = (
+        scan_input.add_actions
+        if scan_input.path_lists is not None
+        else scan_input.files
+    )
     schema = scan_input.schema
     partition_columns = scan_input.partition_columns
     hive_schema = Schema({k: v for k, v in schema.items() if k in partition_columns})
@@ -242,11 +262,11 @@ def _scan_delta_files(
             schema=schema,
             verbose=verbose,
         )
-        if load_statistics
+        if load_statistics and files is not None
         else None
     )
     hive_partitions = None
-    if partition_columns:
+    if partition_columns and files is not None:
         hive_partitions = files.select(
             pl.col("partition").struct.field(*hive_schema)
         ).cast(hive_schema)
@@ -254,10 +274,9 @@ def _scan_delta_files(
     if scan_input.path_lists is not None:
         paths, source_sizes = scan_input.path_lists
     else:
-        paths = files["path"].to_list()
-        source_sizes = (
-            None if files["size"].null_count() > 0 else files["size"].to_list()
-        )
+        sizes = scan_input.files["size"]
+        paths = scan_input.files["path"].to_list()
+        source_sizes = None if sizes.null_count() > 0 else sizes.to_list()
 
     deletion_files: DeletionFiles | None = None
     if scan_input.deletion_vector_callback is not None:
