@@ -44,13 +44,13 @@ chrono-tz = { workspace = true }
 color-backtrace = { workspace = true, optional = true }
 either = { workspace = true }
 flate2 = { workspace = true }
+futures = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 itoa = { workspace = true }
 libc = { workspace = true }
 ndarray = { workspace = true }
 num-traits = { workspace = true }
 numpy = { workspace = true }
-futures = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 parquet-key-management = { workspace = true, optional = true }
