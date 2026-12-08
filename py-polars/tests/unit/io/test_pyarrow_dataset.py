@@ -1744,6 +1744,10 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
                 pa.struct([("x", pa.int64())]),
             ),
             "t": pa.array([0, None, 1, 2, 3, 4], pa.timestamp("us", "UTC")),
+            "n": pa.array([1000, None, 1200, 1500, 2000, 0], pa.timestamp("ns")),
+            # Beyond `Int64`, which Arrow compares an `Int64` literal with as `Int64`.
+            "u": pa.array([2**63 + 5, None, 1, 3, 0, 2**64 - 1], pa.uint64()),
+            "c": pa.array(["a", None, "b", "a", "c", None]).dictionary_encode(),
         }
     )
     df = pl.from_arrow(table)
@@ -1760,13 +1764,14 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
             return schema
 
         def arrow_fields(self) -> tuple[list[str], list[str], bool]:
-            return ["t"], [], False
+            return ["t", "n"], [], False
 
         def resolve_lazyframe(self, *, filters: list[Any], **_: Any) -> pl.LazyFrame:
             self.filters = filters
             return lazy
 
-    i, f, g, h, s, b, t = (pl.col(c) for c in "ifghsbt")
+    i, f, g, h, s, b, t, n, u, c = (pl.col(x) for x in "ifghsbtnuc")
+    n1500 = pl.lit(1500).cast(pl.Datetime("ns"))
     x = pl.col("st").struct.field("x")
     t1 = pl.lit(datetime(1970, 1, 1, tzinfo=UTC), pl.Datetime("us", "UTC"))
     pushed = [
@@ -1806,8 +1811,32 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         ~(t > t1),
         t.is_between(t1, t1),
         i == pl.col("id"),
+        u > 5,
+        u >= 0,
+        ~(u <= 3),
+        u.is_between(0, 3),
+        u == 2**64 - 1,
+        u.eq_missing(1),
+        ~u.ne_missing(1),
+        u.is_in([1, 3]),
+        ~u.is_in([1, 3]),
+        c == "a",
+        c != "a",
+        ~(c == "a"),
+        c.is_in(["a", "b"]),
+        ~c.is_in(["a"]),
+        c.is_null(),
+        n < n1500,
+        ~(n < n1500),
+        n.is_in(pl.Series([1200, 1500]).cast(pl.Datetime("ns")).implode()),
     ]
     declined = [
+        u > -1,
+        u.is_in([2**63 + 5]),
+        c < "b",
+        c.eq_missing("a"),
+        c.is_between(pl.lit("a"), pl.lit("b")),
+        c == c,
         f != 1.0,
         ~g.is_in([1.0]),
         # NaN is greater than any number in Polars, but not in Arrow.
@@ -1827,39 +1856,79 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         (i > 0) ^ (s == "a"),
         i + 1 > 2,
         f * 2 > 1.0,
-        s.str.starts_with("a"),
         f.is_in([None, 1.0], nulls_equal=True),
         i.is_in([1, None], nulls_equal=True),
         ~i.is_in([1, None], nulls_equal=True),
         s.is_in(pl.Series([None], dtype=pl.String).implode(), nulls_equal=True),
     ]
 
+    # Only the string form has `starts_with`.
+    string_only = [s.str.starts_with("a"), ~s.str.starts_with("a")]
+
     namespace = {"pa": pa, "to_py_date": to_py_date, "to_py_datetime": to_py_datetime}
-    for predicate, is_pushed in [(p, True) for p in pushed] + [
-        (p, False) for p in declined
-    ]:
+    for predicate, is_pushed in (
+        [(p, True) for p in pushed]
+        + [(p, False) for p in declined]
+        + [(p, None) for p in string_only]
+    ):
         resolver = Resolver()
         resolver.lazy().filter(predicate).collect()
         # `&` splits into one filter per part.
         filters = resolver.filters
         expected = df.filter(predicate)["id"].to_list()
 
-        assert all((f.pyarrow_str is not None) == is_pushed for f in filters), (
-            predicate,
-            filters,
-        )
-        assert all((f._pyarrow_expr is not None) == is_pushed for f in filters), (
+        assert all(
+            (f.pyarrow_str is not None) == (is_pushed is not False) for f in filters
+        ), (predicate, filters)
+        assert all((f._pyarrow_expr is not None) == bool(is_pushed) for f in filters), (
             predicate
         )
-        if is_pushed:
+        if is_pushed is not False:
             for pa_exprs in (
-                [f._pyarrow_expr for f in filters],
+                [f._pyarrow_expr for f in filters if is_pushed],
                 [eval(f.pyarrow_str, namespace) for f in filters],
             ):
+                if not pa_exprs:
+                    continue
                 result = dataset.to_table(
                     filter=reduce(pa.compute.Expression.__and__, pa_exprs)
                 )
                 assert result["id"].to_pylist() == expected, predicate
+
+
+def test_pyarrow_dataset_uint64_beyond_int64() -> None:
+    # Arrow compares a `UInt64` column with an `Int64` literal as `Int64`, and fails for
+    # a value beyond it.
+    df = pl.DataFrame({"u": pl.Series([2**63 + 5, 1, None], dtype=pl.UInt64)})
+    scan = pl.scan_pyarrow_dataset(ds.dataset(df.to_arrow()))
+    u = pl.col("u")
+    for predicate in (u > 5, ~(u < 0), u.is_between(0, 3), u.eq_missing(1)):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_pyarrow_dataset_dictionary_column_pushed_down(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+
+    # A string compared with a dictionary-encoded (`Categorical`) partition column is
+    # pushed down, so the other partitions are not read.
+    df = pl.DataFrame({"part": ["x", "y", "x"], "v": [1, 2, 3]})
+    pq.write_to_dataset(df.to_arrow(), tmp_path, partition_cols=["part"])
+    dataset = ds.dataset(
+        tmp_path, partitioning=ds.HivePartitioning.discover(infer_dictionary=True)
+    )
+    scan = pl.scan_pyarrow_dataset(dataset)
+    assert scan.collect_schema()["part"] == pl.Categorical
+
+    capfd.readouterr()
+    result = scan.filter(pl.col("part") == "x").collect()
+    capture = capfd.readouterr().err
+
+    assert "residual predicate: None" in capture
+    assert result.sort("v")["v"].to_list() == [1, 3]
 
 
 def test_pyarrow_dataset_float_greater_than_keeps_nan_rows() -> None:
