@@ -421,9 +421,9 @@ def test_pyarrow_dataset_is_in_predicate_pushdown_nulls_equality(
     result = q.collect()
     capture = capfd.readouterr().err
 
-    assert "<pyarrow.compute.Expression is_in(id" in capture
-    assert "null," in capture
-    assert "residual predicate: None" in capture
+    # A list with a null stays in Polars.
+    assert "<pyarrow.compute.Expression" not in capture
+    assert "residual predicate: None" not in capture
 
     assert_frame_equal(result, expected)
     assert_frame_equal(df.filter(pred), expected)
@@ -954,9 +954,13 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     _pyarrow_scan_matches_eager(
         df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
+    # A list with a null stays in Polars.
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=False,
     )
 
 
@@ -1540,7 +1544,10 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=False,
     )
 
 
@@ -1768,8 +1775,7 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         i.is_in([1, 3]),
         ~i.is_in([1, 3]),
         ~i.is_in([]),
-        i.is_in([1, None], nulls_equal=True),
-        ~i.is_in([1, None], nulls_equal=True),
+        i.is_in([1], nulls_equal=True),
         ~i.is_in([1], nulls_equal=True),
         i.eq_missing(3),
         ~i.eq_missing(None),
@@ -1813,6 +1819,9 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         f * 2 > 1.0,
         s.str.starts_with("a"),
         f.is_in([None, 1.0], nulls_equal=True),
+        i.is_in([1, None], nulls_equal=True),
+        ~i.is_in([1, None], nulls_equal=True),
+        s.is_in(pl.Series([None], dtype=pl.String).implode(), nulls_equal=True),
     ]
 
     namespace = {"pa": pa, "to_py_date": to_py_date, "to_py_datetime": to_py_datetime}
