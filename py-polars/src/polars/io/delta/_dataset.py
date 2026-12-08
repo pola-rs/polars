@@ -787,7 +787,7 @@ class DeltaDataset:
                 f"{perf_counter() - t_prep:.4f}s"
             )
         return _DeltaScanInput(
-            files=files,
+            file_table=files,
             schema=Schema(schema),
             partition_columns=set(header["partition_columns"]),
             version=header["version"],
