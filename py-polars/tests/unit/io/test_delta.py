@@ -1939,7 +1939,8 @@ def test_scan_delta_use_pyarrow_keeps_null_structs(
     ]:
         actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
         assert_frame_equal(actual, df.filter(predicate))
-    assert pushed == [None, None, None]
+    # The allowlist does not give `is_null` of a struct column to PyArrow at all.
+    assert pushed == []
 
     # The conjunct on another column is still pushed.
     pushed.clear()
