@@ -189,6 +189,14 @@ single frame projection, without opening general nested windows. Of 555 previous
 verification records in the fixed-seed replay, 551 gained three-way agreement per affinity; four
 still had unsupported nested Extension metadata. All 555 computed `rolling_` records stayed opaque.
 
+**D47 full suite:** 416,442/409,665 three-way agreements and 111,718/109,795 unsupported roots
+(streaming/in-memory affinity). Both had 67 unexpected observations, no observer errors, and no
+coverage-gate gaps. The prior 65 were unchanged; the two additions are newly attributed calls from
+the same unequal-width Array addition test, with coercion enabled and disabled. The checker rejects
+the widths, while native planning publishes the left width and collection rejects the populated
+input. An observer-off probe with an explicit column reproduced the disagreement. Full pytest was
+not green: 48/19 failures and 34 teardown errors per affinity.
+
 **T6 baseline result:** the strict focused suite passed on both affinities (181 passed, 10
 documented xfails each). Every full T6 lane met all five family gates, with 16 exact known findings,
 zero unexpected disagreements and zero lost-coverage errors. The ordinary suites did not pass
