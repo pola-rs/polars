@@ -384,7 +384,7 @@ fn import_keys(schema: PolarsArrowSchema) -> PolarsResult<PlHashMap<u32, ArrowFi
         .collect()
 }
 
-/// The groups. Adds their key field IDs to `key_ids`.
+/// The groups, adding their key field IDs to `key_ids`.
 fn import_groups(
     groups: &polars_core::prelude::Series,
     keys: &PlHashMap<u32, ArrowField>,

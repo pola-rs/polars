@@ -2929,7 +2929,6 @@ def test_iceberg_plugin_vector_supersedes_position_deletes_of_any_format(
     )
     tbl.append(pa.table({"k": pa.array([1, 2, 3], pa.int64()), "v": ["a", "b", "c"]}))
     tbl.append(pa.table({"k": pa.array([4, 5, 6], pa.int64()), "v": ["d", "e", "f"]}))
-    # Data files by their first key.
     first, second = sorted(
         (f.file_path for f in _plugin_data_files(tbl)),
         key=lambda path: pl.read_parquet(_local_path(path))["k"][0],
@@ -3190,7 +3189,6 @@ def test_iceberg_plugin_unknown_transform_binary_partitions(
 
     lf = pl.scan_iceberg(_with_unknown_transform(tbl) if unknown else tbl).select("k")
     if unknown:
-        # Two stored types of one value under an unknown transform (rule 11).
         with pytest.raises(NotImplementedError, match="cannot be compared"):
             lf.collect()
     else:
@@ -3329,7 +3327,7 @@ def test_iceberg_plugin_data_file_without_sequence_number(
         with tbl.update_spec() as update:
             update.add_identity("p")
     rows = pa.table({"k": pa.array([1, 2], pa.int64()), "p": ["a", "a"]})
-    # An existing data entry without sequence number (it violates the spec).
+    # An existing data entry without sequence number.
     tbl = _add_equality_deletes(
         tbl,
         _keys(1),

@@ -679,7 +679,7 @@ pub enum Datum {
     Double(f64),
     String(String),
     Bytes(Vec<u8>),
-    /// Avro `fixed`, of its length.
+    /// Avro `fixed`.
     Fixed(Vec<u8>),
 }
 

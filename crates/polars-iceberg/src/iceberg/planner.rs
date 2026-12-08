@@ -668,7 +668,6 @@ impl EqualityIndex {
 struct SortedEqualityIndex {
     /// Sorted by data sequence number.
     by_scope: PlHashMap<Scope, Vec<(i64, Arc<DataFile>)>>,
-    /// Of the partition scopes.
     forms: DeleteKeyForms,
 }
 
@@ -800,7 +799,6 @@ impl SortedEqualityIndex {
 #[derive(Default)]
 struct DeleteFileIndex {
     by_partition: PlHashMap<PartitionKey, PositionDeletes>,
-    /// Of the keys of `by_partition`.
     forms: DeleteKeyForms,
     /// By referenced data file, then by spec ID.
     by_path: PlHashMap<String, PlHashMap<i32, PositionDeletes>>,
@@ -1259,7 +1257,6 @@ impl PartitionKeys {
         Self { by_spec }
     }
 
-    /// The key of a partition tuple of spec `spec_id`.
     pub fn key(&self, spec_id: i32, partition: &[Option<Datum>]) -> IcebergResult<PartitionKey> {
         let classes = self
             .by_spec

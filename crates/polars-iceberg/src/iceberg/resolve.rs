@@ -605,7 +605,7 @@ struct FileDeletes {
 }
 
 /// The position delete files and deletion vector of a task. `iceberg.v1` refuses position delete
-/// files that may hold rows of other data files; `iceberg.v2` lists them as `position_shared`.
+/// files that may hold rows of other data files, `iceberg.v2` lists them as `position_shared`.
 /// A deletion vector supersedes position delete files of any format.
 fn file_deletes(task: &FileTask, contract: Contract) -> IcebergResult<FileDeletes> {
     let file = &task.file;

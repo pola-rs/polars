@@ -75,10 +75,9 @@
 //!    dates, times, timestamps and bucket and time transform results by value, int and long
 //!    alike; decimals by unscaled value; strings by characters; uuid, fixed and binary by bytes
 //!    (a uuid written as text by its 16 bytes); floats widened to double, every NaN equal, -0.0
-//!    distinct from 0.0. Values of a transform the planner does not know are equal if stored
-//!    alike (Avro type, `fixed` width, value), else unequal if only the value differs, except
-//!    `+0.0` against `-0.0` and two NaNs of different bits, which like other stored types
-//!    cannot be compared (11).
+//!    distinct from 0.0. Values of an unknown transform compare as stored: equal if stored
+//!    alike (Avro type, `fixed` width, value), unequal if only the value differs. Other
+//!    stored types, `+0.0` against `-0.0` and NaNs of different bits cannot be compared (11).
 //! 4. A row of F is deleted if a file D of a group F references has a greater data sequence
 //!    number than F and a row equal to it on the group's key fields, null equal to null. A host
 //!    checks the sequence numbers per delete file: a group may hold files not newer than F.
