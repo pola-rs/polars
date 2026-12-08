@@ -28,6 +28,17 @@ pub fn name(dataset_object: &PythonObject) -> PlSmallStr {
     .unwrap()
 }
 
+pub fn pyarrow_predicate_target(dataset_object: &PythonObject) -> Option<PlSmallStr> {
+    Python::attach(|py| {
+        let target = dataset_object
+            .getattr(py, intern!(py, "_pyarrow_predicate_target"))
+            .ok()?;
+        Some(PlSmallStr::from_str(
+            &target.extract::<PyBackedStr>(py).ok()?,
+        ))
+    })
+}
+
 pub fn schema(
     dataset_object: &PythonObject,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,

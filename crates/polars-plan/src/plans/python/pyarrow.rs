@@ -71,7 +71,22 @@ pub(crate) fn needle_isin_haystack(
     if haystack_series.is_empty() {
         return Some(IsInHaystack::Empty);
     }
+    // PyArrow has no `is_in` kernel for half floats. Checked after the empty list,
+    // which needs no kernel.
+    if matches!(needle, DataType::Float16) {
+        return None;
+    }
     Some(IsInHaystack::Series(haystack_series))
+}
+
+/// A timestamp as a typed scalar: a Python datetime has microsecond precision and years 1 to
+/// 9999 only, which `to_py_datetime` raises for.
+#[cfg(feature = "dtype-datetime")]
+fn to_pa_timestamp(v: i64, tu: &TimeUnit, tz: Option<&TimeZone>) -> String {
+    match tz {
+        None => format!("pa.scalar({v}, pa.timestamp('{}'))", tu.to_ascii()),
+        Some(tz) => format!("pa.scalar({v}, pa.timestamp('{}', '{tz}'))", tu.to_ascii()),
+    }
 }
 
 #[cfg(feature = "dtype-datetime")]
@@ -133,7 +148,35 @@ fn struct_field_path(node: Node, expr_arena: &Arena<AExpr>) -> Option<Vec<PlSmal
 ///
 /// Returns `None` for values we cannot faithfully (or safely) write out as
 /// source text.
-fn series_to_pyarrow_list(s: &Series) -> Option<String> {
+fn series_to_pyarrow_list(s: &Series, exact: bool) -> Option<String> {
+    // The nanoseconds of a timestamp are kept by an array of the type.
+    #[cfg(feature = "dtype-datetime")]
+    if exact && let DataType::Datetime(unit, tz) = s.dtype() {
+        let values = s
+            .datetime()
+            .ok()?
+            .physical()
+            .iter()
+            .map(|v| v.map_or_else(|| "None".to_string(), |v| v.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tz = tz.as_ref().map_or(String::new(), |tz| format!(", '{tz}'"));
+        let unit = unit.to_ascii();
+        return Some(format!("pa.array([{values}], pa.timestamp('{unit}'{tz}))"));
+    }
+    #[cfg(feature = "dtype-date")]
+    if exact && matches!(s.dtype(), DataType::Date) {
+        let values = s
+            .date()
+            .ok()?
+            .physical()
+            .iter()
+            .map(|v| v.map_or_else(|| "None".to_string(), |v| v.to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Some(format!("pa.array([{values}], pa.date32())"));
+    }
+    let _ = exact;
     let mut list_repr = String::with_capacity(s.len() * 5);
     list_repr.push('[');
     for av in s.iter() {
@@ -192,6 +235,54 @@ fn series_to_pyarrow_list(s: &Series) -> Option<String> {
     Some(list_repr)
 }
 
+/// Who reads a string predicate, which decides how float tests and NaN are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaTarget {
+    /// Evaluated as a PyArrow expression (Delta, user resolvers). Only what the [`Allowlist`]
+    /// admits is written, as for the PyArrow-object converter.
+    PyArrow,
+    /// Walked by Iceberg's AST converter, which prunes by NaN counts and handles NaN itself
+    /// (`is_nan`, NaN literals): rendered as it always was.
+    Iceberg,
+}
+
+/// [`PaTarget`] as the recursion carries it.
+#[derive(Clone, Copy)]
+enum Dialect {
+    Iceberg,
+    /// `and_or_only`: every ancestor up to the predicate root is `&` or `|`.
+    PyArrow {
+        and_or_only: bool,
+    },
+}
+
+impl From<PaTarget> for Dialect {
+    fn from(target: PaTarget) -> Self {
+        match target {
+            PaTarget::PyArrow => Dialect::PyArrow { and_or_only: true },
+            PaTarget::Iceberg => Dialect::Iceberg,
+        }
+    }
+}
+
+impl Dialect {
+    /// The dialect for the operands of a node that is `&`/`|` (`and_or`) or anything else.
+    fn operands(self, and_or: bool) -> Self {
+        match self {
+            Dialect::PyArrow { and_or_only } => Dialect::PyArrow {
+                and_or_only: and_or_only && and_or,
+            },
+            Dialect::Iceberg => Dialect::Iceberg,
+        }
+    }
+
+    /// Whether a null result may be written as `false`: the rows are filtered out alike.
+    #[cfg_attr(not(feature = "is_in"), allow(dead_code))]
+    fn null_as_false(self) -> bool {
+        matches!(self, Dialect::PyArrow { and_or_only: true })
+    }
+}
+
 // Build an eval-able / AST-walker-compatible string predicate (e.g.
 // `pa.compute.field('x') > pa.compute.scalar(1)`). Used by the iceberg and
 // delta paths which feed the string into Python (delta `eval`s it,
@@ -204,8 +295,9 @@ pub fn predicate_to_pa(
     predicate: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
+    target: PaTarget,
 ) -> Option<String> {
-    to_pa(predicate, expr_arena, schema, Some(LIST_ITEM_LIMIT))
+    predicate_to_pa_with_list_limit(predicate, expr_arena, schema, Some(LIST_ITEM_LIMIT), target)
 }
 
 /// [`predicate_to_pa`] with `is_in` lists of up to `list_limit` values (`None`: any length).
@@ -214,8 +306,37 @@ pub fn predicate_to_pa_with_list_limit(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    target: PaTarget,
 ) -> Option<String> {
-    to_pa(predicate, expr_arena, schema, list_limit)
+    if matches!(target, PaTarget::PyArrow)
+        && !Allowlist::new(expr_arena, schema, false, None, &[], list_limit, true)
+            .allows(predicate, true)
+    {
+        return None;
+    }
+    to_pa(predicate, expr_arena, schema, list_limit, target.into())
+}
+
+/// [`to_pa`] of an operand of a comparison with `other`. For PyArrow, an integer literal
+/// compared with a `UInt64` column is a `UInt64` scalar: Arrow compares it with an `Int64` one
+/// as `Int64` and fails for a value beyond that.
+fn to_pa_beside(
+    node: Node,
+    other: Node,
+    expr_arena: &Arena<AExpr>,
+    schema: &Schema,
+    list_limit: Option<usize>,
+    dialect: Dialect,
+) -> Option<String> {
+    if matches!(dialect, Dialect::PyArrow { .. })
+        && is_uint64(other, expr_arena, schema)
+        && let AExpr::Literal(lv) = expr_arena.get(node)
+        && let Some(av) = lv.to_any_value()
+        && any_value_dtype(&av).is_some_and(|dtype| dtype.is_integer())
+    {
+        return Some(format!("pa.scalar({}, pa.uint64())", av.extract::<u64>()?));
+    }
+    to_pa(node, expr_arena, schema, list_limit, dialect)
 }
 
 fn to_pa(
@@ -223,24 +344,58 @@ fn to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<String> {
+    #[cfg_attr(not(feature = "is_in"), allow(unused_variables))]
+    let node_dialect = dialect;
+    // Operands of anything but `&` and `|` are no longer below `&`/`|` alone.
+    let and_or_dialect = dialect.operands(true);
+    let dialect = dialect.operands(false);
     match expr_arena.get(predicate) {
         AExpr::BinaryExpr { left, right, op } => match op {
-            Operator::EqValidity | Operator::NotEqValidity => {
-                validity_comparison_to_pa(*left, *right, *op, expr_arena, schema, list_limit)
-            },
+            Operator::EqValidity | Operator::NotEqValidity => validity_comparison_to_pa(
+                *left, *right, *op, expr_arena, schema, list_limit, dialect,
+            ),
             Operator::Xor => {
                 let (lhs, rhs) =
-                    boolean_operands_to_pa(*left, *right, expr_arena, schema, list_limit)?;
+                    boolean_operands_to_pa(*left, *right, expr_arena, schema, list_limit, dialect)?;
 
                 Some(format!("(({lhs} | {rhs}) & ~({lhs} & {rhs}))"))
             },
             op => {
                 let symbol = binary_op_symbol(op)?;
+                if op.is_comparison()
+                    && (is_float16_column(*left, expr_arena, schema)
+                        || is_float16_column(*right, expr_arena, schema))
+                {
+                    return None;
+                }
                 reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
 
-                let mut lhs = to_pa(*left, expr_arena, schema, list_limit)?;
-                let rhs = to_pa(*right, expr_arena, schema, list_limit)?;
+                let operand_dialect = if matches!(
+                    op,
+                    Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
+                ) {
+                    and_or_dialect
+                } else {
+                    dialect
+                };
+                let mut lhs = to_pa_beside(
+                    *left,
+                    *right,
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    operand_dialect,
+                )?;
+                let rhs = to_pa_beside(
+                    *right,
+                    *left,
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    operand_dialect,
+                )?;
 
                 if op.is_arithmetic() {
                     // PyArrow expressions define no reflected arithmetic operators, so a
@@ -279,9 +434,19 @@ fn to_pa(
                     }
                 },
                 #[cfg(feature = "dtype-date")]
-                AnyValue::Date(v) => Some(format!("to_py_date({v})")),
+                AnyValue::Date(v) => Some(if matches!(dialect, Dialect::PyArrow { .. }) {
+                    format!("pa.scalar({v}, pa.date32())")
+                } else {
+                    format!("to_py_date({v})")
+                }),
                 #[cfg(feature = "dtype-datetime")]
-                AnyValue::Datetime(v, tu, tz) => Some(to_py_datetime(v, &tu, tz)),
+                AnyValue::Datetime(v, tu, tz) => {
+                    Some(if matches!(dialect, Dialect::PyArrow { .. }) {
+                        to_pa_timestamp(v, &tu, tz)
+                    } else {
+                        to_py_datetime(v, &tu, tz)
+                    })
+                },
                 AnyValue::Binary(_) | AnyValue::List(_) => None,
                 #[cfg(feature = "dtype-array")]
                 AnyValue::Array(_, _) => None,
@@ -313,19 +478,45 @@ fn to_pa(
             input,
             ..
         } => {
-            let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+            let col = to_pa(
+                input.first()?.node(),
+                expr_arena,
+                schema,
+                list_limit,
+                dialect,
+            )?;
 
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
             let needle = input[0].dtype(schema, expr_arena).ok()?;
-            match needle_isin_haystack(function, needle, lv, *nulls_equal, list_limit)? {
-                IsInHaystack::Empty => Some("pa.compute.scalar(False)".to_string()),
+            // Iceberg does not match the strings of a `Categorical` or `Enum`, as before.
+            let needle = match node_dialect {
+                Dialect::PyArrow { .. } => membership_dtype(needle),
+                Dialect::Iceberg => needle.clone(),
+            };
+            let isin = match needle_isin_haystack(function, &needle, lv, *nulls_equal, list_limit)?
+            {
+                IsInHaystack::Empty => "pa.compute.scalar(False)".to_string(),
                 IsInHaystack::Series(s) => {
-                    let values = series_to_pyarrow_list(&s)?;
-                    Some(format!("({col}).isin({values})"))
+                    let values = series_to_pyarrow_list(
+                        &s,
+                        matches!(node_dialect, Dialect::PyArrow { .. }),
+                    )?;
+                    format!("({col}).isin({values})")
                 },
+            };
+            // `isin` gives `false` for a null needle, Polars null: told apart only where the
+            // result is not taken as `false` anyway.
+            if matches!(node_dialect, Dialect::PyArrow { .. })
+                && !*nulls_equal
+                && !node_dialect.null_as_false()
+            {
+                return Some(format!(
+                    "pa.compute.if_else(({col}).is_null(), pa.scalar(None, pa.bool_()), {isin})"
+                ));
             }
+            Some(isin)
         },
         #[cfg(feature = "is_between")]
         AExpr::Function {
@@ -333,10 +524,18 @@ fn to_pa(
             input,
             ..
         } => {
-            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_)) {
+            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_))
+                || is_float16_column(input.first()?.node(), expr_arena, schema)
+            {
                 None
             } else {
-                let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+                let col = to_pa(
+                    input.first()?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
                 let left_cmp_op = match closed {
                     ClosedInterval::None | ClosedInterval::Right => Operator::Gt,
                     ClosedInterval::Both | ClosedInterval::Left => Operator::GtEq,
@@ -346,8 +545,22 @@ fn to_pa(
                     ClosedInterval::Both | ClosedInterval::Right => Operator::LtEq,
                 };
 
-                let lower = to_pa(input.get(1)?.node(), expr_arena, schema, list_limit)?;
-                let upper = to_pa(input.get(2)?.node(), expr_arena, schema, list_limit)?;
+                let lower = to_pa_beside(
+                    input.get(1)?.node(),
+                    input.first()?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
+                let upper = to_pa_beside(
+                    input.get(2)?.node(),
+                    input.first()?.node(),
+                    expr_arena,
+                    schema,
+                    list_limit,
+                    dialect,
+                )?;
 
                 Some(format!(
                     "(({col} {left_cmp_op} {lower}) & ({col} {right_cmp_op} {upper}))"
@@ -360,7 +573,13 @@ fn to_pa(
             input,
             ..
         } => {
-            let col = to_pa(input.first()?.node(), expr_arena, schema, list_limit)?;
+            let col = to_pa(
+                input.first()?.node(),
+                expr_arena,
+                schema,
+                list_limit,
+                dialect,
+            )?;
             let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
@@ -383,6 +602,8 @@ fn to_pa(
             function, input, ..
         } => {
             let input = input.first()?;
+            // Only Iceberg gets here with NaN: it prunes by NaN value counts, not by min/max
+            // statistics that ignore NaN.
             if matches!(
                 function, // note: only applies to primitive (non-decimal) numeric types
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
@@ -392,7 +613,7 @@ fn to_pa(
                     return None;
                 }
             }
-            let input = to_pa(input.node(), expr_arena, schema, list_limit)?;
+            let input = to_pa(input.node(), expr_arena, schema, list_limit, dialect)?;
 
             match function {
                 IRFunctionExpr::Boolean(IRBooleanFunction::Not) => Some(format!("~({input})")),
@@ -424,6 +645,7 @@ fn validity_comparison_to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<String> {
     // The column is repeated in the output, so restrict this to plain columns.
     let (column, literal, lv) = match (expr_arena.get(left), expr_arena.get(right)) {
@@ -433,7 +655,8 @@ fn validity_comparison_to_pa(
     };
 
     let eq = matches!(op, Operator::EqValidity);
-    let column = to_pa(column, expr_arena, schema, list_limit)?;
+    let column_node = column;
+    let column = to_pa(column, expr_arena, schema, list_limit, dialect)?;
 
     Some(if lv.is_null() {
         if eq {
@@ -442,7 +665,14 @@ fn validity_comparison_to_pa(
             format!("~({column}).is_null()")
         }
     } else {
-        let literal = to_pa(literal, expr_arena, schema, list_limit)?;
+        let literal = to_pa_beside(
+            literal,
+            column_node,
+            expr_arena,
+            schema,
+            list_limit,
+            dialect,
+        )?;
 
         // A null column value is not equal to a non-null literal, whereas the
         // plain comparison would evaluate to null.
@@ -462,14 +692,15 @@ fn boolean_operands_to_pa(
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
     list_limit: Option<usize>,
+    dialect: Dialect,
 ) -> Option<(String, String)> {
     if !(returns_boolean(left, expr_arena) && returns_boolean(right, expr_arena)) {
         return None;
     }
 
     Some((
-        to_pa(left, expr_arena, schema, list_limit)?,
-        to_pa(right, expr_arena, schema, list_limit)?,
+        to_pa(left, expr_arena, schema, list_limit, dialect)?,
+        to_pa(right, expr_arena, schema, list_limit, dialect)?,
     ))
 }
 
@@ -688,6 +919,15 @@ fn anyvalue_to_py<'py>(
     }
 }
 
+/// Whether the expression is a half float column. PyArrow has no kernels comparing
+/// one to a wider float.
+fn is_float16_column(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    matches!(
+        expr_arena.get(node),
+        AExpr::Column(name) if matches!(schema.get(name), Some(DataType::Float16))
+    )
+}
+
 #[cfg(feature = "is_in")]
 fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
@@ -722,8 +962,14 @@ fn series_to_pyarrow_isin<'py>(
         return needle.call_method1("isin", (values,)).ok();
     }
 
+    // Polars' membership matches every NaN, PyArrow's `isin` only one of the same
+    // bit pattern, and neither `is_nan` nor Parquet row group pruning (which
+    // ignores NaN in the statistics) can stand in: keep NaN lists in Polars.
     let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
     for av in haystack.iter() {
+        if av.is_nan() {
+            return None;
+        }
         items.push(anyvalue_to_py(py, av, lance_semantics)?);
     }
     needle
@@ -731,11 +977,441 @@ fn series_to_pyarrow_isin<'py>(
         .ok()
 }
 
+/// The dtype whose values a membership list holds: a `Categorical` or `Enum` is matched by its
+/// strings.
+fn membership_dtype(dtype: &DataType) -> DataType {
+    #[cfg(feature = "dtype-categorical")]
+    if matches!(dtype, DataType::Categorical(..) | DataType::Enum(..)) {
+        return DataType::String;
+    }
+    dtype.clone()
+}
+
+/// Whether the node is a column or struct field of dtype `UInt64`.
+fn is_uint64(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Column(name) => schema.get(name) == Some(&DataType::UInt64),
+        #[cfg(feature = "dtype-struct")]
+        AExpr::Function {
+            function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+            ..
+        } => expr_arena
+            .get(node)
+            .to_dtype(&ToFieldContext::new(expr_arena, schema))
+            .is_ok_and(|dtype| dtype == DataType::UInt64),
+        _ => false,
+    }
+}
+
+/// The class of values an operand holds, for the dtypes a predicate may be pushed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Int,
+    /// `Float32` and `Float64` only, and only in the tests listed at [`Allowlist`].
+    Float,
+    Boolean,
+    String,
+    /// `Categorical` and `Enum`: Arrow evaluates the comparison with a string on the
+    /// dictionary, which is `==`, `!=` and `is_in` only (the order of categories is not the
+    /// order of strings).
+    Categorical,
+    Date,
+    Datetime,
+}
+
+fn kind_of(dtype: &DataType) -> Option<Kind> {
+    Some(match dtype {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Kind::Int,
+        DataType::Float32 | DataType::Float64 => Kind::Float,
+        DataType::Boolean => Kind::Boolean,
+        DataType::String => Kind::String,
+        #[cfg(feature = "dtype-categorical")]
+        DataType::Categorical(..) | DataType::Enum(..) => Kind::Categorical,
+        DataType::Date => Kind::Date,
+        DataType::Datetime(..) => Kind::Datetime,
+        _ => return None,
+    })
+}
+
+/// A literal operand.
+struct Lit {
+    dtype: DataType,
+    is_null: bool,
+    /// NaN or infinite.
+    non_finite: bool,
+    /// An integer that is a `u64` (not negative).
+    fits_u64: bool,
+}
+
+/// The predicates pushed to PyArrow (the object converter, [`aexpr_to_pyarrow`], and the
+/// string form of [`PaTarget::PyArrow`]): a node is pushed only if it is in this grammar, and
+/// everything else stays in Polars, which gives the same rows. Both converters ask this one
+/// checker, so they cannot differ on what is pushed.
+///
+/// PyArrow prunes Parquet row groups by min/max statistics, which ignore NaN, and takes a
+/// row group whose non-NaN values satisfy a test to satisfy it entirely, and PyArrow and
+/// Lance differ from Polars for nulls in places a negation shows. Hence:
+///
+/// * `&` and `|` anywhere. `~` only over a node that is exact when negated: the checks below
+///   that need "every ancestor is `&` or `|`" (`and_or_only`) are false below a `~`.
+/// * An operand is a column or a chain of struct fields (`FieldByName`) of an integer,
+///   `Boolean`, `String`, `Date`, `Datetime` or (restricted below) `Float32`/`Float64` dtype
+///   (`is_null` takes any dtype but nested and extension ones),
+///   a literal of the same kind on the other side (or, but for floats, a second operand of the
+///   same dtype), or a `Categorical`/`Enum` operand and a string literal. Float16, Decimal,
+///   Time, Duration, Binary, nested and extension dtypes, casts, arithmetic, functions, Xor, and
+///   a comparison of tests stay in Polars.
+/// * `==`, `!=`, `<`, `<=`, `>`, `>=` (`==`, `!=` for `Boolean`), `eq_missing` and
+///   `ne_missing` against a literal (for non-floats), `is_in` and `is_between` of an operand
+///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself. A `Categorical`
+///   or `Enum` operand only with `==`, `!=` and `is_in` of strings. Only the string form of
+///   PyArrow also has `starts_with` of a `String` operand and a literal.
+/// * Integer literals beside a `UInt64` operand must be non-negative, and are written as
+///   `UInt64` scalars (an `is_in` list holds values up to `i64::MAX`). The string form writes
+///   timestamps and dates as typed scalars and arrays, as Python datetimes have a smaller
+///   range and precision.
+/// * Float tests (`==`, `<`, `<=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
+///   only if `and_or_only`, against finite literals; `is_in` lists without NaN. Not `>` and
+///   `>=` (NaN is greater than all in Polars, false in Arrow) or `!=`.
+/// * An `is_in` list with a null and `nulls_equal` stays in Polars; for Lance a `nulls_equal`
+///   `is_in` needs `and_or_only` (its `IN` gives null for a null needle, Polars `false`).
+#[cfg_attr(not(feature = "is_in"), allow(dead_code))]
+pub(crate) struct Allowlist<'a> {
+    expr_arena: &'a Arena<AExpr>,
+    schema: &'a Schema,
+    /// Lance semantics, see [`aexpr_to_pyarrow_with_native_temporal_fields`].
+    lance: bool,
+    /// The columns known to be natively typed Arrow date32 or timestamp[ms/us/ns]: other
+    /// temporal columns are not pushed (see [`aexpr_to_pyarrow_with_native_temporal_fields`]).
+    /// `None` if that is not known: every temporal column is.
+    native_temporal_fields: Option<&'a [PlSmallStr]>,
+    /// The columns whose Arrow type is an extension type, which PyArrow has no kernels for
+    /// comparing with the storage type.
+    extension_fields: &'a [PlSmallStr],
+    list_limit: Option<usize>,
+    /// Whether `starts_with` of a string operand and a literal is pushed: it is written by the
+    /// string form only.
+    starts_with: bool,
+}
+
+impl<'a> Allowlist<'a> {
+    pub(crate) fn new(
+        expr_arena: &'a Arena<AExpr>,
+        schema: &'a Schema,
+        lance: bool,
+        native_temporal_fields: Option<&'a [PlSmallStr]>,
+        extension_fields: &'a [PlSmallStr],
+        list_limit: Option<usize>,
+        starts_with: bool,
+    ) -> Self {
+        Self {
+            expr_arena,
+            schema,
+            lance,
+            native_temporal_fields,
+            extension_fields,
+            list_limit,
+            starts_with,
+        }
+    }
+
+    /// Whether the predicate node may be pushed. `and_or_only`: every ancestor is `&` or `|`.
+    #[cfg_attr(not(feature = "is_in"), allow(unused_variables))]
+    pub(crate) fn allows(&self, node: Node, and_or_only: bool) -> bool {
+        match self.expr_arena.get(node) {
+            AExpr::BinaryExpr { left, right, op } => match op {
+                Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr => {
+                    self.allows(*left, and_or_only) && self.allows(*right, and_or_only)
+                },
+                Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq => self.comparison(*left, *right, *op, and_or_only),
+                Operator::EqValidity | Operator::NotEqValidity => {
+                    self.validity_comparison(*left, *right)
+                },
+                _ => false,
+            },
+            AExpr::Function {
+                function: function_expr @ IRFunctionExpr::Boolean(function),
+                input,
+                ..
+            } => match (function, input.as_slice()) {
+                (IRBooleanFunction::Not, [input]) => self.allows(input.node(), false),
+                (IRBooleanFunction::IsNull | IRBooleanFunction::IsNotNull, [input]) => {
+                    self.nullable_operand(input.node())
+                },
+                #[cfg(feature = "is_in")]
+                (IRBooleanFunction::IsIn { nulls_equal, .. }, [needle, haystack]) => self.is_in(
+                    function_expr,
+                    needle.node(),
+                    haystack.node(),
+                    *nulls_equal,
+                    and_or_only,
+                ),
+                #[cfg(feature = "is_between")]
+                (IRBooleanFunction::IsBetween { .. }, [input, lower, upper]) => {
+                    self.is_between(input.node(), lower.node(), upper.node(), and_or_only)
+                },
+                _ => false,
+            },
+            #[cfg(feature = "strings")]
+            AExpr::Function {
+                function: IRFunctionExpr::StringExpr(IRStringFunction::StartsWith),
+                input,
+                ..
+            } => match input.as_slice() {
+                [operand, prefix] => {
+                    self.starts_with
+                        && self
+                            .operand(operand.node())
+                            .is_some_and(|(_, kind)| kind == Kind::String)
+                        && self
+                            .literal(prefix.node())
+                            .is_some_and(|lit| !lit.is_null && lit.dtype == DataType::String)
+                },
+                _ => false,
+            },
+            // A boolean operand as a predicate.
+            _ => self
+                .operand(node)
+                .is_some_and(|(_, kind)| kind == Kind::Boolean),
+        }
+    }
+
+    /// The root column of an operand and its dtype.
+    fn operand_dtype(&self, node: Node) -> Option<(&'a PlSmallStr, bool, DataType)> {
+        let (root, nested) = self.operand_root(node)?;
+        if self.extension_fields.contains(root) {
+            return None;
+        }
+        let dtype = if nested {
+            self.expr_arena
+                .get(node)
+                .to_dtype(&ToFieldContext::new(self.expr_arena, self.schema))
+                .ok()?
+        } else {
+            self.schema.get(root)?.clone()
+        };
+        Some((root, nested, dtype))
+    }
+
+    /// Whether `is_null` can be asked of the operand: which values are null does not
+    /// depend on the dtype, but for a nested one or an extension type.
+    fn nullable_operand(&self, node: Node) -> bool {
+        self.operand_dtype(node)
+            .is_some_and(|(_, _, dtype)| !dtype.is_nested() && !dtype.is_extension())
+    }
+
+    /// The dtype and kind of a column or struct field operand.
+    fn operand(&self, node: Node) -> Option<(DataType, Kind)> {
+        let (root, nested, dtype) = self.operand_dtype(node)?;
+        let kind = kind_of(&dtype)?;
+        // Other temporal fields of a scan may be stored as a type Arrow compares
+        // differently (date64, timestamp[s]), and there is no telling for a struct field.
+        if matches!(kind, Kind::Date | Kind::Datetime)
+            && (nested
+                || self
+                    .native_temporal_fields
+                    .is_some_and(|f| !f.contains(root)))
+        {
+            return None;
+        }
+        Some((dtype, kind))
+    }
+
+    /// The root column of a column or struct field operand, and whether it is nested.
+    fn operand_root(&self, node: Node) -> Option<(&'a PlSmallStr, bool)> {
+        match self.expr_arena.get(node) {
+            AExpr::Column(name) => Some((name, false)),
+            #[cfg(feature = "dtype-struct")]
+            AExpr::Function {
+                function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+                input,
+                ..
+            } => Some((self.operand_root(input.first()?.node())?.0, true)),
+            _ => None,
+        }
+    }
+
+    fn literal(&self, node: Node) -> Option<Lit> {
+        let AExpr::Literal(lv) = self.expr_arena.get(node) else {
+            return None;
+        };
+        if matches!(lv, LiteralValue::Series(_)) {
+            return None;
+        }
+        let av = lv.to_any_value()?;
+        if matches!(av, AnyValue::Null) {
+            return Some(Lit {
+                dtype: DataType::Null,
+                is_null: true,
+                non_finite: false,
+                fits_u64: false,
+            });
+        }
+        let dtype = any_value_dtype(&av)?;
+        let fits_u64 = dtype.is_integer() && av.extract::<u64>().is_some();
+        let non_finite = dtype.is_float() && av.extract::<f64>().is_none_or(|v| !v.is_finite());
+        Some(Lit {
+            is_null: false,
+            non_finite,
+            fits_u64,
+            dtype,
+        })
+    }
+
+    /// A non-null literal that compares with an operand of this dtype as itself.
+    fn comparable(kind: Kind, dtype: &DataType, lit: &Lit) -> bool {
+        if lit.is_null {
+            return false;
+        }
+        match kind {
+            // Arrow compares a `UInt64` with an `Int64` as `Int64`, and fails for values beyond it:
+            // the literal is written as a `UInt64` (see `is_uint64`).
+            Kind::Int => lit.dtype.is_integer() && (*dtype != DataType::UInt64 || lit.fits_u64),
+            Kind::Float => (lit.dtype.is_float() || lit.dtype.is_integer()) && !lit.non_finite,
+            Kind::Boolean => lit.dtype == DataType::Boolean,
+            Kind::String | Kind::Categorical => lit.dtype == DataType::String,
+            Kind::Date => lit.dtype == DataType::Date,
+            Kind::Datetime => lit.dtype == *dtype,
+        }
+    }
+
+    /// The operand and the literal compared with it, whichever side they are on.
+    fn operand_and_literal(&self, left: Node, right: Node) -> Option<((DataType, Kind), Lit)> {
+        match (self.operand(left), self.operand(right)) {
+            (Some(operand), None) => Some((operand, self.literal(right)?)),
+            (None, Some(operand)) => Some((operand, self.literal(left)?)),
+            _ => None,
+        }
+    }
+
+    fn comparison(&self, left: Node, right: Node, op: Operator, and_or_only: bool) -> bool {
+        // Two operands of the same dtype.
+        if let (Some((l_dtype, l_kind)), Some((r_dtype, _))) =
+            (self.operand(left), self.operand(right))
+        {
+            return l_dtype == r_dtype
+                && !matches!(l_kind, Kind::Float | Kind::Categorical)
+                && (l_kind != Kind::Boolean || matches!(op, Operator::Eq | Operator::NotEq));
+        }
+        let Some(((dtype, kind), lit)) = self.operand_and_literal(left, right) else {
+            return false;
+        };
+        // As the operand is on the left.
+        let op = if self.literal(left).is_some() {
+            match op {
+                Operator::Lt => Operator::Gt,
+                Operator::LtEq => Operator::GtEq,
+                Operator::Gt => Operator::Lt,
+                Operator::GtEq => Operator::LtEq,
+                op => op,
+            }
+        } else {
+            op
+        };
+        Self::comparable(kind, &dtype, &lit)
+            && match kind {
+                Kind::Boolean | Kind::Categorical => matches!(op, Operator::Eq | Operator::NotEq),
+                // `!=` is the negation of `==`, and NaN is greater than every number in Polars
+                // where Arrow's `>` and `>=` are false for it.
+                Kind::Float => {
+                    and_or_only && matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq)
+                },
+                _ => true,
+            }
+    }
+
+    fn validity_comparison(&self, left: Node, right: Node) -> bool {
+        let Some(((dtype, kind), lit)) = self.operand_and_literal(left, right) else {
+            return false;
+        };
+        !matches!(kind, Kind::Float | Kind::Categorical)
+            && (lit.is_null || Self::comparable(kind, &dtype, &lit))
+    }
+
+    #[cfg(feature = "is_in")]
+    fn is_in(
+        &self,
+        function: &IRFunctionExpr,
+        needle: Node,
+        haystack: Node,
+        nulls_equal: bool,
+        and_or_only: bool,
+    ) -> bool {
+        let Some((dtype, kind)) = self.operand(needle) else {
+            return false;
+        };
+        let AExpr::Literal(lv) = self.expr_arena.get(haystack) else {
+            return false;
+        };
+        let Some(haystack) = needle_isin_haystack(
+            function,
+            &membership_dtype(&dtype),
+            lv,
+            nulls_equal,
+            self.list_limit,
+        ) else {
+            return false;
+        };
+        let IsInHaystack::Series(haystack) = haystack else {
+            // The empty list is `false` (or null).
+            return true;
+        };
+        // A null in the list, matched by `nulls_equal` only, has no Arrow type of the
+        // column's (a list of nulls only is an Arrow null array), and Lance's `IN` never
+        // matches one.
+        if nulls_equal && haystack.null_count() > 0 {
+            return false;
+        }
+        // Lance's `IN` gives null for a null needle where `nulls_equal` gives `false`.
+        if self.lance && nulls_equal && !and_or_only {
+            return false;
+        }
+        // Written as a Python list of `int64`, which Arrow casts to the column's type.
+        if dtype == DataType::UInt64
+            && haystack
+                .iter()
+                .any(|av| !av.is_null() && av.extract::<i64>().is_none())
+        {
+            return false;
+        }
+        if kind == Kind::Float {
+            return and_or_only
+                && haystack.iter().all(|av| {
+                    !av.is_null() && !av.is_nan() && av.extract::<f64>().is_some_and(f64::is_finite)
+                });
+        }
+        true
+    }
+
+    #[cfg(feature = "is_between")]
+    fn is_between(&self, input: Node, lower: Node, upper: Node, and_or_only: bool) -> bool {
+        let Some((dtype, kind)) = self.operand(input) else {
+            return false;
+        };
+        (and_or_only || kind != Kind::Float)
+            && !matches!(kind, Kind::Boolean | Kind::Categorical)
+            && [lower, upper].into_iter().all(|bound| {
+                self.literal(bound)
+                    .is_some_and(|lit| Self::comparable(kind, &dtype, &lit))
+            })
+    }
+}
+
 // Convert an AExpr predicate to a pyarrow expression using python.
 //
-// `schema` is the scan output schema, used to resolve column dtypes so that
-// only arithmetic provably equivalent to Polars' is lowered (see
-// [`is_float64_arithmetic`]).
+// `schema` is the scan output schema, used to resolve column dtypes.
 pub fn aexpr_to_pyarrow<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
@@ -755,15 +1431,14 @@ pub fn aexpr_to_pyarrow<'py>(
     )
 }
 
-/// Lower a predicate using the fields known to be natively typed Arrow
-/// timestamp[ms/us/ns] or date32. Other temporal fields stay in Polars, as does any use of a
-/// field whose Arrow type is an extension type.
+/// Lower a predicate the [`Allowlist`] admits, given the fields known to be natively typed
+/// Arrow timestamp[ms/us/ns] or date32 (other temporal fields stay in Polars, as does any use
+/// of a field whose Arrow type is an extension type).
 ///
 /// `lance_semantics` is set for Lance, which differs from PyArrow: it converts timestamp
 /// literals to nanoseconds, so zoned literals beyond that range stay in Polars and zoned
 /// `is_in` lists of whole microseconds are given in microseconds, the only form it can use
-/// its index for; and its `IN` list never matches a null, so a `nulls_equal` list with a
-/// null stays in Polars, as does one without a null unless every ancestor is `&` or `|`.
+/// its index for; and its `IN` list never matches a null (see [`Allowlist`]).
 #[allow(clippy::too_many_arguments)]
 pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     py: Python<'py>,
@@ -775,111 +1450,124 @@ pub fn aexpr_to_pyarrow_with_native_temporal_fields<'py>(
     arrow_extension_fields: &[PlSmallStr],
     lance_semantics: bool,
 ) -> Option<Bound<'py, PyAny>> {
-    aexpr_to_pyarrow_impl(
-        py,
-        pc,
-        predicate,
+    Allowlist::new(
         expr_arena,
         schema,
-        arrow_native_temporal_fields,
-        arrow_extension_fields,
         lance_semantics,
-        true,
+        Some(arrow_native_temporal_fields),
+        arrow_extension_fields,
+        Some(LIST_ITEM_LIMIT),
+        false,
     )
+    .allows(predicate, true)
+    .then_some(())?;
+    aexpr_to_pyarrow_impl(py, pc, predicate, expr_arena, schema, lance_semantics, true)
 }
 
-// `null_as_false` is set when a null result filters out the row just like
-// `false` does, so the conversion may give `false` where Polars gives null.
-#[allow(clippy::too_many_arguments)]
+/// Writes a node the [`Allowlist`] admitted. `and_or_only`: every ancestor is `&` or `|`,
+/// so a null result filters out the row just like `false` does and the conversion may give
+/// `false` where Polars gives null.
 fn aexpr_to_pyarrow_impl<'py>(
     py: Python<'py>,
     pc: &Bound<'py, PyAny>,
     node: Node,
     expr_arena: &Arena<AExpr>,
     schema: &Schema,
-    arrow_native_temporal_fields: &[PlSmallStr],
-    arrow_extension_fields: &[PlSmallStr],
     lance_semantics: bool,
-    null_as_false: bool,
+    and_or_only: bool,
 ) -> Option<Bound<'py, PyAny>> {
-    let convert_with_null_policy = |node, null_as_false| {
+    let convert_below = |node, and_or_only| {
         aexpr_to_pyarrow_impl(
             py,
             pc,
             node,
             expr_arena,
             schema,
-            arrow_native_temporal_fields,
-            arrow_extension_fields,
             lance_semantics,
-            null_as_false,
+            and_or_only,
         )
     };
-    let convert = |node| convert_with_null_policy(node, false);
-    let is_native_temporal_field = |node| matches!(expr_arena.get(node), AExpr::Column(name) if arrow_native_temporal_fields.contains(name));
-    // PyArrow has no kernels comparing an extension type with its storage type, and a field
-    // loaded as its storage has no such marker left in the schema.
-    let is_extension_column = |node| {
-        matches!(
-            expr_arena.get(node),
-            AExpr::Column(name)
-                if arrow_extension_fields.contains(name)
-                    || schema.get(name).is_some_and(DataType::is_extension)
-        )
-    };
-    let is_comparable = |node| {
-        let AExpr::Column(name) = expr_arena.get(node) else {
-            return true;
-        };
-        match schema.get(name) {
-            // Arrow date64 and timestamp[s] import as Datetime(ms) and Arrow can
-            // compare their original values differently, or overflow scaling
-            // seconds. Only fields known to be natively typed are pushed.
-            Some(DataType::Datetime(..) | DataType::Date) => is_native_temporal_field(node),
-            _ => true,
+    let convert = |node| convert_below(node, false);
+    // An integer literal compared with a `UInt64` column is a `UInt64` scalar: Arrow compares
+    // it with an `Int64` one as `Int64` and fails for a value beyond that.
+    let convert_beside = |node, other, and_or_only| {
+        if is_uint64(other, expr_arena, schema)
+            && let AExpr::Literal(lv) = expr_arena.get(node)
+            && let Some(av) = lv.to_any_value()
+            && any_value_dtype(&av).is_some_and(|dtype| dtype.is_integer())
+        {
+            let pa = py.import("pyarrow").ok()?;
+            let scalar = pa
+                .call_method1(
+                    "scalar",
+                    (av.extract::<u64>()?, pa.call_method0("uint64").ok()?),
+                )
+                .ok()?;
+            return pc.call_method1("scalar", (scalar,)).ok();
         }
+        convert_below(node, and_or_only)
     };
     match expr_arena.get(node) {
         AExpr::BinaryExpr { left, right, op } => {
-            if matches!(op, Operator::Xor) {
-                if !(returns_boolean(*left, expr_arena) && returns_boolean(*right, expr_arena)) {
-                    return None;
-                }
-
-                let l = convert(*left)?;
-                let r = convert(*right)?;
-                let any = l.call_method1("__or__", (&r,)).ok()?;
-                let both = l
-                    .call_method1("__and__", (&r,))
-                    .ok()?
-                    .call_method0("__invert__")
-                    .ok()?;
-
-                return any.call_method1("__and__", (both,)).ok();
+            match op {
+                Operator::EqValidity | Operator::NotEqValidity => {
+                    // `eq_missing` and `ne_missing` of an operand and a literal.
+                    let (operand, literal) = match expr_arena.get(*left) {
+                        AExpr::Literal(_) => (*right, *left),
+                        _ => (*left, *right),
+                    };
+                    let column = convert(operand)?;
+                    let is_null = column.call_method0("is_null").ok()?;
+                    let eq = matches!(op, Operator::EqValidity);
+                    if matches!(expr_arena.get(literal), AExpr::Literal(lv) if lv.is_null()) {
+                        return if eq {
+                            Some(is_null)
+                        } else {
+                            is_null.call_method0("__invert__").ok()
+                        };
+                    }
+                    let literal = convert_beside(literal, operand, false)?;
+                    // A null operand is not equal to a non-null literal, whereas the plain
+                    // comparison gives null.
+                    return if eq {
+                        column
+                            .call_method1("__eq__", (literal,))
+                            .ok()?
+                            .call_method1("__and__", (is_null.call_method0("__invert__").ok()?,))
+                            .ok()
+                    } else {
+                        column
+                            .call_method1("__ne__", (literal,))
+                            .ok()?
+                            .call_method1("__or__", (is_null,))
+                            .ok()
+                    };
+                },
+                _ => {},
             }
-
             let method = binary_op_method(op)?;
-            if op.is_comparison() && !(is_comparable(*left) && is_comparable(*right)) {
-                return None;
-            }
-            reject_inexact_arithmetic(*left, *right, *op, expr_arena, schema)?;
-
             // Under Kleene logic a null operand of `&` or `|` gives the same
             // filter result as a `false` one.
-            let operand_null_as_false = null_as_false
-                && matches!(
-                    op,
-                    Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
-                );
-            let l = convert_with_null_policy(*left, operand_null_as_false)?;
-            let r = convert_with_null_policy(*right, operand_null_as_false)?;
+            let is_and_or = matches!(
+                op,
+                Operator::And | Operator::Or | Operator::LogicalAnd | Operator::LogicalOr
+            );
+            let operands_and_or_only = and_or_only && is_and_or;
+            let l = convert_beside(*left, *right, operands_and_or_only)?;
+            let r = convert_beside(*right, *left, operands_and_or_only)?;
             l.call_method1(method, (r,)).ok()
         },
-        AExpr::Column(name) => {
-            if is_extension_column(node) {
-                return None;
-            }
-            pc.call_method1("field", (name,)).ok()
+        AExpr::Column(name) => pc.call_method1("field", (name,)).ok(),
+        #[cfg(feature = "dtype-struct")]
+        AExpr::Function {
+            function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+            ..
+        } => {
+            let path = struct_field_path(node, expr_arena)?;
+            pc.getattr("field")
+                .ok()?
+                .call1(pyo3::types::PyTuple::new(py, path.iter().map(|n| n.as_str())).ok()?)
+                .ok()
         },
         AExpr::Literal(LiteralValue::Series(_)) => None,
         AExpr::Literal(lv) => {
@@ -895,42 +1583,25 @@ fn aexpr_to_pyarrow_impl<'py>(
             ..
         } => {
             let needle_node = input.first()?.node();
-            if !is_comparable(needle_node) {
-                return None;
-            }
             let col = convert(needle_node)?;
-            let rhs_node = input.get(1)?.node();
-
-            let AExpr::Literal(lv) = expr_arena.get(rhs_node) else {
+            let AExpr::Literal(lv) = expr_arena.get(input.get(1)?.node()) else {
                 return None;
             };
-            let needle = input[0].dtype(schema, expr_arena).ok()?;
+            let needle = membership_dtype(input[0].dtype(schema, expr_arena).ok()?);
             let isin = match needle_isin_haystack(
                 function,
-                needle,
+                &needle,
                 lv,
                 *nulls_equal,
                 Some(LIST_ITEM_LIMIT),
             )? {
                 IsInHaystack::Empty => pc.call_method1("scalar", (false,)).ok()?,
-                // PyArrow's `isin` matches a null needle against a null in the list, as
-                // `nulls_equal` does, but Lance's `IN` list never matches a null.
-                IsInHaystack::Series(s)
-                    if lance_semantics && *nulls_equal && s.null_count() > 0 =>
-                {
-                    return None;
-                },
-                // Lance gives null for a null needle where `nulls_equal` gives `false`, which
-                // only a filter that takes null as `false` does not tell apart.
-                IsInHaystack::Series(_) if lance_semantics && *nulls_equal && !null_as_false => {
-                    return None;
-                },
                 IsInHaystack::Series(s) => series_to_pyarrow_isin(py, &col, &s, lance_semantics)?,
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
             // Plain `isin` is kept where possible, as readers such as Lance only
             // use their indices for that form.
-            if *nulls_equal || null_as_false {
+            if *nulls_equal || and_or_only {
                 return Some(isin);
             }
 
@@ -947,11 +1618,6 @@ fn aexpr_to_pyarrow_impl<'py>(
             input,
             ..
         } => {
-            if !matches!(expr_arena.get(input.first()?.node()), AExpr::Column(_))
-                || !input.iter().all(|expr| is_comparable(expr.node()))
-            {
-                return None;
-            }
             let col = convert(input.first()?.node())?;
             let left_method = match closed {
                 ClosedInterval::None | ClosedInterval::Right => "__gt__",
@@ -962,8 +1628,8 @@ fn aexpr_to_pyarrow_impl<'py>(
                 ClosedInterval::Both | ClosedInterval::Right => "__le__",
             };
 
-            let lower = convert(input.get(1)?.node())?;
-            let upper = convert(input.get(2)?.node())?;
+            let lower = convert_beside(input.get(1)?.node(), input.first()?.node(), false)?;
+            let upper = convert_beside(input.get(2)?.node(), input.first()?.node(), false)?;
 
             let lower_cmp = col.call_method1(left_method, (lower,)).ok()?;
             let upper_cmp = col.call_method1(right_method, (upper,)).ok()?;
@@ -972,17 +1638,7 @@ fn aexpr_to_pyarrow_impl<'py>(
         AExpr::Function {
             function, input, ..
         } => {
-            let input = input.first()?;
-            if matches!(
-                function, // note: only applies to primitive (non-decimal) numeric types
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNan | IRBooleanFunction::IsNotNan)
-            ) {
-                let dtype = input.dtype(schema, expr_arena).ok()?;
-                if !dtype.is_primitive_numeric() && !dtype.is_null() {
-                    return None;
-                }
-            }
-            let input = convert(input.node())?;
+            let input = convert(input.first()?.node())?;
 
             match function {
                 IRFunctionExpr::Boolean(IRBooleanFunction::Not) => {
@@ -994,14 +1650,6 @@ fn aexpr_to_pyarrow_impl<'py>(
                 },
                 IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNull) => input
                     .call_method0("is_null")
-                    .ok()?
-                    .call_method0("__invert__")
-                    .ok(),
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNan) => {
-                    input.call_method0("is_nan").ok()
-                },
-                IRFunctionExpr::Boolean(IRBooleanFunction::IsNotNan) => input
-                    .call_method0("is_nan")
                     .ok()?
                     .call_method0("__invert__")
                     .ok(),
