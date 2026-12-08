@@ -1137,6 +1137,18 @@ impl<'a> Allowlist<'a> {
         let Some(((dtype, kind), lit)) = self.operand_and_literal(left, right) else {
             return false;
         };
+        // As the operand is on the left.
+        let op = if self.literal(left).is_some() {
+            match op {
+                Operator::Lt => Operator::Gt,
+                Operator::LtEq => Operator::GtEq,
+                Operator::Gt => Operator::Lt,
+                Operator::GtEq => Operator::LtEq,
+                op => op,
+            }
+        } else {
+            op
+        };
         Self::comparable(kind, &dtype, &lit)
             && match kind {
                 Kind::Boolean => matches!(op, Operator::Eq | Operator::NotEq),

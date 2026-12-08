@@ -1782,6 +1782,7 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         s.ne_missing("a"),
         ~s.eq_missing("a"),
         g < 0.5,
+        pl.lit(0.5) >= g,
         (g <= 0.5) | (i == 1),
         (g < 0.5) & (i == 1),
         g.is_in([1.0, 2.0]) | s.is_null(),
@@ -1810,6 +1811,7 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
         # NaN is greater than any number in Polars, but not in Arrow.
         f > 0.5,
         f >= 0.5,
+        pl.lit(0.5) < f,
         (f > 0.5) | (i == 1),
         ~(f <= 0.5),
         ~f.is_between(0, 1),
@@ -1860,12 +1862,18 @@ def test_pyarrow_predicate_converters_agree_with_polars() -> None:
 
 def test_pyarrow_dataset_float_greater_than_keeps_nan_rows() -> None:
     # NaN is greater than any number in Polars, but not for Arrow's `>` and `>=`.
-    table = pa.table({"f": [1.0, float("nan"), None, 0.0]})
-    scan = pl.scan_pyarrow_dataset(ds.dataset(table))
+    df = pl.DataFrame({"f": [1.0, float("nan"), None, 0.0]})
+    scan = pl.scan_pyarrow_dataset(
+        ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
+    )
     f = pl.col("f")
-    for predicate in (f > 0.5, f >= 0.5, ~(f <= 0.5), ~f.is_between(0, 1)):
-        assert_frame_equal(
-            scan.filter(predicate).collect(),
-            pl.from_arrow(table).filter(predicate),  # type: ignore[union-attr]
-        )
-    assert scan.filter(f > 0.5).collect().height == 2
+    for predicate in (
+        f > 0.5,
+        f >= 0.5,
+        pl.lit(0.5) < f,
+        pl.lit(0.5) <= f,
+        ~(f <= 0.5),
+        ~f.is_between(0, 1),
+    ):
+        assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+    assert df.filter(f > 0.5).height == 2
