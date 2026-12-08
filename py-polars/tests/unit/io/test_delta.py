@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import re
@@ -25,6 +26,7 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._dataset import (
     DeltaDataset,
+    _add_actions_by_path,
     _source_sizes,
     _table_root,
 )
@@ -36,7 +38,7 @@ from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_frame_not_equal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from polars._typing import TimeUnit
     from tests.conftest import PlMonkeyPatch
@@ -1263,6 +1265,49 @@ def test_delta_dataset_does_not_pickle_table_object(tmp_path: Path) -> None:
     assert_frame_equal(dataset.to_dataset_scan()[0].collect(), df)
 
 
+@pytest.mark.write_disk
+def test_delta_pyarrow_scan_lists_fragments_only_for_a_predicate(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+    from unittest import mock
+
+    pl.DataFrame({"row_index": [0, 1, 2]}).write_delta(tmp_path)
+    dataset = dataclasses.replace(
+        new_pl_delta_dataset(DeltaTable(tmp_path)), use_pyarrow=True
+    )
+    listed = 0
+
+    class CountingDataset:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def get_fragments(self, *a: Any, **kw: Any) -> Any:
+            nonlocal listed
+            listed += 1
+            return self.inner.get_fragments(*a, **kw)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    orig = DeltaTable.to_pyarrow_dataset
+
+    def wrapped(self: DeltaTable, *a: Any, **kw: Any) -> Any:
+        return CountingDataset(orig(self, *a, **kw))
+
+    with mock.patch.object(DeltaTable, "to_pyarrow_dataset", wrapped):
+        assert dataset.to_dataset_scan() is not None
+        assert listed == 0
+
+        assert (
+            dataset.to_dataset_scan(
+                pyarrow_predicate="pa.dataset.field('row_index') > 0"
+            )
+            is not None
+        )
+        assert listed == 1
+
+
 def _write_column_mapped_delta_table(root: Path, protocol: dict[str, Any]) -> None:
     """Hand-write a Delta table with column mapping mode "name"."""
     import json
@@ -1674,6 +1719,331 @@ def test_scan_delta_predicate_pushdown_struct_is_not_null(
 
 
 @pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_files_without_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import polars.io.delta._dataset
+
+    # A file without statistics for a column gets the guarantee `column >= null`
+    # from deltalake, so PyArrow would skip it for any filter on that column.
+    # The first file has statistics for `a` only, the second for `a` and `b`.
+    path = tmp_path / "partial"
+    write_deltalake(
+        path,
+        pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    DeltaTable(path).alter.set_table_properties(
+        {"delta.dataSkippingNumIndexedCols": "2"}
+    )
+    write_deltalake(path, pa.table({"a": [4], "b": [40]}), mode="append")
+
+    # A column added later has no statistics in the earlier file.
+    merged = tmp_path / "merged"
+    pl.DataFrame({"a": [0, 1, 2]}).write_delta(merged)
+    pl.DataFrame({"a": [3, 4], "new": [1, 2]}).write_delta(
+        merged, mode="append", delta_write_options={"schema_mode": "merge"}
+    )
+
+    pushed = []
+    original = polars.io.delta._dataset._safe_pyarrow_predicate
+
+    def spy(*args: Any) -> str | None:
+        pushed.append(original(*args))
+        return pushed[-1]
+
+    plmonkeypatch.setattr(polars.io.delta._dataset, "_safe_pyarrow_predicate", spy)
+
+    for table, predicate in [
+        (path, pl.col("b") > 15),
+        (path, pl.col("b") == 20),
+        (path, (pl.col("b") == 20) & (pl.col("a") > 0)),
+        (merged, pl.col("new").is_null()),
+        (merged, pl.col("new") > 1),
+    ]:
+        df = pl.read_delta(table)
+        out = pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(out, df.filter(predicate), check_row_order=False)
+    assert pushed == [None, None, "(pa.compute.field('a') > 0)", None, None]
+
+    # Every file has statistics for `a`: the PyArrow predicate is kept.
+    pushed.clear()
+    predicate = pl.col("a") > 1
+    out = pl.scan_delta(path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(
+        out, pl.read_delta(path).filter(predicate), check_row_order=False
+    )
+    assert pushed == ["(pa.compute.field('a') > 1)"]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_table_refreshed_during_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Version 2 has a file without statistics for `b`, which PyArrow would skip for
+    # any filter on `b`. Version 3 replaces both files with one with complete
+    # statistics.
+    path = tmp_path / "refreshed"
+    write_deltalake(
+        path,
+        pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    DeltaTable(path).alter.set_table_properties(
+        {"delta.dataSkippingNumIndexedCols": "2"}
+    )
+    write_deltalake(path, pa.table({"a": [4], "b": [40]}), mode="append")
+    write_deltalake(path, pa.table({"a": [99], "b": [99]}), mode="overwrite")
+
+    table = DeltaTable(path, version=2)
+    predicate = pl.col("b") > 15
+    expected = pl.DataFrame({"a": [2, 3, 4], "b": [20, 30, 40]})
+    assert_frame_equal(
+        pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect(),
+        expected,
+        check_row_order=False,
+    )
+
+    # Something else refreshes the table after its files were listed, before the
+    # statistics are read.
+    get_add_actions = DeltaTable.get_add_actions
+
+    def refreshing(self: DeltaTable, *args: Any, **kwargs: Any) -> Any:
+        self.load_as_version(3)
+        return get_add_actions(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaTable, "get_add_actions", refreshing)
+    table = DeltaTable(path, version=2)
+    out = pl.scan_delta(table, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(out, expected, check_row_order=False)
+    assert table.version() == 3
+
+
+def _write_refresh_table(path: Path) -> None:
+    # Version 2 has a file without statistics for `b`, which PyArrow would skip for
+    # any filter on `b`. Version 4 replaces its files with two with complete statistics
+    # that say `b` is small.
+    write_deltalake(
+        path,
+        pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    DeltaTable(path).alter.set_table_properties(
+        {"delta.dataSkippingNumIndexedCols": "2"}
+    )
+    write_deltalake(path, pa.table({"a": [4], "b": [40]}), mode="append")
+    write_deltalake(path, pa.table({"a": [98], "b": [1]}), mode="overwrite")
+    write_deltalake(path, pa.table({"a": [99], "b": [2]}), mode="append")
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("use_pyarrow", [True, False])
+def test_scan_delta_table_moved_away_and_back_during_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_pyarrow: bool
+) -> None:
+    path = tmp_path / "moved"
+    _write_refresh_table(path)
+    assert DeltaTable(path).version() == 4
+
+    # The statistics are read at version 4, and the table is back at version 2 when
+    # planning ends. They must not decide anything about the files of version 2.
+    get_add_actions = DeltaTable.get_add_actions
+
+    def moving(self: DeltaTable, *args: Any, **kwargs: Any) -> Any:
+        self.load_as_version(4)
+        actions = get_add_actions(self, *args, **kwargs)
+        self.load_as_version(2)
+        return actions
+
+    monkeypatch.setattr(DeltaTable, "get_add_actions", moving)
+    table = DeltaTable(path, version=2)
+    expected = pl.DataFrame({"a": [2, 3, 4], "b": [20, 30, 40]})
+    out = (
+        pl.scan_delta(table, use_pyarrow=use_pyarrow).filter(pl.col("b") > 15).collect()
+    )
+    assert_frame_equal(out, expected, check_row_order=False)
+    assert table.version() == 2
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_plan_not_reused_after_concurrent_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cache"
+    _write_refresh_table(path)
+
+    # Another thread moves the table to version 4 after its version was read and
+    # before the files were listed: the plan holds the files of version 4.
+    to_pyarrow_dataset = DeltaTable.to_pyarrow_dataset
+    moved = False
+
+    def moving(self: DeltaTable, *args: Any, **kwargs: Any) -> Any:
+        nonlocal moved
+        if not moved:
+            moved = True
+            self.load_as_version(4)
+        return to_pyarrow_dataset(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaTable, "to_pyarrow_dataset", moving)
+    table = DeltaTable(path, version=2)
+    lf = pl.scan_delta(table, use_pyarrow=True).filter(pl.col("b") > 0)
+    assert lf.collect().height == 2
+    assert table.version() == 4
+
+    # The table is back at version 2: the plan of version 4 does not serve it.
+    table.load_as_version(2)
+    assert lf.collect().height == 4
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_files_without_bounds(tmp_path: Path) -> None:
+    df = pl.DataFrame({"flag": [True, False], "value": [10, 20], "other": [30, 40]})
+    df.write_delta(tmp_path)
+
+    # Spark omits Boolean min/max but records the null count. Also simulate
+    # one-sided numeric bounds, including a column with no null count.
+    log = tmp_path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    for action in actions:
+        if "add" in action:
+            stats = json.loads(action["add"]["stats"])
+            stats["minValues"].pop("flag", None)
+            stats["maxValues"].pop("flag", None)
+            stats["maxValues"].pop("value")
+            stats["minValues"].pop("other")
+            stats["nullCount"].pop("other")
+            action["add"]["stats"] = json.dumps(stats)
+    log.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    for predicate in [
+        pl.col("flag").is_in([True]),
+        pl.col("value") > 15,
+        pl.col("other") < 35,
+    ]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate))
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_keeps_null_structs(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import polars.io.delta._dataset
+
+    # Every field of the struct is null, so the file's struct bounds are null and
+    # PyArrow would drop the null struct row from `is_null`.
+    dtype = pl.Struct({"a": pl.Int64})
+    df = pl.DataFrame({"s": pl.Series([{"a": None}, None], dtype=dtype), "id": [1, 2]})
+    df.write_delta(tmp_path)
+
+    pushed = []
+    original = polars.io.delta._dataset._safe_pyarrow_predicate
+
+    def spy(*args: Any) -> str | None:
+        pushed.append(original(*args))
+        return pushed[-1]
+
+    plmonkeypatch.setattr(polars.io.delta._dataset, "_safe_pyarrow_predicate", spy)
+
+    for predicate in [
+        pl.col("s").is_null(),
+        pl.col("s").is_not_null(),
+        ~pl.col("s").is_null(),
+    ]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate))
+    # The allowlist does not give `is_null` of a struct column to PyArrow at all.
+    assert pushed == []
+
+    # The conjunct on another column is still pushed.
+    pushed.clear()
+    predicate = pl.col("s").is_null() & (pl.col("id") > 0)
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(actual, df.filter(predicate))
+    assert pushed == ["(pa.compute.field('id') > 0)"]
+    assert actual["id"].to_list() == [2]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("child", ["^z$", "*"])
+def test_scan_delta_use_pyarrow_struct_child_names_are_not_selectors(
+    tmp_path: Path, child: str
+) -> None:
+    # Child names such as a regex or `*` must not be read as column selectors.
+    dtype = pl.Struct({"x": pl.Int64, child: pl.Int64})
+    df = pl.DataFrame(
+        {"s": pl.Series([{"x": 1, child: 2}, None], dtype=dtype), "id": [1, 2]}
+    )
+    df.write_delta(tmp_path)
+
+    predicate = pl.col("s").is_null()
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+    assert_frame_equal(actual, df.filter(predicate))
+    assert actual["id"].to_list() == [2]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_preserves_safe_conjuncts(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from polars.io.pyarrow_dataset import anonymous_scan
+
+    df = pl.DataFrame({"région": [0, 0, 1, 1], "flag": [True, False, True, False]})
+    df.write_delta(tmp_path, delta_write_options={"partition_by": ["région"]})
+    log = tmp_path / "_delta_log" / "00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    for action in actions:
+        if "add" in action and action["add"]["partitionValues"]["région"] == "0":
+            stats = json.loads(action["add"]["stats"])
+            stats["minValues"].pop("flag", None)
+            stats["maxValues"].pop("flag", None)
+            action["add"]["stats"] = json.dumps(stats)
+    log.write_text("".join(json.dumps(action) + "\n" for action in actions))
+
+    scanned: list[tuple[pa.compute.Expression | None, int]] = []
+    original = anonymous_scan._scan_pyarrow_dataset_impl
+
+    def spy(
+        dataset: pa.dataset.Dataset,
+        *args: Any,
+        predicate: pa.compute.Expression | None,
+        **kwargs: Any,
+    ) -> tuple[Iterator[pl.DataFrame], bool]:
+        scanned.append(
+            (predicate, sum(1 for _ in dataset.get_fragments(filter=predicate)))
+        )
+        return original(dataset, *args, predicate=predicate, **kwargs)  # type: ignore[misc]
+
+    plmonkeypatch.setattr(anonymous_scan, "_scan_pyarrow_dataset_impl", spy)
+    partition = pl.col("région") == 1
+    flag = pl.col("flag").is_in([True])
+    for predicate in [partition & flag, partition | flag, ~(partition & flag)]:
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate), check_row_order=False)
+
+    pushed, fragments = scanned[0]
+    assert pushed is not None
+    assert pushed.equals(pa.compute.field("région") == 1)
+    assert fragments == 1
+    assert scanned[1:] == [(None, 2), (None, 2)]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_use_pyarrow_empty(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    df = pl.DataFrame(schema={"value": pl.Int64})
+    DeltaTable.create(tmp_path, df.to_arrow().schema)
+
+    def get_add_actions(self: DeltaTable) -> None:
+        pytest.fail("get_add_actions() panics on empty tables in older deltalake")
+
+    plmonkeypatch.setattr(DeltaTable, "get_add_actions", get_add_actions)
+    actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(pl.col("value") > 0)
+    assert_frame_equal(actual.collect(), df)
+
+
+@pytest.mark.write_disk
 def test_scan_delta_resolves_heavy_footers(
     tmp_path: Path,
     plmonkeypatch: PlMonkeyPatch,
@@ -1724,6 +2094,37 @@ def test_scan_delta_source_sizes_match_the_file_list(
     assert _source_sizes(
         uris, _table_root(table.table_uri), table._table.get_add_file_sizes()
     ) == [Path(uri).stat().st_size for uri in uris]
+
+
+@pytest.mark.write_disk
+def test_delta_add_actions_found_by_path_in_escaped_table(tmp_path: Path) -> None:
+    from urllib.parse import unquote
+
+    # An escaped local root and escaped partition directories.
+    root = tmp_path / "t dir%x"
+    for value in ["a b", "100%", "\u00e4/\u00f6"]:
+        pl.DataFrame({"p": [value] * 3, "x": range(3)}).write_delta(
+            root, mode="append", delta_write_options={"partition_by": "p"}
+        )
+    table = DeltaTable(root)
+    add_actions = pl.DataFrame(table.get_add_actions())
+    table_root = _table_root(table.table_uri)
+    uris = table.file_uris()
+    assert all(uri.startswith(table_root) for uri in uris)
+
+    # Both the file list and the dataset's fragments find their add actions, in order.
+    fragments = [f.path for f in table.to_pyarrow_dataset().get_fragments()]
+    for relative in ([uri[len(table_root) :] for uri in uris], fragments[::-1]):
+        found, all_found = _add_actions_by_path(add_actions, relative)
+        assert all_found
+        assert [unquote(p) for p in found["path"]] == relative
+
+    # A file without an add action, or outside the root, gets a null row.
+    found, all_found = _add_actions_by_path(
+        add_actions, [fragments[0], "x.parquet", None]
+    )
+    assert not all_found
+    assert found["path"].null_count() == 2
 
 
 def test_delta_table_root_normalisation() -> None:
