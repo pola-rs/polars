@@ -5,6 +5,7 @@ use polars_core::prelude::*;
 #[cfg(feature = "dtype-categorical")]
 use polars_core::with_match_categorical_physical_type;
 use polars_core::with_match_physical_numeric_polars_type;
+use polars_utils::total_ord::TotalOrd;
 
 pub fn _merge_sorted_dfs(
     left: &DataFrame,
@@ -252,7 +253,7 @@ fn get_merge_indicator<T>(
     mut b_iter: impl ExactSizeIterator<Item = T>,
 ) -> Vec<bool>
 where
-    T: PartialOrd + Default + Copy,
+    T: TotalOrd + Default + Copy,
 {
     const A_INDICATOR: bool = true;
     const B_INDICATOR: bool = false;
@@ -274,7 +275,7 @@ where
 
     for a in &mut a_iter {
         current_a = a;
-        if a <= current_b {
+        if TotalOrd::tot_le(&a, &current_b) {
             out.push(A_INDICATOR);
             continue;
         }
@@ -283,7 +284,7 @@ where
         loop {
             if let Some(b) = b_iter.next() {
                 current_b = b;
-                if b >= a {
+                if TotalOrd::tot_ge(&b, &a) {
                     out.push(A_INDICATOR);
                     break;
                 }
@@ -296,7 +297,7 @@ where
             return out;
         }
     }
-    if current_a < current_b {
+    if TotalOrd::tot_lt(&current_a, &current_b) {
         out.push(B_INDICATOR);
     }
     // check if current value already is added
@@ -312,7 +313,7 @@ where
 
 #[test]
 fn test_merge_sorted() {
-    fn get_merge_indicator_sliced<T: PartialOrd + Default + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
+    fn get_merge_indicator_sliced<T: TotalOrd + Default + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
         get_merge_indicator(a.iter().copied(), b.iter().copied())
     }
 
