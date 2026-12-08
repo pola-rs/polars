@@ -1578,6 +1578,19 @@ def test_scan_delta_literal_filter_empty_df_27242(tmp_path: Path) -> None:
     assert_frame_equal(df, out)
 
 
+def test_scan_delta_use_pyarrow_float_greater_than_keeps_nan_rows(
+    tmp_path: Path,
+) -> None:
+    # NaN is greater than any number in Polars, but not for Arrow's `>` and `>=`.
+    df = pl.DataFrame({"f": [1.0, float("nan"), None, 0.0]})
+    df.write_delta(tmp_path)
+    f = pl.col("f")
+    for predicate in (f > 0.5, f >= 0.5, ~(f <= 0.5), ~f.is_between(0, 1)):
+        actual = pl.scan_delta(tmp_path, use_pyarrow=True).filter(predicate).collect()
+        assert_frame_equal(actual, df.filter(predicate))
+    assert df.filter(f > 0.5).height == 2
+
+
 @pytest.mark.write_disk
 def test_scan_delta_use_pyarrow_float_literals(tmp_path: Path) -> None:
     df = pl.DataFrame({"f": [1.0, 2.5, 1e20]})
