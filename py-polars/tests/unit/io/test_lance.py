@@ -486,6 +486,65 @@ def test_scan_lance_is_in_nulls_equal_with_null_in_list(tmp_path: Path) -> None:
         assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
 
 
+def test_scan_lance_allowlisted_predicates_match_polars(tmp_path: Path) -> None:
+    table = pa.table(
+        {
+            "id": list(range(6)),
+            "i": [1, None, 3, 3, 0, 5],
+            "b": [True, None, False, True, False, True],
+            "st": pa.array(
+                [{"x": 1, "y": "q"}, {"x": None, "y": None}, None]
+                + [{"x": 3, "y": "r"}, {"x": 0, "y": "q"}, {"x": 5, "y": None}],
+                pa.struct([("x", pa.int64()), ("y", pa.string())]),
+            ),
+        }
+    )
+    ds_path = tmp_path / "dataset.lance"
+    lance.write_dataset(table, ds_path)
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+
+    i, b = pl.col("i"), pl.col("b")
+    x, y = pl.col("st").struct.field("x"), pl.col("st").struct.field("y")
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        ~(x == 3),
+        ~x.is_not_null(),
+        ~(y == "q"),
+        ~y.eq_missing("q"),
+        y.ne_missing(None),
+        ~i.eq_missing(3),
+        ~b,
+        (x == 3) | (i == 1),
+        ~((x == 3) | (i == 1)),
+        i == pl.col("id"),
+    ):
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_scan_lance_negated_is_in_nulls_equal_keeps_null_rows(tmp_path: Path) -> None:
+    # A null row is not in the list for `nulls_equal`, so its negation keeps it; Lance
+    # gives null there, so the test stays in Polars below anything but `&` and `|`.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {
+            "i": [5, None, 1],
+            "us": pa.array([0, None, 1], pa.timestamp("us", "UTC")),
+            "ns": pa.array([0, None, 1000], pa.timestamp("ns", "UTC")),
+        }
+    )
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    q = pl.scan_lance(str(ds_path))
+    for name in df.columns:
+        values = pl.Series([df[name][0]], dtype=df.schema[name]).implode()
+        is_in = pl.col(name).is_in(values, nulls_equal=True)
+        for predicate in (~is_in, is_in == False, is_in & (pl.col("i") > 0)):  # noqa: E712
+            assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
 @pytest.mark.parametrize("zone", [None, "UTC"])
 def test_scan_lance_nanosecond_is_in_uses_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: str | None

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from datetime import UTC, date, datetime, time, timedelta
+from functools import reduce
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -284,33 +285,19 @@ def test_pyarrow_dataset_arithmetic_predicate_pushdown(
 ) -> None:
     plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
 
-    # Exactly-equivalent `Float64` arithmetic pushes fully, without a residual.
-    df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
-    dset = ds.dataset(df.to_arrow(compat_level=pl.CompatLevel.oldest()))
-
-    for pred, expected_expr in [
-        (pl.col("a") * 2 > 4.0, "(multiply_checked(a, 2) > 4)"),
-        (pl.col("a") + pl.col("b") > 25.0, "(add_checked(a, b) > 25)"),
-        (pl.col("b") - pl.col("a") > 18.0, "(subtract_checked(b, a) > 18)"),
-    ]:
-        q = pl.scan_pyarrow_dataset(dset).filter(pred)
-
-        capfd.readouterr()
-        result = q.collect()
-        capture = capfd.readouterr().err
-
-        assert (
-            f"converted pyarrow predicate: <pyarrow.compute.Expression {expected_expr}>"
-            in capture
-        )
-        assert "residual predicate: None" in capture
-        assert_frame_equal(result, df.filter(pred))
-
-    # Anything else stays in the engine: integer overflow raises where Polars
-    # wraps, `/ 0` raises where Polars yields `inf`/`NaN`, and
-    # `Float32`/temporal/large-integer operands round differently (or error).
-    # Pushing any of these would turn matching rows into errors or drop them.
+    # No arithmetic is pushed, `Float64` included: pushed predicates only hold columns
+    # and literals. Integer overflow raises where Polars wraps, `/ 0` raises where
+    # Polars yields `inf`/`NaN`, and `Float32`/temporal/large-integer operands round
+    # differently (or error).
     cases = [
+        (
+            pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]}),
+            pl.col("a") * 2 > 4.0,
+        ),
+        (
+            pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]}),
+            pl.col("a") + pl.col("b") > 25.0,
+        ),
         # Integer overflow: wraps in Polars, raises in PyArrow.
         (pl.DataFrame({"a": [2**63 - 1]}), pl.col("a") + 1 < 0),
         # Division by zero: `inf` in Polars, raises in PyArrow.
@@ -434,9 +421,9 @@ def test_pyarrow_dataset_is_in_predicate_pushdown_nulls_equality(
     result = q.collect()
     capture = capfd.readouterr().err
 
-    assert "<pyarrow.compute.Expression is_in(id" in capture
-    assert "null," in capture
-    assert "residual predicate: None" in capture
+    # A list with a null stays in Polars.
+    assert "<pyarrow.compute.Expression" not in capture
+    assert "residual predicate: None" not in capture
 
     assert_frame_equal(result, expected)
     assert_frame_equal(df.filter(pred), expected)
@@ -746,8 +733,9 @@ def test_pyarrow_dataset_is_in_float16_empty_after_null_removal() -> None:
     ):
         _ARROW_CALLS.clear()
         assert lf.filter(predicate).collect().is_empty()
-        # Arrow gets `false` and hands back no rows.
-        assert _ARROW_CALLS == [("false", 0)]
+        # Half floats stay in Polars, even for an empty list: Arrow gets no predicate
+        # and hands back every row.
+        assert _ARROW_CALLS == [("None", 3)]
 
     # Null values match each other here: Arrow has no half float kernel for that.
     predicate = pl.col("f").is_in(nulls, nulls_equal=True)
@@ -966,9 +954,13 @@ def test_pyarrow_dataset_zoned_literal_preserves_arrow_value(
     _pyarrow_scan_matches_eager(
         df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
     )
+    # A list with a null stays in Polars.
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, column.is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        column.is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=False,
     )
 
 
@@ -1552,7 +1544,10 @@ def test_pyarrow_dataset_millisecond_literal_does_not_wrap(
     _pyarrow_scan_matches_eager(df, pl.col("t") == pl.lit(value, dtype), capfd)
     haystack = pl.Series([value, None], dtype=dtype)
     _pyarrow_scan_matches_eager(
-        df, pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True), capfd
+        df,
+        pl.col("t").is_in(pl.lit(haystack).implode(), nulls_equal=True),
+        capfd,
+        pushed=False,
     )
 
 
@@ -1725,3 +1720,133 @@ def test_pyarrow_dataset_timestamp_ms_beyond_nanosecond_range() -> None:
     ):
         assert df.filter(predicate).height == 1
         assert_frame_equal(scan.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_pyarrow_predicate_converters_agree_with_polars() -> None:
+    # The object converter and the string form push the same predicates, and each pushed
+    # predicate keeps the rows Polars keeps.
+    from polars._utils.convert import to_py_date, to_py_datetime
+    from polars.lazyframe.resolver import LazyFrameResolver
+
+    nan = float("nan")
+    table = pa.table(
+        {
+            "id": pa.array(range(6)),
+            "i": pa.array([1, None, 3, 3, 0, 5]),
+            "f": pa.array([1.0, nan, None, 2.0, 0.0, -1.0]),
+            # No NaN, which PyArrow's `>` and `>=` do not match as Polars does.
+            "g": pa.array([1.0, 0.5, None, 2.0, 0.0, -1.0]),
+            "h": pa.array([1.0, None, 2.0, nan, 0.0, 1.0], pa.float16()),
+            "s": pa.array(["a", None, "b", "a", "c", None]),
+            "b": pa.array([True, None, False, True, False, True]),
+            "st": pa.array(
+                [{"x": 1}, {"x": None}, None, {"x": 3}, {"x": 0}, {"x": 5}],
+                pa.struct([("x", pa.int64())]),
+            ),
+            "t": pa.array([0, None, 1, 2, 3, 4], pa.timestamp("us", "UTC")),
+        }
+    )
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    dataset = ds.dataset(table)
+
+    class Resolver(LazyFrameResolver):
+        def __init__(self) -> None:
+            self.filters: list[Any] = []
+
+        def schema(self) -> Any:
+            return df.schema
+
+        def arrow_fields(self) -> tuple[list[str], list[str], bool]:
+            return ["t"], [], False
+
+        def resolve_lazyframe(self, *, filters: list[Any], **_: Any) -> pl.LazyFrame:
+            self.filters = filters
+            return df.lazy()
+
+    i, f, g, h, s, b, t = (pl.col(c) for c in "ifghsbt")
+    x = pl.col("st").struct.field("x")
+    t1 = pl.lit(datetime(1970, 1, 1, tzinfo=UTC), pl.Datetime("us", "UTC"))
+    pushed = [
+        i == 3,
+        i != 3,
+        ~(i == 3),
+        ~(i > 1) | (s == "a"),
+        i.is_in([1, 3]),
+        ~i.is_in([1, 3]),
+        ~i.is_in([]),
+        i.is_in([1], nulls_equal=True),
+        ~i.is_in([1], nulls_equal=True),
+        i.eq_missing(3),
+        ~i.eq_missing(None),
+        s.ne_missing("a"),
+        ~s.eq_missing("a"),
+        g > 0.5,
+        (g > 0.5) | (i == 1),
+        (g > 0.5) & (i == 1),
+        g.is_in([1.0, 2.0]) | s.is_null(),
+        g.is_between(0, 1.5) & b,
+        f == 1.0,
+        f.is_between(0, 1.5),
+        f.is_null(),
+        ~f.is_null(),
+        h.is_null(),
+        x == 3,
+        ~(x == 3),
+        x.is_null(),
+        ~x.is_not_null(),
+        b,
+        ~b,
+        b == False,  # noqa: E712
+        b & (i > 0),
+        t > t1,
+        ~(t > t1),
+        t.is_between(t1, t1),
+        i == pl.col("id"),
+    ]
+    declined = [
+        f != 1.0,
+        ~g.is_in([1.0]),
+        f.is_nan(),
+        f == nan,
+        f.eq_missing(1.0),
+        h.eq_missing(1.0),
+        h == 1.0,
+        h.is_in([1.0]),
+        (f == 1.0) == False,  # noqa: E712
+        (i > 0) ^ (s == "a"),
+        i + 1 > 2,
+        f * 2 > 1.0,
+        s.str.starts_with("a"),
+        f.is_in([None, 1.0], nulls_equal=True),
+        i.is_in([1, None], nulls_equal=True),
+        ~i.is_in([1, None], nulls_equal=True),
+        s.is_in(pl.Series([None], dtype=pl.String).implode(), nulls_equal=True),
+    ]
+
+    namespace = {"pa": pa, "to_py_date": to_py_date, "to_py_datetime": to_py_datetime}
+    for predicate, is_pushed in [(p, True) for p in pushed] + [
+        (p, False) for p in declined
+    ]:
+        resolver = Resolver()
+        resolver.lazy().filter(predicate).collect()
+        # `&` splits into one filter per part.
+        filters = resolver.filters
+        expected = df.filter(predicate)["id"].to_list()
+
+        assert all((f.pyarrow_str is not None) == is_pushed for f in filters), (
+            predicate,
+            filters,
+        )
+        assert all((f._pyarrow_expr is not None) == is_pushed for f in filters), (
+            predicate
+        )
+        if is_pushed:
+            for pa_exprs in (
+                [f._pyarrow_expr for f in filters],
+                [eval(f.pyarrow_str, namespace) for f in filters],
+            ):
+                result = dataset.to_table(
+                    filter=reduce(pa.compute.Expression.__and__, pa_exprs)
+                )
+                assert result["id"].to_pylist() == expected, predicate
