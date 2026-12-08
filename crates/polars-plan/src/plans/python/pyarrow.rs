@@ -9,8 +9,6 @@ use polars_utils::pl_str::PlSmallStr;
 use pyo3::prelude::*;
 #[cfg(feature = "dtype-date")]
 use pyo3::types::PyDate;
-#[cfg(feature = "dtype-datetime")]
-use pyo3::types::PyDateTime;
 #[cfg(feature = "is_in")]
 use pyo3::types::PyList;
 
@@ -619,9 +617,9 @@ fn binary_op_method(op: &Operator) -> Option<&'static str> {
 fn pyarrow_timestamp_type<'py>(
     pa: &Bound<'py, PyModule>,
     unit: TimeUnit,
-    zone: &TimeZone,
+    zone: Option<&TimeZone>,
 ) -> Option<Bound<'py, PyAny>> {
-    pa.call_method1("timestamp", (unit.to_ascii(), zone.as_str()))
+    pa.call_method1("timestamp", (unit.to_ascii(), zone.map(|tz| tz.as_str())))
         .ok()
 }
 
@@ -661,36 +659,13 @@ fn anyvalue_to_py<'py>(
         },
         #[cfg(feature = "dtype-datetime")]
         AnyValue::Datetime(value, time_unit, time_zone) => {
-            if let Some(zone) = time_zone {
-                if lance_semantics && !fits_in_nanoseconds(value, time_unit) {
-                    return None;
-                }
-                // Use the physical epoch count so Arrow gets the exact instant and dtype.
-                let pa = py.import("pyarrow").ok()?;
-                let dtype = pyarrow_timestamp_type(&pa, time_unit, zone)?;
-                return pa.call_method1("scalar", (value, dtype)).ok();
+            // Use the physical epoch count so Arrow gets the exact instant and dtype.
+            if lance_semantics && !fits_in_nanoseconds(value, time_unit) {
+                return None;
             }
-
-            use chrono::{Datelike, Timelike};
-            let micros: i64 = match time_unit {
-                TimeUnit::Nanoseconds => (value % 1000 == 0).then_some(value / 1000)?,
-                TimeUnit::Microseconds => value,
-                TimeUnit::Milliseconds => value * 1000,
-            };
-            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)?.naive_utc();
-            PyDateTime::new(
-                py,
-                dt.year(),
-                dt.month() as u8,
-                dt.day() as u8,
-                dt.hour() as u8,
-                dt.minute() as u8,
-                dt.second() as u8,
-                dt.nanosecond() / 1000,
-                None,
-            )
-            .ok()
-            .map(Bound::into_any)
+            let pa = py.import("pyarrow").ok()?;
+            let dtype = pyarrow_timestamp_type(&pa, time_unit, time_zone)?;
+            pa.call_method1("scalar", (value, dtype)).ok()
         },
         // TODO: Worth supporting?
         AnyValue::Binary(_) | AnyValue::List(_) => None,
@@ -714,16 +689,17 @@ fn anyvalue_to_py<'py>(
 }
 
 #[cfg(feature = "is_in")]
-fn series_to_pyarrow_values<'py>(
+fn series_to_pyarrow_isin<'py>(
     py: Python<'py>,
-    s: &Series,
+    needle: &Bound<'py, PyAny>,
+    haystack: &Series,
     lance_semantics: bool,
 ) -> Option<Bound<'py, PyAny>> {
     #[cfg(feature = "dtype-datetime")]
-    if let DataType::Datetime(unit, Some(zone)) = s.dtype() {
+    if let DataType::Datetime(unit, zone) = haystack.dtype() {
         let pa = py.import("pyarrow").ok()?;
-        let dtype = pyarrow_timestamp_type(&pa, *unit, zone)?;
-        let mut values: Vec<Option<i64>> = s.datetime().ok()?.physical().iter().collect();
+        let dtype = pyarrow_timestamp_type(&pa, *unit, zone.as_ref())?;
+        let mut values: Vec<Option<i64>> = haystack.datetime().ok()?.physical().iter().collect();
         let mut dtype = dtype;
         if lance_semantics {
             if values
@@ -739,17 +715,20 @@ fn series_to_pyarrow_values<'py>(
                 for v in values.iter_mut().flatten() {
                     *v /= 1000;
                 }
-                dtype = pyarrow_timestamp_type(&pa, TimeUnit::Microseconds, zone)?;
+                dtype = pyarrow_timestamp_type(&pa, TimeUnit::Microseconds, zone.as_ref())?;
             }
         }
-        return pa.call_method1("array", (values, dtype)).ok();
+        let values = pa.call_method1("array", (values, &dtype)).ok()?;
+        return needle.call_method1("isin", (values,)).ok();
     }
 
-    let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(s.len());
-    for av in s.iter() {
+    let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(haystack.len());
+    for av in haystack.iter() {
         items.push(anyvalue_to_py(py, av, lance_semantics)?);
     }
-    PyList::new(py, &items).ok().map(Bound::into_any)
+    needle
+        .call_method1("isin", (PyList::new(py, &items).ok()?,))
+        .ok()
 }
 
 // Convert an AExpr predicate to a pyarrow expression using python.
@@ -946,12 +925,7 @@ fn aexpr_to_pyarrow_impl<'py>(
                 IsInHaystack::Series(_) if lance_semantics && *nulls_equal && !null_as_false => {
                     return None;
                 },
-                IsInHaystack::Series(s) => col
-                    .call_method1(
-                        "isin",
-                        (series_to_pyarrow_values(py, &s, lance_semantics)?,),
-                    )
-                    .ok()?,
+                IsInHaystack::Series(s) => series_to_pyarrow_isin(py, &col, &s, lance_semantics)?,
             };
             // PyArrow's `isin` gives `false` for a null needle, Polars gives null.
             // Plain `isin` is kept where possible, as readers such as Lance only

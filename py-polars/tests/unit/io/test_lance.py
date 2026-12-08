@@ -383,6 +383,27 @@ def test_scan_lance_timestamp_ms_index_lookup_pushdown(
     assert rows_from_lance == 1
 
 
+def test_scan_lance_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table({"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms"))})
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
 def test_scan_lance_field_discovery_fetches_dataset_once_with_filters_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -488,8 +509,9 @@ def test_scan_lance_negated_is_in_nulls_equal_keeps_null_rows(tmp_path: Path) ->
             assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
 
 
-def test_scan_lance_zoned_nanosecond_is_in_uses_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_scan_lance_nanosecond_is_in_uses_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: str | None
 ) -> None:
     import polars.io.lance._reader as reader
 
@@ -498,7 +520,7 @@ def test_scan_lance_zoned_nanosecond_is_in_uses_index(
     ds_path = tmp_path / "dataset.lance"
     table = pa.table(
         {
-            "t": pa.array(range(0, 20_000, 1000), pa.timestamp("ns", "UTC")),
+            "t": pa.array(range(0, 20_000, 1000), pa.timestamp("ns", zone)),
             "id": list(range(20)),
         }
     )
@@ -519,7 +541,7 @@ def test_scan_lance_zoned_nanosecond_is_in_uses_index(
 
     expected = pl.from_arrow(table)
     assert isinstance(expected, pl.DataFrame)
-    haystack = pl.Series([7000], dtype=pl.Datetime("ns", "UTC"))
+    haystack = pl.Series([7000], dtype=pl.Datetime("ns", zone))
     predicate = pl.col("t").is_in(haystack.implode())
     assert expected.filter(predicate).height == 1
     assert_frame_equal(
