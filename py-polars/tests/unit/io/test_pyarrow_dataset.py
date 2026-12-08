@@ -1916,12 +1916,13 @@ def test_pyarrow_iceberg_string_declines_categorical_is_in() -> None:
             )
             is None
         )
-        assert (
-            predicate._pyexpr.to_pyarrow_predicate(
-                schema, list_limit=None, iceberg=False
-            )
-            is not None
-        )
+    # The PyArrow string form matches the strings of a `Categorical`.
+    assert (
+        pl.col("c")
+        .is_in(["x", "z"])
+        ._pyexpr.to_pyarrow_predicate(schema, list_limit=None, iceberg=False)
+        is not None
+    )
 
 
 def test_pyarrow_dataset_dictionary_column_pushed_down(
