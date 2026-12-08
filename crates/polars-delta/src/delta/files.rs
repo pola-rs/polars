@@ -316,6 +316,7 @@ impl Table {
             let t_batch = std::time::Instant::now();
             if has_dvs {
                 refuse_absolute_deletion_vectors(batch)?;
+                refuse_deletion_vectors_under_unreadable_root(batch, &table_root)?;
                 let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
                 // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
                 // `DV_THREADS` threads (the caching engine reads each DV file once, however many
@@ -446,6 +447,35 @@ fn refuse_absolute_deletion_vectors(batch: &RecordBatch) -> PluginResult<()> {
         return Err(FfiError::new(
             FfiErrorKind::INVALID_OPERATION,
             format!("delta: a deletion vector of storage type {kind:?} is not read natively"),
+        ));
+    }
+    Ok(())
+}
+
+/// Main's route does not apply the deletion vectors of a local table whose root has a `%` or a
+/// `#` (it url-encodes the paths it matches them by), a known gap left for a later milestone.
+/// This route does not read what main does not: such a table is left to it. A table without a
+/// vector in the batch, or a non-local one, is read.
+fn refuse_deletion_vectors_under_unreadable_root(
+    batch: &RecordBatch,
+    table_root: &url::Url,
+) -> PluginResult<()> {
+    if table_root.scheme() != "file" {
+        return Ok(());
+    }
+    let has_vector = batch
+        .column_by_name("deletionVector")
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+        .and_then(|c| c.column_by_name("storageType"))
+        .is_some_and(|c| c.null_count() < c.len());
+    let root = table_root.to_file_path().unwrap_or_default();
+    let root = root.to_string_lossy();
+    if has_vector && root.contains(['%', '#']) {
+        return Err(FfiError::new(
+            FfiErrorKind::INVALID_OPERATION,
+            format!(
+                "delta: deletion vectors under the table root {root:?} (a '%' or '#') are left to deltalake"
+            ),
         ));
     }
     Ok(())
@@ -720,6 +750,36 @@ mod tests {
         let err = table.files(&[], &|_| {}).err().unwrap();
         assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
         assert!(err.message().contains("\"p\""), "{}", err.message());
+    }
+
+    #[test]
+    fn deletion_vectors_under_a_root_with_percent_or_hash_are_refused() {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/deletion-vector");
+        let dir = tempfile::tempdir().unwrap();
+        let host = TestHost::new();
+        for (name, refused) in [("t#1", true), ("t%1", true), ("t 1", false)] {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("_delta_log")).unwrap();
+            for e in std::fs::read_dir(&src).unwrap().flatten() {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), root.join(e.file_name())).unwrap();
+                }
+            }
+            for e in std::fs::read_dir(src.join("_delta_log")).unwrap().flatten() {
+                std::fs::copy(e.path(), root.join("_delta_log").join(e.file_name())).unwrap();
+            }
+            let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
+            let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
+            let r = table.files(&[], &|_| {});
+            if refused {
+                let err = r.err().unwrap();
+                assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION, "{name}");
+                assert!(err.message().contains("left to deltalake"), "{name}");
+            } else {
+                assert!(r.is_ok(), "{name}");
+            }
+        }
     }
 
     #[test]
