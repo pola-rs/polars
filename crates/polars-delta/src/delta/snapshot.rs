@@ -1,5 +1,5 @@
 //! Kernel's snapshot of the requested table version over host storage.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use delta_kernel::KernelError;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchemaRs;
@@ -17,6 +17,15 @@ use crate::delta::host::{Host, PluginResult};
 use crate::delta::store::HostStore;
 
 pub type Engine = DefaultEngine<TokioBackgroundExecutor>;
+
+/// The one background executor (a thread) of every engine in the process: a snapshot keeps its
+/// own storage and version, but not a thread of its own.
+fn executor() -> Arc<TokioBackgroundExecutor> {
+    static EXECUTOR: OnceLock<Arc<TokioBackgroundExecutor>> = OnceLock::new();
+    EXECUTOR
+        .get_or_init(|| Arc::new(TokioBackgroundExecutor::new()))
+        .clone()
+}
 
 /// A table opened at one version. The engine reads only through host storage.
 pub struct Table {
@@ -42,7 +51,11 @@ impl Table {
         }
         let storage = block_on(host.get_storage(root.as_str(), storage_options))?;
         let store = HostStore::new(storage, &root);
-        let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(store.clone())).build());
+        let engine = Arc::new(
+            DefaultEngineBuilder::new(Arc::new(store.clone()))
+                .with_task_executor(executor())
+                .build(),
+        );
 
         let mut builder = delta_kernel::Snapshot::builder_for(root.as_str());
         if let Some(v) = version {
@@ -115,6 +128,17 @@ pub(crate) mod tests {
         let v0 = Table::open(host.host(), &uri, Some(0), &[]).unwrap();
         assert_eq!(v0.header().version, 0);
         assert_eq!(v0.arrow_schema().unwrap().fields().len(), 2);
+    }
+
+    #[test]
+    fn tables_share_one_executor() {
+        let host = TestHost::new();
+        let uri = fixture("spark-delta-table");
+        let a = Table::open(host.host(), &uri, None, &[]).unwrap();
+        let b = Table::open(host.host(), &uri, Some(0), &[]).unwrap();
+        // The static and one reference per live engine; each engine would otherwise own one.
+        let _ = (&a, &b);
+        assert!(Arc::strong_count(&executor()) >= 3);
     }
 
     #[test]
