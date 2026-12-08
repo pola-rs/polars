@@ -373,17 +373,13 @@ def _build_delta(
     frames: list[pl.DataFrame], d: Path, nrows: int
 ) -> dict[str, pl.LazyFrame]:
     pytest.importorskip("deltalake")
-    from deltalake import WriterProperties
-
     p = str(d / "delta")
+    # One file per row group: deltalake's `WriterProperties` (needed to set the row
+    # group size) makes it write String columns as string_view, which its own PyArrow
+    # dataset cannot filter, and merges out-of-range timestamp statistics wrongly.
     for df in frames:
-        df.write_delta(
-            p,
-            mode="append",
-            delta_write_options={
-                "writer_properties": WriterProperties(max_row_group_size=nrows)
-            },
-        )
+        for i in range(0, df.height, nrows):
+            df.slice(i, nrows).write_delta(p, mode="append")
     return {"delta_pyarrow": pl.scan_delta(p, use_pyarrow=True)}
 
 
@@ -441,6 +437,10 @@ def supported_keys(backend: str) -> list[str]:
                 pass
             finally:
                 shutil.rmtree(d, ignore_errors=True)
+        if backend == "delta":
+            # Delta has no ns timestamps; with one in the table, deltalake writes
+            # String columns as string_view, which its PyArrow dataset can't filter.
+            ok = [k for k in ok if SPECS[k].unit != "ns"]
         _SUPPORTED[backend] = ok
     return _SUPPORTED[backend]
 
