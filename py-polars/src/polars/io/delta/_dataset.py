@@ -330,7 +330,12 @@ class DeltaDataset:
             stable = table.version() == table_version
 
             # deltalake 1.2.0 and 1.2.1 panic on get_add_actions() for an empty table.
-            fragment_paths = [f.path for f in dataset.get_fragments()]
+            # Only a predicate needs the fragment paths: don't list them otherwise.
+            fragment_paths = (
+                [f.path for f in dataset.get_fragments()]
+                if pyarrow_predicate is not None
+                else []
+            )
             if pyarrow_predicate is not None and fragment_paths:
                 # The dataset prunes with the statistics it holds for its own files,
                 # which the add actions of whatever version the table is at now

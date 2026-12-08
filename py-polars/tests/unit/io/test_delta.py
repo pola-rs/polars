@@ -1265,6 +1265,49 @@ def test_delta_dataset_does_not_pickle_table_object(tmp_path: Path) -> None:
     assert_frame_equal(dataset.to_dataset_scan()[0].collect(), df)
 
 
+@pytest.mark.write_disk
+def test_delta_pyarrow_scan_lists_fragments_only_for_a_predicate(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+    from unittest import mock
+
+    pl.DataFrame({"row_index": [0, 1, 2]}).write_delta(tmp_path)
+    dataset = dataclasses.replace(
+        new_pl_delta_dataset(DeltaTable(tmp_path)), use_pyarrow=True
+    )
+    listed = 0
+
+    class CountingDataset:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+
+        def get_fragments(self, *a: Any, **kw: Any) -> Any:
+            nonlocal listed
+            listed += 1
+            return self.inner.get_fragments(*a, **kw)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    orig = DeltaTable.to_pyarrow_dataset
+
+    def wrapped(self: DeltaTable, *a: Any, **kw: Any) -> Any:
+        return CountingDataset(orig(self, *a, **kw))
+
+    with mock.patch.object(DeltaTable, "to_pyarrow_dataset", wrapped):
+        assert dataset.to_dataset_scan() is not None
+        assert listed == 0
+
+        assert (
+            dataset.to_dataset_scan(
+                pyarrow_predicate="pa.dataset.field('row_index') > 0"
+            )
+            is not None
+        )
+        assert listed == 1
+
+
 def _write_column_mapped_delta_table(root: Path, protocol: dict[str, Any]) -> None:
     """Hand-write a Delta table with column mapping mode "name"."""
     import json
