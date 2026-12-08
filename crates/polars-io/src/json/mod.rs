@@ -327,7 +327,7 @@ where
                         polars_bail!(ComputeError: "can only deserialize json objects")
                     };
 
-                    Arc::unwrap_or_clone(fields.into_schema())
+                    Schema::clone(&fields)
                 };
 
                 if let Some(overwrite) = self.schema_overwrite {

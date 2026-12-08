@@ -23,14 +23,6 @@ impl StructFields {
         .map(Self::from)
     }
 
-    pub fn as_schema(&self) -> &SchemaRef {
-        &self.0
-    }
-
-    pub fn into_schema(self) -> SchemaRef {
-        self.0
-    }
-
     /// The fields to edit in place, cloned first if they are shared.
     pub fn make_mut(&mut self) -> &mut Schema {
         Arc::make_mut(&mut self.0)
