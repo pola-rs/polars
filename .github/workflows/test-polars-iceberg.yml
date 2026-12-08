@@ -27,9 +27,6 @@ on:
       - .github/workflows/test-polars-iceberg.yml
   workflow_call:
     inputs:
-      sha:
-        description: Commit SHA of the plugin to test
-        type: string
       wheel-artifact:
         description: >
           Name of an artifact of this run holding the linux-x64 wheel to test. If omitted, build
@@ -61,8 +58,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v6

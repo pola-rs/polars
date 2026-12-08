@@ -44,6 +44,11 @@ import polars._plr as plr
 ID_PREFIX = "polars.io_plugin.iceberg.v"
 FILE_PATH_FIELD_ID = 2147483546
 POS_FIELD_ID = 2147483545
+# The plugin IDs of each plugin release from the given version on, newest first.
+PROMISED_IDS = [
+    ((0, 2), {f"{ID_PREFIX}1", f"{ID_PREFIX}2"}),
+    ((0, 1), {f"{ID_PREFIX}1"}),
+]
 
 
 class _DeleteManifestWriter(ManifestWriterV2):  # type: ignore[misc]
@@ -137,8 +142,17 @@ def _refusal(tbl: Any) -> str:
     return ""
 
 
+def _promised_ids(version: str) -> set[str]:
+    """The plugin IDs that plugin release `version` provides."""
+    major, minor = (int(part) for part in version.split(".")[:2])
+    return next(ids for v, ids in PROMISED_IDS if (major, minor) >= v)
+
+
 def main() -> None:
     """Check scans of tables without deletes, with position and equality deletes."""
+    promised = _promised_ids(polars_iceberg.__version__)
+    missing = promised - set(polars_iceberg._polars_io_plugin_ids)
+    assert not missing, f"polars_iceberg {polars_iceberg.__version__} lacks {missing}"
     ids = [i for i in plr._IO_PLUGIN_IDS if i in polars_iceberg._polars_io_plugin_ids]
     negotiated = max(ids, key=lambda i: int(i.removeprefix(ID_PREFIX)))
     if pl.__version__ == "2.1.0":
@@ -161,80 +175,88 @@ def main() -> None:
     )
     os.environ["POLARS_ICEBERG_PLANNER"] = "plugin"
 
-    tmp = Path(tempfile.mkdtemp())
-    catalog = SqlCatalog(
-        "default", uri=f"sqlite:///{tmp / 'catalog.db'}", warehouse=f"file://{tmp}"
-    )
-    catalog.create_namespace("ns")
-    schema = Schema(NestedField(1, "k", LongType()), NestedField(2, "v", StringType()))
-    arrow_schema = schema_to_pyarrow(schema)
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp,
+        SqlCatalog(
+            "default",
+            uri=f"sqlite:///{Path(tmp, 'catalog.db')}",
+            warehouse=f"file://{tmp}",
+        ) as catalog,
+    ):
+        catalog.create_namespace("ns")
+        schema = Schema(
+            NestedField(1, "k", LongType()), NestedField(2, "v", StringType())
+        )
+        arrow_schema = schema_to_pyarrow(schema)
 
-    def new_table(name: str) -> Any:
-        tbl = catalog.create_table(("ns", name), schema)
-        rows = pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]})
-        tbl.append(rows.cast(arrow_schema))
-        return tbl
+        def new_table(name: str) -> Any:
+            tbl = catalog.create_table(("ns", name), schema)
+            rows = pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]})
+            tbl.append(rows.cast(arrow_schema))
+            return tbl
 
-    plain = new_table("plain")
-    assert _rows(pl.scan_iceberg(plain).collect()) == _rows(
-        pl.DataFrame(plain.scan().to_arrow())
-    )
-    assert set(requested) == {negotiated}, requested
+        plain = new_table("plain")
+        assert _rows(pl.scan_iceberg(plain).collect()) == _rows(
+            pl.DataFrame(plain.scan().to_arrow())
+        )
+        assert set(requested) == {negotiated}, requested
 
-    position = new_table("position")
-    data_file = next(iter(position.scan().plan_files())).file.file_path
-    position_schema = pa.schema(
-        [
-            pa.field(
-                "file_path",
-                pa.string(),
-                nullable=False,
-                metadata={"PARQUET:field_id": str(FILE_PATH_FIELD_ID)},
-            ),
-            pa.field(
-                "pos",
-                pa.int64(),
-                nullable=False,
-                metadata={"PARQUET:field_id": str(POS_FIELD_ID)},
-            ),
-        ]
-    )
-    position = _add_delete_file(
-        position,
-        DataFileContent.POSITION_DELETES,
-        pa.table({"file_path": [data_file], "pos": [1]}, schema=position_schema),
-    )
-    expect = _rows(pl.DataFrame(position.scan().to_arrow()))
-    assert expect == [(1, "a"), (3, "c")], expect
-    assert _rows(pl.scan_iceberg(position).collect()) == expect
+        position = new_table("position")
+        data_file = next(iter(position.scan().plan_files())).file.file_path
+        position_schema = pa.schema(
+            [
+                pa.field(
+                    "file_path",
+                    pa.string(),
+                    nullable=False,
+                    metadata={"PARQUET:field_id": str(FILE_PATH_FIELD_ID)},
+                ),
+                pa.field(
+                    "pos",
+                    pa.int64(),
+                    nullable=False,
+                    metadata={"PARQUET:field_id": str(POS_FIELD_ID)},
+                ),
+            ]
+        )
+        position = _add_delete_file(
+            position,
+            DataFileContent.POSITION_DELETES,
+            pa.table({"file_path": [data_file], "pos": [1]}, schema=position_schema),
+        )
+        expect = _rows(pl.DataFrame(position.scan().to_arrow()))
+        assert expect == [(1, "a"), (3, "c")], expect
+        assert _rows(pl.scan_iceberg(position).collect()) == expect
 
-    v2 = int(negotiated.removeprefix(ID_PREFIX)) >= 2
+        v2 = int(negotiated.removeprefix(ID_PREFIX)) >= 2
 
-    # One position delete file of two data files.
-    shared = new_table("shared")
-    shared.append(pa.table({"k": [4, 5], "v": ["d", "e"]}).cast(arrow_schema))
-    data_files = sorted(t.file.file_path for t in shared.scan().plan_files())
-    shared = _add_delete_file(
-        shared,
-        DataFileContent.POSITION_DELETES,
-        pa.table({"file_path": data_files, "pos": [0, 0]}, schema=position_schema),
-    )
-    expect = _rows(pl.DataFrame(shared.scan().to_arrow()))
-    assert expect == [(2, "b"), (3, "c"), (5, "e")], expect
-    if v2:
-        assert _rows(pl.scan_iceberg(shared).collect()) == expect
-    else:
-        refused = _refusal(shared)
-        assert "not limited to one data file" in refused, f"{negotiated}: {refused!r}"
+        # One position delete file of two data files.
+        shared = new_table("shared")
+        shared.append(pa.table({"k": [4, 5], "v": ["d", "e"]}).cast(arrow_schema))
+        data_files = sorted(t.file.file_path for t in shared.scan().plan_files())
+        shared = _add_delete_file(
+            shared,
+            DataFileContent.POSITION_DELETES,
+            pa.table({"file_path": data_files, "pos": [0, 0]}, schema=position_schema),
+        )
+        expect = _rows(pl.DataFrame(shared.scan().to_arrow()))
+        assert expect == [(2, "b"), (3, "c"), (5, "e")], expect
+        if v2:
+            assert _rows(pl.scan_iceberg(shared).collect()) == expect
+        else:
+            refused = _refusal(shared)
+            assert "not limited to one data file" in refused, (
+                f"{negotiated}: {refused!r}"
+            )
 
-    equality = new_table("equality")
-    keys = pa.table({"k": [2]}).cast(schema_to_pyarrow(schema.select("k")))
-    equality = _add_delete_file(equality, DataFileContent.EQUALITY_DELETES, keys)
-    if v2:
-        assert _rows(pl.scan_iceberg(equality).collect()) == [(1, "a"), (3, "c")]
-    else:
-        refused = _refusal(equality)
-        assert "equality delete" in refused, f"{negotiated}: {refused!r}"
+        equality = new_table("equality")
+        keys = pa.table({"k": [2]}).cast(schema_to_pyarrow(schema.select("k")))
+        equality = _add_delete_file(equality, DataFileContent.EQUALITY_DELETES, keys)
+        if v2:
+            assert _rows(pl.scan_iceberg(equality).collect()) == [(1, "a"), (3, "c")]
+        else:
+            refused = _refusal(equality)
+            assert "equality delete" in refused, f"{negotiated}: {refused!r}"
     print("ok")
 
 
