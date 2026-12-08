@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
 from polars.exceptions import SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 @pytest.fixture
@@ -189,6 +192,171 @@ def test_lambda_columns(df: pl.DataFrame) -> None:
     assert res.rows() == [(1, [2]), (2, [3]), (3, None), (4, [])]
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lambda_reads_only_row_columns_31458(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 2, 2],
+            "v": [10, 20, 30, 40],
+            "s": ["a", "b", "c", "d"],
+            "c": ["1", "x", "y", "2"],
+            "e": [{"": 10}, {"": 20}, {"": 30}, {"": 40}],
+            "l": [[1, 2], [], None, [3, 4, 5]],
+            "n": [[[1, 2], [3]], [], None, [[4], [], None]],
+        }
+    )
+    other = pl.DataFrame({"g": [1, 2], "w": [10, 40]})
+    arr = pl.DataFrame(
+        {"v": [10, 20, 30, 40], "a": [[1, 2], [3, 4], None, [5, 6]]},
+        schema={"v": pl.Int64, "a": pl.Array(pl.Int64, 2)},
+    )
+    ctx = pl.SQLContext(t=df, o=other, a=arr)
+    ctx.execute("CREATE MACRO m(a, b) AS list_transform(a, lambda x: b)")
+
+    def run(query: str) -> list[Any]:
+        return ctx.execute(query).collect(engine=engine).rows()
+
+    # One value per element, as in DuckDB.
+    res = run(
+        """
+        SELECT
+          list_transform(l, lambda x: v) AS a,
+          array_transform(l, lambda x: s) AS b,
+          list_transform(n, lambda x: list_transform(x, lambda y: v + 1)) AS c,
+          list_transform(l, lambda x: CAST(c AS INT)) AS d,
+          list_transform(l, lambda x: {'a': v}) AS e,
+          list_transform([1, 2], lambda x: v) AS f,
+          m(l, v) AS g
+        FROM t
+        """
+    )
+    assert res == [
+        (
+            [10, 10],
+            ["a", "a"],
+            [[11, 11], [11]],
+            [1, 1],
+            [{"a": 10}] * 2,
+            [10, 10],
+            [10, 10],
+        ),
+        ([], [], [], [], [], [20, 20], []),
+        (None, None, None, None, None, [30, 30], None),
+        (
+            [40] * 3,
+            ["d"] * 3,
+            [[41], [], None],
+            [2] * 3,
+            [{"a": 40}] * 3,
+            [40, 40],
+            [40] * 3,
+        ),
+    ]
+    res = run(
+        "SELECT list_transform(l, lambda x: list_transform(n, lambda y: y)) FROM t"
+    )
+    assert res == [
+        ([[[1, 2], [3]]] * 2,),
+        ([],),
+        (None,),
+        ([[[4], [], None]] * 3,),
+    ]
+
+    res = run("SELECT list_transform(a, lambda x: v) FROM a")
+    assert res == [([10, 10],), ([20, 20],), (None,), ([40, 40],)]
+    res = run("SELECT list_transform(l, lambda x: l) FROM t")
+    assert res == [([[1, 2]] * 2,), ([],), (None,), ([[3, 4, 5]] * 3,)]
+
+    # Other clauses.
+    res = run(
+        """
+        SELECT g, list_transform(l, lambda x: v) AS r
+        FROM t GROUP BY g, l, v ORDER BY g, v
+        """
+    )
+    assert res == [(1, [10, 10]), (1, []), (2, None), (2, [40, 40, 40])]
+    res = run(
+        """
+        SELECT v, list_transform(l, lambda x: v) AS r
+        FROM t GROUP BY ALL ORDER BY v
+        """
+    )
+    assert res == [(10, [10, 10]), (20, []), (30, None), (40, [40, 40, 40])]
+    res = run("SELECT v, UNNEST(list_transform(l, lambda x: v)) AS r FROM t ORDER BY v")
+    assert res == [(10, 10), (10, 10), (40, 40), (40, 40), (40, 40)]
+    res = run(
+        """
+        SELECT v FROM t
+        WHERE array_length(list_transform(l, lambda x: v)) > 1 ORDER BY v
+        """
+    )
+    assert res == [(10,), (40,)]
+    res = run(
+        """
+        SELECT t.v, o.w FROM t
+        JOIN o ON t.g = o.g AND list_transform(t.l, lambda x: t.v)[1] = o.w
+        ORDER BY t.v
+        """
+    )
+    assert res == [(10, 10), (40, 40)]
+    res = run(
+        """
+        SELECT t.v, o.w FROM t
+        JOIN o ON t.g = o.g AND list_transform(t.l, lambda x: t.e."")[1] = o.w
+        ORDER BY t.v
+        """
+    )
+    assert res == [(10, 10), (40, 40)]
+    res = run(
+        """
+        SELECT v FROM t
+        WHERE EXISTS (SELECT 1 FROM o WHERE o.w = list_transform(t.l, lambda x: t.v)[1])
+        ORDER BY v
+        """
+    )
+    assert res == [(10,), (40,)]
+
+    # Unchanged. DuckDB refuses ROW_NUMBER() in a lambda.
+    res = run(
+        """
+        SELECT
+          list_transform(l, lambda x: x * 0 + v) AS a,
+          list_transform(l, lambda x: 7) AS b,
+          list_transform(l, lambda x: NULL) AS c,
+          list_transform(l, lambda x: [1, 2]) AS d,
+          list_filter(l, lambda x: v > 15) AS e,
+          list_transform(l, lambda x: row_number()) AS f
+        FROM t
+        """
+    )
+    assert res == [
+        ([10, 10], [7, 7], [None, None], [[1, 2]] * 2, [], [1, 2]),
+        ([], [], [], [], [], []),
+        (None, None, None, None, None, None),
+        ([40] * 3, [7] * 3, [None] * 3, [[1, 2]] * 3, [3, 4, 5], [1, 2, 3]),
+    ]
+    schema = ctx.execute(
+        "SELECT list_transform(l, lambda x: 7) AS a, "
+        "list_transform(l, lambda x: NULL) AS b FROM t"
+    ).collect_schema()
+    assert schema == {"a": pl.List(pl.Int32), "b": pl.List(pl.Null)}
+
+    res = (
+        df.lazy()
+        .select(pl.sql_expr("list_transform(l, lambda x: v) AS r"))
+        .collect(engine=engine)
+    )
+    assert res["r"].to_list() == [[10, 10], [], None, [40, 40, 40]]
+    res = (
+        pl.LazyFrame({"a": [1, 4], "b": [2, 3]})
+        .select(
+            pl.sql_expr("list_transform([9, 8, 7], lambda x: greatest(COLUMNS(*)))")
+        )
+        .collect(engine=engine)
+    )
+    assert res.to_series().to_list() == [[2, 2, 2], [4, 4, 4]]
+
+
 def test_lambda_named_column() -> None:
     df = pl.DataFrame({"lambda": [1, 2]})
     assert df.sql("SELECT lambda FROM self")["lambda"].to_list() == [1, 2]
@@ -221,6 +389,11 @@ def test_lambda_named_column() -> None:
             "list_transform(l, lambda x: ROW_NUMBER() OVER ())",
             SQLInterfaceError,
             "window functions are not supported in a lambda",
+        ),
+        (
+            "list_transform(l, lambda x: x + UNNEST([9, 8]))",
+            SQLInterfaceError,
+            "UNNEST is not supported in a lambda",
         ),
         (
             "list_transform(l, lambda x: x + RANDOM())",

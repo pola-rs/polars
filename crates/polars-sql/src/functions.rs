@@ -2554,9 +2554,13 @@ impl SQLFunctionVisitor<'_> {
             ArrayUnique => self.visit_unary(|e| e.list().eval(element().unique_stable())),
             ListTransform => self.visit_list_lambda(false),
             ListFilter => self.visit_list_lambda(true),
-            Explode => self.visit_unary(|e| {
-                e.explode(UNNEST_OPTIONS)
-            }),
+            Explode => {
+                polars_ensure!(
+                    self.ctx.lambda_depth == 0,
+                    SQLInterface: "UNNEST is not supported in a lambda"
+                );
+                self.visit_unary(|e| e.explode(UNNEST_OPTIONS))
+            },
             GenerateSeries => self.visit_series(true),
             Range => self.visit_series(false),
 
@@ -4369,12 +4373,25 @@ impl SQLFunctionVisitor<'_> {
         }
         let body = parse_sql_expr(body, self.ctx, Some(&schema));
         self.ctx.lambda_depth -= 1;
+        let (mut reads_element, mut reads_row) = (false, false);
         let body = body?.map_expr(|e| match e {
-            Expr::Column(name) if name == element_name => element(),
-            e => e,
+            Expr::Column(name) if name == element_name => {
+                reads_element = true;
+                element()
+            },
+            e => {
+                reads_row |= matches!(e, Expr::Column(_) | Expr::Selector(_));
+                e
+            },
         });
         let body = if filter {
             element().filter(body.cast(DataType::Boolean))
+        } else if reads_row && !reads_element {
+            // In `list.eval` a row column is one value per list. An always-true condition on
+            // the element repeats it for each element.
+            when(element().is_null().or(element().is_not_null()))
+                .then(body)
+                .otherwise(lit(LiteralValue::untyped_null()))
         } else {
             body
         };
