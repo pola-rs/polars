@@ -20,8 +20,6 @@ pub type Engine = DefaultEngine<TokioBackgroundExecutor>;
 
 /// A table opened at one version. The engine reads only through host storage.
 pub struct Table {
-    // Read by the file table of the next change.
-    #[allow(dead_code)]
     pub engine: Arc<Engine>,
     pub snapshot: SnapshotRef,
 }

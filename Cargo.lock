@@ -3810,6 +3810,7 @@ dependencies = [
  "delta_kernel_default_engine",
  "futures",
  "object_store",
+ "percent-encoding",
  "polars-io-ext-ffi",
  "tempfile",
  "tokio",

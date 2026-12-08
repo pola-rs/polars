@@ -1,0 +1,517 @@
+//! The aligned file table: one row per data file in Kernel's scan order, from
+//! `Scan::scan_metadata`. Typed partition values and statistics are Kernel's own
+//! (`partitionValues_parsed`, `stats_parsed`); this module only selects and renames columns.
+use std::sync::Arc;
+
+use delta_kernel::KernelError;
+use delta_kernel::arrow::array::{
+    Array, ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, StringViewArray,
+    StructArray,
+};
+use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::expressions::ColumnName;
+use delta_kernel::scan::state::ScanFile;
+use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
+use delta_kernel::schema::DataType as KernelType;
+use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
+
+use crate::delta::error::from_kernel;
+use crate::delta::host::PluginResult;
+use crate::delta::snapshot::Table;
+
+pub struct Files {
+    pub schema: SchemaRef,
+    pub batches: Vec<RecordBatch>,
+}
+
+fn arrow_err(e: delta_kernel::arrow::error::ArrowError) -> FfiError {
+    from_kernel("cannot build the file table", KernelError::Arrow(e))
+}
+
+fn to_arrow(dt: &KernelType) -> PluginResult<DataType> {
+    dt.try_into_arrow().map_err(arrow_err)
+}
+
+fn missing_child(name: &str) -> FfiError {
+    FfiError::new(
+        FfiErrorKind::INVALID_OPERATION,
+        format!("delta: no {name:?} in Kernel's parsed values"),
+    )
+}
+
+/// `array` shaped as `target`: each struct child is selected by name, not by position (Kernel
+/// orders partition values by the table schema, the contract by `partitionColumns`, and
+/// statistics by the table schema, not by request), and named as in `target` (Kernel names them
+/// physically, the contract logically; column mapping is not read natively, so the names agree).
+fn rename(array: &ArrayRef, target: &DataType) -> PluginResult<ArrayRef> {
+    let (DataType::Struct(fields), Some(s)) =
+        (target, array.as_any().downcast_ref::<StructArray>())
+    else {
+        return Ok(array.clone());
+    };
+    let children = fields
+        .iter()
+        .map(|f| {
+            let c = s
+                .column_by_name(f.name())
+                .ok_or_else(|| missing_child(f.name()))?;
+            rename(c, f.data_type())
+        })
+        .collect::<PluginResult<Vec<_>>>()?;
+    let fields: Fields = (fields.iter().zip(&children))
+        .map(|(f, c)| Field::new(f.name(), c.data_type().clone(), f.is_nullable()))
+        .collect();
+    Ok(Arc::new(
+        StructArray::try_new(fields, children, s.nulls().cloned()).map_err(arrow_err)?,
+    ))
+}
+
+/// An empty partition value is null (Delta's protocol; deltalake's route reads it so). Kernel's
+/// scan keeps an empty value for String and Binary columns, and nulls it for every other type.
+fn null_empty(array: &ArrayRef) -> ArrayRef {
+    if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+        let a: StringArray = a.iter().map(|v| v.filter(|s| !s.is_empty())).collect();
+        return Arc::new(a);
+    }
+    if let Some(a) = array.as_any().downcast_ref::<BinaryArray>() {
+        let a: BinaryArray = a.iter().map(|v| v.filter(|s| !s.is_empty())).collect();
+        return Arc::new(a);
+    }
+    array.clone()
+}
+
+/// The `partition` struct column from Kernel's `partitionValues_parsed`.
+fn partition_values(parsed: &ArrayRef, target: &DataType) -> PluginResult<ArrayRef> {
+    let renamed = rename(parsed, target)?;
+    let s = (renamed.as_any().downcast_ref::<StructArray>())
+        .ok_or_else(|| missing_child("partitionValues_parsed"))?;
+    let children: Vec<_> = s.columns().iter().map(null_empty).collect();
+    Ok(Arc::new(
+        StructArray::try_new(s.fields().clone(), children, s.nulls().cloned())
+            .map_err(arrow_err)?,
+    ))
+}
+
+impl Table {
+    /// The file table at this snapshot. `stats_columns` are logical top-level column names;
+    /// those without statistics (or not in the table) are ignored.
+    pub fn files(&self, stats_columns: &[String], log: &dyn Fn(String)) -> PluginResult<Files> {
+        let t_all = std::time::Instant::now();
+        let kernel_schema = self.snapshot.schema();
+        let partition_columns = self
+            .snapshot
+            .table_configuration()
+            .logical_partition_columns()
+            .to_vec();
+        let stats_columns: Vec<_> = (stats_columns.iter().enumerate())
+            .filter(|(i, c)| {
+                !partition_columns.contains(c)
+                    && kernel_schema.field(c).is_some()
+                    && !stats_columns[..*i].contains(c)
+            })
+            .map(|(_, c)| ColumnName::new([c]))
+            .collect();
+
+        let mut builder = self
+            .snapshot
+            .clone()
+            .scan_builder()
+            .without_row_transforms();
+        if !partition_columns.is_empty() {
+            builder = builder.with_partition_values(PartitionValuesOptions::with_struct());
+        }
+        let mut stats_schemas = None;
+        if !stats_columns.is_empty() {
+            builder = builder.with_stats(StatsOptions::struct_columns(stats_columns));
+            stats_schemas = (builder.stats_output_schemas())
+                .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
+        }
+        let scan = builder
+            .build()
+            .map_err(|e| from_kernel("cannot build the scan", e))?;
+        log(format!("delta: scan built in {:.1} ms", ms(t_all)));
+
+        // The output schema comes from Kernel's schemas, so it holds for a table with no files.
+        let mut fields = vec![
+            Field::new("path", DataType::Utf8View, false),
+            Field::new("size", DataType::Int64, false),
+            Field::new("num_records", DataType::Int64, true),
+        ];
+        if !partition_columns.is_empty() {
+            let fields_of = (partition_columns.iter())
+                .map(|c| {
+                    let f = kernel_schema.field(c).ok_or_else(|| {
+                        from_kernel("partition column", KernelError::MissingColumn(c.clone()))
+                    })?;
+                    Ok(Field::new(c, to_arrow(f.data_type())?, true))
+                })
+                .collect::<PluginResult<Vec<_>>>()?;
+            fields.push(Field::new(
+                "partition",
+                DataType::Struct(fields_of.into()),
+                false,
+            ));
+        }
+        let stats_types = match &stats_schemas {
+            Some(s) => {
+                let DataType::Struct(all) =
+                    to_arrow(&KernelType::Struct(Box::new(s.logical.as_ref().clone())))?
+                else {
+                    unreachable!()
+                };
+                ["minValues", "maxValues", "nullCount"]
+                    .map(|n| {
+                        all.iter()
+                            .find(|f| f.name() == n)
+                            .map(|f| f.data_type().clone())
+                    })
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+            },
+            None => None,
+        };
+        // Statistics that resolve to no column leave the optional columns out.
+        let stats_types =
+            stats_types.filter(|t| matches!(&t[0], DataType::Struct(f) if !f.is_empty()));
+        if let Some(t) = &stats_types {
+            for (name, dt) in ["min", "max", "null_count"].into_iter().zip(t) {
+                fields.push(Field::new(name, dt.clone(), true));
+            }
+        }
+        let schema = Arc::new(Schema::new(fields));
+
+        let engine = self.engine.as_ref();
+        let (mut t_replay, mut t_assemble) = (0.0, 0.0);
+        let table_root = scan.table_root().clone();
+        let mut batches = vec![];
+        let mut sms = scan
+            .scan_metadata(engine)
+            .map_err(|e| from_kernel("cannot read the log", e))?;
+        loop {
+            let t = std::time::Instant::now();
+            let Some(sm) = sms.next() else { break };
+            let sm = sm.map_err(|e| from_kernel("cannot read the log", e))?;
+            let rows = sm
+                .visit_scan_files(vec![], |files: &mut Vec<ScanFile>, f| files.push(f))
+                .map_err(|e| from_kernel("cannot read the log", e))?;
+            t_replay += ms(t);
+            if rows.is_empty() {
+                continue;
+            }
+            let t_batch = std::time::Instant::now();
+            let data = (sm.scan_files.apply_selection_vector())
+                .and_then(ArrowEngineData::try_from_engine_data)
+                .map_err(|e| from_kernel("cannot read the log", e))?;
+            let batch = data.record_batch();
+            if batch.num_rows() != rows.len() {
+                return Err(from_kernel(
+                    "scan metadata",
+                    KernelError::generic(format!(
+                        "{} rows for {} files",
+                        batch.num_rows(),
+                        rows.len()
+                    )),
+                ));
+            }
+
+            let mut paths = Vec::with_capacity(rows.len());
+            for f in &rows {
+                let path = file_uri(&table_root, &f.path)?;
+                // Main's route raises where a partitioned table's file_uris() do not end in
+                // the decoded log path (cloud URLs escape what the log leaves raw: a space, a
+                // non-ASCII character in a partition directory); that error is left to it.
+                if !partition_columns.is_empty() && !path.ends_with(&decode(&f.path)) {
+                    return Err(FfiError::new(
+                        FfiErrorKind::INVALID_OPERATION,
+                        format!("delta: file path {path:?} does not end in the log path"),
+                    ));
+                }
+                paths.push(path);
+            }
+            let stats = batch
+                .column_by_name("stats_parsed")
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>().cloned());
+            let num_records = {
+                let parsed = stats
+                    .as_ref()
+                    .and_then(|s| s.column_by_name("numRecords"))
+                    .cloned();
+                let parsed = parsed.and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned());
+                (rows.iter().enumerate())
+                    .map(|(i, f)| match (&f.stats, &parsed) {
+                        (Some(s), _) => Some(s.num_records as i64),
+                        (None, Some(p)) if p.is_valid(i) => Some(p.value(i)),
+                        _ => None,
+                    })
+                    .collect::<Int64Array>()
+            };
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(StringViewArray::from_iter_values(&paths)),
+                Arc::new(rows.iter().map(|f| f.size).collect::<Int64Array>()),
+                Arc::new(num_records),
+            ];
+            if !partition_columns.is_empty() {
+                let parsed = batch
+                    .column_by_name("partitionValues_parsed")
+                    .ok_or_else(|| {
+                        from_kernel(
+                            "scan metadata",
+                            KernelError::MissingColumn("partitionValues_parsed".into()),
+                        )
+                    })?;
+                columns.push(partition_values(
+                    parsed,
+                    schema
+                        .field_with_name("partition")
+                        .map_err(arrow_err)?
+                        .data_type(),
+                )?);
+            }
+            if let Some(types) = &stats_types {
+                let stats = stats.as_ref().ok_or_else(|| {
+                    from_kernel(
+                        "scan metadata",
+                        KernelError::MissingColumn("stats_parsed".into()),
+                    )
+                })?;
+                for (name, dt) in ["minValues", "maxValues", "nullCount"]
+                    .into_iter()
+                    .zip(types)
+                {
+                    let c = stats.column_by_name(name).ok_or_else(|| {
+                        from_kernel("scan metadata", KernelError::MissingColumn(name.into()))
+                    })?;
+                    columns.push(rename(c, dt)?);
+                }
+            }
+            t_assemble += ms(t_batch);
+            batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(arrow_err)?);
+        }
+        log(format!(
+            "delta: scan_metadata iteration {t_replay:.1} ms (Kernel log replay, visit, selection), \
+             partition/stats/path assembly {t_assemble:.1} ms"
+        ));
+        log(format!("delta: files() total {:.1} ms", ms(t_all)));
+        Ok(Files { schema, batches })
+    }
+}
+
+fn ms(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+fn decode(log_path: &str) -> String {
+    percent_encoding::percent_decode_str(log_path)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// The file's path as deltalake's `file_uris()` gives it, which is the form Polars' own route
+/// scans: the percent-decoded log path below the table root, as a plain filesystem path for a
+/// local table and as a URL (joined as delta-rs does) otherwise.
+fn file_uri(table_root: &url::Url, log_path: &str) -> PluginResult<String> {
+    let decoded = decode(log_path);
+    let err = |e| from_kernel("file path", KernelError::InvalidUrl(e));
+    if table_root.scheme() == "file" {
+        let root = table_root.to_file_path().map_err(|()| {
+            from_kernel(
+                "file path",
+                KernelError::generic("table root is not a local path"),
+            )
+        })?;
+        let root = root.to_string_lossy();
+        return Ok(format!("{}/{decoded}", root.trim_end_matches('/')));
+    }
+    Ok(table_root.join(&decoded).map_err(err)?.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use delta_kernel::arrow::array::{Date32Array, Decimal128Array, Float64Array, StringArray};
+    use delta_kernel::arrow::compute::concat_batches;
+
+    use super::*;
+    use crate::delta::snapshot::tests::fixture;
+    use crate::delta::test_host::TestHost;
+
+    /// The file table of a fixture as one batch.
+    pub(crate) fn files(name: &str, version: Option<i64>, stats: &[&str]) -> RecordBatch {
+        let host = TestHost::new();
+        let table = Table::open(host.host(), &fixture(name), version, &[]).unwrap();
+        let stats: Vec<_> = stats.iter().map(|s| s.to_string()).collect();
+        let f = table.files(&stats, &|_| {}).unwrap();
+        let batch = concat_batches(&f.schema, &f.batches).unwrap();
+        // Every path is an existing local file.
+        for p in col::<StringViewArray>(&batch, "path").iter().flatten() {
+            assert!(std::path::Path::new(p).exists(), "{p}");
+        }
+        batch
+    }
+
+    pub(crate) fn col<'a, A: 'static>(b: &'a RecordBatch, name: &str) -> &'a A {
+        b.column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<A>()
+            .unwrap()
+    }
+
+    fn sub<'a, A: 'static>(b: &'a RecordBatch, name: &str, field: &str) -> &'a A {
+        col::<StructArray>(b, name)
+            .column_by_name(field)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<A>()
+            .unwrap()
+    }
+
+    fn names(b: &RecordBatch) -> Vec<&str> {
+        b.schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>()
+            .leak()
+            .to_vec()
+    }
+
+    #[test]
+    fn no_statistics_no_partitions() {
+        let b = files("spark-delta-table", None, &[]);
+        assert_eq!(names(&b), ["path", "size", "num_records"]);
+        assert_eq!(b.num_rows(), 2);
+        assert_eq!(col::<Int64Array>(&b, "num_records").null_count(), 2);
+        assert_eq!(files("spark-delta-table", Some(0), &[]).num_rows(), 1);
+        // Requested, but the files have no statistics: the columns are there, with nulls.
+        let b = files("spark-delta-table", None, &["age"]);
+        assert_eq!(
+            sub::<delta_kernel::arrow::array::Int32Array>(&b, "min", "age").null_count(),
+            2
+        );
+    }
+
+    #[test]
+    fn partition_values_are_typed_and_paths_stay_escaped() {
+        let b = files("partitioned", None, &[]);
+        assert_eq!(names(&b), ["path", "size", "num_records", "partition"]);
+        let p = sub::<StringArray>(&b, "partition", "p");
+        let d = sub::<Date32Array>(&b, "partition", "d");
+        let mut got: Vec<_> = (0..b.num_rows())
+            .map(|i| {
+                (
+                    p.iter().nth(i).unwrap().map(String::from),
+                    d.iter().nth(i).unwrap(),
+                )
+            })
+            .collect();
+        got.sort();
+        let day = |y, m, dd| {
+            (chrono::NaiveDate::from_ymd_opt(y, m, dd).unwrap()
+                - chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+            .num_days() as i32
+        };
+        assert_eq!(
+            got,
+            [
+                (None, None),
+                (Some("100%/x".into()), Some(day(2024, 1, 3))),
+                (Some("a b".into()), Some(day(2024, 1, 2))),
+                (Some("é+".into()), Some(day(1999, 12, 31))),
+            ]
+        );
+        // The directory is `p=100%25%2Fx` on disk; the path is the log's, decoded once (as
+        // deltalake's `file_uris()` gives it), not a URL.
+        assert!(
+            col::<StringViewArray>(&b, "path")
+                .iter()
+                .flatten()
+                .any(|p| p.contains("/p=100%25%2Fx/") && !p.starts_with("file:"))
+        );
+        assert_eq!(files("partitioned", Some(0), &[]).num_rows(), 1);
+    }
+
+    #[test]
+    fn typed_statistics() {
+        let all = ["i", "f", "s", "ts", "ntz", "d", "b", "dec", "missing", "i"];
+        let b = files("stats", Some(0), &all);
+        assert_eq!(
+            names(&b),
+            ["path", "size", "num_records", "min", "max", "null_count"]
+        );
+        assert_eq!(col::<Int64Array>(&b, "num_records").value(0), 3);
+        assert_eq!(sub::<Int64Array>(&b, "min", "i").value(0), 1);
+        assert_eq!(sub::<Int64Array>(&b, "max", "i").value(0), 5);
+        // NaN is not in the statistics.
+        assert_eq!(sub::<Float64Array>(&b, "min", "f").value(0), -2.0);
+        assert_eq!(sub::<Float64Array>(&b, "max", "f").value(0), 1.5);
+        assert_eq!(sub::<StringArray>(&b, "max", "s").value(0), "zz");
+        assert_eq!(sub::<Decimal128Array>(&b, "min", "dec").value(0), -350);
+        assert_eq!(sub::<Int64Array>(&b, "null_count", "b").value(0), 1);
+        // Millisecond precision, as written by delta-rs (2024-05-06T07:08:09.123Z).
+        let ts = sub::<delta_kernel::arrow::array::TimestampMicrosecondArray>(&b, "min", "ts");
+        assert_eq!(ts.value(0), 1_714_979_289_123_000);
+        // No min/max for a boolean; its null count is there.
+        let DataType::Struct(min) = b
+            .schema()
+            .field_with_name("min")
+            .unwrap()
+            .data_type()
+            .clone()
+        else {
+            panic!()
+        };
+        assert!(min.iter().all(|f| f.name() != "b") && min.len() == 7);
+
+        // The second file is all nulls: counts but no bounds.
+        let b = files("stats", None, &["i"]);
+        assert_eq!(b.num_rows(), 2);
+        let nulls: Vec<_> = (0..2)
+            .map(|r| {
+                (
+                    sub::<Int64Array>(&b, "min", "i").is_null(r),
+                    sub::<Int64Array>(&b, "null_count", "i").value(r),
+                )
+            })
+            .collect();
+        assert!(nulls.contains(&(true, 2)) && nulls.contains(&(false, 1)));
+        // Statistics columns that are partition columns or unknown leave the columns out.
+        assert_eq!(
+            names(&files("partitioned", None, &["p", "zz"])),
+            ["path", "size", "num_records", "partition"]
+        );
+    }
+
+    #[test]
+    fn checkpoint_and_time_travel() {
+        // Latest: the checkpoint at version 2 (3 files) and the commit after it.
+        assert_eq!(files("checkpointed", None, &["a"]).num_rows(), 4);
+        let b = files("checkpointed", Some(2), &["a"]);
+        assert_eq!(b.num_rows(), 3);
+        assert_eq!(col::<Int64Array>(&b, "num_records").values(), &[2, 2, 2]);
+        let mut max: Vec<_> = sub::<Int64Array>(&b, "max", "a").values().to_vec();
+        max.sort();
+        assert_eq!(max, [10, 11, 12]);
+        assert_eq!(files("checkpointed", Some(1), &[]).num_rows(), 2);
+    }
+
+    #[test]
+    fn file_uri_forms() {
+        let local = url::Url::parse("file:///t/x/").unwrap();
+        assert_eq!(
+            file_uri(&local, "p=a%2520b/f.parquet").unwrap(),
+            "/t/x/p=a%20b/f.parquet"
+        );
+        let s3 = url::Url::parse("s3://b/x/").unwrap();
+        // Joined as delta-rs does: what the decoded path leaves raw is escaped, `%` is not.
+        assert_eq!(
+            file_uri(&s3, "p=a%20b/f.parquet").unwrap(),
+            "s3://b/x/p=a%20b/f.parquet"
+        );
+        assert_eq!(
+            file_uri(&s3, "p=a%2520b/f.parquet").unwrap(),
+            "s3://b/x/p=a%20b/f.parquet"
+        );
+    }
+}

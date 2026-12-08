@@ -29,6 +29,7 @@ delta_kernel = { version = "=0.30.1", default-features = false, features = ["arr
 delta_kernel_default_engine = { version = "=0.30.1", default-features = false, features = ["arrow-60"] }
 futures = { workspace = true }
 object_store = { workspace = true }
+percent-encoding = { workspace = true }
 polars-io-ext-ffi = { workspace = true, features = ["delta"] }
 url = "2"
 
