@@ -341,20 +341,20 @@ def test_lambda_reads_only_row_columns_31458(engine: EngineType) -> None:
     ).collect_schema()
     assert schema == {"a": pl.List(pl.Int32), "b": pl.List(pl.Null)}
 
-    res = (
+    out = (
         df.lazy()
         .select(pl.sql_expr("list_transform(l, lambda x: v) AS r"))
         .collect(engine=engine)
     )
-    assert res["r"].to_list() == [[10, 10], [], None, [40, 40, 40]]
-    res = (
+    assert out["r"].to_list() == [[10, 10], [], None, [40, 40, 40]]
+    out = (
         pl.LazyFrame({"a": [1, 4], "b": [2, 3]})
         .select(
             pl.sql_expr("list_transform([9, 8, 7], lambda x: greatest(COLUMNS(*)))")
         )
         .collect(engine=engine)
     )
-    assert res.to_series().to_list() == [[2, 2, 2], [4, 4, 4]]
+    assert out.to_series().to_list() == [[2, 2, 2], [4, 4, 4]]
 
 
 def test_lambda_named_column() -> None:
