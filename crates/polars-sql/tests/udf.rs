@@ -149,6 +149,38 @@ fn test_group_by_aggregate_udfs() -> PolarsResult<()> {
     }?;
     assert!(expected.equals_missing(&res));
 
+    // A user-defined aggregate has no known value over no rows.
+    ctx.register("keys", df! { "k" => &["x", "z"] }?.lazy());
+    for (proj, corr) in [
+        ("agg_plugin(v)", "foo.g = keys.k"),
+        ("COUNT(*) + COALESCE(agg_plugin(v), 0)", "foo.g = keys.k"),
+        ("agg_plugin(v)", "foo.g <= keys.k AND foo.g >= keys.k"),
+    ] {
+        let res = ctx
+            .execute(&format!(
+                "SELECT k, (SELECT {proj} FROM foo WHERE {corr}) AS r FROM keys"
+            ))
+            .and_then(|lf| lf.collect());
+        assert!(res.is_err_and(|e| e.to_string().contains("user-defined aggregate")));
+    }
+    // Its type is known.
+    let res = ctx
+        .execute("SELECT k, (SELECT TYPEOF(agg_plugin(v)) FROM foo WHERE foo.g = keys.k) AS r FROM keys ORDER BY k")?
+        .collect()?;
+    let expected = df! {
+        "k" => &["x", "z"],
+        "r" => &["BIGINT", "BIGINT"],
+    }?;
+    assert!(expected.equals_missing(&res));
+    let res = ctx
+        .execute("SELECT k, (SELECT agg_plugin(v) FROM foo) AS r FROM keys")?
+        .collect()?;
+    let expected = df! {
+        "k" => &["x", "z"],
+        "r" => &[6i64, 6],
+    }?;
+    assert!(expected.equals_missing(&res));
+
     // An aggregate is not a join condition.
     ctx.register("bar", df! { "w" => &[1i64] }?.lazy());
     let res = ctx

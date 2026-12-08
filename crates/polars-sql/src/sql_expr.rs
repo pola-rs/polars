@@ -2201,13 +2201,14 @@ impl SQLExprVisitor<'_> {
         );
         if !is_window
             && (in_window || self.ctx.group_scope.mark_aggregates)
-            && PolarsSQLFunctions::is_aggregate_call(function, self.ctx, &expr)?
+            && let Some(over_no_rows) =
+                PolarsSQLFunctions::aggregate_call_over_no_rows(function, self.ctx, &expr)?
         {
             polars_ensure!(
                 !has_marked_aggregate(&expr),
                 SQLSyntax: "aggregate function calls cannot be nested"
             );
-            return Ok(mark_aggregate(expr));
+            return Ok(mark_aggregate(expr, over_no_rows));
         }
         Ok(expr)
     }
