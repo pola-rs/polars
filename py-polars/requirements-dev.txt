@@ -57,6 +57,8 @@ altair>=5.4.0
 great-tables>=0.8.0
 # Async
 gevent
+# Parallelism
+joblib
 # Graph
 matplotlib
 # Testing
