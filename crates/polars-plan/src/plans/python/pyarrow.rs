@@ -933,8 +933,9 @@ struct Lit {
 /// * `==`, `!=`, `<`, `<=`, `>`, `>=` (`==`, `!=` for `Boolean`), `eq_missing` and
 ///   `ne_missing` against a literal (for non-floats), `is_in` and `is_between` of an operand
 ///   and literals, `is_null`, `is_not_null`, and a `Boolean` operand itself.
-/// * Float tests (comparison but `!=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
-///   only if `and_or_only`, against finite literals; `is_in` lists without NaN.
+/// * Float tests (`==`, `<`, `<=`, `is_in`, `is_between` of a `Float32`/`Float64` operand)
+///   only if `and_or_only`, against finite literals; `is_in` lists without NaN. Not `>` and
+///   `>=` (NaN is greater than all in Polars, false in Arrow) or `!=`.
 /// * An `is_in` list with a null and `nulls_equal` stays in Polars; for Lance a `nulls_equal`
 ///   `is_in` needs `and_or_only` (its `IN` gives null for a null needle, Polars `false`).
 #[cfg_attr(not(feature = "is_in"), allow(dead_code))]
@@ -1139,8 +1140,11 @@ impl<'a> Allowlist<'a> {
         Self::comparable(kind, &dtype, &lit)
             && match kind {
                 Kind::Boolean => matches!(op, Operator::Eq | Operator::NotEq),
-                // `!=` is the negation of `==`.
-                Kind::Float => and_or_only && !matches!(op, Operator::NotEq),
+                // `!=` is the negation of `==`, and NaN is greater than every number in Polars
+                // where Arrow's `>` and `>=` are false for it.
+                Kind::Float => {
+                    and_or_only && matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq)
+                },
                 _ => true,
             }
     }
