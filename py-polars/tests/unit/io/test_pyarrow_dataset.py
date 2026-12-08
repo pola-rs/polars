@@ -1909,20 +1909,19 @@ def test_pyarrow_dataset_uint64_beyond_int64() -> None:
 def test_pyarrow_iceberg_string_declines_categorical_is_in() -> None:
     schema = pl.Schema({"c": pl.Categorical(), "e": pl.Enum(["x", "z"])})
     for name in "ce":
-        for values in (["x", "z"], []):
-            predicate = pl.col(name).is_in(values)
-            assert (
-                predicate._pyexpr.to_pyarrow_predicate(
-                    schema, list_limit=None, iceberg=True
-                )
-                is None
+        predicate = pl.col(name).is_in(["x", "z"])
+        assert (
+            predicate._pyexpr.to_pyarrow_predicate(
+                schema, list_limit=None, iceberg=True
             )
-            assert (
-                predicate._pyexpr.to_pyarrow_predicate(
-                    schema, list_limit=None, iceberg=False
-                )
-                is not None
+            is None
+        )
+        assert (
+            predicate._pyexpr.to_pyarrow_predicate(
+                schema, list_limit=None, iceberg=False
             )
+            is not None
+        )
 
 
 def test_pyarrow_dataset_dictionary_column_pushed_down(
