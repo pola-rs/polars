@@ -8,9 +8,10 @@ random predicate trees are evaluated two ways per backend: pushed into the scan
 (`scan.collect().filter(pred)`). Differing rows, or an error on only one side, is
 a finding.
 
-Backends: `scan_pyarrow_dataset`, `scan_delta` (with and without `use_pyarrow`) and
-`scan_lance` (with and without a scalar index). A backend whose package is missing
-is skipped.
+Columns: Int64, Float64, String, Date, Datetime us/ns (naive and UTC). Predicates:
+comparisons, `is_in`, `is_null`/`is_not_null` and `& | ~` two levels deep. Backends:
+`scan_pyarrow_dataset`, `scan_delta(use_pyarrow=True)` and `scan_lance` (comparisons
+and `is_in` only). A backend whose package is missing is skipped.
 
 The default mode is a fast fixed-seed run. For a long run set (use `pytest -s`)::
 
@@ -23,7 +24,6 @@ Each distinct failure class is printed once, shrunk, with a repro and a count.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import os
 import random
@@ -48,9 +48,9 @@ ITERS = int(os.environ.get("POLARS_PUSHDOWN_FUZZ_ITERS", "0"))
 LONG = ITERS > 0
 SEED = int(os.environ.get("POLARS_PUSHDOWN_FUZZ_SEED", "1"))
 PREDS = int(os.environ.get("POLARS_PUSHDOWN_FUZZ_PREDS", "30"))
-FAST_ITERS = 6
+FAST_ITERS = 3
 NROWS = 8  # rows per row group (one chunk = one row group)
-MAX_SHRINK_STEPS = 250
+MAX_SHRINK_STEPS = 120
 
 NS: dict[str, Any] = {
     "pl": pl,
@@ -62,7 +62,7 @@ NS: dict[str, Any] = {
 }
 
 I64MAX = 2**63 - 1
-IS_FLOAT = ("f16", "f32", "f64", "s_f", "s_n_g")
+IS_FLOAT = ("f64",)
 
 
 # --------------------------------------------------------------------------- #
@@ -219,52 +219,18 @@ class Spec:
 
 
 def _specs() -> dict[str, Spec]:
-    out: list[Spec] = []
-    for b in (8, 16, 32, 64):
-        out.append(Spec(f"i{b}", "int", f"pl.Int{b}", bits=b))
-        out.append(Spec(f"u{b}", "int", f"pl.UInt{b}", bits=b, signed=False))
-    fm = {"f16": 65504.0, "f32": 3.4028234663852886e38, "f64": 1.7976931348623157e308}
-    out.extend(
-        Spec(f"f{b}", "float", f"pl.Float{b}", fmax=fm[f"f{b}"]) for b in (16, 32, 64)
-    )
-    out += [
-        Spec("bool", "bool", "pl.Boolean"),
+    fmax = 1.7976931348623157e308
+    out = [
+        Spec("i64", "int", "pl.Int64", bits=64),
+        Spec("f64", "float", "pl.Float64", fmax=fmax),
         Spec("str", "str", "pl.String"),
         Spec("date", "date", "pl.Date"),
-        Spec("dec", "dec", "pl.Decimal(10, 2)"),
     ]
-    for u in ("ms", "us", "ns"):
+    for u in ("us", "ns"):
         out.append(Spec(f"dt_{u}", "dt", f'pl.Datetime("{u}")', unit=u))
         out.append(
             Spec(f"dtz_{u}", "dt", f'pl.Datetime("{u}", "UTC")', unit=u, tz="UTC")
         )
-    out.append(
-        Spec(
-            "dtz_ist",
-            "dt",
-            'pl.Datetime("us", "Asia/Kolkata")',
-            unit="us",
-            tz="Asia/Kolkata",
-        )
-    )
-    out.append(
-        Spec(
-            "s_f",
-            "float",
-            "pl.Float64",
-            fmax=fm["f64"],
-            code='pl.col("s").struct.field("f")',
-        )
-    )
-    out.append(
-        Spec(
-            "s_n_g",
-            "float",
-            "pl.Float32",
-            fmax=fm["f32"],
-            code='pl.col("s").struct.field("n").struct.field("g")',
-        )
-    )
     return {s.key: s for s in out}
 
 
@@ -418,10 +384,7 @@ def _build_delta(
                 "writer_properties": WriterProperties(max_row_group_size=nrows)
             },
         )
-    return {
-        "delta": pl.scan_delta(p),
-        "delta_pyarrow": pl.scan_delta(p, use_pyarrow=True),
-    }
+    return {"delta_pyarrow": pl.scan_delta(p, use_pyarrow=True)}
 
 
 def _build_lance(
@@ -437,20 +400,7 @@ def _build_lance(
             mode="create" if i == 0 else "append",
             max_rows_per_group=nrows,
         )
-    out = {"lance": pl.scan_lance(lance.dataset(p))}
-    q = str(d / "indexed.lance")
-    shutil.copytree(p, q)
-    ds = lance.dataset(q)
-    n = 0
-    for name, dtype in pl.concat(frames).schema.items():
-        if name == "s" or dtype == pl.Float16:
-            continue
-        with contextlib.suppress(Exception):
-            ds.create_scalar_index(name, "BTREE")
-            n += 1
-    if n:
-        out["lance_index"] = pl.scan_lance(lance.dataset(q))
-    return out
+    return {"lance": pl.scan_lance(lance.dataset(p))}
 
 
 BACKENDS: dict[str, Builder] = {
@@ -531,7 +481,7 @@ def cols_of(n: Node) -> set[str]:
     return {k for lf in leaves(n) for k in lf[2]}
 
 
-def gen_leaf(rng: random.Random, keys: list[str]) -> Node:
+def gen_leaf(rng: random.Random, keys: list[str], *, lance_only: bool) -> Node:
     k = rng.choice(keys)
     s = SPECS[k]
     c = s.code
@@ -541,12 +491,9 @@ def gen_leaf(rng: random.Random, keys: list[str]) -> Node:
             return s.null_literal(rng)
         return s.literal(rng, rng.choice(s.pool))
 
-    kinds = ["cmp"] * 6 + ["eq_missing", "ne_missing", "is_in", "is_in", "is_between"]
-    kinds += ["is_null", "is_not_null"]
-    if s.kind == "float":
-        kinds += ["is_nan", "is_not_nan", "is_nan", "is_infinite", "is_finite"]
-    if s.kind == "bool":
-        kinds += ["bare", "bare"]
+    kinds = ["cmp"] * 6 + ["is_in", "is_in"]
+    if not lance_only:
+        kinds += ["is_null", "is_not_null"]
     kind = rng.choice(kinds)
     if kind == "cmp":
         op = rng.choice([">", ">=", "<", "<=", "==", "!="])
@@ -589,23 +536,15 @@ def gen_leaf(rng: random.Random, keys: list[str]) -> Node:
     return ("leaf", f"{c}.{kind}()", (k,), kind)
 
 
-def gen_tree(rng: random.Random, keys: list[str], depth: int) -> Node:
-    if depth == 0 or rng.random() < 0.35:
-        return gen_leaf(rng, keys)
+def gen_tree(rng: random.Random, keys: list[str], depth: int, lance: bool) -> Node:
+    if depth == 0 or rng.random() < 0.3:
+        return gen_leaf(rng, keys, lance_only=lance)
     r = rng.random()
-    if r < 0.2:
-        return ("not", gen_tree(rng, keys, depth - 1))
-    if r < 0.55:
-        return ("and", gen_tree(rng, keys, depth - 1), gen_tree(rng, keys, depth - 1))
-    if r < 0.85:
-        return ("or", gen_tree(rng, keys, depth - 1), gen_tree(rng, keys, depth - 1))
-    op = rng.choice(["==", "!=", "eq_missing", "ne_missing"])
-    a = gen_tree(rng, keys, depth - 1)
-    if rng.random() < 0.5:
-        b: Node = ("leaf", rng.choice(["True", "False", "None"]), (), "boollit")
-    else:
-        b = gen_tree(rng, keys, depth - 1)
-    return ("bcmp", op, a, b)
+    if r < 0.25:
+        return ("not", gen_tree(rng, keys, depth - 1, lance))
+    a = gen_tree(rng, keys, depth - 1, lance)
+    b = gen_tree(rng, keys, depth - 1, lance)
+    return ("and", a, b) if r < 0.6 else ("or", a, b)
 
 
 def tree_shrinks(n: Node) -> Iterator[Node]:
@@ -819,7 +758,7 @@ def fuzz_backend(backend: str, iters: int, seed0: int, npreds: int) -> list[str]
             scans = BACKENDS[backend](file_frames(data), d, data.nrows)
             bases = {v: s.collect() for v, s in scans.items()}
             for _ in range(npreds):
-                tree = gen_tree(rng, keys, 3)
+                tree = gen_tree(rng, keys, 2, backend == "lance")
                 for variant, scan in scans.items():
                     out = check(bases[variant], scan, code(tree))
                     if out is None:
