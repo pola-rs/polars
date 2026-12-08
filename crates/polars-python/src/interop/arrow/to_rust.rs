@@ -90,9 +90,6 @@ pub fn to_rust_df(
         let columns = schema
             .iter_values()
             .map(|field| {
-                // (`Field::try_from` unwraps a time zone it can't read: an error here, as
-                // for the columns of a batch with rows)
-                DataType::check_arrow_time_zones(&field.dtype)?;
                 let field = Field::try_from(field)?;
                 Ok(Series::new_empty(field.name, &field.dtype).into_column())
             })
