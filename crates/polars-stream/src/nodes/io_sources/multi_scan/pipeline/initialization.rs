@@ -31,6 +31,7 @@ use crate::nodes::io_sources::multi_scan::pipeline::models::{
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::attach_reader_to_bridge::AttachReaderToBridge;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::bridge::spawn_bridge;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_queue::post_queue_capacity;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::reader_starter::{
     InitializedReaderState, ReaderStarter,
 };
@@ -523,6 +524,7 @@ async fn finish_initialize_multi_scan_pipeline(
 
     let unordered_files = unordered_files.then(|| UnorderedFiles {
         reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
+        post_capacity: post_queue_capacity(num_pipelines, false),
         merge_capacity: num_pipelines,
     });
 
@@ -563,14 +565,16 @@ async fn finish_initialize_multi_scan_pipeline(
         .run(),
     ));
 
+    // High for every multi-scan: it keeps the post queue fed when its workers are busy.
     let attach_to_bridge_handle = AbortOnDropHandle::new(executor::spawn(
-        TaskPriority::Low,
+        TaskPriority::High,
         execution_state.task_metrics(),
         AttachReaderToBridge {
             started_reader_rx,
             reader_starter_handle,
             bridge_recv_port_tx,
             unordered_files,
+            num_pipelines,
             verbose,
             task_metrics: execution_state.task_metrics.clone(),
         }
