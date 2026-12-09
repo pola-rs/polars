@@ -603,35 +603,13 @@ class DeltaDataset:
     def table(self) -> DeltaTable:
         """Fetch the DeltaTable object (deltalake's route only)."""
         if (table := self.table_.get()) is None:
-            from polars.io.delta._utils import _get_delta_lake_table
-
-            assert self.table_uri_ is not None
+            # The first open of a deltalake-route dataset opens its table too, under
+            # the lock, so that this is set by then.
             route = self._route()
             # A dataset the native route took never opens a deltalake table.
             assert route.table is None, "this dataset reads its table natively"
-
-            try:
-                table = _get_delta_lake_table(
-                    table_path=(
-                        route.location
-                        if route.location is not None
-                        else self.table_uri_
-                    ),
-                    version=self.version,
-                    storage_options=(
-                        self._resolve_storage_options()
-                        if route.storage_options is _UNRESOLVED
-                        else route.storage_options
-                    ),
-                    delta_table_options=self.delta_table_options,
-                )
-            except BaseException:
-                # A failed open decides nothing: the next call opens afresh (location
-                # and credentials resolved again), as main's `DeltaDataset` does.
-                self.route_.set(None)
-                raise
-
-            self.table_.set(table)
+            table = self.table_.get()
+            assert table is not None
 
         # Also checks a user-supplied DeltaTable.
         protocol = table.protocol()
@@ -666,8 +644,31 @@ class DeltaDataset:
         with lock:
             if (route := self.route_.get()) is None:
                 route = self._first_open()
+                if route.table is None and self.table_.get() is None:
+                    # The deltalake route's table opens inside the lock, and the route
+                    # is published only once it has: a failed open decides nothing (the
+                    # next call opens afresh, location and credentials resolved again,
+                    # as main's `DeltaDataset` does) and clears nothing.
+                    self.table_.set(self._open_deltalake_table(route))
                 self.route_.set(route)
         return route
+
+    def _open_deltalake_table(self, route: _Route) -> DeltaTable:
+        from polars.io.delta._utils import _get_delta_lake_table
+
+        assert self.table_uri_ is not None
+        return _get_delta_lake_table(
+            table_path=(
+                route.location if route.location is not None else self.table_uri_
+            ),
+            version=self.version,
+            storage_options=(
+                self._resolve_storage_options()
+                if route.storage_options is _UNRESOLVED
+                else route.storage_options
+            ),
+            delta_table_options=self.delta_table_options,
+        )
 
     def _first_open(self) -> _Route:
         """

@@ -230,6 +230,32 @@ def _partition_order_table(path: Path) -> None:
     df.write_delta(path, mode="append")
 
 
+def _plain_file_names(path: Path) -> None:
+    """
+    Rename the data files and their logged paths to plain names.
+
+    The writer escapes partition values in file paths (`%`, spaces, ...), which the
+    native route leaves to deltalake; the partition maps stay as they are, so the
+    table keeps its values but can be planned natively.
+    """
+    import json
+    import urllib.parse
+
+    names: dict[str, str] = {}
+    for f in sorted((path / "_delta_log").glob("*.json")):
+        actions = [json.loads(line) for line in f.read_text().splitlines()]
+        for a in actions:
+            for kind in ("add", "remove"):
+                if kind in a and "path" in a[kind]:
+                    old = a[kind]["path"]
+                    if old not in names:
+                        new = f"plain-{len(names)}.parquet"
+                        (path / urllib.parse.unquote(old)).rename(path / new)
+                        names[old] = new
+                    a[kind]["path"] = names[old]
+        f.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+
+
 def _partition_types_table(path: Path) -> None:
     # A partition column of each type the native route reads.
     utc = UTC
@@ -280,6 +306,7 @@ def _partition_types_table(path: Path) -> None:
     )
     partition_by = [c for c in df.columns if c != "id"]
     df.write_delta(path, delta_write_options={"partition_by": partition_by})
+    _plain_file_names(path)
 
 
 def _empty_partition_values_table(path: Path) -> None:
@@ -294,6 +321,7 @@ def _empty_partition_values_table(path: Path) -> None:
         }
     )
     df.write_delta(path, delta_write_options={"partition_by": ["s", "bin", "n"]})
+    _plain_file_names(path)
     # Empty partition values are null; a foreign writer may log them as `""`, which is
     # what the columns' null values become in every other file here.
     adds = 0
@@ -357,17 +385,6 @@ def harness_table(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
     return path
 
 
-def _local_percent_in_add_path(path: Path) -> bool:
-    """Whether an add path of the log has a `%` (deltalake runs such a table)."""
-    import json
-
-    return any(
-        "%" in json.loads(line).get("add", {}).get("path", "")
-        for log in (path / "_delta_log").glob("*.json")
-        for line in log.read_text().splitlines()
-    )
-
-
 def _inputs(path: Path) -> tuple[_DeltaScanInput, _DeltaScanInput]:
     """The scan builder's input from deltalake and from the plugin, all statistics."""
     expected = _deltalake_scan_input(
@@ -385,10 +402,8 @@ def test_harness_file_tables_equal(
     harness_table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
-    if _local_percent_in_add_path(harness_table):
-        with pytest.raises(NotImplementedError, match="has a '%'"):
-            _inputs(harness_table)
-        return
+    # Strict mode: the native route must plan every harness table (none has a path it
+    # leaves to deltalake).
     expected, actual = _inputs(harness_table)
     assert actual.schema == expected.schema
     assert actual.partition_columns == expected.partition_columns
@@ -396,8 +411,12 @@ def test_harness_file_tables_equal(
     assert actual.min_reader_version == expected.min_reader_version
     assert actual.reader_features == expected.reader_features
 
-    cols = [c for c in expected.files.columns if c in actual.files.columns]
-    assert {"path", "size"} <= set(cols)
+    cols = ["path", "size", "num_records", "min", "max", "null_count"]
+    if expected.partition_columns:
+        cols.insert(3, "partition")
+    assert expected.files.columns == cols
+    # The plugin's table also carries the deletion vector descriptors.
+    assert [c for c in actual.files.columns if c != "deletion_vector"] == cols
     exp = expected.files.select(cols).sort("path")
     act = actual.files.select(cols).sort("path")
     assert_frame_equal(act, exp)
@@ -430,11 +449,7 @@ def test_harness_query_results_equal(
             lf.select(pl.len()).collect(),
         ]
 
-    if _local_percent_in_add_path(harness_table):
-        # Left to deltalake: the default route falls back, strict mode refuses.
-        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
-    else:
-        monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
     native = queries(pl.scan_delta(harness_table))
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     reference = queries(pl.scan_delta(harness_table))
@@ -896,6 +911,68 @@ def test_relative_path_of_a_failed_open_is_resolved_again(
     # As deltalake's route: the failed open left nothing, so the retry opens B's.
     monkeypatch.chdir(b)
     assert lf.collect()["s"].to_list() == ["B"]
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_failed_fallback_open_publishes_and_clears_nothing(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import polars.io.delta._utils as utils
+
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    ds = _dataset(table)
+    real_native_open = DeltaDataset._native_open
+    native_calls = 0
+
+    def native_open(self: DeltaDataset, location: str, options: Any) -> Any:
+        nonlocal native_calls
+        native_calls += 1
+        if native_calls == 1:
+            msg = "native refuses the first time"
+            raise NotImplementedError(msg)
+        return real_native_open(self, location, options)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def failing_open(**_: Any) -> Any:
+        entered.set()
+        assert release.wait(timeout=30)
+        msg = "deltalake open fails"
+        raise OSError(msg)
+
+    monkeypatch.setattr(DeltaDataset, "_native_open", native_open)
+    monkeypatch.setattr(utils, "_get_delta_lake_table", failing_open)
+
+    errors: list[BaseException] = []
+
+    def first() -> None:
+        try:
+            ds.schema()
+        except BaseException as e:
+            errors.append(e)
+
+    a = threading.Thread(target=first)
+    a.start()
+    assert entered.wait(timeout=30)
+    # While the fallback open is running (and then fails), another caller opens: it
+    # must decide afresh, and the failure must not clear what it published.
+    result: list[Any] = []
+    b = threading.Thread(target=lambda: result.append(ds.schema()))
+    b.start()
+    release.set()
+    a.join(timeout=30)
+    b.join(timeout=30)
+
+    assert [str(e) for e in errors] == ["deltalake open fails"]
+    assert result == [ds.schema()]
+    route = ds.route_.get()
+    assert route is not None
+    assert route.table is not None
+    assert ds.table_.get() is None
+    assert native_calls == 2
 
 
 def test_strict_mode_refuses_every_time(
