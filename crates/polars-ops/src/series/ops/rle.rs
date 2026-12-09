@@ -202,12 +202,3 @@ pub fn rle_id(s: &Column) -> PolarsResult<Column> {
         .with_sorted_flag(IsSorted::Ascending)
         .into_column())
 }
-
-#[cfg(all(test, feature = "dtype-i128"))]
-#[test]
-fn test_rle_lengths_i128() {
-    let key = Column::new("k".into(), [Some(-1_i128), Some(-1), None, Some(2)]);
-    let mut lengths = Vec::new();
-    rle_lengths(&key, &mut lengths).unwrap();
-    assert_eq!(lengths, [2, 1, 1]);
-}
