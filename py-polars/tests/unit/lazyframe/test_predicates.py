@@ -22,6 +22,15 @@ if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
 
 
+def test_predicate_pushdown_follows_alias_of_sorted_expr() -> None:
+    q = (
+        pl.LazyFrame({"a": [1, 2], "b": [0, 0]})
+        .with_columns(pl.col("a").set_sorted().alias("b"))
+        .filter(pl.col("b") == 2)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": [2], "b": [2]}))
+
+
 def test_predicate_4906() -> None:
     one_day = timedelta(days=1)
 

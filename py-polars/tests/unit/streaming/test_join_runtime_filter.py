@@ -278,6 +278,29 @@ def test_sorted_hint_on_the_build_side_is_transparent(
     assert_matches_in_memory(q, out)
 
 
+@pytest.mark.parametrize("key", ["k2", "new_key"])
+@pytest.mark.parametrize("hint", [False, True])
+def test_runtime_filter_follows_alias_of_sorted_expr(
+    fact: pl.LazyFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    key: str,
+    hint: bool,
+) -> None:
+    # The alias can replace an existing column or introduce a new one.
+    probe = fact.with_columns(
+        pl.col("k2").alias("original"), pl.col("k").set_sorted().alias(key)
+    )
+    if hint:
+        probe = probe.set_sorted("k")
+    q = probe.join(dim(220, 240, key=key), on=key)
+
+    out, groups = row_groups_read(q, plmonkeypatch, capfd)
+    assert out["k"].sort().to_list() == [220, 240]
+    assert groups == "1 / 10 row groups"
+    assert_matches_in_memory(q, out)
+
+
 def test_row_indexed_build_side_publishes(
     fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

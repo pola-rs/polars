@@ -180,21 +180,23 @@ where
 
 /// * `col(A).alias(B).alias(C) => (C, A)`
 /// * `col(A)                   => (A, A)`
+/// * `col(A).set_sorted().alias(B) => (B, A)`
 /// * `col(A).sum().alias(B)    => None`
 fn get_maybe_aliased_projection_to_input_name_map(
     e: &ExprIR,
     expr_arena: &Arena<AExpr>,
 ) -> Option<(PlSmallStr, PlSmallStr)> {
-    let ae = expr_arena.get(e.node());
-    match e.get_alias() {
-        Some(alias) => match ae {
-            AExpr::Column(c_name) => Some((alias.clone(), c_name.clone())),
-            _ => None,
-        },
-        _ => match ae {
-            AExpr::Column(c_name) => Some((c_name.clone(), c_name.clone())),
-            _ => None,
-        },
+    let mut node = e.node();
+    loop {
+        match expr_arena.get(node) {
+            AExpr::Column(name) => return Some((e.output_name().clone(), name.clone())),
+            AExpr::Function {
+                input,
+                function: IRFunctionExpr::SetSortedFlag(_),
+                ..
+            } => node = input[0].node(),
+            _ => return None,
+        }
     }
 }
 
