@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from pyiceberg.expressions import BooleanExpression
     from pyiceberg.io import FileIO
     from pyiceberg.io.pyarrow import StatisticsCollector
-    from pyiceberg.manifest import DataFile
+    from pyiceberg.manifest import DataFile, ManifestFile
     from pyiceberg.partitioning import PartitionSpec
     from pyiceberg.schema import Schema
     from pyiceberg.table import (
@@ -792,6 +792,7 @@ def _stage_replace(
 
     update = tx.update_snapshot(snapshot_properties=snapshot_properties, branch=branch)
     with update.overwrite() as ow:
+        _read_manifests_once(ow)
         _set_isolation_operation(
             ow,
             Operation.DELETE if replace.isolation == "delete" else Operation.OVERWRITE,
@@ -847,6 +848,123 @@ def _set_isolation_operation(producer: Any, operation: Any) -> None:
         msg = "this PyIceberg version does not support choosing the isolation level"
         raise NotImplementedError(msg)
     producer._isolation_operation = operation
+
+
+def _read_manifests_once(producer: Any) -> None:
+    """Have the overwrite `producer` read the manifests of its parent in parallel.
+
+    PyIceberg 0.12 reads every manifest twice, once serially. This reads each once, and
+    again only the manifests it writes again. The commit is the same. PyIceberg's own
+    methods stay on other versions.
+    """
+    from concurrent.futures import wait
+
+    import pyiceberg
+
+    from polars._utils.various import parse_version
+
+    if parse_version(pyiceberg.__version__)[:2] != (0, 12):
+        return
+
+    from pyiceberg.manifest import DataFileContent, ManifestEntry, ManifestEntryStatus
+    from pyiceberg.table.update.snapshot import _OverwriteFiles
+    from pyiceberg.typedef import KeyDefaultDict
+    from pyiceberg.utils.concurrent import ExecutorFactory
+
+    if not isinstance(producer, _OverwriteFiles):
+        return
+    deleted_entries = producer._deleted_entries
+    existing_manifests = producer._existing_manifests
+    # The split parent's id, and the manifests the new snapshot keeps.
+    pending: list[tuple[int, list[ManifestFile]]] = []
+
+    def read(manifest: ManifestFile) -> tuple[list[ManifestEntry], bool]:
+        removed = []
+        kept = False
+        files = producer._deleted_data_files
+        for entry in manifest.fetch_manifest_entry(producer._io, discard_deleted=True):
+            if entry.data_file in files:
+                removed.append(entry)
+            else:
+                kept = True
+        return removed, kept
+
+    def write_kept(manifest: ManifestFile) -> ManifestFile:
+        files = producer._deleted_data_files
+        entries = manifest.fetch_manifest_entry(producer._io, discard_deleted=True)
+        # As PyIceberg's set: each entry once.
+        kept = dict.fromkeys(e for e in entries if e.data_file not in files)
+        spec = producer.spec(manifest.partition_spec_id)
+        with producer.new_manifest_writer(spec) as writer:
+            for entry in kept:
+                writer.add_entry(
+                    ManifestEntry.from_args(
+                        status=ManifestEntryStatus.EXISTING,
+                        snapshot_id=entry.snapshot_id,
+                        sequence_number=entry.sequence_number,
+                        file_sequence_number=entry.file_sequence_number,
+                        data_file=entry.data_file,
+                    )
+                )
+        return writer.to_manifest_file()
+
+    def _deleted_entries() -> list[ManifestEntry]:
+        parent_id = producer._parent_snapshot_id
+        metadata = producer._transaction.table_metadata
+        parent = None if parent_id is None else metadata.snapshot_by_id(parent_id)
+        head = metadata.snapshot_by_name(name=producer._target_branch)
+        if parent is None or head is None or head.snapshot_id != parent.snapshot_id:
+            return deleted_entries()
+        manifests = parent.manifests(producer._io)
+        evaluators = KeyDefaultDict(producer._build_manifest_evaluator)
+        # On this thread: an evaluator is not thread-safe.
+        selected = [m for m in manifests if evaluators[m.partition_spec_id](m)]
+        executor = ExecutorFactory.get_or_create()
+        paths = [m.manifest_path for m in selected]
+        reads = dict(zip(paths, executor.map(read, selected), strict=True))
+        entries = [
+            ManifestEntry.from_args(
+                status=ManifestEntryStatus.DELETED,
+                snapshot_id=producer._snapshot_id,
+                sequence_number=entry.sequence_number,
+                file_sequence_number=entry.file_sequence_number,
+                data_file=entry.data_file,
+            )
+            for path in paths
+            for entry in reads[path][0]
+            if entry.data_file.content == DataFileContent.DATA
+        ]
+        producer._validate_required_deletes(entries)
+        # After the validation, as PyIceberg: a refused commit writes no manifest.
+        partly = [m for m in selected if all(reads[m.manifest_path])]
+        futures = [executor.submit(write_kept, m) for m in partly]
+        # All written before an error reaches the cleanup.
+        wait(futures)
+        written = {
+            m.manifest_path: f.result() for m, f in zip(partly, futures, strict=True)
+        }
+        existing = []
+        for manifest in manifests:
+            removed, kept = reads.get(manifest.manifest_path, ([], True))
+            if not removed:
+                existing.append(manifest)
+            elif kept:
+                existing.append(written[manifest.manifest_path])
+        pending[:] = [(parent.snapshot_id, existing)]
+        return entries
+
+    def _existing_manifests() -> list[ManifestFile]:
+        metadata = producer._transaction.table_metadata
+        head = metadata.snapshot_by_name(name=producer._target_branch)
+        split = pending.pop() if pending else None
+        if split is None or head is None or split[0] != head.snapshot_id:
+            return existing_manifests()
+        return split[1]
+
+    # Private in PyIceberg 0.12.
+    overwrite: Any = producer
+    overwrite._deleted_entries = _deleted_entries
+    overwrite._existing_manifests = _existing_manifests
 
 
 def _iceberg_source_expr(schema: Schema, source_id: int) -> pl.Expr:

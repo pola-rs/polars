@@ -711,6 +711,7 @@ def rewrite_data_files(
         _AlreadyCommitted,
         _assert_replace_base,
         _data_files_for_commit,
+        _read_manifests_once,
         _remove_files,
         _replace_transaction,
         _ReplaceFiles,
@@ -795,6 +796,7 @@ def rewrite_data_files(
             ).overwrite()
             producers.append(producer)
             _as_compaction(producer)
+            _read_manifests_once(producer)
             for data_file in removed:
                 producer.delete_data_file(data_file)
             for data_file in added:
