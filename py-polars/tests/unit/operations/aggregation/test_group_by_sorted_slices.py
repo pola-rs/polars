@@ -414,3 +414,23 @@ def test_over_sorted_flag_signed_zero_min_max_across_chunks(
         assert [math.copysign(1, x) for x in out_f] == [
             math.copysign(1, x) for x in out_h
         ]
+
+
+def test_rolling_sliced_sum_with_all_null_chunk() -> None:
+    # Prefixes include only nulls at first, then reach a chunk with valid values.
+    df = pl.concat(
+        [
+            pl.DataFrame({"i": range(32), "v": pl.Series([None] * 32, dtype=pl.Int64)}),
+            pl.DataFrame({"i": range(32, 128), "v": [None, 3] * 48}),
+        ],
+        rechunk=False,
+    ).set_sorted("i")
+    assert df["v"].n_chunks() == 2
+    result = (
+        df.lazy()
+        .rolling("i", period="128i")
+        .agg(pl.col("v").slice(0, pl.len() // 2).sum())
+        .collect(engine="in-memory")
+    )
+    expected = [3 * max(0, (count // 2 - 32) // 2) for count in range(1, 129)]
+    assert result["v"].to_list() == expected

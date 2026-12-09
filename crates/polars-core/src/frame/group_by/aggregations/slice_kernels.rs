@@ -18,7 +18,7 @@ use crate::prelude::*;
 /// The values and (if any nulls) validity of each chunk of an array, to take groups from.
 pub(super) struct SliceInput<'a, T> {
     /// Non-empty chunks: `(start row, values, validity)`.
-    chunks: Vec<(usize, &'a [T], Option<BitMask<'a>>)>,
+    chunks: Vec<(usize, &'a [T], Validity<'a>)>,
     len: usize,
 }
 
@@ -26,7 +26,7 @@ pub(super) struct SliceInput<'a, T> {
 ///
 /// A group crossing chunks is never copied; the kernels below aggregate each part and merge.
 pub(super) enum Group<'a, T> {
-    One(&'a [T], Option<BitMask<'a>>),
+    One(&'a [T], Validity<'a>),
     Multi {
         input: &'a SliceInput<'a, T>,
         /// The chunk of the first row.
@@ -34,6 +34,22 @@ pub(super) enum Group<'a, T> {
         start: usize,
         end: usize,
     },
+}
+
+/// A mask view and whether its entire source chunk is null.
+#[derive(Clone, Copy)]
+pub(super) struct Validity<'a> {
+    mask: Option<BitMask<'a>>,
+    chunk_all_null: bool,
+}
+
+impl Validity<'_> {
+    fn sliced(self, offset: usize, len: usize) -> Self {
+        Self {
+            mask: self.mask.map(|m| m.sliced(offset, len)),
+            chunk_all_null: self.chunk_all_null,
+        }
+    }
 }
 
 /// The parts of a group within each chunk: `(start within the group, values, validity)`.
@@ -46,20 +62,20 @@ pub(super) struct Parts<'a, T> {
 }
 
 impl<'a, T> Iterator for Parts<'a, T> {
-    type Item = (usize, &'a [T], Option<BitMask<'a>>);
+    type Item = (usize, &'a [T], Validity<'a>);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.pos >= self.end {
             return None;
         }
-        let (c_start, vals, mask) = self.input.chunks[self.ci];
+        let (c_start, vals, validity) = self.input.chunks[self.ci];
         let off = self.pos - c_start;
         let n = (self.end - self.pos).min(vals.len() - off);
         let out = (
             self.pos - self.start,
             &vals[off..off + n],
-            mask.map(|m| m.sliced(off, n)),
+            validity.sliced(off, n),
         );
         self.pos += n;
         self.ci += 1;
@@ -101,11 +117,15 @@ impl<'a, T: NumericNative> SliceInput<'a, T> {
         let mut start = 0;
         let mut chunks = Vec::with_capacity(ca.chunks().len());
         for arr in ca.downcast_iter().filter(|a| !a.is_empty()) {
-            let mask = arr
-                .validity()
-                .filter(|_| arr.null_count() > 0)
-                .map(BitMask::from_bitmap);
-            chunks.push((start, arr.values().as_slice(), mask));
+            let null_count = arr.null_count();
+            let validity = Validity {
+                mask: arr
+                    .validity()
+                    .filter(|_| null_count > 0)
+                    .map(BitMask::from_bitmap),
+                chunk_all_null: null_count == arr.len(),
+            };
+            chunks.push((start, arr.values().as_slice(), validity));
             start += arr.len();
         }
         Self { chunks, len: start }
@@ -119,13 +139,19 @@ impl<'a, T: NumericNative> SliceInput<'a, T> {
         let start = (first as usize).min(self.len);
         let end = (first as usize).saturating_add(len as usize).min(self.len);
         if start == end {
-            return Group::One(&[], None);
+            return Group::One(
+                &[],
+                Validity {
+                    mask: None,
+                    chunk_all_null: false,
+                },
+            );
         }
         let ci = self.chunks.partition_point(|c| c.0 <= start) - 1;
-        let (c_start, vals, mask) = self.chunks[ci];
+        let (c_start, vals, validity) = self.chunks[ci];
         let (off, n) = (start - c_start, end - start);
         if off + n <= vals.len() {
-            return Group::One(&vals[off..off + n], mask.map(|m| m.sliced(off, n)));
+            return Group::One(&vals[off..off + n], validity.sliced(off, n));
         }
         Group::Multi {
             input: self,
@@ -140,9 +166,9 @@ impl<'a, T: NumericNative> SliceInput<'a, T> {
 #[inline]
 pub(super) fn single<T: Copy>(group: &Group<'_, T>) -> Option<T> {
     match group {
-        Group::One(vals, mask) => {
+        Group::One(vals, validity) => {
             debug_assert_eq!(vals.len(), 1);
-            match mask {
+            match validity.mask {
                 Some(m) if !m.get(0) => None,
                 _ => Some(vals[0]),
             }
@@ -151,7 +177,13 @@ pub(super) fn single<T: Copy>(group: &Group<'_, T>) -> Option<T> {
     }
 }
 
-fn sum_part<T: NumericNative>(vals: &[T], mask: Option<BitMask<'_>>) -> T {
+fn sum_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> T {
+    // A subrange of an all-null chunk is also all null. Use that fact without
+    // inspecting each group's mask, which is costly for overlapping groups.
+    if validity.chunk_all_null {
+        return T::default();
+    }
+    let mask = validity.mask;
     if T::is_float() {
         // SAFETY: the types are checked, so these are no-op conversions.
         unsafe {
@@ -246,9 +278,9 @@ where
 /// The sum of the group: the sums of its parts, added like `ChunkAgg::sum` adds those of chunks.
 pub(super) fn sum<T: NumericNative>(group: &Group<'_, T>) -> T {
     match group {
-        Group::One(vals, mask) => sum_part(vals, *mask),
-        Group::Multi { .. } => group.parts().fold(T::zero(), |acc, (_, vals, mask)| {
-            let s = sum_part(vals, mask);
+        Group::One(vals, validity) => sum_part(vals, *validity),
+        Group::Multi { .. } => group.parts().fold(T::zero(), |acc, (_, vals, validity)| {
+            let s = sum_part(vals, validity);
             if T::is_float() {
                 acc + s
             } else {
@@ -261,10 +293,11 @@ pub(super) fn sum<T: NumericNative>(group: &Group<'_, T>) -> T {
 /// The mean of the valid values, `None` if there are none.
 pub(super) fn mean<T: NumericNative>(group: &Group<'_, T>) -> Option<f64> {
     match group {
-        Group::One(vals, mask) => mean_part(vals, *mask),
+        Group::One(vals, validity) => mean_part(vals, validity.mask),
         Group::Multi { .. } => {
             let (mut sum, mut count) = (0.0, 0usize);
-            for (_, vals, mask) in group.parts() {
+            for (_, vals, validity) in group.parts() {
+                let mask = validity.mask;
                 count += vals.len() - mask.map_or(0, |m| m.unset_bits());
                 sum += float_sum::<T, f64>(vals, mask);
             }
@@ -276,9 +309,9 @@ pub(super) fn mean<T: NumericNative>(group: &Group<'_, T>) -> Option<f64> {
 /// Parts merge like `ChunkAgg::min`: `MinMax::min_ignore_nan` (`f64::min`, so -0.0 beats 0.0).
 pub(super) fn min<T: NumericNative>(group: &Group<'_, T>) -> Option<T> {
     match group {
-        Group::One(vals, mask) => min_part(vals, *mask),
-        Group::Multi { .. } => group.parts().fold(None, |acc, (_, vals, mask)| {
-            match (acc, min_part(vals, mask)) {
+        Group::One(vals, validity) => min_part(vals, validity.mask),
+        Group::Multi { .. } => group.parts().fold(None, |acc, (_, vals, validity)| {
+            match (acc, min_part(vals, validity.mask)) {
                 (Some(a), Some(b)) => Some(MinMax::min_ignore_nan(a, b)),
                 (a, b) => a.or(b),
             }
@@ -288,9 +321,9 @@ pub(super) fn min<T: NumericNative>(group: &Group<'_, T>) -> Option<T> {
 
 pub(super) fn max<T: NumericNative>(group: &Group<'_, T>) -> Option<T> {
     match group {
-        Group::One(vals, mask) => max_part(vals, *mask),
-        Group::Multi { .. } => group.parts().fold(None, |acc, (_, vals, mask)| {
-            match (acc, max_part(vals, mask)) {
+        Group::One(vals, validity) => max_part(vals, validity.mask),
+        Group::Multi { .. } => group.parts().fold(None, |acc, (_, vals, validity)| {
+            match (acc, max_part(vals, validity.mask)) {
                 (Some(a), Some(b)) => Some(MinMax::max_ignore_nan(a, b)),
                 (a, b) => a.or(b),
             }
@@ -304,11 +337,11 @@ pub(super) fn var<T: NumericNative + AsPrimitive<f64>>(
     ddof: u8,
 ) -> Option<f64> {
     match group {
-        Group::One(vals, mask) => var_part(vals, *mask, ddof),
+        Group::One(vals, validity) => var_part(vals, validity.mask, ddof),
         Group::Multi { .. } => {
             let mut state = VarState::default();
-            for (_, vals, mask) in group.parts() {
-                state.combine(&var_masked(vals, mask));
+            for (_, vals, validity) in group.parts() {
+                state.combine(&var_masked(vals, validity.mask));
             }
             state.finalize(ddof)
         },
@@ -322,11 +355,11 @@ where
     for<'b> &'b [T]: ArgMinMax,
 {
     match group {
-        Group::One(vals, mask) => arg_min_part(vals, *mask),
+        Group::One(vals, validity) => arg_min_part(vals, validity.mask),
         Group::Multi { .. } => {
             let mut best: Option<(usize, T)> = None;
-            for (off, vals, mask) in group.parts() {
-                if let Some(i) = arg_min_part(vals, mask) {
+            for (off, vals, validity) in group.parts() {
+                if let Some(i) = arg_min_part(vals, validity.mask) {
                     let v = vals[i];
                     if best.is_none_or(|(_, b)| MinIgnoreNan::is_better(&v, &b)) {
                         best = Some((off + i, v));
@@ -344,11 +377,11 @@ where
     for<'b> &'b [T]: ArgMinMax,
 {
     match group {
-        Group::One(vals, mask) => arg_max_part(vals, *mask),
+        Group::One(vals, validity) => arg_max_part(vals, validity.mask),
         Group::Multi { .. } => {
             let mut best: Option<(usize, T)> = None;
-            for (off, vals, mask) in group.parts() {
-                if let Some(i) = arg_max_part(vals, mask) {
+            for (off, vals, validity) in group.parts() {
+                if let Some(i) = arg_max_part(vals, validity.mask) {
                     let v = vals[i];
                     if best.is_none_or(|(_, b)| MaxIgnoreNan::is_better(&v, &b)) {
                         best = Some((off + i, v));

@@ -64,6 +64,25 @@ where
     state
 }
 
+/// Reject all-null arrays before borrowing their validity, so the array's cached
+/// null count is retained on this path.
+fn array_mask<T: NativeType>(arr: &PrimitiveArray<T>) -> Option<Option<BitMask<'_>>> {
+    match arr.validity() {
+        Some(validity) if validity.unset_bits() == arr.len() => None,
+        validity => Some(validity.map(BitMask::from_bitmap)),
+    }
+}
+
+/// A mask sliced out of an array may have no valid values even if the array does.
+fn slice_mask(mask: Option<BitMask<'_>>) -> Option<Option<BitMask<'_>>> {
+    if mask.is_some_and(|m| m.unset_bits() == m.len()) {
+        None
+    } else {
+        Some(mask)
+    }
+}
+
+// The callers reject wholly null masks using array_mask or slice_mask.
 fn fold_agg_kernel<const N: usize, T, F>(
     arr: &[T],
     validity: Option<BitMask<'_>>,
@@ -82,12 +101,7 @@ where
 
     let identity = Simd::splat(scalar_identity);
     let mut state = identity;
-    if let Some(valid) = validity {
-        if valid.unset_bits() == arr.len() {
-            return None;
-        }
-
-        let mask = valid;
+    if let Some(mask) = validity {
         state = fold_chunks(arr_chunks, state, &mut simd_f, |i, c| {
             let m: Mask<T::Mask, N> = mask.get_simd(i * N);
             m.select(Simd::from_slice(c), identity)
@@ -130,12 +144,7 @@ where
     let min_identity = Simd::splat(min_scalar_identity);
     let max_identity = Simd::splat(max_scalar_identity);
     let mut state = (min_identity, max_identity);
-    if let Some(valid) = validity {
-        if valid.unset_bits() == arr.len() {
-            return None;
-        }
-
-        let mask = valid;
+    if let Some(mask) = validity {
         state = fold_chunks(arr_chunks, state, &mut simd_f, |i, c| {
             let m: Mask<T::Mask, N> = mask.get_simd(i * N);
             let slice = Simd::from_slice(c);
@@ -187,29 +196,23 @@ macro_rules! impl_min_max_kernel_int {
             type Scalar<'a> = $T;
 
             fn min_ignore_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
-                fold_agg_kernel::<$N, $T, _>(
-                    self.values(),
-                    self.validity().map(BitMask::from_bitmap),
-                    <$T>::MAX,
-                    |a, b| a.simd_min(b),
-                )
+                fold_agg_kernel::<$N, $T, _>(self.values(), array_mask(self)?, <$T>::MAX, |a, b| {
+                    a.simd_min(b)
+                })
                 .map(|s| s.reduce_min())
             }
 
             fn max_ignore_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
-                fold_agg_kernel::<$N, $T, _>(
-                    self.values(),
-                    self.validity().map(BitMask::from_bitmap),
-                    <$T>::MIN,
-                    |a, b| a.simd_max(b),
-                )
+                fold_agg_kernel::<$N, $T, _>(self.values(), array_mask(self)?, <$T>::MIN, |a, b| {
+                    a.simd_max(b)
+                })
                 .map(|s| s.reduce_max())
             }
 
             fn min_max_ignore_nan_kernel(&self) -> Option<(Self::Scalar<'_>, Self::Scalar<'_>)> {
                 fold_agg_min_max_kernel::<$N, $T, _>(
                     self.values(),
-                    self.validity().map(BitMask::from_bitmap),
+                    array_mask(self)?,
                     <$T>::MAX,
                     <$T>::MIN,
                     |(cmin, cmax), (min, max)| (cmin.simd_min(min), cmax.simd_max(max)),
@@ -269,13 +272,17 @@ macro_rules! impl_min_max_kernel_int {
 
         impl MinMaxSliceKernel for $T {
             fn min_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
-                fold_agg_kernel::<$N, $T, _>(vals, mask, <$T>::MAX, |a, b| a.simd_min(b))
-                    .map(|s| s.reduce_min())
+                fold_agg_kernel::<$N, $T, _>(vals, slice_mask(mask)?, <$T>::MAX, |a, b| {
+                    a.simd_min(b)
+                })
+                .map(|s| s.reduce_min())
             }
 
             fn max_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
-                fold_agg_kernel::<$N, $T, _>(vals, mask, <$T>::MIN, |a, b| a.simd_max(b))
-                    .map(|s| s.reduce_max())
+                fold_agg_kernel::<$N, $T, _>(vals, slice_mask(mask)?, <$T>::MIN, |a, b| {
+                    a.simd_max(b)
+                })
+                .map(|s| s.reduce_max())
             }
         }
     };
@@ -296,29 +303,23 @@ macro_rules! impl_min_max_kernel_float {
             type Scalar<'a> = $T;
 
             fn min_ignore_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
-                fold_agg_kernel::<$N, $T, _>(
-                    self.values(),
-                    self.validity().map(BitMask::from_bitmap),
-                    <$T>::NAN,
-                    |a, b| a.simd_min(b),
-                )
+                fold_agg_kernel::<$N, $T, _>(self.values(), array_mask(self)?, <$T>::NAN, |a, b| {
+                    a.simd_min(b)
+                })
                 .map(|s| s.reduce_min())
             }
 
             fn max_ignore_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
-                fold_agg_kernel::<$N, $T, _>(
-                    self.values(),
-                    self.validity().map(BitMask::from_bitmap),
-                    <$T>::NAN,
-                    |a, b| a.simd_max(b),
-                )
+                fold_agg_kernel::<$N, $T, _>(self.values(), array_mask(self)?, <$T>::NAN, |a, b| {
+                    a.simd_max(b)
+                })
                 .map(|s| s.reduce_max())
             }
 
             fn min_max_ignore_nan_kernel(&self) -> Option<(Self::Scalar<'_>, Self::Scalar<'_>)> {
                 fold_agg_min_max_kernel::<$N, $T, _>(
                     self.values(),
-                    self.validity().map(BitMask::from_bitmap),
+                    array_mask(self)?,
                     <$T>::NAN,
                     <$T>::NAN,
                     |(cmin, cmax), (min, max)| (cmin.simd_min(min), cmax.simd_max(max)),
@@ -329,7 +330,7 @@ macro_rules! impl_min_max_kernel_float {
             fn min_propagate_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
                 fold_agg_kernel::<$N, $T, _>(
                     self.values(),
-                    self.validity().map(BitMask::from_bitmap),
+                    array_mask(self)?,
                     <$T>::INFINITY,
                     |a, b| (a.simd_lt(b) | a.simd_ne(a)).select(a, b),
                 )
@@ -339,7 +340,7 @@ macro_rules! impl_min_max_kernel_float {
             fn max_propagate_nan_kernel(&self) -> Option<Self::Scalar<'_>> {
                 fold_agg_kernel::<$N, $T, _>(
                     self.values(),
-                    self.validity().map(BitMask::from_bitmap),
+                    array_mask(self)?,
                     <$T>::NEG_INFINITY,
                     |a, b| (a.simd_gt(b) | a.simd_ne(a)).select(a, b),
                 )
@@ -349,7 +350,7 @@ macro_rules! impl_min_max_kernel_float {
             fn min_max_propagate_nan_kernel(&self) -> Option<(Self::Scalar<'_>, Self::Scalar<'_>)> {
                 fold_agg_min_max_kernel::<$N, $T, _>(
                     self.values(),
-                    self.validity().map(BitMask::from_bitmap),
+                    array_mask(self)?,
                     <$T>::INFINITY,
                     <$T>::NEG_INFINITY,
                     |(cmin, cmax), (min, max)| {
@@ -430,13 +431,17 @@ macro_rules! impl_min_max_kernel_float {
 
         impl MinMaxSliceKernel for $T {
             fn min_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
-                fold_agg_kernel::<$N, $T, _>(vals, mask, <$T>::NAN, |a, b| a.simd_min(b))
-                    .map(|s| s.reduce_min())
+                fold_agg_kernel::<$N, $T, _>(vals, slice_mask(mask)?, <$T>::NAN, |a, b| {
+                    a.simd_min(b)
+                })
+                .map(|s| s.reduce_min())
             }
 
             fn max_ignore_nan_masked(vals: &[Self], mask: Option<BitMask<'_>>) -> Option<Self> {
-                fold_agg_kernel::<$N, $T, _>(vals, mask, <$T>::NAN, |a, b| a.simd_max(b))
-                    .map(|s| s.reduce_max())
+                fold_agg_kernel::<$N, $T, _>(vals, slice_mask(mask)?, <$T>::NAN, |a, b| {
+                    a.simd_max(b)
+                })
+                .map(|s| s.reduce_max())
             }
         }
     };
@@ -444,3 +449,35 @@ macro_rules! impl_min_max_kernel_float {
 
 impl_min_max_kernel_float!(f32, 16);
 impl_min_max_kernel_float!(f64, 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_and_slice_min_max_with_nulls() {
+        let mut values = [Some(0.0); 37];
+        values[1] = None;
+        values[6] = Some(-2.0);
+        values[11] = Some(f64::NAN);
+        values[36] = Some(4.0);
+        let arr = PrimitiveArray::from(values);
+        assert_eq!(arr.min_max_ignore_nan_kernel(), Some((-2.0, 4.0)));
+        let (min, max) = arr.min_max_propagate_nan_kernel().unwrap();
+        assert!(min.is_nan() && max.is_nan());
+
+        let mask = BitMask::from_bitmap(arr.validity().unwrap());
+        assert_eq!(
+            f64::min_ignore_nan_masked(arr.values(), Some(mask)),
+            Some(-2.0)
+        );
+        assert_eq!(
+            f64::max_ignore_nan_masked(&arr.values()[1..2], Some(mask.sliced(1, 1))),
+            None
+        );
+        assert_eq!(
+            PrimitiveArray::<f64>::from([None; 37]).min_max_ignore_nan_kernel(),
+            None
+        );
+    }
+}
