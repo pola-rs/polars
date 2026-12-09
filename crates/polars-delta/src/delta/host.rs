@@ -8,23 +8,25 @@ pub type PluginResult<T> = Result<T, FfiError>;
 
 /// Access to the host for the duration of one `plan` call.
 #[derive(Clone, Copy)]
-pub struct Host {
-    vtable: &'static delta_v1::Host,
+pub struct Host<'a> {
+    vtable: &'a delta_v1::Host,
 }
 
-impl Host {
+impl<'a> Host<'a> {
     /// # Safety
     /// `vtable` must be the pointer passed to the current `plan` call, and the returned `Host`
     /// must not be used after that call returns. A [`Storage`] obtained from it may be: it
     /// keeps a copy of the storage callbacks (`storage_*`), which stay valid as long as the
     /// snapshot handle holding the storage is alive; `ctx` and `log` are not kept.
-    pub unsafe fn from_raw(vtable: *const delta_v1::Host) -> PluginResult<Self> {
+    pub unsafe fn from_raw(vtable: *const delta_v1::Host) -> PluginResult<Host<'a>> {
         if vtable.is_null() {
             return Err(FfiError::new(
                 FfiErrorKind::INVALID_ARGUMENT,
                 "host passed a null host struct",
             ));
         }
+        // SAFETY: valid for the call (above); `'a` is bound by the caller to that call, never
+        // `'static`: do not capture a `Host` or its reference beyond it.
         Ok(Self {
             vtable: unsafe { &*vtable },
         })
