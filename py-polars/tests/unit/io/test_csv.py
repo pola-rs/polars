@@ -2360,6 +2360,124 @@ def test_read_csv_decimal_type_decimal_comma_24414(chunk_override: None) -> None
     assert_frame_equal(out_dot, out)
 
 
+def test_read_csv_thousands_separator(chunk_override: None) -> None:
+    csv = (
+        "nombre;importe;unidades;fecha;ref\n"
+        "Peña;1.234,56;1.000;01.02.2024;1.23\n"
+        "José;12,5;12;02.02.2024;4.56\n"
+        "Muñoz;-1.000.000,00;1.234.567;03.02.2024;7.89\n"
+    )
+    expected = pl.DataFrame(
+        {
+            "nombre": ["Peña", "José", "Muñoz"],
+            "importe": [1234.56, 12.5, -1000000.0],
+            "unidades": [1000, 12, 1234567],
+            # Not grouped in threes, so not numbers.
+            "fecha": ["01.02.2024", "02.02.2024", "03.02.2024"],
+            "ref": ["1.23", "4.56", "7.89"],
+        }
+    )
+    kwargs: dict[str, Any] = {
+        "separator": ";",
+        "decimal_comma": True,
+        "thousands_separator": ".",
+    }
+    assert_frame_equal(pl.read_csv(csv.encode(), **kwargs), expected)
+    assert_frame_equal(pl.scan_csv(csv.encode(), **kwargs).collect(), expected)
+
+
+@pytest.mark.parametrize(
+    ("csv", "kwargs"),
+    [
+        (b'a,b\n"1,234.5","1,000"\n"1,234e3",7\n', {"thousands_separator": ","}),
+        (
+            b"a;b\n1 234,5;1 000\n1 234e3;7\n",
+            {"separator": ";", "decimal_comma": True, "thousands_separator": " "},
+        ),
+    ],
+)
+def test_read_csv_thousands_separator_formats(
+    chunk_override: None, csv: bytes, kwargs: dict[str, Any]
+) -> None:
+    out = pl.read_csv(csv, **kwargs)
+    assert_frame_equal(out, pl.DataFrame({"a": [1234.5, 1234e3], "b": [1000, 7]}))
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pl.Int32, pl.UInt64, pl.Float32, pl.Float64, pl.Decimal(10, 2)],
+)
+def test_read_csv_thousands_separator_schema(
+    chunk_override: None, dtype: pl.DataType
+) -> None:
+    csv = b"a\n1.234\n12.345.678\n12\n\n"
+    out = pl.read_csv(
+        csv, schema={"a": dtype}, thousands_separator=".", decimal_comma=True
+    )
+    assert_series_equal(
+        out["a"],
+        pl.Series("a", [1234, 12345678, 12, None]).cast(dtype),
+        check_dtypes=True,
+    )
+
+
+def test_read_csv_thousands_separator_surrounding_whitespace() -> None:
+    # Values with surrounding whitespace are not inferred as numbers, as without a
+    # thousands separator.
+    csv = b"a;b\n 1 000;1 000 \n"
+    out = pl.read_csv(csv, separator=";", thousands_separator=" ")
+    assert out.schema == pl.Schema({"a": pl.String, "b": pl.String})
+    assert out.row(0) == (" 1 000", "1 000 ")
+    # Leading whitespace is skipped, but trailing whitespace fails to parse, as without
+    # a thousands separator.
+    schema = {"a": pl.Int64, "b": pl.Int64}
+    out = pl.read_csv(
+        b"a;b\n 1 000; 123\n", separator=";", thousands_separator=" ", schema=schema
+    )
+    assert out.row(0) == (1000, 123)
+    with pytest.raises(ComputeError, match="could not parse"):
+        pl.read_csv(csv, separator=";", thousands_separator=" ", schema=schema)
+
+
+@pytest.mark.parametrize("value", [b'"12,5"', b'"1,234.5,6"', b'","'])
+def test_read_csv_thousands_separator_misplaced(value: bytes) -> None:
+    csv = b"a\n" + value + b"\n"
+    with pytest.raises(ComputeError, match="could not parse"):
+        pl.read_csv(csv, schema={"a": pl.Float64}, thousands_separator=",")
+    out = pl.read_csv(
+        csv, schema={"a": pl.Float64}, thousands_separator=",", ignore_errors=True
+    )
+    assert out["a"].to_list() == [None]
+    # Not inferred as a number either.
+    assert pl.read_csv(csv, thousands_separator=",").schema == {"a": pl.String}
+
+
+def test_read_csv_thousands_separator_misplaced_after_inference() -> None:
+    # The dtype is inferred from the first row only, so the second row is parsed
+    # as Int64 and must not be silently read as 12.
+    csv = b'a\n"1,234"\n"1,2"\n'
+    with pytest.raises(ComputeError, match="could not parse"):
+        pl.read_csv(csv, thousands_separator=",", infer_schema_length=1)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"thousands_separator": "."}, InvalidOperationError, "decimal_comma=True"),
+        ({"thousands_separator": "-"}, InvalidOperationError, "letter, digit or sign"),
+        ({"thousands_separator": '"'}, InvalidOperationError, "same as `quote_char`"),
+        ({"thousands_separator": "\u2019"}, ValueError, "single byte"),
+    ],
+)
+def test_read_csv_thousands_separator_invalid(
+    kwargs: dict[str, Any], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=re.escape(match)):
+        pl.read_csv(b"a\n1", **kwargs)
+    with pytest.raises(error, match=re.escape(match)):
+        pl.scan_csv(b"a\n1", **kwargs)
+
+
 def test_read_csv_dtypes_removed() -> None:
     msg = "It was renamed to 'schema_overrides'."
     with pytest.raises(ArgumentRemovedError, match=re.escape(msg)):

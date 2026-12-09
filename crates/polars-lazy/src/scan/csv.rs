@@ -262,6 +262,11 @@ impl LazyCsvReader {
     }
 
     #[must_use]
+    pub fn with_thousands_separator(self, thousands_separator: Option<u8>) -> Self {
+        self.map_parse_options(|opts| opts.with_thousands_separator(thousands_separator))
+    }
+
+    #[must_use]
     /// Expand path given via globbing rules.
     pub fn with_glob(mut self, toggle: bool) -> Self {
         self.glob = toggle;
@@ -388,6 +393,8 @@ impl LazyCsvReader {
 impl LazyFileListReader for LazyCsvReader {
     /// Get the final [LazyFrame].
     fn finish(self) -> PolarsResult<LazyFrame> {
+        // Also checked when converting to IR, but this raises at scan time.
+        self.read_options.parse_options.validate()?;
         let rechunk = self.rechunk();
         let row_index = self.row_index().cloned();
         let pre_slice = self.n_rows().map(|len| Slice::Positive { offset: 0, len });

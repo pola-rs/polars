@@ -55,6 +55,11 @@ _WIDE_ROW_LATE = "".join(f"{i},b\n" for i in range(1, 151)) + "151,b,late\n"
             "separator => ';', decimal_comma => true",
             {"separator": ";", "decimal_comma": True},
         ),
+        (
+            'a,b\n"1,234.5",7\n',
+            "thousands_separator => ','",
+            {"thousands_separator": ","},
+        ),
         ("a\tb\n1\t2\n", "separator => E'\\t'", {"separator": "\t"}),
         ('a,b\n1,"x"\n', "quote_char => NULL", {"quote_char": None}),
         ('a,b\n1,"x"\n', "quote_char => ''", {"quote_char": ""}),

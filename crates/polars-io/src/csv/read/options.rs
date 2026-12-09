@@ -6,7 +6,7 @@ use std::sync::Arc;
 use polars_buffer::Buffer;
 use polars_core::datatypes::{DataType, Field};
 use polars_core::schema::{Schema, SchemaRef};
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,7 @@ pub struct CsvParseOptions {
     pub comment_prefix: Option<CommentPrefix>,
     pub try_parse_dates: bool,
     pub decimal_comma: bool,
+    pub thousands_separator: Option<u8>,
 }
 
 impl Default for CsvReadOptions {
@@ -118,6 +119,7 @@ impl Default for CsvParseOptions {
             comment_prefix: None,
             try_parse_dates: false,
             decimal_comma: false,
+            thousands_separator: None,
         }
     }
 }
@@ -353,6 +355,56 @@ impl CsvParseOptions {
     pub fn with_decimal_comma(mut self, decimal_comma: bool) -> Self {
         self.decimal_comma = decimal_comma;
         self
+    }
+
+    /// Ignore this character when parsing numbers, e.g. `b','` to parse `1,234,567`.
+    pub fn with_thousands_separator(mut self, thousands_separator: Option<u8>) -> Self {
+        self.thousands_separator = thousands_separator;
+        self
+    }
+
+    /// Check that the options are not ambiguous.
+    pub fn validate(&self) -> PolarsResult<()> {
+        let Some(thousands_separator) = self.thousands_separator else {
+            return Ok(());
+        };
+        // Non-ASCII bytes would be part of a multi-byte character.
+        polars_ensure!(
+            thousands_separator.is_ascii(),
+            InvalidOperation: "`thousands_separator` must be an ASCII character (got byte {})",
+            thousands_separator
+        );
+        // Letters would clash with the exponent and with `inf` and `nan`.
+        polars_ensure!(
+            !(thousands_separator.is_ascii_alphanumeric() || matches!(thousands_separator, b'+' | b'-')),
+            InvalidOperation: "`thousands_separator` cannot be a letter, digit or sign ('{}')",
+            thousands_separator as char
+        );
+        polars_ensure!(
+            thousands_separator != self.eol_char,
+            InvalidOperation: "`thousands_separator` cannot be the same as `eol_char` ({:?})",
+            thousands_separator as char
+        );
+        // Equal to `separator` is fine: such numbers must be quoted, e.g. `"1,234",5`.
+        polars_ensure!(
+            Some(thousands_separator) != self.quote_char,
+            InvalidOperation: "`thousands_separator` cannot be the same as `quote_char` ('{}')",
+            thousands_separator as char
+        );
+        let (decimal_separator, other) = if self.decimal_comma {
+            (b',', b'.')
+        } else {
+            (b'.', b',')
+        };
+        polars_ensure!(
+            thousands_separator != decimal_separator,
+            InvalidOperation: "`thousands_separator` cannot be the same as the decimal separator \
+            ('{}'); set `decimal_comma={}` to use '{}' as the decimal separator",
+            decimal_separator as char,
+            if self.decimal_comma { "False" } else { "True" },
+            other as char
+        );
+        Ok(())
     }
 }
 

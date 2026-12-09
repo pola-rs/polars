@@ -574,6 +574,7 @@ pub fn read_chunk(
         parse_options.quote_char,
         parse_options.encoding,
         parse_options.decimal_comma,
+        parse_options.thousands_separator,
     )?;
 
     debug_assert!(projection.is_sorted());
