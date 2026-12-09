@@ -1190,3 +1190,20 @@ def test_when_then_fallible_arm_in_group_keeps_shape(engine: EngineType) -> None
     expr = pl.when("m").then(pl.col("s").cast(pl.Int64)).otherwise(pl.int_range(0, 3))
     with pytest.raises(ShapeError):
         lf.select(expr).collect(engine=engine)
+
+
+def test_when_then_binary_offset_aggregated_lists() -> None:
+    df = pl.DataFrame(
+        {"g": [1, 1, 2, 2], "a": [1, 2, 3, 4], "m": [True, False, True, False]}
+    )
+    enc = pl.col("a")._row_encode()
+    bin = enc.cast(pl.Binary)
+    m = pl.col("m").head(2)
+
+    out = df.group_by("g", maintain_order=True).agg(
+        pl.when(m).then(enc.head(2)).otherwise(enc.tail(2)).cast(pl.Binary)
+    )
+    expected = df.group_by("g", maintain_order=True).agg(
+        pl.when(m).then(bin.head(2)).otherwise(bin.tail(2))
+    )
+    assert_frame_equal(out, expected)

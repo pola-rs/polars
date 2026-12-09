@@ -69,7 +69,7 @@ impl Series {
             .collect();
         // SAFETY: each list wraps an unchanged, valid element of `self`.
         let mut ca = unsafe {
-            ListChunked::from_chunks_and_dtype_unchecked(
+            ListChunked::from_chunks_and_dtype(
                 self.name().clone(),
                 chunks,
                 DataType::List(Box::new(self.dtype().clone())),
@@ -101,7 +101,7 @@ impl Series {
 
         // SAFETY: the values are the chunk of a series of `s.dtype()`.
         let mut ca = unsafe {
-            ListChunked::from_chunks_and_dtype_unchecked(
+            ListChunked::from_chunks_and_dtype(
                 s.name().clone(),
                 vec![arr.boxed()],
                 DataType::List(Box::new(s.dtype().clone())),
