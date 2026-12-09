@@ -8,14 +8,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec, FutureExt,
 };
-use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, StorageHandle};
+use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, RangeRead, StorageHandle};
 use polars_utils::pl_path::PlRefPath;
 
 use crate::io::iceberg_plugin::v1::host::{
@@ -149,7 +149,7 @@ unsafe extern "C" fn storage_get_range(
     url: FfiStr,
     offset: u64,
     length: u64,
-) -> FfiFuture<FfiResult<FfiBuf>> {
+) -> FfiFuture<FfiResult<RangeRead>> {
     on_store(
         storage,
         "storage_get_range",
@@ -157,12 +157,21 @@ unsafe extern "C" fn storage_get_range(
         move |_, loc, _| async move {
             let path = &loc.path;
             let range: Range<u64> = offset..offset.saturating_add(length);
-            let bytes = exec_not_found_final(&loc.store, path, |s| {
-                let range = range.clone();
-                async move { s.get_range(path, range).await }
+            // What `ObjectStoreExt::get_range` does, keeping the response's meta: its `size` is
+            // the whole object's.
+            let (bytes, size) = exec_not_found_final(&loc.store, path, |s| {
+                let options = GetOptions::new().with_range(Some(range.clone()));
+                async move {
+                    let got = s.get_opts(path, options).await?;
+                    let size = got.meta.size;
+                    Ok((got.bytes().await?, size))
+                }
             })
             .await?;
-            Ok(FfiBuf::from_owner(bytes))
+            Ok(RangeRead {
+                bytes: FfiBuf::from_owner(bytes),
+                size,
+            })
         },
     )
 }
