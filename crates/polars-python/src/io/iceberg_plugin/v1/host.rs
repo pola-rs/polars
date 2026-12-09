@@ -188,24 +188,33 @@ pub(crate) struct ResolvedLocation {
 impl HostStorage {
     pub(crate) async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
         let url = PlRefPath::new(url);
-        let is_local = matches!(
-            url.scheme(),
-            None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-        );
         let (CloudLocation { prefix, .. }, store) =
-            build_object_store(url, self.cloud_options.as_ref(), false).await?;
-
-        // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
-        // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
-        // are: `a//b` is another key than `a/b`.
-        let path = if is_local {
-            object_path_from_str(&resolve_local_path(&prefix)?)?
-        } else {
-            object_path_from_str(&prefix)?
-        };
-
-        Ok(ResolvedLocation { store, path })
+            build_object_store(url.clone(), self.cloud_options.as_ref(), false).await?;
+        locate(&url, &prefix, store)
     }
+}
+
+/// `prefix`, the path of `url` below its store's root, as a key of `store`.
+pub(crate) fn locate(
+    url: &PlRefPath,
+    prefix: &str,
+    store: PolarsObjectStore,
+) -> PolarsResult<ResolvedLocation> {
+    let is_local = matches!(
+        url.scheme(),
+        None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
+    );
+
+    // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
+    // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
+    // are: `a//b` is another key than `a/b`.
+    let path = if is_local {
+        object_path_from_str(&resolve_local_path(prefix)?)?
+    } else {
+        object_path_from_str(prefix)?
+    };
+
+    Ok(ResolvedLocation { store, path })
 }
 
 /// `path` with its `..` segments applied as the filesystem applies them. On Unix, `link/..` is
