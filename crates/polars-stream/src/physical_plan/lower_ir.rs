@@ -1485,23 +1485,20 @@ fn lower_ir_inner(
                 expr_arena,
                 &input_right_schema,
             );
-            let join_keys_sorted_together =
-                Option::zip(left_on_sorted.as_ref(), right_on_sorted.as_ref())
-                    .is_some_and(|(ls, rs)| ls == rs);
-            let mut key_descending = left_on_sorted
-                .as_ref()
-                .and_then(|v| v.first())
-                .and_then(|s| s.descending);
-            let key_nulls_last = left_on_sorted
-                .as_ref()
-                .and_then(|v| v.first())
-                .and_then(|s| s.nulls_last);
+            // Row encoding needs a known direction and null position for every key.
             // Only the hash join evaluates the fused predicate of an outer join.
-            let use_streaming_merge_join = args.how.is_equi()
-                && join_keys_sorted_together
-                && key_descending.is_some()
-                && key_nulls_last.is_some()
-                && (fused_predicate.is_none() || args.how.is_inner());
+            let merge_join_order = left_on_sorted
+                .as_ref()
+                .zip(right_on_sorted.as_ref())
+                .filter(|(left, right)| {
+                    args.how.is_equi()
+                        && (fused_predicate.is_none() || args.how.is_inner())
+                        && left == right
+                        && left
+                            .iter()
+                            .all(|s| s.descending.is_some() && s.nulls_last.is_some())
+                })
+                .and_then(|(left, _)| left.first());
 
             #[cfg(feature = "asof_join")]
             let (mut by_descending, mut by_nulls_last) = (None, None);
@@ -1594,7 +1591,7 @@ fn lower_ir_inner(
                 trans_right_on.drain(right_on.len()..);
 
                 let mut key_is_row_encoded = false;
-                if use_streaming_merge_join || use_streaming_asof_join {
+                if merge_join_order.is_some() || use_streaming_asof_join {
                     let (tmp_left_key_col, tmp_right_key_col, right_is_row_encoded);
                     (
                         trans_input_left,
@@ -1631,12 +1628,8 @@ fn lower_ir_inner(
                     tmp_right_col_names.push(tmp_right_key_col);
                 }
 
-                let node = match () {
-                    _ if use_streaming_merge_join => {
-                        // A row-encoded key sorts ascending.
-                        if key_is_row_encoded {
-                            key_descending = Some(false);
-                        }
+                let node = match merge_join_order {
+                    Some(order) => {
                         // Only a multi-column key is read past its validity.
                         let is_multi_column_key = left_on_names.len() > 1;
                         phys_sm.insert(PhysNode::new(
@@ -1649,8 +1642,9 @@ fn lower_ir_inner(
                                 tmp_left_key_col: tmp_left_col_names.pop().unwrap(),
                                 tmp_right_key_col: tmp_right_col_names.pop().unwrap(),
                                 keys_row_encoded: is_multi_column_key,
-                                descending: key_descending.unwrap(),
-                                nulls_last: key_nulls_last.unwrap(),
+                                // A row-encoded key sorts ascending.
+                                descending: !key_is_row_encoded && order.is_desc(),
+                                nulls_last: order.is_nulls_last(),
                                 args: args.clone(),
                             },
                         ))
