@@ -1310,3 +1310,140 @@ def test_deletion_vectors_are_read_for_the_requested_files_at_execution(
         pl.scan_delta(path).collect()
     assert requested
     assert set(requested) == {1}
+
+
+#
+# Malformed deletion vectors are errors, not aborted processes
+#
+
+_Z85 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+
+
+def _inline_dv(row: int) -> str:
+    """An inline deletion vector deleting the one row `row`, as the log writes it."""
+    import struct
+
+    payload = struct.pack("<IQI", 1681511377, 1, row >> 32)  # magic, one bucket, key
+    payload += struct.pack(
+        "<IIHHIH", 12346, 1, (row & 0xFFFFFFFF) >> 16, 0, 16, row & 0xFFFF
+    )
+    payload += b"\0\0"
+    out = ""
+    for (word,) in struct.iter_unpack(">I", payload):
+        chars = []
+        for _ in range(5):
+            word, rest = divmod(word, 85)
+            chars.append(_Z85[rest])
+        out += "".join(reversed(chars))
+    return out
+
+
+def _malformed_dv_table(path: Path, row: int, num_records: int) -> Path:
+    """
+    A table with an inline deletion vector for `row`.
+
+    The log says the file has `num_records` rows (it has 6).
+    """
+    create_dv_table(path, pa.table({"x": list(range(6))}), [1])
+    log = path / "_delta_log" / "00000000000000000001.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    for action in actions:
+        add = action.get("add")
+        if add is not None and "deletionVector" in add:
+            add["deletionVector"] = {
+                "storageType": "i",
+                "pathOrInlineDv": _inline_dv(row),
+                "sizeInBytes": 36,
+                "cardinality": 1,
+            }
+            stats = json.loads(add["stats"])
+            stats["numRecords"] = num_records
+            add["stats"] = json.dumps(stats)
+    log.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+    return path
+
+
+def _scan_in_a_limited_process(
+    table: Path, planner: str | None
+) -> subprocess.CompletedProcess[str]:
+    """
+    Run `scan_delta(table).collect()` in a process with 4 GB of address space.
+
+    An allocation that aborts the process shows as a negative return code, and cannot
+    take the machine down with it.
+    """
+    code = (
+        "import sys, polars as pl\n"
+        "try:\n"
+        "    pl.scan_delta(sys.argv[1]).collect()\n"
+        "except BaseException as e:\n"
+        "    print(type(e).__name__, str(e).replace(chr(10), ' '))\n"
+        "else:\n"
+        "    print('no error')\n"
+    )
+
+    def limit() -> None:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+
+    env = {k: v for k, v in os.environ.items() if k != "POLARS_DELTA_PLANNER"}
+    if planner is not None:
+        env["POLARS_DELTA_PLANNER"] = planner
+    return subprocess.run(
+        [sys.executable, "-c", code, str(table)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        preexec_fn=limit,
+    )
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="needs the plugin")
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS")
+@NATIVE_LOCAL
+def test_deletion_vector_row_past_num_records_is_an_error(tmp_path: Path) -> None:
+    # Kernel sizes the mask by the largest deleted row: 2^40 would abort on allocation.
+    table = _malformed_dv_table(tmp_path / "t", row=1 << 40, num_records=6)
+    done = _scan_in_a_limited_process(table, planner=None)
+    assert done.returncode == 0, (done.returncode, done.stderr[-500:])
+    assert done.stdout.startswith("ComputeError"), done.stdout
+    assert f"row {1 << 40}" in done.stdout, done.stdout
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="needs the plugin")
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS")
+@NATIVE_LOCAL
+def test_deletion_vector_with_a_huge_num_records_is_not_read_natively(
+    tmp_path: Path,
+) -> None:
+    # The mask is as long as numRecords. Strict native refuses the table; the default
+    # route would hand it to deltalake, which is not run here.
+    table = _malformed_dv_table(tmp_path / "t", row=1, num_records=1 << 40)
+    done = _scan_in_a_limited_process(table, planner="native")
+    assert done.returncode == 0, (done.returncode, done.stderr[-500:])
+    assert done.stdout.startswith("NotImplementedError"), done.stdout
+    assert "numRecords" in done.stdout, done.stdout
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="needs the plugin")
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs permissions that can be denied",
+)
+@NATIVE_LOCAL
+def test_unreadable_deletion_vector_file_is_a_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = tmp_path / "t"
+    create_dv_table(table, pa.table({"x": list(range(6))}), [1])
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    dv_file = next(table.glob("deletion_vector_*.bin"))
+    dv_file.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            pl.scan_delta(table).collect()
+    finally:
+        dv_file.chmod(0o644)
