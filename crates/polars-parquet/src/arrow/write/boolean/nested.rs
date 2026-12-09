@@ -16,7 +16,7 @@ pub fn array_to_page(
     nested: &[Nested],
 ) -> PolarsResult<DataPage> {
     let is_optional = is_nullable(&type_.field_info);
-    let encode_options = EncodeNullability::new(is_optional);
+    let encode_options = EncodeNullability::for_nested_leaf(is_optional, array);
 
     let mut buffer = vec![];
     let (repetition_levels_byte_length, definition_levels_byte_length, num_values) =
