@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
     FutureExt,
 };
-use polars_io_ext_ffi::delta_v1::{self, FfiOptionPair, ListEntry, StorageHandle};
+use polars_io_ext_ffi::delta_v1::{self, FfiOptionPair, ListEntry, RangeRead, StorageHandle};
 use url::Url;
 
 use crate::delta::host::Host;
@@ -100,16 +100,23 @@ unsafe extern "C" fn storage_get_range(
     url: FfiStr,
     offset: u64,
     length: u64,
-) -> FfiFuture<FfiResult<FfiBuf>> {
+) -> FfiFuture<FfiResult<RangeRead>> {
     let (store, url) = (store_of(s), url.as_str().unwrap().to_owned());
     spawn(async move {
         let r = async {
-            store
-                .get_range(&path_of(&url)?, offset..offset + length)
+            let opts = GetOptions::new().with_range(Some(offset..offset + length));
+            let got = store
+                .get_opts(&path_of(&url)?, opts)
                 .await
-                .map_err(convert)
+                .map_err(convert)?;
+            let size = got.meta.size;
+            let bytes = got.bytes().await.map_err(convert)?;
+            Ok(RangeRead {
+                bytes: FfiBuf::from_owner(bytes),
+                size,
+            })
         };
-        r.await.map(FfiBuf::from_owner).into()
+        r.await.into()
     })
 }
 
