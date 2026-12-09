@@ -2553,12 +2553,13 @@ def _delta_plugin_plan(
     *,
     table_uri: str,
     version: int | None,
+    timestamp_ms: int | None,
     storage_options: dict[str, str] | None,
-    stats_columns: pylist[str],
-    schema_only: bool,
     verbose: bool,
-    snapshot: PyDeltaSnapshot | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], PyDataFrame | None, PyDeltaSnapshot]: ...
+) -> tuple[dict[str, Any], dict[str, Any], PyDataFrame, PyDeltaSnapshot]: ...
+def _delta_plugin_dv_masks(
+    snapshot: PyDeltaSnapshot, descriptors: PyDataFrame
+) -> PyDataFrame: ...
 
 class PyDeltaSnapshot: ...
 
