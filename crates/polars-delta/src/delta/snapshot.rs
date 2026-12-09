@@ -31,7 +31,6 @@ fn executor() -> Arc<TokioBackgroundExecutor> {
 /// A table opened at one version. The engine reads only through host storage.
 pub struct Table {
     pub engine: Arc<Engine>,
-    #[allow(dead_code, reason = "the contract export calls it")]
     store: HostStore,
     pub snapshot: SnapshotRef,
 }
@@ -116,7 +115,6 @@ impl Table {
     }
 
     /// An engine that reads each object once (see [`HostStore::caching`]).
-    #[allow(dead_code, reason = "the contract export calls it")]
     pub fn caching_engine(&self) -> (Arc<Engine>, Arc<crate::delta::store::ObjectCache>) {
         let store = self.store.caching();
         let cache = store.cache().expect("a caching store");

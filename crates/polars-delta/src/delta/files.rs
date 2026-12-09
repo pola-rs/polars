@@ -1373,6 +1373,34 @@ mod tests {
         assert!(table.files(&|_| {}).is_ok());
     }
 
+    /// Writes the file tables of the fixtures as Arrow IPC files into `$DUMP_DIR`, for comparing
+    /// them with deltalake's (`tests/compare_deltalake.py`):
+    /// `DUMP_DIR=/tmp/x cargo test -p polars-delta --lib -- --ignored dump_file_tables`.
+    #[test]
+    #[ignore]
+    fn dump_file_tables() {
+        use delta_kernel::arrow::ipc::writer::FileWriter;
+        let dir = std::path::PathBuf::from(std::env::var("DUMP_DIR").unwrap());
+        let cases: [&str; 6] = [
+            "spark-delta-table",
+            "partitioned",
+            "stats",
+            "checkpointed",
+            "deletion-vector",
+            "deletion-vector-partitioned",
+        ];
+        for name in cases {
+            let b = files(name, None);
+            let mut w = FileWriter::try_new(
+                std::fs::File::create(dir.join(format!("{name}.arrow"))).unwrap(),
+                &b.schema(),
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.finish().unwrap();
+        }
+    }
+
     fn timestamp_table(column_type: &str, value: &str) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("_delta_log");

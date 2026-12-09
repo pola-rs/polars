@@ -197,4 +197,8 @@ impl TestHost {
     pub fn host(&self) -> Host<'_> {
         unsafe { Host::from_raw(&self.vtable).unwrap() }
     }
+
+    pub fn raw(&self) -> *const delta_v1::Host {
+        &self.vtable
+    }
 }

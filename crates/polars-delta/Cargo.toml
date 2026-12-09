@@ -31,11 +31,16 @@ futures = { workspace = true }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
 polars-io-ext-ffi = { workspace = true, features = ["delta"] }
+pyo3 = { workspace = true, optional = true, features = ["abi3-py310", "extension-module"] }
 url = "2"
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[features]
+# Python extension module (`polars_delta`) exposing the plugin contract as a PyCapsule.
+python = ["dep:pyo3"]
 
 [lints]
 workspace = true
