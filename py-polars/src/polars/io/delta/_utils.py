@@ -226,7 +226,9 @@ def _extract_table_statistics_from_delta_add_actions(
 
         stats: dict[str, Series] = {
             f"{col_name}_nc": (
-                col_nc.cast(nc_dtype) if col_nc is not None else null_col(nc_dtype)
+                _struct_by_name(col_nc, nc_dtype)
+                if col_nc is not None
+                else null_col(nc_dtype)
             )
         }
 
