@@ -54,7 +54,8 @@
 //!   reader feature (`header.reader_features`), else the column is omitted. Null if the file has
 //!   no deletion vector, else the log's descriptor as it is (`offset` null if absent). Only
 //!   descriptors [`Plugin::dv_masks`] reads are returned (`storage_type` `u` or `i`, a `u`
-//!   prefix that stays inside the table root, the file's `num_records` known); a table with
+//!   prefix that stays inside the table root, the file's `num_records` known and at most
+//!   [`MAX_DV_MASK_ROWS`]); a table with
 //!   another kind errors with `INVALID_OPERATION` (the host's other route reads it). Nothing is
 //!   decoded by `plan`.
 use std::ffi::{CStr, c_void};
@@ -189,13 +190,21 @@ pub struct Plugin {
     /// column, `selection_vector: large_list<bool>`, one row per descriptor in the order given,
     /// each a keep mask over the file's physical rows (`true` keeps the row) as long as
     /// the descriptor's `num_records`. `host` is the same as for `plan`, valid for the call. Errors
-    /// as `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`).
+    /// as `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`). A descriptor that
+    /// does not fit its file (`num_records` negative or above [`MAX_DV_MASK_ROWS`], a deleted row
+    /// at or past `num_records`) is `INVALID_ARGUMENT`: a bad table, no other route to take.
     pub dv_masks: unsafe extern "C" fn(
         host: *const Host,
         snapshot: SnapshotHandle,
         descriptors: FfiSlice<FfiDvDescriptor>,
     ) -> FfiResult<ArrowArrayStream>,
 }
+
+/// The largest `num_records` of a file with a deletion vector, which is the length of its mask:
+/// 2^30 rows, a 128 MiB bit mask. A Delta data file is a Parquet file of a few hundred MB to a
+/// few GB, far from a billion rows; a log claiming more is refused, as the mask is sized from it
+/// (a hostile `numRecords` would otherwise be an allocation that aborts the process).
+pub const MAX_DV_MASK_ROWS: i64 = 1 << 30;
 
 /// A file's deletion vector descriptor, as `plan` returned it, and its row count, borrowed.
 #[repr(C)]
@@ -206,7 +215,7 @@ pub struct FfiDvDescriptor<'a> {
     pub offset: FfiOption<i32>,
     pub size_in_bytes: i32,
     pub cardinality: i64,
-    /// `files.num_records` of the file: the length of its mask.
+    /// `files.num_records` of the file: the length of its mask, at most [`MAX_DV_MASK_ROWS`].
     pub num_records: i64,
 }
 
