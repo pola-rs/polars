@@ -193,10 +193,10 @@ mod tests {
             maps,
             Some(Bitmap::from([false, true])),
         );
-        let dtype = DataType::Struct(StructFields::new([Field::new(
+        let dtype = DataType::new_struct([Field::new(
             "l".into(),
             DataType::List(Box::new(map_dtype())),
-        )]));
+        )]);
         let rows = StructArray::new(
             dtype.to_physical().to_arrow(CompatLevel::newest()),
             2,

@@ -45,7 +45,7 @@ impl IRStructFunction {
                         .zip(names.as_ref())
                         .map(|(fld, name)| Field::new(name.clone(), fld.dtype().clone()))
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_new_struct(fields)?)
                 },
                 _ => polars_bail!(op = "rename_fields", got = dt, expected = "Struct"),
             }),
@@ -72,7 +72,7 @@ impl IRStructFunction {
                             Field::new(format_pl_smallstr!("{prefix}{name}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_new_struct(fields)?)
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),
@@ -85,7 +85,7 @@ impl IRStructFunction {
                             Field::new(format_pl_smallstr!("{name}{suffix}"), fld.dtype().clone())
                         })
                         .collect::<Vec<_>>();
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_new_struct(fields)?)
                 },
                 _ => polars_bail!(op = "suffix_fields", got = dt, expected = "Struct"),
             }),
@@ -101,7 +101,7 @@ impl IRStructFunction {
                             Ok(Field::new(new_name, fld.dtype().clone()))
                         })
                         .collect::<PolarsResult<Vec<_>>>()?;
-                    Ok(DataType::Struct(StructFields::try_new(fields)?))
+                    Ok(DataType::try_new_struct(fields)?)
                 },
                 _ => polars_bail!(op = "prefix_fields", got = dt, expected = "Struct"),
             }),

@@ -1,5 +1,6 @@
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use polars_arrow::bitmap::bitmask::nth_set_bit_u32;
 #[cfg(feature = "dtype-categorical")]
@@ -8,10 +9,10 @@ use polars_utils::pl_str::PlSmallStr;
 use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 
-use crate::datatypes::{PolarsObjectSafe, StructFields, pf16};
+use crate::datatypes::{PolarsObjectSafe, pf16};
 use crate::prelude::{
-    AnyValue, ArrowDataType, ArrowField, DataType, Field, OwnedObject, PolarsObject, StructArray,
-    TimeUnit,
+    AnyValue, ArrowDataType, ArrowField, DataType, Field, OwnedObject, PolarsObject, Schema,
+    StructArray, TimeUnit,
 };
 use crate::series::Series;
 
@@ -275,7 +276,7 @@ fn dtype_struct_strategy(
             .map(|(i, datatype)| Field::new(format!("field{i}").into(), datatype))
             .collect();
 
-        DataType::Struct(StructFields::new(fields))
+        DataType::new_struct(fields)
     })
 }
 
@@ -694,8 +695,8 @@ fn av_struct_strategy(
 
             let struct_array = StructArray::new_empty(ArrowDataType::Struct(arrow_fields));
             let leaked_struct: &'static StructArray = Box::leak(Box::new(struct_array));
-            let fields = StructFields::new(fields);
-            let leaked_fields: &'static StructFields = Box::leak(Box::new(fields));
+            let fields = Arc::new(Schema::from_iter(fields));
+            let leaked_fields: &'static Arc<Schema> = Box::leak(Box::new(fields));
 
             AnyValue::Struct(0, leaked_struct, leaked_fields)
         })
@@ -714,7 +715,7 @@ fn av_struct_owned_strategy(
                 .enumerate()
                 .map(|(i, value)| Field::new(format!("field{i}").into(), value.dtype()))
                 .collect();
-            let fields = StructFields::new(fields);
+            let fields = Arc::new(Schema::from_iter(fields));
 
             AnyValue::StructOwned(Box::new((field_values, fields)))
         })

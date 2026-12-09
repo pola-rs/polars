@@ -2453,7 +2453,7 @@ impl SQLExprVisitor<'_> {
         // built from literals: one literal, which VALUES takes
         if let Some(values) = values.iter().map(literal_value).collect::<Option<Vec<_>>>() {
             let (dtypes, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();
-            let fields = StructFields::try_new(
+            let fields = DataType::try_struct_fields(
                 fields
                     .iter()
                     .zip(dtypes)

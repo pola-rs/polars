@@ -3334,7 +3334,7 @@ fn fill_bigquery_unknown(dtype: &mut DataType, sampled: Option<&DataType>) -> Op
                 _ => PlHashMap::new(),
             };
             let mut observed = PlHashMap::new();
-            for (name, dtype) in fields.make_mut().iter_mut() {
+            for (name, dtype) in Arc::make_mut(fields).iter_mut() {
                 if let Some(o) = fill_bigquery_unknown(dtype, sampled.get(name).copied()) {
                     observed.insert(name.clone(), o);
                 }

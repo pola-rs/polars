@@ -374,7 +374,7 @@ impl fmt::Display for ScanFieldSelection {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "dtype-struct")]
-    use polars_core::prelude::{Field, StructFields};
+    use polars_core::prelude::Field;
 
     use super::*;
 
@@ -424,25 +424,22 @@ mod tests {
     fn test_normalize_and_prune() {
         use FieldSelection as FS;
 
-        let inner = DataType::Struct(StructFields::new(vec![
+        let inner = DataType::new_struct(vec![
             Field::new("x".into(), DataType::Int64),
             Field::new("y".into(), DataType::String),
-        ]));
-        let dtype = DataType::Struct(StructFields::new(vec![
+        ]);
+        let dtype = DataType::new_struct(vec![
             Field::new("a".into(), DataType::Int64),
             Field::new("b".into(), inner.clone()),
-        ]));
+        ]);
 
         let s = fields(&[("b", fields(&[("y", FS::All)]))]);
         assert_eq!(
             s.prune_dtype(&dtype),
-            DataType::Struct(StructFields::new([Field::new(
+            DataType::new_struct([Field::new(
                 "b".into(),
-                DataType::Struct(StructFields::new([Field::new(
-                    "y".into(),
-                    DataType::String
-                )]))
-            )]))
+                DataType::new_struct([Field::new("y".into(), DataType::String)])
+            )])
         );
 
         let s = fields(&[
@@ -510,10 +507,10 @@ mod tests {
         s.insert_child("b".into(), FS::All);
         assert_eq!(s, FS::All);
 
-        let element = DataType::Struct(StructFields::new(vec![
+        let element = DataType::new_struct(vec![
             Field::new("a".into(), DataType::Int64),
             Field::new("b".into(), DataType::String),
-        ]));
+        ]);
         let list = DataType::List(Box::new(element.clone()));
 
         assert_eq!(
@@ -547,10 +544,10 @@ mod tests {
 
         assert_eq!(
             FS::element(b.clone()).prune_dtype(&list),
-            DataType::List(Box::new(DataType::Struct(StructFields::new([Field::new(
+            DataType::List(Box::new(DataType::new_struct([Field::new(
                 "b".into(),
                 DataType::String
-            )]))))
+            )])))
         );
         #[cfg(feature = "dtype-array")]
         assert_eq!(

@@ -112,9 +112,9 @@ pub enum AnyValue<'a> {
     // - The array itself
     // - The fields
     #[cfg(feature = "dtype-struct")]
-    Struct(usize, &'a StructArray, &'a StructFields),
+    Struct(usize, &'a StructArray, &'a Arc<Schema>),
     #[cfg(feature = "dtype-struct")]
-    StructOwned(Box<(Vec<AnyValue<'static>>, StructFields)>),
+    StructOwned(Box<(Vec<AnyValue<'static>>, Arc<Schema>)>),
     /// An UTF8 encoded string type.
     StringOwned(PlSmallStr),
     Binary(&'a [u8]),
@@ -284,7 +284,7 @@ impl AnyValue<'static> {
                 let (values, mut fields) = *payload;
                 let values = values
                     .into_iter()
-                    .zip(fields.make_mut().iter_mut())
+                    .zip(Arc::make_mut(&mut fields).iter_mut())
                     .map(|(value, (name, dtype))| match targets.get(name) {
                         Some(target) => {
                             dtype.adopt_time_units_from(target);
@@ -1249,7 +1249,7 @@ impl AnyValue<'_> {
     pub fn eq_missing(&self, other: &Self, null_equal: bool) -> bool {
         #[cfg(feature = "dtype-struct")]
         fn struct_owned_value_iter<'a>(
-            v: &'a (Vec<AnyValue<'_>>, StructFields),
+            v: &'a (Vec<AnyValue<'_>>, Arc<Schema>),
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             v.0.iter().map(|v| v.as_borrowed())
         }

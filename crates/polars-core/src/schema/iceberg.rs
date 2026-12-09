@@ -104,12 +104,12 @@ impl IcebergColumnType {
                 )
             }),
             Struct(fields) => feature_gated!("dtype-struct", {
-                DataType::Struct(crate::datatypes::StructFields::try_new(
+                DataType::try_new_struct(
                     fields
                         .values()
                         .map(|col| Ok(Field::new(col.name.clone(), col.type_.to_polars_dtype()?)))
                         .collect::<PolarsResult<Vec<_>>>()?,
-                )?)
+                )?
             }),
         })
     }

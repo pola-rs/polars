@@ -453,7 +453,7 @@ impl Series {
                         .find_map(|(i, f)| Some((i, cast_dtype(f.dtype)?)))?;
 
                     let mut new_fields = fields.clone();
-                    let mut dtypes = new_fields.make_mut().iter_values_mut().skip(i);
+                    let mut dtypes = Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
                     *dtypes.next().unwrap() = first;
                     for dtype in dtypes {
                         if let Some(new_dtype) = cast_dtype(dtype) {

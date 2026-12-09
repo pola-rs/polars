@@ -568,9 +568,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                StructFields::try_new(fields)
-                    .map(DataType::Struct)
-                    .map_err(PyPolarsErr::from)?
+                DataType::try_new_struct(fields).map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]

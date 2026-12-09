@@ -46,7 +46,7 @@ fn to_aexpr_impl_materialized_lit(
 }
 
 pub struct ExprToIRContext<'a> {
-    pub(super) with_fields: Option<StructFields>,
+    pub(super) with_fields: Option<Arc<Schema>>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
 

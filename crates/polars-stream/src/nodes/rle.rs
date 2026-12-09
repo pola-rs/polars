@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use polars_arrow::array::builder::ShareStrategy;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    AnyValue, DataType, Field, IDX_DTYPE, IntoColumn, NamedFrom, StructChunked, StructFields,
+    AnyValue, DataType, Field, IDX_DTYPE, IntoColumn, NamedFrom, Schema, StructChunked,
 };
 use polars_core::scalar::Scalar;
 use polars_core::series::Series;
@@ -85,13 +87,13 @@ impl ComputeNode for RleNode {
         let recv = recv_ports[0].take();
         let mut send = send_ports[0].take().unwrap().serial();
 
-        let fields = StructFields::new([
+        let fields = Arc::new(Schema::from_iter([
             Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
             Field::new(
                 PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME),
                 self.dtype.clone(),
             ),
-        ]);
+        ]));
         let output_dtype = DataType::Struct(fields.clone());
 
         match recv {

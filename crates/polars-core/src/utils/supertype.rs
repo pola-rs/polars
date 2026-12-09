@@ -480,7 +480,7 @@ pub fn get_supertype_with_options(
             #[cfg(feature = "dtype-struct")]
             (Struct(fields_a), rhs) if rhs.is_primitive_numeric() => {
                 let mut new_fields = fields_a.clone();
-                for dtype in new_fields.make_mut().iter_values_mut() {
+                for dtype in Arc::make_mut(&mut new_fields).iter_values_mut() {
                     *dtype = get_supertype(dtype, rhs)?;
                 }
                 Some(Struct(new_fields))
@@ -620,7 +620,7 @@ fn union_struct_fields(fields_a: &Schema, fields_b: &Schema) -> Option<DataType>
 }
 
 #[cfg(feature = "dtype-struct")]
-fn super_type_structs(fields_a: &StructFields, fields_b: &StructFields) -> Option<DataType> {
+fn super_type_structs(fields_a: &Schema, fields_b: &Schema) -> Option<DataType> {
     if fields_a.len() != fields_b.len()
         || fields_a
             .iter_names()
@@ -631,14 +631,10 @@ fn super_type_structs(fields_a: &StructFields, fields_b: &StructFields) -> Optio
     }
 
     let mut new_fields = fields_a.clone();
-    for (dtype, b) in new_fields
-        .make_mut()
-        .iter_values_mut()
-        .zip(fields_b.iter_values())
-    {
+    for (dtype, b) in new_fields.iter_values_mut().zip(fields_b.iter_values()) {
         *dtype = get_supertype(dtype, b)?;
     }
-    Some(DataType::Struct(new_fields))
+    Some(DataType::Struct(Arc::new(new_fields)))
 }
 
 pub fn materialize_dyn_int(v: i128) -> AnyValue<'static> {

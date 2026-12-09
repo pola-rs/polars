@@ -229,14 +229,14 @@ impl IRStringFunction {
             #[cfg(feature = "dtype-struct")]
             SplitExact { n, .. } => {
                 mapper
-                    .with_dtype(DataType::Struct(StructFields::new((0..n + 1).map(|i| {
+                    .with_dtype(DataType::new_struct((0..n + 1).map(|i| {
                         Field::new(format_pl_smallstr!("field_{i}"), DataType::String)
-                    }))))
+                    })))
             },
             #[cfg(feature = "dtype-struct")]
-            SplitN(n) => mapper.with_dtype(DataType::Struct(StructFields::new(
+            SplitN(n) => mapper.with_dtype(DataType::new_struct(
                 (0..*n).map(|i| Field::new(format_pl_smallstr!("field_{i}"), DataType::String)),
-            ))),
+            )),
             #[cfg(feature = "find_many")]
             ContainsAny { .. } => mapper.with_dtype(DataType::Boolean),
             #[cfg(feature = "find_many")]

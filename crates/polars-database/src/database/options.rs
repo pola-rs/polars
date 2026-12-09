@@ -292,7 +292,7 @@ pub fn hash_dtype<H: Hasher>(dtype: &DataType, h: &mut H) {
 
 #[cfg(test)]
 mod tests {
-    use polars_core::prelude::{Field, StructFields, TimeUnit, TimeZone};
+    use polars_core::prelude::{Field, TimeUnit, TimeZone};
 
     use super::*;
 
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn dtype_hash_covers_parameters() {
-        let struct_of = |fields| DataType::Struct(StructFields::new(fields));
+        let struct_of = |fields| DataType::new_struct(fields);
         let int = |name: &str| Field::new(name.into(), DataType::Int64);
         let pairs = [
             (DataType::Decimal(10, 2), DataType::Decimal(10, 4)),

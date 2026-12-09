@@ -331,7 +331,7 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let fields = crate::prelude::StructFields::try_new(fields)?;
+                let fields = DataType::try_struct_fields(fields)?;
                 Self::new(
                     DataType::Struct(fields.clone()),
                     AnyValue::StructOwned(Box::new((avs, fields))),
