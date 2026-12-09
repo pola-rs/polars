@@ -632,11 +632,11 @@ pub fn var_masked<T>(vals: &[T], mask: Option<BitMask<'_>>) -> VarState
 where
     T: NativeType + AsPrimitive<f64>,
 {
-    // Valid values only.
-    let mask = mask.filter(|m| m.unset_bits() > 0);
-    if let Some(m) = mask {
+    let null_count = mask.map_or(0, |m| {
         assert_eq!(vals.len(), m.len());
-    }
+        m.unset_bits()
+    });
+    let mask = mask.filter(|_| null_count > 0);
     // Small inputs (many tiny groups) fit a small buffer; `chunk_as_float` zero-fills 1 KB.
     const SMALL: usize = 16;
     if vals.len() <= SMALL {
@@ -654,6 +654,12 @@ where
     }
     let mut out = VarState::default();
     match mask {
+        // Skip empty bitmap words for sparse inputs. A sequential traversal is
+        // cheaper when most values are valid.
+        Some(mask) if null_count >= vals.len().div_ceil(2) => {
+            let it = mask.true_idx_iter().map(|i| vals[i]);
+            chunk_as_float(it, |chunk| out.combine(&VarState::new(chunk)));
+        },
         Some(mask) => {
             let it = vals
                 .iter()

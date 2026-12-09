@@ -468,6 +468,29 @@ def test_rolling_near_full_slices_exclude_all_valid_values() -> None:
             assert result[f"{col}_{agg}"].null_count() == n
 
 
+def test_rolling_masked_variance_and_scalar_extrema() -> None:
+    # Keep more than two 128-value blocks of valid floats after slicing.
+    n = 787
+    floats = [None if j % 3 != 2 else 1e12 + (j % 31) * 0.01 for j in range(n)]
+    integers: list[int | None] = [None] * n
+    integers[0], integers[4], integers[130], integers[-1] = 100, -5, 7, 100
+    df = pl.DataFrame(
+        {"i": [1] * n, "v": floats, "w": pl.Series(integers, dtype=pl.Int128)}
+    ).set_sorted("i")
+    v = pl.col("v").slice(1, pl.len() - 2)
+    w = pl.col("w").slice(1, pl.len() - 2)
+    result = (
+        df.lazy()
+        .rolling("i", period="1i")
+        .agg(v.var(ddof=0), w.min().alias("min"), w.max().alias("max"))
+        .collect(engine="in-memory")
+    )
+    expected = pl.Series(floats[1:-1]).drop_nulls().var(ddof=0)
+    assert result["v"].to_list() == [expected] * n
+    assert result["min"].to_list() == [-5] * n
+    assert result["max"].to_list() == [7] * n
+
+
 def test_over_groups_crossing_all_null_chunks() -> None:
     keys = np.repeat([0, 1], [11, 2])
     values = pl.Series(

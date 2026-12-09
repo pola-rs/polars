@@ -116,12 +116,7 @@ fn reduce_masked<T: NativeType>(
         None => vals.iter().copied().reduce(f),
         Some(mask) => {
             assert_eq!(vals.len(), mask.len());
-            vals.iter()
-                .copied()
-                .enumerate()
-                .filter(|(i, _)| mask.get(*i))
-                .map(|(_, v)| v)
-                .reduce(f)
+            mask.true_idx_iter().map(|i| vals[i]).reduce(f)
         },
     }
 }
