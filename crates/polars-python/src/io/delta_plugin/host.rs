@@ -11,12 +11,12 @@ use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
-use polars_io::cloud::{CloudOptions, object_path_from_str};
+use polars_io::cloud::{CloudOptions, CloudType, object_path_from_str};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, RangeRead, StorageHandle};
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
 use crate::io::iceberg_plugin::v1::host::{
     HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, spawn_io, str_arg,
@@ -52,6 +52,7 @@ unsafe extern "C" fn get_storage(
                 .collect::<Result<Vec<_>, FfiError>>()?;
             let url = PlRefPath::new(&url);
             url.to_absolute_path().map_err(polars_to_ffi_err)?;
+            let pairs = with_environment_config(url.scheme(), pairs);
             let cloud_options = (!pairs.is_empty())
                 .then(|| CloudOptions::from_untyped_config(url.scheme(), pairs))
                 .transpose()
@@ -71,6 +72,45 @@ unsafe extern "C" fn get_storage(
         }
         .into_ffi()
     })
+}
+
+/// `pairs` plus the environment's settings for the scheme's cloud (`AWS_*`, `AZURE_*`,
+/// `GOOGLE_*`), for those the options do not set. Polars reads them when it builds a store, but
+/// its store cache is keyed on the URL's authority and the options alone: a scan after the
+/// environment changed (`AWS_ENDPOINT_URL`) would get the store built for the old one. With the
+/// settings among the options they are part of the key.
+fn with_environment_config(
+    scheme: Option<CloudScheme>,
+    pairs: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let prefix = match scheme.map(CloudType::from_cloud_scheme) {
+        Some(CloudType::Aws) => "AWS_",
+        Some(CloudType::Azure) => "AZURE_",
+        Some(CloudType::Gcp) => "GOOGLE_",
+        _ => return pairs,
+    };
+    let env = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    merge_environment(prefix, env, pairs)
+}
+
+/// The `env` variables named `prefix*` with a value, lowercased as option keys and sorted (the
+/// same environment makes the same key), then `pairs`: the options win when the store is built.
+/// Empty values count as unset, as when the store is built; names that are no setting are
+/// dropped when the options are parsed.
+fn merge_environment(
+    prefix: &str,
+    env: impl Iterator<Item = (String, String)>,
+    pairs: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut merged = env
+        .filter(|(k, v)| k.starts_with(prefix) && !v.is_empty())
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .filter(|(k, _)| !pairs.iter().any(|(p, _)| p.eq_ignore_ascii_case(k)))
+        .collect::<Vec<_>>();
+    merged.sort();
+    merged.extend(pairs);
+    merged
 }
 
 unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
@@ -266,7 +306,31 @@ fn decode_url_path(url: &str) -> Result<String, FfiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_url_path;
+    use super::{decode_url_path, merge_environment};
+
+    #[test]
+    fn environment_settings_join_the_options() {
+        let s = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let env = [
+            s("AWS_ENDPOINT_URL", "http://env"),
+            s("AWS_REGION", "us-east-1"),
+            s("AWS_SESSION_TOKEN", ""),
+            s("HOME", "/root"),
+        ];
+        let merged = merge_environment(
+            "AWS_",
+            env.into_iter(),
+            vec![s("AWS_Region", "eu-west-1"), s("aws_allow_http", "true")],
+        );
+        assert_eq!(
+            merged,
+            [
+                s("aws_endpoint_url", "http://env"),
+                s("AWS_Region", "eu-west-1"),
+                s("aws_allow_http", "true"),
+            ]
+        );
+    }
 
     #[test]
     fn urls_are_decoded_to_object_keys() {
