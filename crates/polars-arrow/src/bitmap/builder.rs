@@ -398,14 +398,11 @@ impl BitmapBuilder {
         &mut self,
         bitmap: Option<&Bitmap>,
         idxs: &[IdxSize],
-        length: usize,
     ) {
         if let Some(bm) = bitmap {
-            let (slice, offset, sl_length) = bm.as_slice();
-            debug_assert_eq!(sl_length, length);
-            self.gather_extend_from_slice(slice, offset, length, idxs);
+            self.gather_extend_from_bitmap(bm, idxs);
         } else {
-            self.extend_constant(length, true);
+            self.extend_constant(idxs.len(), true);
         }
     }
 

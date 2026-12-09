@@ -773,7 +773,7 @@ impl ListChunked {
             let Some(validity) = arr.validity() else {
                 continue;
             };
-            if validity.set_bits() == 0 {
+            if validity.lazy_unset_bits() == Some(0) {
                 continue;
             }
 
