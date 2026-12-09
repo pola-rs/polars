@@ -440,6 +440,34 @@ def test_rolling_sliced_aggregations_on_all_nulls() -> None:
         assert result[name].null_count() == 64
 
 
+def test_rolling_near_full_slices_exclude_all_valid_values() -> None:
+    n = 64
+    df = pl.DataFrame(
+        {
+            "i": [1] * n,
+            "head": [1, *[None] * (n - 1)],
+            "tail": [*[None] * (n - 1), 2],
+            "both": [1, *[None] * (n - 2), 2],
+        }
+    ).set_sorted("i")
+    slices = (
+        pl.col("head").slice(1, pl.len() - 1),
+        pl.col("tail").slice(0, pl.len() - 1),
+        pl.col("both").slice(1, pl.len() - 2),
+    )
+    aggs = ("sum", "mean", "min", "max", "var", "arg_min", "arg_max")
+    result = (
+        df.lazy()
+        .rolling("i", period="1i")
+        .agg(getattr(s, agg)().name.suffix(f"_{agg}") for s in slices for agg in aggs)
+        .collect(engine="in-memory")
+    )
+    for col in ("head", "tail", "both"):
+        assert result[f"{col}_sum"].to_list() == [0] * n
+        for agg in aggs[1:]:
+            assert result[f"{col}_{agg}"].null_count() == n
+
+
 def test_over_groups_crossing_all_null_chunks() -> None:
     keys = np.repeat([0, 1], [11, 2])
     values = pl.Series(

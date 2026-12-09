@@ -4,6 +4,8 @@
 //! groups and contends between threads. These take `&[T]` and a [`BitMask`] view instead, and
 //! give the same results as the `ChunkedArray` aggregations on the same rows.
 
+use std::num::NonZeroUsize;
+
 use num_traits::AsPrimitive;
 use polars_arrow::bitmap::bitmask::BitMask;
 use polars_compute::float_sum::FloatSum;
@@ -36,23 +38,64 @@ pub(super) enum Group<'a, T> {
     },
 }
 
-/// A mask view and whether its entire source chunk is null.
+/// A mask view with a cached valid count when it is cheap to retain.
 #[derive(Clone, Copy)]
-pub(super) struct Validity<'a> {
-    mask: Option<BitMask<'a>>,
-    chunk_all_null: bool,
+pub(super) enum Validity<'a> {
+    AllValid,
+    AllNull,
+    Masked {
+        mask: BitMask<'a>,
+        valid_count: Option<NonZeroUsize>,
+    },
 }
 
 impl<'a> Validity<'a> {
-    /// An entirely null chunk contributes no values to any subrange.
-    fn mask_if_chunk_has_values(self) -> Option<Option<BitMask<'a>>> {
-        (!self.chunk_all_null).then_some(self.mask)
+    fn mask_if_has_values(self) -> Option<Option<BitMask<'a>>> {
+        match self {
+            Self::AllValid => Some(None),
+            Self::AllNull => None,
+            Self::Masked { mask, .. } => Some(Some(mask)),
+        }
+    }
+
+    fn valid_count(self, len: usize) -> usize {
+        match self {
+            Self::AllValid => len,
+            Self::AllNull => 0,
+            Self::Masked { mask, valid_count } => {
+                valid_count.map_or_else(|| mask.set_bits(), NonZeroUsize::get)
+            },
+        }
     }
 
     fn sliced(self, offset: usize, len: usize) -> Self {
-        Self {
-            mask: self.mask.map(|m| m.sliced(offset, len)),
-            chunk_all_null: self.chunk_all_null,
+        let Self::Masked { mask, valid_count } = self else {
+            return self;
+        };
+        let end = offset + len;
+        let excluded = mask.len() - len;
+        // Like Bitmap::slice, reuse the cached count for near-full slices.
+        // Count only the discarded edges so repeated slices can skip all-null ranges.
+        let valid_count = if let Some(count) = valid_count
+            && excluded <= (mask.len() / 5).max(32).min(len)
+        {
+            let mut count = count.get();
+            if offset != 0 {
+                count -= mask.sliced(0, offset).set_bits();
+            }
+            if end != mask.len() {
+                count -= mask.sliced(end, mask.len() - end).set_bits();
+            }
+            let Some(count) = NonZeroUsize::new(count) else {
+                return Self::AllNull;
+            };
+            Some(count)
+        } else {
+            None
+        };
+        Self::Masked {
+            mask: mask.sliced(offset, len),
+            valid_count,
         }
     }
 }
@@ -123,12 +166,13 @@ impl<'a, T: NumericNative> SliceInput<'a, T> {
         let mut chunks = Vec::with_capacity(ca.chunks().len());
         for arr in ca.downcast_iter().filter(|a| !a.is_empty()) {
             let null_count = arr.null_count();
-            let validity = Validity {
-                mask: arr
-                    .validity()
-                    .filter(|_| null_count > 0)
-                    .map(BitMask::from_bitmap),
-                chunk_all_null: null_count == arr.len(),
+            let validity = match null_count {
+                0 => Validity::AllValid,
+                n if n == arr.len() => Validity::AllNull,
+                n => Validity::Masked {
+                    mask: BitMask::from_bitmap(arr.validity().unwrap()),
+                    valid_count: NonZeroUsize::new(arr.len() - n),
+                },
             };
             chunks.push((start, arr.values().as_slice(), validity));
             start += arr.len();
@@ -144,13 +188,7 @@ impl<'a, T: NumericNative> SliceInput<'a, T> {
         let start = (first as usize).min(self.len);
         let end = (first as usize).saturating_add(len as usize).min(self.len);
         if start == end {
-            return Group::One(
-                &[],
-                Validity {
-                    mask: None,
-                    chunk_all_null: false,
-                },
-            );
+            return Group::One(&[], Validity::AllValid);
         }
         let ci = self.chunks.partition_point(|c| c.0 <= start) - 1;
         let (c_start, vals, validity) = self.chunks[ci];
@@ -173,8 +211,8 @@ pub(super) fn single<T: Copy>(group: &Group<'_, T>) -> Option<T> {
     match group {
         Group::One(vals, validity) => {
             debug_assert_eq!(vals.len(), 1);
-            match validity.mask {
-                Some(m) if !m.get(0) => None,
+            match validity.mask_if_has_values()? {
+                Some(mask) if !mask.get(0) => None,
                 _ => Some(vals[0]),
             }
         },
@@ -183,9 +221,7 @@ pub(super) fn single<T: Copy>(group: &Group<'_, T>) -> Option<T> {
 }
 
 fn sum_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> T {
-    // A subrange of an all-null chunk is also all null. Use that fact without
-    // inspecting each group's mask, which is costly for overlapping groups.
-    let Some(mask) = validity.mask_if_chunk_has_values() else {
+    let Some(mask) = validity.mask_if_has_values() else {
         return T::default();
     };
     if T::is_float() {
@@ -227,8 +263,8 @@ where
 
 /// The mean of the valid values, `None` if there are none.
 fn mean_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<f64> {
-    let mask = validity.mask_if_chunk_has_values()?;
-    let count = vals.len() - mask.map_or(0, |m| m.unset_bits());
+    let mask = validity.mask_if_has_values()?;
+    let count = validity.valid_count(vals.len());
     if count == 0 {
         return None;
     }
@@ -236,11 +272,11 @@ fn mean_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<f64
 }
 
 fn min_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<T> {
-    T::min_ignore_nan_masked(vals, validity.mask_if_chunk_has_values()?)
+    T::min_ignore_nan_masked(vals, validity.mask_if_has_values()?)
 }
 
 fn max_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<T> {
-    T::max_ignore_nan_masked(vals, validity.mask_if_chunk_has_values()?)
+    T::max_ignore_nan_masked(vals, validity.mask_if_has_values()?)
 }
 
 fn var_part<T: NumericNative + AsPrimitive<f64>>(
@@ -248,7 +284,7 @@ fn var_part<T: NumericNative + AsPrimitive<f64>>(
     validity: Validity<'_>,
     ddof: u8,
 ) -> Option<f64> {
-    var_masked(vals, validity.mask_if_chunk_has_values()?).finalize(ddof)
+    var_masked(vals, validity.mask_if_has_values()?).finalize(ddof)
 }
 
 /// The position of the first minimum of the valid values (NaN skipped unless all are NaN),
@@ -257,7 +293,7 @@ fn arg_min_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<
 where
     for<'b> &'b [T]: ArgMinMax,
 {
-    match validity.mask_if_chunk_has_values()? {
+    match validity.mask_if_has_values()? {
         Some(m) => {
             let (bytes, offset, _) = m.inner();
             vals.argmin_masked(bytes, offset)
@@ -271,7 +307,7 @@ fn arg_max_part<T: NumericNative>(vals: &[T], validity: Validity<'_>) -> Option<
 where
     for<'b> &'b [T]: ArgMinMax,
 {
-    match validity.mask_if_chunk_has_values()? {
+    match validity.mask_if_has_values()? {
         Some(m) => {
             let (bytes, offset, _) = m.inner();
             vals.argmax_masked(bytes, offset)
@@ -302,11 +338,14 @@ pub(super) fn mean<T: NumericNative>(group: &Group<'_, T>) -> Option<f64> {
         Group::Multi { .. } => {
             let (mut sum, mut count) = (0.0, 0usize);
             for (_, vals, validity) in group.parts() {
-                let Some(mask) = validity.mask_if_chunk_has_values() else {
+                let Some(mask) = validity.mask_if_has_values() else {
                     continue;
                 };
-                count += vals.len() - mask.map_or(0, |m| m.unset_bits());
-                sum += float_sum::<T, f64>(vals, mask);
+                let part_count = validity.valid_count(vals.len());
+                if part_count > 0 {
+                    count += part_count;
+                    sum += float_sum::<T, f64>(vals, mask);
+                }
             }
             (count > 0).then(|| sum / count as f64)
         },
@@ -348,7 +387,7 @@ pub(super) fn var<T: NumericNative + AsPrimitive<f64>>(
         Group::Multi { .. } => {
             let mut state = VarState::default();
             for (_, vals, validity) in group.parts() {
-                if let Some(mask) = validity.mask_if_chunk_has_values() {
+                if let Some(mask) = validity.mask_if_has_values() {
                     state.combine(&var_masked(vals, mask));
                 }
             }
@@ -399,5 +438,32 @@ where
             }
             best.map(|(i, _)| i)
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_full_slices_retain_validity_counts() {
+        let ca = Int64Chunked::from_iter_options(
+            PlSmallStr::EMPTY,
+            [Some(9), Some(1)]
+                .into_iter()
+                .chain([None; 62])
+                .chain([Some(2), Some(9)]),
+        )
+        .slice(1..65);
+        let input = SliceInput::new(&ca);
+
+        let Group::One(_, Validity::Masked { valid_count, .. }) = input.group([1, 63]) else {
+            panic!("the suffix still contains one valid value");
+        };
+        assert_eq!(valid_count.map(NonZeroUsize::get), Some(1));
+        assert!(matches!(
+            input.group([1, 62]),
+            Group::One(_, Validity::AllNull)
+        ));
     }
 }
