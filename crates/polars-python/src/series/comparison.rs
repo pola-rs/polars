@@ -170,7 +170,10 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyDecimal {
             }
         }
         let scale = if exponent > 0 {
-            if let Some(v) = val.checked_mul(10_i128.pow((-exponent) as u32)) {
+            if let Some(v) = 10_i128
+                .checked_pow(exponent as u32)
+                .and_then(|p| val.checked_mul(p))
+            {
                 val = v;
             } else {
                 return err();
