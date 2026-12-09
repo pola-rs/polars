@@ -87,8 +87,15 @@ impl IRPlanSorted {
         keys: &[ExprIR],
         expr_arena: &Arena<AExpr>,
         input_schema: &Schema,
+        stated_only: bool,
     ) -> Option<Vec<AExprSorted>> {
-        are_keys_sorted_any_ignoring_constants(self.get(at), keys, expr_arena, input_schema)
+        are_keys_sorted_any_ignoring_constants(
+            self.get(at),
+            keys,
+            expr_arena,
+            input_schema,
+            stated_only,
+        )
     }
 
     pub fn are_keys_parted(
@@ -225,15 +232,32 @@ pub struct ColOrder {
     /// If `Some(true)`, nulls (if any) are at the end, if `Some(false)` at the start. `None`
     /// if unknown, or for `Grouped`.
     pub nulls_last: Option<bool>,
+    /// Was this stated (a hint, `set_sorted`, a sorted DataFrame, an operation of the plan) as
+    /// opposed to inferred (file metadata, statistics)?
+    pub stated: bool,
 }
 
 impl ColOrder {
+    /// A stated order.
     pub fn new(column: PlSmallStr, kind: OrderKind, nulls_last: Option<bool>) -> Self {
         Self {
             column,
             kind,
             nulls_last,
+            stated: true,
         }
+    }
+
+    fn with_stated(mut self, stated: bool) -> Self {
+        self.stated = stated;
+        self
+    }
+
+    /// The same order, ignoring where it comes from.
+    pub fn same_order(&self, other: &Self) -> bool {
+        self.column == other.column
+            && self.kind == other.kind
+            && self.nulls_last == other.nulls_last
     }
 
     pub fn grouped(column: PlSmallStr) -> Self {
@@ -270,7 +294,28 @@ impl ColOrder {
             self.kind.reverse(),
             self.nulls_last.map(|x| !x),
         )
+        .with_stated(self.stated)
     }
+}
+
+/// A column that holds a single value in every row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Constant {
+    pub column: PlSmallStr,
+    pub stated: bool,
+}
+
+impl Constant {
+    pub fn new(column: PlSmallStr, stated: bool) -> Self {
+        Self { column, stated }
+    }
+}
+
+/// Columns whose equal tuples are contiguous in any order of the rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartedSet {
+    pub columns: Arc<[PlSmallStr]>,
+    pub stated: bool,
 }
 
 /// What is known about the order and the values of the rows of a node's output.
@@ -281,12 +326,15 @@ pub struct IRSorted {
     pub list: Arc<[ColOrder]>,
     /// Column sets whose equal tuples are contiguous in any order of the rows (the output of a
     /// group_by or distinct on exactly these columns). Only matched as an exact set.
-    pub parted_sets: Arc<[Arc<[PlSmallStr]>]>,
+    pub parted_sets: Arc<[PartedSet]>,
     /// Columns that hold a single value in every row: all their values are equal under Polars'
     /// total equality (every NaN is equal, and `-0.0 == 0.0`), not necessarily bit-identical.
     /// Consumers must never substitute a literal for the data of such a column.
-    pub constants: Arc<[PlSmallStr]>,
+    pub constants: Arc<[Constant]>,
 }
+
+// Provenance: a fact derived from an inferred one is inferred. A constant or parted set that
+// several sources give is stated if any one of them states it (each alone proves it).
 
 impl IRSorted {
     pub fn from_list(list: impl Into<Arc<[ColOrder]>>) -> Self {
@@ -305,7 +353,13 @@ impl IRSorted {
     }
 
     pub fn is_constant(&self, column: &str) -> bool {
-        self.constants.iter().any(|c| c == column)
+        self.constants.iter().any(|c| c.column == column)
+    }
+
+    pub fn is_stated_constant(&self, column: &str) -> bool {
+        self.constants
+            .iter()
+            .any(|c| c.stated && c.column == column)
     }
 
     /// Keep what only involves columns accepted by `keep`: the list is cut before the first
@@ -321,10 +375,15 @@ impl IRSorted {
             parted_sets: self
                 .parted_sets
                 .iter()
-                .filter(|set| set.iter().all(&keep))
+                .filter(|set| set.columns.iter().all(&keep))
                 .cloned()
                 .collect(),
-            constants: self.constants.iter().filter(|c| keep(c)).cloned().collect(),
+            constants: self
+                .constants
+                .iter()
+                .filter(|c| keep(&c.column))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -341,21 +400,30 @@ impl IRSorted {
         self
     }
 
-    fn with_constants(mut self, new: impl IntoIterator<Item = PlSmallStr>) -> Self {
+    fn with_constants(mut self, new: impl IntoIterator<Item = Constant>) -> Self {
         let mut constants = self.constants.to_vec();
         for c in new {
-            if !constants.contains(&c) {
-                constants.push(c);
+            match constants.iter_mut().find(|o| o.column == c.column) {
+                // Either source proves it: it is stated if one of them states it.
+                Some(o) => o.stated |= c.stated,
+                None => constants.push(c),
             }
         }
         self.constants = constants.into();
         self
     }
 
-    fn with_parted_set(mut self, set: Vec<PlSmallStr>) -> Self {
+    fn with_parted_set(mut self, set: Vec<PlSmallStr>, stated: bool) -> Self {
         let mut sets = self.parted_sets.to_vec();
-        if !set.is_empty() && !sets.iter().any(|s| same_set(s, &set)) {
-            sets.push(set.into());
+        if !set.is_empty() {
+            match sets.iter_mut().find(|s| same_set(&s.columns, &set)) {
+                // A distinct or group_by on the set proves it by itself.
+                Some(s) => s.stated |= stated,
+                None => sets.push(PartedSet {
+                    columns: set.into(),
+                    stated,
+                }),
+            }
         }
         self.parted_sets = sets.into();
         self
@@ -447,30 +515,43 @@ pub fn are_keys_sorted_any(
 /// constant columns of the order list are skipped. The keys left over must still be sorted, in
 /// order, as a prefix of the list, and there must be at least one. A constant key gets an
 /// arbitrary ascending sortedness: all its values are equal.
+///
+/// With `stated_only`, only stated facts count. Inferred facts are trusted as much as stated
+/// ones; the flag is for speed: the sorted group_by can be slower than hash, so a group_by uses
+/// only stated facts (as before) until the sorted path is fast.
 pub fn are_keys_sorted_any_ignoring_constants(
     ir_sorted: Option<&IRSorted>,
     keys: &[ExprIR],
     expr_arena: &Arena<AExpr>,
     input_schema: &Schema,
+    stated_only: bool,
 ) -> Option<Vec<AExprSorted>> {
     let ir_sorted = ir_sorted?;
     if keys.is_empty() {
         return None;
     }
-    if ir_sorted.constants.is_empty() {
-        return are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema);
-    }
-    let is_const_key = |key: &ExprIR| {
-        into_column(key.node(), expr_arena).is_some_and(|c| ir_sorted.is_constant(c))
+    let is_constant = |c: &str| {
+        if stated_only {
+            ir_sorted.is_stated_constant(c)
+        } else {
+            ir_sorted.is_constant(c)
+        }
     };
+    if !ir_sorted.constants.iter().any(|c| is_constant(&c.column)) {
+        let sorted = are_keys_sorted_any(Some(ir_sorted), keys, expr_arena, input_schema)?;
+        let all_stated = ir_sorted.list.iter().take(keys.len()).all(|c| c.stated);
+        return (!stated_only || all_stated).then_some(sorted);
+    }
+    let is_const_key =
+        |key: &ExprIR| into_column(key.node(), expr_arena).is_some_and(|c| is_constant(c));
     let list: Vec<ColOrder> = ir_sorted
         .list
         .iter()
-        .filter(|c| !ir_sorted.is_constant(&c.column))
+        .filter(|c| !is_constant(&c.column))
         .cloned()
         .collect();
     let rest: Vec<&ExprIR> = keys.iter().filter(|k| !is_const_key(k)).collect();
-    if rest.is_empty() {
+    if rest.is_empty() || (stated_only && list.iter().take(rest.len()).any(|c| !c.stated)) {
         return None;
     }
     if rest.len() > 1
@@ -545,6 +626,7 @@ pub fn are_keys_parted(
     // Constants are dropped from the sets as well: they don't split any run.
     if ir_sorted.parted_sets.iter().any(|s| {
         let reduced: Vec<PlSmallStr> = s
+            .columns
             .iter()
             .filter(|c| !ir_sorted.is_constant(c))
             .cloned()
@@ -663,6 +745,7 @@ fn is_sorted_rec(
                 input_schema.as_ref(),
                 &mut constants,
             );
+            let constants = constants.into_iter().map(|c| Constant::new(c, true));
             match input_sorted {
                 Some(s) => Some(s.with_constants(constants)),
                 None => IRSorted::default().with_constants(constants).non_empty(),
@@ -894,7 +977,7 @@ fn is_sorted_rec(
             let key_names = keys.iter().map(|e| e.output_name().clone()).collect_vec();
             let constants = expr_constants(keys, expr_arena, input_sorted.as_ref());
             let base = IRSorted::default()
-                .with_parted_set(key_names)
+                .with_parted_set(key_names, true)
                 .with_constants(constants);
 
             // The sorted keys that were kept and not changed stay sorted if the order is kept.
@@ -947,15 +1030,27 @@ fn is_sorted_rec(
                         .list
                         .iter()
                         .map_while(|s| {
-                            Some(ColOrder::new(rename(&s.column)?, s.kind, s.nulls_last))
+                            Some(
+                                ColOrder::new(rename(&s.column)?, s.kind, s.nulls_last)
+                                    .with_stated(s.stated),
+                            )
                         })
                         .collect_vec();
                     let parted_sets = right_sorted
                         .parted_sets
                         .iter()
-                        .filter_map(|set| set.iter().map(&rename).collect::<Option<Arc<[_]>>>())
+                        .filter_map(|set| {
+                            Some(PartedSet {
+                                columns: set.columns.iter().map(&rename).collect::<Option<_>>()?,
+                                stated: set.stated,
+                            })
+                        })
                         .collect();
-                    let constants = right_sorted.constants.iter().filter_map(rename).collect();
+                    let constants = right_sorted
+                        .constants
+                        .iter()
+                        .filter_map(|c| Some(Constant::new(rename(&c.column)?, c.stated)))
+                        .collect();
                     IRSorted {
                         list: list.into(),
                         parted_sets,
@@ -1008,18 +1103,21 @@ fn is_sorted_rec(
             let out_sorted = input_sorted
                 .list
                 .iter()
-                .map(|s| match idxs_sorted.kind {
-                    OrderKind::Asc => s.clone(),
-                    OrderKind::Desc => s.reverse(),
-                    OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
-                        s.column.clone(),
-                        if s.kind.is_sorted() {
-                            OrderKind::SortedUnknown
-                        } else {
-                            OrderKind::Grouped
-                        },
-                        None,
-                    ),
+                .map(|s| {
+                    match idxs_sorted.kind {
+                        OrderKind::Asc => s.clone(),
+                        OrderKind::Desc => s.reverse(),
+                        OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
+                            s.column.clone(),
+                            if s.kind.is_sorted() {
+                                OrderKind::SortedUnknown
+                            } else {
+                                OrderKind::Grouped
+                            },
+                            None,
+                        ),
+                    }
+                    .with_stated(s.stated && idxs_sorted.stated)
                 })
                 .collect_vec();
             Some(IRSorted::from_list(out_sorted))
@@ -1093,7 +1191,7 @@ fn is_sorted_rec(
                 Some(s) => s.only_constants(),
                 None => IRSorted::default(),
             };
-            Some(base.with_parted_set(subset))
+            Some(base.with_parted_set(subset, true))
         },
         IR::UnoptimizedDispatch { .. } => None,
         IR::Recursive { .. } | IR::WorkingTableScan { .. } => None,
@@ -1119,9 +1217,23 @@ fn first_expr_ir_sorted(
     schema: &Schema,
     input_sorted: Option<&[ColOrder]>,
 ) -> Option<ColOrder> {
+    // The expression may be derived from the first column of the input order.
+    let derived_stated = input_sorted
+        .and_then(|l| l.first())
+        .is_none_or(|c| c.stated);
     exprs.iter().find_map(|e| {
-        aexpr_sortedness(arena.get(e.node()), arena, schema, input_sorted, false)
-            .map(|s| ColOrder::from_aexpr(e.output_name().clone(), s))
+        let ae = arena.get(e.node());
+        // A `set_sorted` hint states the order itself, whatever the input order is.
+        let stated = derived_stated
+            || matches!(
+                ae,
+                AExpr::Function {
+                    function: IRFunctionExpr::SetSortedFlag(_),
+                    ..
+                }
+            );
+        aexpr_sortedness(ae, arena, schema, input_sorted, false)
+            .map(|s| ColOrder::from_aexpr(e.output_name().clone(), s).with_stated(stated))
     })
 }
 
@@ -1132,20 +1244,28 @@ fn sorted_from_flags(descending: bool, nulls_last: bool) -> AExprSorted {
     }
 }
 
-/// The output names of the expressions that are constant: a scalar literal, or a constant column.
+/// The expressions that are constant: a scalar literal, or a constant column.
 fn expr_constants(
     exprs: &[ExprIR],
     arena: &Arena<AExpr>,
     input_sorted: Option<&IRSorted>,
-) -> Vec<PlSmallStr> {
+) -> Vec<Constant> {
     exprs
         .iter()
-        .filter(|e| match arena.get(e.node()) {
-            AExpr::Literal(lv) => lv.is_scalar(),
-            AExpr::Column(c) => input_sorted.is_some_and(|s| s.is_constant(c)),
-            _ => false,
+        .filter_map(|e| {
+            let stated = match arena.get(e.node()) {
+                AExpr::Literal(lv) if lv.is_scalar() => true,
+                AExpr::Column(c) => {
+                    input_sorted?
+                        .constants
+                        .iter()
+                        .find(|k| k.column == *c)?
+                        .stated
+                },
+                _ => return None,
+            };
+            Some(Constant::new(e.output_name().clone(), stated))
         })
-        .map(|e| e.output_name().clone())
         .collect()
 }
 

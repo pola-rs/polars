@@ -1328,7 +1328,15 @@ fn lower_ir_inner(
             let input_schema = phys_input.output_schema(phys_sm);
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any_ignoring_constants(input, &keys, expr_arena, input_schema)
+                // Inferred facts are trusted too, but the sorted group_by can be slower than
+                // hash: only stated facts choose it until the sorted path is fast.
+                .are_keys_sorted_any_ignoring_constants(
+                    input,
+                    &keys,
+                    expr_arena,
+                    input_schema,
+                    true,
+                )
                 .is_some();
 
             return build_group_by_stream_with_key_ranges(
@@ -1872,6 +1880,7 @@ fn lower_ir_inner(
                     &keys,
                     expr_arena,
                     input_schema.as_ref(),
+                    true,
                 )
                 .is_some();
             // The parted node encodes the keys as rows, which objects do not support.
