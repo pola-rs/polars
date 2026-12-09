@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use polars_arrow::array::{MutableBinaryViewArray, Utf8ViewArray};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_async::executor::ALLOW_RAYON_THREADS;
@@ -58,6 +59,7 @@ use crate::physical_plan::lower_expr::{
 };
 use crate::physical_plan::lower_group_by::build_group_by_stream_with_key_ranges;
 use crate::unique_column_name;
+use crate::utils::late_materialized_df::LateMaterializedDataFrame;
 
 /// Creates a new PhysStream which outputs a slice of the input stream.
 pub fn build_slice_stream(
@@ -1821,22 +1823,6 @@ fn lower_ir_inner(
         IR::Distinct { input, options } => {
             let input = *input;
             let options = options.clone();
-
-            // The unique-last node doesn't support objects.
-            if options.maintain_order
-                && options.keep_strategy == UniqueKeepStrategy::Last
-                && output_schema.iter_values().any(|dt| dt.contains_objects())
-            {
-                return lower_subtree_to_inmem_engine(
-                    node,
-                    output_schema,
-                    ir_arena,
-                    expr_arena,
-                    phys_sm,
-                    ctx,
-                );
-            }
-
             let phys_input = lower_ir!(input)?;
 
             // We don't have a dedicated distinct operator (yet), lower to group
@@ -1944,19 +1930,64 @@ fn lower_ir_inner(
                 && options.keep_strategy == UniqueKeepStrategy::Last
                 && !are_keys_sorted
             {
-                let unique_last_node = phys_sm.insert(PhysNode::new(
-                    input_schema.clone(),
-                    PhysNodeKind::UniqueLast {
-                        input: phys_input,
-                        keys: key_names,
-                    },
-                ));
+                if !input_schema.iter_values().any(|dt| dt.contains_objects()) {
+                    let unique_last_node = phys_sm.insert(PhysNode::new(
+                        input_schema.clone(),
+                        PhysNodeKind::UniqueLast {
+                            input: phys_input,
+                            keys: key_names,
+                        },
+                    ));
 
-                let mut stream = PhysStream::first(unique_last_node);
-                if let Some(slice) = options.slice {
-                    stream = build_slice_stream(stream, slice, phys_sm);
+                    let mut stream = PhysStream::first(unique_last_node);
+                    if let Some(slice) = options.slice {
+                        stream = build_slice_stream(stream, slice, phys_sm);
+                    }
+                    return Ok(stream);
                 }
-                return Ok(stream);
+
+                // The unique-last node doesn't support objects.
+                let input_schema = phys_input.output_schema(phys_sm).clone();
+                let lmdf = Arc::new(LateMaterializedDataFrame::default());
+                let mut lp_arena = Arena::default();
+                let input_lp_node = lp_arena.add(lmdf.clone().as_ir_node(input_schema));
+                let distinct_lp_node = lp_arena.add(IR::Distinct {
+                    input: input_lp_node,
+                    options,
+                });
+                let executor = Mutex::new(create_physical_plan(
+                    distinct_lp_node,
+                    &mut lp_arena,
+                    expr_arena,
+                    Some(crate::dispatch::build_streaming_query_executor),
+                )?);
+
+                let format_str = ctx.prepare_visualization.then(|| {
+                    let mut buffer = String::new();
+                    write_ir_non_recursive(
+                        &mut buffer,
+                        ir_arena.get(node),
+                        expr_arena,
+                        phys_input.output_schema(phys_sm),
+                        0,
+                    )
+                    .unwrap();
+                    buffer
+                });
+                let distinct_node = PhysNode::new(
+                    output_schema,
+                    PhysNodeKind::InMemoryMap {
+                        input: phys_input,
+                        map: Arc::new(move |df| {
+                            lmdf.set_materialized_dataframe(df);
+                            let mut state = ExecutionState::new();
+                            executor.lock().execute(&mut state)
+                        }),
+                        format_str,
+                    },
+                );
+
+                return Ok(PhysStream::first(phys_sm.insert(distinct_node)));
             }
 
             // Create aggregate expressions.
