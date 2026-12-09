@@ -595,6 +595,44 @@ def test_local_add_path_with_a_percent_is_main_s_file(
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
+@pytest.mark.parametrize(
+    ("add_path", "main_file"),
+    [
+        # A literal control character: main opens the file named by its `%09` spelling.
+        ("tab\tfile.parquet", "tab%09file.parquet"),
+        # A dot component: main opens the `%2E` folder.
+        ("./plain.parquet", "%2E/plain.parquet"),
+    ],
+)
+def test_add_path_main_normalizes_differently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, add_path: str, main_file: str
+) -> None:
+    import json
+
+    table = tmp_path / "t"
+    write_deltalake(table, pa.table({"name": ["x"]}))
+    log = table / "_delta_log/00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    add = next(a["add"] for a in actions if "add" in a)
+    plain = table / add["path"]
+    add["path"] = add_path
+    log.write_text("".join(json.dumps(a) + "\n" for a in actions))
+    # Both files are there: main's, and the one the add path names literally.
+    (table / main_file).parent.mkdir(exist_ok=True)
+    plain.rename(table / main_file)
+    (table / add_path).parent.mkdir(exist_ok=True)
+    pl.DataFrame({"name": ["other"]}).write_parquet(table / add_path)
+
+    def scan() -> pl.DataFrame:
+        return pl.scan_delta(table).collect()
+
+    expected = _collect_by_route(monkeypatch, "deltalake", scan)
+    assert expected["name"].to_list() == ["x"]
+    assert_frame_equal(_collect_by_route(monkeypatch, None, scan), expected)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
 def test_relative_table_path_is_resolved_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -617,8 +655,10 @@ def test_relative_table_path_is_resolved_once(
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
 def test_credential_provider_is_asked_once(
-    table: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    table = tmp_path / "t"
+    write_deltalake(table, pa.table({"a": [1, 2, 3, 4], "flag": [True] * 4}))
     monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
     monkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
     calls = 0
@@ -638,8 +678,114 @@ def test_credential_provider_is_asked_once(
     calls = 0
     lf = pl.scan_delta(table, credential_provider=provider)
     lf.collect_schema()
-    assert lf.collect().height == 4
+    assert lf.filter(pl.col("flag")).collect().height == 4
     assert calls == 1
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@pytest.mark.parametrize("route", [None, "deltalake", "native"])
+def test_rejected_credentials_are_asked_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str | None
+) -> None:
+    import threading
+
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    local = tmp_path / "t"
+    write_deltalake(local, pa.table({"a": [1, 2, 3, 4]}))
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    monkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+
+    s3 = CountingS3()
+    moto_app = s3.server.app
+
+    def reject_stale_key(environ: Any, start_response: Any) -> Any:
+        auth = environ.get("HTTP_AUTHORIZATION", "")
+        if "Credential=stale-key/" in auth:
+            body = b"<Error><Code>AccessDenied</Code><Message>stale</Message></Error>"
+            start_response(
+                "403 Forbidden",
+                [
+                    ("Content-Type", "application/xml"),
+                    ("Content-Length", str(len(body))),
+                ],
+            )
+            return [body]
+        return moto_app(environ, start_response)
+
+    s3.server.app = reject_stale_key
+    worker = threading.Thread(target=s3.server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        s3.client.create_bucket(Bucket="credential-retry")
+        for f in local.rglob("*"):
+            if f.is_file():
+                s3.client.put_object(
+                    Bucket="credential-retry",
+                    Key=f"t/{f.relative_to(local).as_posix()}",
+                    Body=f.read_bytes(),
+                )
+        options = {
+            k: v
+            for k, v in s3.storage_options.items()
+            if k not in ("aws_access_key_id", "aws_secret_access_key")
+        }
+        calls = 0
+
+        def provider() -> tuple[dict[str, str], None]:
+            nonlocal calls
+            calls += 1
+            return {
+                "aws_access_key_id": "stale-key" if calls == 1 else "accesskey",
+                "aws_secret_access_key": "secretkey",
+            }, None
+
+        lf = pl.scan_delta(
+            "s3://credential-retry/t",
+            storage_options=options,
+            credential_provider=provider,
+        )
+        with pytest.raises(Exception, match=r"privileges|AccessDenied|403|Forbidden"):
+            lf.collect()
+        # A retry asks the provider again, as deltalake's route does.
+        assert lf.collect().height == 4
+        assert calls >= 2
+    finally:
+        s3.server.shutdown()
+        s3.server.server_close()
+        worker.join()
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize("route", [None, "deltalake"])
+@pytest.mark.parametrize("populated_later", [False, True])
+def test_relative_path_of_a_failed_open_is_resolved_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str | None,
+    populated_later: bool,
+) -> None:
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    a, b = tmp_path / "A", tmp_path / "B"
+    (a / "t").mkdir(parents=True)
+    b.mkdir()
+    pl.DataFrame({"s": ["B"]}).write_delta(b / "t")
+    monkeypatch.chdir(a)
+    lf = pl.scan_delta("t")
+    with pytest.raises(Exception, match=r"(?i)not a delta table|no table|not found"):
+        lf.collect_schema()
+    if populated_later:
+        pl.DataFrame({"s": ["A"]}).write_delta(a / "t", mode="overwrite")
+    # As deltalake's route: the failed open left nothing, so the retry opens B's.
+    monkeypatch.chdir(b)
+    assert lf.collect()["s"].to_list() == ["B"]
 
 
 def test_strict_mode_refuses_every_time(

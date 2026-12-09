@@ -393,12 +393,18 @@ class _NativeState:
     # dataset, as deltalake's route keeps one `DeltaTable`). Dropping it releases the
     # plugin's reference.
     snapshot: Any = None
-    # Where the table is, resolved once (a relative path names the folder it did when
-    # the version was pinned, whatever the working directory becomes), and the storage
-    # options resolved with it (the credential provider is asked once, as deltalake's
-    # route does).
+    # Where the table is (a relative path names the folder it did when the version was
+    # pinned, whatever the working directory becomes), and the storage options resolved
+    # with it (the credential provider is asked once, as deltalake's route does). Both
+    # are only kept once a table has opened (`committed`); until then they are
+    # candidates of one attempt (a `schema()` or `to_dataset_scan()` call, and its
+    # fallback), dropped when the attempt fails: a retry resolves them afresh, as
+    # deltalake's route does.
+    committed: bool = False
     location: str | None = None
     storage_options: Any = _UNRESOLVED
+    candidate_location: str | None = None
+    candidate_options: Any = _UNRESOLVED
 
 
 @dataclass(kw_only=True)
@@ -424,7 +430,9 @@ class DeltaDataset:
 
     def schema(self) -> Schema:
         """Fetch the schema of the table."""
-        if (state := self._native_state()) is not None:
+        state = self._native_state()
+        self._native_begin_attempt()
+        if state is not None:
             try:
                 self._native_resolve(state)
             except Exception as e:
@@ -461,7 +469,9 @@ class DeltaDataset:
                 f"use_pyarrow: {self.use_pyarrow}"
             )
 
-        if (state := self._native_state()) is not None:
+        state = self._native_state()
+        self._native_begin_attempt()
+        if state is not None:
             result = self._native_to_dataset_scan(
                 state,
                 existing_resolved_version_key=existing_resolved_version_key,
@@ -586,6 +596,7 @@ class DeltaDataset:
             )
 
             self.table_.set(table)
+            self._native_commit()
 
         # Also checks a user-supplied DeltaTable.
         protocol = table.protocol()
@@ -594,14 +605,31 @@ class DeltaDataset:
 
     def _resolved_storage_options(self) -> StorageOptionsDict | None:
         """The storage options with the credential provider's credentials in them."""
-        # Resolved once per dataset that has native state (the provider is asked once).
+        # Asked once per attempt, and kept once a table has opened.
         state = self.native_.get()
-        if state is not None and state.storage_options is not _UNRESOLVED:
+        if state is None:
+            return self._resolve_storage_options()
+        if state.storage_options is not _UNRESOLVED:
             return state.storage_options  # type: ignore[no-any-return]
-        resolved = self._resolve_storage_options()
-        if state is not None:
-            state.storage_options = resolved
-        return resolved
+        if state.candidate_options is _UNRESOLVED:
+            state.candidate_options = self._resolve_storage_options()
+        return state.candidate_options  # type: ignore[no-any-return]
+
+    def _native_begin_attempt(self) -> None:
+        """Drop what an earlier failed attempt resolved: a retry resolves it afresh."""
+        state = self.native_.get()
+        if state is not None and not state.committed:
+            state.candidate_location = None
+            state.candidate_options = _UNRESOLVED
+
+    def _native_commit(self) -> None:
+        """A table opened: keep what this attempt resolved for the later calls."""
+        state = self.native_.get()
+        if state is None or state.committed:
+            return
+        state.committed = True
+        state.location = state.candidate_location
+        state.storage_options = state.candidate_options
 
     def _resolve_storage_options(self) -> StorageOptionsDict | None:
         credential_provider_creds = {}
@@ -679,6 +707,14 @@ class DeltaDataset:
 
         return hasattr(plr, "_delta_plugin_plan")
 
+    def _native_location(self, state: _NativeState) -> str:
+        if state.location is not None:
+            return state.location
+        if state.candidate_location is None:
+            assert self.table_uri_ is not None
+            state.candidate_location = _resolve_delta_lake_uri(self.table_uri_)
+        return state.candidate_location
+
     def _native_plan(
         self,
         state: _NativeState,
@@ -697,9 +733,7 @@ class DeltaDataset:
             for k, v in (self._resolved_storage_options() or {}).items()
             if k not in POLARS_STORAGE_CONFIG_KEYS
         }
-        if state.location is None:
-            state.location = _resolve_delta_lake_uri(self.table_uri_)
-        uri = state.location
+        uri = self._native_location(state)
         if _get_path_scheme(uri) is None:
             # The plugin takes a URL (the resolved path is absolute).
             uri = Path(uri).as_uri()
@@ -725,9 +759,6 @@ class DeltaDataset:
     def _native_resolve(self, state: _NativeState) -> int:
         """Pin the version (once) and load the schema, checking the protocol."""
         if state.version is None:
-            if state.location is None:
-                assert self.table_uri_ is not None
-                state.location = _resolve_delta_lake_uri(self.table_uri_)
             version = self.version
             if version is not None and not isinstance(version, int):
                 # A timestamp: deltalake resolves it, as on its own route.
@@ -738,6 +769,7 @@ class DeltaDataset:
             _check_reader_protocol(
                 header["min_reader_version"], header["reader_features"]
             )
+            self._native_commit()
             state.version = header["version"]
             state.schema = Schema(schema)
             state.partition_columns = list(header["partition_columns"])
