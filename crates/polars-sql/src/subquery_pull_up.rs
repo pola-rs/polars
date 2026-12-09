@@ -1499,6 +1499,14 @@ pub(crate) fn builtin_aggregate_call(
     first_aggregate_call(ctx, node, |f| f.is_ok_and(|f| f.is_builtin_aggregate()))
 }
 
+/// Whether `node` calls a user-defined or unknown function outside of its subqueries.
+pub(crate) fn calls_unknown_function(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {
+    first_aggregate_call(ctx, node, |f| {
+        matches!(f, Ok(PolarsSQLFunctions::Udf(_)) | Err(_))
+    })
+    .is_some()
+}
+
 /// Whether `node` calls an aggregate outside of its subqueries. A function that isn't
 /// known counts as one.
 pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {

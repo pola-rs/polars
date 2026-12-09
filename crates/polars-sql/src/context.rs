@@ -8933,7 +8933,7 @@ fn item_aliases(
 }
 
 /// The `RENAME` items of a wildcard.
-fn rename_items(options: &WildcardAdditionalOptions) -> &[IdentWithAlias] {
+pub(crate) fn rename_items(options: &WildcardAdditionalOptions) -> &[IdentWithAlias] {
     match &options.opt_rename {
         Some(RenameSelectItem::Single(rename)) => std::slice::from_ref(rename),
         Some(RenameSelectItem::Multiple(renames)) => renames,

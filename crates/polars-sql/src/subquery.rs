@@ -21,16 +21,17 @@ use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
-    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
-    ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
     declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
-    relation_name,
+    relation_name, rename_items,
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
@@ -878,9 +879,7 @@ impl SQLContext {
         let Some(selection) = selection else {
             return Ok(Some(unchanged(inner_lf)));
         };
-        if !expr_contains_subquery(selection)
-            || !is_correlated_subquery(subquery, self.catalog_spellings())
-        {
+        if !expr_contains_subquery(selection) {
             return Ok(Some(unchanged(inner_lf)));
         }
         let factored = factored_selection(selection);
@@ -900,7 +899,10 @@ impl SQLContext {
                 rest.push(conj);
             }
         }
-        if with_subquery.is_empty() {
+        // An unqualified outer column correlates the subquery as well.
+        if with_subquery.is_empty()
+            || (rest.is_empty() && !is_correlated_subquery(subquery, self.catalog_spellings()))
+        {
             return Ok(Some(unchanged(inner_lf)));
         }
 
@@ -3605,33 +3607,118 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 }
 
 /// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and their struct columns, found when first asked for.
+/// nested in it, and their columns, found when first asked for.
 struct BlockScope {
     names: Vec<RelationName>,
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
+    /// The aliases of the SELECT items of the query blocks, the names wildcards rename
+    /// columns to, and the names ORDER BY, GROUP BY, HAVING or DISTINCT ON read that an item
+    /// may have.
+    aliases: PlHashSet<PlSmallStr>,
+    /// Whether a SELECT item may have any name: a wildcard of a struct column.
+    any_name: bool,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
     has_ctes: bool,
-    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
+    columns: Option<Option<BlockColumns>>,
+}
+
+/// The columns of the relations of a [`BlockScope`], and those that may be struct columns.
+struct BlockColumns {
+    all: PlHashSet<PlSmallStr>,
+    structs: PlHashSet<PlSmallStr>,
+}
+
+impl BlockColumns {
+    fn add(&mut self, schema: &Schema) {
+        for (name, dtype) in schema.iter() {
+            self.all.insert(name.clone());
+            if matches!(dtype, DataType::Struct(_)) {
+                self.structs.insert(name.clone());
+            }
+        }
+    }
 }
 
 impl BlockScope {
     fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
-        let from_clauses: Vec<Select> = block_selects(query)
+        let selects = block_selects(query);
+        let items = || selects.iter().flat_map(|select| &select.projection);
+        let mut aliases: PlHashSet<PlSmallStr> = items()
+            .flat_map(|item| match item {
+                SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.as_str().into()],
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                    rename_items(options)
+                        .iter()
+                        .map(|rename| rename.alias.value.as_str().into())
+                        .collect()
+                },
+                _ => Vec::new(),
+            })
+            .collect();
+        // The columns and fields that unnamed items read, which may name them.
+        let mut read_names: PlHashSet<PlSmallStr> = PlHashSet::new();
+        for item in items() {
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let _ = dyn_visit::visit_expressions(expr, |e| {
+                    match e {
+                        SQLExpr::Identifier(ident) => {
+                            read_names.insert(PlSmallStr::from(ident.value.as_str()));
+                        },
+                        SQLExpr::CompoundIdentifier(parts) => {
+                            read_names.extend(parts.last().map(|part| part.value.as_str().into()));
+                        },
+                        _ => {},
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+        let clauses = clause_names(query.order_by.as_ref(), &selects);
+        let qualified_wildcards: Vec<Vec<Ident>> = selects
+            .iter()
+            .flat_map(|select| &select.projection)
+            .filter_map(|item| match item {
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    _,
+                ) => Some(
+                    name.0
+                        .iter()
+                        .filter_map(|part| part.as_ident().cloned())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
+        let from_clauses: Vec<Select> = selects
             .into_iter()
             .filter(|select| !select.from.is_empty())
             .map(from_only)
             .collect();
-        let names = Self::factors(&from_clauses)
+        let names: Vec<RelationName> = Self::factors(&from_clauses)
             .into_iter()
             .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
+        let any_name = qualified_wildcards
+            .iter()
+            .any(|parts| !names.iter().any(|relation| relation.named_by(parts, false)));
+        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first,
+        // so these never read the outer row: an unqualified name, or the first part of a
+        // qualified name that an item may be named after.
+        for clause in clauses {
+            if !clause.qualified || any_name || read_names.contains(clause.name.as_str()) {
+                aliases.insert(clause.name);
+            }
+        }
         Self {
             names,
             from_clauses,
+            aliases,
+            any_name,
             has_ctes,
-            struct_columns: None,
+            columns: None,
         }
     }
 
@@ -3643,43 +3730,246 @@ impl BlockScope {
         factors
     }
 
-    /// Whether `name` may be a struct column of the relations, as one of them or after their
-    /// joins. It may be when one of them can't be planned on its own.
-    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+    /// The columns of the relations, as each of them and after their joins, or `None` if
+    /// they are not known. A derived table that can't be planned on its own, as it reads a
+    /// query further out, has the columns its SELECT items name.
+    fn columns(&mut self, ctx: &SQLContext) -> Option<&BlockColumns> {
         if self.has_ctes {
-            return true;
+            return None;
         }
         let from_clauses = &self.from_clauses;
-        let struct_columns = self.struct_columns.get_or_insert_with(|| {
-            let mut schemas = Vec::new();
-            for factor in Self::factors(from_clauses) {
-                let mut ctx = ctx.isolated();
-                let (_, mut frame) = ctx.get_table(factor).ok()?;
-                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
-            }
-            for from in from_clauses {
-                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
-                schemas.push(schema);
-            }
-            Some(
-                schemas
+        self.columns
+            .get_or_insert_with(|| {
+                let mut columns = BlockColumns {
+                    all: PlHashSet::new(),
+                    structs: PlHashSet::new(),
+                };
+                let mut all_planned = true;
+                for factor in Self::factors(from_clauses) {
+                    let mut ctx = ctx.isolated();
+                    match ctx.get_table(factor) {
+                        Ok((_, mut frame)) => {
+                            let schema = ctx.get_frame_schema(&mut frame).ok()?;
+                            columns.add(&schema);
+                        },
+                        Err(_) => {
+                            for name in derived_column_names(&ctx, factor)? {
+                                columns.all.insert(name.clone());
+                                columns.structs.insert(name);
+                            }
+                            all_planned = false;
+                        },
+                    }
+                }
+                for from in from_clauses {
+                    match ctx.isolated().resolve_subquery_from(from) {
+                        Ok(Some((_, _, schema))) => columns.add(&schema),
+                        _ if all_planned => return None,
+                        _ => {},
+                    }
+                }
+                Some(columns)
+            })
+            .as_ref()
+    }
+
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins.
+    fn may_have_struct_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        if self.columns(ctx).is_none() {
+            return true;
+        }
+        let Some(Some(columns)) = &self.columns else {
+            unreachable!()
+        };
+        self.has_joined_column(&columns.structs, name)
+    }
+
+    /// Whether `columns` has `name`, or the column a join names `name`: a column that joined
+    /// relations both have is named `name:relation` after the join, the relation depending on
+    /// the join order.
+    fn has_joined_column(&self, columns: &PlHashSet<PlSmallStr>, name: &str) -> bool {
+        columns.contains(name)
+            || self.names.iter().any(|relation| {
+                name.strip_suffix(relation.key().as_str())
+                    .and_then(|name| name.strip_suffix(':'))
+                    .is_some_and(|name| columns.contains(name))
+            })
+    }
+
+    /// Whether the unqualified name `name` may read a column of the relations or a SELECT
+    /// item.
+    fn may_have_name(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        if self.any_name || self.aliases.contains(name) || self.columns(ctx).is_none() {
+            return true;
+        }
+        let Some(Some(columns)) = &self.columns else {
+            unreachable!()
+        };
+        self.has_joined_column(&columns.all, name)
+    }
+}
+
+/// The names of the columns of `factor`, a derived table, as its alias or SELECT items name
+/// them, a wildcard naming the columns of the FROM items it selects. `None` if an item has
+/// no name of its own.
+pub(crate) fn derived_column_names(
+    ctx: &SQLContext,
+    factor: &TableFactor,
+) -> Option<Vec<PlSmallStr>> {
+    let TableFactor::Derived {
+        subquery, alias, ..
+    } = factor
+    else {
+        return None;
+    };
+    if let Some(alias) = alias
+        && !alias.columns.is_empty()
+    {
+        return Some(
+            alias
+                .columns
+                .iter()
+                .map(|c| c.name.value.as_str().into())
+                .collect(),
+        );
+    }
+    let select = block_selects(subquery).into_iter().next()?;
+    let mut factors = Vec::new();
+    for tbl in &select.from {
+        table_factors(tbl, &mut factors);
+    }
+    // The columns of the FROM items, if a wildcard selects them. Joined relations with a
+    // column of the same name have it renamed.
+    let factor_names: Vec<Vec<PlSmallStr>> = if select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    }) {
+        let factor_names = factors
+            .iter()
+            .map(|factor| factor_column_names(ctx, factor))
+            .collect::<Option<Vec<_>>>()?;
+        let count = factor_names.iter().map(Vec::len).sum::<usize>();
+        if factor_names
+            .iter()
+            .flatten()
+            .collect::<PlHashSet<_>>()
+            .len()
+            != count
+        {
+            return None;
+        }
+        factor_names
+    } else {
+        Vec::new()
+    };
+    let mut names: Vec<PlSmallStr> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(options) if *options == WildcardAdditionalOptions::default() => {
+                names.extend(factor_names.iter().flatten().cloned());
+            },
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) if *options == WildcardAdditionalOptions::default() => {
+                let parts: Vec<Ident> = name
+                    .0
                     .iter()
-                    .flat_map(|schema| schema.iter())
-                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
-                    .map(|(name, _)| name.clone())
-                    .collect(),
-            )
+                    .filter_map(|p| p.as_ident().cloned())
+                    .collect();
+                let index = factors.iter().position(|factor| {
+                    relation_name(factor).is_some_and(|relation| {
+                        relation
+                            .spelled(factor, ctx.catalog_spellings())
+                            .named_by(&parts, false)
+                    })
+                })?;
+                names.extend(factor_names[index].iter().cloned());
+            },
+            _ => names.push(item_name(item)?.value.as_str().into()),
+        }
+    }
+    // Items of the same name are renamed when planned.
+    if names.iter().collect::<PlHashSet<_>>().len() != names.len() {
+        return None;
+    }
+    Some(names)
+}
+
+/// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.
+pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+            SQLExpr::Identifier(ident) => Some(ident),
+            SQLExpr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A name that ORDER BY, GROUP BY, HAVING or DISTINCT ON read: an unqualified name, or the
+/// first part of a qualified name, which may be a SELECT item of struct type.
+pub(crate) struct ClauseName {
+    pub(crate) name: PlSmallStr,
+    pub(crate) qualified: bool,
+}
+
+/// The names that `order_by`, and GROUP BY, HAVING and DISTINCT ON of `selects`, read.
+pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<ClauseName> {
+    let mut exprs: Vec<&SQLExpr> = Vec::new();
+    if let Some(OrderBy {
+        kind: OrderByKind::Expressions(order_exprs),
+        ..
+    }) = order_by
+    {
+        exprs.extend(order_exprs.iter().map(|e| &e.expr));
+    }
+    for select in selects {
+        if let GroupByExpr::Expressions(keys, _) = &select.group_by {
+            exprs.extend(keys);
+        }
+        exprs.extend(&select.having);
+        if let Some(Distinct::On(on)) = &select.distinct {
+            exprs.extend(on);
+        }
+    }
+    let mut names = Vec::new();
+    for expr in exprs {
+        let _ = dyn_visit::visit_expressions(expr, |e| {
+            let (ident, qualified) = match e {
+                SQLExpr::Identifier(ident) => (ident, false),
+                SQLExpr::CompoundIdentifier(parts) => (&parts[0], true),
+                _ => return ControlFlow::<()>::Continue(()),
+            };
+            names.push(ClauseName {
+                name: ident.value.as_str().into(),
+                qualified,
+            });
+            ControlFlow::Continue(())
         });
-        // A column that joined relations both have is named `name:relation` after the join,
-        // the relation depending on the join order.
-        struct_columns.as_ref().is_none_or(|columns| {
-            columns.contains(name)
-                || self.names.iter().any(|relation| {
-                    name.strip_suffix(relation.key().as_str())
-                        .and_then(|name| name.strip_suffix(':'))
-                        .is_some_and(|name| columns.contains(name))
-                })
-        })
+    }
+    names
+}
+
+/// The names of the columns of `factor`, planned on its own, or named by its SELECT items
+/// if it is a derived table that can't be.
+fn factor_column_names(ctx: &SQLContext, factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
+    let mut isolated = ctx.isolated();
+    match isolated.get_table(factor) {
+        Ok((_, mut frame)) => Some(
+            isolated
+                .get_frame_schema(&mut frame)
+                .ok()?
+                .iter_names()
+                .cloned()
+                .collect(),
+        ),
+        Err(_) => derived_column_names(ctx, factor),
     }
 }
 
@@ -3735,8 +4025,18 @@ impl<'a> NestedScopes<'a> {
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
         self.scopes.iter_mut().rev().all(|scope| {
             match_qualifier(parts, scope.names.iter()).is_none()
-                && !scope.may_have_column(self.ctx, &parts[0].value)
+                && !scope.aliases.contains(parts[0].value.as_str())
+                && !scope.may_have_struct_column(self.ctx, &parts[0].value)
         })
+    }
+
+    /// Whether the unqualified name `name` reads nothing of the nested queries: no column of
+    /// their relations, nor one of their SELECT items.
+    pub(crate) fn is_outside_name(&mut self, name: &str) -> bool {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .all(|scope| !scope.may_have_name(self.ctx, name))
     }
 }
 
@@ -4012,6 +4312,11 @@ impl CorrelatedLowering<'_> {
                 lhs,
                 subquery,
             )?,
+        };
+        // A derived table of the subquery may read the outer row, as a LATERAL join does.
+        let lowered = match (lowered, &kind) {
+            (None, SubqueryKind::Scalar) => self.ctx.scalar_lateral_join(&self.lf, subquery),
+            (lowered, _) => lowered,
         };
         let Some((new_lf, name)) = lowered else {
             return Ok(None);
