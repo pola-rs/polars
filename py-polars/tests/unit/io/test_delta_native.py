@@ -820,7 +820,7 @@ def test_sub_microsecond_timestamp_partition_left_to_deltalake(
     raw: str,
     rounded: datetime,
 ) -> None:
-    # Kernel floors a partition value's nanoseconds, deltalake truncates them toward zero
+    # Kernel floors a partition value's nanoseconds, deltalake truncates toward zero
     # (they differ before 1970): the native route leaves such a table to deltalake, so
     # the default route returns main's rows.
     table = tmp_path / "t"
