@@ -36,6 +36,7 @@ pub struct Table {
 
 impl Table {
     /// Kernel's snapshot at `version` (the latest if `None`). No file replay.
+    #[cfg(test)]
     pub fn open(
         host: Host,
         table_uri: &str,
