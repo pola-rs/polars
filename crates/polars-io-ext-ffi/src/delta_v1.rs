@@ -17,9 +17,11 @@
 //! one (no log read for the snapshot), and the returned handle is another reference to it, to
 //! release as well. A request that gives both a handle and a version must name the handle's
 //! version (else `INVALID_ARGUMENT`); with a handle, the output is at the handle's version.
-//! Handles are `Send + Sync` and may be used by concurrent calls. Threading: the plugin may
-//! release the last reference from any thread, which can block briefly (it joins its engine's
-//! executor); the host must not release one from inside an async runtime.
+//! Handles are `Send + Sync` and may be used by concurrent calls. Threading: a release drops the
+//! plugin's reference, on the calling thread, and does not block: the plugin's engines share one
+//! background executor of the process, which no release joins. Whoever drops the last reference
+//! also drops the snapshot, its engine and its storage objects (`Host::storage_release`), so the
+//! host may release from any thread, an async runtime's included.
 //! A handle keeps the host's storage objects alive: [`Host::get_storage`]'s object and the
 //! storage functions of [`Host`] (`storage_*`) stay valid for as long as any handle does;
 //! [`Host::ctx`] and [`Host::log`] are valid only for their own call.
@@ -35,15 +37,18 @@
 //! array, and an error by a non-zero return with the message from `get_last_error`.
 //!
 //! `files` columns:
-//! * `path: utf8view`: absolute URL, in the exact form to give to a Parquet scan.
+//! * `path: utf8view`: absolute path, in the exact form to give to a Parquet scan: a URL for a
+//!   cloud table (`s3://...`), a plain filesystem path for a local one (not a `file://` URL).
 //! * `size: i64`: bytes. `num_records: i64`: nullable, from the add action's statistics.
 //! * `partition: struct{<partition column>: <value>}`: typed partition values; null if the
 //!   file has no value. Absent if the table has no partition columns.
 //! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: i64}`: per-file
 //!   statistics of the [`Request::stats_columns`] that have statistics, null if unknown. Absent
 //!   if no statistics columns were requested.
-//! * `selection_vector: large_list<bool>`: null if the file has no deletion vector, else a keep
-//!   mask over the file's physical rows (`true` keeps the row), eagerly decoded.
+//! * `selection_vector: large_list<bool>`: present only if the table has the `deletionVectors`
+//!   reader feature (`header.reader_features`), else the column is omitted. Null if the file has
+//!   no deletion vector, else a keep mask over the file's physical rows (`true` keeps the row),
+//!   eagerly decoded.
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
