@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -574,3 +576,63 @@ def test_streaming_literal_repeat_lowers_to_repeat_node() -> None:
     plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
     assert '[label="repeat"' in plan
     assert_frame_equal(q.collect(), pl.select(pl.repeat(1, 10, eager=True)))
+
+
+@pytest.mark.slow
+def test_streaming_collect_in_map_batches_threads_31405() -> None:
+    script = """
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+a_between = threading.Event()
+b_entered = threading.Event()
+results = []
+
+
+def nested(df):
+    results.append(df.lazy().filter(pl.col("v") < 0).collect(engine="streaming"))
+
+
+def udf_a(df):
+    nested(df)
+    a_between.set()
+    b_entered.wait()
+    nested(df)
+    return df
+
+
+def udf_b(df):
+    b_entered.set()
+    nested(df)
+    return df
+
+
+def run(udf):
+    return (
+        pl.LazyFrame({"v": [1.0]})
+        .map_batches(udf, streamable=True)
+        .collect(engine="streaming")
+    )
+
+
+with ThreadPoolExecutor(2) as pool:
+    fut_a = pool.submit(run, udf_a)
+    if not a_between.wait(timeout=10):
+        fut_a.result(timeout=0)
+    fut_b = pool.submit(run, udf_b)
+    for fut in (fut_a, fut_b):
+        assert_frame_equal(fut.result(), pl.DataFrame({"v": [1.0]}))
+assert len(results) == 3
+for r in results:
+    assert_frame_equal(r, pl.DataFrame(schema={"v": pl.Float64}))
+print("OK", end="")
+"""
+    out = subprocess.check_output(
+        [sys.executable, "-c", script],
+        env={**os.environ, "POLARS_MAX_THREADS": "1"},
+        timeout=30,
+    )
+    assert out == b"OK"
