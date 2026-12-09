@@ -29,12 +29,11 @@ use crate::prelude::{JoinType, MaintainOrderJoin};
 ///
 /// # Invariant
 ///
-/// A fact about the row order (`IRSorted::list`) is only recorded where the order of the rows is
-/// preserved: the order pass (`simplify_ordering`) runs first and clears the `maintain_order` flag
-/// of every node whose output order is not observed, and the arms below drop their facts when the
-/// flag is cleared. The exceptions are the facts that don't depend on the row order:
-/// `IRSorted::constants` and the exact-set `IRSorted::parted_sets` of a group_by or distinct
-/// output, which stay true under any permutation of the rows.
+/// A fact about the row order (`IRSorted::list`) is only recorded where the current plan
+/// preserves that order. The early `CollapseSort` rule resolves facts before `simplify_ordering`.
+/// When enabled, `simplify_ordering` clears `maintain_order` where the output order is unobserved,
+/// and subsequent resolutions respect those flags. `IRSorted::constants` and the exact-set
+/// `IRSorted::parted_sets` of a group_by or distinct output stay true under any row permutation.
 #[derive(Debug)]
 pub struct IRPlanSorted(PlIndexMap<Node, IRSorted>);
 
@@ -197,14 +196,6 @@ impl OrderKind {
     pub fn is_sorted(self) -> bool {
         !matches!(self, Self::Grouped)
     }
-
-    pub fn reverse(self) -> Self {
-        match self {
-            Self::Asc => Self::Desc,
-            Self::Desc => Self::Asc,
-            v => v,
-        }
-    }
 }
 
 impl From<OrderKind> for IsSorted {
@@ -262,14 +253,6 @@ impl ColOrder {
             descending: self.kind.descending(),
             nulls_last: self.nulls_last,
         })
-    }
-
-    fn reverse(&self) -> Self {
-        Self::new(
-            self.column.clone(),
-            self.kind.reverse(),
-            self.nulls_last.map(|x| !x),
-        )
     }
 }
 
@@ -711,44 +694,40 @@ fn is_sorted_rec(
             let input_sorted = rec!(input);
             let input_schema = ir_arena.get(input).schema(ir_arena);
 
-            // A column passed through under any name keeps its facts under that name. When a
-            // column is passed through more than once, prefer the copy keeping its name.
-            let mut passed: Vec<(&PlSmallStr, &PlSmallStr)> = Vec::new();
-            for e in expr.iter() {
-                let Some(column) = into_column(e.node(), expr_arena) else {
-                    continue;
-                };
-                match passed.iter_mut().find(|(c, _)| *c == column) {
-                    Some(entry) => {
-                        if column == e.output_name() {
-                            entry.1 = e.output_name();
-                        }
-                    },
-                    None => passed.push((column, e.output_name())),
-                }
-            }
-            let rename = |c: &PlSmallStr| {
-                passed
-                    .iter()
-                    .find(|(i, _)| *i == c)
-                    .map(|(_, o)| (*o).clone())
-            };
             let kept = input_sorted
                 .as_ref()
-                .map(|s| IRSorted {
-                    list: s
-                        .list
-                        .iter()
-                        .map_while(|k| {
-                            Some(ColOrder::new(rename(&k.column)?, k.kind, k.nulls_last))
-                        })
-                        .collect(),
-                    parted_sets: s
-                        .parted_sets
-                        .iter()
-                        .filter_map(|set| set.iter().map(&rename).collect::<Option<Arc<[_]>>>())
-                        .collect(),
-                    constants: s.constants.iter().filter_map(rename).collect(),
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    // A column passed through under any name keeps its facts under that name.
+                    // When it is passed through more than once, prefer the copy keeping its name.
+                    let mut passed = PlIndexMap::with_capacity(expr.len());
+                    for e in expr.iter() {
+                        let Some(column) = into_column(e.node(), expr_arena) else {
+                            continue;
+                        };
+                        let output = e.output_name();
+                        if column == output {
+                            passed.insert(column, output);
+                        } else {
+                            passed.entry(column).or_insert(output);
+                        }
+                    }
+                    let rename = |c: &PlSmallStr| passed.get(c).map(|&o| o.clone());
+                    IRSorted {
+                        list: s
+                            .list
+                            .iter()
+                            .map_while(|k| {
+                                Some(ColOrder::new(rename(&k.column)?, k.kind, k.nulls_last))
+                            })
+                            .collect(),
+                        parted_sets: s
+                            .parted_sets
+                            .iter()
+                            .filter_map(|set| set.iter().map(&rename).collect::<Option<Arc<[_]>>>())
+                            .collect(),
+                        constants: s.constants.iter().filter_map(rename).collect(),
+                    }
                 })
                 .unwrap_or_default();
             let new_constants = expr_constants(expr, expr_arena, input_sorted.as_ref());
@@ -980,8 +959,19 @@ fn is_sorted_rec(
                 return None;
             }
             let idxs_sorted = &idxs_sorted.list[0];
-            // Grouped indices don't make a monotone gather.
-            if !idxs_sorted.kind.is_sorted() {
+            // Descending indices reverse the payload, but their nulls still insert nulls
+            // in the original position. Only ascending indices can preserve the order.
+            if idxs_sorted.kind != OrderKind::Asc {
+                return None;
+            }
+            // Negative indices count from the end, so signed indices need not be monotone
+            // positions even when sorted.
+            let idx_unsigned = ir_arena
+                .get(idxs)
+                .schema(ir_arena)
+                .get(idxs_sorted.column.as_str())
+                .is_some_and(|dtype| dtype.is_unsigned_integer());
+            if !idx_unsigned {
                 return None;
             }
 
@@ -997,32 +987,11 @@ fn is_sorted_rec(
 
             // Furthermore, if out-of-bounds can create nulls those must match the null location,
             // that is, the larger indices must be on the side where the nulls are.
-            if null_on_oob {
-                if idxs_sorted.nulls_last.is_none()
-                    || idxs_sorted.nulls_last != idxs_sorted.kind.descending().map(|b| !b)
-                {
-                    return None;
-                }
+            if null_on_oob && idxs_sorted.nulls_last != Some(true) {
+                return None;
             }
 
-            let out_sorted = input_sorted
-                .list
-                .iter()
-                .map(|s| match idxs_sorted.kind {
-                    OrderKind::Asc => s.clone(),
-                    OrderKind::Desc => s.reverse(),
-                    OrderKind::SortedUnknown | OrderKind::Grouped => ColOrder::new(
-                        s.column.clone(),
-                        if s.kind.is_sorted() {
-                            OrderKind::SortedUnknown
-                        } else {
-                            OrderKind::Grouped
-                        },
-                        None,
-                    ),
-                })
-                .collect_vec();
-            Some(IRSorted::from_list(out_sorted))
+            Some(IRSorted::from_list(input_sorted.list))
         },
         IR::MapFunction { input, function } => match function {
             FunctionIR::Hint(hint) => match hint {

@@ -60,6 +60,29 @@ def test_streaming_unique() -> None:
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 
 
+def test_streaming_unique_after_gather_with_signed_indices() -> None:
+    payload = pl.LazyFrame({"a": [0, 1], "b": [0, 1]}).sort("a", "b")
+    indices = pl.LazyFrame({"i": [-1, 0, 1]}, schema={"i": pl.Int64}).sort("i")
+    q = payload.gather(indices).unique(["b", "a"], keep="first", maintain_order=True)
+
+    assert_frame_equal(
+        q.collect(engine="streaming"), pl.DataFrame({"a": [1, 0], "b": [1, 0]})
+    )
+
+
+def test_streaming_unique_after_gather_with_descending_indices_and_nulls() -> None:
+    payload = pl.LazyFrame({"a": [None, 1], "b": [None, 1]}).sort("a", "b")
+    indices = pl.LazyFrame({"i": [None, 1, 0]}, schema={"i": pl.UInt32}).sort(
+        "i", descending=True
+    )
+    q = payload.gather(indices).unique(["b", "a"], keep="first", maintain_order=True)
+
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        pl.DataFrame({"a": [None, 1], "b": [None, 1]}),
+    )
+
+
 def test_streaming_unique_list_of_struct_with_decimal_26505() -> None:
     df = pl.DataFrame(
         {"a": [[{"f0": None, "f1": b"x"}]]},
