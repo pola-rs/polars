@@ -3260,6 +3260,17 @@ def test_read_csv_use_pyarrow_int_columns_27389(tmp_path: Path) -> None:
         expected,
     )
 
+    expected = pl.DataFrame(
+        {"idx": [0, 1], "a": [1, 2], "b": [2, 3]},
+        schema_overrides={"idx": pl.get_index_type()},
+    )
+    assert_frame_equal(
+        pl.read_csv(
+            path, new_columns=["a", "b"], row_index_name="idx", use_pyarrow=True
+        ),
+        expected,
+    )
+
 
 def test_read_csv_use_pyarrow_newlines_in_values_29717() -> None:
     value = "x" * 600 + "\n" + "y" * 600
