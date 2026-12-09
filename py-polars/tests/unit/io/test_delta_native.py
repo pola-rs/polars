@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1009,3 +1011,28 @@ def test_unparsable_date_partition_left_to_deltalake(
         scan(None)
     with pytest.raises(NotImplementedError, match="left to deltalake"):
         scan("native")
+
+
+@NATIVE_LOCAL
+@pytest.mark.skipif(not HAS_PLUGIN, reason="needs the plugin")
+def test_local_planning_with_a_small_blocking_pool(table: Path) -> None:
+    # The plan call of a query that itself runs on the bounded blocking pool must not
+    # wait for a local read queued to that pool.
+    code = (
+        "import asyncio, sys, polars as pl\n"
+        "async def main():\n"
+        "    return await pl.scan_delta(sys.argv[1]).collect_async()\n"
+        "frame = asyncio.run(main())\n"
+        "assert frame.shape == (4, 1), frame.shape\n"
+    )
+    env = {**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "2"}
+    env.pop("POLARS_DELTA_PLANNER", None)
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(table)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
