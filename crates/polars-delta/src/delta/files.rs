@@ -15,7 +15,7 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::ColumnName;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
-use delta_kernel::schema::DataType as KernelType;
+use delta_kernel::schema::{DataType as KernelType, PrimitiveType};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
 use crate::delta::error::from_kernel;
@@ -69,6 +69,17 @@ fn rename(array: &ArrayRef, target: &DataType) -> PluginResult<ArrayRef> {
     ))
 }
 
+/// Whether a timestamp partition value has a nonzero digit past the microsecond. Kernel floors
+/// such a value to microseconds, deltalake's route rounds it to the nearest one; the native
+/// route leaves the table to deltalake rather than read a different value.
+fn has_sub_microsecond_digits(raw: &str) -> bool {
+    let Some((_, fraction)) = raw.split_once('.') else {
+        return false;
+    };
+    let digits = fraction.bytes().take_while(u8::is_ascii_digit);
+    digits.skip(6).any(|d| d != b'0')
+}
+
 /// An empty partition value is null (Delta's protocol; deltalake's route reads it so). Kernel's
 /// scan keeps an empty value for String and Binary columns, and nulls it for every other type.
 fn null_empty(array: &ArrayRef) -> ArrayRef {
@@ -116,6 +127,16 @@ impl Table {
             .table_configuration()
             .logical_partition_columns()
             .to_vec();
+        let timestamp_columns: Vec<_> = (partition_columns.iter())
+            .filter(|c| {
+                matches!(
+                    kernel_schema.field(c).map(|f| f.data_type()),
+                    Some(KernelType::Primitive(
+                        PrimitiveType::Timestamp | PrimitiveType::TimestampNtz
+                    ))
+                )
+            })
+            .collect();
         let stats_columns: Vec<_> = (stats_columns.iter().enumerate())
             .filter(|(i, c)| {
                 !partition_columns.contains(c)
@@ -241,6 +262,19 @@ impl Table {
                 ));
             }
 
+            for f in &rows {
+                let sub_microsecond = (timestamp_columns.iter())
+                    .filter_map(|c| f.partition_values.get(*c))
+                    .any(|v| has_sub_microsecond_digits(v));
+                if sub_microsecond {
+                    return Err(FfiError::new(
+                        FfiErrorKind::INVALID_OPERATION,
+                        "delta: a timestamp partition value has sub-microsecond digits; \
+                         left to deltalake"
+                            .to_string(),
+                    ));
+                }
+            }
             let mut paths = Vec::with_capacity(rows.len());
             for f in &rows {
                 let path = file_uri(&table_root, &f.path, local_percent)?;
@@ -906,5 +940,62 @@ mod tests {
         // Without a `%` in any path the table is read.
         let table = Table::open(host.host(), &fixture("spark-delta-table"), None, &[]).unwrap();
         assert!(table.files(&[], &|_| {}).is_ok());
+    }
+
+    fn timestamp_table(column_type: &str, value: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        let schema = format!(
+            r#"{{"type":"struct","fields":[{{"name":"x","type":"long","nullable":true,"metadata":{{}}}},{{"name":"p","type":"{column_type}","nullable":true,"metadata":{{}}}}]}}"#
+        );
+        let actions = [
+            r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["timestampNtz"],"writerFeatures":["timestampNtz"]}}"#.to_string(),
+            format!(
+                r#"{{"metaData":{{"id":"t","format":{{"provider":"parquet","options":{{}}}},"schemaString":{},"partitionColumns":["p"],"configuration":{{}},"createdTime":0}}}}"#,
+                format!("{schema:?}")
+            ),
+            format!(
+                r#"{{"add":{{"path":"a.parquet","partitionValues":{{"p":"{value}"}},"size":1,"modificationTime":0,"dataChange":true,"stats":"{{\"numRecords\":1}}"}}}}"#
+            ),
+        ];
+        let text: String = actions.iter().map(|a| format!("{a}\n")).collect();
+        std::fs::write(log.join("00000000000000000000.json"), text).unwrap();
+        let uri = url::Url::from_directory_path(dir.path().canonicalize().unwrap()).unwrap();
+        (dir, uri.into())
+    }
+
+    #[test]
+    fn sub_microsecond_timestamp_partition_values_are_left_to_deltalake() {
+        let host = TestHost::new();
+        let read = |ty: &str, value: &str| {
+            let (_dir, uri) = timestamp_table(ty, value);
+            let table = Table::open(host.host(), &uri, None, &[]).unwrap();
+            table.files_in(&[], &|_| {}, true).map(|f| f.batches.len())
+        };
+        for ty in ["timestamp", "timestamp_ntz"] {
+            for refused in [
+                "1969-12-31 23:59:59.123456789",
+                "2024-01-01 00:00:00.123456001",
+                "2024-01-01 00:00:00.0000001",
+            ] {
+                let err = read(ty, refused).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    FfiErrorKind::INVALID_OPERATION,
+                    "{ty} {refused}"
+                );
+            }
+            for accepted in [
+                "1969-12-31 23:59:59.123456000",
+                "2024-01-01 00:00:00.123456",
+                "2024-01-01 00:00:00",
+            ] {
+                assert_eq!(read(ty, accepted).unwrap(), 1, "{ty} {accepted}");
+            }
+        }
+        // The ISO form Kernel also reads for `timestamp`.
+        assert!(read("timestamp", "2024-01-01T00:00:00.1234567Z").is_err());
+        assert_eq!(read("timestamp", "2024-01-01T00:00:00.123456Z").unwrap(), 1);
     }
 }
