@@ -156,12 +156,14 @@ def _struct_by_name(s: Series, dtype: DataType) -> Series:
         return s.cast(dtype)
     if s.dtype == dtype:
         return s
-    have = {f.name for f in s.dtype.fields}
+    # Field names are data: look them up by exact name, never through `pl.col` or
+    # `struct.field`, which read `*` as a wildcard and `^...$` as a regex.
+    have = s.struct.unnest().to_dict(as_series=True)
     fields = [
         (
-            _struct_by_name(s.struct.field(f.name), f.dtype)
+            _struct_by_name(have[f.name], f.dtype)
             if f.name in have and isinstance(f.dtype, pl.Struct)
-            else s.struct.field(f.name).cast(f.dtype)
+            else have[f.name].cast(f.dtype)
             if f.name in have
             else pl.Series(f.name, [None] * len(s), dtype=f.dtype)
         )
@@ -169,9 +171,9 @@ def _struct_by_name(s: Series, dtype: DataType) -> Series:
     ]
     out = pl.DataFrame(fields).to_struct(s.name)
     # A null struct stays null.
-    return out.to_frame().select(
-        pl.when(s.is_not_null()).then(pl.col(s.name)).otherwise(None)
-    )[s.name]
+    return pl.select(
+        pl.when(s.is_not_null()).then(out).otherwise(None).alias(s.name)
+    ).to_series()
 
 
 def _extract_table_statistics_from_delta_add_actions(
