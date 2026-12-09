@@ -2058,7 +2058,8 @@ def test_scan_delta_native_aggregates_do_not_load_statistics(
     # turns them into scan statistics when a filter or a statistics request asks.
     import polars.io.delta._dataset as dataset
 
-    plmonkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    # Strict native: a fallback to deltalake would raise instead of passing quietly.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
     pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
     pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
     calls: list[list[str]] = []
