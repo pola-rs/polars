@@ -11,7 +11,9 @@ use std::collections::HashMap;
 
 use polars::prelude::{DataFrame, Schema};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
-use polars_io_ext_ffi::delta_v1::{self, DvDescriptor, OutputHeader, Request, SnapshotHandle};
+use polars_io_ext_ffi::delta_v1::{
+    self, DvDescriptor, MAX_DV_MASK_ROWS, OutputHeader, Request, SnapshotHandle,
+};
 use polars_io_ext_ffi::registry;
 use pyo3::exceptions::{PyImportError, PyNotImplementedError};
 use pyo3::prelude::*;
@@ -163,13 +165,21 @@ fn descriptors_of(df: &DataFrame) -> PolarsResultT<Vec<DvDescriptor>> {
         || polars_error::polars_err!(ComputeError: "{PLUGIN_NAME}: a null deletion vector field");
     (0..df.height())
         .map(|i| {
+            // The plugin refuses these too; a bad count never gets as far as an allocation.
+            let num_records = rows.get(i).ok_or_else(missing)?;
+            if !(0..=MAX_DV_MASK_ROWS).contains(&num_records) {
+                return Err(polars_error::polars_err!(
+                    ComputeError: "{PLUGIN_NAME}: numRecords {num_records} of a file with a \
+                    deletion vector is outside 0..={MAX_DV_MASK_ROWS}"
+                ));
+            }
             Ok(DvDescriptor {
                 storage_type: kinds.get(i).ok_or_else(missing)?.to_string(),
                 path_or_inline_dv: paths.get(i).ok_or_else(missing)?.to_string(),
                 offset: offsets.get(i),
                 size_in_bytes: sizes.get(i).ok_or_else(missing)?,
                 cardinality: cardinalities.get(i).ok_or_else(missing)?,
-                num_records: rows.get(i).ok_or_else(missing)?,
+                num_records,
             })
         })
         .collect()
@@ -184,7 +194,8 @@ pub fn _delta_plugin_dv_masks<'py>(
     snapshot: PyRef<'py, PyDeltaSnapshot>,
     descriptors: PyDataFrame,
 ) -> PyResult<PyDataFrame> {
-    let plugin = plugin()?;
+    // The snapshot's own plugin: the handle belongs to it.
+    let plugin = snapshot.plugin;
     let handle = snapshot.handle;
     let io_error_kinds = snapshot.io_error_kinds.clone();
     // The caller's reference keeps the snapshot alive during the call.
