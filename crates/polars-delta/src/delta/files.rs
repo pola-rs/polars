@@ -18,6 +18,7 @@ use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
 use delta_kernel::schema::{DataType as KernelType, PrimitiveType};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
+use polars_io_ext_ffi::delta_v1::MAX_DV_MASK_ROWS;
 
 use crate::delta::error::from_kernel;
 use crate::delta::host::PluginResult;
@@ -522,11 +523,25 @@ fn deletion_vectors(
             continue;
         };
         check_descriptor(kind, path, table_root)?;
-        if counts[i].is_none() {
-            return Err(FfiError::new(
-                FfiErrorKind::INVALID_OPERATION,
-                "delta: missing numRecords for a file with a deletion vector".to_string(),
-            ));
+        // The mask is as long as the file's row count: it must be known and plausible (a
+        // hostile count would be an allocation; the other route then decides).
+        match counts[i] {
+            None => {
+                return Err(FfiError::new(
+                    FfiErrorKind::INVALID_OPERATION,
+                    "delta: missing numRecords for a file with a deletion vector".to_string(),
+                ));
+            },
+            Some(n) if !(0..=MAX_DV_MASK_ROWS).contains(&n) => {
+                return Err(FfiError::new(
+                    FfiErrorKind::INVALID_OPERATION,
+                    format!(
+                        "delta: numRecords {n} of a file with a deletion vector is outside \
+                         0..={MAX_DV_MASK_ROWS}"
+                    ),
+                ));
+            },
+            Some(_) => {},
         }
     }
     let nulls = NullBuffer::from(
@@ -639,7 +654,7 @@ mod tests {
         StringArray,
     };
     use delta_kernel::arrow::compute::concat_batches;
-    use polars_io_ext_ffi::delta_v1::DvDescriptor;
+    use polars_io_ext_ffi::delta_v1::{self, DvDescriptor};
 
     use super::*;
     use crate::delta::snapshot::tests::fixture;
@@ -945,6 +960,168 @@ mod tests {
         assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
         // No descriptors, no masks.
         assert_eq!(table.dv_masks(&[], &|_| {}).unwrap().num_rows(), 0);
+    }
+
+    /// A copy of the `deletion-vector` fixture whose version 1 log is `edit` of the original.
+    fn dv_table_with(edit: impl Fn(&str) -> String) -> (tempfile::TempDir, String) {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/deletion-vector");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(root.join("_delta_log")).unwrap();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), root.join(e.file_name())).unwrap();
+            }
+        }
+        for e in std::fs::read_dir(src.join("_delta_log")).unwrap().flatten() {
+            let log = std::fs::read_to_string(e.path()).unwrap();
+            let new = if e.file_name().to_string_lossy().ends_with("1.json") {
+                edit(&log)
+            } else {
+                log
+            };
+            std::fs::write(root.join("_delta_log").join(e.file_name()), new).unwrap();
+        }
+        let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
+        (dir, uri.to_string())
+    }
+
+    /// An inline deletion vector (`i`) deleting `row`, in the log's base85 (Z85).
+    fn inline_dv(row: u64) -> String {
+        let (high, low) = ((row >> 32) as u32, row as u32);
+        let mut b = 1681511377u32.to_le_bytes().to_vec(); // the portable magic
+        b.extend(1u64.to_le_bytes()); // one bucket in the treemap
+        b.extend(high.to_le_bytes());
+        b.extend(12346u32.to_le_bytes()); // roaring cookie, no run containers
+        b.extend(1u32.to_le_bytes());
+        b.extend(((low >> 16) as u16).to_le_bytes()); // container key
+        b.extend(0u16.to_le_bytes()); // cardinality - 1
+        b.extend(16u32.to_le_bytes()); // the container's offset
+        b.extend((low as u16).to_le_bytes());
+        b.extend([0, 0]); // to a multiple of 4
+        assert_eq!(b.len(), 36);
+        let alphabet: Vec<char> =
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#"
+                .chars()
+                .collect();
+        b.chunks(4)
+            .flat_map(|c| {
+                let mut v = u32::from_be_bytes(c.try_into().unwrap());
+                let mut out = ['0'; 5];
+                for o in out.iter_mut().rev() {
+                    *o = alphabet[(v % 85) as usize];
+                    v /= 85;
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// The `deletion-vector` fixture with an inline vector deleting `row` of its 6 rows (the
+    /// log's `numRecords` replaced by `num_records` if given), and the table over it.
+    fn inline_dv_table(
+        row: u64,
+        num_records: Option<&str>,
+    ) -> (tempfile::TempDir, Table, PluginResult<RecordBatch>) {
+        let dv = inline_dv(row);
+        let (dir, uri) = dv_table_with(|log| {
+            let log = log.replace(
+                r#""storageType": "u", "pathOrInlineDv": "NB9%!*R(^lZqAtR/0{C?", "offset": 1, "sizeInBytes": 36, "cardinality": 2"#,
+                &format!(
+                    r#""storageType": "i", "pathOrInlineDv": "{dv}", "sizeInBytes": 36, "cardinality": 1"#
+                ),
+            );
+            match num_records {
+                Some(n) => log.replace(r#"\"numRecords\": 6"#, &format!(r#"\"numRecords\": {n}"#)),
+                None => log,
+            }
+        });
+        let host = TestHost::new();
+        let table = Table::open(host.host(), &uri, None, &[]).unwrap();
+        let files = table
+            .files_in(&|_| {}, true)
+            .map(|f| concat_batches(&f.schema, &f.batches).unwrap());
+        (dir, table, files)
+    }
+
+    #[test]
+    fn inline_deletion_vectors_are_decoded_by_the_plugin() {
+        let (_dir, table, files) = inline_dv_table(3, None);
+        assert_eq!(
+            masks_of(&table, &files.unwrap()),
+            [Some(vec![true, true, true, false, true, true])]
+        );
+    }
+
+    #[test]
+    fn a_deleted_row_past_num_records_is_an_error_not_an_allocation() {
+        // Kernel's own helper would allocate a mask up to the largest deleted row: 2^40 here.
+        for row in [1u64 << 40, 6] {
+            let (_dir, table, files) = inline_dv_table(row, None);
+            let given = [descriptors(&files.unwrap())[0].clone().unwrap()];
+            let err = table.dv_masks(&given, &|_| {}).err().unwrap();
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT, "{row}");
+            assert!(
+                err.message().contains(&format!("row {row}")),
+                "{}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn an_implausible_or_missing_num_records_leaves_the_table_to_the_other_route() {
+        // The count is not read as a mask length: the table is not read natively.
+        for n in ["1099511627776", "1073741825", "-1"] {
+            let (_dir, _table, files) = inline_dv_table(3, Some(n));
+            let err = files.err().unwrap();
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION, "{n}");
+            assert!(err.message().contains("numRecords"), "{}", err.message());
+        }
+        let (_dir, uri) = dv_table_with(|log| log.replace(r#"\"numRecords\": 6, "#, ""));
+        let host = TestHost::new();
+        let table = Table::open(host.host(), &uri, None, &[]).unwrap();
+        let err = table.files_in(&|_| {}, true).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        assert!(
+            err.message().contains("missing numRecords"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn a_mask_length_past_the_cap_is_refused_before_any_allocation() {
+        let (table, b) = table_and_files("deletion-vector");
+        let good = descriptors(&b)[0].clone().unwrap();
+        for n in [delta_v1::MAX_DV_MASK_ROWS + 1, 1 << 40, i64::MAX] {
+            let bad = DvDescriptor {
+                num_records: n,
+                ..good.clone()
+            };
+            let err = table.dv_masks(&[bad], &|_| {}).err().unwrap();
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_mask_allocation_fails_gracefully() {
+        use crate::delta::dv::keep_mask;
+        let err = keep_mask(usize::MAX, std::iter::empty()).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(
+            err.message().contains("cannot allocate"),
+            "{}",
+            err.message()
+        );
+        // Bits are cleared at their rows, and only below the length.
+        let mask = keep_mask(10, [0, 9].into_iter()).unwrap();
+        assert_eq!(
+            mask.iter().flatten().collect::<Vec<_>>(),
+            [false, true, true, true, true, true, true, true, true, false]
+        );
+        assert!(keep_mask(10, [10].into_iter()).is_err());
     }
 
     #[test]

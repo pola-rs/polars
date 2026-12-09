@@ -194,7 +194,7 @@ impl TestHost {
     }
 
     /// The host as the plugin sees it; valid while `self` lives.
-    pub fn host(&self) -> Host {
+    pub fn host(&self) -> Host<'_> {
         unsafe { Host::from_raw(&self.vtable).unwrap() }
     }
 

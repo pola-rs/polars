@@ -95,7 +95,7 @@ unsafe extern "C" fn dv_masks_v1(
     .into()
 }
 
-fn plan(host: Host, request: &Request) -> PluginResult<Output> {
+fn plan(host: Host<'_>, request: &Request) -> PluginResult<Output> {
     let log = |msg: String| {
         if request.verbose {
             host.log(&msg)
