@@ -15,7 +15,9 @@ pub struct Host {
 impl Host {
     /// # Safety
     /// `vtable` must be the pointer passed to the current `plan` call, and the returned `Host`
-    /// (and every [`Storage`] obtained from it) must not be used after that call returns.
+    /// must not be used after that call returns. A [`Storage`] obtained from it may be: it
+    /// keeps a copy of the storage callbacks (`storage_*`), which stay valid as long as the
+    /// snapshot handle holding the storage is alive; `ctx` and `log` are not kept.
     pub unsafe fn from_raw(vtable: *const delta_v1::Host) -> PluginResult<Self> {
         if vtable.is_null() {
             return Err(FfiError::new(

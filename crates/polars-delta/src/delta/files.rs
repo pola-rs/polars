@@ -106,12 +106,44 @@ fn null_empty(array: &ArrayRef) -> ArrayRef {
     array.clone()
 }
 
-/// The `partition` struct column from Kernel's `partitionValues_parsed`.
-fn partition_values(parsed: &ArrayRef, target: &DataType) -> PluginResult<ArrayRef> {
+/// The `partition` struct column from Kernel's `partitionValues_parsed`. `raw(file, column)` is
+/// the value in the file's partition value map, the protocol's source of truth: Kernel takes a checkpoint's own typed
+/// column as it is, whatever a writer put there, so where the two disagree the table is left to
+/// deltalake's route, which reads the maps.
+fn partition_values(
+    parsed: &ArrayRef,
+    target: &DataType,
+    raw: &dyn Fn(usize, &str) -> Option<String>,
+) -> PluginResult<ArrayRef> {
     let renamed = rename(parsed, target)?;
     let s = (renamed.as_any().downcast_ref::<StructArray>())
         .ok_or_else(|| missing_child("partitionValues_parsed"))?;
     let children: Vec<_> = s.columns().iter().map(null_empty).collect();
+    let disagree = |what: String| {
+        FfiError::new(
+            FfiErrorKind::INVALID_OPERATION,
+            format!("delta: the typed partition values do not match the log's ({what})"),
+        )
+    };
+    if s.null_count() > 0 {
+        return Err(disagree("a file has none".into()));
+    }
+    for (field, child) in s.fields().iter().zip(&children) {
+        let strings = child.as_any().downcast_ref::<StringArray>();
+        for i in 0..s.len() {
+            // An empty value is a null one, as in `null_empty`.
+            let value = raw(i, field.name()).filter(|v| !v.is_empty());
+            let typed = match (&value, child.is_null(i), strings) {
+                (None, true, _) => continue,
+                (Some(v), false, Some(typed)) => typed.value(i) == v,
+                (Some(_), false, None) => continue,
+                _ => false,
+            };
+            if !typed {
+                return Err(disagree(format!("column {:?}, file {i}", field.name())));
+            }
+        }
+    }
     Ok(Arc::new(
         StructArray::try_new(s.fields().clone(), children, s.nulls().cloned())
             .map_err(arrow_err)?,
@@ -339,12 +371,14 @@ impl Table {
                             KernelError::MissingColumn("partitionValues_parsed".into()),
                         )
                     })?;
+                let raw = |i: usize, c: &str| rows[i].partition_values.get(c).cloned();
                 columns.push(partition_values(
                     parsed,
                     schema
                         .field_with_name("partition")
                         .map_err(arrow_err)?
                         .data_type(),
+                    &raw,
                 )?);
             }
             if let Some(types) = &stats_types {
@@ -642,9 +676,7 @@ mod tests {
             .fields()
             .iter()
             .map(|f| f.name().as_str())
-            .collect::<Vec<_>>()
-            .leak()
-            .to_vec()
+            .collect()
     }
 
     #[test]
@@ -924,11 +956,62 @@ mod tests {
     }
 
     #[test]
+    fn typed_partition_values_must_match_the_log() {
+        use delta_kernel::arrow::array::Int64Array;
+        let target = DataType::Struct(
+            vec![
+                Field::new("p", DataType::Int64, true),
+                Field::new("q", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        // The files' maps: `p` always, `q` unless null.
+        let maps = [("1", Some("a")), ("2", None), ("3", Some(""))];
+        let files = |i: usize, c: &str| match c {
+            "p" => Some(maps[i].0.to_string()),
+            _ => maps[i].1.map(String::from),
+        };
+        let typed = |p: Vec<i64>, q: Vec<Option<&str>>, valid: Option<Vec<bool>>| -> ArrayRef {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(p)),
+                Arc::new(StringArray::from(q)),
+            ];
+            let DataType::Struct(fields) = &target else {
+                unreachable!()
+            };
+            let nulls = valid.map(delta_kernel::arrow::buffer::NullBuffer::from);
+            Arc::new(StructArray::new(fields.clone(), columns, nulls))
+        };
+        let good = typed(vec![1, 2, 3], vec![Some("a"), None, Some("")], None);
+        assert!(partition_values(&good, &target, &files).is_ok());
+        // Typed null, the map has a value (a hand-edited checkpoint).
+        let null_child = typed(vec![1, 2, 3], vec![None, None, Some("")], None);
+        // A value the log has no value for.
+        let extra = typed(vec![1, 2, 3], vec![Some("a"), Some("b"), None], None);
+        // A different string.
+        let other = typed(vec![1, 2, 3], vec![Some("x"), None, None], None);
+        // A null struct (a row the writer left out).
+        let null_struct = typed(
+            vec![1, 2, 3],
+            vec![Some("a"), None, Some("")],
+            Some(vec![true, false, true]),
+        );
+        for bad in [null_child, extra, other, null_struct] {
+            let err = partition_values(&bad, &target, &files).unwrap_err();
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        }
+    }
+
+    #[test]
     fn file_uri_forms() {
-        let local = url::Url::parse("file:///t/x/").unwrap();
+        // A local root in the platform's own path form.
+        let dir = tempfile::tempdir().unwrap();
+        let local = url::Url::from_directory_path(dir.path().join("x")).unwrap();
+        let root = local.to_file_path().unwrap().to_string_lossy().into_owned();
+        let root = root.trim_end_matches('/');
         assert_eq!(
             file_uri(&local, "p=a%2520b/f.parquet", true).unwrap(),
-            "/t/x/p=a%20b/f.parquet"
+            format!("{root}/p=a%20b/f.parquet")
         );
         let s3 = url::Url::parse("s3://b/x/").unwrap();
         // Joined as delta-rs does: what the decoded path leaves raw is escaped, `%` is not.
@@ -949,7 +1032,7 @@ mod tests {
         );
         assert_eq!(
             file_uri(&local, "plain.parquet", false).unwrap(),
-            "/t/x/plain.parquet"
+            format!("{root}/plain.parquet")
         );
         // A path object_store would rewrite to another name is left to main's route.
         for bad in [
