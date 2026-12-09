@@ -4,10 +4,12 @@ use std::sync::Arc;
 use polars::prelude::default_values::DefaultFieldValues;
 use polars::prelude::deletion::DeletionFilesList;
 use polars::prelude::{
-    CastColumnsPolicy, CloudScheme, ColumnMapping, ExtraColumnsPolicy, FileIds, HivePartitions,
-    MissingColumnsPolicy, PlSmallStr, Schema, SourceMetadata, TableStatistics, UnifiedScanArgs,
+    CastColumnsPolicy, CloudScheme, ColumnMapping, ExtraColumnsPolicy, FileIds, FileLineage,
+    HivePartitions, MissingColumnsPolicy, PlSmallStr, RowLineage, Schema, SourceMetadata,
+    TableStatistics, UnifiedScanArgs,
 };
 use polars_buffer::Buffer;
+use polars_error::polars_err;
 use polars_io::{HiveOptions, RowIndex};
 use polars_utils::IdxSize;
 use polars_utils::slice_enum::Slice;
@@ -17,6 +19,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 
 use crate::PyDataFrame;
+use crate::error::PyPolarsErr;
 use crate::io::cloud_options::OptPyCloudOptions;
 use crate::prelude::{DataFrame, StatisticsBounds, Wrap};
 
@@ -64,6 +67,14 @@ impl PyScanOptions<'_> {
         cloud_scheme: Option<CloudScheme>,
     ) -> PyResult<UnifiedScanArgs> {
         #[derive(FromPyObject)]
+        #[pyo3(from_item_all)]
+        struct LineageArgs {
+            row_id: Option<Wrap<PlSmallStr>>,
+            last_updated_sequence_number: Option<Wrap<PlSmallStr>>,
+            /// (First row ID, data sequence number) per source.
+            sources: Vec<(Option<i64>, Option<i64>)>,
+        }
+        #[derive(FromPyObject)]
         struct Extract<'a> {
             row_index: Option<(Wrap<PlSmallStr>, IdxSize)>,
             pre_slice: Option<(i64, usize)>,
@@ -73,6 +84,7 @@ impl PyScanOptions<'_> {
             include_file_paths: Option<Wrap<PlSmallStr>>,
             file_row_position: Option<Wrap<PlSmallStr>>,
             file_ids: Option<(Wrap<PlSmallStr>, Vec<u32>)>,
+            row_lineage: Option<LineageArgs>,
             glob: bool,
             expand_paths: bool,
             hidden_file_prefix: Option<Vec<PyBackedStr>>,
@@ -103,6 +115,7 @@ impl PyScanOptions<'_> {
             include_file_paths,
             file_row_position,
             file_ids,
+            row_lineage,
             column_mapping,
             default_values,
             glob,
@@ -126,6 +139,26 @@ impl PyScanOptions<'_> {
 
         let cloud_options =
             storage_options.extract_opt_cloud_options(cloud_scheme, credential_provider)?;
+
+        let row_lineage = row_lineage
+            .map(|lineage| {
+                let row_id = lineage.row_id.map(|x| x.0);
+                let last_updated_sequence_number =
+                    lineage.last_updated_sequence_number.map(|x| x.0);
+                if row_id.is_none() && last_updated_sequence_number.is_none() {
+                    let err = polars_err!(InvalidOperation:
+                        "row lineage requires at least one output column");
+                    return Err(PyErr::from(PyPolarsErr::from(err)));
+                }
+                Ok(RowLineage {
+                    row_id,
+                    last_updated_sequence_number,
+                    sources: (lineage.sources.into_iter())
+                        .map(|(id, seq)| FileLineage::new(id, seq))
+                        .collect(),
+                })
+            })
+            .transpose()?;
 
         let hive_schema = hive_schema.map(|s| Arc::new(s.0));
 
@@ -173,6 +206,7 @@ impl PyScanOptions<'_> {
                     name: name.0,
                     ids: ids.into(),
                 }),
+                row_lineage,
             },
             deletion_files,
             table_statistics: table_statistics.map(|x| {

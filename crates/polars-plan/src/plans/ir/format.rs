@@ -127,6 +127,7 @@ fn write_scan(
     pre_slice: Option<Slice>,
     row_index: Option<&RowIndex>,
     deletion_files: Option<&DeletionFilesList>,
+    row_lineage_columns: &[&str],
 ) -> fmt::Result {
     write!(
         f,
@@ -181,6 +182,14 @@ fn write_scan(
     }
     if let Some(deletion_files) = deletion_files {
         write!(f, "\n{deletion_files}")?;
+    }
+    if !row_lineage_columns.is_empty() {
+        write!(
+            f,
+            "\n{:indent$}ROW_LINEAGE: {}",
+            "",
+            row_lineage_columns.join(", ")
+        )?;
     }
     if let Some(row_estimation) = row_estimation {
         write!(f, "\n{:indent$}ESTIMATED ROWS: {row_estimation}", "")?;
@@ -953,6 +962,7 @@ pub fn write_ir_non_recursive(
                     .map(|len| polars_utils::slice_enum::Slice::Positive { offset: 0, len }),
                 None,
                 None,
+                &[],
             )?;
 
             if let Some(detail) = &options.explain_detail {
@@ -993,6 +1003,12 @@ pub fn write_ir_non_recursive(
             let row_estimation = file_info.stats.rows.value();
 
             let predicate = predicate.as_ref().map(|p| p.display(expr_arena));
+            // The lineage names the scan still computes, also those only the predicate reads.
+            let row_lineage_columns: Vec<&str> = (unified_scan_args.source_metadata.row_lineage)
+                .iter()
+                .flat_map(|lineage| lineage.column_names())
+                .map(|name| name.as_str())
+                .collect();
 
             write_scan(
                 f,
@@ -1008,6 +1024,7 @@ pub fn write_ir_non_recursive(
                 unified_scan_args.pre_slice,
                 unified_scan_args.row_index.as_ref(),
                 unified_scan_args.deletion_files.as_ref(),
+                &row_lineage_columns,
             )
         },
         IR::DataFrameScan {

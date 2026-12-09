@@ -510,7 +510,9 @@ pub fn phys_props(
             hive_parts,
             include_file_paths,
             deletion_files,
+            source_metadata,
             table_statistics,
+            output_schema,
             ..
         } => {
             let pre_slice = pre_slice.as_ref().map(|x| x.to_signed_offset_len());
@@ -543,6 +545,12 @@ pub fn phys_props(
                     has_table_statistics: table_statistics.is_some(),
                     include_file_paths: include_file_paths.as_ref().map(ToString::to_string),
                     deletion_files_type: deletion_files.as_ref().map(fmt_from_static_str),
+                    row_lineage_columns: source_metadata.row_lineage.as_ref().map(|l| {
+                        l.column_names()
+                            .filter(|name| output_schema.contains(name))
+                            .map(ToString::to_string)
+                            .collect()
+                    }),
                     hive_columns: hive_parts.as_ref().map(|x| {
                         x.df()
                             .schema()

@@ -241,6 +241,7 @@ async fn plan_incremental(
 
     let append_ids: PlHashSet<i64> = append_snapshots.iter().map(|s| s.snapshot_id).collect();
 
+    // Newest list first: the first occurrence of a manifest path supplies its first row ID.
     let mut seen = PlHashSet::default();
     let mut manifests = vec![];
     for snapshot in &append_snapshots {

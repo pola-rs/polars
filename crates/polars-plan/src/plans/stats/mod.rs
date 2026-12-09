@@ -267,6 +267,17 @@ impl ScanStats {
         self
     }
 
+    /// Drops the statistics of the columns `names`.
+    pub(crate) fn exclude_columns<'a>(&mut self, names: impl Iterator<Item = &'a PlSmallStr>) {
+        if let Some(columns) = &mut self.columns {
+            for name in names {
+                if columns.contains_key(name) {
+                    Arc::make_mut(columns).remove(name);
+                }
+            }
+        }
+    }
+
     pub fn column(&self, name: &str) -> Option<&ScanColumnStats> {
         self.columns.as_ref()?.get(name)
     }

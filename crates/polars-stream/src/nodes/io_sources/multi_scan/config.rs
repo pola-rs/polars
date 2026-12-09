@@ -68,6 +68,7 @@ impl MultiScanConfig {
     /// Whether a derived column reads the physical position.
     pub fn needs_physical_position(&self) -> bool {
         self.file_row_position.is_some()
+            || (self.source_metadata.row_lineage.as_ref()).is_some_and(|l| l.row_id.is_some())
     }
 
     pub fn num_pipelines(&self) -> usize {

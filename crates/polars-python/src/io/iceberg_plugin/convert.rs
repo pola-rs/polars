@@ -21,16 +21,17 @@ use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema};
 use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
 use polars_io_ext_ffi::iceberg_v2::path_to_open;
-use polars_plan::dsl::StatisticsBounds;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
     IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeleteFile, IcebergPositionDeletes,
 };
+use polars_plan::dsl::{RowLineage, SourceMetadata, StatisticsBounds};
 use polars_utils::aliases::{PlHashMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
 pub(crate) struct ResolvedScan {
+    pub row_lineage: Option<RowLineage>,
     pub schema: Schema,
     pub arrow_schema: PolarsArrowSchema,
     pub paths: Vec<PlRefPath>,
@@ -242,6 +243,7 @@ pub(crate) fn resolved_scan(
     };
 
     Ok(ResolvedScan {
+        row_lineage: None,
         schema,
         arrow_schema,
         paths,
@@ -443,6 +445,7 @@ pub(crate) fn build_scan(
     name_mapping: Option<PlHashMap<u32, Vec<PlSmallStr>>>,
 ) -> PolarsResult<DslPlan> {
     let ResolvedScan {
+        row_lineage,
         schema,
         arrow_schema,
         paths,
@@ -468,6 +471,10 @@ pub(crate) fn build_scan(
     };
 
     let unified_scan_args = UnifiedScanArgs {
+        source_metadata: SourceMetadata {
+            row_lineage,
+            ..Default::default()
+        },
         cloud_options,
         hive_options: HiveOptions::new_disabled(),
         glob: false,
