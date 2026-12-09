@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pytest
 from deltalake import DeltaTable, write_deltalake
+from deltalake.exceptions import TableNotFoundError
 
 import polars as pl
 import polars._plr as plr
@@ -683,10 +684,52 @@ def test_credential_provider_is_asked_once(
     assert calls == 1
 
 
-_LOG_EXPIRY = pytest.mark.xfail(
-    strict=True,
-    reason="Kernel replays the pinned version's log again when it lists files",
-)
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize("route", [None, "deltalake", "native"])
+def test_null_counts_of_binary_columns_skip_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    route: str | None,
+) -> None:
+    # A binary column has null counts but no bounds in the statistics (the writer leaves
+    # them out here, so the log is given accurate counts).
+    path = tmp_path / "t"
+    n = 20
+    for i in range(n):
+        payload = None if i == 0 else b"x"
+        pl.DataFrame(
+            {"id": [i], "payload": [payload]},
+            schema={"id": pl.Int64, "payload": pl.Binary},
+        ).write_delta(path, mode="append")
+    for f in (path / "_delta_log").glob("*.json"):
+        actions = [json.loads(line) for line in f.read_text().splitlines()]
+        for a in actions:
+            if "add" in a:
+                stats = json.loads(a["add"]["stats"])
+                stats["nullCount"]["payload"] = int(stats["minValues"]["id"] == 0)
+                a["add"]["stats"] = json.dumps(stats)
+        f.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    with pl.Config(verbose=True):
+        out = pl.scan_delta(path).filter(pl.col("payload").is_null()).collect()
+    assert out["id"].to_list() == [0]
+    # Files skipped, as main's route does.
+    assert f"allows skipping {n - 1} / {n} files" in capfd.readouterr().err
+
+
+def _log_expiry(error: type[Exception]) -> Any:
+    # Only the known error is expected: wrong rows or another failure fail the test.
+    return pytest.mark.xfail(
+        strict=True,
+        raises=error,
+        reason="Kernel replays the pinned version's log again when it lists files",
+    )
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
@@ -696,10 +739,11 @@ _LOG_EXPIRY = pytest.mark.xfail(
     [
         ("deltalake", False),
         ("deltalake", True),
-        pytest.param(None, False, marks=_LOG_EXPIRY),
-        pytest.param("native", False, marks=_LOG_EXPIRY),
-        # A Boolean filter goes to deltalake's route, which reopens the version.
-        pytest.param(None, True, marks=_LOG_EXPIRY),
+        pytest.param(None, False, marks=_log_expiry(TableNotFoundError)),
+        pytest.param("native", False, marks=_log_expiry(FileNotFoundError)),
+        # The default route falls back on the plugin's error and deltalake reopens the
+        # version, as for a Boolean filter.
+        pytest.param(None, True, marks=_log_expiry(TableNotFoundError)),
     ],
 )
 def test_pinned_scan_after_log_cleanup(
