@@ -683,6 +683,75 @@ def test_credential_provider_is_asked_once(
     assert calls == 1
 
 
+_LOG_EXPIRY = pytest.mark.xfail(
+    strict=True,
+    reason="Kernel replays the pinned version's log again when it lists files",
+)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize(
+    ("route", "filtered"),
+    [
+        ("deltalake", False),
+        ("deltalake", True),
+        pytest.param(None, False, marks=_LOG_EXPIRY),
+        pytest.param("native", False, marks=_LOG_EXPIRY),
+        # A Boolean filter goes to deltalake's route, which reopens the version.
+        pytest.param(None, True, marks=_LOG_EXPIRY),
+    ],
+)
+def test_pinned_scan_after_log_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str | None, filtered: bool
+) -> None:
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    path = tmp_path / "t"
+    df = pl.DataFrame({"b": [True]})
+    df.write_delta(path)
+    lf = pl.scan_delta(path)
+    lf.collect_schema()
+    df.write_delta(path, mode="append")
+    DeltaTable(str(path)).create_checkpoint()
+    (path / "_delta_log" / f"{0:020}.json").unlink()
+    if filtered:
+        lf = lf.filter(pl.col("b"))
+    # The scan stays at the version `collect_schema()` pinned, as on main.
+    assert_frame_equal(lf.collect(), df)
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize("route", [None, "deltalake", "native"])
+def test_raising_credential_provider_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str | None
+) -> None:
+    table = tmp_path / "t"
+    write_deltalake(table, pa.table({"a": [1]}))
+    if route is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    monkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+    calls = 0
+
+    def provider() -> tuple[dict[str, str], None]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = "first call fails"
+            raise RuntimeError(msg)
+        return {}, None
+
+    lf = pl.scan_delta(table, credential_provider=provider)
+    with pytest.raises(Exception, match="first call fails"):
+        lf.collect_schema()
+    assert calls == 1
+
+
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @pytest.mark.parametrize("route", [None, "deltalake", "native"])
 def test_rejected_credentials_are_asked_again(

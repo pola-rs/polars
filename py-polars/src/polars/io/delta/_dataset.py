@@ -433,6 +433,8 @@ class DeltaDataset:
         state = self._native_state()
         self._native_begin_attempt()
         if state is not None:
+            # A provider that raises is the caller's error, not grounds to fall back.
+            self._resolved_storage_options()
             try:
                 self._native_resolve(state)
             except Exception as e:
@@ -838,6 +840,8 @@ class DeltaDataset:
         verbose: bool,
     ) -> tuple[LazyFrame, str] | None:
         """`to_dataset_scan()` natively; `_FALLBACK` if the planner fails."""
+        # A provider that raises is the caller's error, not grounds to fall back.
+        self._resolved_storage_options()
         try:
             version = self._native_resolve(state)
             version_key = str(self.version if self.version is not None else version)
