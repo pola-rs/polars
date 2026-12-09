@@ -206,6 +206,7 @@ mod tests {
         );
         let rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(rows, 1);
+        unsafe { (PLUGIN_V1.snapshot_release)(out.snapshot) };
 
         // Schema only: a released stream.
         request.schema_only = true;
