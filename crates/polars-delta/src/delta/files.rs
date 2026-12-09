@@ -79,6 +79,18 @@ fn has_sub_microsecond_digits(raw: &str) -> bool {
     digits.skip(6).any(|d| d != b'0')
 }
 
+/// Whether deltalake's route reads this date or timestamp partition value as the native one
+/// would. Where deltalake raises (the Kernel text forms: a date with a time, a timestamp without
+/// one, a `T` or an offset in a `timestamp_ntz`), the native route is more lenient: those are
+/// left to deltalake so its error stands. A timestamp with sub-microsecond digits is read
+/// differently (see `has_sub_microsecond_digits`).
+fn is_read_by_deltalake(t: &PrimitiveType, raw: &str) -> bool {
+    if t.parse_scalar(raw).is_err() {
+        return false;
+    }
+    !(*t != PrimitiveType::Date && has_sub_microsecond_digits(raw))
+}
+
 /// An empty partition value is null (Delta's protocol; deltalake's route reads it so). Kernel's
 /// scan keeps an empty value for String and Binary columns, and nulls it for every other type.
 fn null_empty(array: &ArrayRef) -> ArrayRef {
@@ -126,14 +138,15 @@ impl Table {
             .table_configuration()
             .logical_partition_columns()
             .to_vec();
-        let timestamp_columns: Vec<_> = (partition_columns.iter())
-            .filter(|c| {
-                matches!(
-                    kernel_schema.field(c).map(|f| f.data_type()),
-                    Some(KernelType::Primitive(
-                        PrimitiveType::Timestamp | PrimitiveType::TimestampNtz
-                    ))
-                )
+        // Date and timestamp partition columns, checked below against what deltalake reads.
+        let checked_columns: Vec<_> = (partition_columns.iter())
+            .filter_map(|c| match kernel_schema.field(c).map(|f| f.data_type()) {
+                Some(KernelType::Primitive(
+                    t @ (PrimitiveType::Date
+                    | PrimitiveType::Timestamp
+                    | PrimitiveType::TimestampNtz),
+                )) => Some((c, t.clone())),
+                _ => None,
             })
             .collect();
         let stats_columns: Vec<_> = (stats_columns.iter().enumerate())
@@ -248,16 +261,16 @@ impl Table {
             }
 
             for f in &rows {
-                let sub_microsecond = (timestamp_columns.iter())
-                    .filter_map(|c| f.partition_values.get(*c))
-                    .any(|v| has_sub_microsecond_digits(v));
-                if sub_microsecond {
-                    return Err(FfiError::new(
-                        FfiErrorKind::INVALID_OPERATION,
-                        "delta: a timestamp partition value has sub-microsecond digits; \
-                         left to deltalake"
-                            .to_string(),
-                    ));
+                for (c, t) in &checked_columns {
+                    let Some(v) = f.partition_values.get(*c) else {
+                        continue;
+                    };
+                    if !is_read_by_deltalake(t, v) {
+                        return Err(FfiError::new(
+                            FfiErrorKind::INVALID_OPERATION,
+                            format!("delta: partition value {v:?} of {c:?} left to deltalake"),
+                        ));
+                    }
                 }
             }
             let mut paths = Vec::with_capacity(rows.len());
@@ -673,6 +686,29 @@ mod tests {
             ] {
                 assert_eq!(read(ty, accepted).unwrap(), 1, "{ty} {accepted}");
             }
+        }
+        // Where deltalake raises, the native route would read a value: left to it.
+        for (ty, refused) in [
+            ("date", "2024-01-01 00:00:00"),
+            ("timestamp", "2024-01-01"),
+            ("timestamp_ntz", "2024-01-01T00:00:00"),
+            ("timestamp_ntz", "2024-01-01 00:00:00+01:00"),
+        ] {
+            let err = read(ty, refused).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                FfiErrorKind::INVALID_OPERATION,
+                "{ty} {refused}"
+            );
+        }
+        for (ty, accepted) in [
+            ("date", "2024-1-5"),
+            ("date", "0001-01-01"),
+            ("timestamp", "2024-01-01 00:00:00+01:00"),
+            ("timestamp", "2024-01-01T00:00:00.5+0530"),
+            ("timestamp_ntz", "1969-12-31 23:59:59.5"),
+        ] {
+            assert_eq!(read(ty, accepted).unwrap(), 1, "{ty} {accepted}");
         }
         // The ISO form Kernel also reads for `timestamp`.
         assert!(read("timestamp", "2024-01-01T00:00:00.1234567Z").is_err());
