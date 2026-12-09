@@ -143,6 +143,37 @@ def _widen_truncated_timestamp_max(s: Series) -> Series:
     return s
 
 
+def _struct_by_name(s: Series, dtype: DataType) -> Series:
+    """
+    Return the struct statistics `s` in the layout of `dtype`, matched by field name.
+
+    A field the statistics lack (Kernel keeps no Boolean or Binary min/max) is null,
+    not an error and not a positional cast.
+    """
+    import polars as pl
+
+    if not isinstance(dtype, pl.Struct) or not isinstance(s.dtype, pl.Struct):
+        return s.cast(dtype)
+    if s.dtype == dtype:
+        return s
+    have = {f.name for f in s.dtype.fields}
+    fields = [
+        (
+            _struct_by_name(s.struct.field(f.name), f.dtype)
+            if f.name in have and isinstance(f.dtype, pl.Struct)
+            else s.struct.field(f.name).cast(f.dtype)
+            if f.name in have
+            else pl.Series(f.name, [None] * len(s), dtype=f.dtype)
+        )
+        for f in dtype.fields
+    ]
+    out = pl.DataFrame(fields).to_struct(s.name)
+    # A null struct stays null.
+    return out.to_frame().select(
+        pl.when(s.is_not_null()).then(pl.col(s.name)).otherwise(None)
+    )[s.name]
+
+
 def _extract_table_statistics_from_delta_add_actions(
     add_actions_df: DataFrame,
     *,
@@ -195,7 +226,9 @@ def _extract_table_statistics_from_delta_add_actions(
 
         stats: dict[str, Series] = {
             f"{col_name}_nc": (
-                col_nc.cast(nc_dtype) if col_nc is not None else null_col(nc_dtype)
+                _struct_by_name(col_nc, nc_dtype)
+                if col_nc is not None
+                else null_col(nc_dtype)
             )
         }
 
@@ -205,10 +238,14 @@ def _extract_table_statistics_from_delta_add_actions(
             # resolvable, letting the skip-batch predicate prune on an individual struct
             # field via `col("<c>_min").struct.field(..)`.
             stats[f"{col_name}_min"] = (
-                col_min.cast(dtype) if col_min is not None else null_col(dtype)
+                _struct_by_name(col_min, dtype)
+                if col_min is not None
+                else null_col(dtype)
             )
             stats[f"{col_name}_max"] = (
-                col_max.cast(dtype) if col_max is not None else null_col(dtype)
+                _struct_by_name(col_max, dtype)
+                if col_max is not None
+                else null_col(dtype)
             )
         else:
             stats[f"{col_name}_min"] = (
