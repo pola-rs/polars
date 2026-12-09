@@ -47,8 +47,8 @@ use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
     null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, read_year_first, resolve_expr_dtype, sql_binary, sql_position,
-    substring_offset, temporal_string_as,
+    parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype, sql_binary,
+    sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::types::sql_type_name;
@@ -1955,9 +1955,12 @@ impl SQLFunctionVisitor<'_> {
             If => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    3 => self.try_visit_ternary(|cond: Expr, expr1: Expr, expr2: Expr| {
-                        Ok(when(cond).then(expr1).otherwise(expr2))
-                    }),
+                    3 => {
+                        let mut exprs = self.parse_variadic_args()?;
+                        read_temporal_strings(&mut exprs[1..], |e| self.arg_dtype(e))?;
+                        let [cond, then, otherwise] = <[Expr; 3]>::try_from(exprs).unwrap();
+                        self.apply_window_spec(when(cond).then(then).otherwise(otherwise))
+                    },
                     _ => {
                         polars_bail!(SQLSyntax: "IF expects 3 arguments (found {})", args.len()
                         )
@@ -3320,9 +3323,8 @@ impl SQLFunctionVisitor<'_> {
         f(&expr_args).and_then(|e| self.apply_window_spec(e))
     }
 
-    /// [`Self::visit_variadic`] for a function whose arguments share one type: a string
-    /// literal is read as a value of the common temporal type of the other arguments, as
-    /// in `COALESCE(date_col, '2020-01-01')`.
+    /// [`Self::visit_variadic`] for a function whose arguments share one type, such as
+    /// `COALESCE(date_col, '2020-01-01')`: see [`read_temporal_strings`].
     fn visit_temporal_variadic(
         &mut self,
         f: impl Fn(&[Expr]) -> PolarsResult<Expr>,
@@ -3333,23 +3335,7 @@ impl SQLFunctionVisitor<'_> {
             SQLSyntax: "{} expects at least 1 argument (found 0)",
             self.func.name.to_string().to_uppercase()
         );
-        let is_string_literal =
-            |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
-        if expr_args.iter().any(is_string_literal) {
-            let mut dtypes = expr_args
-                .iter()
-                .filter(|e| !is_string_literal(e))
-                .filter_map(|e| self.ctx.expr_dtype(e, self.active_schema))
-                .filter(|dtype| dtype.is_temporal());
-            let dtype = dtypes.next().and_then(|first| {
-                dtypes.try_fold(first, |acc, dtype| try_get_supertype(&acc, &dtype).ok())
-            });
-            if let Some(dtype) = dtype {
-                for arg in &mut expr_args {
-                    *arg = temporal_string_as(arg, Some(&dtype));
-                }
-            }
-        }
+        read_temporal_strings(&mut expr_args, |e| self.arg_dtype(e))?;
         self.apply_window_spec(f(&expr_args)?)
     }
 
