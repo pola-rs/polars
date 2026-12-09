@@ -526,9 +526,13 @@ def test_table_root_with_a_space_next_to_its_percent_spelling(
 @pytest.mark.parametrize(
     ("name", "reads"),
     [
-        # Main reads the table but does not apply its deletion vector: left to it.
+        # Main reads these tables but ignores their deletion vectors (it url-encodes the
+        # paths it matches them by); the native route applies them.
         ("has#hash", True),
         ("has%percent", True),
+        ("has space", True),
+        ("has?question", True),
+        ("hasé", True),
         # Main cannot open these: it decodes the root's escapes, or splits at the `\`.
         ("has%20escape", False),
         ("has%23escape", False),
@@ -536,7 +540,7 @@ def test_table_root_with_a_space_next_to_its_percent_spelling(
         ("back\\slash", False),
     ],
 )
-def test_deletion_vectors_under_a_root_main_cannot_use(
+def test_deletion_vectors_under_escaped_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, reads: bool
 ) -> None:
     built = tmp_path / "built"
@@ -548,11 +552,12 @@ def test_deletion_vectors_under_a_root_main_cannot_use(
         return pl.scan_delta(str(root)).collect()
 
     if reads:
-        main = _collect_by_route(monkeypatch, "deltalake", scan)
-        assert main["a"].to_list() == [0, 1, 2, 3, 4]
-        assert_frame_equal(_collect_by_route(monkeypatch, None, scan), main)
-        with pytest.raises(NotImplementedError, match="left to deltalake"):
-            _collect_by_route(monkeypatch, "native", scan)
+        for route in (None, "native"):
+            assert _collect_by_route(monkeypatch, route, scan)["a"].to_list() == [
+                0,
+                2,
+                4,
+            ]
     else:
         with pytest.raises(Exception, match="File not found") as main:
             _collect_by_route(monkeypatch, "deltalake", scan)
