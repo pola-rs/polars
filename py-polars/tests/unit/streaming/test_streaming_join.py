@@ -1051,6 +1051,18 @@ def test_streaming_asof_join(
     assert_frame_equal(actual, expected)
 
 
+def test_asof_join_unknown_group_order_after_rename() -> None:
+    left = pl.LazyFrame({"a": [1], "b": [1], "t": [1], "v": [5]})
+    right = pl.LazyFrame({"a": [2], "b": [1], "t": [2], "v": [6]})
+    merged = left.merge_sorted(right, key=["a", "b"]).select(
+        "a", pl.col("b").alias("g"), "t", "v"
+    )
+    query = merged.join_asof(merged, on="t", by=["a", "g"], check_sortedness=False)
+    assert_frame_equal(
+        query.collect(engine="streaming"), query.collect(engine="in-memory")
+    )
+
+
 def test_streaming_merge_join_send_port_done_27547() -> None:
     left = pl.LazyFrame({"key": [1, 2, 3], "left_payload": ["a", "b", "c"]})
     right = pl.LazyFrame({"key": [1, 2, 3], "right_payload": ["d", "e", "f"]})

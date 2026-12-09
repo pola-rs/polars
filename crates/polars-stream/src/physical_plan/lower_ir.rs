@@ -1504,7 +1504,7 @@ fn lower_ir_inner(
                 && (fused_predicate.is_none() || args.how.is_inner());
 
             #[cfg(feature = "asof_join")]
-            let (mut by_descending, mut by_nulls_last) = (Default::default(), Default::default());
+            let (mut by_descending, mut by_nulls_last) = (None, None);
             #[cfg(feature = "asof_join")]
             let use_streaming_asof_join = 'use_asof_join: {
                 if !args.how.is_asof() {
@@ -1525,17 +1525,16 @@ fn lower_ir_inner(
                 };
                 let left_by_sorted = by_sorted(left_by, input_left, &input_left_schema);
                 let right_by_sorted = by_sorted(right_by, input_right, &input_right_schema);
-                let use_streaming_asof_join = match (&left_by_sorted, &right_by_sorted) {
-                    (Some(lbs), Some(rbs)) => lbs == rbs,
-                    _ => break 'use_asof_join false,
+                let (Some(left), Some(right)) = (left_by_sorted, right_by_sorted) else {
+                    break 'use_asof_join false;
                 };
-                by_descending = left_by_sorted
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| s.descending.unwrap()).collect_vec());
-                by_nulls_last = left_by_sorted
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| s.nulls_last.unwrap()).collect_vec());
-                use_streaming_asof_join
+                if left != right {
+                    break 'use_asof_join false;
+                }
+                // Matching orders can still have unknown directions or null positions.
+                by_descending = left.iter().map(|s| s.descending).collect();
+                by_nulls_last = left.iter().map(|s| s.nulls_last).collect();
+                by_descending.is_some() && by_nulls_last.is_some()
             };
             #[cfg(not(feature = "asof_join"))]
             let use_streaming_asof_join = false;
