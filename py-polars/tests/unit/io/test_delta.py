@@ -2030,3 +2030,56 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.parametrize("planner", ["deltalake", None])
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        {"delta.dataSkippingNumIndexedCols": "2"},
+        {"delta.dataSkippingStatsColumns": "s.y"},
+    ],
+)
+@pytest.mark.write_disk
+def test_scan_delta_struct_null_counts_cover_only_some_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configuration: dict[str, str],
+    planner: str | None,
+) -> None:
+    # The statistics of a struct column may cover only some of its fields: the missing
+    # ones are unknown (null), matched by name, and the filter still works.
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    if planner is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
+    dtype = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    first = pa.table(
+        {
+            "a": [1, 2],
+            "s": pa.array([{"x": None, "y": 1}, {"x": None, "y": 2}], type=dtype),
+        }
+    )
+    second = pa.table(
+        {
+            "a": [3, 4],
+            "s": pa.array([{"x": 5, "y": None}, {"x": 6, "y": None}], type=dtype),
+        }
+    )
+    path = tmp_path / "t"
+    write_deltalake(path, first, configuration=configuration)
+    write_deltalake(path, second, mode="append")
+
+    x, y = pl.col("s").struct.field("x"), pl.col("s").struct.field("y")
+    for pred, rows in [
+        (x.is_null(), [1, 2]),
+        (y.is_null(), [3, 4]),
+        (x.is_not_null(), [3, 4]),
+        (x > 4, [3, 4]),
+        (y > 1, [2]),
+    ]:
+        out = pl.scan_delta(path).filter(pred).collect()
+        assert sorted(out["a"].to_list()) == rows
