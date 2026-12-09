@@ -975,6 +975,70 @@ def test_failed_fallback_open_publishes_and_clears_nothing(
     assert native_calls == 2
 
 
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize(
+    ("raw", "typed", "consistent"),
+    [("7", 7, True), ("007", 7, True), ("7", 99, False)],
+)
+def test_checkpoint_typed_partition_values_must_match_the_maps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    typed: int,
+    consistent: bool,
+) -> None:
+    import json
+
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "t"
+    write_deltalake(
+        path,
+        pa.table({"id": [41], "p": pa.array([7], type=pa.int32())}),
+        partition_by=["p"],
+    )
+    log = path / "_delta_log"
+    commit = log / "00000000000000000000.json"
+    actions = [json.loads(line) for line in commit.read_text().splitlines()]
+    for a in actions:
+        if "add" in a:
+            a["add"]["partitionValues"]["p"] = raw
+    commit.write_text("\n".join(json.dumps(a) for a in actions) + "\n")
+    DeltaTable(path).create_checkpoint()
+    # The typed column of the checkpoint (a writer may put anything there).
+    checkpoint = next(log.glob("*.checkpoint.parquet"))
+    t = pq.read_table(checkpoint)
+    add = t["add"].combine_chunks()
+    parsed = pa.field("partitionValues_parsed", pa.struct([pa.field("p", pa.int32())]))
+    kept = [f for f in add.type if f.name != parsed.name]
+    values = [None if row is None else {"p": typed} for row in add.to_pylist()]
+    fixed = pa.StructArray.from_arrays(
+        [add.field(f.name) for f in kept] + [pa.array(values, type=parsed.type)],
+        fields=[*kept, parsed],
+        mask=add.is_null(),
+    )
+    pq.write_table(
+        t.set_column(t.schema.get_field_index("add"), "add", fixed), checkpoint
+    )
+
+    # The maps are the source of truth: deltalake's route reads them (p = 7).
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    reference = pl.scan_delta(path).collect()
+    assert reference["p"].to_list() == [7]
+
+    monkeypatch.delenv("POLARS_DELTA_PLANNER")
+    assert_frame_equal(pl.scan_delta(path).collect(), reference)
+    ds = _dataset(path)
+    assert (ds._route().table is not None) is consistent
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    if consistent:
+        assert_frame_equal(pl.scan_delta(path).collect(), reference)
+    else:
+        with pytest.raises(NotImplementedError, match="do not match the log"):
+            pl.scan_delta(path).collect()
+
+
 def test_strict_mode_refuses_every_time(
     table: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
