@@ -304,6 +304,12 @@ impl UniqueLastSink {
             offset += frame.height();
             runs.last_mut().unwrap().1.push(frame);
         }
+        // Only a copy frees the buffers of the superseded rows, which the output may share.
+        let share = if input_done {
+            ShareStrategy::Always
+        } else {
+            ShareStrategy::Never
+        };
         let mut frames = vec![DataFrame::empty(); runs.len()];
         let schema = &self.schema;
         let runs = runs.into_iter().zip(&mut frames);
@@ -320,7 +326,7 @@ impl UniqueLastSink {
                 );
                 offset += frame.height();
                 // SAFETY: the indices are below the height of the frame.
-                unsafe { builder.gather_extend(&frame, &idxs, ShareStrategy::Never) };
+                unsafe { builder.gather_extend(&frame, &idxs, share) };
             }
             *out = builder.freeze();
             Ok(())

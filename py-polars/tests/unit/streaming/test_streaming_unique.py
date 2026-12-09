@@ -171,6 +171,26 @@ def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> 
     assert_frame_equal(q.collect(), lf.filter(is_last).collect())
 
 
+def test_streaming_unique_keep_last_maintain_order_shares_strings() -> None:
+    n = 4096
+    # All rows refer to one copy of the string.
+    s = pl.Series("s", ["x" * n]).new_from_index(0, n + 1)
+    lf = pl.LazyFrame({"k": [*range(n), 0], "s": s})
+    q = lf.unique("k", keep="last", maintain_order=True)
+
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    assert "unique-last" in dot
+
+    buffer_sizes: dict[int, int] = {}
+    for chunk in q.collect()["s"].get_chunks():
+        arr = chunk.to_arrow(compat_level=pl.CompatLevel.newest())
+        for buffer in arr.buffers()[2:]:
+            buffer_sizes[buffer.address] = buffer.size
+    # A copy of the string per row would take 16 MiB.
+    assert sum(buffer_sizes.values()) < 2**20
+
+
 def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
     lf = pl.LazyFrame(
         {"k": [None, 1, 1, 2, 2, 2, 3], "v": [0, 1, 2, 3, 4, 5, 6]}
