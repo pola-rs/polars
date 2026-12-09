@@ -205,20 +205,25 @@ impl Table {
                 else {
                     unreachable!()
                 };
-                ["minValues", "maxValues", "nullCount"]
-                    .map(|n| {
-                        all.iter()
-                            .find(|f| f.name() == n)
-                            .map(|f| f.data_type().clone())
-                    })
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
+                // Kernel leaves the bounds out when no requested column has any (binary).
+                let get = |n: &str| all.iter().find(|f| f.name() == n).map(|f| f.data_type());
+                let empty = DataType::Struct(Fields::empty());
+                get("nullCount").map(|nc| {
+                    vec![
+                        get("minValues").unwrap_or(&empty).clone(),
+                        get("maxValues").unwrap_or(&empty).clone(),
+                        nc.clone(),
+                    ]
+                })
             },
             None => None,
         };
-        // Statistics that resolve to no column leave the optional columns out.
-        let stats_types =
-            stats_types.filter(|t| matches!(&t[0], DataType::Struct(f) if !f.is_empty()));
+        // Statistics that resolve to no column leave the optional columns out. A column with
+        // null counts only (binary: no bounds) keeps them, as main's route passes them.
+        let stats_types = stats_types.filter(|t| {
+            t.iter()
+                .any(|d| matches!(d, DataType::Struct(f) if !f.is_empty()))
+        });
         if let Some(t) = &stats_types {
             for (name, dt) in ["min", "max", "null_count"].into_iter().zip(t) {
                 fields.push(Field::new(name, dt.clone(), true));
@@ -337,9 +342,17 @@ impl Table {
                     .into_iter()
                     .zip(types)
                 {
-                    let c = stats.column_by_name(name).ok_or_else(|| {
-                        from_kernel("scan metadata", KernelError::MissingColumn(name.into()))
-                    })?;
+                    let Some(c) = stats.column_by_name(name) else {
+                        if matches!(dt, DataType::Struct(f) if f.is_empty()) {
+                            let empty = StructArray::new_empty_fields(stats.len(), None);
+                            columns.push(Arc::new(empty));
+                            continue;
+                        }
+                        return Err(from_kernel(
+                            "scan metadata",
+                            KernelError::MissingColumn(name.into()),
+                        ));
+                    };
                     columns.push(rename(c, dt)?);
                 }
             }
@@ -554,6 +567,23 @@ mod tests {
             })
             .collect();
         assert!(nulls.contains(&(true, 2)) && nulls.contains(&(false, 1)));
+        // Only a boolean (null counts, no bounds): the counts stay, with empty min and max.
+        let b = files("stats", Some(0), &["b"]);
+        assert_eq!(
+            names(&b),
+            ["path", "size", "num_records", "min", "max", "null_count"]
+        );
+        assert_eq!(sub::<Int64Array>(&b, "null_count", "b").value(0), 1);
+        let DataType::Struct(min) = b
+            .schema()
+            .field_with_name("min")
+            .unwrap()
+            .data_type()
+            .clone()
+        else {
+            panic!()
+        };
+        assert!(min.is_empty());
         // Statistics columns that are partition columns or unknown leave the columns out.
         assert_eq!(
             names(&files("partitioned", None, &["p", "zz"])),
