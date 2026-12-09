@@ -2168,3 +2168,44 @@ def test_scan_delta_struct_null_counts_cover_only_some_fields(
     ]:
         out = pl.scan_delta(path).filter(pred).collect()
         assert sorted(out["a"].to_list()) == rows
+
+
+@pytest.mark.parametrize("odd", ["*", "^.*$", "^o$", "a.b", "a b"])
+@pytest.mark.write_disk
+def test_scan_delta_struct_field_names_are_not_selectors(
+    tmp_path: Path, odd: str
+) -> None:
+    # Field names are data: `*` or `^...$` must not act as a wildcard or a regex when
+    # the statistics structs are rebuilt.
+    inner = pa.struct([(odd, pa.int64()), ("o", pa.int64())])
+    outer = pa.struct([("n", inner), (odd, pa.int64())])
+    path = tmp_path / "t"
+    for i, rows in enumerate([[1, 2], [3, 4], [5, 6]]):
+        table = pa.table(
+            {
+                "a": rows,
+                "s": pa.array([{odd: r, "o": r + 10} for r in rows], type=inner),
+                "t": pa.array(
+                    [{"n": {odd: r, "o": r + 10}, odd: r} for r in rows], type=outer
+                ),
+            }
+        )
+        write_deltalake(path, table, mode="append" if i else "error")
+
+    s, t = pl.col("s"), pl.col("t")
+    eager = pl.read_delta(path)
+    preds = [
+        s.struct.field("o") == 13,
+        t.struct.field("n").struct.field("o") == 13,
+    ]
+    if odd in ("a.b", "a b"):
+        # Filtering on a selector-like name itself is not expressible by name.
+        preds += [
+            s.struct.field(odd) == 3,
+            t.struct.field("n").struct.field(odd) == 3,
+            t.struct.field(odd) == 3,
+        ]
+    for pred in preds:
+        expected = eager.filter(pred)
+        assert expected.height == 1
+        assert_frame_equal(pl.scan_delta(path).filter(pred).collect(), expected)
