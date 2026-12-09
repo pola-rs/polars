@@ -849,3 +849,50 @@ def test_sub_microsecond_timestamp_partition_left_to_deltalake(
     assert_frame_equal(scan(None), expected)
     with pytest.raises(NotImplementedError, match="sub-microsecond"):
         scan("native")
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize(
+    ("value", "raw"),
+    [
+        (date(2024, 1, 1), "2024-01-01 00:00:00"),
+        (datetime(2024, 1, 1, tzinfo=UTC), "2024-01-01"),
+        (datetime(2024, 1, 1), "2024-01-01T00:00:00"),
+        (datetime(2024, 1, 1), "2024-01-01 00:00:00+01:00"),
+    ],
+)
+def test_unparsable_date_partition_left_to_deltalake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: date | datetime,
+    raw: str,
+) -> None:
+    # Kernel's parsed partition values read these; deltalake's route raises, and that
+    # error stands on the default route.
+    table = tmp_path / "t"
+    pl.DataFrame({"payload": [17], "p": [value]}).write_delta(
+        table, delta_write_options={"partition_by": ["p"]}
+    )
+    log = table / "_delta_log/00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    add = next(a["add"] for a in actions if "add" in a)
+    (old_file,) = table.rglob("*.parquet")
+    old_file.rename(table / "simple.parquet")
+    add["path"] = "simple.parquet"
+    add["partitionValues"]["p"] = raw
+    log.write_text("".join(json.dumps(a) + "\n" for a in actions))
+
+    def scan(route: str | None) -> pl.DataFrame:
+        if route is None:
+            monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+        else:
+            monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+        return pl.scan_delta(table, version=0).collect()
+
+    with pytest.raises(Exception, match="Failed to parse value") as expected:
+        scan("deltalake")
+    with pytest.raises(type(expected.value), match="Failed to parse value"):
+        scan(None)
+    with pytest.raises(NotImplementedError, match="left to deltalake"):
+        scan("native")
