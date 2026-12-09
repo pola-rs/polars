@@ -262,8 +262,9 @@ pub struct IRSorted {
     /// Lexicographic: each column is ordered (sorted or grouped) among equal values of the columns
     /// before it.
     pub list: Arc<[ColOrder]>,
-    /// Column sets whose equal tuples are contiguous in any order of the rows (the output of a
-    /// group_by or distinct on exactly these columns). Only matched as an exact set.
+    /// Column sets whose equal tuples are contiguous in the current row order. Matches require
+    /// the exact set of columns. Group-by and distinct keys are unique in any row order.
+    /// An order-preserving join can repeat keys while keeping each run contiguous.
     pub parted_sets: Arc<[Arc<[PlSmallStr]>]>,
     /// Columns that hold a single value in every row: all their values are equal under Polars'
     /// total equality (every NaN is equal, and `-0.0 == 0.0`), not necessarily bit-identical.
