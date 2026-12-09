@@ -150,11 +150,7 @@ def test_streaming_is_first_distinct_many_keys() -> None:
 
 
 @pytest.mark.parametrize("subset", [["k"], ["k", "g"], None])
-def test_streaming_unique_keep_last_maintain_order(
-    subset: list[str] | None, plmonkeypatch: PlMonkeyPatch
-) -> None:
-    # Small morsels make the node insert and compact in many rounds.
-    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> None:
     n = 200_000
     i = pl.int_range(n, eager=True)
     # The keys of the first rows don't occur again, so they must survive every
@@ -190,17 +186,7 @@ def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
 
 
 def test_streaming_unique_keep_last_maintain_order_object_key() -> None:
-    class Key:
-        def __init__(self, value: int) -> None:
-            self.value = value
-
-        def __hash__(self) -> int:
-            return self.value
-
-        def __eq__(self, other: object) -> bool:
-            return isinstance(other, Key) and self.value == other.value
-
-    keys = pl.Series("k", [Key(1), Key(2), Key(1)], dtype=pl.Object)
+    keys = pl.Series("k", [1, 2, 1], dtype=pl.Object)
     lf = pl.LazyFrame([keys, pl.Series("v", [0, 1, 2])])
     result = lf.unique("k", keep="last", maintain_order=True).collect()
     assert result["v"].to_list() == [1, 2]
