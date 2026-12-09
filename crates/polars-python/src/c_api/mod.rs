@@ -321,6 +321,11 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     ))
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet", feature = "io_plugin_ffi"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_dv_masks
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet", feature = "io_plugin_ffi"))]
     m.add_class::<crate::io::delta_plugin::PyDeltaSnapshot>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]

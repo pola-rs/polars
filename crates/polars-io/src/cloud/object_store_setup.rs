@@ -400,6 +400,12 @@ impl PolarsObjectStoreBuilder {
         Ok(store)
     }
 
+    /// The store, built now and not entered in (or taken from) the store caches.
+    pub(super) async fn build_uncached(self) -> PolarsResult<PolarsObjectStore> {
+        let store = self.build_impl(false).await?;
+        Ok(PolarsObjectStore::new_from_inner(store, self))
+    }
+
     /// Note: Use `build_impl` for a non-caching version.
     pub(super) async fn build(self) -> PolarsResult<PolarsObjectStore> {
         if self.cloud_type == CloudType::Http
@@ -527,12 +533,32 @@ impl PolarsObjectStoreBuilder {
 /// Build an [`ObjectStore`] based on the URL and passed in url. Return the cloud location and an implementation of the object store.
 pub async fn build_object_store(
     path: PlRefPath,
+    options: Option<&CloudOptions>,
+    glob: bool,
+) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
+    build_object_store_impl(path, options, glob, true).await
+}
+
+/// [`build_object_store`] without the store cache: the store is built from the options and the
+/// environment as they are now (the cache is keyed on the URL and the options alone, not on
+/// the environment) and belongs to the caller, who keeps it for as long as it needs it.
+pub async fn build_object_store_uncached(
+    path: PlRefPath,
+    options: Option<&CloudOptions>,
+    glob: bool,
+) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
+    build_object_store_impl(path, options, glob, false).await
+}
+
+async fn build_object_store_impl(
+    path: PlRefPath,
     #[cfg_attr(
         not(any(feature = "aws", feature = "gcp", feature = "azure")),
         allow(unused_variables)
     )]
     options: Option<&CloudOptions>,
     glob: bool,
+    cached: bool,
 ) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
     let path = path.to_absolute_path()?.into_owned();
 
@@ -554,14 +580,17 @@ pub async fn build_object_store(
         _ => None,
     };
 
-    let store = PolarsObjectStoreBuilder {
+    let builder = PolarsObjectStoreBuilder {
         path,
         cloud_type,
         options: options.cloned(),
         rate_limiter,
-    }
-    .build()
-    .await?;
+    };
+    let store = if cached {
+        builder.build().await?
+    } else {
+        builder.build_uncached().await?
+    };
 
     Ok((cloud_location, store))
 }
