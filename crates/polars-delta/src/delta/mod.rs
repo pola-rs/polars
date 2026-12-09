@@ -23,7 +23,6 @@ use crate::catch_panic;
 use crate::delta::host::{Host, PluginResult};
 use crate::delta::snapshot::Table;
 
-#[allow(dead_code, reason = "the contract export calls it")]
 mod dv;
 mod error;
 mod files;

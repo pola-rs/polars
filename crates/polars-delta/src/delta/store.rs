@@ -42,7 +42,6 @@ pub struct ObjectCache {
 
 impl ObjectCache {
     /// `(objects read, bytes read, summed wall time of the reads in ms)`.
-    #[allow(dead_code, reason = "the contract export calls it")]
     pub fn stats(&self) -> (u64, u64, f64) {
         (
             self.reads.load(Ordering::Relaxed),
@@ -79,7 +78,6 @@ impl HostStore {
     /// This store, reading each whole object once: later reads of it share the bytes. For
     /// deletion vectors, which Kernel reads whole once per file that has one, however many
     /// files share the DV file.
-    #[allow(dead_code, reason = "the contract export calls it")]
     pub fn caching(&self) -> Self {
         Self {
             cache: Some(Arc::default()),
@@ -87,7 +85,6 @@ impl HostStore {
         }
     }
 
-    #[allow(dead_code, reason = "the contract export calls it")]
     pub fn cache(&self) -> Option<Arc<ObjectCache>> {
         self.cache.clone()
     }
