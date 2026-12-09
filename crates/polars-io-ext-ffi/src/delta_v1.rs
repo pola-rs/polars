@@ -80,6 +80,14 @@ pub struct FfiOptionPair<'a> {
     pub value: FfiStr<'a>,
 }
 
+/// The result of [`Host::storage_get_range`]: the bytes, and the size of the whole object as
+/// `ObjectMeta::size` (from the same response, not the end of the range).
+#[repr(C)]
+pub struct RangeRead {
+    pub bytes: FfiBuf,
+    pub size: u64,
+}
+
 /// One object found by [`Host::storage_list`].
 #[repr(C)]
 pub struct ListEntry {
@@ -110,13 +118,14 @@ pub struct Host {
     pub storage_get:
         unsafe extern "C" fn(storage: StorageHandle, url: FfiStr) -> FfiFuture<FfiResult<FfiBuf>>,
     /// Same as `ObjectStore::get_range` (`offset..offset + length`), including out-of-range
-    /// behaviour: the host adds no clamping of its own.
+    /// behaviour: the host adds no clamping of its own. One request: the object's size comes
+    /// with the response (`GetResult::meta.size`).
     pub storage_get_range: unsafe extern "C" fn(
         storage: StorageHandle,
         url: FfiStr,
         offset: u64,
         length: u64,
-    ) -> FfiFuture<FfiResult<FfiBuf>>,
+    ) -> FfiFuture<FfiResult<RangeRead>>,
     /// Size of the object in bytes, as `ObjectStore::head`.
     pub storage_head:
         unsafe extern "C" fn(storage: StorageHandle, url: FfiStr) -> FfiFuture<FfiResult<u64>>,
@@ -304,6 +313,7 @@ const _: () = {
     assert!(size_of::<FfiOptionPair>() == 4 * ptr);
     assert!(size_of::<FfiVec<FfiBuf>>() == 4 * ptr);
     assert!(size_of::<ListEntry>() == 4 * ptr + 16);
+    assert!(size_of::<RangeRead>() == 4 * ptr + 8);
     assert!(size_of::<FfiOption<i64>>() == 16);
     assert!(size_of::<FfiOption<FfiStr>>() == 3 * ptr);
     assert!(size_of::<FfiOption<FfiVec<FfiBuf>>>() == 5 * ptr);
