@@ -4,11 +4,12 @@ use std::sync::{Arc, OnceLock};
 use delta_kernel::KernelError;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchemaRs;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
+use delta_kernel::history_manager::{HistoryCommitType, latest_version_as_of};
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use futures::executor::block_on;
-use polars_io_ext_ffi::common::FfiError;
+use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use polars_io_ext_ffi::delta_v1::OutputHeader;
 use url::Url;
 
@@ -41,6 +42,26 @@ impl Table {
         version: Option<i64>,
         storage_options: &[(String, String)],
     ) -> PluginResult<Self> {
+        Self::open_at(host, table_uri, version, None, storage_options)
+    }
+
+    /// Kernel's snapshot at `version`, or at the latest version committed at or before
+    /// `timestamp_ms` (milliseconds since the epoch, by the commit files' modification times), or
+    /// the latest if neither is given. A time before the first commit, and a table with
+    /// in-commit timestamps, are `INVALID_OPERATION`: the host's other route resolves them.
+    pub fn open_at(
+        host: Host,
+        table_uri: &str,
+        version: Option<i64>,
+        timestamp_ms: Option<i64>,
+        storage_options: &[(String, String)],
+    ) -> PluginResult<Self> {
+        if version.is_some() && timestamp_ms.is_some() {
+            return Err(FfiError::new(
+                FfiErrorKind::INVALID_ARGUMENT,
+                "a request names a version or a timestamp, not both",
+            ));
+        }
         let mut root = Url::parse(table_uri)
             .map_err(|e| invalid_input(format!("table URI {table_uri:?}: {e}")))?;
         // A table root is a folder: Kernel resolves `_delta_log` relative to a final slash.
@@ -55,14 +76,35 @@ impl Table {
                 .build(),
         );
 
-        let mut builder = delta_kernel::Snapshot::builder_for(root.as_str());
-        if let Some(v) = version {
-            let v = u64::try_from(v).map_err(|_| invalid_input(format!("invalid version {v}")))?;
-            builder = builder.at_version(v);
+        let snapshot_at = |version: Option<u64>| {
+            let mut builder = delta_kernel::Snapshot::builder_for(root.as_str());
+            if let Some(v) = version {
+                builder = builder.at_version(v);
+            }
+            builder
+                .build(engine.as_ref())
+                .map_err(|e| from_kernel("cannot open the snapshot", e))
+        };
+        let mut snapshot = match version {
+            Some(v) => snapshot_at(Some(
+                u64::try_from(v).map_err(|_| invalid_input(format!("invalid version {v}")))?,
+            ))?,
+            None => snapshot_at(None)?,
+        };
+        if let Some(ts) = timestamp_ms {
+            let refuse = |what: String| FfiError::new(FfiErrorKind::INVALID_OPERATION, what);
+            if snapshot.table_properties().enable_in_commit_timestamps == Some(true) {
+                return Err(refuse(
+                    "delta: a table with in-commit timestamps is not resolved by time here".into(),
+                ));
+            }
+            let commit =
+                latest_version_as_of(&snapshot, engine.as_ref(), ts, HistoryCommitType::Published)
+                    .map_err(|e| refuse(format!("delta: no version as of {ts} ms: {e}")))?;
+            if commit.version != snapshot.version() {
+                snapshot = snapshot_at(Some(commit.version))?;
+            }
         }
-        let snapshot = builder
-            .build(engine.as_ref())
-            .map_err(|e| from_kernel("cannot open the snapshot", e))?;
         Ok(Self { engine, snapshot })
     }
 

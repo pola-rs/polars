@@ -11,7 +11,6 @@ use delta_kernel::arrow::array::{
 use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::ColumnName;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
 use delta_kernel::schema::{DataType as KernelType, PrimitiveType};
@@ -150,19 +149,15 @@ fn partition_values(
 }
 
 impl Table {
-    /// The file table at this snapshot. `stats_columns` are logical top-level column names;
-    /// those without statistics (or not in the table) are ignored.
-    pub fn files(&self, stats_columns: &[String], log: &dyn Fn(String)) -> PluginResult<Files> {
-        self.files_in(stats_columns, log, false)
+    /// The file table at this snapshot, from one replay of the log, with the statistics of the
+    /// table's indexed columns (`delta.dataSkippingNumIndexedCols`,
+    /// `delta.dataSkippingStatsColumns`), except those of partition columns.
+    pub fn files(&self, log: &dyn Fn(String)) -> PluginResult<Files> {
+        self.files_in(log, false)
     }
 
     /// `files`; `local_percent` admits a local add path with a `%` (see `file_uri`), for tests.
-    fn files_in(
-        &self,
-        stats_columns: &[String],
-        log: &dyn Fn(String),
-        local_percent: bool,
-    ) -> PluginResult<Files> {
+    fn files_in(&self, log: &dyn Fn(String), local_percent: bool) -> PluginResult<Files> {
         let t_all = std::time::Instant::now();
         let kernel_schema = self.snapshot.schema();
         let partition_columns = self
@@ -181,15 +176,6 @@ impl Table {
                 _ => None,
             })
             .collect();
-        let stats_columns: Vec<_> = (stats_columns.iter().enumerate())
-            .filter(|(i, c)| {
-                !partition_columns.contains(c)
-                    && kernel_schema.field(c).is_some()
-                    && !stats_columns[..*i].contains(c)
-            })
-            .map(|(_, c)| ColumnName::new([c]))
-            .collect();
-
         let mut builder = self
             .snapshot
             .clone()
@@ -198,12 +184,9 @@ impl Table {
         if !partition_columns.is_empty() {
             builder = builder.with_partition_values(PartitionValuesOptions::with_struct());
         }
-        let mut stats_schemas = None;
-        if !stats_columns.is_empty() {
-            builder = builder.with_stats(StatsOptions::struct_columns(stats_columns));
-            stats_schemas = (builder.stats_output_schemas())
-                .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
-        }
+        builder = builder.with_stats(StatsOptions::all_struct_with_extra_indexed(vec![]));
+        let stats_schemas = (builder.stats_output_schemas())
+            .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
         let scan = builder
             .build()
             .map_err(|e| from_kernel("cannot build the scan", e))?;
@@ -240,11 +223,21 @@ impl Table {
                 // Kernel leaves the bounds out when no requested column has any (binary).
                 let get = |n: &str| all.iter().find(|f| f.name() == n).map(|f| f.data_type());
                 let empty = DataType::Struct(Fields::empty());
+                // Partition columns have no statistics here.
+                let without_partitions = |dt: &DataType| match dt {
+                    DataType::Struct(f) => DataType::Struct(
+                        f.iter()
+                            .filter(|f| !partition_columns.contains(f.name()))
+                            .cloned()
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
                 get("nullCount").map(|nc| {
                     vec![
-                        get("minValues").unwrap_or(&empty).clone(),
-                        get("maxValues").unwrap_or(&empty).clone(),
-                        nc.clone(),
+                        without_partitions(get("minValues").unwrap_or(&empty)),
+                        without_partitions(get("maxValues").unwrap_or(&empty)),
+                        without_partitions(nc),
                     ]
                 })
             },
@@ -462,11 +455,10 @@ mod tests {
     use crate::delta::test_host::TestHost;
 
     /// The file table of a fixture as one batch.
-    pub(crate) fn files(name: &str, version: Option<i64>, stats: &[&str]) -> RecordBatch {
+    pub(crate) fn files(name: &str, version: Option<i64>) -> RecordBatch {
         let host = TestHost::new();
         let table = Table::open(host.host(), &fixture(name), version, &[]).unwrap();
-        let stats: Vec<_> = stats.iter().map(|s| s.to_string()).collect();
-        let f = table.files_in(&stats, &|_| {}, true).unwrap();
+        let f = table.files_in(&|_| {}, true).unwrap();
         let batch = concat_batches(&f.schema, &f.batches).unwrap();
         // Every path is an existing local file.
         for p in col::<StringViewArray>(&batch, "path").iter().flatten() {
@@ -502,13 +494,15 @@ mod tests {
 
     #[test]
     fn no_statistics_no_partitions() {
-        let b = files("spark-delta-table", None, &[]);
-        assert_eq!(names(&b), ["path", "size", "num_records"]);
+        let b = files("spark-delta-table", None);
+        // The indexed columns have statistics columns, null where the files have none.
+        assert_eq!(
+            names(&b),
+            ["path", "size", "num_records", "min", "max", "null_count"]
+        );
         assert_eq!(b.num_rows(), 2);
         assert_eq!(col::<Int64Array>(&b, "num_records").null_count(), 2);
-        assert_eq!(files("spark-delta-table", Some(0), &[]).num_rows(), 1);
-        // Requested, but the files have no statistics: the columns are there, with nulls.
-        let b = files("spark-delta-table", None, &["age"]);
+        assert_eq!(files("spark-delta-table", Some(0)).num_rows(), 1);
         assert_eq!(
             sub::<delta_kernel::arrow::array::Int32Array>(&b, "min", "age").null_count(),
             2
@@ -517,8 +511,19 @@ mod tests {
 
     #[test]
     fn partition_values_are_typed_and_paths_stay_escaped() {
-        let b = files("partitioned", None, &[]);
-        assert_eq!(names(&b), ["path", "size", "num_records", "partition"]);
+        let b = files("partitioned", None);
+        assert_eq!(
+            names(&b),
+            [
+                "path",
+                "size",
+                "num_records",
+                "partition",
+                "min",
+                "max",
+                "null_count"
+            ]
+        );
         let p = sub::<StringArray>(&b, "partition", "p");
         let d = sub::<Date32Array>(&b, "partition", "d");
         let mut got: Vec<_> = (0..b.num_rows())
@@ -552,13 +557,12 @@ mod tests {
                 .flatten()
                 .any(|p| p.contains("/p=100%25%2Fx/") && !p.starts_with("file:"))
         );
-        assert_eq!(files("partitioned", Some(0), &[]).num_rows(), 1);
+        assert_eq!(files("partitioned", Some(0)).num_rows(), 1);
     }
 
     #[test]
     fn typed_statistics() {
-        let all = ["i", "f", "s", "ts", "ntz", "d", "b", "dec", "missing", "i"];
-        let b = files("stats", Some(0), &all);
+        let b = files("stats", Some(0));
         assert_eq!(
             names(&b),
             ["path", "size", "num_records", "min", "max", "null_count"]
@@ -588,7 +592,7 @@ mod tests {
         assert!(min.iter().all(|f| f.name() != "b") && min.len() == 7);
 
         // The second file is all nulls: counts but no bounds.
-        let b = files("stats", None, &["i"]);
+        let b = files("stats", None);
         assert_eq!(b.num_rows(), 2);
         let nulls: Vec<_> = (0..2)
             .map(|r| {
@@ -599,41 +603,39 @@ mod tests {
             })
             .collect();
         assert!(nulls.contains(&(true, 2)) && nulls.contains(&(false, 1)));
-        // Only a boolean (null counts, no bounds): the counts stay, with empty min and max.
-        let b = files("stats", Some(0), &["b"]);
-        assert_eq!(
-            names(&b),
-            ["path", "size", "num_records", "min", "max", "null_count"]
-        );
+        // A boolean has null counts and no bounds.
+        let b = files("stats", Some(0));
         assert_eq!(sub::<Int64Array>(&b, "null_count", "b").value(0), 1);
-        let DataType::Struct(min) = b
-            .schema()
-            .field_with_name("min")
-            .unwrap()
-            .data_type()
-            .clone()
-        else {
-            panic!()
-        };
-        assert!(min.is_empty());
-        // Statistics columns that are partition columns or unknown leave the columns out.
-        assert_eq!(
-            names(&files("partitioned", None, &["p", "zz"])),
-            ["path", "size", "num_records", "partition"]
-        );
+        // Partition columns have no statistics.
+        let b = files("partitioned", None);
+        for name in ["min", "max", "null_count"] {
+            let DataType::Struct(f) = b
+                .schema()
+                .field_with_name(name)
+                .unwrap()
+                .data_type()
+                .clone()
+            else {
+                panic!()
+            };
+            assert!(
+                f.iter().all(|f| f.name() != "p" && f.name() != "d"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
     fn checkpoint_and_time_travel() {
         // Latest: the checkpoint at version 2 (3 files) and the commit after it.
-        assert_eq!(files("checkpointed", None, &["a"]).num_rows(), 4);
-        let b = files("checkpointed", Some(2), &["a"]);
+        assert_eq!(files("checkpointed", None).num_rows(), 4);
+        let b = files("checkpointed", Some(2));
         assert_eq!(b.num_rows(), 3);
         assert_eq!(col::<Int64Array>(&b, "num_records").values(), &[2, 2, 2]);
         let mut max: Vec<_> = sub::<Int64Array>(&b, "max", "a").values().to_vec();
         max.sort();
         assert_eq!(max, [10, 11, 12]);
-        assert_eq!(files("checkpointed", Some(1), &[]).num_rows(), 2);
+        assert_eq!(files("checkpointed", Some(1)).num_rows(), 2);
     }
 
     #[test]
@@ -739,14 +741,14 @@ mod tests {
     fn a_local_table_with_a_percent_in_a_path_is_refused() {
         let host = TestHost::new();
         let table = Table::open(host.host(), &fixture("partitioned"), None, &[]).unwrap();
-        let err = table.files(&[], &|_| {}).err().unwrap();
+        let err = table.files(&|_| {}).err().unwrap();
         assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
         // The version-0 file is `p=a%2520b/...` too.
         let table = Table::open(host.host(), &fixture("partitioned"), Some(0), &[]).unwrap();
-        assert!(table.files(&[], &|_| {}).is_err());
+        assert!(table.files(&|_| {}).is_err());
         // Without a `%` in any path the table is read.
         let table = Table::open(host.host(), &fixture("spark-delta-table"), None, &[]).unwrap();
-        assert!(table.files(&[], &|_| {}).is_ok());
+        assert!(table.files(&|_| {}).is_ok());
     }
 
     fn timestamp_table(column_type: &str, value: &str) -> (tempfile::TempDir, String) {
@@ -777,7 +779,7 @@ mod tests {
         let read = |ty: &str, value: &str| {
             let (_dir, uri) = timestamp_table(ty, value);
             let table = Table::open(host.host(), &uri, None, &[]).unwrap();
-            table.files_in(&[], &|_| {}, true).map(|f| f.batches.len())
+            table.files_in(&|_| {}, true).map(|f| f.batches.len())
         };
         for ty in ["timestamp", "timestamp_ntz"] {
             for refused in [
