@@ -955,7 +955,7 @@ fn to_graph_rec<'a>(
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.graph.add_node(
-                nodes::unique_last::UniqueLastNode::new(input_schema, keys)?,
+                nodes::unique_last::UniqueLastNode::new(input_schema, keys, ctx.num_pipelines)?,
                 [(input_key, input.port)],
             )
         },

@@ -1,15 +1,17 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use polars_arrow::array::builder::ShareStrategy;
-use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::bitmap::iterator::TrueIdxIter;
+use polars_async::ASYNC;
+use polars_async::primitives::opt_spawned_future::parallelize_first_to_local;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
-use polars_core::runtime::RAYON;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_expr::groups::{Grouper, new_hash_grouper};
-use polars_expr::hash_keys::KeyEncoder;
+use polars_expr::hash_keys::{HashKeys, KeyEncoder};
 use polars_utils::IdxSize;
-use rayon::prelude::*;
+use polars_utils::hashing::HashPartitioner;
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::InMemorySourceNode;
@@ -17,6 +19,9 @@ use crate::morsel::get_ideal_morsel_size;
 
 /// The number of superseded rows below which compacting is not worthwhile, in ideal morsels.
 const MIN_COMPACT_MORSELS: usize = 64;
+
+/// The morsel height below which spawning a task per partition costs more than it saves.
+const MIN_PARALLEL_INSERT_ROWS: usize = 1 << 14;
 
 /// A node which keeps the last row of each key, in the order of those rows.
 pub enum UniqueLastNode {
@@ -28,35 +33,112 @@ pub enum UniqueLastNode {
 pub struct UniqueLastSink {
     schema: Arc<Schema>,
     key_encoder: KeyEncoder,
-    grouper: Box<dyn Grouper>,
     random_state: PlRandomState,
-    subset: Vec<IdxSize>,
+    partitioner: HashPartitioner,
+    partitions: Vec<Partition>,
+    /// The rows of the morsel being pushed that belong to each partition.
+    partition_idxs: Vec<Vec<IdxSize>>,
     /// The buffered rows in the order they arrived.
     frames: Vec<DataFrame>,
-    /// The group of each buffered row.
-    row_groups: Vec<IdxSize>,
+    num_buffered_rows: usize,
     min_compact_rows: usize,
 }
 
+/// The keys of one hash partition.
+struct Partition {
+    grouper: Box<dyn Grouper>,
+    /// The position in the buffer of the last row of each group.
+    last_rows: Vec<u64>,
+    group_idxs: Vec<IdxSize>,
+}
+
+impl Partition {
+    /// # Safety
+    /// The `idxs` must be ascending and in bounds of the keys.
+    #[allow(clippy::unnecessary_cast)]
+    unsafe fn insert(&mut self, hash_keys: &HashKeys, idxs: &[IdxSize], offset: u64) {
+        self.group_idxs.clear();
+        unsafe {
+            self.grouper
+                .insert_keys_subset(hash_keys, idxs, Some(&mut self.group_idxs));
+        }
+        self.last_rows.resize(self.grouper.num_groups() as usize, 0);
+        for (group, idx) in self.group_idxs.iter().zip(idxs) {
+            // SAFETY: groups are below `num_groups`.
+            unsafe {
+                *self.last_rows.get_unchecked_mut(*group as usize) = offset + *idx as u64;
+            }
+        }
+    }
+}
+
+/// A bitmap of the buffered rows that are the last of their group.
+struct LiveRows {
+    /// Whole words, with at least one bit past the last row.
+    bytes: Vec<u8>,
+    num_live_before_word: Vec<u64>,
+}
+
+impl LiveRows {
+    fn new(bytes: Vec<u8>) -> Self {
+        let mut num_live = 0;
+        let num_live_before_word = bytes
+            .chunks_exact(8)
+            .map(|word| {
+                let before = num_live;
+                num_live += u64::from_le_bytes(word.try_into().unwrap()).count_ones() as u64;
+                before
+            })
+            .collect();
+        Self {
+            bytes,
+            num_live_before_word,
+        }
+    }
+
+    /// The number of live rows before `row`.
+    fn num_live_before(&self, row: u64) -> u64 {
+        let word_idx = (row / 64) as usize;
+        let word = u64::from_le_bytes(self.bytes[8 * word_idx..][..8].try_into().unwrap());
+        let live_before_in_word = word & ((1 << (row % 64)) - 1);
+        self.num_live_before_word[word_idx] + live_before_in_word.count_ones() as u64
+    }
+}
+
 impl UniqueLastNode {
-    pub fn new(schema: Arc<Schema>, keys: &[PlSmallStr]) -> PolarsResult<Self> {
+    pub fn new(
+        schema: Arc<Schema>,
+        keys: &[PlSmallStr],
+        num_partitions: usize,
+    ) -> PolarsResult<Self> {
         let key_encoder = KeyEncoder::new(Arc::new(schema.try_project(keys)?), true, &[]);
-        let grouper = new_hash_grouper(&key_encoder);
+        let partitions = (0..num_partitions)
+            .map(|_| Partition {
+                grouper: new_hash_grouper(&key_encoder),
+                last_rows: Vec::new(),
+                group_idxs: Vec::new(),
+            })
+            .collect();
         Ok(Self::Sink(Box::new(UniqueLastSink {
             schema,
             key_encoder,
-            grouper,
             random_state: PlRandomState::default(),
-            subset: Vec::new(),
+            partitioner: HashPartitioner::new(num_partitions, 0),
+            partitions,
+            partition_idxs: vec![Vec::new(); num_partitions],
             frames: Vec::new(),
-            row_groups: Vec::new(),
+            num_buffered_rows: 0,
             min_compact_rows: MIN_COMPACT_MORSELS * get_ideal_morsel_size(),
         })))
     }
 }
 
 impl UniqueLastSink {
-    fn push(&mut self, mut df: DataFrame) {
+    fn num_groups(&self) -> usize {
+        self.partitions.iter().map(|p| p.last_rows.len()).sum()
+    }
+
+    async fn push(&mut self, mut df: DataFrame) {
         if df.height() == 0 {
             return;
         }
@@ -65,96 +147,144 @@ impl UniqueLastSink {
         let hash_keys = self
             .key_encoder
             .hash_keys(&key_df, self.random_state.clone(), true);
-        self.subset
-            .extend(self.subset.len() as IdxSize..df.height() as IdxSize);
-        // SAFETY: the subset is in bounds of the keys.
-        unsafe {
-            self.grouper.insert_keys_subset(
-                &hash_keys,
-                &self.subset[..df.height()],
-                Some(&mut self.row_groups),
-            );
+        hash_keys.gen_idxs_per_partition(
+            &self.partitioner,
+            &mut self.partition_idxs,
+            &mut [],
+            None,
+            true,
+        );
+        let offset = self.num_buffered_rows as u64;
+        if df.height() < MIN_PARALLEL_INSERT_ROWS {
+            for (partition, idxs) in self.partitions.iter_mut().zip(&mut self.partition_idxs) {
+                // SAFETY: the partitioner yields ascending rows of the keys.
+                unsafe { partition.insert(&hash_keys, idxs, offset) };
+                idxs.clear();
+            }
+        } else {
+            let hash_keys = Arc::new(hash_keys);
+            let tasks = self
+                .partitions
+                .drain(..)
+                .zip(self.partition_idxs.drain(..))
+                .map(|(mut partition, mut idxs)| {
+                    let hash_keys = hash_keys.clone();
+                    async move {
+                        // SAFETY: the partitioner yields ascending rows of the keys.
+                        unsafe { partition.insert(&hash_keys, &idxs, offset) };
+                        idxs.clear();
+                        (partition, idxs)
+                    }
+                });
+            for task in parallelize_first_to_local(TaskPriority::High, None, tasks) {
+                let (partition, idxs) = task.await;
+                self.partitions.push(partition);
+                self.partition_idxs.push(idxs);
+            }
         }
+        self.num_buffered_rows += df.height();
         // Compacting gathers from frames of single chunks.
         self.frames.extend(df.split_chunks());
 
-        let live = self.grouper.num_groups() as usize;
-        let superseded = self.row_groups.len() - live;
+        let live = self.num_groups();
+        let superseded = self.num_buffered_rows - live;
         // Copying the live rows is amortized by the superseded rows it frees.
         if superseded >= live.max(self.min_compact_rows) {
-            self.compact();
+            self.compact().await;
         }
     }
 
     /// Drops the buffered rows that are not the last of their group.
-    fn compact(&mut self) {
-        let num_groups = self.grouper.num_groups() as usize;
-        let mut seen = MutableBitmap::from_len_zeroed(num_groups);
-        let mut end = self.row_groups.len();
-        // Going backwards, the first row seen of a group is its last.
-        let mut idxs_per_frame = self
-            .frames
-            .iter()
-            .rev()
-            .map(|frame| {
-                let start = end - frame.height();
-                let mut idxs = Vec::new();
-                for row in (start..end).rev() {
-                    let group = self.row_groups[row] as usize;
-                    // SAFETY: groups are below `num_groups`.
-                    unsafe {
-                        if !seen.get_unchecked(group) {
-                            seen.set_unchecked(group, true);
-                            idxs.push((row - start) as IdxSize);
-                        }
-                    }
-                }
-                idxs.reverse();
-                end = start;
-                idxs
-            })
+    async fn compact(&mut self) {
+        let num_partitions = self.partitions.len();
+
+        // Partitions share bytes, so they set their bits atomically.
+        let live = (0..(self.num_buffered_rows / 64 + 1) * 8)
+            .map(|_| AtomicU8::new(0))
             .collect::<Vec<_>>();
-        idxs_per_frame.reverse();
-
-        let mut row_groups = Vec::with_capacity(num_groups);
-        let mut offset = 0;
-        for (frame, idxs) in self.frames.iter().zip(&idxs_per_frame) {
-            row_groups.extend(
-                idxs.iter()
-                    .map(|idx| self.row_groups[offset + *idx as usize]),
-            );
-            offset += frame.height();
-        }
-        self.row_groups = row_groups;
-
-        let columns = RAYON.install(|| {
-            (0..self.schema.len())
-                .into_par_iter()
-                .map(|i| {
-                    let mut builder = DataFrameBuilder::new(Arc::new(
-                        self.schema.try_project_indices(&[i]).unwrap(),
-                    ));
-                    builder.reserve(num_groups);
-                    for (frame, idxs) in self.frames.iter().zip(&idxs_per_frame) {
-                        let column = frame.columns()[i].clone();
-                        // SAFETY: the column has the height of the frame and the indices are
-                        // below that height.
-                        unsafe {
-                            let frame = DataFrame::new_unchecked(frame.height(), vec![column]);
-                            builder.gather_extend(&frame, idxs, ShareStrategy::Never);
-                        }
-                    }
-                    builder.freeze().into_columns().pop().unwrap()
-                })
-                .collect::<Vec<_>>()
+        let live = Arc::new(live);
+        let tasks = self.partitions.drain(..).map(|partition| {
+            let live = live.clone();
+            async move {
+                for row in &partition.last_rows {
+                    live[(row / 8) as usize].fetch_or(1 << (row % 8), Ordering::Relaxed);
+                }
+                partition
+            }
         });
-        // SAFETY: each group has one last row, so every column has `num_groups` rows.
-        self.frames = vec![unsafe { DataFrame::new_unchecked(num_groups, columns) }];
+        for task in parallelize_first_to_local(TaskPriority::High, None, tasks) {
+            self.partitions.push(task.await);
+        }
+        let live = live.iter().map(|byte| byte.load(Ordering::Relaxed));
+        let live = Arc::new(LiveRows::new(live.collect()));
+
+        // A row moves to the number of live rows before it.
+        let tasks = self.partitions.drain(..).map(|mut partition| {
+            let live = live.clone();
+            async move {
+                for row in &mut partition.last_rows {
+                    *row = live.num_live_before(*row);
+                }
+                partition
+            }
+        });
+        let remap_tasks = parallelize_first_to_local(TaskPriority::High, None, tasks);
+
+        // Each task gathers a run of frames into one frame.
+        let rows_per_task = self.num_buffered_rows.div_ceil(num_partitions);
+        let mut runs: Vec<(usize, Vec<DataFrame>)> = Vec::new();
+        let mut offset = 0;
+        let mut run_rows = rows_per_task;
+        for frame in self.frames.drain(..) {
+            if run_rows >= rows_per_task {
+                runs.push((offset, Vec::new()));
+                run_rows = 0;
+            }
+            run_rows += frame.height();
+            offset += frame.height();
+            runs.last_mut().unwrap().1.push(frame);
+        }
+        let tasks = runs.into_iter().map(|(start, frames)| {
+            let live = live.clone();
+            let schema = self.schema.clone();
+            async move {
+                let end = start + frames.iter().map(|frame| frame.height()).sum::<usize>();
+                let num_live =
+                    live.num_live_before(end as u64) - live.num_live_before(start as u64);
+                let mut builder = DataFrameBuilder::new(schema);
+                builder.reserve(num_live as usize);
+                let mut offset = start;
+                let mut idxs = Vec::new();
+                for frame in frames {
+                    idxs.clear();
+                    idxs.extend(
+                        TrueIdxIter::new(&live.bytes, offset, frame.height())
+                            .map(|idx| idx as IdxSize),
+                    );
+                    offset += frame.height();
+                    // SAFETY: the indices are below the height of the frame.
+                    unsafe { builder.gather_extend(&frame, &idxs, ShareStrategy::Never) };
+                }
+                builder.freeze()
+            }
+        });
+        let gather_tasks = parallelize_first_to_local(TaskPriority::High, None, tasks);
+
+        for task in remap_tasks {
+            self.partitions.push(task.await);
+        }
+        for task in gather_tasks {
+            let frame = task.await;
+            if frame.height() > 0 {
+                self.frames.push(frame);
+            }
+        }
+        self.num_buffered_rows = self.num_groups();
     }
 
-    fn finish(&mut self) -> DataFrame {
-        if self.row_groups.len() > self.grouper.num_groups() as usize {
-            self.compact();
+    async fn finish(&mut self) -> DataFrame {
+        if self.num_buffered_rows > self.num_groups() {
+            self.compact().await;
         }
         if self.frames.is_empty() {
             DataFrame::empty_with_schema(&self.schema)
@@ -184,7 +314,7 @@ impl ComputeNode for UniqueLastNode {
         if let Self::Sink(sink) = self
             && recv[0] == PortState::Done
         {
-            let df = sink.finish();
+            let df = ASYNC.block_in_place_on(sink.finish());
             *self = Self::Source(InMemorySourceNode::new(Arc::new(df), MorselSeq::default()));
         }
 
@@ -227,7 +357,7 @@ impl ComputeNode for UniqueLastNode {
                 let mut recv = recv_ports[0].take().unwrap().serial();
                 join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                     while let Ok(morsel) = recv.recv().await {
-                        sink.push(morsel.into_df().await);
+                        sink.push(morsel.into_df().await).await;
                     }
                     Ok(())
                 }));

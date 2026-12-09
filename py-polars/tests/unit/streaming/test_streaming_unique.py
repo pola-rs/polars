@@ -150,14 +150,18 @@ def test_streaming_is_first_distinct_many_keys() -> None:
 
 
 @pytest.mark.parametrize("subset", [["k"], ["k", "g"], None])
+# The node compacts its buffer while it is still receiving in both cases, and inserts
+# the larger morsels in parallel.
+@pytest.mark.parametrize(("morsel_size", "n"), [(100, 200_000), (20_000, 2_000_000)])
 def test_streaming_unique_keep_last_maintain_order(
-    subset: list[str] | None, plmonkeypatch: PlMonkeyPatch
+    subset: list[str] | None, morsel_size: int, n: int, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    # Small morsels make the node compact its buffer while it is still receiving.
-    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
-    n = 200_000
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", str(morsel_size))
     i = pl.int_range(n, eager=True)
-    k = (i * 7919 % 50_000).scatter(range(0, n, 97), None)
+    # The keys of the first rows don't occur again, so they must survive every
+    # compaction.
+    k = (i * 7919 % 50_000).zip_with(i >= n // 10, i % 1000 + 50_000)
+    k = k.scatter(range(0, n, 97), None)
     lf = pl.LazyFrame({"k": k, "g": i % 3, "v": i, "s": i.cast(pl.String)})
     if subset is None:
         lf = lf.select("k", "g")
