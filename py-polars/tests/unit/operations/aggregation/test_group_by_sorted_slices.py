@@ -416,21 +416,68 @@ def test_over_sorted_flag_signed_zero_min_max_across_chunks(
         ]
 
 
-def test_rolling_sliced_sum_with_all_null_chunk() -> None:
-    # Prefixes include only nulls at first, then reach a chunk with valid values.
-    df = pl.concat(
-        [
-            pl.DataFrame({"i": range(32), "v": pl.Series([None] * 32, dtype=pl.Int64)}),
-            pl.DataFrame({"i": range(32, 128), "v": [None, 3] * 48}),
-        ],
-        rechunk=False,
+def test_rolling_sliced_aggregations_on_all_nulls() -> None:
+    df = pl.DataFrame(
+        {"i": range(64), "v": pl.Series([None] * 64, dtype=pl.Int64)}
     ).set_sorted("i")
-    assert df["v"].n_chunks() == 2
+    half = pl.col("v").slice(0, pl.len() // 2)
     result = (
         df.lazy()
-        .rolling("i", period="128i")
-        .agg(pl.col("v").slice(0, pl.len() // 2).sum())
+        .rolling("i", period="64i")
+        .agg(
+            half.sum().alias("sum"),
+            half.mean().alias("mean"),
+            half.min().alias("min"),
+            half.max().alias("max"),
+            half.var().alias("var"),
+            half.arg_min().alias("arg_min"),
+            half.arg_max().alias("arg_max"),
+        )
         .collect(engine="in-memory")
     )
-    expected = [3 * max(0, (count // 2 - 32) // 2) for count in range(1, 129)]
-    assert result["v"].to_list() == expected
+    assert result["sum"].to_list() == [0] * 64
+    for name in ("mean", "min", "max", "var", "arg_min", "arg_max"):
+        assert result[name].null_count() == 64
+
+
+def test_over_groups_crossing_all_null_chunks() -> None:
+    keys = np.repeat([0, 1], [11, 2])
+    values = pl.Series(
+        "v", [None, None, None, None, 5, -1, None, None, None, 5, 7, None, None]
+    )
+    df = _chunked(keys, values, [0, 3, 7, 9, 11, 13]).set_sorted("k")
+    assert df["v"].n_chunks() == 5
+    expected = {
+        "sum": 16,
+        "mean": 4,
+        "min": -1,
+        "max": 7,
+        "var": 12,
+        "arg_min": 5,
+        "arg_max": 10,
+    }
+    result = (
+        df.lazy()
+        .select(
+            [getattr(pl.col("v"), name)().over("k").alias(name) for name in expected]
+        )
+        .collect(engine="in-memory")
+    )
+    for name, value in expected.items():
+        assert (
+            result[name].to_list() == [value] * 11 + [0 if name == "sum" else None] * 2
+        )
+
+
+def test_rolling_sliced_max_of_sorted_floats_skips_nans() -> None:
+    df = pl.DataFrame(
+        {"i": range(12), "v": [None, -2.0, 0.0] + [math.nan] * 9}
+    ).with_columns(pl.col("i").set_sorted(), pl.col("v").set_sorted())
+    assert df["v"].flags["SORTED_ASC"]
+    result = (
+        df.lazy()
+        .rolling("i", period="12i")
+        .agg(pl.col("v").slice(0, pl.len() // 2).max())
+        .collect(engine="in-memory")
+    )
+    assert result["v"].to_list() == [None, None, None, -2.0, -2.0, *[0.0] * 7]

@@ -875,6 +875,13 @@ where
                         ),
                     };
                     Self::from(arr).into_series()
+                } else if self.is_sorted_flag() != IsSorted::Not {
+                    // Sorted float slices have a fast, NaN-aware maximum in ChunkAgg.
+                    _agg_helper_slice::<T, _>(groups_slice, |[first, len]| match len {
+                        0 => None,
+                        1 => self.get(first as usize),
+                        _ => ChunkAgg::max(&_slice_from_offsets(self, first, len)),
+                    })
                 } else {
                     let input = slice_kernels::SliceInput::new(self);
                     _agg_helper_slice::<T, _>(groups_slice, |g| {
