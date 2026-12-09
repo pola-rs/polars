@@ -1367,10 +1367,12 @@ def _scan_in_a_limited_process(
     table: Path, planner: str | None
 ) -> subprocess.CompletedProcess[str]:
     """
-    Run `scan_delta(table).collect()` in a process with 4 GB of address space.
+    Run `scan_delta(table).collect()` in a process with 8 GB of address space.
 
-    An allocation that aborts the process shows as a negative return code, and cannot
-    take the machine down with it.
+    A plain run peaks at about 4.6 GB of address space (thread stacks, arenas). The
+    1 TB the malformed tables ask for cannot be allocated: an abort of the process
+    shows as a negative return code, and the limit keeps a regression from taking the
+    machine down with it.
     """
     code = (
         "import sys, polars as pl\n"
@@ -1385,7 +1387,7 @@ def _scan_in_a_limited_process(
     def limit() -> None:
         import resource
 
-        resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+        resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
 
     env = {k: v for k, v in os.environ.items() if k != "POLARS_DELTA_PLANNER"}
     if planner is not None:
