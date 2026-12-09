@@ -16,6 +16,7 @@ use polars_io_ext_ffi::delta_v1::{Output, Request, SnapshotHandle};
 use crate::delta::host::{Host, PluginResult};
 use crate::delta::snapshot::Table;
 
+#[allow(dead_code, reason = "the contract export calls it")]
 mod dv;
 mod error;
 mod files;
