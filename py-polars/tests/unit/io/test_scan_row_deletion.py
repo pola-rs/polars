@@ -12,6 +12,7 @@ import pytest
 
 import polars as pl
 from polars.testing import assert_frame_equal
+from tests.unit.io.conftest import normalize_path_separator_pl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1528,7 +1529,7 @@ def _position_scan(
         ],
         schema={"v": pl.Int64, "path": pl.String, "pos": pl.get_index_type()},
         orient="row",
-    )
+    ).with_columns(normalize_path_separator_pl(pl.col("path")))
     return q, expect
 
 
