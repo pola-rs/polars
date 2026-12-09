@@ -711,15 +711,45 @@ fn is_sorted_rec(
             let input_sorted = rec!(input);
             let input_schema = ir_arena.get(input).schema(ir_arena);
 
-            // We can keep a sorted column if it was kept and not changed.
-            let amort_passed_columns = names_set_scratch.get();
-            amort_passed_columns.extend(expr.iter().filter_map(|e| {
-                let column = into_column(e.node(), expr_arena)?;
-                (column == e.output_name()).then(|| column.clone())
-            }));
+            // A column passed through under any name keeps its facts under that name. When a
+            // column is passed through more than once, prefer the copy keeping its name.
+            let mut passed: Vec<(&PlSmallStr, &PlSmallStr)> = Vec::new();
+            for e in expr.iter() {
+                let Some(column) = into_column(e.node(), expr_arena) else {
+                    continue;
+                };
+                match passed.iter_mut().find(|(c, _)| *c == column) {
+                    Some(entry) => {
+                        if column == e.output_name() {
+                            entry.1 = e.output_name();
+                        }
+                    },
+                    None => passed.push((column, e.output_name())),
+                }
+            }
+            let rename = |c: &PlSmallStr| {
+                passed
+                    .iter()
+                    .find(|(i, _)| *i == c)
+                    .map(|(_, o)| (*o).clone())
+            };
             let kept = input_sorted
                 .as_ref()
-                .map(|s| s.retain(|c| amort_passed_columns.contains(c)))
+                .map(|s| IRSorted {
+                    list: s
+                        .list
+                        .iter()
+                        .map_while(|k| {
+                            Some(ColOrder::new(rename(&k.column)?, k.kind, k.nulls_last))
+                        })
+                        .collect(),
+                    parted_sets: s
+                        .parted_sets
+                        .iter()
+                        .filter_map(|set| set.iter().map(&rename).collect::<Option<Arc<[_]>>>())
+                        .collect(),
+                    constants: s.constants.iter().filter_map(rename).collect(),
+                })
                 .unwrap_or_default();
             let new_constants = expr_constants(expr, expr_arena, input_sorted.as_ref());
             let kept = if kept.list.is_empty() {

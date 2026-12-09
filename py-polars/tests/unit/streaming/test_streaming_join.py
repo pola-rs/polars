@@ -22,6 +22,7 @@ from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric.strategies.core import column, dataframes
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from polars._typing import (
@@ -504,6 +505,43 @@ def test_merge_join_ignores_projected_out_dataframe_columns() -> None:
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("project", "keys"),
+    [
+        (lambda q: q.rename({"a": "x", "b": "y"}), ["x", "y"]),
+        (lambda q: q.rename({"b": "y"}), ["a", "y"]),
+        (lambda q: q.select(x="a", y="b", c="c"), ["x", "y"]),
+        (lambda q: q.select(a="b", b="a"), ["b", "a"]),
+        (lambda q: q.select("a", pl.col("a").alias("x"), "b"), ["a", "b"]),
+        (lambda q: q.select(pl.col("a").alias("x"), "a", "b"), ["a", "b"]),
+    ],
+    ids=["full", "partial", "select", "swap", "dup_kept_name", "dup_first_alias"],
+)
+def test_renamed_sorted_keys_still_merge_join(
+    project: Callable[[pl.LazyFrame], pl.LazyFrame], keys: list[str]
+) -> None:
+    left = pl.LazyFrame(
+        {"a": [1, 1, 2], "b": [1, 2, 1], "c": [1.0, 2.0, 3.0]}
+    ).set_sorted("a", "b")
+    right = (
+        pl.LazyFrame(
+            {k: [1, 1, 2] if i == 0 else [1, 2, 1] for i, k in enumerate(keys)}
+        )
+        .with_columns(z=pl.lit(4.0))
+        .set_sorted(*keys)
+    )
+    q = project(left).join(right, on=keys)
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+
+    assert "merge-join" in dot, "merge-join not used in plan"
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+    assert q.collect(engine="streaming").height == 3
 
 
 @pytest.mark.parametrize(
