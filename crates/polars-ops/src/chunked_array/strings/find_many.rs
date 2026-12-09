@@ -162,7 +162,7 @@ pub fn extract_many(
         (1, _) => match ca.get(0) {
             None => Ok(ListChunked::full_null_with_dtype(
                 ca.name().clone(),
-                ca.len(),
+                patterns.len(),
                 &DataType::String,
             )),
             Some(val) => {

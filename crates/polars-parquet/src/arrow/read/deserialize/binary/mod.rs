@@ -9,7 +9,7 @@ use polars_error::PolarsResult;
 use super::utils::dict_indices_decoder;
 use super::{Filter, PredicateFilter};
 use crate::parquet::encoding::{Encoding, hybrid_rle};
-use crate::parquet::error::ParquetResult;
+use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::page::{DataPage, DictPage, split_buffer};
 use crate::read::deserialize::utils::{self};
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
@@ -171,9 +171,9 @@ impl utils::Decoder for BinaryDecoder {
             unimplemented!()
         }
 
+        let num_rows = utils::StateTranslation::num_rows(&state.translation);
         let mut target = Vec::new();
-        let mut offsets =
-            Vec::with_capacity(utils::StateTranslation::num_rows(&state.translation) + 1);
+        let mut offsets = Vec::with_capacity(num_rows + 1);
 
         match state.translation {
             StateTranslation::Plain(iter) => {
@@ -185,20 +185,24 @@ impl utils::Decoder for BinaryDecoder {
             },
         }
 
+        if offsets.len() - 1 < num_rows {
+            return Err(ParquetError::oos(
+                "Binary page has fewer values than expected",
+            ));
+        }
+
         if let Some(Filter::Range(slice)) = &filter
             && (slice.start > 0 || slice.end < offsets.len() - 1)
         {
-            let mut new_target = Vec::new();
-            let mut new_offsets = Vec::new();
+            let end = slice.end.min(offsets.len() - 1);
+            let buffer_start = offsets[slice.start];
+            let buffer_end = offsets[end];
 
-            let buffer_start = offsets[slice.start] as usize;
-            let buffer_end = offsets[slice.end.min(offsets.len() - 1)] as usize;
-
-            new_target.extend(target.drain(buffer_start..buffer_end));
-            new_offsets.extend(offsets.drain(slice.start..slice.end.min(offsets.len() - 1)));
-
-            target = new_target;
-            offsets = new_offsets;
+            target = target[buffer_start as usize..buffer_end as usize].to_vec();
+            offsets = offsets[slice.start..=end]
+                .iter()
+                .map(|o| o - buffer_start)
+                .collect();
         }
 
         let values = target.into();
