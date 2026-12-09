@@ -641,6 +641,20 @@ async fn resolve_planning_footers(_scan_ir: &mut IR, _statistics: bool) -> Polar
     Ok(())
 }
 
+/// Drops the computed columns not in `output_schema` and returns their names.
+fn drop_unprojected_computed_columns(
+    args: &mut UnifiedScanArgs,
+    output_schema: &polars_core::schema::Schema,
+) -> Vec<PlSmallStr> {
+    let file_row_position = args
+        .file_row_position
+        .take_if(|name| !output_schema.contains(name));
+    let file_ids = (args.source_metadata.file_ids)
+        .take_if(|f| !output_schema.contains(&f.name))
+        .map(|f| f.name);
+    file_row_position.into_iter().chain(file_ids).collect()
+}
+
 /// Rebuild the outer scan from a dataset expansion, leaving footers unresolved.
 fn rebuild_scan_from_expanded(
     scan_ir: &mut IR,
@@ -727,8 +741,10 @@ fn rebuild_scan_from_expanded(
     (unified_scan_args.source_metadata).validate(resolved_sources.len())?;
     // After projection pushdown, keep only the computed columns it kept.
     if let Some(output_schema) = output_schema.as_ref() {
-        (unified_scan_args.file_row_position).take_if(|n| !output_schema.contains(n));
-        (unified_scan_args.source_metadata.file_ids).take_if(|f| !output_schema.contains(&f.name));
+        for name in drop_unprojected_computed_columns(unified_scan_args, output_schema) {
+            // Not a file column either: a file column of that name is extra.
+            Arc::make_mut(&mut file_info.schema).shift_remove(&name);
+        }
     }
 
     // Without statistics (e.g. `use_metadata_statistics=False`) no files are skipped.

@@ -558,6 +558,22 @@ def test_python_dataset_derived_columns(tmp_path: Path) -> None:
     assert_frame_equal(lf.select("v").collect(), expect.select("v"))
 
 
+@pytest.mark.parametrize("name", ["f", "p"])
+def test_python_dataset_derived_columns_file_column(tmp_path: Path, name: str) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i], name: [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    # A file column named as a computed column is extra, also when pruned.
+    for q in [lf, lf.select("v")]:
+        with pytest.raises(pl.exceptions.SchemaError, match="extra column in file"):
+            q.collect()
+
+
 def test_python_dataset_derived_columns_wrong_count(tmp_path: Path) -> None:
     paths = []
     for i in range(2):
