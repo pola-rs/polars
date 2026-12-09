@@ -235,7 +235,11 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "diff")]
     fn lst_diff(&self, n: i64, null_behavior: NullBehavior) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
-        ca.try_apply_amortized(|s| diff(s.as_ref(), n, null_behavior))
+        // `diff` changes the inner dtype (for example `UInt32` -> `Int64`,
+        // `Datetime` -> `Duration`). Pass that dtype into the builder so an
+        // all-null chunk does not fall back to `List(Null)`.
+        let inner = list_diff_inner_dtype(ca.inner_dtype());
+        ca.try_apply_amortized(&inner, |s| diff(s.as_ref(), n, null_behavior))
     }
 
     fn lst_shift(&self, periods: &Column) -> PolarsResult<ListChunked> {
@@ -582,6 +586,100 @@ pub trait ListNameSpaceImpl: AsList {
 }
 
 impl ListNameSpaceImpl for ListChunked {}
+
+/// Inner dtype of `list.diff`, matching the planner and the series `diff` returns.
+#[cfg(feature = "diff")]
+fn list_diff_inner_dtype(inner: &DataType) -> DataType {
+    match inner {
+        DataType::Datetime(tu, _) => DataType::Duration(*tu),
+        DataType::Date => DataType::Duration(TimeUnit::Microseconds),
+        DataType::Time => DataType::Duration(TimeUnit::Nanoseconds),
+        DataType::UInt64 | DataType::UInt32 => DataType::Int64,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt8 => DataType::Int16,
+        #[cfg(feature = "dtype-decimal")]
+        DataType::Decimal(_, scale) => {
+            DataType::Decimal(polars_compute::decimal::DEC128_MAX_PREC, *scale)
+        },
+        inner => inner.clone(),
+    }
+}
+
+#[cfg(all(test, feature = "diff"))]
+mod tests {
+    use super::*;
+
+    fn list_of(name: &'static str, rows: Vec<Option<Series>>) -> ListChunked {
+        let mut ca: ListChunked = rows.into_iter().collect();
+        ca.rename(PlSmallStr::from_static(name));
+        ca
+    }
+
+    #[test]
+    fn test_lst_diff_all_null_keeps_inner_dtype() {
+        let ca =
+            ListChunked::full_null_with_dtype(PlSmallStr::from_static("b"), 2, &DataType::Int64);
+        let out = ca.lst_diff(1, NullBehavior::Ignore).unwrap();
+        assert_eq!(out.dtype(), &DataType::List(Box::new(DataType::Int64)));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.null_count(), 2);
+        assert!(out.get_as_series(0).is_none());
+        assert!(out.get_as_series(1).is_none());
+    }
+
+    #[test]
+    fn test_lst_diff_null_only_chunks_keep_inner_dtype() {
+        let mut ca =
+            ListChunked::full_null_with_dtype(PlSmallStr::from_static("b"), 2, &DataType::Int64);
+        ca.append(&ListChunked::full_null_with_dtype(
+            PlSmallStr::from_static("b"),
+            1,
+            &DataType::Int64,
+        ))
+        .unwrap();
+        assert!(ca.chunks().len() > 1);
+
+        let out = ca.lst_diff(1, NullBehavior::Ignore).unwrap();
+        assert_eq!(out.dtype(), &DataType::List(Box::new(DataType::Int64)));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.null_count(), 3);
+    }
+
+    #[test]
+    fn test_lst_diff_values_and_trailing_nulls() {
+        let ca = list_of(
+            "b",
+            vec![
+                Some(Series::new(PlSmallStr::EMPTY, &[1i64, 2])),
+                Some(Series::new(PlSmallStr::EMPTY, &[3i64])),
+                None,
+                None,
+            ],
+        );
+        let out = ca.lst_diff(1, NullBehavior::Ignore).unwrap();
+        assert_eq!(out.dtype(), &DataType::List(Box::new(DataType::Int64)));
+        assert_eq!(
+            out.get_as_series(0)
+                .unwrap()
+                .i64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![None, Some(1)]
+        );
+        assert_eq!(
+            out.get_as_series(1)
+                .unwrap()
+                .i64()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![None]
+        );
+        assert!(out.get_as_series(2).is_none());
+        assert!(out.get_as_series(3).is_none());
+    }
+}
 
 pub fn slice_broadcast_list(
     single_list: Option<Series>,

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use polars_compute::gather::sublist::list::{sublist_gather, sublist_slice_var};
 
+use crate::chunked_array::builder::get_list_builder;
 use crate::chunked_array::flags::StatisticsFlags;
 use crate::prelude::*;
 use crate::series::amortized_iter::{AmortSeries, ArrayBox, unstable_series_container_and_ptr};
@@ -416,37 +417,35 @@ impl ListChunked {
         ca
     }
 
-    /// Try apply a closure `F` elementwise (may change dtype).
-    pub fn try_apply_amortized<F>(&self, mut f: F) -> PolarsResult<Self>
+    /// Try apply a closure `F` elementwise.
+    ///
+    /// `inner_dtype` is the value type of the result. The list builder is created
+    /// with that type, so an input of only null rows stays `List(inner_dtype)`
+    /// instead of collapsing to `List(Null)`. `F` must return series of `inner_dtype`.
+    pub fn try_apply_amortized<F>(&self, inner_dtype: &DataType, mut f: F) -> PolarsResult<Self>
     where
         F: FnMut(AmortSeries) -> PolarsResult<Series>,
     {
         if self.is_empty() {
-            return Ok(self.clone());
+            return Ok(ListChunked::full_null_with_dtype(
+                self.name().clone(),
+                0,
+                inner_dtype,
+            ));
         }
-        let mut fast_explode = self.null_count() == 0;
-        let mut ca: ListChunked = {
-            self.amortized_iter()
-                .map(|opt_v| {
-                    opt_v
-                        .map(|v| {
-                            let out = f(v);
-                            if let Ok(out) = &out {
-                                if out.is_empty() {
-                                    fast_explode = false
-                                }
-                            };
-                            out
-                        })
-                        .transpose()
-                })
-                .collect::<PolarsResult<_>>()?
-        };
-        ca.rename(self.name().clone());
-        if fast_explode {
-            ca.set_fast_explode();
+        let mut builder = get_list_builder(
+            inner_dtype,
+            self.len().saturating_mul(5),
+            self.len(),
+            self.name().clone(),
+        );
+        for opt_v in self.amortized_iter() {
+            match opt_v {
+                Some(v) => builder.append_series(&f(v)?)?,
+                None => builder.append_null(),
+            }
         }
-        Ok(ca)
+        Ok(builder.finish())
     }
 
     /// Try apply a closure `F` to each list element.
