@@ -61,15 +61,14 @@ struct PendingMorsel {
 struct Partition {
     grouper: Box<dyn Grouper>,
     /// The position in the buffer of the last row of each group.
-    last_rows: Vec<u64>,
+    last_rows: Vec<usize>,
     group_idxs: Vec<IdxSize>,
 }
 
 impl Partition {
     /// # Safety
     /// The `idxs` must be ascending and in bounds of the keys.
-    #[allow(clippy::unnecessary_cast)]
-    unsafe fn insert(&mut self, hash_keys: &HashKeys, idxs: &[IdxSize], offset: u64) {
+    unsafe fn insert(&mut self, hash_keys: &HashKeys, idxs: &[IdxSize], offset: usize) {
         self.group_idxs.clear();
         unsafe {
             self.grouper
@@ -79,7 +78,7 @@ impl Partition {
         for (group, idx) in self.group_idxs.iter().zip(idxs) {
             // SAFETY: groups are below `num_groups`.
             unsafe {
-                *self.last_rows.get_unchecked_mut(*group as usize) = offset + *idx as u64;
+                *self.last_rows.get_unchecked_mut(*group as usize) = offset + *idx as usize;
             }
         }
     }
@@ -89,32 +88,52 @@ impl Partition {
 struct LiveRows {
     /// Whole words, with at least one bit past the last row.
     bytes: Vec<u8>,
-    num_live_before_word: Vec<u64>,
+    num_live_before_word: Vec<usize>,
 }
 
 impl LiveRows {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(
+        partitions: &[Partition],
+        num_rows: usize,
+        task_metrics: Option<&TaskMetricAggregator>,
+    ) -> PolarsResult<Self> {
+        // Partitions share bytes, so they set their bits atomically.
+        let bytes = (0..(num_rows / 64 + 1) * 8)
+            .map(|_| AtomicU8::new(0))
+            .collect::<Vec<_>>();
+        let bytes_ref = &bytes;
+        for_each_parallel(partitions, task_metrics, &|partition| async move {
+            for row in &partition.last_rows {
+                bytes_ref[row / 8].fetch_or(1 << (row % 8), Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+        let bytes = bytes
+            .into_iter()
+            .map(AtomicU8::into_inner)
+            .collect::<Vec<_>>();
+
         let mut num_live = 0;
         let num_live_before_word = bytes
             .chunks_exact(8)
             .map(|word| {
                 let before = num_live;
-                num_live += u64::from_le_bytes(word.try_into().unwrap()).count_ones() as u64;
+                num_live += u64::from_le_bytes(word.try_into().unwrap()).count_ones() as usize;
                 before
             })
             .collect();
-        Self {
+        Ok(Self {
             bytes,
             num_live_before_word,
-        }
+        })
     }
 
     /// The number of live rows before `row`.
-    fn num_live_before(&self, row: u64) -> u64 {
-        let word_idx = (row / 64) as usize;
+    fn num_live_before(&self, row: usize) -> usize {
+        let word_idx = row / 64;
         let word = u64::from_le_bytes(self.bytes[8 * word_idx..][..8].try_into().unwrap());
         let live_before_in_word = word & ((1 << (row % 64)) - 1);
-        self.num_live_before_word[word_idx] + live_before_in_word.count_ones() as u64
+        self.num_live_before_word[word_idx] + live_before_in_word.count_ones() as usize
     }
 }
 
@@ -200,92 +219,83 @@ impl UniqueLastSink {
             .iter_mut()
             .flat_map(|pending| pending.drain(..))
             .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(());
+        }
         *self.intake.num_pending_rows.get_mut() = 0;
         // Morsels with the same sequence number come from one pipeline, and the sort keeps them
         // in the order that pipeline received them.
         pending.sort_by_key(|morsel| morsel.seq);
 
-        let mut offset = self.num_buffered_rows as u64;
-        let offsets = pending
-            .iter()
-            .map(|morsel| {
-                let morsel_offset = offset;
-                offset += morsel.df.height() as u64;
-                morsel_offset
-            })
-            .collect::<Vec<_>>();
+        let num_buffered_rows = self.num_buffered_rows;
+        let pending_ref = &pending;
         let partitions = self.partitions.iter_mut().enumerate();
-        let (pending_ref, offsets) = (&pending, &offsets);
         for_each_parallel(partitions, task_metrics, &|(p, partition)| async move {
             let mut all_rows = Vec::new();
-            for (morsel, offset) in pending_ref.iter().zip(offsets) {
+            let mut offset = num_buffered_rows;
+            for morsel in pending_ref {
                 let rows = morsel.rows.as_ref().map(|rows| rows.partition(p));
                 let rows = rows_or_all(rows, &mut all_rows, morsel.df.height());
                 // SAFETY: the rows of a partition are ascending rows of the keys.
-                unsafe { partition.insert(&morsel.hash_keys, rows, *offset) };
+                unsafe { partition.insert(&morsel.hash_keys, rows, offset) };
+                offset += morsel.df.height();
             }
             Ok(())
         })?;
-        self.num_buffered_rows = offset as usize;
         for mut morsel in pending {
+            self.num_buffered_rows += morsel.df.height();
             // Compacting gathers from frames of single chunks.
             self.frames.extend(morsel.df.split_chunks());
         }
         Ok(())
     }
 
-    /// Drops the buffered rows that are not the last of their group, if `force` or if there are
-    /// enough of them.
+    /// Drops the buffered rows that are not the last of their group, if there are enough of them
+    /// or if the input is done.
     fn compact(
         &mut self,
-        force: bool,
+        input_done: bool,
         task_metrics: Option<&TaskMetricAggregator>,
     ) -> PolarsResult<()> {
         let num_groups = self.num_groups();
         let num_superseded = self.num_buffered_rows - num_groups;
-        // Copying the live rows is amortized by the superseded rows it frees.
-        if num_superseded < num_groups.max(self.intake.slack_rows) && !(force && num_superseded > 0)
-        {
+        let min_superseded = if input_done {
+            1
+        } else {
+            // Copying the live rows is amortized by the superseded rows it frees.
+            num_groups.max(self.intake.slack_rows)
+        };
+        if num_superseded < min_superseded {
             return Ok(());
         }
 
-        // Partitions share bytes, so they set their bits atomically.
-        let live = (0..(self.num_buffered_rows / 64 + 1) * 8)
-            .map(|_| AtomicU8::new(0))
-            .collect::<Vec<_>>();
-        let live_ref = &live;
-        for_each_parallel(&self.partitions, task_metrics, &|partition| async move {
-            for row in &partition.last_rows {
-                live_ref[(row / 8) as usize].fetch_or(1 << (row % 8), Ordering::Relaxed);
-            }
-            Ok(())
-        })?;
-        let live = LiveRows::new(live.into_iter().map(AtomicU8::into_inner).collect());
+        let live = &LiveRows::new(&self.partitions, self.num_buffered_rows, task_metrics)?;
+        let num_tasks = self.partitions.len();
+        if input_done {
+            // Gathering needs the most memory, and the keys are not needed after it.
+            self.partitions.clear();
+        } else {
+            // A row moves to the number of live rows before it.
+            for_each_parallel(
+                &mut self.partitions,
+                task_metrics,
+                &|partition| async move {
+                    for row in &mut partition.last_rows {
+                        *row = live.num_live_before(*row);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
 
-        // A row moves to the number of live rows before it.
-        let live = &live;
-        for_each_parallel(
-            &mut self.partitions,
-            task_metrics,
-            &|partition| async move {
-                for row in &mut partition.last_rows {
-                    *row = live.num_live_before(*row);
-                }
-                Ok(())
-            },
-        )?;
-
-        // Each task gathers a run of frames into one frame.
-        let rows_per_task = self.num_buffered_rows.div_ceil(self.partitions.len());
+        // A task gathers a run of frames into one frame, which bounds the number of frames.
+        let rows_per_task = self.num_buffered_rows.div_ceil(num_tasks);
         let mut runs: Vec<(usize, Vec<DataFrame>)> = Vec::new();
         let mut offset = 0;
-        let mut run_rows = rows_per_task;
         for frame in self.frames.drain(..) {
-            if run_rows >= rows_per_task {
+            if offset >= runs.len() * rows_per_task {
                 runs.push((offset, Vec::new()));
-                run_rows = 0;
             }
-            run_rows += frame.height();
             offset += frame.height();
             runs.last_mut().unwrap().1.push(frame);
         }
@@ -294,9 +304,8 @@ impl UniqueLastSink {
         let runs = runs.into_iter().zip(&mut frames);
         for_each_parallel(runs, task_metrics, &|((start, frames), out)| async move {
             let end = start + frames.iter().map(|frame| frame.height()).sum::<usize>();
-            let num_live = live.num_live_before(end as u64) - live.num_live_before(start as u64);
             let mut builder = DataFrameBuilder::new(schema.clone());
-            builder.reserve(num_live as usize);
+            builder.reserve(live.num_live_before(end) - live.num_live_before(start));
             let mut offset = start;
             let mut idxs = Vec::new();
             for frame in frames {
