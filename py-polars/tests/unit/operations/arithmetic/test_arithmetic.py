@@ -1514,6 +1514,72 @@ def test_truediv_float_decimal_schema(float_dtype: PolarsDataType) -> None:
     assert_frame_equal(lf.collect(), expected)
 
 
+def test_truediv_by_null_schema() -> None:
+    lf = pl.LazyFrame(
+        {
+            "b": [True],
+            "d": pl.Series([2]).cast(pl.Decimal(10, 2)),
+            "n": pl.Series([None], dtype=pl.Null),
+        }
+    ).select(b=pl.col.b / pl.col.n, d=pl.col.d / pl.col.n)
+    assert_schema_equal(lf.collect_schema(), lf.collect().schema)
+
+
+@pytest.mark.parametrize("float_dtype", [pl.Float16, pl.Float32])
+def test_truediv_float_literal_by_float_schema(float_dtype: PolarsDataType) -> None:
+    lf = pl.LazyFrame({"f": [4.0]}, schema={"f": float_dtype}).select(r=2.0 / pl.col.f)
+    assert lf.collect_schema()["r"] == float_dtype
+    assert lf.collect()["r"].dtype == float_dtype
+
+
+def test_truediv_by_list_operand_order_schema() -> None:
+    lf = pl.LazyFrame({"n": pl.Series([None], dtype=pl.Null), "l": [[True]]}).select(
+        r=pl.col.n / pl.col.l
+    )
+    assert lf.collect_schema()["r"] == pl.List(pl.Float64)
+    assert lf.collect()["r"].dtype == pl.List(pl.Float64)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("i", "l_dur"),
+        ("l_dur", "i"),
+        ("a_dur", "i"),
+        ("l", "a"),
+        ("a", "l"),
+        ("s", "l"),
+        ("l", "s"),
+        ("a", "s"),
+        ("d", "l"),
+        ("l", "d"),
+        ("a", "d"),
+        ("s", "b"),
+        ("s", "d"),
+        ("s", "n"),
+        ("n", "s"),
+        ("n", "dur"),
+    ],
+)
+def test_truediv_unsupported_raises_in_schema(left: str, right: str) -> None:
+    lf = pl.LazyFrame(
+        {
+            "i": [2],
+            "b": [True],
+            "d": pl.Series([2]).cast(pl.Decimal(10, 2)),
+            "n": pl.Series([None], dtype=pl.Null),
+            "dur": [timedelta(days=1)],
+            "l": [[2]],
+            "l_dur": [[timedelta(days=1)]],
+            "a": pl.Series([[2]], dtype=pl.Array(pl.Int64, 1)),
+            "a_dur": pl.Series([[timedelta(days=1)]], dtype=pl.Array(pl.Duration, 1)),
+            "s": [{"x": 2.0}],
+        }
+    ).select(r=pl.col(left) / pl.col(right))
+    with pytest.raises(InvalidOperationError):
+        lf.collect_schema()
+
+
 def test_reflected_arithmetic_series_27752() -> None:
     lhs = pl.Series("lhs", [2, 3, 4])
     rhs = pl.Series("rhs", [-5, 7, 9])
