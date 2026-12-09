@@ -33,68 +33,31 @@ pub fn plan(host: Host, request: &Request) -> PluginResult<Output> {
         }
     };
     let t0 = std::time::Instant::now();
-    let table = match request.snapshot {
-        Some(handle) => {
-            // SAFETY: a live handle from `plan` (the host keeps it until it releases it).
-            let table = unsafe {
-                Arc::increment_strong_count(handle.0 as *const Table);
-                Arc::from_raw(handle.0 as *const Table)
-            };
-            let version = table.snapshot.version() as i64;
-            if request.version.is_some_and(|v| v != version) {
-                return Err(FfiError::new(
-                    FfiErrorKind::INVALID_ARGUMENT,
-                    format!(
-                        "snapshot handle is at version {version}, the request names version {:?}",
-                        request.version
-                    ),
-                ));
-            }
-            table
-        },
-        None => Arc::new(Table::open(
-            host,
-            &request.table_uri,
-            request.version,
-            &request.storage_options,
-        )?),
-    };
+    let table = Arc::new(Table::open_at(
+        host,
+        &request.table_uri,
+        request.version,
+        request.timestamp_ms,
+        &request.storage_options,
+    )?);
     let header = table.header();
     log(format!(
-        "delta: snapshot at version {} {} in {:.1} ms ({})",
+        "delta: snapshot at version {} built in {:.1} ms",
         header.version,
-        if request.snapshot.is_some() {
-            "reused"
-        } else {
-            "built"
-        },
         t0.elapsed().as_secs_f64() * 1e3,
-        if request.schema_only {
-            "schema only"
-        } else {
-            "full"
-        }
     ));
 
     let schema = table.arrow_schema()?;
     let ffi_schema = FFI_ArrowSchema::try_from(DataType::Struct(schema.fields().clone()))
         .map_err(|e| FfiError::new(FfiErrorKind::OTHER, e.to_string()))?;
 
-    let files = if request.schema_only {
-        // Released from the start: no file replay.
-        ArrowArrayStream {
-            get_schema: None,
-            get_next: None,
-            get_last_error: None,
-            release: None,
-            private_data: std::ptr::null_mut(),
-        }
-    } else {
-        // File planning comes with the file table.
-        return Err(FfiError::new(
-            FfiErrorKind::NOT_IMPLEMENTED,
-            "delta: planning files is not implemented",
-        ));
+    // The file table comes with the next change: a released stream until then.
+    let files = ArrowArrayStream {
+        get_schema: None,
+        get_next: None,
+        get_last_error: None,
+        release: None,
+        private_data: std::ptr::null_mut(),
     };
     Ok(Output {
         snapshot: handle_of(table),
@@ -119,46 +82,109 @@ mod tests {
     }
 
     #[test]
-    fn schema_only_plan() {
+    fn plan_header_and_schema() {
         let host = TestHost::new();
         let request = Request {
             table_uri: fixture("spark-delta-table"),
-            schema_only: true,
             ..Default::default()
         };
         let out = plan(host.host(), &request).unwrap();
         assert_eq!((out.header.version, out.header.min_reader_version), (1, 1));
-        // A schema-only request has no stream (released from the start).
-        assert!(out.files.release.is_none());
         let s =
             Schema::try_from(&unsafe { out.schema.transmute_into::<FFI_ArrowSchema>() }).unwrap();
         assert_eq!(s.fields().len(), 3);
         release(out.snapshot);
     }
 
-    #[test]
-    fn a_snapshot_handle_is_reused() {
-        let host = TestHost::new();
-        let mut request = Request {
-            table_uri: fixture("spark-delta-table"),
-            schema_only: true,
-            ..Default::default()
-        };
-        let first = plan(host.host(), &request).unwrap();
-        // Planning at the handle: same version, and no new snapshot is opened.
-        request.snapshot = Some(first.snapshot);
-        let again = plan(host.host(), &request).unwrap();
-        assert_eq!(again.header.version, first.header.version);
-        assert_eq!(again.snapshot, first.snapshot);
-        // A version that is not the handle's is refused.
-        request.version = Some(0);
-        match plan(host.host(), &request) {
-            Err(e) => assert_eq!(e.kind(), FfiErrorKind::INVALID_ARGUMENT),
-            Ok(_) => panic!("expected an error"),
+    /// A copy of the fixture whose commits have the modification times `times` (ms).
+    fn table_with_commit_times(times: [u64; 2], ict: bool) -> (tempfile::TempDir, String) {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/spark-delta-table");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(root.join("_delta_log")).unwrap();
+        for e in std::fs::read_dir(&src).unwrap().flatten() {
+            if e.path().is_file() {
+                std::fs::copy(e.path(), root.join(e.file_name())).unwrap();
+            }
         }
-        // The handle outlives the host call that made it; each reference is released once.
-        release(again.snapshot);
-        release(first.snapshot);
+        for (i, t) in times.iter().enumerate() {
+            let name = format!("{i:020}.json");
+            let mut text = std::fs::read_to_string(src.join("_delta_log").join(&name)).unwrap();
+            if ict {
+                text = text.replace(
+                    r#""configuration":{}"#,
+                    r#""configuration":{"delta.enableInCommitTimestamps":"true"}"#,
+                );
+            }
+            let path = root.join("_delta_log").join(&name);
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(*t);
+            file.set_modified(time).unwrap();
+        }
+        let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
+        (dir, uri.into())
+    }
+
+    #[test]
+    fn a_timestamp_resolves_to_the_latest_version_at_or_before_it() {
+        let host = TestHost::new();
+        let (_dir, uri) = table_with_commit_times([1_000_000, 2_000_000], false);
+        let at = |ts: i64| {
+            plan(
+                host.host(),
+                &Request {
+                    table_uri: uri.clone(),
+                    timestamp_ms: Some(ts),
+                    ..Default::default()
+                },
+            )
+        };
+        for (ts, version) in [
+            (1_000_000, 0),
+            (1_999_999, 0),
+            (2_000_000, 1),
+            (9_000_000, 1),
+        ] {
+            let out = at(ts).unwrap();
+            assert_eq!(out.header.version, version, "{ts}");
+            release(out.snapshot);
+        }
+        // Before the first commit: left to the host's other route.
+        assert_eq!(
+            at(999_999).err().unwrap().kind(),
+            FfiErrorKind::INVALID_OPERATION
+        );
+        // Both a version and a timestamp is a mistake of the host.
+        let both = plan(
+            host.host(),
+            &Request {
+                table_uri: uri.clone(),
+                version: Some(0),
+                timestamp_ms: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(both.err().unwrap().kind(), FfiErrorKind::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn a_timestamp_on_a_table_with_in_commit_timestamps_is_refused() {
+        let host = TestHost::new();
+        let (_dir, uri) = table_with_commit_times([1_000_000, 2_000_000], true);
+        let err = plan(
+            host.host(),
+            &Request {
+                table_uri: uri,
+                timestamp_ms: Some(2_000_000),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        assert!(err.message().contains("in-commit"), "{}", err.message());
     }
 
     #[test]
