@@ -1,13 +1,15 @@
 //! Delta Lake scan planning over host storage, for the contract `polars.io_plugin.delta.v1`.
 //!
-//! [`plan`] is Kernel's (public API: `Snapshot`) over an `object_store` adapter whose calls go to
-//! the host's storage functions ([`store`]); nothing else in the plugin does IO. Kernel runs its
-//! own executor, so the plugin needs no runtime of its own. The plugin applies no protocol gate:
-//! the header carries the reader version and features for the host to check.
+//! [`plan`] is Kernel's (public API: `Snapshot`, `scan_metadata`) over an `object_store` adapter
+//! whose calls go to the host's storage functions ([`store`]); nothing else in the plugin does IO.
+//! Kernel runs its own executor, so the plugin needs no runtime of its own. The plugin applies no
+//! protocol gate: the header carries the reader version and features for the host to check.
 use std::sync::Arc;
 
 use delta_kernel::arrow::datatypes::DataType;
 use delta_kernel::arrow::ffi::FFI_ArrowSchema;
+use delta_kernel::arrow::ffi_stream::FFI_ArrowArrayStream;
+use delta_kernel::arrow::record_batch::RecordBatchIterator;
 use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema, FfiError, FfiErrorKind};
 use polars_io_ext_ffi::delta_v1::{Output, Request, SnapshotHandle};
 
@@ -15,6 +17,7 @@ use crate::delta::host::{Host, PluginResult};
 use crate::delta::snapshot::Table;
 
 mod error;
+mod files;
 mod host;
 mod snapshot;
 mod store;
@@ -51,14 +54,22 @@ pub fn plan(host: Host<'_>, request: &Request) -> PluginResult<Output> {
     let ffi_schema = FFI_ArrowSchema::try_from(DataType::Struct(schema.fields().clone()))
         .map_err(|e| FfiError::new(FfiErrorKind::OTHER, e.to_string()))?;
 
-    // The file table comes with the next change: a released stream until then.
-    let files = ArrowArrayStream {
-        get_schema: None,
-        get_next: None,
-        get_last_error: None,
-        release: None,
-        private_data: std::ptr::null_mut(),
-    };
+    // One replay of the log, with the statistics of the table's indexed columns.
+    let files = table.files(&log)?;
+    log(format!(
+        "delta: {} files in {} batches",
+        files.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        files.batches.len()
+    ));
+    let t_export = std::time::Instant::now();
+    let reader =
+        RecordBatchIterator::new(files.batches.into_iter().map(Ok), Arc::clone(&files.schema));
+    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+    log(format!(
+        "delta: arrow stream created in {:.2} ms (batches are exported when the host reads them)",
+        t_export.elapsed().as_secs_f64() * 1e3
+    ));
+    let files = unsafe { ArrowArrayStream::transmute_from(stream) };
     Ok(Output {
         snapshot: handle_of(table),
         header: header.into_ffi(),
