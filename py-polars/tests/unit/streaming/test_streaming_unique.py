@@ -150,13 +150,12 @@ def test_streaming_is_first_distinct_many_keys() -> None:
 
 
 @pytest.mark.parametrize("subset", [["k"], ["k", "g"], None])
-# The node compacts its buffer while it is still receiving in both cases, and inserts
-# the larger morsels in parallel.
-@pytest.mark.parametrize(("morsel_size", "n"), [(100, 200_000), (20_000, 2_000_000)])
 def test_streaming_unique_keep_last_maintain_order(
-    subset: list[str] | None, morsel_size: int, n: int, plmonkeypatch: PlMonkeyPatch
+    subset: list[str] | None, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", str(morsel_size))
+    # Small morsels make the node insert and compact in many rounds.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    n = 200_000
     i = pl.int_range(n, eager=True)
     # The keys of the first rows don't occur again, so they must survive every
     # compaction.

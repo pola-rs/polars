@@ -1,10 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::iterator::TrueIdxIter;
-use polars_async::ASYNC;
-use polars_async::primitives::opt_spawned_future::parallelize_first_to_local;
+use polars_async::executor::TaskMetricAggregator;
+use polars_async::parallel::for_each_parallel;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
@@ -15,13 +15,12 @@ use polars_utils::hashing::HashPartitioner;
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::InMemorySourceNode;
+use crate::hash_shuffle::split::{NullRows, SplitRows, rows_or_all, split};
 use crate::morsel::get_ideal_morsel_size;
 
-/// The number of superseded rows below which compacting is not worthwhile, in ideal morsels.
-const MIN_COMPACT_MORSELS: usize = 64;
-
-/// The morsel height below which spawning a task per partition costs more than it saves.
-const MIN_PARALLEL_INSERT_ROWS: usize = 1 << 14;
+/// The number of rows the node receives before it inserts them, and the number of superseded rows
+/// below which compacting is not worthwhile, in ideal morsels.
+const SLACK_MORSELS: usize = 32;
 
 /// A node which keeps the last row of each key, in the order of those rows.
 pub enum UniqueLastNode {
@@ -32,16 +31,30 @@ pub enum UniqueLastNode {
 
 pub struct UniqueLastSink {
     schema: Arc<Schema>,
+    intake: Intake,
+    /// The morsels each pipeline received since they were last inserted.
+    pending: Vec<Vec<PendingMorsel>>,
+    partitions: Vec<Partition>,
+    /// The rows whose keys are in the partitions, in the order they arrived.
+    frames: Vec<DataFrame>,
+    num_buffered_rows: usize,
+}
+
+/// What the pipelines share while they receive.
+struct Intake {
     key_encoder: KeyEncoder,
     random_state: PlRandomState,
     partitioner: HashPartitioner,
-    partitions: Vec<Partition>,
-    /// The rows of the morsel being pushed that belong to each partition.
-    partition_idxs: Vec<Vec<IdxSize>>,
-    /// The buffered rows in the order they arrived.
-    frames: Vec<DataFrame>,
-    num_buffered_rows: usize,
-    min_compact_rows: usize,
+    num_pending_rows: AtomicUsize,
+    slack_rows: usize,
+}
+
+struct PendingMorsel {
+    seq: MorselSeq,
+    df: DataFrame,
+    hash_keys: HashKeys,
+    /// The rows of each partition, unless there is only one partition.
+    rows: Option<SplitRows>,
 }
 
 /// The keys of one hash partition.
@@ -109,10 +122,10 @@ impl UniqueLastNode {
     pub fn new(
         schema: Arc<Schema>,
         keys: &[PlSmallStr],
-        num_partitions: usize,
+        num_pipelines: usize,
     ) -> PolarsResult<Self> {
         let key_encoder = KeyEncoder::new(Arc::new(schema.try_project(keys)?), true, &[]);
-        let partitions = (0..num_partitions)
+        let partitions = (0..num_pipelines)
             .map(|_| Partition {
                 grouper: new_hash_grouper(&key_encoder),
                 last_rows: Vec::new(),
@@ -121,15 +134,57 @@ impl UniqueLastNode {
             .collect();
         Ok(Self::Sink(Box::new(UniqueLastSink {
             schema,
-            key_encoder,
-            random_state: PlRandomState::default(),
-            partitioner: HashPartitioner::new(num_partitions, 0),
+            intake: Intake {
+                key_encoder,
+                random_state: PlRandomState::default(),
+                partitioner: HashPartitioner::new(num_pipelines, 0),
+                num_pending_rows: AtomicUsize::new(0),
+                slack_rows: SLACK_MORSELS * get_ideal_morsel_size(),
+            },
+            pending: (0..num_pipelines).map(|_| Vec::new()).collect(),
             partitions,
-            partition_idxs: vec![Vec::new(); num_partitions],
             frames: Vec::new(),
             num_buffered_rows: 0,
-            min_compact_rows: MIN_COMPACT_MORSELS * get_ideal_morsel_size(),
         })))
+    }
+}
+
+impl Intake {
+    /// Hashes the morsels of one pipeline and keeps them in `pending`, ending the phase once
+    /// enough rows are pending.
+    async fn receive(
+        &self,
+        mut recv: PortReceiver,
+        pending: &mut Vec<PendingMorsel>,
+    ) -> PolarsResult<()> {
+        while let Ok(morsel) = recv.recv().await {
+            let num_pending_rows = self
+                .num_pending_rows
+                .fetch_add(morsel.height(), Ordering::Relaxed);
+            if num_pending_rows + morsel.height() >= self.slack_rows {
+                morsel.source_token().stop();
+            }
+
+            let seq = morsel.seq();
+            let df = morsel.into_df().await;
+            let key_df = df.select(self.key_encoder.schema().iter_names())?;
+            let hash_keys = self
+                .key_encoder
+                .hash_keys(&key_df, self.random_state.clone(), true);
+            let rows = split(
+                &hash_keys,
+                None,
+                &self.partitioner,
+                NullRows::FirstPartition,
+            );
+            pending.push(PendingMorsel {
+                seq,
+                df,
+                hash_keys,
+                rows,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -138,100 +193,90 @@ impl UniqueLastSink {
         self.partitions.iter().map(|p| p.last_rows.len()).sum()
     }
 
-    async fn push(&mut self, mut df: DataFrame) {
-        if df.height() == 0 {
-            return;
-        }
+    /// Moves the pending morsels to the buffer in the order they arrived and inserts their keys.
+    fn insert_pending(&mut self, task_metrics: Option<&TaskMetricAggregator>) -> PolarsResult<()> {
+        let mut pending = self
+            .pending
+            .iter_mut()
+            .flat_map(|pending| pending.drain(..))
+            .collect::<Vec<_>>();
+        *self.intake.num_pending_rows.get_mut() = 0;
+        // Morsels with the same sequence number come from one pipeline, and the sort keeps them
+        // in the order that pipeline received them.
+        pending.sort_by_key(|morsel| morsel.seq);
 
-        let key_df = df.select(self.key_encoder.schema().iter_names()).unwrap();
-        let hash_keys = self
-            .key_encoder
-            .hash_keys(&key_df, self.random_state.clone(), true);
-        hash_keys.gen_idxs_per_partition(
-            &self.partitioner,
-            &mut self.partition_idxs,
-            &mut [],
-            None,
-            true,
-        );
-        let offset = self.num_buffered_rows as u64;
-        if df.height() < MIN_PARALLEL_INSERT_ROWS {
-            for (partition, idxs) in self.partitions.iter_mut().zip(&mut self.partition_idxs) {
-                // SAFETY: the partitioner yields ascending rows of the keys.
-                unsafe { partition.insert(&hash_keys, idxs, offset) };
-                idxs.clear();
+        let mut offset = self.num_buffered_rows as u64;
+        let offsets = pending
+            .iter()
+            .map(|morsel| {
+                let morsel_offset = offset;
+                offset += morsel.df.height() as u64;
+                morsel_offset
+            })
+            .collect::<Vec<_>>();
+        let partitions = self.partitions.iter_mut().enumerate();
+        let (pending_ref, offsets) = (&pending, &offsets);
+        for_each_parallel(partitions, task_metrics, &|(p, partition)| async move {
+            let mut all_rows = Vec::new();
+            for (morsel, offset) in pending_ref.iter().zip(offsets) {
+                let rows = morsel.rows.as_ref().map(|rows| rows.partition(p));
+                let rows = rows_or_all(rows, &mut all_rows, morsel.df.height());
+                // SAFETY: the rows of a partition are ascending rows of the keys.
+                unsafe { partition.insert(&morsel.hash_keys, rows, *offset) };
             }
-        } else {
-            let hash_keys = Arc::new(hash_keys);
-            let tasks = self
-                .partitions
-                .drain(..)
-                .zip(self.partition_idxs.drain(..))
-                .map(|(mut partition, mut idxs)| {
-                    let hash_keys = hash_keys.clone();
-                    async move {
-                        // SAFETY: the partitioner yields ascending rows of the keys.
-                        unsafe { partition.insert(&hash_keys, &idxs, offset) };
-                        idxs.clear();
-                        (partition, idxs)
-                    }
-                });
-            for task in parallelize_first_to_local(TaskPriority::High, None, tasks) {
-                let (partition, idxs) = task.await;
-                self.partitions.push(partition);
-                self.partition_idxs.push(idxs);
-            }
+            Ok(())
+        })?;
+        self.num_buffered_rows = offset as usize;
+        for mut morsel in pending {
+            // Compacting gathers from frames of single chunks.
+            self.frames.extend(morsel.df.split_chunks());
         }
-        self.num_buffered_rows += df.height();
-        // Compacting gathers from frames of single chunks.
-        self.frames.extend(df.split_chunks());
-
-        let live = self.num_groups();
-        let superseded = self.num_buffered_rows - live;
-        // Copying the live rows is amortized by the superseded rows it frees.
-        if superseded >= live.max(self.min_compact_rows) {
-            self.compact().await;
-        }
+        Ok(())
     }
 
-    /// Drops the buffered rows that are not the last of their group.
-    async fn compact(&mut self) {
-        let num_partitions = self.partitions.len();
+    /// Drops the buffered rows that are not the last of their group, if `force` or if there are
+    /// enough of them.
+    fn compact(
+        &mut self,
+        force: bool,
+        task_metrics: Option<&TaskMetricAggregator>,
+    ) -> PolarsResult<()> {
+        let num_groups = self.num_groups();
+        let num_superseded = self.num_buffered_rows - num_groups;
+        // Copying the live rows is amortized by the superseded rows it frees.
+        if num_superseded < num_groups.max(self.intake.slack_rows) && !(force && num_superseded > 0)
+        {
+            return Ok(());
+        }
 
         // Partitions share bytes, so they set their bits atomically.
         let live = (0..(self.num_buffered_rows / 64 + 1) * 8)
             .map(|_| AtomicU8::new(0))
             .collect::<Vec<_>>();
-        let live = Arc::new(live);
-        let tasks = self.partitions.drain(..).map(|partition| {
-            let live = live.clone();
-            async move {
-                for row in &partition.last_rows {
-                    live[(row / 8) as usize].fetch_or(1 << (row % 8), Ordering::Relaxed);
-                }
-                partition
+        let live_ref = &live;
+        for_each_parallel(&self.partitions, task_metrics, &|partition| async move {
+            for row in &partition.last_rows {
+                live_ref[(row / 8) as usize].fetch_or(1 << (row % 8), Ordering::Relaxed);
             }
-        });
-        for task in parallelize_first_to_local(TaskPriority::High, None, tasks) {
-            self.partitions.push(task.await);
-        }
-        let live = live.iter().map(|byte| byte.load(Ordering::Relaxed));
-        let live = Arc::new(LiveRows::new(live.collect()));
+            Ok(())
+        })?;
+        let live = LiveRows::new(live.into_iter().map(AtomicU8::into_inner).collect());
 
         // A row moves to the number of live rows before it.
-        let tasks = self.partitions.drain(..).map(|mut partition| {
-            let live = live.clone();
-            async move {
+        let live = &live;
+        for_each_parallel(
+            &mut self.partitions,
+            task_metrics,
+            &|partition| async move {
                 for row in &mut partition.last_rows {
                     *row = live.num_live_before(*row);
                 }
-                partition
-            }
-        });
-        let remap_tasks = parallelize_first_to_local(TaskPriority::High, None, tasks);
+                Ok(())
+            },
+        )?;
 
         // Each task gathers a run of frames into one frame.
-        let rows_per_task = self.num_buffered_rows.div_ceil(num_partitions);
+        let rows_per_task = self.num_buffered_rows.div_ceil(self.partitions.len());
         let mut runs: Vec<(usize, Vec<DataFrame>)> = Vec::new();
         let mut offset = 0;
         let mut run_rows = rows_per_task;
@@ -244,48 +289,35 @@ impl UniqueLastSink {
             offset += frame.height();
             runs.last_mut().unwrap().1.push(frame);
         }
-        let tasks = runs.into_iter().map(|(start, frames)| {
-            let live = live.clone();
-            let schema = self.schema.clone();
-            async move {
-                let end = start + frames.iter().map(|frame| frame.height()).sum::<usize>();
-                let num_live =
-                    live.num_live_before(end as u64) - live.num_live_before(start as u64);
-                let mut builder = DataFrameBuilder::new(schema);
-                builder.reserve(num_live as usize);
-                let mut offset = start;
-                let mut idxs = Vec::new();
-                for frame in frames {
-                    idxs.clear();
-                    idxs.extend(
-                        TrueIdxIter::new(&live.bytes, offset, frame.height())
-                            .map(|idx| idx as IdxSize),
-                    );
-                    offset += frame.height();
-                    // SAFETY: the indices are below the height of the frame.
-                    unsafe { builder.gather_extend(&frame, &idxs, ShareStrategy::Never) };
-                }
-                builder.freeze()
+        let mut frames = vec![DataFrame::empty(); runs.len()];
+        let schema = &self.schema;
+        let runs = runs.into_iter().zip(&mut frames);
+        for_each_parallel(runs, task_metrics, &|((start, frames), out)| async move {
+            let end = start + frames.iter().map(|frame| frame.height()).sum::<usize>();
+            let num_live = live.num_live_before(end as u64) - live.num_live_before(start as u64);
+            let mut builder = DataFrameBuilder::new(schema.clone());
+            builder.reserve(num_live as usize);
+            let mut offset = start;
+            let mut idxs = Vec::new();
+            for frame in frames {
+                idxs.clear();
+                idxs.extend(
+                    TrueIdxIter::new(&live.bytes, offset, frame.height()).map(|idx| idx as IdxSize),
+                );
+                offset += frame.height();
+                // SAFETY: the indices are below the height of the frame.
+                unsafe { builder.gather_extend(&frame, &idxs, ShareStrategy::Never) };
             }
-        });
-        let gather_tasks = parallelize_first_to_local(TaskPriority::High, None, tasks);
-
-        for task in remap_tasks {
-            self.partitions.push(task.await);
-        }
-        for task in gather_tasks {
-            let frame = task.await;
-            if frame.height() > 0 {
-                self.frames.push(frame);
-            }
-        }
-        self.num_buffered_rows = self.num_groups();
+            *out = builder.freeze();
+            Ok(())
+        })?;
+        self.frames
+            .extend(frames.into_iter().filter(|frame| frame.height() > 0));
+        self.num_buffered_rows = num_groups;
+        Ok(())
     }
 
-    async fn finish(&mut self) -> DataFrame {
-        if self.num_buffered_rows > self.num_groups() {
-            self.compact().await;
-        }
+    fn finish(&mut self) -> DataFrame {
         if self.frames.is_empty() {
             DataFrame::empty_with_schema(&self.schema)
         } else {
@@ -311,11 +343,14 @@ impl ComputeNode for UniqueLastNode {
             *self = Self::Done;
         }
 
-        if let Self::Sink(sink) = self
-            && recv[0] == PortState::Done
-        {
-            let df = ASYNC.block_in_place_on(sink.finish());
-            *self = Self::Source(InMemorySourceNode::new(Arc::new(df), MorselSeq::default()));
+        if let Self::Sink(sink) = self {
+            let input_done = recv[0] == PortState::Done;
+            sink.insert_pending(state.task_metrics())?;
+            sink.compact(input_done, state.task_metrics())?;
+            if input_done {
+                let df = sink.finish();
+                *self = Self::Source(InMemorySourceNode::new(Arc::new(df), MorselSeq::default()));
+            }
         }
 
         match self {
@@ -354,13 +389,13 @@ impl ComputeNode for UniqueLastNode {
         match self {
             Self::Sink(sink) => {
                 assert!(send_ports[0].is_none());
-                let mut recv = recv_ports[0].take().unwrap().serial();
-                join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                    while let Ok(morsel) = recv.recv().await {
-                        sink.push(morsel.into_df().await).await;
-                    }
-                    Ok(())
-                }));
+                let receivers = recv_ports[0].take().unwrap().parallel();
+                assert!(receivers.len() == sink.pending.len());
+                let intake = &sink.intake;
+                for (recv, pending) in receivers.into_iter().zip(&mut sink.pending) {
+                    let task = intake.receive(recv, pending);
+                    join_handles.push(scope.spawn_task(TaskPriority::High, task));
+                }
             },
             Self::Source(source) => source.spawn(scope, &mut [], send_ports, state, join_handles),
             Self::Done => unreachable!(),
