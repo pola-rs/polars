@@ -156,16 +156,16 @@ impl ObjectStore for HostStore {
             let size = self.storage.head(&url).await.map_err(err)?;
             (size, 0..0, Bytes::new())
         } else if let Some(GetRange::Bounded(r)) = options.range {
-            // One request: the host's range read clamps an end past the object's, and no reader
-            // here uses the size of a ranged get, so the meta's size is the end read.
+            // One request: the host's range read clamps an end past the object's, and returns
+            // the whole object's size with the bytes.
             let len = r.end.saturating_sub(r.start);
-            let buf = self
+            let (buf, size) = self
                 .storage
                 .get_range(&url, r.start, len)
                 .await
                 .map_err(err)?;
             let end = r.start + buf.len() as u64;
-            (end, r.start..end, bytes_of(buf))
+            (size, r.start..end, bytes_of(buf))
         } else if let Some(range) = options.range {
             // The size is needed to resolve an open-ended or suffix range (and for the meta).
             let size = self.storage.head(&url).await.map_err(err)?;
@@ -179,7 +179,8 @@ impl ObjectStore for HostStore {
                 .storage
                 .get_range(&url, r.start, r.end - r.start)
                 .await
-                .map_err(err)?;
+                .map_err(err)?
+                .0;
             (size, r, bytes_of(buf))
         } else {
             let bytes = bytes_of(self.storage.get(&url).await.map_err(err)?);
@@ -202,7 +203,7 @@ impl ObjectStore for HostStore {
     ) -> object_store::Result<Vec<Bytes>> {
         let url = self.url(location);
         futures::future::try_join_all(ranges.iter().map(|r| async {
-            let buf = (self
+            let (buf, _) = (self
                 .storage
                 .get_range(&url, r.start, r.end.saturating_sub(r.start))
                 .await)
@@ -332,6 +333,14 @@ mod tests {
             block_on(store.get_range(&x, 2..5)).unwrap().as_ref(),
             b"234"
         );
+        // A bounded get has its range and, separately, the whole object's size.
+        let opts = GetOptions::new().with_range(Some(GetRange::Bounded(2..5)));
+        let got = block_on(store.get_opts(&x, opts)).unwrap();
+        assert_eq!((got.range.clone(), got.meta.size), (2..5, 10));
+        assert_eq!(block_on(got.bytes()).unwrap().as_ref(), b"234");
+        let opts = GetOptions::new().with_range(Some(GetRange::Bounded(8..20)));
+        let got = block_on(store.get_opts(&x, opts)).unwrap();
+        assert_eq!((got.range.clone(), got.meta.size), (8..10, 10));
         // Out of range, as object_store's local store: a start past the end errors, an end
         // past it clamps.
         assert_eq!(

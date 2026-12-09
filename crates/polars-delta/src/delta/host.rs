@@ -83,11 +83,18 @@ impl Storage {
         fut.await.into_result()
     }
 
-    pub async fn get_range(&self, url: &str, offset: u64, length: u64) -> PluginResult<FfiBuf> {
+    /// The bytes of the range, and the size of the whole object (from the same response).
+    pub async fn get_range(
+        &self,
+        url: &str,
+        offset: u64,
+        length: u64,
+    ) -> PluginResult<(FfiBuf, u64)> {
         let fut = unsafe {
             (self.vtable().storage_get_range)(self.0.handle, FfiStr::new(url), offset, length)
         };
-        fut.await.into_result()
+        let r = fut.await.into_result()?;
+        Ok((r.bytes, r.size))
     }
 
     pub async fn head(&self, url: &str) -> PluginResult<u64> {
