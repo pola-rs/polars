@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Int64Array, LargeListArray, RecordBatch,
-    StringArray, StringViewArray, StructArray,
+    Array, ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, StringViewArray,
+    StructArray,
 };
-use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
+use delta_kernel::arrow::buffer::NullBuffer;
 use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::ColumnName;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
 use delta_kernel::schema::{DataType as KernelType, PrimitiveType};
@@ -151,19 +150,15 @@ fn partition_values(
 }
 
 impl Table {
-    /// The file table at this snapshot. `stats_columns` are logical top-level column names;
-    /// those without statistics (or not in the table) are ignored.
-    pub fn files(&self, stats_columns: &[String], log: &dyn Fn(String)) -> PluginResult<Files> {
-        self.files_in(stats_columns, log, false)
+    /// The file table at this snapshot, from one replay of the log, with the statistics of the
+    /// table's indexed columns (`delta.dataSkippingNumIndexedCols`,
+    /// `delta.dataSkippingStatsColumns`), except those of partition columns.
+    pub fn files(&self, log: &dyn Fn(String)) -> PluginResult<Files> {
+        self.files_in(log, false)
     }
 
     /// `files`; `local_percent` admits a local add path with a `%` (see `file_uri`), for tests.
-    fn files_in(
-        &self,
-        stats_columns: &[String],
-        log: &dyn Fn(String),
-        local_percent: bool,
-    ) -> PluginResult<Files> {
+    fn files_in(&self, log: &dyn Fn(String), local_percent: bool) -> PluginResult<Files> {
         let t_all = std::time::Instant::now();
         let kernel_schema = self.snapshot.schema();
         let partition_columns = self
@@ -182,15 +177,6 @@ impl Table {
                 _ => None,
             })
             .collect();
-        let stats_columns: Vec<_> = (stats_columns.iter().enumerate())
-            .filter(|(i, c)| {
-                !partition_columns.contains(c)
-                    && kernel_schema.field(c).is_some()
-                    && !stats_columns[..*i].contains(c)
-            })
-            .map(|(_, c)| ColumnName::new([c]))
-            .collect();
-
         let mut builder = self
             .snapshot
             .clone()
@@ -199,12 +185,9 @@ impl Table {
         if !partition_columns.is_empty() {
             builder = builder.with_partition_values(PartitionValuesOptions::with_struct());
         }
-        let mut stats_schemas = None;
-        if !stats_columns.is_empty() {
-            builder = builder.with_stats(StatsOptions::struct_columns(stats_columns));
-            stats_schemas = (builder.stats_output_schemas())
-                .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
-        }
+        builder = builder.with_stats(StatsOptions::all_struct_with_extra_indexed(vec![]));
+        let stats_schemas = (builder.stats_output_schemas())
+            .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
         let scan = builder
             .build()
             .map_err(|e| from_kernel("cannot build the scan", e))?;
@@ -241,11 +224,21 @@ impl Table {
                 // Kernel leaves the bounds out when no requested column has any (binary).
                 let get = |n: &str| all.iter().find(|f| f.name() == n).map(|f| f.data_type());
                 let empty = DataType::Struct(Fields::empty());
+                // Partition columns have no statistics here.
+                let without_partitions = |dt: &DataType| match dt {
+                    DataType::Struct(f) => DataType::Struct(
+                        f.iter()
+                            .filter(|f| !partition_columns.contains(f.name()))
+                            .cloned()
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
                 get("nullCount").map(|nc| {
                     vec![
-                        get("minValues").unwrap_or(&empty).clone(),
-                        get("maxValues").unwrap_or(&empty).clone(),
-                        nc.clone(),
+                        without_partitions(get("minValues").unwrap_or(&empty)),
+                        without_partitions(get("maxValues").unwrap_or(&empty)),
+                        without_partitions(nc),
                     ]
                 })
             },
@@ -266,20 +259,16 @@ impl Table {
         let has_dvs = (self.header().reader_features)
             .is_some_and(|fs| fs.iter().any(|f| f == "deletionVectors"));
         if has_dvs {
-            let item = Field::new("item", DataType::Boolean, true);
             fields.push(Field::new(
-                "selection_vector",
-                DataType::LargeList(item.into()),
+                "deletion_vector",
+                DataType::Struct(dv_fields()),
                 true,
             ));
         }
         let schema = Arc::new(Schema::new(fields));
 
         let engine = self.engine.as_ref();
-        let dv_engine = has_dvs.then(|| self.caching_engine());
-        let (mut t_replay, mut t_assemble, mut t_dv) = (0.0, 0.0, 0.0);
-        let mut dv_files = 0usize;
-        let mut t_dv_decode = 0.0;
+        let (mut t_replay, mut t_assemble) = (0.0, 0.0);
         let table_root = scan.table_root().clone();
         let mut batches = vec![];
         let mut sms = scan
@@ -406,177 +395,129 @@ impl Table {
                     columns.push(rename(c, dt)?);
                 }
             }
-            t_assemble += ms(t_batch);
-            let t_batch = std::time::Instant::now();
             if has_dvs {
-                refuse_absolute_deletion_vectors(batch, &table_root)?;
-                let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
-                // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
-                // `DV_THREADS` threads (the caching engine reads each DV file once, however many
-                // threads ask for it).
-                let t_decode = std::time::Instant::now();
-                let items: Vec<_> = rows.iter().zip(&counts).collect();
-                let decoded = parallel_map(&items, DV_THREADS, |(f, count)| {
-                    let mask = (f
-                        .dv_info
-                        .get_selection_vector(dv_engine.as_ref(), &table_root))
-                    .map_err(|e| from_kernel("cannot read a deletion vector", e))?;
-                    let Some(mut mask) = mask else {
-                        return Ok(None);
-                    };
-                    // Kernel's mask ends at the last deleted row; rows after it are kept.
-                    // deltalake's own route pads to the row count too, and fails
-                    // without one: left to it.
-                    let Some(n) = count else {
-                        return Err(FfiError::new(
-                            FfiErrorKind::INVALID_OPERATION,
-                            "delta: missing numRecords for a file with a deletion vector"
-                                .to_string(),
-                        ));
-                    };
-                    mask.resize(mask.len().max(*n as usize), true);
-                    Ok(Some(BooleanArray::from(mask)))
-                });
-                t_dv_decode += ms(t_decode);
-                let mut lengths = Vec::with_capacity(decoded.len());
-                let mut valid = Vec::with_capacity(decoded.len());
-                let mut parts: Vec<BooleanArray> = vec![];
-                for mask in decoded {
-                    match mask? {
-                        Some(m) => {
-                            dv_files += 1;
-                            lengths.push(m.len());
-                            valid.push(true);
-                            parts.push(m);
-                        },
-                        None => {
-                            lengths.push(0);
-                            valid.push(false);
-                        },
-                    }
-                }
-                let values = if parts.is_empty() {
-                    Arc::new(BooleanArray::from(Vec::<bool>::new())) as ArrayRef
-                } else {
-                    let refs: Vec<&dyn Array> = parts.iter().map(|a| a as &dyn Array).collect();
-                    delta_kernel::arrow::compute::concat(&refs).map_err(arrow_err)?
-                };
-                let item = Field::new("item", DataType::Boolean, true);
-                let masks = LargeListArray::try_new(
-                    item.into(),
-                    OffsetBuffer::from_lengths(lengths),
-                    values,
-                    Some(NullBuffer::from(valid)),
-                )
-                .map_err(arrow_err)?;
-                columns.push(Arc::new(masks));
+                columns.push(deletion_vectors(batch, &table_root, &counts)?);
             }
-            t_dv += ms(t_batch);
+            t_assemble += ms(t_batch);
             batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(arrow_err)?);
         }
         log(format!(
             "delta: scan_metadata iteration {t_replay:.1} ms (Kernel log replay, visit, selection), \
              partition/stats/path assembly {t_assemble:.1} ms"
         ));
-        if let Some((_, cache)) = &dv_engine {
-            let (reads, bytes, read_ms) = cache.stats();
-            log(format!(
-                "delta: deletion vectors: {dv_files} files with one, {reads} DV files read ({bytes} bytes, \
-                 {read_ms:.1} ms summed read time), Kernel decode (parallel) {t_dv_decode:.1} ms, decode+build {t_dv:.1} ms total"
-            ));
-        }
         log(format!("delta: files() total {:.1} ms", ms(t_all)));
         Ok(Files { schema, batches })
     }
 }
 
-/// Deletion vectors decoded at once.
-const DV_THREADS: usize = 16;
+/// The fields of the `deletion_vector` column (see the contract).
+fn dv_fields() -> Fields {
+    vec![
+        Field::new("storage_type", DataType::Utf8, true),
+        Field::new("path_or_inline_dv", DataType::Utf8, true),
+        Field::new("offset", DataType::Int32, true),
+        Field::new("size_in_bytes", DataType::Int32, true),
+        Field::new("cardinality", DataType::Int64, true),
+    ]
+    .into()
+}
 
-/// `f` over `items` on up to `threads` scoped threads, results in the order of `items`.
-fn parallel_map<T: Sync, R: Send>(
-    items: &[T],
-    threads: usize,
-    f: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads.min(items.len()))
-            .map(|_| {
-                s.spawn(|| {
-                    let mut out = vec![];
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break out };
-                        out.push((i, f(item)));
-                    }
-                })
-            })
-            .collect();
-        // A panic of `f` is the plugin's panic: it reaches `catch_panic`.
-        workers.into_iter().map(|w| w.join().unwrap()).collect()
-    });
-    let mut all: Vec<(usize, R)> = parts.drain(..).flatten().collect();
-    all.sort_unstable_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, r)| r).collect()
+/// The `deletion_vector` column of a batch of Kernel's scan files, from its `deletionVector`
+/// descriptors, which are only read here: nothing is decoded. A table with a vector that
+/// [`dv_masks`](Table::dv_masks) does not read (see [`check_descriptor`]), or one for a file whose
+/// row count is unknown (the mask is padded to it), is left to deltalake.
+fn deletion_vectors(
+    batch: &RecordBatch,
+    table_root: &url::Url,
+    counts: &[Option<i64>],
+) -> PluginResult<ArrayRef> {
+    let dv = batch
+        .column_by_name("deletionVector")
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let child = |name: &str| dv.and_then(|c| c.column_by_name(name).cloned());
+    let kinds = child("storageType");
+    let (Some(kinds), Some(paths), Some(offsets), Some(sizes), Some(cardinalities)) = (
+        kinds,
+        child("pathOrInlineDv"),
+        child("offset"),
+        child("sizeInBytes"),
+        child("cardinality"),
+    ) else {
+        return Err(from_kernel(
+            "scan metadata",
+            KernelError::MissingColumn("deletionVector".into()),
+        ));
+    };
+    let (Some(kind_strings), Some(path_strings)) = (
+        kinds.as_any().downcast_ref::<StringArray>(),
+        paths.as_any().downcast_ref::<StringArray>(),
+    ) else {
+        return Err(from_kernel(
+            "scan metadata",
+            KernelError::generic("deletionVector is not made of strings"),
+        ));
+    };
+    for (i, (kind, path)) in kind_strings.iter().zip(path_strings.iter()).enumerate() {
+        let (Some(kind), Some(path)) = (kind, path) else {
+            continue;
+        };
+        check_descriptor(kind, path, table_root)?;
+        if counts[i].is_none() {
+            return Err(FfiError::new(
+                FfiErrorKind::INVALID_OPERATION,
+                "delta: missing numRecords for a file with a deletion vector".to_string(),
+            ));
+        }
+    }
+    let nulls = NullBuffer::from(
+        (0..kinds.len())
+            .map(|i| kinds.is_valid(i))
+            .collect::<Vec<_>>(),
+    );
+    Ok(Arc::new(
+        StructArray::try_new(
+            dv_fields(),
+            vec![kinds, paths, offsets, sizes, cardinalities],
+            Some(nulls),
+        )
+        .map_err(arrow_err)?,
+    ))
 }
 
 /// Kernel's own client reads an absolute deletion vector (`p`: its path or presigned URL),
 /// bypassing the host's storage; only table-relative (`u`) and inline (`i`) ones are read here.
-/// A table with another kind is left to deltalake.
-fn refuse_absolute_deletion_vectors(
-    batch: &RecordBatch,
-    table_root: &url::Url,
-) -> PluginResult<()> {
-    let dv = batch
-        .column_by_name("deletionVector")
-        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
-    let kinds = dv
-        .and_then(|c| c.column_by_name("storageType"))
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-    let paths = dv
-        .and_then(|c| c.column_by_name("pathOrInlineDv"))
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-    let Some(kinds) = kinds else {
-        return Err(from_kernel(
-            "scan metadata",
-            KernelError::MissingColumn("deletionVector.storageType".into()),
-        ));
-    };
-    if let Some(kind) = kinds.iter().flatten().find(|k| !matches!(*k, "u" | "i")) {
+/// A table-relative descriptor's random prefix is joined onto the root as Kernel does; one that
+/// resolves outside the table (a `..` or a rooted or absolute prefix) is not read either. Both
+/// are left to deltalake.
+pub(crate) fn check_descriptor(kind: &str, path: &str, table_root: &url::Url) -> PluginResult<()> {
+    if !matches!(kind, "u" | "i") {
         return Err(FfiError::new(
             FfiErrorKind::INVALID_OPERATION,
             format!("delta: a deletion vector of storage type {kind:?} is not read natively"),
         ));
     }
-    // A table-relative descriptor's random prefix is joined onto the root as Kernel does; one that
-    // resolves outside the table (a `..` or a rooted or absolute prefix) is left to deltalake.
-    if let Some(paths) = paths {
-        for (kind, path) in kinds.iter().zip(paths.iter()) {
-            let (Some("u"), Some(path)) = (kind, path) else {
-                continue;
-            };
-            let prefix = path.get(..path.len().saturating_sub(20)).unwrap_or(path);
-            let name = "deletion_vector_00000000-0000-0000-0000-000000000000.bin";
-            let rel = if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let inside = table_root.join(&rel).is_ok_and(|u| {
-                u.scheme() == table_root.scheme()
-                    && u.host_str() == table_root.host_str()
-                    && u.port() == table_root.port()
-                    && u.path().starts_with(table_root.path())
-                    && !u.path_segments().is_some_and(|mut s| s.any(|p| p == ".."))
-            });
-            if !inside {
-                return Err(FfiError::new(
-                    FfiErrorKind::INVALID_OPERATION,
-                    format!("delta: a deletion vector path {path:?} leaves the table root"),
-                ));
-            }
-        }
+    if kind != "u" {
+        return Ok(());
+    }
+    let prefix = path.get(..path.len().saturating_sub(20)).unwrap_or(path);
+    let name = "deletion_vector_00000000-0000-0000-0000-000000000000.bin";
+    let rel = if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    };
+    let inside = table_root.join(&rel).is_ok_and(|u| {
+        u.scheme() == table_root.scheme()
+            && u.host_str() == table_root.host_str()
+            && u.port() == table_root.port()
+            && u.path().starts_with(table_root.path())
+            && !u.path_segments().is_some_and(|mut s| s.any(|p| p == ".."))
+    });
+    if !inside {
+        return Err(FfiError::new(
+            FfiErrorKind::INVALID_OPERATION,
+            format!("delta: a deletion vector path {path:?} leaves the table root"),
+        ));
     }
     Ok(())
 }
@@ -633,19 +574,22 @@ fn file_uri(table_root: &url::Url, log_path: &str, local_percent: bool) -> Plugi
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::arrow::array::{Date32Array, Decimal128Array, Float64Array, StringArray};
+    use delta_kernel::arrow::array::{
+        BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array, LargeListArray,
+        StringArray,
+    };
     use delta_kernel::arrow::compute::concat_batches;
+    use polars_io_ext_ffi::delta_v1::DvDescriptor;
 
     use super::*;
     use crate::delta::snapshot::tests::fixture;
     use crate::delta::test_host::TestHost;
 
     /// The file table of a fixture as one batch.
-    pub(crate) fn files(name: &str, version: Option<i64>, stats: &[&str]) -> RecordBatch {
+    pub(crate) fn files(name: &str, version: Option<i64>) -> RecordBatch {
         let host = TestHost::new();
         let table = Table::open(host.host(), &fixture(name), version, &[]).unwrap();
-        let stats: Vec<_> = stats.iter().map(|s| s.to_string()).collect();
-        let f = table.files_in(&stats, &|_| {}, true).unwrap();
+        let f = table.files_in(&|_| {}, true).unwrap();
         let batch = concat_batches(&f.schema, &f.batches).unwrap();
         // Every path is an existing local file.
         for p in col::<StringViewArray>(&batch, "path").iter().flatten() {
@@ -681,13 +625,15 @@ mod tests {
 
     #[test]
     fn no_statistics_no_partitions() {
-        let b = files("spark-delta-table", None, &[]);
-        assert_eq!(names(&b), ["path", "size", "num_records"]);
+        let b = files("spark-delta-table", None);
+        // The indexed columns have statistics columns, null where the files have none.
+        assert_eq!(
+            names(&b),
+            ["path", "size", "num_records", "min", "max", "null_count"]
+        );
         assert_eq!(b.num_rows(), 2);
         assert_eq!(col::<Int64Array>(&b, "num_records").null_count(), 2);
-        assert_eq!(files("spark-delta-table", Some(0), &[]).num_rows(), 1);
-        // Requested, but the files have no statistics: the columns are there, with nulls.
-        let b = files("spark-delta-table", None, &["age"]);
+        assert_eq!(files("spark-delta-table", Some(0)).num_rows(), 1);
         assert_eq!(
             sub::<delta_kernel::arrow::array::Int32Array>(&b, "min", "age").null_count(),
             2
@@ -696,8 +642,19 @@ mod tests {
 
     #[test]
     fn partition_values_are_typed_and_paths_stay_escaped() {
-        let b = files("partitioned", None, &[]);
-        assert_eq!(names(&b), ["path", "size", "num_records", "partition"]);
+        let b = files("partitioned", None);
+        assert_eq!(
+            names(&b),
+            [
+                "path",
+                "size",
+                "num_records",
+                "partition",
+                "min",
+                "max",
+                "null_count"
+            ]
+        );
         let p = sub::<StringArray>(&b, "partition", "p");
         let d = sub::<Date32Array>(&b, "partition", "d");
         let mut got: Vec<_> = (0..b.num_rows())
@@ -731,13 +688,12 @@ mod tests {
                 .flatten()
                 .any(|p| p.contains("/p=100%25%2Fx/") && !p.starts_with("file:"))
         );
-        assert_eq!(files("partitioned", Some(0), &[]).num_rows(), 1);
+        assert_eq!(files("partitioned", Some(0)).num_rows(), 1);
     }
 
     #[test]
     fn typed_statistics() {
-        let all = ["i", "f", "s", "ts", "ntz", "d", "b", "dec", "missing", "i"];
-        let b = files("stats", Some(0), &all);
+        let b = files("stats", Some(0));
         assert_eq!(
             names(&b),
             ["path", "size", "num_records", "min", "max", "null_count"]
@@ -767,7 +723,7 @@ mod tests {
         assert!(min.iter().all(|f| f.name() != "b") && min.len() == 7);
 
         // The second file is all nulls: counts but no bounds.
-        let b = files("stats", None, &["i"]);
+        let b = files("stats", None);
         assert_eq!(b.num_rows(), 2);
         let nulls: Vec<_> = (0..2)
             .map(|r| {
@@ -778,75 +734,157 @@ mod tests {
             })
             .collect();
         assert!(nulls.contains(&(true, 2)) && nulls.contains(&(false, 1)));
-        // Only a boolean (null counts, no bounds): the counts stay, with empty min and max.
-        let b = files("stats", Some(0), &["b"]);
-        assert_eq!(
-            names(&b),
-            ["path", "size", "num_records", "min", "max", "null_count"]
-        );
+        // A boolean has null counts and no bounds.
+        let b = files("stats", Some(0));
         assert_eq!(sub::<Int64Array>(&b, "null_count", "b").value(0), 1);
-        let DataType::Struct(min) = b
-            .schema()
-            .field_with_name("min")
-            .unwrap()
-            .data_type()
-            .clone()
-        else {
-            panic!()
-        };
-        assert!(min.is_empty());
-        // Statistics columns that are partition columns or unknown leave the columns out.
-        assert_eq!(
-            names(&files("partitioned", None, &["p", "zz"])),
-            ["path", "size", "num_records", "partition"]
-        );
+        // Partition columns have no statistics.
+        let b = files("partitioned", None);
+        for name in ["min", "max", "null_count"] {
+            let DataType::Struct(f) = b
+                .schema()
+                .field_with_name(name)
+                .unwrap()
+                .data_type()
+                .clone()
+            else {
+                panic!()
+            };
+            assert!(
+                f.iter().all(|f| f.name() != "p" && f.name() != "d"),
+                "{name}"
+            );
+        }
     }
 
     #[test]
     fn checkpoint_and_time_travel() {
         // Latest: the checkpoint at version 2 (3 files) and the commit after it.
-        assert_eq!(files("checkpointed", None, &["a"]).num_rows(), 4);
-        let b = files("checkpointed", Some(2), &["a"]);
+        assert_eq!(files("checkpointed", None).num_rows(), 4);
+        let b = files("checkpointed", Some(2));
         assert_eq!(b.num_rows(), 3);
         assert_eq!(col::<Int64Array>(&b, "num_records").values(), &[2, 2, 2]);
         let mut max: Vec<_> = sub::<Int64Array>(&b, "max", "a").values().to_vec();
         max.sort();
         assert_eq!(max, [10, 11, 12]);
-        assert_eq!(files("checkpointed", Some(1), &[]).num_rows(), 2);
+        assert_eq!(files("checkpointed", Some(1)).num_rows(), 2);
+    }
+
+    /// The descriptors of a file table, `None` for a file without a deletion vector.
+    fn descriptors(b: &RecordBatch) -> Vec<Option<DvDescriptor>> {
+        let dv = col::<StructArray>(b, "deletion_vector");
+        let strings = |n: &str| {
+            dv.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let ints = |n: &str| {
+            dv.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+        };
+        let (kind, path) = (strings("storage_type"), strings("path_or_inline_dv"));
+        let (offset, size) = (ints("offset"), ints("size_in_bytes"));
+        let cardinality = dv
+            .column_by_name("cardinality")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let rows = col::<Int64Array>(b, "num_records");
+        (0..b.num_rows())
+            .map(|i| {
+                dv.is_valid(i).then(|| DvDescriptor {
+                    storage_type: kind.value(i).into(),
+                    path_or_inline_dv: path.value(i).into(),
+                    offset: offset.is_valid(i).then(|| offset.value(i)),
+                    size_in_bytes: size.value(i),
+                    cardinality: cardinality.value(i),
+                    num_records: rows.value(i),
+                })
+            })
+            .collect()
+    }
+
+    /// The masks of a file table's deletion vectors, decoded through `dv_masks`.
+    fn masks_of(table: &Table, b: &RecordBatch) -> Vec<Option<Vec<bool>>> {
+        let all = descriptors(b);
+        let given: Vec<_> = all.iter().flatten().cloned().collect();
+        let out = table.dv_masks(&given, &|_| {}).unwrap();
+        let l = col::<LargeListArray>(&out, "selection_vector");
+        assert_eq!(l.len(), given.len());
+        let mut decoded = (0..l.len()).map(|i| {
+            l.value(i)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        });
+        all.iter()
+            .map(|d| d.as_ref().and_then(|_| decoded.next()))
+            .collect()
+    }
+
+    fn table_and_files(name: &str) -> (Table, RecordBatch) {
+        let host = TestHost::new();
+        let table = Table::open(host.host(), &fixture(name), None, &[]).unwrap();
+        let f = table.files_in(&|_| {}, true).unwrap();
+        let b = concat_batches(&f.schema, &f.batches).unwrap();
+        (table, b)
     }
 
     #[test]
-    fn deletion_vectors_are_decoded_to_keep_masks() {
-        use delta_kernel::arrow::array::{BooleanArray, LargeListArray};
-        let masks = |name| {
-            let b = files(name, None, &[]);
-            assert_eq!(names(&b).last(), Some(&"selection_vector"));
-            let l = col::<LargeListArray>(&b, "selection_vector");
-            (0..b.num_rows())
-                .map(|i| {
-                    l.is_valid(i).then(|| {
-                        let v = l.value(i);
-                        v.as_any()
-                            .downcast_ref::<BooleanArray>()
-                            .unwrap()
-                            .iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
+    fn deletion_vectors_are_descriptors_in_the_file_table_and_masks_on_request() {
+        let (table, b) = table_and_files("deletion-vector");
+        assert_eq!(names(&b).last(), Some(&"deletion_vector"));
+        let d = descriptors(&b);
+        assert_eq!(d.len(), 1);
+        let d = d[0].as_ref().unwrap();
         assert_eq!(
-            masks("deletion-vector"),
+            (d.storage_type.as_str(), d.cardinality, d.num_records),
+            ("u", 2, 6)
+        );
+        assert_eq!(
+            masks_of(&table, &b),
             [Some(vec![true, false, true, true, false, true])]
         );
         // Partitioned, with an escaped value in the directory; the mask is as long as the file.
-        assert_eq!(
-            masks("deletion-vector-partitioned"),
-            [Some(vec![false, true, true, false])]
-        );
+        let (table, b) = table_and_files("deletion-vector-partitioned");
+        assert_eq!(masks_of(&table, &b), [Some(vec![false, true, true, false])]);
         // A table without the feature has no column.
-        assert!(!names(&files("partitioned", None, &[])).contains(&"selection_vector"));
+        assert!(!names(&files("partitioned", None)).contains(&"deletion_vector"));
+    }
+
+    #[test]
+    fn masks_are_only_decoded_for_descriptors_the_plugin_reads() {
+        let (table, b) = table_and_files("deletion-vector");
+        let good = descriptors(&b)[0].clone().unwrap();
+        for bad in [
+            DvDescriptor {
+                storage_type: "p".into(),
+                ..good.clone()
+            },
+            DvDescriptor {
+                path_or_inline_dv: format!("../x{}", good.path_or_inline_dv),
+                ..good.clone()
+            },
+        ] {
+            let err = table.dv_masks(&[bad], &|_| {}).err().unwrap();
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
+        }
+        let negative = DvDescriptor {
+            num_records: -1,
+            ..good
+        };
+        let err = table.dv_masks(&[negative], &|_| {}).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        // No descriptors, no masks.
+        assert_eq!(table.dv_masks(&[], &|_| {}).unwrap().num_rows(), 0);
     }
 
     #[test]
@@ -874,7 +912,7 @@ mod tests {
         let host = TestHost::new();
         let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
         let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
-        let err = table.files(&[], &|_| {}).err().unwrap();
+        let err = table.files(&|_| {}).err().unwrap();
         assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
         assert!(err.message().contains("\"p\""), "{}", err.message());
     }
@@ -904,19 +942,21 @@ mod tests {
             }
             let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
             let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
-            let err = table.files(&[], &|_| {}).err().unwrap();
+            // A prefix that stays inside is listed (and is only read by `dv_masks`).
+            let refused = table.files(&|_| {}).err();
             assert_eq!(
-                err.message().contains("leaves the table root"),
+                refused
+                    .as_ref()
+                    .is_some_and(|e| e.message().contains("leaves the table root")),
                 escapes,
-                "{prefix}: {}",
-                err.message()
+                "{prefix}: {:?}",
+                refused.map(|e| e.message())
             );
         }
     }
 
     #[test]
     fn deletion_vectors_are_applied_under_roots_main_cannot_use() {
-        use delta_kernel::arrow::array::{BooleanArray, LargeListArray};
         let src =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/deletion-vector");
         let dir = tempfile::tempdir().unwrap();
@@ -939,19 +979,14 @@ mod tests {
             }
             let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
             let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
-            let f = table.files(&[], &|_| {}).unwrap();
+            let f = table.files(&|_| {}).unwrap();
             let b = concat_batches(&f.schema, &f.batches).unwrap();
-            let l = col::<LargeListArray>(&b, "selection_vector");
             assert_eq!(b.num_rows(), 1, "{name}");
-            let v = l.value(0);
-            let mask: Vec<bool> = v
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap()
-                .iter()
-                .flatten()
-                .collect();
-            assert_eq!(mask, [true, false, true, true, false, true], "{name}");
+            assert_eq!(
+                masks_of(&table, &b),
+                [Some(vec![true, false, true, true, false, true])],
+                "{name}"
+            );
         }
     }
 
@@ -1058,14 +1093,14 @@ mod tests {
     fn a_local_table_with_a_percent_in_a_path_is_refused() {
         let host = TestHost::new();
         let table = Table::open(host.host(), &fixture("partitioned"), None, &[]).unwrap();
-        let err = table.files(&[], &|_| {}).err().unwrap();
+        let err = table.files(&|_| {}).err().unwrap();
         assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
         // The version-0 file is `p=a%2520b/...` too.
         let table = Table::open(host.host(), &fixture("partitioned"), Some(0), &[]).unwrap();
-        assert!(table.files(&[], &|_| {}).is_err());
+        assert!(table.files(&|_| {}).is_err());
         // Without a `%` in any path the table is read.
         let table = Table::open(host.host(), &fixture("spark-delta-table"), None, &[]).unwrap();
-        assert!(table.files(&[], &|_| {}).is_ok());
+        assert!(table.files(&|_| {}).is_ok());
     }
 
     /// Writes the file tables of the fixtures as Arrow IPC files into `$DUMP_DIR`, for comparing
@@ -1076,16 +1111,16 @@ mod tests {
     fn dump_file_tables() {
         use delta_kernel::arrow::ipc::writer::FileWriter;
         let dir = std::path::PathBuf::from(std::env::var("DUMP_DIR").unwrap());
-        let cases: [(&str, &[&str]); 6] = [
-            ("spark-delta-table", &[]),
-            ("partitioned", &[]),
-            ("stats", &["i", "f", "s", "ts", "ntz", "d", "b", "dec"]),
-            ("checkpointed", &["a"]),
-            ("deletion-vector", &["x", "y"]),
-            ("deletion-vector-partitioned", &["x"]),
+        let cases: [&str; 6] = [
+            "spark-delta-table",
+            "partitioned",
+            "stats",
+            "checkpointed",
+            "deletion-vector",
+            "deletion-vector-partitioned",
         ];
-        for (name, stats) in cases {
-            let b = files(name, None, stats);
+        for name in cases {
+            let b = files(name, None);
             let mut w = FileWriter::try_new(
                 std::fs::File::create(dir.join(format!("{name}.arrow"))).unwrap(),
                 &b.schema(),
@@ -1124,7 +1159,7 @@ mod tests {
         let read = |ty: &str, value: &str| {
             let (_dir, uri) = timestamp_table(ty, value);
             let table = Table::open(host.host(), &uri, None, &[]).unwrap();
-            table.files_in(&[], &|_| {}, true).map(|f| f.batches.len())
+            table.files_in(&|_| {}, true).map(|f| f.batches.len())
         };
         for ty in ["timestamp", "timestamp_ntz"] {
             for refused in [
