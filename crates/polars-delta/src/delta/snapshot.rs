@@ -38,7 +38,7 @@ impl Table {
     /// Kernel's snapshot at `version` (the latest if `None`). No file replay.
     #[cfg(test)]
     pub fn open(
-        host: Host,
+        host: Host<'_>,
         table_uri: &str,
         version: Option<i64>,
         storage_options: &[(String, String)],
@@ -51,7 +51,7 @@ impl Table {
     /// the latest if neither is given. A time before the first commit, and a table with
     /// in-commit timestamps, are `INVALID_OPERATION`: the host's other route resolves them.
     pub fn open_at(
-        host: Host,
+        host: Host<'_>,
         table_uri: &str,
         version: Option<i64>,
         timestamp_ms: Option<i64>,
