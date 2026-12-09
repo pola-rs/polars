@@ -324,6 +324,18 @@ fn decode(log_path: &str) -> String {
 fn file_uri(table_root: &url::Url, log_path: &str, local_percent: bool) -> PluginResult<String> {
     let decoded = decode(log_path);
     let err = |e| from_kernel("file path", KernelError::InvalidUrl(e));
+    // Main's route opens the file through object_store, which normalizes a path that does not
+    // parse (a control character, a `.` or `..` or empty segment) into another file's name: such
+    // a path is left to it. A leading or trailing `/` is dropped by `parse`, so it is left too.
+    if decoded.starts_with('/')
+        || decoded.ends_with('/')
+        || object_store::path::Path::parse(&decoded).is_err()
+    {
+        return Err(FfiError::new(
+            FfiErrorKind::INVALID_OPERATION,
+            format!("delta: file path {log_path:?} is not a plain object-store path"),
+        ));
+    }
     if table_root.scheme() == "file" {
         // Main's route does not decode a local add path: it reads the file named by the log's
         // own characters, a `%09` included. That is a known gap there, left for later: this
@@ -543,6 +555,24 @@ mod tests {
             file_uri(&local, "plain.parquet", false).unwrap(),
             "/t/x/plain.parquet"
         );
+        // A path object_store would rewrite to another name is left to main's route.
+        for bad in [
+            "tab\tfile.parquet",
+            "./x",
+            "a//b",
+            "../x",
+            "a/./b",
+            "/x",
+            "x/",
+        ] {
+            for root in [&local, &s3] {
+                assert_eq!(
+                    file_uri(root, bad, false).unwrap_err().kind(),
+                    FfiErrorKind::INVALID_OPERATION,
+                    "{bad:?}"
+                );
+            }
+        }
     }
 
     #[test]
