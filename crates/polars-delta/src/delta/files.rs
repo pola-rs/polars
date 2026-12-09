@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{
-    Array, ArrayRef, BinaryArray, Int64Array, RecordBatch, StringArray, StringViewArray,
-    StructArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    StringViewArray, StructArray, TimestampMicrosecondArray,
 };
 use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::expressions::Scalar;
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions};
 use delta_kernel::schema::{DataType as KernelType, PrimitiveType};
@@ -104,14 +106,68 @@ fn null_empty(array: &ArrayRef) -> ArrayRef {
     array.clone()
 }
 
+/// Whether row `i` of the typed partition column `child` is the value the raw map text `raw` has,
+/// for a column of type `kind`: the text read as the column's type (Kernel's own parse), so
+/// `"007"` is 7. Anything that cannot be shown equal is not: a text that does not parse, an
+/// array of another type, a float of the other zero's sign (`-0.0` against `0.0`); two NaNs are
+/// equal.
+fn typed_equals(kind: &PrimitiveType, raw: &str, child: &ArrayRef, i: usize) -> bool {
+    let Ok(scalar) = kind.parse_scalar(raw) else {
+        return false;
+    };
+    macro_rules! same {
+        ($array:ty, $value:expr) => {
+            child
+                .as_any()
+                .downcast_ref::<$array>()
+                .is_some_and(|a| a.value(i) == $value)
+        };
+    }
+    match scalar {
+        Scalar::Byte(v) => same!(Int8Array, v),
+        Scalar::Short(v) => same!(Int16Array, v),
+        Scalar::Integer(v) => same!(Int32Array, v),
+        Scalar::Long(v) => same!(Int64Array, v),
+        Scalar::Float(v) => child
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .is_some_and(|a| {
+                a.value(i).to_bits() == v.to_bits() || (a.value(i).is_nan() && v.is_nan())
+            }),
+        Scalar::Double(v) => child
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .is_some_and(|a| {
+                a.value(i).to_bits() == v.to_bits() || (a.value(i).is_nan() && v.is_nan())
+            }),
+        Scalar::Boolean(v) => same!(BooleanArray, v),
+        Scalar::Date(v) => same!(Date32Array, v),
+        Scalar::Timestamp(v) | Scalar::TimestampNtz(v) => same!(TimestampMicrosecondArray, v),
+        Scalar::Decimal(d) => {
+            matches!(
+                child.data_type(),
+                DataType::Decimal128(_, s) if i32::from(*s) == i32::from(d.scale())
+            ) && same!(Decimal128Array, d.bits())
+        },
+        Scalar::String(v) => child
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .is_some_and(|a| a.value(i) == v),
+        Scalar::Binary(v) => same!(BinaryArray, v.as_slice()),
+        _ => false,
+    }
+}
+
 /// The `partition` struct column from Kernel's `partitionValues_parsed`. `raw(file, column)` is
-/// the value in the file's partition value map, the protocol's source of truth: Kernel takes a checkpoint's own typed
-/// column as it is, whatever a writer put there, so where the two disagree the table is left to
-/// deltalake's route, which reads the maps.
+/// the value in the file's partition value map, the protocol's source of truth, and `kind(column)`
+/// the column's type: Kernel takes a checkpoint's own typed column as it is, whatever a writer put
+/// there, so where it differs from the map's value (read as the column's type) the table is left
+/// to deltalake's route, which reads the maps.
 fn partition_values(
     parsed: &ArrayRef,
     target: &DataType,
     raw: &dyn Fn(usize, &str) -> Option<String>,
+    kind: &dyn Fn(&str) -> Option<PrimitiveType>,
 ) -> PluginResult<ArrayRef> {
     let renamed = rename(parsed, target)?;
     let s = (renamed.as_any().downcast_ref::<StructArray>())
@@ -127,14 +183,13 @@ fn partition_values(
         return Err(disagree("a file has none".into()));
     }
     for (field, child) in s.fields().iter().zip(&children) {
-        let strings = child.as_any().downcast_ref::<StringArray>();
+        let kind = kind(field.name());
         for i in 0..s.len() {
             // An empty value is a null one, as in `null_empty`.
             let value = raw(i, field.name()).filter(|v| !v.is_empty());
-            let typed = match (&value, child.is_null(i), strings) {
+            let typed = match (&value, child.is_null(i), &kind) {
                 (None, true, _) => continue,
-                (Some(v), false, Some(typed)) => typed.value(i) == v,
-                (Some(_), false, None) => continue,
+                (Some(v), false, Some(kind)) => typed_equals(kind, v, child, i),
                 _ => false,
             };
             if !typed {
@@ -349,6 +404,10 @@ impl Table {
                         )
                     })?;
                 let raw = |i: usize, c: &str| rows[i].partition_values.get(c).cloned();
+                let kind = |c: &str| match kernel_schema.field(c).map(|f| f.data_type()) {
+                    Some(KernelType::Primitive(t)) => Some(t.clone()),
+                    _ => None,
+                };
                 columns.push(partition_values(
                     parsed,
                     schema
@@ -356,6 +415,7 @@ impl Table {
                         .map_err(arrow_err)?
                         .data_type(),
                     &raw,
+                    &kind,
                 )?);
             }
             if let Some(types) = &stats_types {
@@ -665,8 +725,15 @@ mod tests {
             let nulls = valid.map(delta_kernel::arrow::buffer::NullBuffer::from);
             Arc::new(StructArray::new(fields.clone(), columns, nulls))
         };
+        let kind = |c: &str| match c {
+            "p" => Some(PrimitiveType::Long),
+            "q" => Some(PrimitiveType::String),
+            _ => None,
+        };
         let good = typed(vec![1, 2, 3], vec![Some("a"), None, Some("")], None);
-        assert!(partition_values(&good, &target, &files).is_ok());
+        assert!(partition_values(&good, &target, &files, &kind).is_ok());
+        // Another number than the map's text, with the strings in agreement.
+        let number = typed(vec![1, 99, 3], vec![Some("a"), None, Some("")], None);
         // Typed null, the map has a value (a hand-edited checkpoint).
         let null_child = typed(vec![1, 2, 3], vec![None, None, Some("")], None);
         // A value the log has no value for.
@@ -679,10 +746,36 @@ mod tests {
             vec![Some("a"), None, Some("")],
             Some(vec![true, false, true]),
         );
-        for bad in [null_child, extra, other, null_struct] {
-            let err = partition_values(&bad, &target, &files).unwrap_err();
+        for bad in [null_child, extra, other, null_struct, number] {
+            let err = partition_values(&bad, &target, &files, &kind).unwrap_err();
             assert_eq!(err.kind(), FfiErrorKind::INVALID_OPERATION);
         }
+    }
+
+    #[test]
+    fn typed_partition_values_are_compared_as_the_column_type() {
+        let eq =
+            |kind: PrimitiveType, raw: &str, child: ArrayRef| typed_equals(&kind, raw, &child, 0);
+        let int = |v: i32| -> ArrayRef { Arc::new(Int32Array::from(vec![v])) };
+        assert!(eq(PrimitiveType::Integer, "7", int(7)));
+        assert!(eq(PrimitiveType::Integer, "007", int(7)));
+        assert!(!eq(PrimitiveType::Integer, "7", int(99)));
+        // Not a number, or an array of another type.
+        assert!(!eq(PrimitiveType::Integer, "x", int(7)));
+        assert!(!eq(PrimitiveType::Long, "7", int(7)));
+        let double = |v: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![v])) };
+        assert!(eq(PrimitiveType::Double, "1.5", double(1.5)));
+        assert!(eq(PrimitiveType::Double, "-0.0", double(-0.0)));
+        assert!(!eq(PrimitiveType::Double, "-0.0", double(0.0)));
+        assert!(!eq(PrimitiveType::Double, "0.0", double(-0.0)));
+        assert!(eq(PrimitiveType::Double, "NaN", double(f64::NAN)));
+        assert!(!eq(PrimitiveType::Double, "NaN", double(1.0)));
+        let date: ArrayRef = Arc::new(Date32Array::from(vec![19_000]));
+        assert!(eq(PrimitiveType::Date, "2022-01-08", date.clone()));
+        assert!(!eq(PrimitiveType::Date, "2022-01-09", date));
+        let flag: ArrayRef = Arc::new(BooleanArray::from(vec![true]));
+        assert!(eq(PrimitiveType::Boolean, "TRUE", flag.clone()));
+        assert!(!eq(PrimitiveType::Boolean, "false", flag));
     }
 
     #[test]
