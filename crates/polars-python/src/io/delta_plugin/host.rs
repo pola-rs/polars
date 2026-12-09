@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
@@ -13,9 +13,11 @@ use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudOptions, CloudType, object_path_from_str};
 use polars_io_ext_ffi::common::{
-    FfiBuf, FfiError, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec, FutureExt,
+    FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
+    FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{FfiOptionPair, Host, ListEntry, RangeRead, StorageHandle};
+use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
 use crate::io::iceberg_plugin::v1::host::{
@@ -137,13 +139,54 @@ fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 's
     guard_future(name, || {
         let storage = unsafe { storage_arc(storage) };
         let url = str_arg(url).and_then(|u| decode_url_path(&u));
-        spawn_io(async move {
+        let local = url.as_ref().is_ok_and(|u| {
+            matches!(
+                PlRefPath::new(u).scheme(),
+                None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
+            )
+        });
+        let task = async move {
             let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
             let url = url?;
             let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
             f(storage.clone(), loc, url).await.map_err(to_ffi_err)
-        })
+        };
+        if local {
+            spawn_local_io(task)
+        } else {
+            spawn_io(task)
+        }
     })
+}
+
+/// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool
+/// (`spawn_blocking`). The caller of a plan call may itself hold a slot of the Polars runtime's
+/// bounded blocking pool (`POLARS_MAX_BLOCKING_THREAD_COUNT`: the callback of `sink_batches`, a
+/// `collect_async` query) and wait for the read: on that pool the two wait for each other. This
+/// runtime has a blocking pool of its own, which only these reads use.
+static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("polars-delta-local-io")
+        .build()
+        .expect("cannot start the runtime of local Delta reads")
+});
+
+/// `spawn_io` on the runtime of local reads.
+fn spawn_local_io<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
+) -> FfiFuture<FfiResult<T>> {
+    let handle = AbortOnDropHandle(LOCAL_IO.spawn(fut));
+    async move {
+        match handle.await {
+            Ok(result) => result.into(),
+            Err(join_err) => FfiResult::Err(FfiError::new(
+                FfiErrorKind::OTHER,
+                format!("host IO task failed: {join_err}"),
+            )),
+        }
+    }
+    .into_ffi()
 }
 
 /// `exec_with_rebuild_retry_on_err` without the rebuild for `NotFound`: Kernel reads optional
