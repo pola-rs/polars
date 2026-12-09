@@ -61,7 +61,7 @@ rmp-serde = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 slotmap = { workspace = true }
-tokio = { workspace = true, optional = true, features = ["sync"] }
+tokio = { workspace = true, optional = true, features = ["sync", "rt-multi-thread"] }
 uuid = { workspace = true }
 
 [dependencies.polars]
