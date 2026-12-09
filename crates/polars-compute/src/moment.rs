@@ -31,6 +31,7 @@
 
 use num_traits::AsPrimitive;
 use polars_arrow::array::{Array, PrimitiveArray};
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::NativeType;
 use polars_utils::algebraic_ops::*;
 
@@ -624,6 +625,49 @@ where
     if i > 0 {
         f(&left_chunk[..i], &right_chunk[..i]);
     }
+}
+
+/// [`var`] on a borrowed slice of values with an optional validity mask of the same length.
+pub fn var_masked<T>(vals: &[T], mask: Option<BitMask<'_>>) -> VarState
+where
+    T: NativeType + AsPrimitive<f64>,
+{
+    // Valid values only.
+    let mask = mask.filter(|m| m.unset_bits() > 0);
+    if let Some(m) = mask {
+        assert_eq!(vals.len(), m.len());
+    }
+    // Small inputs (many tiny groups) fit a small buffer; `chunk_as_float` zero-fills 1 KB.
+    const SMALL: usize = 16;
+    if vals.len() <= SMALL {
+        let mut buf = [0.0; SMALL];
+        let mut n = 0;
+        for (i, v) in vals.iter().enumerate() {
+            if mask.is_none_or(|m| m.get(i)) {
+                buf[n] = v.as_();
+                n += 1;
+            }
+        }
+        let mut out = VarState::default();
+        out.combine(&VarState::new(&buf[..n]));
+        return out;
+    }
+    let mut out = VarState::default();
+    match mask {
+        Some(mask) => {
+            let it = vals
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| mask.get(*i))
+                .map(|(_, v)| v);
+            chunk_as_float(it, |chunk| out.combine(&VarState::new(chunk)));
+        },
+        None => chunk_as_float(vals.iter().copied(), |chunk| {
+            out.combine(&VarState::new(chunk))
+        }),
+    }
+    out
 }
 
 pub fn var<T>(arr: &PrimitiveArray<T>) -> VarState
