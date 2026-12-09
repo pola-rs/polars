@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import pickle
 import re
@@ -949,9 +950,6 @@ endpoint_url = http://127.0.0.1:54321
 
 
 def _scan_delta_is_native() -> bool:
-    import importlib.util
-    import os
-
     return (
         importlib.util.find_spec("polars_delta") is not None
         and os.environ.get("POLARS_DELTA_PLANNER") != "deltalake"
@@ -2028,6 +2026,7 @@ def test_scan_delta_aggregates_do_not_load_statistics(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Delta statistics are loose: aggregates neither use nor load them.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
     pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
     DeltaTable.create(tmp_path / "empty", pa.schema([("a", pa.int64())]))
@@ -2045,6 +2044,40 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("polars_delta") is None,
+    reason="polars_delta is not installed",
+)
+@pytest.mark.write_disk
+def test_scan_delta_native_aggregates_do_not_load_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # The native route keeps the statistics from its first open, but the builder only
+    # turns them into scan statistics when a filter or a statistics request asks.
+    import polars.io.delta._dataset as dataset
+
+    plmonkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
+    pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
+    calls: list[list[str]] = []
+    extract = dataset._extract_table_statistics_from_delta_add_actions
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs["filter_columns"])
+        return extract(*args, **kwargs)
+
+    plmonkeypatch.setattr(
+        dataset, "_extract_table_statistics_from_delta_add_actions", count
+    )
+    q = pl.scan_delta(tmp_path / "t").select(pl.col("a").max(), pl.len())
+    assert q.collect().row(0) == (3, 3)
+    assert pl.concat([q, q]).collect().rows() == [(3, 3), (3, 3)]
+    assert calls == []
+    # Control: a filter does load them.
+    assert pl.scan_delta(tmp_path / "t").filter(pl.col("a") > 2).collect().height == 1
+    assert calls == [["a"]]
 
 
 @pytest.mark.write_disk

@@ -806,23 +806,7 @@ class DeltaDataset:
         callback = None
         if features is not None and "deletionVectors" in features:
             _check_deltalake_reads_deletion_vectors()
-            masks = self._native_deletion_vectors(table)
-
-            if masks is not None:
-
-                def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
-                    # The paths come from the same table: no normalisation.
-                    return requested_paths.join(
-                        masks, on="path", how="left", maintain_order="left"
-                    ).select("selection_vector")
-
-            else:
-
-                def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
-                    return pl.DataFrame(
-                        {"selection_vector": [None] * len(requested_paths)},
-                        schema={"selection_vector": pl.List(pl.Boolean)},
-                    )
+            callback = self._native_deletion_vector_callback(table)
 
         if verbose:
             eprint(
@@ -840,23 +824,56 @@ class DeltaDataset:
         )
 
     @staticmethod
-    def _native_deletion_vectors(table: _NativeTable) -> pl.DataFrame | None:
-        """The keep masks of the files with a deletion vector, by path."""
+    def _native_deletion_vector_callback(
+        table: _NativeTable,
+    ) -> Callable[[pl.DataFrame], pl.DataFrame]:
+        """
+        The `delta-deletion-vector` callback: keep masks for the requested paths only.
+
+        It keeps the plugin's snapshot and the descriptors (small), reads the deletion
+        vectors of the files it is asked for when the scan runs, as deltalake's route
+        does, and caches no mask across calls.
+        """
         import polars._plr as plr
         from polars.dataframe import DataFrame
 
-        if "deletion_vector" not in table.files.columns:
-            return None
-        with_dv = table.files.filter(pl.col("deletion_vector").is_not_null())
-        if with_dv.height == 0:
-            return None
-        descriptors = with_dv.select(
-            pl.col("deletion_vector").struct.unnest(), pl.col("num_records")
+        snapshot = table.snapshot
+        descriptors = (
+            table.files.filter(pl.col("deletion_vector").is_not_null()).select(
+                "path",
+                pl.col("deletion_vector").struct.unnest(),
+                "num_records",
+            )
+            if "deletion_vector" in table.files.columns
+            else None
         )
-        masks = DataFrame._from_pydf(
-            plr._delta_plugin_dv_masks(table.snapshot, descriptors._df)
-        )
-        return with_dv.select("path").hstack(masks)
+
+        def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
+            nulls = pl.DataFrame(
+                {"selection_vector": [None] * len(requested_paths)},
+                schema={"selection_vector": pl.List(pl.Boolean)},
+            )
+            if descriptors is None or descriptors.height == 0:
+                return nulls
+            # The paths come from the same table: no normalisation.
+            wanted = (
+                requested_paths.select("path")
+                .with_row_index("i")
+                .join(descriptors, on="path", how="inner")
+            )
+            if wanted.height == 0:
+                return nulls
+            masks = DataFrame._from_pydf(
+                plr._delta_plugin_dv_masks(snapshot, wanted.drop("i", "path")._df)
+            )
+            by_row = wanted.select("i").hstack(masks)
+            return (
+                requested_paths.with_row_index("i")
+                .join(by_row, on="i", how="left", maintain_order="left")
+                .select("selection_vector")
+            )
+
+        return callback
 
     def _native_to_dataset_scan(
         self,

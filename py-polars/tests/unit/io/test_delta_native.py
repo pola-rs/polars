@@ -9,7 +9,6 @@ import subprocess
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -32,6 +31,7 @@ from tests.unit.io.test_delta_deletion_vector import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from polars.io.delta._dataset import _DeltaScanInput
 
@@ -1124,3 +1124,48 @@ def test_version_time_before_the_first_commit_falls_back(table: Path) -> None:
     assert route.version == 1
     naive = _dataset(table, version=datetime(2100, 1, 1))
     assert naive._route().table is not None
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_deletion_vectors_are_read_for_the_requested_files_at_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t"
+    create_dv_table_multi(
+        path,
+        [
+            (pa.table({"a": [1, 2, 3]}), []),
+            (pa.table({"a": [10, 11, 12]}), [0]),
+        ],
+    )
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    requested: list[int] = []
+    real = plr._delta_plugin_dv_masks
+
+    def spy(snapshot: Any, descriptors: Any) -> Any:
+        requested.append(descriptors.height())
+        return real(snapshot, descriptors)
+
+    monkeypatch.setattr(plr, "_delta_plugin_dv_masks", spy)
+    lf = pl.scan_delta(path)
+    # Planning reads no deletion vector.
+    lf.explain()
+    lf.collect_schema()
+    assert requested == []
+
+    # The only file with a deletion vector is pruned by its statistics: its (here
+    # missing) deletion vector file is never read.
+    dv_files = [f for f in path.iterdir() if f.name.startswith("deletion_vector")]
+    assert len(dv_files) == 1
+    dv_files[0].unlink()
+    assert pl.scan_delta(path).filter(pl.col("a") < 5).collect()["a"].to_list() == [
+        1,
+        2,
+        3,
+    ]
+    assert requested == []
+    with pytest.raises(Exception, match=r"(?i)deletion|No such file|not found"):
+        pl.scan_delta(path).collect()
+    assert requested
+    assert set(requested) == {1}
