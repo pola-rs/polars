@@ -315,7 +315,7 @@ impl Table {
             t_assemble += ms(t_batch);
             let t_batch = std::time::Instant::now();
             if has_dvs {
-                refuse_absolute_deletion_vectors(batch)?;
+                refuse_absolute_deletion_vectors(batch, &table_root)?;
                 let (dv_engine, _) = dv_engine.as_ref().expect("an engine for deletion vectors");
                 // Kernel's own decode of each file's vector, and its bit-packed mask, on up to
                 // `DV_THREADS` threads (the caching engine reads each DV file once, however many
@@ -430,11 +430,18 @@ fn parallel_map<T: Sync, R: Send>(
 /// Kernel's own client reads an absolute deletion vector (`p`: its path or presigned URL),
 /// bypassing the host's storage; only table-relative (`u`) and inline (`i`) ones are read here.
 /// A table with another kind is left to deltalake.
-fn refuse_absolute_deletion_vectors(batch: &RecordBatch) -> PluginResult<()> {
-    let kinds = batch
+fn refuse_absolute_deletion_vectors(
+    batch: &RecordBatch,
+    table_root: &url::Url,
+) -> PluginResult<()> {
+    let dv = batch
         .column_by_name("deletionVector")
-        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+    let kinds = dv
         .and_then(|c| c.column_by_name("storageType"))
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let paths = dv
+        .and_then(|c| c.column_by_name("pathOrInlineDv"))
         .and_then(|c| c.as_any().downcast_ref::<StringArray>());
     let Some(kinds) = kinds else {
         return Err(from_kernel(
@@ -447,6 +454,35 @@ fn refuse_absolute_deletion_vectors(batch: &RecordBatch) -> PluginResult<()> {
             FfiErrorKind::INVALID_OPERATION,
             format!("delta: a deletion vector of storage type {kind:?} is not read natively"),
         ));
+    }
+    // A table-relative descriptor's random prefix is joined onto the root as Kernel does; one that
+    // resolves outside the table (a `..` or a rooted or absolute prefix) is left to deltalake.
+    if let Some(paths) = paths {
+        for (kind, path) in kinds.iter().zip(paths.iter()) {
+            let (Some("u"), Some(path)) = (kind, path) else {
+                continue;
+            };
+            let prefix = path.get(..path.len().saturating_sub(20)).unwrap_or(path);
+            let name = "deletion_vector_00000000-0000-0000-0000-000000000000.bin";
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let inside = table_root.join(&rel).is_ok_and(|u| {
+                u.scheme() == table_root.scheme()
+                    && u.host_str() == table_root.host_str()
+                    && u.port() == table_root.port()
+                    && u.path().starts_with(table_root.path())
+                    && !u.path_segments().is_some_and(|mut s| s.any(|p| p == ".."))
+            });
+            if !inside {
+                return Err(FfiError::new(
+                    FfiErrorKind::INVALID_OPERATION,
+                    format!("delta: a deletion vector path {path:?} leaves the table root"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -735,6 +771,41 @@ mod tests {
     }
 
     #[test]
+    fn deletion_vector_prefixes_leaving_the_table_root_are_refused() {
+        let src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/deletion-vector");
+        let host = TestHost::new();
+        // The fixture's descriptor is `NB9%!*R(^lZqAtR/0{C?`: 20 characters, no prefix.
+        for (prefix, escapes) in [("../x", true), ("/x", true), ("//h", true), ("ab", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("t");
+            std::fs::create_dir_all(root.join("_delta_log")).unwrap();
+            for e in std::fs::read_dir(&src).unwrap().flatten() {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), root.join(e.file_name())).unwrap();
+                }
+            }
+            for e in std::fs::read_dir(src.join("_delta_log")).unwrap().flatten() {
+                let log = std::fs::read_to_string(e.path()).unwrap();
+                let new = log.replace(
+                    r#""pathOrInlineDv": ""#,
+                    &format!(r#""pathOrInlineDv": "{prefix}"#),
+                );
+                std::fs::write(root.join("_delta_log").join(e.file_name()), new).unwrap();
+            }
+            let uri = url::Url::from_directory_path(root.canonicalize().unwrap()).unwrap();
+            let table = Table::open(host.host(), uri.as_str(), None, &[]).unwrap();
+            let err = table.files(&[], &|_| {}).err().unwrap();
+            assert_eq!(
+                err.message().contains("leaves the table root"),
+                escapes,
+                "{prefix}: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
     fn deletion_vectors_are_applied_under_roots_main_cannot_use() {
         use delta_kernel::arrow::array::{BooleanArray, LargeListArray};
         let src =
@@ -742,7 +813,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = TestHost::new();
         // Main's route ignores the vectors under these roots; this one applies them.
+        // (A `?` cannot be in a Windows file name.)
         for name in ["t#1", "t%1", "t 1", "t?1", "t\u{e9}1"] {
+            if cfg!(windows) && name.contains('?') {
+                continue;
+            }
             let root = dir.path().join(name);
             std::fs::create_dir_all(root.join("_delta_log")).unwrap();
             for e in std::fs::read_dir(&src).unwrap().flatten() {
