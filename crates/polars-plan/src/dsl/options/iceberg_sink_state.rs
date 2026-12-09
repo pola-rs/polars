@@ -39,6 +39,7 @@ pub struct IcebergSinkState {
     pub table_uuid: Option<PlSmallStr>,
     pub schema_id: Option<i32>,
     pub last_column_id: Option<i32>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub require_empty_table: bool,
 
     pub sink_uuid_str: String,
