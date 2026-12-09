@@ -177,6 +177,11 @@ impl Intake {
         pending: &mut Vec<PendingMorsel>,
     ) -> PolarsResult<()> {
         while let Ok(morsel) = recv.recv().await {
+            // An empty morsel would stay pending without counting towards the slack.
+            if morsel.height() == 0 {
+                continue;
+            }
+
             let num_pending_rows = self
                 .num_pending_rows
                 .fetch_add(morsel.height(), Ordering::Relaxed);
