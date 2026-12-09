@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -796,3 +797,55 @@ def test_strict_mode_refuses_every_time(
     for _ in range(2):
         with pytest.raises(ComputeError, match="cannot use the native planner"):
             ds.schema()
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+@pytest.mark.parametrize(
+    ("raw", "rounded"),
+    [
+        (
+            "1969-12-31 23:59:59.123456789",
+            datetime(1969, 12, 31, 23, 59, 59, 123457, tzinfo=UTC),
+        ),
+        (
+            "2024-01-01 00:00:00.123456789",
+            datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=UTC),
+        ),
+    ],
+)
+def test_sub_microsecond_timestamp_partition_left_to_deltalake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    rounded: datetime,
+) -> None:
+    # Kernel floors a partition value's nanoseconds, deltalake truncates them toward zero
+    # (they differ before 1970): the native route leaves such a table to deltalake, so
+    # the default route returns main's rows.
+    table = tmp_path / "t"
+    pl.DataFrame({"payload": [17], "p": [rounded]}).write_delta(
+        table, delta_write_options={"partition_by": ["p"]}
+    )
+    log = table / "_delta_log/00000000000000000000.json"
+    actions = [json.loads(line) for line in log.read_text().splitlines()]
+    add = next(a["add"] for a in actions if "add" in a)
+    (old_file,) = table.rglob("*.parquet")
+    old_file.rename(table / "simple.parquet")
+    add["path"] = "simple.parquet"
+    add["partitionValues"]["p"] = raw
+    log.write_text("".join(json.dumps(a) + "\n" for a in actions))
+
+    def scan(route: str | None) -> pl.DataFrame:
+        if route is None:
+            monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+        else:
+            monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+        return pl.scan_delta(table, version=0).filter(pl.col("p") == rounded).collect()
+
+    expected = scan("deltalake")
+    assert expected.height == 1
+    assert expected["p"].to_list() == [rounded]
+    assert_frame_equal(scan(None), expected)
+    with pytest.raises(NotImplementedError, match="sub-microsecond"):
+        scan("native")
