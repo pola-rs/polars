@@ -337,6 +337,8 @@ def sequence_to_pyseries(
                 pyseries_list = [
                     None
                     if value is None
+                    else value._s
+                    if isinstance(value, pl.Series) and value.dtype == inner_dtype
                     else sequence_to_pyseries(
                         "",
                         value,
