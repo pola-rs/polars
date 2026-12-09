@@ -11,7 +11,10 @@ use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_error::PolarsResult;
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
-use polars_io::cloud::{CloudOptions, CloudType, object_path_from_str};
+use polars_io::cloud::{
+    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store,
+    build_object_store_uncached, object_path_from_str,
+};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr, FfiVec,
     FutureExt,
@@ -21,7 +24,7 @@ use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
 use crate::io::iceberg_plugin::v1::host::{
-    HostStorage, IoErrorKinds, guard_future, host_log, polars_to_ffi_err, spawn_io, str_arg,
+    IoErrorKinds, guard_future, host_log, locate, polars_to_ffi_err, spawn_io, str_arg,
 };
 
 /// The host functions, for one `plan` call. They keep no state besides the storage objects.
@@ -54,16 +57,15 @@ unsafe extern "C" fn get_storage(
                 .collect::<Result<Vec<_>, FfiError>>()?;
             let url = PlRefPath::new(&url);
             url.to_absolute_path().map_err(polars_to_ffi_err)?;
-            let pairs = with_environment_config(url.scheme(), pairs);
             let cloud_options = (!pairs.is_empty())
                 .then(|| CloudOptions::from_untyped_config(url.scheme(), pairs))
                 .transpose()
                 .map_err(polars_to_ffi_err)?;
 
-            let storage = Arc::new(HostStorage {
+            let storage = Arc::new(DeltaStorage {
                 cloud_options,
-                metadata_cache: None,
                 io_error_kinds,
+                store: tokio::sync::OnceCell::new(),
             });
             Ok(storage)
         })();
@@ -76,55 +78,53 @@ unsafe extern "C" fn get_storage(
     })
 }
 
-/// `pairs` plus the environment's settings for the scheme's cloud (`AWS_*`, `AZURE_*`,
-/// `GOOGLE_*`), for those the options do not set. Polars reads them when it builds a store, but
-/// its store cache is keyed on the URL's authority and the options alone: a scan after the
-/// environment changed (`AWS_ENDPOINT_URL`) would get the store built for the old one. With the
-/// settings among the options they are part of the key.
-fn with_environment_config(
-    scheme: Option<CloudScheme>,
-    pairs: Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    let prefix = match scheme.map(CloudType::from_cloud_scheme) {
-        Some(CloudType::Aws) => "AWS_",
-        Some(CloudType::Azure) => "AZURE_",
-        Some(CloudType::Gcp) => "GOOGLE_",
-        _ => return pairs,
-    };
-    let env = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-    merge_environment(prefix, env, pairs)
+/// The storage of one resolved table: its static options, and the object store of its URL's
+/// bucket, built on the first request and used by every later one. The store is built outside
+/// Polars' store cache, from the options and the environment of that first request (the cache is
+/// keyed on the URL and the options, not the environment: a table opened after
+/// `AWS_ENDPOINT_URL` changed would get a store built for the old one), and lives as long as
+/// the storage does, so a request does no lookup.
+pub(super) struct DeltaStorage {
+    cloud_options: Option<CloudOptions>,
+    io_error_kinds: IoErrorKinds,
+    /// The authority (bucket) the store was built for, and the store.
+    store: tokio::sync::OnceCell<(String, PolarsObjectStore)>,
 }
 
-/// The `env` variables named `prefix*` with a value, lowercased as option keys and sorted (the
-/// same environment makes the same key), then `pairs`: the options win when the store is built.
-/// Empty values count as unset, as when the store is built; names that are no setting are
-/// dropped when the options are parsed.
-fn merge_environment(
-    prefix: &str,
-    env: impl Iterator<Item = (String, String)>,
-    pairs: Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    let mut merged = env
-        .filter(|(k, v)| k.starts_with(prefix) && !v.is_empty())
-        .map(|(k, v)| (k.to_ascii_lowercase(), v))
-        .filter(|(k, _)| !pairs.iter().any(|(p, _)| p.eq_ignore_ascii_case(k)))
-        .collect::<Vec<_>>();
-    merged.sort();
-    merged.extend(pairs);
-    merged
+impl DeltaStorage {
+    async fn resolve(&self, url: &str) -> PolarsResult<Resolved> {
+        let url = PlRefPath::new(url);
+        let abs = url.to_absolute_path()?.into_owned();
+        let authority = abs.as_str()[..abs.authority_end_position()].to_string();
+        let options = self.cloud_options.as_ref();
+        let (built_for, store) = self
+            .store
+            .get_or_try_init(|| async {
+                let (_, store) = build_object_store_uncached(abs.clone(), options, false).await?;
+                PolarsResult::Ok((authority.clone(), store))
+            })
+            .await?;
+        let CloudLocation { prefix, .. } = CloudLocation::new(abs.clone(), false)?;
+        if *built_for == authority {
+            return locate(&url, &prefix, store.clone());
+        }
+        // Another bucket than the table's (the plugin reads only below the table root): the
+        // shared cache, as for any other store.
+        let (_, store) = build_object_store(abs, options, false).await?;
+        locate(&url, &prefix, store)
+    }
 }
 
-unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
+unsafe fn storage_arc(storage: StorageHandle) -> Arc<DeltaStorage> {
     // SAFETY: The handle comes from `Arc::into_raw` in `get_storage` and has not been released.
     unsafe {
-        Arc::increment_strong_count(storage.0 as *const HostStorage);
-        Arc::from_raw(storage.0 as *const HostStorage)
+        Arc::increment_strong_count(storage.0 as *const DeltaStorage);
+        Arc::from_raw(storage.0 as *const DeltaStorage)
     }
 }
 
 unsafe extern "C" fn storage_release(storage: StorageHandle) {
-    unsafe { Arc::decrement_strong_count(storage.0 as *const HostStorage) };
+    unsafe { Arc::decrement_strong_count(storage.0 as *const DeltaStorage) };
 }
 
 type Resolved = crate::io::iceberg_plugin::v1::host::ResolvedLocation;
@@ -134,7 +134,7 @@ fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 's
     storage: StorageHandle,
     name: &'static str,
     url: FfiStr,
-    f: impl FnOnce(Arc<HostStorage>, Resolved, String) -> Fut + Send + 'static,
+    f: impl FnOnce(Arc<DeltaStorage>, Resolved, String) -> Fut + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
     guard_future(name, || {
         let storage = unsafe { storage_arc(storage) };
@@ -349,31 +349,7 @@ fn decode_url_path(url: &str) -> Result<String, FfiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_url_path, merge_environment};
-
-    #[test]
-    fn environment_settings_join_the_options() {
-        let s = |k: &str, v: &str| (k.to_string(), v.to_string());
-        let env = [
-            s("AWS_ENDPOINT_URL", "http://env"),
-            s("AWS_REGION", "us-east-1"),
-            s("AWS_SESSION_TOKEN", ""),
-            s("HOME", "/root"),
-        ];
-        let merged = merge_environment(
-            "AWS_",
-            env.into_iter(),
-            vec![s("AWS_Region", "eu-west-1"), s("aws_allow_http", "true")],
-        );
-        assert_eq!(
-            merged,
-            [
-                s("aws_endpoint_url", "http://env"),
-                s("AWS_Region", "eu-west-1"),
-                s("aws_allow_http", "true"),
-            ]
-        );
-    }
+    use super::decode_url_path;
 
     #[test]
     fn urls_are_decoded_to_object_keys() {
