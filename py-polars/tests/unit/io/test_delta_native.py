@@ -9,12 +9,12 @@ import subprocess
 import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
 from deltalake import DeltaTable, write_deltalake
-from deltalake.exceptions import TableNotFoundError
 
 import polars as pl
 import polars._plr as plr
@@ -32,7 +32,6 @@ from tests.unit.io.test_delta_deletion_vector import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from polars.io.delta._dataset import _DeltaScanInput
 
@@ -118,49 +117,44 @@ def test_routing_falls_back_on_not_implemented(
     native: bool,
 ) -> None:
     ds = _dataset(table, **kwargs)
-    assert (ds._native_state() is not None) is native
+    assert ds._native_eligible() is native
     if not native:
         return
-    # Kernel cannot read the table: deltalake's route answers, for this dataset only.
+    # Kernel cannot read the table: deltalake's route answers, for this dataset only,
+    # and the plugin was asked once (the first open decides).
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
     assert ds.schema() == pl.Schema({"a": pl.Int64})
     assert len(fake_plugin) == 1
-    assert ds._native_state() is None
+    assert ds._route().table is None
 
 
 def test_routing_supplied_table_and_env(
     table: Path, fake_plugin: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ds = _dataset(None, table_=NoPickleOption(DeltaTable(table)), table_uri_=None)
-    assert ds._native_state() is None
+    assert not ds._native_eligible()
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
-    assert _dataset(table)._native_state() is None
+    assert not _dataset(table)._native_eligible()
     monkeypatch.delenv("POLARS_DELTA_PLANNER")
-    assert _dataset(f"gcs://b/{table}")._native_state() is None
-    assert _dataset(f"s3://b/{table}")._native_state() is not None
+    assert not _dataset(f"gcs://b/{table}")._native_eligible()
+    assert _dataset(f"s3://b/{table}")._native_eligible()
     assert pl.scan_delta(table).collect().height == 4
 
 
 @NATIVE_LOCAL
-def test_fallback_after_native_schema_opens_the_resolved_version(
-    table: Path, monkeypatch: pytest.MonkeyPatch
+def test_fallback_hands_the_resolved_location_and_version(
+    table: Path, fake_plugin: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def plan(*, schema_only: bool, **_: Any) -> Any:
-        if not schema_only:
-            msg = "boom"
-            raise OSError(msg)
-        header = {
-            "version": 0,
-            "min_reader_version": 1,
-            "reader_features": None,
-            "partition_columns": [],
-        }
-        return header, {"a": pl.Int64}, None, object()
-
-    _install_fake_plugin(monkeypatch, plan)
-    ds = _dataset(table)
+    monkeypatch.chdir(table.parent)
+    ds = _dataset("t", version=0)
     assert ds.schema() == pl.Schema({"a": pl.Int64})
-    # Not the latest version (1): the scan sees the version `schema()` resolved.
+    # The plugin and the fallback got the one string the first open resolved, whatever
+    # the working directory becomes.
+    assert len(fake_plugin) == 1
+    assert fake_plugin[0]["table_uri"] == table.resolve().as_uri()
+    monkeypatch.chdir(table)
     lf, key = ds.to_dataset_scan() or (None, None)
+    assert ds.table().table_uri.rstrip("/") == table.resolve().as_uri()
     assert ds.table().version() == 0
     assert key == "0"
     assert lf is not None
@@ -182,14 +176,19 @@ def test_strict_planner_does_not_fall_back(
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
-def test_unpickling_a_dataset_without_native_state(table: Path) -> None:
+def test_pickled_dataset_does_its_own_first_open(table: Path) -> None:
     import pickle
 
     ds = _dataset(table)
-    del ds.__dict__["native_"]  # as pickled before the native planner existed
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
+    assert ds._route().table is not None
     restored = pickle.loads(pickle.dumps(ds))
-    assert restored._native_state() is not None
+    # The arguments travel; the resolved table does not.
+    assert restored.route_.get() is None
+    assert restored._route().table is not None
+    assert restored._route().table is not ds._route().table
     assert restored.schema() == pl.Schema({"a": pl.Int64})
+    assert restored.to_dataset_scan() is not None
 
 
 #
@@ -371,15 +370,13 @@ def _local_percent_in_add_path(path: Path) -> bool:
 
 def _inputs(path: Path) -> tuple[_DeltaScanInput, _DeltaScanInput]:
     """The scan builder's input from deltalake and from the plugin, all statistics."""
-    schema = DeltaTable(path).schema()
-    columns = [f.name for f in schema.fields][::-1]  # not in schema order
     expected = _deltalake_scan_input(
         DeltaTable(path), table_uri=str(path), load_statistics=True, verbose=False
     )
     ds = _dataset(path)
-    state = ds._native_state()
-    assert state is not None
-    return expected, ds._native_scan_input(state, stats_columns=columns)
+    table = ds._route().table
+    assert table is not None
+    return expected, ds._native_scan_input(table)
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
@@ -471,23 +468,31 @@ def test_harness_deletion_vector_without_num_records(
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
-def test_type_allowlist_leaves_other_types_to_deltalake(
+def test_columns_without_statistics_are_read_natively(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "t"
     pl.DataFrame({"a": [1, 2, 3], "l": [[1], [1, 2], [1, 2, 3]]}).write_delta(path)
-
-    def scan() -> pl.DataFrame:
-        return pl.scan_delta(path).filter(pl.col("l").list.len() > 1).collect()
-
-    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
-    result = scan()
-    assert result["a"].to_list() == [2, 3]
-    # A list column that is not requested for statistics is fine natively.
+    # A List column has no statistics: only the statistics schema's leaves and the
+    # partition columns are checked, so it does not send the table to deltalake.
     monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
-    assert pl.scan_delta(path).filter(pl.col("a") > 1).collect().height == 2
-    with pytest.raises(NotImplementedError, match=r"'l'.*not read natively"):
-        scan()
+    out = pl.scan_delta(path).filter(pl.col("l").list.len() > 1).collect()
+    assert out["a"].to_list() == [2, 3]
+
+
+def test_unproven_statistics_leaf_type_is_refused() -> None:
+    from polars.io.delta._dataset import _check_native_types
+
+    files = pl.DataFrame(
+        {"min": [{"t": 1}], "max": [{"t": 1}]},
+        schema={"min": pl.Struct({"t": pl.Time}), "max": pl.Struct({"t": pl.Time})},
+    )
+    with pytest.raises(NotImplementedError, match=r"'t'.*not read natively"):
+        _check_native_types(pl.Schema({"t": pl.Time}), [], files)
+    with pytest.raises(NotImplementedError, match=r"'p'.*not read natively"):
+        _check_native_types(
+            pl.Schema({"p": pl.Time}), ["p"], files.select(pl.col("min").alias("x"))
+        )
 
 
 #
@@ -725,15 +730,6 @@ def test_null_counts_of_binary_columns_skip_files(
     assert f"allows skipping {n - 1} / {n} files" in capfd.readouterr().err
 
 
-def _log_expiry(error: type[Exception]) -> Any:
-    # Only the known error is expected: wrong rows or another failure fail the test.
-    return pytest.mark.xfail(
-        strict=True,
-        raises=error,
-        reason="Kernel replays the pinned version's log again when it lists files",
-    )
-
-
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
 @pytest.mark.parametrize(
@@ -741,11 +737,9 @@ def _log_expiry(error: type[Exception]) -> Any:
     [
         ("deltalake", False),
         ("deltalake", True),
-        pytest.param(None, False, marks=_log_expiry(TableNotFoundError)),
-        pytest.param("native", False, marks=_log_expiry(FileNotFoundError)),
-        # The default route falls back on the plugin's error and deltalake reopens the
-        # version, as for a Boolean filter.
-        pytest.param(None, True, marks=_log_expiry(TableNotFoundError)),
+        (None, False),
+        ("native", False),
+        (None, True),
     ],
 )
 def test_pinned_scan_after_log_cleanup(
@@ -1036,3 +1030,97 @@ def test_local_planning_with_a_small_blocking_pool(table: Path) -> None:
         check=False,
     )
     assert done.returncode == 0, done.stderr
+
+
+#
+# Decide once: the first open settles the route and the table
+#
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_native_dataset_never_opens_a_deltalake_table(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    ds = _dataset(table)
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
+
+    def boom(*_: Any, **__: Any) -> None:
+        msg = "a deltalake table was opened after the first open"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(DeltaTable, "__init__", boom)
+    monkeypatch.setattr(plr, "_delta_plugin_plan", boom)
+    # Neither the schema, nor a scan, nor a statistics request plans or reopens.
+    assert ds.schema() == pl.Schema({"a": pl.Int64})
+    scan = ds.to_dataset_scan(filter_columns=["a"])
+    assert scan is not None
+    assert scan[0].filter(pl.col("a") > 1).collect().height == 3
+    scan = ds.to_dataset_scan(statistics_columns=["a"])
+    assert scan is not None
+    assert scan[1] == "1"
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_boolean_struct_field_filter_plans_natively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t"
+    df = pl.DataFrame(
+        {
+            "s": [{"flag": True, "x": 1}, {"flag": False, "x": 2}, None],
+            "b": [True, False, None],
+        }
+    )
+    df.write_delta(path)
+    pred = pl.col("s").struct.field("flag") & (pl.col("s").struct.field("x") > 0)
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")  # strict: no reroute
+    ds = _dataset(path)
+    ds.schema()
+    monkeypatch.setattr(
+        DeltaTable, "__init__", lambda *_a, **_k: pytest.fail("reopened")
+    )
+    native = pl.scan_delta(path).filter(pred).collect()
+    monkeypatch.undo()
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+    expected = pl.scan_delta(path).filter(pred).collect()
+    assert_frame_equal(native, expected)
+    assert native.height == 1
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_deletion_vectors_are_decoded_through_the_plugin_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t"
+    create_dv_table(path, pa.table({"a": [1, 2, 3, 4]}), [1, 2])
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    calls: list[int] = []
+    real = plr._delta_plugin_dv_masks
+
+    def spy(snapshot: Any, descriptors: Any) -> Any:
+        calls.append(descriptors.height())
+        return real(snapshot, descriptors)
+
+    monkeypatch.setattr(plr, "_delta_plugin_dv_masks", spy)
+    out = pl.scan_delta(path).collect()
+    assert out["a"].to_list() == [1, 4]
+    assert calls == [1]
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_version_time_before_the_first_commit_falls_back(table: Path) -> None:
+    ds = _dataset(table, version=datetime(1999, 1, 1, tzinfo=UTC))
+    ds.schema()
+    assert ds._route().table is None
+    in_range = _dataset(table, version=datetime(2100, 1, 1, tzinfo=UTC))
+    in_range.schema()
+    route = in_range._route().table
+    assert route is not None
+    assert route.version == 1
+    naive = _dataset(table, version=datetime(2100, 1, 1))
+    assert naive._route().table is not None

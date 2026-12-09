@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import threading
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -324,15 +325,6 @@ def _native_planner() -> str | None:
     return os.environ.get("POLARS_DELTA_PLANNER")
 
 
-def _has_boolean(dtype: pl.DataType) -> bool:
-    """Whether the type is, or has a struct field that is, Boolean."""
-    if dtype == pl.Boolean:
-        return True
-    if isinstance(dtype, pl.Struct):
-        return any(_has_boolean(f.dtype) for f in dtype.fields)
-    return False
-
-
 # Column types whose partition values and statistics the native route is proven to read
 # exactly as deltalake's (the harness in `test_delta_native.py` has a table of each).
 _NATIVE_SCALAR_TYPES = frozenset(
@@ -363,48 +355,86 @@ def _native_type_proven(dtype: pl.DataType, *, nested: bool) -> bool:
     return False
 
 
-def _check_native_types(state: _NativeState, stats_columns: list[str]) -> None:
-    """Raise `NotImplementedError` for a column of a type not read natively."""
-    assert state.schema is not None
-    columns = [(c, False) for c in state.partition_columns or []]
-    columns += [(c, True) for c in stats_columns if c in state.schema]
-    for name, nested in columns:
-        if not _native_type_proven(state.schema[name], nested=nested):
-            msg = f"column {name!r} of type {state.schema[name]} is not read natively"
+def _check_native_types(
+    schema: Schema, partition_columns: list[str], files: pl.DataFrame
+) -> None:
+    """
+    Raise `NotImplementedError` for a column of a type not read natively.
+
+    Only the columns the native route reads values of: the partition columns, and the
+    leaves of the statistics schema (the `min` and `max` fields of the file table).
+    Other columns (a List or a Map) are read by the Parquet reader as on any route.
+    """
+    columns = [(c, schema[c], False) for c in partition_columns]
+    for stat in ("min", "max"):
+        if stat in files.columns:
+            dtype = files.schema[stat]
+            assert isinstance(dtype, pl.Struct)
+            columns += [(f.name, f.dtype, True) for f in dtype.fields]
+    for name, dtype, nested in columns:
+        if not _native_type_proven(dtype, nested=nested):
+            msg = f"column {name!r} of type {dtype} is not read natively"
             raise NotImplementedError(msg)
 
 
 _NATIVE_SCHEMES = frozenset({None, "file", "s3", "gs", "az", "abfs", "abfss"})
-_FALLBACK: Any = object()
 _UNRESOLVED: Any = object()
 
 
-@dataclass
-class _NativeState:
-    """Per dataset state of the native planner (not pickled)."""
+def _version_timestamp_ms(version: datetime) -> int:
+    """Milliseconds since the epoch of a version time: naive is UTC, truncated to ms."""
+    from datetime import UTC, datetime
 
-    # False: this dataset runs the deltalake route.
-    enabled: bool
-    # Resolved by `schema()` or the first plan; later plans use this version.
-    version: int | None = None
-    schema: Schema | None = None
-    partition_columns: list[str] | None = None
-    # The plugin's snapshot of `version`, planned from by every later call (one per
-    # dataset, as deltalake's route keeps one `DeltaTable`). Dropping it releases the
-    # plugin's reference.
-    snapshot: Any = None
-    # Where the table is (a relative path names the folder it did when the version was
-    # pinned, whatever the working directory becomes), and the storage options resolved
-    # with it (the credential provider is asked once, as deltalake's route does). Both
-    # are only kept once a table has opened (`committed`); until then they are
-    # candidates of one attempt (a `schema()` or `to_dataset_scan()` call, and its
-    # fallback), dropped when the attempt fails: a retry resolves them afresh, as
-    # deltalake's route does.
-    committed: bool = False
+    delta = (
+        version.astimezone(UTC) if version.tzinfo is not None else version
+    ) - datetime(1970, 1, 1, tzinfo=UTC if version.tzinfo is not None else None)
+    microseconds = (
+        delta.days * 86_400 + delta.seconds
+    ) * 1_000_000 + delta.microseconds
+    # Truncated toward zero.
+    return -((-microseconds) // 1000) if microseconds < 0 else microseconds // 1000
+
+
+@dataclass(frozen=True)
+class _NativeTable:
+    """
+    The table a dataset resolved natively at its first open (never changed afterwards).
+
+    Its location, version and file list are the whole table: nothing reopens the table
+    through another planner, and nothing reads the log again.
+    """
+
+    # The location main's code resolves (one string for every route) and the storage
+    # options resolved with it, handed to the plugin.
+    location: str
+    storage_options: Any
+    version: int
+    schema: Schema
+    partition_columns: list[str]
+    min_reader_version: int
+    reader_features: list[str] | None
+    # One row per file, with the statistics of the table's indexed columns and the
+    # deletion vector descriptors (`path`, `size`, `num_records`, `partition`, `min`,
+    # `max`, `null_count`, `deletion_vector`).
+    files: pl.DataFrame
+    # The plugin snapshot, which decodes the deletion vectors; dropping it releases it.
+    snapshot: Any
+
+
+@dataclass
+class _Route:
+    """
+    What a dataset decided at its first open, once.
+
+    `table` is set if the native route took the dataset (then nothing else runs it).
+    Otherwise deltalake's route runs it as main's `DeltaDataset` does; after a fallback
+    `location` and `storage_options` are what the native attempt resolved, which main's
+    code opens with (an unset `location`: the dataset's own arguments).
+    """
+
+    table: _NativeTable | None = None
     location: str | None = None
     storage_options: Any = _UNRESOLVED
-    candidate_location: str | None = None
-    candidate_options: Any = _UNRESOLVED
 
 
 @dataclass(kw_only=True)
@@ -422,7 +452,12 @@ class DeltaDataset:
     use_pyarrow: bool
     pyarrow_options: dict[str, Any] | None
 
-    native_: NoPickleOption[_NativeState] = field(default_factory=NoPickleOption)
+    # The route decided at the first open, and the lock that makes the first open happen
+    # once (not pickled: a pickled dataset does its own first open).
+    route_: NoPickleOption[_Route] = field(default_factory=NoPickleOption)
+    open_lock_: NoPickleOption[threading.Lock] = field(
+        default_factory=lambda: NoPickleOption(threading.Lock())
+    )
 
     #
     # PythonDatasetProvider interface functions
@@ -430,19 +465,9 @@ class DeltaDataset:
 
     def schema(self) -> Schema:
         """Fetch the schema of the table."""
-        state = self._native_state()
-        self._native_begin_attempt()
-        if state is not None:
-            # A provider that raises is the caller's error, not grounds to fall back.
-            self._resolved_storage_options()
-            try:
-                self._native_resolve(state)
-            except Exception as e:
-                self._native_fallback(state, e)
-            else:
-                assert state.schema is not None
-                return state.schema
-
+        route = self._route()
+        if route.table is not None:
+            return route.table.schema
         return Schema(self.table().schema())
 
     def to_dataset_scan(
@@ -471,18 +496,15 @@ class DeltaDataset:
                 f"use_pyarrow: {self.use_pyarrow}"
             )
 
-        state = self._native_state()
-        self._native_begin_attempt()
-        if state is not None:
-            result = self._native_to_dataset_scan(
-                state,
+        route = self._route()
+        if route.table is not None:
+            return self._native_to_dataset_scan(
+                route.table,
                 existing_resolved_version_key=existing_resolved_version_key,
                 filter_columns=filter_columns,
                 statistics_columns=statistics_columns,
                 verbose=verbose,
             )
-            if result is not _FALLBACK:
-                return result  # type: ignore[no-any-return]
 
         table = self.table()
         version = self.version if self.version is not None else table.version()
@@ -579,61 +601,45 @@ class DeltaDataset:
         return self.table_uri_
 
     def table(self) -> DeltaTable:
-        """Fetch the DeltaTable object."""
+        """Fetch the DeltaTable object (deltalake's route only)."""
         if (table := self.table_.get()) is None:
             from polars.io.delta._utils import _get_delta_lake_table
 
             assert self.table_uri_ is not None
-            state = self.native_.get()
+            route = self._route()
+            # A dataset the native route took never opens a deltalake table.
+            assert route.table is None, "this dataset reads its table natively"
 
-            table = _get_delta_lake_table(
-                table_path=(
-                    state.location
-                    if state is not None and state.location is not None
-                    else self.table_uri_
-                ),
-                version=self._pinned_version(),
-                storage_options=self._resolved_storage_options(),
-                delta_table_options=self.delta_table_options,
-            )
+            try:
+                table = _get_delta_lake_table(
+                    table_path=(
+                        route.location
+                        if route.location is not None
+                        else self.table_uri_
+                    ),
+                    version=self.version,
+                    storage_options=(
+                        self._resolve_storage_options()
+                        if route.storage_options is _UNRESOLVED
+                        else route.storage_options
+                    ),
+                    delta_table_options=self.delta_table_options,
+                )
+            except BaseException:
+                # A failed open decides nothing: the next call opens afresh (location
+                # and credentials resolved again), as main's `DeltaDataset` does.
+                self.route_.set(None)
+                raise
 
             self.table_.set(table)
-            self._native_commit()
 
         # Also checks a user-supplied DeltaTable.
         protocol = table.protocol()
         _check_reader_protocol(protocol.min_reader_version, protocol.reader_features)
         return table
 
-    def _resolved_storage_options(self) -> StorageOptionsDict | None:
-        """The storage options with the credential provider's credentials in them."""
-        # Asked once per attempt, and kept once a table has opened.
-        state = self.native_.get()
-        if state is None:
-            return self._resolve_storage_options()
-        if state.storage_options is not _UNRESOLVED:
-            return state.storage_options  # type: ignore[no-any-return]
-        if state.candidate_options is _UNRESOLVED:
-            state.candidate_options = self._resolve_storage_options()
-        return state.candidate_options  # type: ignore[no-any-return]
-
-    def _native_begin_attempt(self) -> None:
-        """Drop what an earlier failed attempt resolved: a retry resolves it afresh."""
-        state = self.native_.get()
-        if state is not None and not state.committed:
-            state.candidate_location = None
-            state.candidate_options = _UNRESOLVED
-
-    def _native_commit(self) -> None:
-        """A table opened: keep what this attempt resolved for the later calls."""
-        state = self.native_.get()
-        if state is None or state.committed:
-            return
-        state.committed = True
-        state.location = state.candidate_location
-        state.storage_options = state.candidate_options
-
     def _resolve_storage_options(self) -> StorageOptionsDict | None:
+        """The storage options with the credential provider's credentials in them."""
         credential_provider_creds = {}
 
         if self.credential_provider_builder and (
@@ -648,41 +654,55 @@ class DeltaDataset:
         return {**(self.storage_options or {}), **credential_provider_creds}
 
     #
-    # Native planner (`polars_delta` plugin, see `_delta_plugin_plan`)
+    # The first open: the route is decided once, here
     #
 
-    def _native_state(self) -> _NativeState | None:
-        """The native planner state, or None if deltalake's route runs this dataset."""
-        if (state := self.native_.get()) is None:
-            state = _NativeState(enabled=self._native_eligible())
-            self.native_.set(state)
-        if not state.enabled:
-            # Every use of the disabled state, not only its creation.
-            if _native_planner() == "native":
+    def _route(self) -> _Route:
+        """The route of this dataset, decided at the first call (under a lock)."""
+        if (route := self.route_.get()) is not None:
+            return route
+        lock = self.open_lock_.get()
+        assert lock is not None
+        with lock:
+            if (route := self.route_.get()) is None:
+                route = self._first_open()
+                self.route_.set(route)
+        return route
+
+    def _first_open(self) -> _Route:
+        """
+        Decide the route: native with its resolved table, or deltalake's.
+
+        In order: the location (main's own resolution, once; the same string goes to the
+        native attempt and to any fallback), the storage options (credentials asked of
+        the provider once, as main does), the version, the snapshot and its file list
+        (one replay of the log), then every eligibility check. A refusal falls back,
+        here and nowhere later; strict mode (`POLARS_DELTA_PLANNER=native`) raises it.
+        """
+        strict = _native_planner() == "native"
+        if not self._native_eligible():
+            if strict:
                 msg = "POLARS_DELTA_PLANNER=native: this scan cannot use the native planner"
                 raise ComputeError(msg)
-            return None
-        return state
+            return _Route()
 
-    def _native_fallback(self, state: _NativeState, e: Exception) -> None:
-        """Hand this dataset to deltalake's route, which then raises its own errors."""
-        from deltalake.exceptions import DeltaProtocolError
+        assert self.table_uri_ is not None
+        # Errors of these two are the caller's, as on deltalake's route.
+        location = _resolve_delta_lake_uri(self.table_uri_)
+        options = self._resolve_storage_options()
+        try:
+            return _Route(table=self._native_open(location, options))
+        except Exception as e:
+            from deltalake.exceptions import DeltaProtocolError
 
-        # Main's own error; strict mode shows native errors.
-        if isinstance(e, DeltaProtocolError) or _native_planner() == "native":
-            raise e
-        state.enabled = False
-        import polars._utils.logging
+            # Main's own error; strict mode shows native errors.
+            if isinstance(e, DeltaProtocolError) or strict:
+                raise
+            import polars._utils.logging
 
-        if polars._utils.logging.verbose():
-            eprint(f"DeltaDataset: native planner failed, using deltalake: {e!r}")
-
-    def _pinned_version(self) -> int | str | datetime | None:
-        """The version deltalake opens: the one the native planner resolved, if any."""
-        state = self.native_.get()
-        if state is not None and state.version is not None:
-            return state.version
-        return self.version
+            if polars._utils.logging.verbose():
+                eprint(f"DeltaDataset: native planner failed, using deltalake: {e!r}")
+            return _Route(location=location, storage_options=options)
 
     def _native_eligible(self) -> bool:
         """Whether the native route may take this scan; else deltalake's runs it."""
@@ -709,89 +729,70 @@ class DeltaDataset:
 
         return hasattr(plr, "_delta_plugin_plan")
 
-    def _native_location(self, state: _NativeState) -> str:
-        if state.location is not None:
-            return state.location
-        if state.candidate_location is None:
-            assert self.table_uri_ is not None
-            state.candidate_location = _resolve_delta_lake_uri(self.table_uri_)
-        return state.candidate_location
-
-    def _native_plan(
-        self,
-        state: _NativeState,
-        *,
-        version: int | None,
-        stats_columns: list[str],
-        schema_only: bool,
-    ) -> tuple[dict[str, Any], dict[str, Any], pl.DataFrame | None]:
+    def _native_open(self, location: str, options: Any) -> _NativeTable:
+        """Open the table with the plugin and check that it may be read natively."""
         import polars._plr as plr
         import polars._utils.logging
         from polars.dataframe import DataFrame
 
-        assert self.table_uri_ is not None
-        options = {
-            k: v
-            for k, v in (self._resolved_storage_options() or {}).items()
-            if k not in POLARS_STORAGE_CONFIG_KEYS
-        }
-        uri = self._native_location(state)
+        version = self.version
+        timestamp_ms = None
+        if isinstance(version, str):
+            # deltalake's parser of version strings is stricter than `fromisoformat`.
+            msg = "a version given as a string is resolved by deltalake"
+            raise NotImplementedError(msg)
+        if version is not None and not isinstance(version, int):
+            timestamp_ms, version = _version_timestamp_ms(version), None
+
+        uri = location
         if _get_path_scheme(uri) is None:
             # The plugin takes a URL (the resolved path is absolute).
             uri = Path(uri).as_uri()
+        plugin_options = {
+            k: v
+            for k, v in (options or {}).items()
+            if k not in POLARS_STORAGE_CONFIG_KEYS
+        }
         t_plan = perf_counter()
         header, schema, files, snapshot = plr._delta_plugin_plan(
             table_uri=uri,
             version=version,
-            storage_options=options or None,
-            stats_columns=stats_columns,
-            schema_only=schema_only,
+            timestamp_ms=timestamp_ms,
+            storage_options=plugin_options or None,
             verbose=polars._utils.logging.verbose(),
-            snapshot=state.snapshot,
         )
-        if state.snapshot is None:
-            state.snapshot = snapshot
         if polars._utils.logging.verbose():
-            eprint(
-                f"DeltaDataset: _delta_plugin_plan() {perf_counter() - t_plan:.4f}s "
-                f"(schema_only={schema_only})"
-            )
-        return header, schema, None if files is None else DataFrame._from_pydf(files)
+            eprint(f"DeltaDataset: _delta_plugin_plan() {perf_counter() - t_plan:.4f}s")
+        _check_reader_protocol(header["min_reader_version"], header["reader_features"])
 
-    def _native_resolve(self, state: _NativeState) -> int:
-        """Pin the version (once) and load the schema, checking the protocol."""
-        if state.version is None:
-            version = self.version
-            if version is not None and not isinstance(version, int):
-                # A timestamp: deltalake resolves it, as on its own route.
-                version = self.table().version()
-            header, schema, _ = self._native_plan(
-                state, version=version, stats_columns=[], schema_only=True
-            )
-            _check_reader_protocol(
-                header["min_reader_version"], header["reader_features"]
-            )
-            self._native_commit()
-            state.version = header["version"]
-            state.schema = Schema(schema)
-            state.partition_columns = list(header["partition_columns"])
-        return state.version
+        schema = Schema(schema)
+        partition_columns = list(header["partition_columns"])
+        files = DataFrame._from_pydf(files)
+        _check_native_types(schema, partition_columns, files)
+        return _NativeTable(
+            location=location,
+            storage_options=options,
+            version=header["version"],
+            schema=schema,
+            partition_columns=partition_columns,
+            min_reader_version=header["min_reader_version"],
+            reader_features=header["reader_features"],
+            files=files,
+            snapshot=snapshot,
+        )
 
-    def _native_scan_input(
-        self, state: _NativeState, *, stats_columns: list[str]
-    ) -> _DeltaScanInput:
+    #
+    # Native planning, from the resolved table
+    #
+
+    def _native_scan_input(self, table: _NativeTable) -> _DeltaScanInput:
         import polars._utils.logging
 
         verbose = polars._utils.logging.verbose()
-        version = self._native_resolve(state)
-        _check_native_types(state, stats_columns)
+        files = table.files
         start_time = perf_counter()
         if verbose:
             eprint("DeltaDataset: to_dataset_scan(): begin path expansion")
-        header, schema, files = self._native_plan(
-            state, version=version, stats_columns=stats_columns, schema_only=False
-        )
-        assert files is not None
         if verbose:
             # As on deltalake's route.
             eprint(
@@ -801,77 +802,84 @@ class DeltaDataset:
                 f"path expansion time: {perf_counter() - start_time:.3f}s"
             )
         t_prep = perf_counter()
-        features = header["reader_features"]
+        features = table.reader_features
         callback = None
-        has_dvs = features is not None and "deletionVectors" in features
-        if has_dvs:
+        if features is not None and "deletionVectors" in features:
             _check_deltalake_reads_deletion_vectors()
-        if has_dvs and "selection_vector" in files.columns:
-            masks = files.select("path", "selection_vector")
+            masks = self._native_deletion_vectors(table)
 
-            def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
-                # The paths come from the same table: no normalisation.
-                return requested_paths.join(
-                    masks, on="path", how="left", maintain_order="left"
-                ).select("selection_vector")
+            if masks is not None:
+
+                def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
+                    # The paths come from the same table: no normalisation.
+                    return requested_paths.join(
+                        masks, on="path", how="left", maintain_order="left"
+                    ).select("selection_vector")
+
+            else:
+
+                def callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
+                    return pl.DataFrame(
+                        {"selection_vector": [None] * len(requested_paths)},
+                        schema={"selection_vector": pl.List(pl.Boolean)},
+                    )
 
         if verbose:
             eprint(
-                "DeltaDataset: native builder prep (callback masks) "
+                "DeltaDataset: native builder prep (deletion vectors) "
                 f"{perf_counter() - t_prep:.4f}s"
             )
         return _DeltaScanInput(
             file_table=files,
-            schema=Schema(schema),
-            partition_columns=set(header["partition_columns"]),
-            version=header["version"],
-            min_reader_version=header["min_reader_version"],
+            schema=table.schema,
+            partition_columns=set(table.partition_columns),
+            version=table.version,
+            min_reader_version=table.min_reader_version,
             reader_features=features,
             deletion_vector_callback=callback,
         )
 
+    @staticmethod
+    def _native_deletion_vectors(table: _NativeTable) -> pl.DataFrame | None:
+        """The keep masks of the files with a deletion vector, by path."""
+        import polars._plr as plr
+        from polars.dataframe import DataFrame
+
+        if "deletion_vector" not in table.files.columns:
+            return None
+        with_dv = table.files.filter(pl.col("deletion_vector").is_not_null())
+        if with_dv.height == 0:
+            return None
+        descriptors = with_dv.select(
+            pl.col("deletion_vector").struct.unnest(), pl.col("num_records")
+        )
+        masks = DataFrame._from_pydf(
+            plr._delta_plugin_dv_masks(table.snapshot, descriptors._df)
+        )
+        return with_dv.select("path").hstack(masks)
+
     def _native_to_dataset_scan(
         self,
-        state: _NativeState,
+        table: _NativeTable,
         *,
         existing_resolved_version_key: str | None,
         filter_columns: list[str] | None,
         statistics_columns: list[str] | None,
         verbose: bool,
     ) -> tuple[LazyFrame, str] | None:
-        """`to_dataset_scan()` natively; `_FALLBACK` if the planner fails."""
-        # A provider that raises is the caller's error, not grounds to fall back.
-        self._resolved_storage_options()
-        try:
-            version = self._native_resolve(state)
-            version_key = str(self.version if self.version is not None else version)
-            if existing_resolved_version_key == version_key:
-                return None
+        """`to_dataset_scan()` from the table the first open resolved."""
+        version_key = str(self.version if self.version is not None else table.version)
+        if existing_resolved_version_key == version_key:
+            if verbose:
+                eprint(
+                    f"DeltaDataset: to_dataset_scan(): early return ({version_key = })"
+                )
+            return None
 
-            best_effort, load_statistics = _statistics_request(
-                filter_columns, statistics_columns
-            )
-            stats_columns = (
-                [*(filter_columns or []), *best_effort] if load_statistics else []
-            )
-            assert state.schema is not None
-            if any(
-                _has_boolean(state.schema[c])
-                for c in stats_columns
-                if c in state.schema
-            ):
-                # Kernel has no boolean min/max statistics, which deltalake's route
-                # prunes files with: this scan only goes to deltalake's route.
-                if _native_planner() == "native":
-                    msg = (
-                        "POLARS_DELTA_PLANNER=native: boolean statistics are not native"
-                    )
-                    raise ComputeError(msg)  # noqa: TRY301
-                return _FALLBACK
-            scan_input = self._native_scan_input(state, stats_columns=stats_columns)
-        except Exception as e:
-            self._native_fallback(state, e)
-            return _FALLBACK
+        best_effort, load_statistics = _statistics_request(
+            filter_columns, statistics_columns
+        )
+        scan_input = self._native_scan_input(table)
 
         t_scan = perf_counter()
         result = (
@@ -895,8 +903,12 @@ class DeltaDataset:
         return self.__dict__
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # A pickle from before the native planner has no `native_`.
-        self.__dict__ = {"native_": NoPickleOption(), **state}
+        # The route is not pickled: the unpickled dataset does its own first open.
+        self.__dict__ = {
+            **state,
+            "route_": NoPickleOption(),
+            "open_lock_": NoPickleOption(threading.Lock()),
+        }
 
 
 # Characters delta-rs leaves unescaped in cloud file_uris(): printable ASCII except the
