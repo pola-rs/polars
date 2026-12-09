@@ -169,10 +169,15 @@ def _struct_by_name(s: Series, dtype: DataType) -> Series:
         )
         for f in dtype.fields
     ]
-    out = pl.DataFrame(fields).to_struct(s.name)
+    # The schema keeps the names: an unnamed (`""`) series would become `column_0`.
+    out = pl.DataFrame(
+        fields, schema=[(f.name, f.dtype) for f in dtype.fields]
+    ).to_struct(s.name)
     # A null struct stays null.
+    # Series methods run as expressions over the series' name: use a neutral one.
+    valid = s.alias("_").is_not_null()
     return pl.select(
-        pl.when(s.is_not_null()).then(out).otherwise(None).alias(s.name)
+        pl.when(valid).then(out.alias("_")).otherwise(None).alias(s.name)
     ).to_series()
 
 
