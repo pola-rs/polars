@@ -28,13 +28,9 @@ for arrow_file in sorted(dump.glob("*.arrow")):
     our_paths = ours["path"].to_pylist()
     # Ours are plain filesystem paths, like file_uris().
     decoded = list(our_paths)
-    paths_equal = set(decoded) == set(uris)
-    print(
-        "  paths equal as sets (ours URL-decoded):",
-        paths_equal,
-        "| same order:",
-        decoded == uris,
-    )
+    # The ordered lists: an order or a duplicate that differs counts.
+    paths_equal = decoded == list(uris)
+    print("  paths equal as ordered lists (ours URL-decoded):", paths_equal)
     print(
         "  e.g. ours",
         our_paths[-1].rsplit("/", 3)[-3:],
