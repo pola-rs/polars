@@ -69,8 +69,8 @@ fn rename(array: &ArrayRef, target: &DataType) -> PluginResult<ArrayRef> {
 }
 
 /// Whether a timestamp partition value has a nonzero digit past the microsecond. Kernel floors
-/// such a value to microseconds, deltalake's route rounds it to the nearest one; the native
-/// route leaves the table to deltalake rather than read a different value.
+/// such a value to microseconds, deltalake's route truncates it toward zero (they differ before
+/// 1970); the native route leaves the table to deltalake rather than read a different value.
 fn has_sub_microsecond_digits(raw: &str) -> bool {
     let Some((_, fraction)) = raw.split_once('.') else {
         return false;
