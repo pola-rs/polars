@@ -24,7 +24,6 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
-use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::PostBudget;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
@@ -113,12 +112,11 @@ pub(super) struct StartReaderArgsPerFile {
 }
 
 /// Files are emitted in the order their morsels are ready: readers run concurrently, bounded by
-/// `reader_slots`, and their morsels merge through a channel of `merge_capacity`. Their post work
-/// shares `post_budget`.
+/// `reader_slots`, and their morsels merge through a channel of `merge_capacity`.
 #[derive(Clone)]
 pub(super) struct UnorderedFiles {
     pub(super) reader_slots: Arc<Semaphore>,
-    pub(super) post_budget: PostBudget,
+    pub(super) post_capacity: usize,
     pub(super) merge_capacity: usize,
 }
 
@@ -178,6 +176,6 @@ pub(super) enum StartedReaderOutput {
     Bridge {
         bridge_recv_port: BridgeRecvPort,
     },
-    /// Post work for a post pool.
-    Pool(PostApplyExtraOps),
+    /// Row-level post work.
+    PostWork(PostApplyExtraOps),
 }

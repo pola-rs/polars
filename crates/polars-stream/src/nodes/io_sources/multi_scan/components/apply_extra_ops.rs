@@ -260,7 +260,7 @@ impl ApplyExtraOps {
                 };
 
                 // Return a `Noop` if our initialized state does not have any operations. Downstream
-                // can see the `Noop` and skip the post pool.
+                // can see the `Noop` and skip the post queue.
                 let out = match out {
                     Initialized {
                         physical_pre_slice: None,

@@ -10,8 +10,8 @@ use crate::nodes::io_sources::multi_scan::components::bridge::BridgeRecvPort;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
     StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
-use crate::nodes::io_sources::multi_scan::pipeline::tasks::ordered_post_pool::{
-    OrderedPostPool, PostBudget,
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_queue::{
+    PostQueue, post_queue_capacity,
 };
 
 pub struct AttachReaderToBridge {
@@ -44,18 +44,18 @@ impl AttachReaderToBridge {
                 reader_starter_handle,
                 bridge_recv_port_tx,
                 unordered.merge_capacity,
-                unordered.post_budget,
+                unordered.post_capacity,
                 verbose,
                 task_metrics,
             )
             .await;
         }
 
-        let mut pool: Option<OrderedPostPool> = None;
+        let mut queue: Option<PostQueue> = None;
         let result = run_ordered(
             &mut started_reader_rx,
             &mut bridge_recv_port_tx,
-            &mut pool,
+            &mut queue,
             num_pipelines,
             verbose,
             task_metrics,
@@ -64,10 +64,10 @@ impl AttachReaderToBridge {
 
         // Unblock the starter's send.
         drop(started_reader_rx);
-        match (result, pool) {
-            (Err(err), Some(pool)) => return Err(pool.first_error(err).await),
-            (result, pool) => {
-                drop(pool);
+        match (result, queue) {
+            (Err(err), Some(queue)) => return Err(queue.first_error(err).await),
+            (result, queue) => {
+                drop(queue);
                 result?;
             },
         }
@@ -78,7 +78,7 @@ impl AttachReaderToBridge {
 async fn run_ordered(
     started_reader_rx: &mut tokio::sync::mpsc::Receiver<StartedReader>,
     bridge_recv_port_tx: &mut connector::Sender<BridgeRecvPort>,
-    pool: &mut Option<OrderedPostPool>,
+    queue: &mut Option<PostQueue>,
     num_pipelines: usize,
     verbose: bool,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
@@ -86,8 +86,8 @@ async fn run_ordered(
     let mut n_readers_received: usize = 0;
 
     loop {
-        let started_reader = match pool {
-            Some(pool) => pool.wait(started_reader_rx.recv()).await?,
+        let started_reader = match queue {
+            Some(queue) => queue.wait(started_reader_rx.recv()).await?,
             None => Some(started_reader_rx.recv().await),
         };
         let Some(started_reader) = started_reader else {
@@ -100,8 +100,8 @@ async fn run_ordered(
             read_bytes,
         }) = started_reader
         else {
-            if let Some(pool) = pool.take() {
-                pool.finish().await?;
+            if let Some(queue) = queue.take() {
+                queue.finish().await?;
             }
             return Ok(());
         };
@@ -114,8 +114,8 @@ async fn run_ordered(
             );
         }
 
-        let state = match pool {
-            Some(pool) => pool.wait(handle).await?.transpose()?,
+        let state = match queue {
+            Some(queue) => queue.wait(handle).await?.transpose()?,
             None => Some(handle.await?),
         };
         let Some(StartedReaderState {
@@ -126,20 +126,20 @@ async fn run_ordered(
             return Ok(());
         };
 
-        // Once a file needs the pool, later files use it too so they can't overtake it.
-        if pool.is_none() && matches!(output, StartedReaderOutput::Pool(_)) {
-            let (new_pool, port) =
-                OrderedPostPool::new(num_pipelines, verbose, task_metrics.clone());
+        // Once a file needs the queue, later files use it too so they can't overtake it.
+        if queue.is_none() && matches!(output, StartedReaderOutput::PostWork(_)) {
+            let capacity = post_queue_capacity(num_pipelines, true);
+            let (new_queue, port) = PostQueue::ordered(capacity, verbose, task_metrics.clone());
             if bridge_recv_port_tx.send(port).await.is_err() {
                 return Ok(());
             }
-            *pool = Some(new_pool);
+            *queue = Some(new_queue);
         }
 
-        match pool {
-            Some(pool) => {
+        match queue {
+            Some(queue) => {
                 drop(wait_token);
-                if !pool.run_file(output, reader_handle).await? {
+                if !queue.run_file(output, reader_handle).await? {
                     return Ok(());
                 }
             },
@@ -164,13 +164,14 @@ async fn run_ordered(
     }
 }
 
-/// Attaches readers as they start; each forwards its morsels into one merged port.
+/// Attaches readers as they start. Files without post work forward into the merged port, the
+/// others go through the post queue.
 async fn run_unordered(
     mut started_reader_rx: tokio::sync::mpsc::Receiver<StartedReader>,
     mut reader_starter_handle: AbortOnDropHandle<PolarsResult<()>>,
     mut bridge_recv_port_tx: connector::Sender<BridgeRecvPort>,
     capacity: usize,
-    post_budget: PostBudget,
+    post_capacity: usize,
     verbose: bool,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
 ) -> PolarsResult<()> {
@@ -183,6 +184,15 @@ async fn run_unordered(
         return Ok(());
     }
 
+    let queue = PostQueue::unordered(
+        post_capacity,
+        merged_tx.clone(),
+        verbose,
+        task_metrics.clone(),
+    );
+    let (post_sender, mut emitter) = queue.into_parts();
+    let mut emitter_ended = false;
+
     let mut active = FuturesUnordered::new();
     let mut n_readers_received: usize = 0;
     let mut starter_done = false;
@@ -193,6 +203,14 @@ async fn run_unordered(
             biased;
 
             Some(result) = active.next() => result?,
+
+            // Ends early only on a post error or a bridge disconnect.
+            result = &mut emitter => {
+                emitter_ended = true;
+                result?;
+                bridge_disconnected = true;
+                break;
+            },
 
             // Only the bridge exiting early can drop the receiver while we hold a sender.
             _ = merged_tx.closed() => {
@@ -229,8 +247,7 @@ async fn run_unordered(
                 }
 
                 let tx = merged_tx.clone();
-                let post_budget = post_budget.clone();
-                let pool_metrics = task_metrics.clone();
+                let post_sender = post_sender.clone();
                 let metrics = task_metrics.as_deref();
 
                 // Forwarding runs in its own task, so readers don't share one poller.
@@ -240,60 +257,69 @@ async fn run_unordered(
                         reader_handle,
                     } = handle.await?;
 
-                    if let StartedReaderOutput::Bridge {
-                        mut bridge_recv_port,
-                    } = output
-                    {
-                        while let Ok(morsel) = bridge_recv_port.recv().await {
-                            if tx.send(morsel).await.is_err() {
-                                break;
+                    match output {
+                        StartedReaderOutput::Bridge {
+                            mut bridge_recv_port,
+                        } => {
+                            while let Ok(morsel) = bridge_recv_port.recv().await {
+                                if tx.send(morsel).await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-
-                        // Disconnect so the reader stops if the bridge is gone.
-                        drop(bridge_recv_port);
-                        drop(tx);
-
-                        reader_handle.await?;
-                        return Ok(());
+                        },
+                        StartedReaderOutput::PostWork(stage) => {
+                            // The queue is gone; the caller reports the emitter's result.
+                            if !post_sender.send_file(stage).await {
+                                return Ok(());
+                            }
+                        },
                     }
 
-                    // Post work runs on the scan's shared budget. The pool keeps the file's morsel order:
-                    // nothing needs it, but sending morsels as they finish was not faster.
-                    let mut pool =
-                        OrderedPostPool::with_budget(post_budget, tx, verbose, pool_metrics);
-                    // No error precedence across files.
-                    if !pool.run_file(output, reader_handle).await? {
-                        return Ok(());
-                    }
-                    // The reader is joined and the budget bounds the rest, so free the slot.
-                    drop(slot);
-                    drop(read_bytes);
-                    pool.finish().await
+                    // Disconnect so the reader stops if the bridge is gone.
+                    drop((tx, post_sender));
+                    reader_handle.await?;
+                    // The queue bounds the remaining post work, so free the slot.
+                    drop((slot, read_bytes));
+                    PolarsResult::Ok(())
                 });
                 active.push(AbortOnDropHandle::new(forward_handle));
             },
         }
     }
 
-    // Unblock the starter's send before waiting for it.
-    drop(started_reader_rx);
-
+    // The emitter ends once every sender is dropped.
+    drop(post_sender);
     if bridge_disconnected {
         // Nothing can be delivered anymore; abort the readers.
         active.clear();
     } else {
-        // The merged port closes once the last forwarder is done.
         drop(merged_tx);
         drop(bridge_recv_port_tx);
     }
 
+    // Unblock the starter's send.
+    drop(started_reader_rx);
     if !starter_done {
         reader_starter_handle.await?;
     }
 
-    while let Some(result) = active.next().await {
-        result?;
+    // Report a post error without waiting for the other readers.
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut emitter, if !emitter_ended => {
+                emitter_ended = true;
+                result?;
+            },
+            result = active.next() => match result {
+                Some(result) => result?,
+                None => break,
+            },
+        }
+    }
+
+    if !emitter_ended {
+        emitter.await?;
     }
 
     Ok(())

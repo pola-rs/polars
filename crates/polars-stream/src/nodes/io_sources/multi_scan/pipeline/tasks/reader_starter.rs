@@ -907,7 +907,7 @@ async fn start_reader_impl(
             let ops_applier = Arc::new(ops_applier);
             let first_morsel = first_morsel.unwrap();
 
-            StartedReaderOutput::Pool(PostApplyExtraOps {
+            StartedReaderOutput::PostWork(PostApplyExtraOps {
                 reader_output_port,
                 ops_applier,
                 first_morsel,

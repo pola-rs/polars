@@ -31,7 +31,7 @@ pub enum BridgeRecvPort {
         columns: Option<InlineColumns>,
     },
     /// One port shared across files: unordered scans send morsels in arrival order, the ordered
-    /// pool in file order.
+    /// post queue in file order.
     Merged {
         rx: tokio::sync::mpsc::Receiver<Morsel>,
     },
