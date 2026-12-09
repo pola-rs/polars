@@ -10,11 +10,13 @@ use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
 use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy, ScanSource};
 use polars_plan::plans::hive::HivePartitionsDf;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
 use polars_utils::slice_enum::Slice;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
 use crate::nodes::io_sources::multi_scan::components::column_selector::builder::ColumnSelectorBuilder;
+use crate::nodes::io_sources::multi_scan::components::column_selector::transform::ColumnTransform;
 use crate::nodes::io_sources::multi_scan::components::equality_keys::{EqualityProbe, ProbeKeep};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
 use crate::nodes::io_sources::multi_scan::components::projection::Projection;
@@ -62,6 +64,9 @@ pub enum ApplyExtraOps {
         output_projection_after_predicate: Option<Vec<usize>>,
     },
 
+    /// Only column picks, renames and constants. These cannot fail, so the bridge applies them.
+    Columns(InlineColumns),
+
     /// No-op.
     Noop,
 }
@@ -71,6 +76,7 @@ impl ApplyExtraOps {
         match self {
             ApplyExtraOps::Uninitialized { .. } => "Uninitialized",
             ApplyExtraOps::Initialized { .. } => "Initialized",
+            ApplyExtraOps::Columns(_) => "Columns",
             ApplyExtraOps::Noop => "Noop",
         }
     }
@@ -82,7 +88,7 @@ impl ApplyExtraOps {
     ) -> PolarsResult<Self> {
         use ApplyExtraOps::*;
         match self {
-            Initialized { .. } => panic!("ApplyExtraOps already initialized"),
+            Initialized { .. } | Columns(_) => panic!("ApplyExtraOps already initialized"),
             Noop => Ok(Noop),
 
             Uninitialized {
@@ -266,6 +272,23 @@ impl ApplyExtraOps {
                         output_projection_after_predicate: None,
                     } => Self::Noop,
 
+                    Initialized {
+                        physical_pre_slice: None,
+                        external_filter_mask: None,
+                        equality_probe: None,
+                        row_index: None,
+                        predicate: None,
+                        column_selectors: Some(ref column_selectors),
+                        ref output_projection_after_predicate,
+                    } => match InlineColumns::new(
+                        column_selectors,
+                        output_projection_after_predicate.as_deref(),
+                    ) {
+                        Some(columns) if columns.is_identity(incoming_schema.len()) => Self::Noop,
+                        Some(columns) => Self::Columns(columns),
+                        None => out,
+                    },
+
                     Initialized { .. } => out,
 
                     _ => unreachable!(),
@@ -297,6 +320,10 @@ impl ApplyExtraOps {
 
             match self {
                 Noop => return Ok(()),
+                Columns(columns) => {
+                    columns.apply(df);
+                    return Ok(());
+                },
                 Uninitialized { .. } => panic!("ApplyExtraOps not initialized"),
                 Initialized { .. } => self,
             }
@@ -389,6 +416,91 @@ impl ApplyExtraOps {
         }
 
         Ok(())
+    }
+}
+
+/// Column-only post work: column picks, renames and constants.
+#[derive(Debug)]
+pub struct InlineColumns(Box<[InlineColumn]>);
+
+#[derive(Debug, Clone)]
+enum InlineColumn {
+    /// The input column at `idx`, renamed to `name` if set.
+    Input {
+        idx: usize,
+        name: Option<PlSmallStr>,
+    },
+    /// `(column_name, value)`
+    Constant(Box<(PlSmallStr, Scalar)>),
+}
+
+impl InlineColumns {
+    /// `None` if any selector, also one narrowed away, is not column-only.
+    fn new(column_selectors: &[ColumnSelector], projection: Option<&[usize]>) -> Option<Self> {
+        let columns = column_selectors
+            .iter()
+            .map(InlineColumn::new)
+            .collect::<Option<Vec<_>>>()?;
+
+        Some(Self(match projection {
+            Some(idxs) => idxs.iter().map(|&i| columns[i].clone()).collect(),
+            None => columns.into(),
+        }))
+    }
+
+    /// Whether the output equals the input.
+    fn is_identity(&self, input_width: usize) -> bool {
+        self.0.len() == input_width
+            && self
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, c)| matches!(c, InlineColumn::Input { idx, name: None } if *idx == i))
+    }
+
+    pub fn apply(&self, df: &mut DataFrame) {
+        let height = df.height();
+
+        let columns = self
+            .0
+            .iter()
+            .map(|c| match c {
+                InlineColumn::Input { idx, name } => {
+                    let column = df.columns()[*idx].clone();
+                    match name {
+                        Some(name) => column.with_name(name.clone()),
+                        None => column,
+                    }
+                },
+                InlineColumn::Constant(parts) => {
+                    let (name, scalar) = parts.as_ref();
+                    Column::new_scalar(name.clone(), scalar.clone(), height)
+                },
+            })
+            .collect();
+
+        // SAFETY: all columns have `height` rows and the output schema's names.
+        *df = unsafe { DataFrame::new_unchecked(height, columns) };
+    }
+}
+
+impl InlineColumn {
+    /// `None` if the selector is not column-only.
+    fn new(selector: &ColumnSelector) -> Option<Self> {
+        Some(match selector {
+            ColumnSelector::Position(idx) => Self::Input {
+                idx: *idx,
+                name: None,
+            },
+            ColumnSelector::Constant(parts) => Self::Constant(parts.clone()),
+            ColumnSelector::Transformed(parts) => match parts.as_ref() {
+                (ColumnSelector::Position(idx), ColumnTransform::Rename { name }) => Self::Input {
+                    idx: *idx,
+                    name: Some(name.clone()),
+                },
+                _ => return None,
+            },
+        })
     }
 }
 

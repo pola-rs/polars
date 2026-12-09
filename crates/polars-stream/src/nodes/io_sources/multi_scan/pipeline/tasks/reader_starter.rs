@@ -924,10 +924,20 @@ async fn start_reader_impl(
             (BridgeRecvPort::Linearized { rx }, Some(handle))
         },
 
+        ApplyExtraOps::Columns(columns) => (
+            BridgeRecvPort::Direct {
+                rx: reader_output_port,
+                first_morsel,
+                columns: Some(columns),
+            },
+            None,
+        ),
+
         ApplyExtraOps::Noop => (
             BridgeRecvPort::Direct {
                 rx: reader_output_port,
                 first_morsel,
+                columns: None,
             },
             None,
         ),
