@@ -1260,6 +1260,10 @@ def test_array_get_broadcast_26217() -> None:
     )
     assert_frame_equal(out, expected)
 
+    out = df.select(pl.lit(None, pl.Array(pl.UInt8, 3)).arr.get(pl.col.idx))
+    expected = pl.DataFrame({"literal": [None] * 7}, schema={"literal": pl.UInt8})
+    assert_frame_equal(out, expected)
+
 
 @pytest.mark.debug
 def test_array_idx_size_limit_eval(capfd: Any, plmonkeypatch: PlMonkeyPatch) -> None:
