@@ -847,7 +847,7 @@ def test_sub_microsecond_timestamp_partition_left_to_deltalake(
     assert expected.height == 1
     assert expected["p"].to_list() == [rounded]
     assert_frame_equal(scan(None), expected)
-    with pytest.raises(NotImplementedError, match="sub-microsecond"):
+    with pytest.raises(NotImplementedError, match="left to deltalake"):
         scan("native")
 
 
