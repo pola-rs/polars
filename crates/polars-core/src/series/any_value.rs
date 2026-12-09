@@ -266,7 +266,7 @@ impl Series {
             DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
-            DataType::Null => Series::new_null(PlSmallStr::EMPTY, values.len()),
+            DataType::Null => any_values_to_null(values, strict)?,
             dt => {
                 polars_bail!(
                     InvalidOperation:
@@ -398,6 +398,15 @@ fn any_values_to_f64(values: &[AnyValue], strict: bool) -> PolarsResult<Float64C
     } else {
         Ok(any_values_to_primitive_nonstrict::<Float64Type>(values))
     }
+}
+
+fn any_values_to_null(values: &[AnyValue], strict: bool) -> PolarsResult<Series> {
+    if strict {
+        if let Some(av) = values.iter().find(|av| !av.is_null()) {
+            return Err(invalid_value_error(&DataType::Null, av));
+        }
+    }
+    Ok(Series::new_null(PlSmallStr::EMPTY, values.len()))
 }
 
 fn any_values_to_bool(values: &[AnyValue], strict: bool) -> PolarsResult<BooleanChunked> {
