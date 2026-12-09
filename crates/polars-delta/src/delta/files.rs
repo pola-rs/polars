@@ -952,8 +952,7 @@ mod tests {
         let actions = [
             r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["timestampNtz"],"writerFeatures":["timestampNtz"]}}"#.to_string(),
             format!(
-                r#"{{"metaData":{{"id":"t","format":{{"provider":"parquet","options":{{}}}},"schemaString":{},"partitionColumns":["p"],"configuration":{{}},"createdTime":0}}}}"#,
-                format!("{schema:?}")
+                r#"{{"metaData":{{"id":"t","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema:?},"partitionColumns":["p"],"configuration":{{}},"createdTime":0}}}}"#
             ),
             format!(
                 r#"{{"add":{{"path":"a.parquet","partitionValues":{{"p":"{value}"}},"size":1,"modificationTime":0,"dataChange":true,"stats":"{{\"numRecords\":1}}"}}}}"#
