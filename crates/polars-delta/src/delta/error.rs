@@ -26,6 +26,9 @@ pub fn from_kernel(context: &str, e: KernelError) -> FfiError {
         KernelError::ObjectStore(object_store::Error::Generic { store: "host", .. }) => {
             FfiErrorKind::IO
         },
+        // A deletion vector that does not decode (bad base85, magic, CRC or bitmap): the table
+        // is corrupt, which no other route reads either.
+        KernelError::DeletionVector(_) => FfiErrorKind::INVALID_ARGUMENT,
         KernelError::Unsupported(_)
         | KernelError::InvalidProtocol(_)
         | KernelError::MissingProtocol
