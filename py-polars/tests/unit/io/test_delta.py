@@ -2170,11 +2170,19 @@ def test_scan_delta_struct_null_counts_cover_only_some_fields(
         assert sorted(out["a"].to_list()) == rows
 
 
+@pytest.mark.parametrize("planner", ["deltalake", None])
 @pytest.mark.parametrize("odd", ["*", "^.*$", "^o$", "a.b", "a b"])
 @pytest.mark.write_disk
 def test_scan_delta_struct_field_names_are_not_selectors(
-    tmp_path: Path, odd: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    odd: str,
+    planner: str | None,
 ) -> None:
+    if planner is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
     # Field names are data: `*` or `^...$` must not act as a wildcard or a regex when
     # the statistics structs are rebuilt.
     inner = pa.struct([(odd, pa.int64()), ("o", pa.int64())])
