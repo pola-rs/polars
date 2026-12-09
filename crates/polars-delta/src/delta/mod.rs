@@ -289,9 +289,14 @@ mod tests {
             }),
             FfiErrorKind::INVALID_INPUT
         );
+        // A directory that does not exist, as a URL of the platform's own path form.
+        let dir = tempfile::tempdir().unwrap();
+        let missing_table: String = url::Url::from_directory_path(dir.path().join("table"))
+            .unwrap()
+            .into();
         assert_eq!(
             kind(Request {
-                table_uri: "file:///nonexistent/table".into(),
+                table_uri: missing_table,
                 ..Default::default()
             }),
             FfiErrorKind::NOT_FOUND
