@@ -31,7 +31,7 @@ fn handle_of(table: Arc<Table>) -> SnapshotHandle {
     SnapshotHandle(Arc::into_raw(table) as *const std::ffi::c_void)
 }
 
-pub fn plan(host: Host, request: &Request) -> PluginResult<Output> {
+pub fn plan(host: Host<'_>, request: &Request) -> PluginResult<Output> {
     let log = |msg: String| {
         if request.verbose {
             host.log(&msg)
