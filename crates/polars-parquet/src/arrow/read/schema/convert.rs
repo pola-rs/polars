@@ -69,6 +69,8 @@ fn from_int32(
         },
         (Some(Decimal(precision, scale)), _) => ArrowDataType::Decimal(precision, scale),
         (Some(Date), _) => ArrowDataType::Date32,
+        // A column that only holds nulls, as written by e.g. Arrow C++ and DuckDB
+        (Some(Unknown), _) => ArrowDataType::Null,
         (Some(Time { unit, .. }), _) => match unit {
             ParquetTimeUnit::Milliseconds => ArrowDataType::Time32(TimeUnit::Millisecond),
             // MILLIS is the only possible annotation for parquet's int32. Anything else
@@ -292,9 +294,6 @@ fn apply_leaf_arrow_hint(
                     &arrow_hint.with_dtype(value.clone()),
                 );
             },
-        },
-        (D::Null, _) if primitive_type.logical_type == Some(PrimitiveLogicalType::Unknown) => {
-            D::Null
         },
         (D::Struct(fields), D::Boolean)
             if fields.is_empty() && arrow_hint.is_pl_pq_empty_struct() =>
@@ -930,6 +929,23 @@ mod tests {
             Field::new("string".into(), ArrowDataType::Utf8View, true),
             Field::new("string_2".into(), ArrowDataType::Utf8View, true),
         ];
+
+        let parquet_schema = SchemaDescriptor::try_from_message(message)?;
+        let fields = parquet_to_arrow_schema(parquet_schema.fields())?;
+        let fields = fields.iter_values().cloned().collect::<Vec<_>>();
+
+        assert_eq!(fields, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unknown_logical_type() -> PolarsResult<()> {
+        let message = "
+        message test_schema {
+            OPTIONAL INT32 null (UNKNOWN);
+        }
+        ";
+        let expected = &[Field::new("null".into(), ArrowDataType::Null, true)];
 
         let parquet_schema = SchemaDescriptor::try_from_message(message)?;
         let fields = parquet_to_arrow_schema(parquet_schema.fields())?;
