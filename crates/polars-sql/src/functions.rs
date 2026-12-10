@@ -2184,7 +2184,17 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_unary(|e| strip(e, lit(LiteralValue::untyped_null()))),
-                    2 => self.visit_binary(strip),
+                    // A NULL character set gives NULL (`strip_chars` would strip whitespace).
+                    // Null the input, not the result, so the input type is still checked.
+                    2 => self.visit_binary(|e, chars: Expr| match chars {
+                        Expr::Literal(ref lv) if !lv.is_null() => strip(e, chars),
+                        _ => {
+                            let e = when(chars.clone().is_not_null())
+                                .then(e)
+                                .otherwise(lit(LiteralValue::untyped_null()));
+                            strip(e, chars)
+                        },
+                    }),
                     _ => {
                         polars_bail!(SQLSyntax: "{} expects 1-2 arguments (found {})", fname, args.len())
                     },
