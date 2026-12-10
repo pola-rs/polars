@@ -630,12 +630,9 @@ impl Series {
             },
             // Polars' own physical arrays, e.g. decoded rows.
             #[cfg(feature = "dtype-union")]
+            // SAFETY: the chunks are `LargeUnion` arrays; their variants and layout are checked.
             ArrowDataType::LargeUnion(_) => {
-                let dtype = DataType::from_arrow_dtype(chunks[0].dtype())?;
-                Ok(
-                    UnionChunked::from_chunks_and_dtype_unchecked(name, chunks, dtype)
-                        .into_series(),
-                )
+                Ok(UnionChunked::try_from_chunks(name, chunks)?.into_series())
             },
             dt => polars_bail!(ComputeError: "cannot create series from {:?}", dt),
         }

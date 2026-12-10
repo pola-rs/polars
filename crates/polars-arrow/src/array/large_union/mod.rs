@@ -138,7 +138,14 @@ impl LargeUnionArray {
     }
 
     /// Creates an all-null [`LargeUnionArray`]; child 0 holds a null placeholder per slot.
+    ///
+    /// # Panics
+    /// Panics if `length > 0` and the dtype has no variants, as a slot must point into a child.
     pub fn new_null(dtype: ArrowDataType, length: usize) -> Self {
+        assert!(
+            length == 0 || !Self::get_fields(&dtype).is_empty(),
+            "a union without variants has no null rows"
+        );
         let fields = Self::get_fields(&dtype)
             .iter()
             .enumerate()
