@@ -24,7 +24,7 @@ impl PySeries {
         let ca = s.struct_().map_err(PyPolarsErr::from)?;
         Ok(ca
             .struct_fields()
-            .iter()
+            .iter_field_refs()
             .map(|s| s.name().to_string())
             .collect())
     }

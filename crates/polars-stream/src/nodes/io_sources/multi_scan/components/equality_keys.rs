@@ -27,19 +27,19 @@ pub enum KeyLayout {
 }
 
 impl KeyLayout {
-    pub fn new(key_schema: &IcebergSchema) -> Self {
+    pub fn new(key_schema: &IcebergSchema) -> PolarsResult<Self> {
         let dtypes: Vec<DataType> = key_schema
             .values()
             .map(|c| c.type_.to_polars_dtype())
-            .collect();
+            .collect::<PolarsResult<_>>()?;
         let opts = vec![RowEncodingOptions::new_unsorted(); dtypes.len()];
         let layout = get_row_encoding_layout(&dtypes, &opts, RowEncodingOutput::Optimal);
-        match rows_dtype(&layout) {
+        Ok(match rows_dtype(&layout) {
             DataType::UInt32 | DataType::UInt64 => Self::Packed(layout),
             #[cfg(feature = "dtype-u128")]
             DataType::UInt128 => Self::Packed(layout),
             _ => Self::Bytes,
-        }
+        })
     }
 }
 
