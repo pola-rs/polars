@@ -114,7 +114,7 @@ impl LazyCsvReader {
 
     /// Set the CSV file's schema
     #[must_use]
-    pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_schema(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.read_options.schema = schema;
         self
     }
@@ -147,7 +147,7 @@ impl LazyCsvReader {
     /// Overwrite the schema with the dtypes in this given Schema. The given schema may be a subset
     /// of the total schema.
     #[must_use]
-    pub fn with_dtype_overwrite(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_dtype_overwrite(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.read_options.schema_overwrite = schema;
         self
     }

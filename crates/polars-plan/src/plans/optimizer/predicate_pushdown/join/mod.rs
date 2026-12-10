@@ -19,7 +19,7 @@ pub(super) fn process_join(
     expr_arena: &mut Arena<AExpr>,
     mut input_left: Node,
     mut input_right: Node,
-    mut schema: SchemaRef,
+    mut schema: Arc<Schema>,
     mut options: Arc<JoinOptionsIR>,
     mut acc_predicates: PlIndexMap<PlSmallStr, ExprIR>,
     streaming: bool,
@@ -731,7 +731,7 @@ fn downgradable_outer_join_below(
 
 fn apply_join_key_reduction_select(
     lp: IR,
-    opt_select: Option<(Vec<ExprIR>, SchemaRef)>,
+    opt_select: Option<(Vec<ExprIR>, Arc<Schema>)>,
     lp_arena: &mut Arena<IR>,
 ) -> IR {
     if let Some((projections, schema)) = opt_select {
@@ -758,11 +758,11 @@ fn try_reduce_redundant_join_keys(
     expr_arena: &mut Arena<AExpr>,
     input_left: &mut Node,
     input_right: &mut Node,
-    schema_left: &SchemaRef,
-    schema_right: &SchemaRef,
-    output_schema: &mut SchemaRef,
+    schema_left: &Arc<Schema>,
+    schema_right: &Arc<Schema>,
+    output_schema: &mut Arc<Schema>,
     options: &mut Arc<JoinOptionsIR>,
-) -> PolarsResult<Option<(Vec<ExprIR>, SchemaRef)>> {
+) -> PolarsResult<Option<(Vec<ExprIR>, Arc<Schema>)>> {
     if options.options.left_on_len() <= 1 {
         return Ok(None);
     }

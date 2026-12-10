@@ -337,7 +337,7 @@ pub struct ColumnStatistics {
 }
 
 pub trait SkipBatchPredicate: Send + Sync {
-    fn schema(&self) -> &SchemaRef;
+    fn schema(&self) -> &Arc<Schema>;
 
     fn can_skip_batch(
         &self,
@@ -447,7 +447,7 @@ pub struct PhysicalExprWithConstCols<T> {
 }
 
 impl SkipBatchPredicate for PhysicalExprWithConstCols<Arc<dyn SkipBatchPredicate>> {
-    fn schema(&self) -> &SchemaRef {
+    fn schema(&self) -> &Arc<Schema> {
         self.child.schema()
     }
 

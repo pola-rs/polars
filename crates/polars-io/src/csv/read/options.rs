@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use polars_buffer::Buffer;
 use polars_core::datatypes::{DataType, Field};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "serde")]
@@ -28,8 +28,8 @@ pub struct CsvReadOptions {
     // Column-wise options
     pub columns: Option<Arc<[PlSmallStr]>>,
     pub projection: Option<Arc<Vec<usize>>>,
-    pub schema: Option<SchemaRef>,
-    pub schema_overwrite: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
+    pub schema_overwrite: Option<Arc<Schema>>,
     /// Override the names from the file. This is Python `scan_csv(new_columns=...)`
     pub column_names_overwrite: Option<Buffer<PlSmallStr>>,
     pub dtype_overwrite: Option<Arc<Vec<DataType>>>,
@@ -179,13 +179,13 @@ impl CsvReadOptions {
     /// Set the schema to use for CSV file. The length of the schema must match
     /// the number of columns in the file. If this is [None], the schema is
     /// inferred from the file.
-    pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_schema(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.schema = schema;
         self
     }
 
     /// Overwrites the data types in the schema by column name.
-    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<SchemaRef>) -> Self {
+    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<Arc<Schema>>) -> Self {
         self.schema_overwrite = schema_overwrite;
         self
     }

@@ -86,8 +86,7 @@ impl Default for JoinOptions {
     fn default() -> Self {
         Self {
             allow_parallel: true,
-            force_parallel: false,
-            // Todo!: make default
+            force_parallel: false, // Todo!: make default
             args: JoinArgs::new(JoinType::Left),
         }
     }
@@ -122,8 +121,7 @@ pub struct UnpivotArgsDSL {
 #[derive(Clone, Debug, Copy, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct UnionOptions {
-    pub slice: Option<Slice>,
-    // known row_output, estimated row output
+    pub slice: Option<Slice>, // known row_output, estimated row output
     pub rows: (Option<usize>, usize),
     pub parallel: bool,
     pub from_partitioned_ds: bool,
@@ -151,8 +149,7 @@ impl Default for UnionOptions {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct HConcatOptions {
     pub parallel: bool,
-    pub strict: bool,
-    // Treat unit values as scalar.
+    pub strict: bool, // Treat unit values as scalar.
     // E.g. broadcast them instead of fill nulls.
     pub broadcast_unit_length: bool,
 }
@@ -223,8 +220,7 @@ pub struct LogicalPlanUdfOptions {
     ///  allow predicate pushdown optimizations
     pub predicate_pd: bool,
     ///  allow projection pushdown optimizations
-    pub projection_pd: bool,
-    // used for formatting
+    pub projection_pd: bool, // used for formatting
     pub fmt_str: &'static str,
 }
 
@@ -326,6 +322,6 @@ pub struct NDJsonReadOptions {
     pub chunk_size: NonZeroUsize,
     pub low_memory: bool,
     pub ignore_errors: bool,
-    pub schema: Option<SchemaRef>,
-    pub schema_overwrite: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
+    pub schema_overwrite: Option<Arc<Schema>>,
 }

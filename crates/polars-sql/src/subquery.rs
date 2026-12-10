@@ -533,10 +533,11 @@ impl SQLContext {
     // LazyFrame, its schema, and the set of relation names/aliases used to
     // classify qualified correlation columns. Also checks the SELECT and WHERE
     // for unqualified columns that are ambiguous between the joined relations.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn resolve_subquery_from(
         &mut self,
         select: &Select,
-    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, SchemaRef)>> {
+    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, Arc<Schema>)>> {
         let from = select.from.as_slice();
         let Some(inner_names) = from
             .iter()
@@ -868,7 +869,7 @@ impl SQLContext {
         inner_lf: LazyFrame,
         selection: Option<&'a SQLExpr>,
         inner_names: &[RelationName],
-        inner_schema: &SchemaRef,
+        inner_schema: &Arc<Schema>,
     ) -> PolarsResult<Option<InnerWhere<'a>>> {
         let unchanged = |inner_lf| InnerWhere {
             inner_lf,
@@ -1462,7 +1463,7 @@ impl SQLContext {
         // The relations a query declares and the schema of its FROM, if it is resolved.
         struct Scope {
             declared: Vec<RelationName>,
-            schema: Option<SchemaRef>,
+            schema: Option<Arc<Schema>>,
         }
 
         enum Binds {
@@ -4353,7 +4354,7 @@ struct TreeRelation {
     table: String,
     // The name that qualifies its columns: its alias, else its table name.
     name: String,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 // A conjunct with each column spelled `<relation index>.<column>`, so that one

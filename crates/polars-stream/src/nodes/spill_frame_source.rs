@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_ooc::SpillFrame;
 
 use super::compute_node_prelude::*;
@@ -12,7 +12,7 @@ use super::in_memory_source::{in_memory_morsel_size, spawn_in_memory_senders};
 pub struct SpillFrameSourceNode {
     /// Groups of frames, sent in order.
     groups: Vec<Arc<[SpillFrame]>>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     /// The group, frame, offset and length of every morsel.
     morsels: Vec<(usize, usize, usize, usize)>,
     next_morsel: AtomicU64,
@@ -20,7 +20,7 @@ pub struct SpillFrameSourceNode {
 }
 
 impl SpillFrameSourceNode {
-    pub fn new(groups: Vec<Arc<[SpillFrame]>>, schema: SchemaRef) -> Self {
+    pub fn new(groups: Vec<Arc<[SpillFrame]>>, schema: Arc<Schema>) -> Self {
         Self {
             groups,
             schema,

@@ -42,7 +42,7 @@ impl ExtraKeysCheck {
 pub(crate) struct CoreJsonReader<'a> {
     reader_bytes: Option<ReaderBytes<'a>>,
     n_rows: Option<usize>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     n_threads: Option<usize>,
     sample_size: usize,
     chunk_size: NonZeroUsize,
@@ -58,7 +58,7 @@ impl<'a> CoreJsonReader<'a> {
     pub(crate) fn new(
         reader_bytes: ReaderBytes<'a>,
         n_rows: Option<usize>,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         schema_overwrite: Option<&Schema>,
         n_threads: Option<usize>,
         sample_size: usize,

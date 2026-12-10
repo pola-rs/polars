@@ -141,6 +141,17 @@ impl<Field, Metadata: Default> Schema<Field, Metadata> {
         Self::try_from_iter_check_duplicates_with(iter, |name| polars_err!(duplicate = name))
     }
 
+    /// Errors on a repeated name, reporting it as a repeated struct field.
+    pub fn from_iter_check_duplicate_fields<I, F>(iter: I) -> PolarsResult<Self>
+    where
+        I: IntoIterator<Item = F>,
+        F: Into<(PlSmallStr, Field)>,
+    {
+        Self::try_from_iter_check_duplicates_with(iter.into_iter().map(PolarsResult::Ok), |name| {
+            polars_err!(duplicate_field = name)
+        })
+    }
+
     /// [`Self::try_from_iter_check_duplicates`] with a custom error for a repeated name.
     pub fn try_from_iter_check_duplicates_with<I, F, E>(iter: I, err_func: E) -> PolarsResult<Self>
     where

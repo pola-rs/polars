@@ -1830,7 +1830,7 @@ fn resolve_with_columns(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let mut output_schema = (**input_schema).clone();
     let exprs = rewrite_projections(exprs, &PlIndexSet::new(), &input_schema, opt_flags)?;
@@ -1867,7 +1867,7 @@ fn resolve_group_by(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let input_schema = input_schema.as_ref();
     let mut keys = rewrite_projections(keys, &PlIndexSet::default(), input_schema, opt_flags)?;
@@ -1972,8 +1972,8 @@ where
 }
 
 pub(crate) fn maybe_init_projection_excluding_hive(
-    reader_schema: &Either<ArrowSchemaRef, SchemaRef>,
-    hive_parts: Option<&SchemaRef>,
+    reader_schema: &Either<ArrowSchemaRef, Arc<Schema>>,
+    hive_parts: Option<&Arc<Schema>>,
 ) -> Option<Arc<[PlSmallStr]>> {
     // Update `with_columns` with a projection so that hive columns aren't loaded from the
     // file

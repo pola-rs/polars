@@ -1,6 +1,7 @@
 use std::fmt::Write;
+use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_defs::join::JoinArgs;
 use polars_defs::time::group_by::ClosedWindow;
 #[cfg(feature = "dynamic_group_by")]
@@ -178,7 +179,7 @@ fn fmt_join_label(base_label: &str, left_on: &str, right_on: &str, args: &JoinAr
     label
 }
 
-fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&SchemaRef>, node: &PhysNode) {
+fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&Arc<Schema>>, node: &PhysNode) {
     if let Some(schema) = pre_drop_schema {
         let kept = node.output_schema(0);
         write!(

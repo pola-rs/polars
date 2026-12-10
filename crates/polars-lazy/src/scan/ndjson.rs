@@ -20,8 +20,8 @@ pub struct LazyJsonLineReader {
     pub(crate) batch_size: Option<NonZeroUsize>,
     pub(crate) low_memory: bool,
     pub(crate) rechunk: bool,
-    pub(crate) schema: Option<SchemaRef>,
-    pub(crate) schema_overwrite: Option<SchemaRef>,
+    pub(crate) schema: Option<Arc<Schema>>,
+    pub(crate) schema_overwrite: Option<Arc<Schema>>,
     pub(crate) row_index: Option<RowIndex>,
     pub(crate) infer_schema_length: Option<NonZeroUsize>,
     pub(crate) n_rows: Option<usize>,
@@ -89,14 +89,14 @@ impl LazyJsonLineReader {
     }
     /// Set the JSON file's schema
     #[must_use]
-    pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_schema(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.schema = schema;
         self
     }
 
     /// Set the JSON file's schema
     #[must_use]
-    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<SchemaRef>) -> Self {
+    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<Arc<Schema>>) -> Self {
         self.schema_overwrite = schema_overwrite;
         self
     }

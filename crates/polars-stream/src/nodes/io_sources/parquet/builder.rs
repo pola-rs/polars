@@ -4,7 +4,7 @@ use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_buffer::Buffer;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
@@ -29,7 +29,7 @@ pub struct ParquetReaderBuilder {
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`. The
     /// pruned struct columns are checked against it as if read whole, so that the cast policies
     /// raise as they would then.
-    pub scan_schema: Option<SchemaRef>,
+    pub scan_schema: Option<Arc<Schema>>,
     /// Extra struct fields are ignored (`ScanCastOptions(extra_struct_fields="ignore")`): read
     /// only the struct fields of the dtypes in `scan_schema`, e.g. of a `schema=` that leaves some
     /// out.

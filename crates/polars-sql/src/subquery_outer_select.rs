@@ -236,7 +236,7 @@ impl SQLContext {
             if filters_rows {
                 return None;
             }
-            (Vec::new(), SchemaRef::default())
+            (Vec::new(), Arc::default())
         } else {
             // An error leaves the subquery to fail as it did.
             let (names, _, schema) = self.isolated().resolve_subquery_from(select).ok()??;
@@ -355,7 +355,7 @@ impl SQLContext {
             items.push((name, expr));
         }
         let (names, schema) = if derived_select.from.is_empty() {
-            (Vec::new(), SchemaRef::default())
+            (Vec::new(), Arc::default())
         } else {
             let from = from_only(derived_select);
             let (names, _, schema) = self.isolated().resolve_subquery_from(&from).ok()??;

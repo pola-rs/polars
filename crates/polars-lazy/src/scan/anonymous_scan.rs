@@ -7,7 +7,7 @@ use crate::prelude::*;
 #[derive(Clone)]
 pub struct ScanArgsAnonymous {
     pub infer_schema_length: Option<usize>,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub skip_rows: Option<usize>,
     pub n_rows: Option<usize>,
     pub row_index: Option<RowIndex>,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_io::cloud::CloudOptions;
@@ -29,10 +29,10 @@ pub struct MultiScanConfig {
     pub cloud_options: Option<Arc<CloudOptions>>,
 
     /// Final output schema of MultiScan node. Includes all e.g. row index / missing columns / file paths / hive etc.
-    pub final_output_schema: SchemaRef,
+    pub final_output_schema: Arc<Schema>,
     /// If set, the schema actually sent out of MultiScan: `final_output_schema` without the
     /// columns that are only read to evaluate the predicate.
-    pub output_schema_after_predicate: Option<SchemaRef>,
+    pub output_schema_after_predicate: Option<Arc<Schema>>,
     /// Columns to be projected from the file.
     pub file_projection_builder: ProjectionBuilder,
 

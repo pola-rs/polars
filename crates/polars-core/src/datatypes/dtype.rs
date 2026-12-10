@@ -322,16 +322,8 @@ impl DataType {
     /// A struct of `fields`, raising `DuplicateError` on a repeated name.
     #[cfg(feature = "dtype-struct")]
     pub fn try_new_struct(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
-        Self::try_struct_fields(fields).map(Self::Struct)
-    }
-
-    /// The fields of a struct dtype, raising `DuplicateError` on a repeated name.
-    #[cfg(feature = "dtype-struct")]
-    pub fn try_struct_fields(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Arc<Schema>> {
-        Schema::try_from_iter_check_duplicates_with(fields.into_iter().map(Ok), |name| {
-            polars_err!(duplicate_field = name)
-        })
-        .map(Arc::new)
+        Schema::from_iter_check_duplicate_fields(fields)
+            .map(|fields| Self::Struct(Arc::new(fields)))
     }
 
     /// Struct representation of the arrow `month_day_nano_interval` type.

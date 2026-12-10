@@ -60,7 +60,7 @@ pub struct PyExpr(pub Expr);
 
 #[repr(transparent)]
 #[derive(Clone)]
-pub struct PySchema(pub SchemaRef);
+pub struct PySchema(pub Arc<Schema>);
 
 #[repr(transparent)]
 #[derive(Clone)]
@@ -141,7 +141,7 @@ impl From<PyLazyFrame> for LazyFrame {
     }
 }
 
-impl From<PySchema> for SchemaRef {
+impl From<PySchema> for Arc<Schema> {
     fn from(value: PySchema) -> Self {
         value.0
     }

@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures::FutureExt;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_core::config;
 use polars_core::frame::builder::DataFrameBuilder;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_expr::idx_table::IdxTable;
 use polars_ooc::{MostRecentSpillContext, memory_manager};
 use polars_utils::IdxSize;
@@ -56,7 +57,7 @@ impl PartitionBuilder {
     pub fn new(
         index: usize,
         table: &dyn IdxTable,
-        payload_schema: SchemaRef,
+        payload_schema: Arc<Schema>,
         estimated_keys: usize,
     ) -> Self {
         let mut table = table.new_empty();

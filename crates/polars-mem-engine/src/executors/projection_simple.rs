@@ -2,7 +2,7 @@ use super::*;
 
 pub struct ProjectionSimple {
     pub(crate) input: Box<dyn Executor>,
-    pub(crate) columns: SchemaRef,
+    pub(crate) columns: Arc<Schema>,
 }
 
 impl Executor for ProjectionSimple {
