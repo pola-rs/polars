@@ -3,10 +3,10 @@ use std::sync::Arc;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_core::prelude::{InitHashMaps, PlHashMap, PlHashSet};
 use polars_core::scalar::Scalar;
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{
     IcebergColumn, IcebergColumnType, IcebergSchema, IcebergSchemaRef,
 };
-use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_err};
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::{
@@ -27,10 +27,10 @@ use crate::nodes::io_sources::multi_scan::components::projection::{
 /// Provides projections for columns that are sourced from the file.
 #[derive(Debug, Clone)]
 pub enum ProjectionBuilder {
-    Plain(SchemaRef),
+    Plain(Arc<Schema>),
     Iceberg {
         /// `(output_name, output_dtype)`
-        projected_schema: SchemaRef,
+        projected_schema: Arc<Schema>,
         /// `(physical_id, iceberg_column)`
         projected_iceberg_schema: IcebergSchemaRef,
         /// Whether the table has a name mapping, for data files without field IDs. This cannot
@@ -48,7 +48,7 @@ pub enum ProjectionBuilder {
 
 impl ProjectionBuilder {
     /// Returns the full projected schema, keyed by the output name.
-    fn projected_schema(&self) -> &SchemaRef {
+    fn projected_schema(&self) -> &Arc<Schema> {
         match self {
             ProjectionBuilder::Plain(schema) => schema,
             ProjectionBuilder::Iceberg {
@@ -60,7 +60,7 @@ impl ProjectionBuilder {
     /// `field_selection`: the struct fields read of the columns not read whole (see
     /// [`ScanFieldSelection`]), keyed by output name; `projected_schema` has their pruned dtypes.
     pub fn new(
-        projected_schema: SchemaRef,
+        projected_schema: Arc<Schema>,
         column_mapping: Option<&ColumnMapping>,
         default_values: Option<Arc<IcebergDefaultFieldValues>>,
         field_selection: Option<&ScanFieldSelection>,
@@ -364,7 +364,7 @@ impl ProjectionBuilder {
         &self,
         keys: &IcebergSchema,
         used_names: &PlHashSet<PlSmallStr>,
-    ) -> Result<(Self, Vec<PlSmallStr>, SchemaRef), &'static str> {
+    ) -> Result<(Self, Vec<PlSmallStr>, Arc<Schema>), &'static str> {
         let Self::Iceberg {
             projected_schema,
             projected_iceberg_schema,

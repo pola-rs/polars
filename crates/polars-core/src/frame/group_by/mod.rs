@@ -408,7 +408,7 @@ impl<'a> GroupBy<'a> {
         &self,
         slice: Option<Slice>,
         mut f: F,
-        schema: Option<&SchemaRef>,
+        schema: Option<&Arc<Schema>>,
     ) -> PolarsResult<DataFrame>
     where
         F: FnMut(DataFrame) -> PolarsResult<DataFrame> + Send + Sync,

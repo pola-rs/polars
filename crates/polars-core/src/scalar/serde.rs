@@ -6,7 +6,7 @@ use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Scalar;
-use crate::prelude::{AnyValue, DataType, Field};
+use crate::prelude::{AnyValue, Arc, DataType, Field, Schema};
 #[cfg(feature = "dtype-union")]
 use crate::prelude::{SchemaExt, UnionFields};
 use crate::series::Series;
@@ -348,7 +348,7 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let fields = DataType::try_struct_fields(fields)?;
+                let fields = Arc::new(Schema::from_iter_check_duplicate_fields(fields)?);
                 Self::new(
                     DataType::Struct(fields.clone()),
                     AnyValue::StructOwned(Box::new((avs, fields))),

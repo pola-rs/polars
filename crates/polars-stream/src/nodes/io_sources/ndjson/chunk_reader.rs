@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::ndjson;
 use polars_io::prelude::{ExtraKeysCheck, is_json_line, parse_ndjson};
@@ -14,7 +14,7 @@ pub enum ChunkReaderBuilder {
     NDJson {
         ignore_errors: bool,
         /// The full file schema.
-        file_schema: SchemaRef,
+        file_schema: Arc<Schema>,
         /// Whether keys outside `file_schema`, at any level, raise.
         raise_on_extra_keys: bool,
         /// The file named in errors.
@@ -28,7 +28,7 @@ pub enum ChunkReaderBuilder {
 pub enum ChunkReader {
     /// NDJSON chunk reader.
     NDJson {
-        projected_schema: SchemaRef,
+        projected_schema: Arc<Schema>,
         ignore_errors: bool,
         extra_keys: Arc<ExtraKeysCheck>,
     },
@@ -40,7 +40,7 @@ pub enum ChunkReader {
 }
 
 impl ChunkReaderBuilder {
-    pub(super) fn build(&self, projected_schema: SchemaRef, sliced: bool) -> ChunkReader {
+    pub(super) fn build(&self, projected_schema: Arc<Schema>, sliced: bool) -> ChunkReader {
         match self {
             Self::NDJson {
                 ignore_errors,

@@ -104,9 +104,9 @@ pub struct AsOfJoinNode {
 impl AsOfJoinNode {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left_input_schema: SchemaRef,
-        right_input_schema: SchemaRef,
-        projected_output: Option<&SchemaRef>,
+        left_input_schema: Arc<Schema>,
+        right_input_schema: Arc<Schema>,
+        projected_output: Option<&Arc<Schema>>,
         left_on: PlSmallStr,
         right_on: PlSmallStr,
         tmp_left_key_col: Option<PlSmallStr>,

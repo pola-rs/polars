@@ -10,8 +10,8 @@ use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config::verbose_print_sensitive;
 use polars_core::prelude::{AnyValue, DataType};
 use polars_core::scalar::Scalar;
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::IcebergSchema;
-use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_ensure};
 use polars_io::RowIndex;
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
@@ -1045,10 +1045,10 @@ fn remap_col_idx(from: &Schema, to: &Schema, idx: usize) -> usize {
 
 /// Appends the `hidden` key columns to `wide`. The schema after the predicate leaves them out.
 fn with_hidden_columns(
-    wide: &SchemaRef,
-    narrow: Option<&SchemaRef>,
+    wide: &Arc<Schema>,
+    narrow: Option<&Arc<Schema>>,
     hidden: &Schema,
-) -> (SchemaRef, SchemaRef) {
+) -> (Arc<Schema>, Arc<Schema>) {
     let mut post_wide = wide.as_ref().clone();
     post_wide.extend(
         hidden

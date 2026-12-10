@@ -6,7 +6,7 @@ use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::prelude::{ArrowSchema, DataType};
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaExt, SchemaRef};
+use polars_core::schema::{Schema, SchemaExt};
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::cloud::CloudOptions;
@@ -53,7 +53,7 @@ pub struct ParquetFileReader {
     /// Struct fields to read of the columns not read whole.
     field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`.
-    scan_schema: Option<SchemaRef>,
+    scan_schema: Option<Arc<Schema>>,
     /// Extra struct fields are ignored: read only the fields of the dtypes in `scan_schema`.
     prune_to_scan_schema: bool,
     /// Set by the builder if we have metadata left over from DSL conversion.
@@ -127,7 +127,7 @@ struct InitializedState {
     file_metadata: Arc<FileMetadata>,
     file_schema: Arc<ArrowSchema>,
     /// The file schema, with pruned struct columns narrowed to the fields read.
-    file_schema_pl: SchemaRef,
+    file_schema_pl: Arc<Schema>,
     /// Struct columns read for some of their fields.
     pruned_fields: Arc<PlHashMap<PlSmallStr, Arc<PrunedField>>>,
     byte_source: Arc<DynByteSource>,
@@ -490,7 +490,7 @@ impl FileReader for ParquetFileReader {
         ))
     }
 
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         Ok(self._file_schema().clone())
     }
 
@@ -515,7 +515,7 @@ impl FileReader for ParquetFileReader {
 }
 
 impl ParquetFileReader {
-    fn _file_schema(&mut self) -> &SchemaRef {
+    fn _file_schema(&mut self) -> &Arc<Schema> {
         &self.init_data.as_ref().unwrap().file_schema_pl
     }
 

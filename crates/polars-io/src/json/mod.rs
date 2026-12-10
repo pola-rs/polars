@@ -221,7 +221,7 @@ where
     infer_schema_len: Option<NonZeroUsize>,
     batch_size: NonZeroUsize,
     projection: Option<Vec<PlSmallStr>>,
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     schema_overwrite: Option<&'a Schema>,
     json_format: JsonFormat,
 }
@@ -458,7 +458,7 @@ where
     R: MmapBytesReader,
 {
     /// Set the JSON file's schema
-    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+    pub fn with_schema(mut self, schema: Arc<Schema>) -> Self {
         self.schema = Some(schema);
         self
     }

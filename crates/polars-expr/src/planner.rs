@@ -28,7 +28,7 @@ fn ok_checker(_i: usize, _state: &ExpressionConversionState) -> PolarsResult<()>
 pub fn create_physical_expressions_from_irs(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -37,7 +37,7 @@ pub fn create_physical_expressions_from_irs(
 pub(crate) fn create_physical_expressions_check_state<F>(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -59,7 +59,7 @@ where
 pub(crate) fn create_physical_expressions_from_nodes(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_from_nodes_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -68,7 +68,7 @@ pub(crate) fn create_physical_expressions_from_nodes(
 pub(crate) fn create_physical_expressions_from_nodes_check_state<F>(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -129,7 +129,7 @@ impl ExpressionConversionState {
 pub fn create_physical_expr(
     expr_ir: &ExprIR,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     let phys_expr = create_physical_expr_inner(expr_ir.node(), expr_arena, schema, state)?;
@@ -149,7 +149,7 @@ pub fn create_physical_expr(
 pub fn create_window_expr(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<WindowExpr> {
     let aexpr = expr_arena.get(expression);
@@ -253,7 +253,7 @@ pub fn create_window_expr(
 fn create_physical_expr_inner(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     use AExpr::*;
@@ -832,7 +832,7 @@ fn create_union_match(
     arms: &[Node],
     default: Option<Node>,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     let ctx = ToFieldContext::new(expr_arena, schema);

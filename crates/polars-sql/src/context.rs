@@ -1077,7 +1077,7 @@ impl SQLContext {
     }
 
     /// The schema and relation name of a `MERGE`'s target, resolved as a table read.
-    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(SchemaRef, RelationName)> {
+    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(Arc<Schema>, RelationName)> {
         self.check_target_is_no_file(target, "MERGE")?;
         let twj = TableWithJoins {
             relation: target.clone(),
@@ -2048,7 +2048,7 @@ impl SQLContext {
         self.process_limit_offset(lf, &query.limit_clause, &query.fetch)
     }
 
-    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<SchemaRef> {
+    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<Arc<Schema>> {
         frame.schema_with_arenas(&mut self.lp_arena, &mut self.expr_arena)
     }
 
@@ -5733,7 +5733,7 @@ impl SQLContext {
         &mut self,
         projection: &[SelectItem],
         flavor: SelectFlavor,
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<Vec<(Expr, bool)>> {
         if projection.is_empty() && flavor == SelectFlavor::FromFirstNoSelect {
             // eg: bare "FROM tbl" is equivalent to "SELECT * FROM tbl".
@@ -5780,7 +5780,7 @@ impl SQLContext {
     fn projection_items(
         &mut self,
         projection: &[SelectItem],
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<(Vec<ProjectionItem>, bool)> {
         let mut items: Vec<ProjectionItem> = Vec::with_capacity(projection.len());
         let mut has_qualified_wildcard = false;
@@ -5896,7 +5896,7 @@ impl SQLContext {
     fn filter_on_where(
         &mut self,
         mut lf: LazyFrame,
-        schema: &mut SchemaRef,
+        schema: &mut Arc<Schema>,
         where_expr: Option<&SQLExpr>,
         bindings: &mut SubqueryBindings,
         select_stmt: Option<&Select>,
@@ -5984,7 +5984,7 @@ impl SQLContext {
         mut lf: LazyFrame,
         expr: Option<&SQLExpr>,
         filter_mode: FilterMode,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
     ) -> PolarsResult<LazyFrame> {
         if let Some(expr) = expr {
             self.reject_aggregate_in_where(expr)?;
@@ -8856,7 +8856,7 @@ impl SQLContext {
     }
 }
 
-fn expand_exprs(expr: Expr, schema: &SchemaRef) -> Vec<Expr> {
+fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
     match expr {
         Expr::Selector(s) => s
             .into_columns(schema, &Default::default())

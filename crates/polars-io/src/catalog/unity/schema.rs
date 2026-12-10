@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use polars_core::prelude::{DataType, Field};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_bail, polars_err, to_compute_err};
 use polars_utils::error::TruncateErrorDetail;
 use polars_utils::format_pl_smallstr;
@@ -9,9 +11,10 @@ use super::models::{ColumnInfo, ColumnTypeJson, ColumnTypeJsonType, TableInfo};
 use crate::utils::decode_json_response;
 
 /// Returns `(schema, hive_schema)`
+#[allow(clippy::type_complexity)]
 pub fn table_info_to_schemas(
     table_info: &TableInfo,
-) -> PolarsResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+) -> PolarsResult<(Option<Arc<Schema>>, Option<Arc<Schema>>)> {
     let Some(columns) = table_info.columns.as_deref() else {
         return Ok((None, None));
     };

@@ -622,9 +622,9 @@ pub(super) fn downgraded_join_type(how: &JoinType, non_null_side: ExprOrigin) ->
 /// case, a Vec of column selectors will be returned that restore the original column order.
 #[expect(clippy::too_many_arguments)]
 pub fn try_rewrite_join_type(
-    schema_left: &SchemaRef,
-    schema_right: &SchemaRef,
-    output_schema: &mut SchemaRef,
+    schema_left: &Arc<Schema>,
+    schema_right: &Arc<Schema>,
+    output_schema: &mut Arc<Schema>,
     options: &mut Arc<JoinOptionsIR>,
     left_on: &mut Vec<ExprIR>,
     right_on: &mut Vec<ExprIR>,
@@ -632,7 +632,7 @@ pub fn try_rewrite_join_type(
     expr_arena: &mut Arena<AExpr>,
     streaming: bool,
     dedup: &mut PredicateDedupState,
-) -> PolarsResult<Option<(Vec<ExprIR>, SchemaRef)>> {
+) -> PolarsResult<Option<(Vec<ExprIR>, Arc<Schema>)>> {
     // A non-equi condition is attached directly to the join, so this must still run even
     // with nothing pushed down from above.
     let has_attached_predicate =
@@ -1352,8 +1352,8 @@ pub fn try_rewrite_join_type(
 /// Recognize an equi join independently of inequality algorithm restrictions.
 #[expect(clippy::too_many_arguments)]
 fn try_rewrite_outer_equi_join(
-    schema_left: &SchemaRef,
-    schema_right: &SchemaRef,
+    schema_left: &Arc<Schema>,
+    schema_right: &Arc<Schema>,
     output_schema: &Schema,
     options: &mut Arc<JoinOptionsIR>,
     left_on: &mut Vec<ExprIR>,
@@ -1462,8 +1462,8 @@ fn try_rewrite_outer_equi_join(
 /// Convert an outer ON condition to IEJoin when it captures the whole predicate.
 #[cfg(feature = "iejoin")]
 fn try_rewrite_outer_iejoin(
-    schema_left: &SchemaRef,
-    schema_right: &SchemaRef,
+    schema_left: &Arc<Schema>,
+    schema_right: &Arc<Schema>,
     output_schema: &Schema,
     options: &mut Arc<JoinOptionsIR>,
     left_on: &mut Vec<ExprIR>,
