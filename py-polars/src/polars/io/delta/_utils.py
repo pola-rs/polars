@@ -143,12 +143,12 @@ def _widen_truncated_timestamp_max(s: Series) -> Series:
     return s
 
 
-def _struct_by_name(s: Series, dtype: DataType) -> Series:
+def _struct_by_name(s: Series, dtype: PolarsDataType) -> Series:
     """
     Return the struct statistics `s` in the layout of `dtype`, matched by field name.
 
-    A field the statistics lack (Kernel keeps no Boolean or Binary min/max) is null,
-    not an error and not a positional cast.
+    A field the statistics lack (a column outside the indexed ones, or a type with no
+    min/max) is null, not an error and not a positional cast.
     """
     import polars as pl
 

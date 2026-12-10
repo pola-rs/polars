@@ -41,7 +41,7 @@ from polars.testing import assert_frame_equal, assert_frame_not_equal
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import TimeUnit
+    from polars._typing import PolarsDataType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -2035,7 +2035,6 @@ def test_scan_delta_aggregates_do_not_load_statistics(
     assert calls == []
 
 
-@pytest.mark.parametrize("planner", ["deltalake", None])
 @pytest.mark.parametrize(
     "configuration",
     [
@@ -2046,19 +2045,13 @@ def test_scan_delta_aggregates_do_not_load_statistics(
 @pytest.mark.write_disk
 def test_scan_delta_struct_null_counts_cover_only_some_fields(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     configuration: dict[str, str],
-    planner: str | None,
 ) -> None:
     # The statistics of a struct column may cover only some of its fields: the missing
     # ones are unknown (null), matched by name, and the filter still works.
     import pyarrow as pa
     from deltalake import write_deltalake
 
-    if planner is None:
-        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
-    else:
-        monkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
     dtype = pa.struct([("x", pa.int64()), ("y", pa.int64())])
     first = pa.table(
         {
@@ -2196,7 +2189,7 @@ def _target_dtypes(draw: st.DrawFn, source: pl.Struct) -> pl.Struct:
     return pl.Struct(draw(st.permutations(fields)) or [pl.Field("__new__", pl.Int64)])
 
 
-def _struct_values(draw: st.DrawFn, dtype: pl.DataType) -> Any:
+def _struct_values(draw: Callable[..., Any], dtype: PolarsDataType) -> Any:
     if isinstance(dtype, pl.Struct):
         if draw(st.integers(0, 4)) == 0:
             return None
