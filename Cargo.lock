@@ -3091,6 +3091,7 @@ dependencies = [
  "polars-error",
  "polars-utils",
  "rand",
+ "rayon",
  "slotmap",
  "tokio",
 ]
