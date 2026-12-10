@@ -20,6 +20,14 @@ ignore = [
   "RUSTSEC-2026-0542",
   "RUSTSEC-2026-0543",
   "RUSTSEC-2026-0555",
+
+  # serde 1.0.229 was yanked for a compatibility problem, not a security one
+  # (https://github.com/serde-rs/serde/issues/3088): serde_core 1.0.229 declares
+  # rust-version 1.56 but pins serde_derive 1.0.229, which needs Rust 1.71 (syn 3).
+  # This does not matter because we expect our source-users to use recent Rust version.
+  { crate = "serde@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
+  { crate = "serde_core@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
+  { crate = "serde_derive@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
 ]
 
 [licenses]
