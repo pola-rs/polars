@@ -136,6 +136,13 @@ def test_replace_null_pattern_aggregate() -> None:
         assert pl.sql(query, eager=True).rows() == [(None,)]
 
 
+def test_replace_empty_pattern() -> None:
+    # as in Postgres
+    df = pl.DataFrame({"s": ["ab", "cd", None], "p": ["", "c", "a"]})
+    res = df.sql("SELECT REPLACE(s, '', 'x') AS a, REPLACE(s, p, 'x') AS b FROM self")
+    assert res.rows() == [("ab", "ab"), ("cd", "xd"), (None, None)]
+
+
 def test_string_chr() -> None:
     df = pl.DataFrame(
         {
@@ -899,6 +906,24 @@ def test_string_position() -> None:
             ),
         )
 
+    res = pl.sql(
+        """
+        SELECT
+          STRPOS('héllo', 'l') AS a,
+          POSITION('テ' IN '日本語テキスト') AS b,
+          POSITION('.' IN 'abc') AS c,
+          STRPOS('a(b', '(') AS d
+        """,
+        eager=True,
+    )
+    assert_frame_equal(
+        res,
+        pl.DataFrame(
+            {"a": [3], "b": [4], "c": [0], "d": [2]},
+            schema=dict.fromkeys("abcd", pl.Int64),
+        ),
+    )
+
 
 def test_string_replace() -> None:
     df = pl.DataFrame({"words": ["Yemeni coffee is the best coffee", "", None]})
@@ -1242,3 +1267,23 @@ def test_string_repeat_null_and_empty(query: str, expected: list[str | None]) ->
 def test_string_repeat_invalid_count() -> None:
     with pytest.raises(InvalidOperationError, match="conversion"):
         pl.sql("SELECT REPEAT('x', 'bad')", eager=True)
+
+
+def test_ascii_unicode() -> None:
+    df = pl.DataFrame({"s": ["A", "é", "€uro", "", None]})
+    assert_sql_matches(
+        df,
+        query="SELECT s, ASCII(s) AS a, UNICODE(s) AS u, ASCII(NULL) AS n FROM self",
+        compare_with="duckdb",
+        expected={
+            "s": ["A", "é", "€uro", "", None],
+            "a": [65, 233, 8364, 0, None],
+            "u": [65, 233, 8364, -1, None],
+            "n": [None] * 5,
+        },
+        check_dtypes=True,
+        engines=["in-memory", "streaming"],
+    )
+    df = pl.DataFrame({"s": [None, None]})
+    res = df.sql("SELECT ASCII(s) AS a, UNICODE(s) AS u FROM self")
+    assert res.rows() == [(None, None), (None, None)]

@@ -216,6 +216,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { .. } => false,
         F::TruncArith(_) => false,
+        F::RaiseError => false,
         #[cfg(feature = "fused")]
         F::Fused(_) => false,
         F::ConcatExpr { .. } => false,
@@ -303,11 +304,14 @@ fn is_inherently_nondeterministic_binary_fn(f: &IRBinaryFunction) -> bool {
         B::Contains
         | B::StartsWith
         | B::EndsWith
+        | B::Find
         | B::Size
         | B::Slice
         | B::Head
         | B::Tail
         | B::Get(_) => false,
+        #[cfg(feature = "find_many")]
+        B::FindMany { .. } => false,
         #[cfg(feature = "binary_encoding")]
         B::HexDecode(_)
         | B::HexEncode

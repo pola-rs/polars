@@ -20,14 +20,15 @@ pub struct LazyJsonLineReader {
     pub(crate) batch_size: Option<NonZeroUsize>,
     pub(crate) low_memory: bool,
     pub(crate) rechunk: bool,
-    pub(crate) schema: Option<SchemaRef>,
-    pub(crate) schema_overwrite: Option<SchemaRef>,
+    pub(crate) schema: Option<Arc<Schema>>,
+    pub(crate) schema_overwrite: Option<Arc<Schema>>,
     pub(crate) row_index: Option<RowIndex>,
     pub(crate) infer_schema_length: Option<NonZeroUsize>,
     pub(crate) n_rows: Option<usize>,
     pub(crate) ignore_errors: bool,
     pub(crate) include_file_paths: Option<PlSmallStr>,
     pub(crate) cloud_options: Option<CloudOptions>,
+    pub(crate) extra_columns_policy: Option<ExtraColumnsPolicy>,
 }
 
 impl LazyJsonLineReader {
@@ -49,6 +50,7 @@ impl LazyJsonLineReader {
             n_rows: None,
             include_file_paths: None,
             cloud_options: None,
+            extra_columns_policy: None,
         }
     }
 
@@ -87,14 +89,14 @@ impl LazyJsonLineReader {
     }
     /// Set the JSON file's schema
     #[must_use]
-    pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_schema(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.schema = schema;
         self
     }
 
     /// Set the JSON file's schema
     #[must_use]
-    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<SchemaRef>) -> Self {
+    pub fn with_schema_overwrite(mut self, schema_overwrite: Option<Arc<Schema>>) -> Self {
         self.schema_overwrite = schema_overwrite;
         self
     }
@@ -121,10 +123,21 @@ impl LazyJsonLineReader {
         self.include_file_paths = include_file_paths;
         self
     }
+
+    /// Keys outside the schema, at any level. Defaults to raise for an inferred schema.
+    #[must_use]
+    pub fn with_extra_columns_policy(mut self, policy: Option<ExtraColumnsPolicy>) -> Self {
+        self.extra_columns_policy = policy;
+        self
+    }
 }
 
 impl LazyFileListReader for LazyJsonLineReader {
     fn finish(self) -> PolarsResult<LazyFrame> {
+        let extra_columns_policy = self.extra_columns_policy.unwrap_or(match self.schema {
+            Some(_) => ExtraColumnsPolicy::Ignore,
+            None => ExtraColumnsPolicy::Raise,
+        });
         let unified_scan_args = UnifiedScanArgs {
             schema: None,
             cloud_options: self.cloud_options,
@@ -142,8 +155,10 @@ impl LazyFileListReader for LazyJsonLineReader {
             pre_slice: self.n_rows.map(|len| Slice::Positive { offset: 0, len }),
             cast_columns_policy: CastColumnsPolicy::ERROR_ON_MISMATCH,
             missing_columns_policy: MissingColumnsPolicy::Raise,
-            extra_columns_policy: ExtraColumnsPolicy::Raise,
+            extra_columns_policy,
             include_file_paths: self.include_file_paths,
+            file_row_position: None,
+            source_metadata: Default::default(),
             deletion_files: None,
             table_statistics: None,
             hive_partitions: None,

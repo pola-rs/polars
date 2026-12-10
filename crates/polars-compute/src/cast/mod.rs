@@ -17,7 +17,7 @@ pub use binview_to::{binview_to_fixed_binary, utf8view_to_utf8};
 pub use boolean_to::*;
 #[cfg(feature = "dtype-decimal")]
 pub use decimal_to::*;
-use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 pub mod temporal;
 use binview_to::{binview_to_dictionary, utf8view_to_dictionary, view_to_binary};
 pub use binview_to::{binview_to_fixed_size_list_dyn, binview_to_primitive_dyn};
@@ -26,7 +26,7 @@ use polars_arrow::array::*;
 use polars_arrow::datatypes::*;
 use polars_arrow::match_integer_type;
 use polars_arrow::offset::{Offset, Offsets};
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_utils::IdxSize;
 use polars_utils::float16::pf16;
 pub use primitive_to::*;
@@ -168,74 +168,60 @@ fn cast_fixed_size_list_to_list<O: Offset>(
     ))
 }
 
+/// Rows of a length other than `size` become null.
 pub(super) fn cast_list_to_fixed_size_list<O: Offset>(
     list: &ListArray<O>,
     inner: &Field,
     size: usize,
     options: CastOptionsImpl,
 ) -> PolarsResult<FixedSizeListArray> {
-    let null_cnt = list.null_count();
-    let new_values = if null_cnt == 0 {
-        let start_offset = list.offsets().first().to_usize();
-        let offsets = list.offsets().buffer();
+    let dtype = ArrowDataType::FixedSizeList(Box::new(inner.clone()), size);
+    let offsets = list.offsets();
 
+    if list.null_count() == 0 {
+        let start_offset = offsets.first().to_usize();
         let mut is_valid = true;
-        for (i, offset) in offsets.iter().enumerate() {
+        for (i, offset) in offsets.buffer().iter().enumerate() {
             is_valid &= offset.to_usize() == start_offset + i * size;
         }
 
-        polars_ensure!(is_valid, ComputeError: "not all elements have the specified width {size}");
-
-        let sliced_values = list
-            .values()
-            .sliced(start_offset, list.offsets().range().to_usize());
-        cast(sliced_values.as_ref(), inner.dtype(), options)?
-    } else {
-        let offsets = list.offsets().as_slice();
-        // Check the lengths of each list are equal to the fixed size.
-        // SAFETY: we know the index is in bound.
-        let mut expected_offset = unsafe { *offsets.get_unchecked(0) } + O::from_as_usize(size);
-        for i in 1..=list.len() {
-            // SAFETY: we know the index is in bound.
-            let current_offset = unsafe { *offsets.get_unchecked(i) };
-            if list.is_null(i - 1) {
-                expected_offset = current_offset + O::from_as_usize(size);
-            } else {
-                polars_ensure!(current_offset == expected_offset, ComputeError:
-            "not all elements have the specified width {size}");
-                expected_offset += O::from_as_usize(size);
-            }
+        if is_valid {
+            let sliced_values = list
+                .values()
+                .sliced(start_offset, offsets.range().to_usize());
+            let new_values = cast(sliced_values.as_ref(), inner.dtype(), options)?;
+            return Ok(FixedSizeListArray::new(dtype, list.len(), new_values, None));
         }
+    }
 
-        // Build take indices for the values. This is used to fill in the null slots.
-        let mut indices =
-            MutablePrimitiveArray::<IdxSize>::with_capacity(list.values().len() + null_cnt * size);
-        for i in 0..list.len() {
-            if list.is_null(i) {
-                indices.extend_constant(size, None)
-            } else {
-                // SAFETY: we know the index is in bound.
-                let current_offset = unsafe { *offsets.get_unchecked(i) };
-                for j in 0..size {
-                    indices.push(Some(
-                        (current_offset + O::from_as_usize(j)).to_usize() as IdxSize
-                    ));
-                }
-            }
-        }
-        let take_values =
-            unsafe { crate::gather::take_unchecked(list.values().as_ref(), &indices.freeze()) };
-
-        cast(take_values.as_ref(), inner.dtype(), options)?
+    let wrong_width = |i: usize| offsets.length_at(i) != size;
+    let validity = match list.validity() {
+        Some(v) if !(0..list.len()).any(|i| v.get_bit(i) && wrong_width(i)) => v.clone(),
+        _ => Bitmap::from_trusted_len_iter(
+            (0..list.len()).map(|i| list.is_valid(i) && !wrong_width(i)),
+        ),
     };
 
-    FixedSizeListArray::try_new(
-        ArrowDataType::FixedSizeList(Box::new(inner.clone()), size),
+    // Build take indices for the values. This is used to fill in the null slots.
+    let mut indices = MutablePrimitiveArray::<IdxSize>::with_capacity(list.len() * size);
+    for (i, is_valid) in validity.iter().enumerate() {
+        if is_valid {
+            let start = offsets.start_end(i).0;
+            indices.extend_trusted_len((start..start + size).map(|j| Some(j as IdxSize)));
+        } else {
+            indices.extend_constant(size, None)
+        }
+    }
+    let take_values =
+        unsafe { crate::gather::take_unchecked(list.values().as_ref(), &indices.freeze()) };
+    let new_values = cast(take_values.as_ref(), inner.dtype(), options)?;
+
+    Ok(FixedSizeListArray::new(
+        dtype,
         list.len(),
         new_values,
-        list.validity().cloned(),
-    )
-    .map_err(|_| polars_err!(ComputeError: "not all elements have the specified width {size}"))
+        Some(validity),
+    ))
 }
 
 fn cast_list_uint8_to_binary<O: Offset>(list: &ListArray<O>) -> PolarsResult<BinaryViewArray> {
@@ -653,6 +639,12 @@ pub fn cast(
             ),
             #[cfg(feature = "dtype-decimal")]
             Decimal(_, _) => Ok(decimal_to_utf8view_dyn(array).boxed()),
+            Binary | LargeBinary | FixedSizeBinary(_) => {
+                from_to_binview(array, from_type, to_type)?
+                    .to_utf8view()
+                    .map(|arr| arr.boxed())
+            },
+            // SAFETY: numbers are written as UTF-8.
             _ => from_to_binview(array, from_type, to_type)
                 .map(|arr| unsafe { arr.to_utf8view_unchecked() }.boxed()),
         },
@@ -744,13 +736,13 @@ pub fn cast(
         (UInt8, UInt32) => primitive_to_primitive_dyn::<u8, u32>(array, to_type, as_options),
         (UInt8, UInt64) => primitive_to_primitive_dyn::<u8, u64>(array, to_type, as_options),
         #[cfg(feature = "dtype-u128")]
-        (UInt8, UInt128) => primitive_to_primitive_dyn::<u8, u128>(array, to_type, options),
+        (UInt8, UInt128) => primitive_to_primitive_dyn::<u8, u128>(array, to_type, as_options),
         (UInt8, Int8) => primitive_to_primitive_dyn::<u8, i8>(array, to_type, options),
-        (UInt8, Int16) => primitive_to_primitive_dyn::<u8, i16>(array, to_type, options),
-        (UInt8, Int32) => primitive_to_primitive_dyn::<u8, i32>(array, to_type, options),
-        (UInt8, Int64) => primitive_to_primitive_dyn::<u8, i64>(array, to_type, options),
+        (UInt8, Int16) => primitive_to_primitive_dyn::<u8, i16>(array, to_type, as_options),
+        (UInt8, Int32) => primitive_to_primitive_dyn::<u8, i32>(array, to_type, as_options),
+        (UInt8, Int64) => primitive_to_primitive_dyn::<u8, i64>(array, to_type, as_options),
         #[cfg(feature = "dtype-i128")]
-        (UInt8, Int128) => primitive_to_primitive_dyn::<u8, i128>(array, to_type, options),
+        (UInt8, Int128) => primitive_to_primitive_dyn::<u8, i128>(array, to_type, as_options),
         #[cfg(feature = "dtype-f16")]
         (UInt8, Float16) => primitive_to_primitive_dyn::<u8, pf16>(array, to_type, as_options),
         (UInt8, Float32) => primitive_to_primitive_dyn::<u8, f32>(array, to_type, as_options),
@@ -762,13 +754,13 @@ pub fn cast(
         (UInt16, UInt32) => primitive_to_primitive_dyn::<u16, u32>(array, to_type, as_options),
         (UInt16, UInt64) => primitive_to_primitive_dyn::<u16, u64>(array, to_type, as_options),
         #[cfg(feature = "dtype-u128")]
-        (UInt16, UInt128) => primitive_to_primitive_dyn::<u16, u128>(array, to_type, options),
+        (UInt16, UInt128) => primitive_to_primitive_dyn::<u16, u128>(array, to_type, as_options),
         (UInt16, Int8) => primitive_to_primitive_dyn::<u16, i8>(array, to_type, options),
         (UInt16, Int16) => primitive_to_primitive_dyn::<u16, i16>(array, to_type, options),
-        (UInt16, Int32) => primitive_to_primitive_dyn::<u16, i32>(array, to_type, options),
-        (UInt16, Int64) => primitive_to_primitive_dyn::<u16, i64>(array, to_type, options),
+        (UInt16, Int32) => primitive_to_primitive_dyn::<u16, i32>(array, to_type, as_options),
+        (UInt16, Int64) => primitive_to_primitive_dyn::<u16, i64>(array, to_type, as_options),
         #[cfg(feature = "dtype-i128")]
-        (UInt16, Int128) => primitive_to_primitive_dyn::<u16, i128>(array, to_type, options),
+        (UInt16, Int128) => primitive_to_primitive_dyn::<u16, i128>(array, to_type, as_options),
         #[cfg(feature = "dtype-f16")]
         (UInt16, Float16) => primitive_to_primitive_dyn::<u16, pf16>(array, to_type, as_options),
         (UInt16, Float32) => primitive_to_primitive_dyn::<u16, f32>(array, to_type, as_options),
@@ -780,13 +772,13 @@ pub fn cast(
         (UInt32, UInt16) => primitive_to_primitive_dyn::<u32, u16>(array, to_type, options),
         (UInt32, UInt64) => primitive_to_primitive_dyn::<u32, u64>(array, to_type, as_options),
         #[cfg(feature = "dtype-u128")]
-        (UInt32, UInt128) => primitive_to_primitive_dyn::<u32, u128>(array, to_type, options),
+        (UInt32, UInt128) => primitive_to_primitive_dyn::<u32, u128>(array, to_type, as_options),
         (UInt32, Int8) => primitive_to_primitive_dyn::<u32, i8>(array, to_type, options),
         (UInt32, Int16) => primitive_to_primitive_dyn::<u32, i16>(array, to_type, options),
         (UInt32, Int32) => primitive_to_primitive_dyn::<u32, i32>(array, to_type, options),
-        (UInt32, Int64) => primitive_to_primitive_dyn::<u32, i64>(array, to_type, options),
+        (UInt32, Int64) => primitive_to_primitive_dyn::<u32, i64>(array, to_type, as_options),
         #[cfg(feature = "dtype-i128")]
-        (UInt32, Int128) => primitive_to_primitive_dyn::<u32, i128>(array, to_type, options),
+        (UInt32, Int128) => primitive_to_primitive_dyn::<u32, i128>(array, to_type, as_options),
         #[cfg(feature = "dtype-f16")]
         (UInt32, Float16) => primitive_to_primitive_dyn::<u32, pf16>(array, to_type, as_options),
         (UInt32, Float32) => primitive_to_primitive_dyn::<u32, f32>(array, to_type, as_options),
@@ -798,13 +790,13 @@ pub fn cast(
         (UInt64, UInt16) => primitive_to_primitive_dyn::<u64, u16>(array, to_type, options),
         (UInt64, UInt32) => primitive_to_primitive_dyn::<u64, u32>(array, to_type, options),
         #[cfg(feature = "dtype-u128")]
-        (UInt64, UInt128) => primitive_to_primitive_dyn::<u64, u128>(array, to_type, options),
+        (UInt64, UInt128) => primitive_to_primitive_dyn::<u64, u128>(array, to_type, as_options),
         (UInt64, Int8) => primitive_to_primitive_dyn::<u64, i8>(array, to_type, options),
         (UInt64, Int16) => primitive_to_primitive_dyn::<u64, i16>(array, to_type, options),
         (UInt64, Int32) => primitive_to_primitive_dyn::<u64, i32>(array, to_type, options),
         (UInt64, Int64) => primitive_to_primitive_dyn::<u64, i64>(array, to_type, options),
         #[cfg(feature = "dtype-i128")]
-        (UInt64, Int128) => primitive_to_primitive_dyn::<u64, i128>(array, to_type, options),
+        (UInt64, Int128) => primitive_to_primitive_dyn::<u64, i128>(array, to_type, as_options),
         #[cfg(feature = "dtype-f16")]
         (UInt64, Float16) => primitive_to_primitive_dyn::<u64, pf16>(array, to_type, as_options),
         (UInt64, Float32) => primitive_to_primitive_dyn::<u64, f32>(array, to_type, as_options),
@@ -903,7 +895,7 @@ pub fn cast(
         (Int64, Int16) => primitive_to_primitive_dyn::<i64, i16>(array, to_type, options),
         (Int64, Int32) => primitive_to_primitive_dyn::<i64, i32>(array, to_type, options),
         #[cfg(feature = "dtype-i128")]
-        (Int64, Int128) => primitive_to_primitive_dyn::<i64, i128>(array, to_type, options),
+        (Int64, Int128) => primitive_to_primitive_dyn::<i64, i128>(array, to_type, as_options),
         #[cfg(feature = "dtype-f16")]
         (Int64, Float16) => primitive_to_primitive_dyn::<i64, pf16>(array, to_type, as_options),
         (Int64, Float32) => primitive_to_primitive_dyn::<i64, f32>(array, to_type, options),
@@ -1039,7 +1031,7 @@ pub fn cast(
         (Int32, Time32(TimeUnit::Millisecond)) => primitive_dyn!(array, int32_to_time32ms),
         // No support for microsecond/nanosecond with i32
         (Date32, Int32) => primitive_to_same_primitive_dyn::<i32>(array, to_type),
-        (Date32, Int64) => primitive_to_primitive_dyn::<i32, i64>(array, to_type, options),
+        (Date32, Int64) => primitive_to_primitive_dyn::<i32, i64>(array, to_type, as_options),
         (Time32(_), Int32) => primitive_to_same_primitive_dyn::<i32>(array, to_type),
         (Int64, Date64) => primitive_to_same_primitive_dyn::<i64>(array, to_type),
         // No support for second/milliseconds with i64

@@ -16,7 +16,8 @@ use polars_utils::itertools::Itertools;
 use polars_utils::{IdxSize, format_pl_smallstr};
 use rayon::prelude::*;
 
-use super::{EquiJoinParams, JoinPartition, select_keys, select_payload};
+use super::flush::EquiFlushTable;
+use super::{EquiJoinParams, select_keys, select_payload};
 use crate::expression::StreamExpr;
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::{NullRows, rows_or_all, split};
@@ -25,7 +26,7 @@ use crate::hash_shuffle::writer::PartitionedWriter;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
-use crate::nodes::joins::tuning::BuildStats;
+use crate::nodes::joins::flush::{FlushInput, JoinPartition};
 
 /// Where one of the fused predicate's input columns is found at probe time.
 struct FusedColumn {
@@ -190,7 +191,7 @@ fn postprocess_join(df: DataFrame, params: &EquiJoinParams) -> DataFrame {
             .columns()
             .iter()
             .filter_map(|c| {
-                if let Some(key_idx) = params.left_key_schema.index_of(c.name()) {
+                if let Some(key_idx) = params.left_key_names.get_index_of(c.name()) {
                     let other = df
                         .column(&format_pl_smallstr!("__POLARS_COALESCE_KEYCOL_{key_idx}"))
                         .unwrap();
@@ -299,6 +300,52 @@ impl ProbeOutput {
         self.len() >= self.limit
     }
 
+    /// Like `probe`, for joins without a fused predicate. Ordered probes call it once per run of
+    /// rows in one partition, which is often a single row.
+    pub fn probe_unfused(
+        &mut self,
+        table: &ProbeTable,
+        frame: &FrameWithKeys,
+        rows: &[IdxSize],
+        offset: &mut usize,
+    ) {
+        self.probe_keys(
+            table,
+            frame,
+            rows,
+            offset,
+            self.mark_matches,
+            self.emit_unmatched,
+        );
+        self.gather_build(table);
+    }
+
+    /// Finds the matches of the rows `rows` of `frame` from `offset` on in `table_match` and
+    /// `probe_match`, and moves `offset` past the probed rows.
+    fn probe_keys(
+        &mut self,
+        table: &ProbeTable,
+        frame: &FrameWithKeys,
+        rows: &[IdxSize],
+        offset: &mut usize,
+        mark_matches: bool,
+        emit_unmatched: bool,
+    ) {
+        let limit = self.limit.saturating_sub(self.len()).max(1) as IdxSize;
+        self.table_match.clear();
+        *offset += unsafe {
+            table.hash_table.probe_subset(
+                &frame.keys,
+                &rows[*offset..],
+                &mut self.table_match,
+                &mut self.probe_match,
+                mark_matches,
+                emit_unmatched,
+                limit,
+            )
+        } as usize;
+    }
+
     /// Probes `table` with the rows `rows` of `frame` from `offset` on, until all are probed or
     /// the output is full, and moves `offset` past the probed rows. The columns of `frame` must be
     /// single chunks.
@@ -311,62 +358,59 @@ impl ProbeOutput {
         params: &EquiJoinParams,
         state: &ExecutionState,
     ) -> PolarsResult<()> {
-        let limit = self.limit.saturating_sub(self.len()).max(1) as IdxSize;
+        let Some(fused_predicate) = &params.fused_predicate else {
+            self.probe_unfused(table, frame, rows, offset);
+            return Ok(());
+        };
         let probe_start = self.probe_match.len();
         let probed_start = *offset;
-        self.table_match.clear();
-        // With a fused predicate, a pair only matches once the predicate holds, so the unmatched
-        // rows are found after evaluating it.
-        let fused = params.fused_predicate.is_some();
-        *offset += unsafe {
-            table.hash_table.probe_subset(
-                &frame.keys,
-                &rows[*offset..],
-                &mut self.table_match,
-                &mut self.probe_match,
-                self.mark_matches && !fused,
-                self.emit_unmatched && !fused,
-                limit,
-            )
-        } as usize;
+        // With a fused predicate, a pair only matches once the predicate holds, so the matched and
+        // unmatched rows are known after evaluating it.
+        self.probe_keys(table, frame, rows, offset, false, false);
 
-        if let Some(fused_predicate) = &params.fused_predicate {
-            if !self.table_match.is_empty() {
-                let kept = fused_predicate
-                    .retain_matches(
-                        self.left_is_build,
-                        &table.payload,
-                        &mut self.table_match,
-                        &frame.frame,
-                        &mut self.probe_match[probe_start..],
-                        state,
-                    )
-                    .await?;
-                self.table_match.truncate(kept);
-                self.probe_match.truncate(probe_start + kept);
-            }
-            if self.mark_matches {
-                table.hash_table.mark_rows(&self.table_match);
-            }
-            if self.emit_unmatched {
-                // The kept pairs follow the order of the probed rows.
-                let mut kept = self.probe_match[probe_start..].iter().peekable();
-                self.unmatched_probe.clear();
-                for row in &rows[probed_start..*offset] {
-                    if kept.peek() == Some(&row) {
-                        while kept.next_if_eq(&row).is_some() {}
-                    } else {
-                        self.unmatched_probe.push(*row);
-                    }
-                }
-                self.table_match.extend(std::iter::repeat_n(
-                    IdxSize::MAX,
-                    self.unmatched_probe.len(),
-                ));
-                self.probe_match.extend_from_slice(&self.unmatched_probe);
-            }
+        if !self.table_match.is_empty() {
+            let kept = fused_predicate
+                .retain_matches(
+                    self.left_is_build,
+                    &table.payload,
+                    &mut self.table_match,
+                    &frame.frame,
+                    &mut self.probe_match[probe_start..],
+                    state,
+                )
+                .await?;
+            self.table_match.truncate(kept);
+            self.probe_match.truncate(probe_start + kept);
         }
+        if self.mark_matches {
+            table.hash_table.mark_rows(&self.table_match);
+        }
+        if self.emit_unmatched {
+            // The kept pairs follow the order of the probed rows.
+            let mut kept = self.probe_match[probe_start..].iter().peekable();
+            self.unmatched_probe.clear();
+            for row in &rows[probed_start..*offset] {
+                if kept.peek() == Some(&row) {
+                    while kept.next_if_eq(&row).is_some() {}
+                } else {
+                    self.unmatched_probe.push(*row);
+                }
+            }
+            self.table_match.extend(std::iter::repeat_n(
+                IdxSize::MAX,
+                self.unmatched_probe.len(),
+            ));
+            self.probe_match.extend_from_slice(&self.unmatched_probe);
+        }
+        self.gather_build(table);
+        Ok(())
+    }
 
+    /// Gathers the build rows of the matches in `table_match`.
+    fn gather_build(&mut self, table: &ProbeTable) {
+        if self.table_match.is_empty() {
+            return;
+        }
         let build_payload = output_columns(&table.payload, self.build_idx.as_deref());
         if self.emit_unmatched {
             self.build
@@ -377,7 +421,6 @@ impl ProbeOutput {
                     .gather_extend(&build_payload, &self.table_match, ShareStrategy::Always)
             };
         }
-        Ok(())
     }
 
     /// Adds the probe rows `rows` of the current probe frame without a match.
@@ -444,7 +487,7 @@ impl ProbeOutput {
 
 /// The partitions while the probe input is received, shared by the probe tasks.
 pub struct ProbePartitions {
-    pub partitions: Vec<JoinPartition>,
+    pub partitions: Vec<JoinPartition<ProbeTable>>,
     pub partitioner: HashPartitioner,
     // For unordered joins we relabel output morsels to speed up the linearizer.
     pub unordered_morsel_seq: AtomicU64,
@@ -457,7 +500,7 @@ pub struct ProbeState {
     pub writers: Vec<PartitionedWriter>,
     /// The build rows with a null key, if they are emitted.
     pub null_build_rows: Option<StoredPartition>,
-    pub stats: BuildStats,
+    pub flush_table: Option<EquiFlushTable>,
     pub grant: Option<MemoryGrant>,
     pub max_seq_sent: MorselSeq,
     pub sampled_probe_morsels: BufferedStream,
@@ -575,15 +618,12 @@ impl ProbePartitions {
                     );
 
                     while probe_group_start < probe_group_end {
-                        out.probe(
+                        out.probe_unfused(
                             p,
                             &frame,
                             &materialized_idxsize_range[..probe_group_end],
                             &mut probe_group_start,
-                            params,
-                            &state.in_memory_exec_state,
-                        )
-                        .await?;
+                        );
 
                         if out.is_full() || probe_group_start == probe_partitions.len() {
                             rechunk_once(&mut frame.frame, &mut payload_rechunked);
@@ -686,6 +726,18 @@ impl ProbePartitions {
 }
 
 impl ProbeState {
+    /// Hands the partitions, writers and grant over to the flush.
+    pub fn flush_input(&mut self) -> FlushInput<EquiFlushTable> {
+        FlushInput {
+            kind: self.flush_table.take().unwrap(),
+            partitions: core::mem::take(&mut self.partitions.partitions),
+            writers: core::mem::take(&mut self.writers),
+            null_build_rows: self.null_build_rows.take(),
+            grant: self.grant.take().unwrap(),
+            max_seq_sent: self.max_seq_sent,
+        }
+    }
+
     pub fn ordered_unmatched(&mut self, params: &EquiJoinParams) -> DataFrame {
         // TODO: parallelize this operator.
 

@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 
 use polars_arrow::datatypes::{
@@ -7,7 +7,6 @@ use polars_arrow::datatypes::{
 };
 #[cfg(feature = "dtype-array")]
 use polars_utils::format_tuple;
-use polars_utils::itertools::Itertools;
 #[cfg(any(feature = "serde-lazy", feature = "serde"))]
 use serde::{Deserialize, Serialize};
 pub use temporal::time_zone::TimeZone;
@@ -137,7 +136,7 @@ pub enum DataType {
     #[cfg(feature = "dtype-categorical")]
     Enum(Arc<FrozenCategories>, Arc<CategoricalMapping>),
     #[cfg(feature = "dtype-struct")]
-    Struct(Vec<Field>),
+    Struct(Arc<Schema>),
     /// A map from keys to values, keys are unique and non-null.
     #[cfg(feature = "dtype-map")]
     Map(Box<DataType>, Box<DataType>),
@@ -224,8 +223,7 @@ impl DataType {
                 matches!(other, Map(key_r, value_r) if key_l == key_r && value_l == value_r)
             },
             #[cfg(feature = "dtype-struct")]
-            Struct(fields_l) => matches!(other, Struct(fields_r) if
-                std::ptr::eq(fields_l.as_ptr(), fields_r.as_ptr()) || fields_l == fields_r),
+            Struct(fields_l) => matches!(other, Struct(fields_r) if fields_l == fields_r),
             #[cfg(feature = "dtype-categorical")]
             Categorical(cats_l, _) => {
                 matches!(other, Categorical(cats_r, _) if Arc::ptr_eq(cats_l, cats_r))
@@ -268,7 +266,7 @@ impl DataType {
             #[cfg(feature = "dtype-struct")]
             Self::Struct(fields) => {
                 let formatted_fields = fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|field| format!("{}: {}", field.name, field.dtype.pretty_format()))
                     .collect::<Vec<String>>()
                     .join(", ");
@@ -315,17 +313,31 @@ impl DataType {
         }
     }
 
+    /// A struct of `fields`, panicking on a repeated name.
+    #[cfg(feature = "dtype-struct")]
+    pub fn new_struct(fields: impl IntoIterator<Item = Field>) -> Self {
+        Self::Struct(Arc::new(Schema::from_iter(fields)))
+    }
+
+    /// A struct of `fields`, raising `DuplicateError` on a repeated name.
+    #[cfg(feature = "dtype-struct")]
+    pub fn try_new_struct(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
+        Schema::from_iter_check_duplicate_fields(fields)
+            .map(|fields| Self::Struct(Arc::new(fields)))
+    }
+
     /// Struct representation of the arrow `month_day_nano_interval` type.
     #[cfg(feature = "dtype-struct")]
     pub fn _month_days_ns_struct_type() -> Self {
-        DataType::Struct(vec![
+        let fields = vec![
             Field::new(PlSmallStr::from_static("months"), DataType::Int32),
             Field::new(PlSmallStr::from_static("days"), DataType::Int32),
             Field::new(
                 PlSmallStr::from_static("nanoseconds"),
                 DataType::Duration(TimeUnit::Nanoseconds),
             ),
-        ])
+        ];
+        DataType::new_struct(fields)
     }
 
     /// Check if the whole dtype is known.
@@ -335,7 +347,7 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             DataType::Array(inner, _) => inner.is_known(),
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => fields.iter().all(|fld| fld.dtype.is_known()),
+            DataType::Struct(fields) => fields.iter_field_refs().all(|fld| fld.dtype.is_known()),
             #[cfg(feature = "dtype-map")]
             DataType::Map(key, value) => key.is_known() && value.is_known(),
             DataType::Unknown(_) => false,
@@ -366,17 +378,13 @@ impl DataType {
                 size,
             )),
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => Ok(DataType::Struct(
-                fields
-                    .into_iter()
-                    .map(|f| {
-                        PolarsResult::Ok(Field::new(
-                            f.name,
-                            f.dtype.materialize_unknown(allow_unknown)?,
-                        ))
-                    })
-                    .try_collect_vec()?,
-            )),
+            DataType::Struct(mut fields) => {
+                for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                    *dtype = std::mem::replace(dtype, DataType::Null)
+                        .materialize_unknown(allow_unknown)?;
+                }
+                Ok(DataType::Struct(fields))
+            },
             #[cfg(feature = "dtype-map")]
             DataType::Map(key, value) => Ok(DataType::Map(
                 Box::new(key.materialize_unknown(allow_unknown)?),
@@ -480,12 +488,11 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             Array(inner, size) => Array(Box::new(inner.map_leaves(f)), size),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => {
-                let new_fields = fields
-                    .into_iter()
-                    .map(|fld| Field::new(fld.name, fld.dtype.map_leaves(f)))
-                    .collect();
-                Struct(new_fields)
+            Struct(mut fields) => {
+                for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                    *dtype = std::mem::replace(dtype, Null).map_leaves(f);
+                }
+                Struct(fields)
             },
             #[cfg(feature = "dtype-map")]
             Map(key, value) => Map(Box::new(key.map_leaves(f)), Box::new(value.map_leaves(f))),
@@ -561,7 +568,7 @@ impl DataType {
                     return Some(false);
                 }
 
-                for (l, r) in l_fields.iter().zip(r_fields) {
+                for (l, r) in l_fields.iter_field_refs().zip(r_fields.iter_field_refs()) {
                     if !l.dtype().can_cast_to(r.dtype())? {
                         return Some(false);
                     }
@@ -599,11 +606,20 @@ impl DataType {
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => {
-                let new_fields = fields
-                    .iter()
-                    .map(|s| Field::new(s.name().clone(), s.dtype().to_physical()))
-                    .collect();
-                Struct(new_fields)
+                let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
+                    let physical = dt.to_physical();
+                    (physical != *dt).then_some((i, physical))
+                });
+                let Some((i, physical)) = first_changed else {
+                    return self.clone();
+                };
+                let mut fields = fields.clone();
+                let mut dtypes = Arc::make_mut(&mut fields).iter_values_mut().skip(i);
+                *dtypes.next().unwrap() = physical;
+                for dt in dtypes {
+                    *dt = dt.to_physical();
+                }
+                Struct(fields)
             },
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
@@ -636,7 +652,7 @@ impl DataType {
             Array(inner, width) => inner.byte_width()? * (*width as f64),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| f.dtype().byte_width())
                 .sum::<Option<f64>>()?,
             #[cfg(feature = "dtype-extension")]
@@ -800,7 +816,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             Array(inner, _) => inner.contains_views(),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields.iter().any(|field| field.dtype.contains_views()),
+            Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.contains_views()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.contains_views() || value.contains_views(),
             #[cfg(feature = "dtype-extension")]
@@ -819,13 +837,90 @@ impl DataType {
             Array(inner, _) => inner.contains_categoricals(),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .any(|field| field.dtype.contains_categoricals()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.contains_categoricals() || value.contains_categoricals(),
             #[cfg(feature = "dtype-extension")]
             Extension(_, storage) => storage.contains_categoricals(),
             _ => false,
+        }
+    }
+
+    /// Check if this [`DataType`] is, or contains, a type with a [`TimeUnit`].
+    pub fn contains_time_units(&self) -> bool {
+        self.any_time_unit(|_| true)
+    }
+
+    /// Check if any (possibly nested) [`TimeUnit`] in this [`DataType`] satisfies `f`.
+    fn any_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
+        use DataType::*;
+        match self {
+            #[cfg(feature = "dtype-datetime")]
+            Datetime(tu, _) => f(*tu),
+            #[cfg(feature = "dtype-duration")]
+            Duration(tu) => f(*tu),
+            List(inner) => inner.any_time_unit(f),
+            #[cfg(feature = "dtype-array")]
+            Array(inner, _) => inner.any_time_unit(f),
+            #[cfg(feature = "dtype-struct")]
+            Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.any_time_unit(f)),
+            #[cfg(feature = "dtype-map")]
+            Map(key, value) => key.any_time_unit(f) || value.any_time_unit(f),
+            _ => false,
+        }
+    }
+
+    /// Adopt any finer [`TimeUnit`]s found at the same (possibly nested) positions in `others`,
+    /// so that values of all these types can be represented without loss of precision.
+    pub fn merge_finest_time_units_from(
+        &mut self,
+        others: impl IntoIterator<Item = impl Borrow<DataType>>,
+    ) {
+        let mut others = others.into_iter();
+        while self.any_time_unit(|tu| tu != TimeUnit::Nanoseconds)
+            && let Some(other) = others.next()
+        {
+            self.merge_time_units(other.borrow(), |tu, other_tu| tu.min(other_tu));
+        }
+    }
+
+    /// Adopt the [`TimeUnit`]s found at the same (possibly nested) positions in `other`.
+    pub fn adopt_time_units_from(&mut self, other: &DataType) {
+        self.merge_time_units(other, |_, other_tu| other_tu);
+    }
+
+    /// Set each (possibly nested) [`TimeUnit`] that has a counterpart at the same position in
+    /// `other` to `pick(time_unit, other_time_unit)`.
+    fn merge_time_units(&mut self, other: &DataType, pick: fn(TimeUnit, TimeUnit) -> TimeUnit) {
+        use DataType::*;
+        match (self, other) {
+            #[cfg(feature = "dtype-datetime")]
+            (Datetime(tu, _), Datetime(other_tu, _)) => *tu = pick(*tu, *other_tu),
+            #[cfg(feature = "dtype-duration")]
+            (Duration(tu), Duration(other_tu)) => *tu = pick(*tu, *other_tu),
+            (List(inner), List(other_inner)) => inner.merge_time_units(other_inner, pick),
+            #[cfg(feature = "dtype-array")]
+            (Array(inner, _), Array(other_inner, _)) => inner.merge_time_units(other_inner, pick),
+            #[cfg(feature = "dtype-struct")]
+            (Struct(fields), Struct(other_fields)) => {
+                for (name, dtype) in Arc::make_mut(fields).iter_mut() {
+                    if !dtype.contains_time_units() {
+                        continue;
+                    }
+                    if let Some(other) = other_fields.get(name) {
+                        dtype.merge_time_units(other, pick);
+                    }
+                }
+            },
+            #[cfg(feature = "dtype-map")]
+            (Map(key, value), Map(other_key, other_value)) => {
+                key.merge_time_units(other_key, pick);
+                value.merge_time_units(other_value, pick);
+            },
+            _ => {},
         }
     }
 
@@ -838,7 +933,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             Array(inner, _) => inner.contains_enums(),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields.iter().any(|field| field.dtype.contains_enums()),
+            Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.contains_enums()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.contains_enums() || value.contains_enums(),
             #[cfg(feature = "dtype-extension")]
@@ -856,7 +953,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             Array(inner, _) => inner.contains_objects(),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields.iter().any(|field| field.dtype.contains_objects()),
+            Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.contains_objects()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.contains_objects() || value.contains_objects(),
             #[cfg(feature = "dtype-extension")]
@@ -874,7 +973,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, _) => inner.contains_map(),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields.iter().any(|field| field.dtype.contains_map()),
+            D::Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.contains_map()),
             #[cfg(feature = "dtype-extension")]
             D::Extension(_, storage) => storage.contains_map(),
             _ => false,
@@ -889,7 +990,7 @@ impl DataType {
             D::Array(inner, _) => inner.contains_list_recursive(),
             #[cfg(feature = "dtype-struct")]
             D::Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .any(|field| field.dtype.contains_list_recursive()),
             // The storage of a Map is a list, so its offsets need the same
             // normalization a `List` needs.
@@ -909,7 +1010,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, _) => inner.contains_unknown(),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields.iter().any(|field| field.dtype.contains_unknown()),
+            D::Struct(fields) => fields
+                .iter_field_refs()
+                .any(|field| field.dtype.contains_unknown()),
             #[cfg(feature = "dtype-map")]
             D::Map(key, value) => key.contains_unknown() || value.contains_unknown(),
             #[cfg(feature = "dtype-extension")]
@@ -929,7 +1032,7 @@ impl DataType {
             D::Array(inner, _) => inner.contains_dtype_recursive(dtype),
             #[cfg(feature = "dtype-struct")]
             D::Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .any(|field| field.dtype.contains_dtype_recursive(dtype)),
             #[cfg(feature = "dtype-map")]
             D::Map(key, value) => {
@@ -1050,7 +1153,7 @@ impl DataType {
     /// The canonical struct dtype of a `Map` entry.
     #[cfg(feature = "dtype-map")]
     fn map_entries(key: DataType, value: DataType) -> DataType {
-        DataType::Struct(vec![
+        DataType::new_struct([
             Field::new(MAP_KEY_NAME, key),
             Field::new(MAP_VALUE_NAME, value),
         ])
@@ -1078,7 +1181,7 @@ impl DataType {
     }
 
     #[cfg(feature = "dtype-map")]
-    fn map_from_key_value(key: &DataType, value: &DataType) -> PolarsResult<DataType> {
+    pub(crate) fn map_from_key_value(key: &DataType, value: &DataType) -> PolarsResult<DataType> {
         key.ensure_valid_map_key()?;
         value.ensure_valid_map_value()?;
         Ok(DataType::Map(
@@ -1095,9 +1198,10 @@ impl DataType {
         let DataType::Struct(fields) = self else {
             return None;
         };
-        let [key, value] = fields.as_slice() else {
+        if fields.len() != 2 {
             return None;
-        };
+        }
+        let (key, value) = (fields.field_at(0)?, fields.field_at(1)?);
         DataType::map_from_key_value(key.dtype(), value.dtype()).ok()
     }
 
@@ -1108,13 +1212,7 @@ impl DataType {
         let DataType::Struct(fields) = self else {
             unreachable!("map entries are a struct")
         };
-        let dtype_of = |name: &PlSmallStr| {
-            fields
-                .iter()
-                .find(|f| f.name() == name)
-                .expect("entry fields checked above")
-                .dtype()
-        };
+        let dtype_of = |name: &PlSmallStr| fields.get(name).expect("entry fields checked above");
 
         DataType::map_from_key_value(dtype_of(&MAP_KEY_NAME), dtype_of(&MAP_VALUE_NAME))
     }
@@ -1393,7 +1491,7 @@ impl DataType {
             Struct(fields) => {
                 let fields = fields
                     .iter()
-                    .map(|fld| fld.to_arrow(compat_level))
+                    .map(|(name, dtype)| dtype.to_arrow_field(name.clone(), compat_level))
                     .collect();
                 Ok(ArrowDataType::Struct(fields))
             },
@@ -1439,7 +1537,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             Array(field, _) => field.is_nested_null(),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields.iter().all(|fld| fld.dtype.is_nested_null()),
+            Struct(fields) => fields
+                .iter_field_refs()
+                .all(|fld| fld.dtype.is_nested_null()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.is_nested_null() && value.is_nested_null(),
             #[cfg(feature = "dtype-extension")]
@@ -1472,13 +1572,13 @@ impl DataType {
                     polars_bail!(SchemaMismatch: "structs have different number of fields: {} vs {}", l.len(), r.len());
                 }
                 let mut must_cast = false;
-                for (l, r) in l.iter().zip(r.iter()) {
+                for (l, r) in l.iter_field_refs().zip(r.iter_field_refs()) {
                     polars_ensure!(
                         l.name() == r.name(),
                         SchemaMismatch: "struct field names differ: `{}` vs `{}`",
                         l.name(), r.name(),
                     );
-                    must_cast |= l.dtype.matches_schema_type(&r.dtype)?;
+                    must_cast |= l.dtype.matches_schema_type(r.dtype)?;
                 }
                 Ok(must_cast)
             },
@@ -1684,7 +1784,7 @@ impl std::fmt::Debug for DataType {
             Struct(fields) => {
                 let mut first = true;
                 write!(f, "Struct({{")?;
-                for field in fields {
+                for field in fields.iter_field_refs() {
                     if !first {
                         write!(f, ", ")?;
                     }
@@ -1726,6 +1826,9 @@ impl std::fmt::Debug for DataType {
 
 pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType> {
     use DataType::*;
+    if left == right {
+        return Ok(left.clone());
+    }
     Ok(match (left, right) {
         #[cfg(feature = "dtype-categorical")]
         (Categorical(cats_l, map), Categorical(cats_r, _)) => {
@@ -1744,12 +1847,12 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
         #[cfg(feature = "dtype-struct")]
         (Struct(inner_l), Struct(inner_r)) => {
             polars_ensure!(inner_l.len() == inner_r.len(), ComputeError: "cannot combine structs with differing amounts of fields ({} != {})", inner_l.len(), inner_r.len());
-            let fields = inner_l.iter().zip(inner_r.iter()).map(|(l, r)| {
+            let fields = inner_l.iter_field_refs().zip(inner_r.iter_field_refs()).map(|(l, r)| {
                 polars_ensure!(l.name() == r.name(), ComputeError: "cannot combine structs with different fields ({} != {})", l.name(), r.name());
                 let merged = merge_dtypes(l.dtype(), r.dtype())?;
                 Ok(Field::new(l.name().clone(), merged))
             }).collect::<PolarsResult<Vec<_>>>()?;
-            Struct(fields)
+            DataType::try_new_struct(fields)?
         },
         #[cfg(feature = "dtype-map")]
         (Map(key_l, value_l), Map(key_r, value_r)) => {
@@ -1762,7 +1865,6 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
             let merged = merge_dtypes(inner_l, inner_r)?;
             Array(Box::new(merged), *width_l)
         },
-        (left, right) if left == right => left.clone(),
         _ => polars_bail!(ComputeError: "unable to merge datatypes"),
     })
 }
@@ -1791,7 +1893,7 @@ fn collect_nested_types(
             if include_compound_types {
                 result.insert(dtype.clone());
             }
-            for field in fields {
+            for field in fields.iter_field_refs() {
                 collect_nested_types(field.dtype(), result, include_compound_types);
             }
         },
@@ -1924,35 +2026,42 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(_) => match dtype {
                 Cow::Owned(DataType::Struct(mut fields)) => {
-                    for f in &mut fields {
-                        self.visit_ref_mut(&mut f.dtype)?;
+                    for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                        self.visit_ref_mut(dtype)?;
                     }
 
                     Cow::Owned(DataType::Struct(fields))
                 },
                 Cow::Borrowed(DataType::Struct(fields)) => {
-                    let mut new_fields = vec![];
+                    let mut first_changed = None;
 
-                    for (i, f) in fields.iter().enumerate() {
+                    for (i, f) in fields.iter_field_refs().enumerate() {
                         let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
 
-                        if std::ptr::eq(ret.as_ref(), f.dtype()) && new_fields.is_empty() {
-                            continue;
+                        if !std::ptr::eq(ret.as_ref(), f.dtype()) {
+                            first_changed = Some((i, ret.into_owned()));
+                            break;
                         }
-
-                        if new_fields.is_empty() {
-                            new_fields.reserve_exact(fields.len());
-                            new_fields.extend(fields.iter().take(i).cloned());
-                        }
-
-                        new_fields.push(Field::new(f.name().clone(), ret.into_owned()));
                     }
 
-                    if new_fields.is_empty() {
-                        dtype
-                    } else {
-                        assert_eq!(new_fields.len(), fields.len());
-                        Cow::Owned(DataType::Struct(new_fields))
+                    match first_changed {
+                        None => dtype,
+                        Some((i, first)) => {
+                            let mut new_fields = fields.clone();
+                            let mut dtypes =
+                                Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
+                            *dtypes.next().unwrap() = first;
+
+                            for (new_dtype, f) in dtypes.zip(fields.iter_field_refs().skip(i + 1)) {
+                                let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
+
+                                if !std::ptr::eq(ret.as_ref(), f.dtype()) {
+                                    *new_dtype = ret.into_owned();
+                                }
+                            }
+
+                            Cow::Owned(DataType::Struct(new_fields))
+                        },
                     }
                 },
                 _ => unreachable!(),

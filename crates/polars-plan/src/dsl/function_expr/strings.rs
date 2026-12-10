@@ -142,6 +142,8 @@ pub enum StringFunction {
     EscapeRegex,
     /// The character of each integer Unicode code point.
     FromCodePoint,
+    /// The Unicode code point of the first character of each string.
+    ToCodePoint,
 }
 
 impl Display for StringFunction {
@@ -175,6 +177,7 @@ impl Display for StringFunction {
             Lowercase => "to_lowercase",
             LenChars => "len_chars",
             FromCodePoint => "from_code_point",
+            ToCodePoint => "to_code_point",
             #[cfg(feature = "string_pad")]
             PadEnd { .. } => "pad_end",
             #[cfg(feature = "string_pad")]
@@ -247,7 +250,7 @@ impl Display for StringFunction {
             #[cfg(feature = "find_many")]
             ExtractMany { .. } => "extract_many",
             #[cfg(feature = "find_many")]
-            FindMany { .. } => "extract_many",
+            FindMany { .. } => "find_many",
             #[cfg(feature = "regex")]
             EscapeRegex => "escape_regex",
         };

@@ -118,15 +118,9 @@ impl AExpr {
                         InvalidOperation: "expected `Struct` dtype for `with_fields` Expr, got `{}`", 
                         struct_field.dtype()));
                 };
-                // @NOTE. Linear search performance is not ideal. An alternative approach
-                // would be to map each field to a new column with a temporary name (see streaming engine),
-                // and extend the schema accordingly.
-                for f in fields {
-                    if f.name() == name {
-                        return Ok(f.clone());
-                    }
-                }
-                Err(PolarsError::StructFieldNotFound(name.to_string().into()))
+                fields
+                    .get_field(name)
+                    .ok_or_else(|| PolarsError::StructFieldNotFound(name.to_string().into()))
             },
             Literal(sv) => Ok(match sv {
                 LiteralValue::Series(s) => s.field().into_owned(),
@@ -211,20 +205,9 @@ impl AExpr {
                             _ => unreachable!(),
                         };
                         let field = [ctx.arena.get(*expr).to_field_impl(ctx)?];
-                        let dt = field[0].dtype();
-                        let supported = match dt {
-                            Null | Unknown(_) | Boolean => true,
-                            #[cfg(feature = "dtype-decimal")]
-                            Decimal(_, _) => true,
-                            dt if dt.is_primitive_numeric() => true,
-                            dt if dt.is_temporal() => allow_temporal,
-                            _ => false,
-                        };
-                        polars_ensure!(
-                            supported,
-                            InvalidOperation: "`{op}` operation not supported for dtype `{dt}`"
-                        );
-                        FieldsMapper::new(&field).moment_dtype()
+                        let mapper = FieldsMapper::new(&field);
+                        mapper.ensure_moment_input(op, allow_temporal)?;
+                        mapper.moment_dtype()
                     },
                     Implode {
                         input,
@@ -281,18 +264,7 @@ impl AExpr {
                 truthy.set_dtype(st);
                 Ok(truthy)
             },
-            AnonymousFunction {
-                input,
-                function,
-                fmt_str,
-                ..
-            } => {
-                let fields = func_args_to_fields(input, ctx)?;
-                polars_ensure!(!fields.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
-                let function = function.clone().materialize()?;
-                let out = function.get_field(ctx.schema, &fields)?;
-                Ok(out)
-            },
+            AnonymousFunction { output_field, .. } => Ok(output_field.as_ref().clone()),
             AnonymousAgg {
                 input,
                 function,
@@ -336,7 +308,8 @@ impl AExpr {
             } => {
                 let struct_field = ctx.arena.get(*expr).to_field_impl(ctx)?;
                 let mut evaluation_schema = ctx.schema.clone();
-                evaluation_schema.insert(get_pl_structfields_name(), struct_field.dtype().clone());
+                evaluation_schema
+                    .with_column(get_pl_structfields_name(), struct_field.dtype().clone());
 
                 let eval_fields = func_args_to_fields(
                     evaluation,
@@ -353,21 +326,20 @@ impl AExpr {
                     StructEvalVariant::WithFields => {
                         let mut fields_map =
                             PlIndexMap::with_capacity(expr_fields.len() + eval_fields.len());
-                        for field in expr_fields {
+                        for field in expr_fields.iter_field_refs() {
                             fields_map.insert(field.name(), field.dtype());
                         }
                         for field in &eval_fields {
                             fields_map.insert(field.name(), field.dtype());
                         }
-                        DataType::Struct(
+                        DataType::new_struct(
                             fields_map
                                 .iter()
-                                .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone()))
-                                .collect(),
+                                .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone())),
                         )
                     },
                     // Drop the fields of the input Struct that are not selected.
-                    StructEvalVariant::Select => DataType::Struct(eval_fields),
+                    StructEvalVariant::Select => DataType::try_new_struct(eval_fields)?,
                 };
 
                 let mut out = struct_field.clone();
@@ -401,7 +373,7 @@ impl AExpr {
                         ctx.arena.get(input[1].node())
                 {
                     polars_ensure!(*index < *width as i128 && *index >= -(*width as i128),
-                        ComputeError: "get index {index:?} is out of bounds for array of width {width:?}"
+                        OutOfBounds: "get index {index:?} is out of bounds for array of width {width:?}"
                     )
                 }
 
@@ -504,7 +476,7 @@ pub fn eval_schema(
     for field in func_args_to_fields(columns, &ToFieldContext::new(arena, schema))? {
         out.with_column(field.name, field.dtype);
     }
-    out.insert(get_pl_element_name(), element_dtype.clone());
+    out.with_column(get_pl_element_name(), element_dtype.clone());
     Ok(out)
 }
 
@@ -522,13 +494,12 @@ fn func_args_to_fields(input: &[ExprIR], ctx: &ToFieldContext) -> PolarsResult<V
 
 #[cfg(feature = "dtype-struct")]
 pub(crate) fn get_struct_numeric_dtype(
-    fields: &[Field],
+    fields: &Schema,
     numeric: &DataType,
     op: Operator,
 ) -> PolarsResult<DataType> {
     fields
-        .iter()
-        .map(|field| {
+        .try_map_values(|field| {
             let dtype = match field.dtype() {
                 DataType::Struct(fields) => get_struct_numeric_dtype(fields, numeric, op)?,
                 DataType::Duration(_) if op == Operator::Multiply => field.dtype().clone(),
@@ -591,10 +562,9 @@ pub(crate) fn get_struct_numeric_dtype(
                     dtype,
                 ),
             };
-            Ok(Field::new(field.name.clone(), dtype))
+            Ok(dtype)
         })
-        .collect::<PolarsResult<Vec<_>>>()
-        .map(DataType::Struct)
+        .map(|fields| DataType::Struct(fields.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -783,6 +753,18 @@ fn get_arithmetic_field(
                 try_get_supertype(&left_field.dtype, &right_field.dtype)?,
             );
         },
+        // Boolean with integer is rejected by the arm above.
+        op @ (Operator::Or | Operator::And | Operator::Xor)
+            if ![&left_field.dtype, &right_field.dtype]
+                .into_iter()
+                .all(|dt| {
+                    dt.is_bool()
+                        || dt.is_integer()
+                        || matches!(dt, Null | Unknown(UnknownKind::Any))
+                }) =>
+        {
+            polars_bail!(InvalidOperation: "{} not allowed on {} and {}", op, left_field.dtype, right_field.dtype)
+        },
         _ => {
             match (&left_field.dtype, &right_field.dtype) {
                 #[cfg(feature = "dtype-struct")]
@@ -915,8 +897,8 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
             let mut fields = Vec::with_capacity(a.len());
             // In case b.len() == 1, we broadcast the first field (b[0]).
             // Safety is assured by the constraints above.
-            let b_iter = (0..a.len()).map(|i| b.get(i.min(b.len() - 1)).unwrap());
-            for (left, right) in a.iter().zip(b_iter) {
+            let b_iter = (0..a.len()).map(|i| b.field_at(i.min(b.len() - 1)).unwrap());
+            for (left, right) in a.iter_field_refs().zip(b_iter) {
                 let name = left.name.clone();
                 let (left, right) = (left.dtype(), right.dtype());
                 if !(left.is_numeric() && right.is_numeric()) {
@@ -927,7 +909,7 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 let field = Field::new(name, get_truediv_dtype(left, right)?);
                 fields.push(field);
             }
-            Struct(fields)
+            DataType::new_struct(fields)
         },
         #[cfg(feature = "dtype-struct")]
         (Struct(fields), numeric) | (numeric, Struct(fields)) if numeric.is_primitive_numeric() => {

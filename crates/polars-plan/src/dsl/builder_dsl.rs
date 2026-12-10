@@ -246,7 +246,7 @@ impl DslBuilder {
 
     pub fn match_to_schema(
         self,
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     ) -> Self {
@@ -262,13 +262,14 @@ impl DslBuilder {
     pub fn pipe_with_schema(
         self,
         others: Vec<DslPlan>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let mut input = vec![self.0];
         input.extend(others);
         DslPlan::PipeWithSchema {
             input: Arc::from(input),
             callback,
+            cached_output: Default::default(),
         }
         .into()
     }
@@ -298,7 +299,7 @@ impl DslBuilder {
         keys: Vec<Expr>,
         predicates: Vec<Expr>,
         aggs: E,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
         maintain_order: bool,
         #[cfg(feature = "dynamic_group_by")] dynamic_options: Option<DynamicGroupOptions>,
         #[cfg(feature = "dynamic_group_by")] rolling_options: Option<RollingGroupOptions>,
@@ -468,7 +469,7 @@ impl DslBuilder {
         self,
         function: PythonFunction,
         optimizations: AllowedOptimizations,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         validate_output: bool,
     ) -> Self {
         DslPlan::MapFunction {

@@ -20,7 +20,11 @@ fn test_describe() {
         col("year").max().alias("year_max"),
         col("country").min().alias("country"),
     ]);
-    let expected = lf.describe_optimized_plan().unwrap();
+    let flags = lf.get_current_optimizations() | OptFlags::STREAMING;
+    let expected = lf
+        .with_optimizations(flags)
+        .describe_optimized_plan()
+        .unwrap();
 
     let expected = expected.split('\n').map(Some).collect::<Vec<_>>();
     let actual = df
@@ -32,6 +36,25 @@ fn test_describe() {
         .collect::<Vec<_>>();
 
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn test_explain_shows_the_streaming_plan() {
+    let mut context = SQLContext::new();
+    context.register("df", df! { "g" => [1, 1], "x" => [1, 2] }.unwrap().lazy());
+    let plan = context
+        .execute("EXPLAIN SELECT SUM(x) OVER (PARTITION BY g) AS s FROM df")
+        .unwrap()
+        .collect()
+        .unwrap();
+    let lines = plan.column("Logical Plan").unwrap().str().unwrap();
+    assert!(
+        lines
+            .iter()
+            .flatten()
+            .any(|line| line.trim_start().starts_with("WINDOW")),
+        "{plan}"
+    );
 }
 
 #[test]
@@ -76,15 +99,16 @@ fn describe_types(dtypes: &[DataType]) -> Vec<String> {
 #[test]
 fn test_describe_type_names_cast_back() {
     let time_zone = |name: &'static str| TimeZone::opt_try_new(Some(name)).unwrap();
-    let geo = DataType::Struct(vec![
+    let struct_of = |fields: Vec<Field>| DataType::new_struct(fields);
+    let geo = struct_of(vec![
         Field::new("lat".into(), DataType::Float64),
         Field::new("lon".into(), DataType::Float64),
     ]);
-    let nested = DataType::Struct(vec![Field::new(
+    let nested = struct_of(vec![Field::new(
         "a".into(),
-        DataType::Struct(vec![Field::new("b".into(), DataType::Int32)]),
+        struct_of(vec![Field::new("b".into(), DataType::Int32)]),
     )]);
-    let odd_names = DataType::Struct(vec![
+    let odd_names = struct_of(vec![
         Field::new("my \"col\"".into(), DataType::Int32),
         Field::new("select".into(), DataType::String),
         Field::new("tags".into(), DataType::List(Box::new(DataType::String))),
@@ -198,11 +222,11 @@ fn test_describe_type_names_cast_back() {
 fn test_describe_type_without_sql_name() {
     // A type that has no SQL name is given by its Polars name, also inside a nested type.
     let array = DataType::Array(Box::new(DataType::Int32), 3);
-    let nested = DataType::Struct(vec![
+    let nested = DataType::new_struct(vec![
         Field::new("xyz".into(), array.clone()),
         Field::new("label".into(), DataType::String),
     ]);
-    let empty = DataType::Struct(vec![]);
+    let empty = DataType::Struct(Default::default());
     assert_eq!(
         describe_types(&[array, nested, empty, DataType::Null]),
         [

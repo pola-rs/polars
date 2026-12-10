@@ -20,6 +20,8 @@ from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    OutOfBoundsError,
+    ShapeError,
 )
 from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_series_equal
@@ -1772,6 +1774,29 @@ def test_group_by_input_independent_with_len_23868() -> None:
     )
 
 
+def test_group_by_input_independent_no_columns_read_31325() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    idx = pl.get_index_type()
+
+    q = lf.group_by(pl.int_range(3).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [0, 1, 2], "len": [1, 1, 1]}, schema={"k": pl.Int64, "len": idx}
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(3)))
+    expected = pl.DataFrame({"len": [1, 1, 1]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(1).alias("k")).len()
+    expected = pl.DataFrame({"k": [0], "len": [3]}, schema={"k": pl.Int64, "len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(1)))
+    expected = pl.DataFrame({"len": [3, 3, 3]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+
 @pytest.mark.parametrize("maintain_order", [False, True])
 def test_group_by_head_tail_24215(maintain_order: bool) -> None:
     df = pl.DataFrame(
@@ -2066,6 +2091,7 @@ def test_group_by_filter_parametric(
     assert_series_equal(gb, sl)
 
 
+@pytest.mark.slow
 @given(s=series(name="a", min_size=1))
 @pytest.mark.parametrize(
     ("expr", "is_scalar", "maintain_order"),
@@ -2160,6 +2186,7 @@ def test_group_by_any_all(expr: Callable[[pl.Expr], pl.Expr]) -> None:
     )
 
 
+@pytest.mark.slow
 @given(
     s=series(
         name="f",
@@ -2342,6 +2369,7 @@ def test_group_by_forward_backward_fill(
     )
 
 
+@pytest.mark.slow
 @given(s=series())
 def test_group_by_drop_nulls(s: pl.Series) -> None:
     df = s.rename("f").to_frame()
@@ -2380,6 +2408,7 @@ def test_group_by_drop_nulls(s: pl.Series) -> None:
     )
 
 
+@pytest.mark.slow
 @given(s=series())
 def test_group_by_drop_nans(s: pl.Series) -> None:
     df = s.rename("f").to_frame()
@@ -2545,6 +2574,52 @@ def test_group_by_drop_nans_reduction_30823(
         ]
     )
     assert_frame_equal(out, expected)
+
+
+_DROP_NULLS_NANS_LF = pl.LazyFrame(
+    {
+        "g": [1, 1, 1, 1, 1, 2, 2, 3, 4],
+        "a": [1.0, 1.0, None, float("nan"), 2.0, None, 3.0, 4.0, None],
+        "i": [1, 2, None, 3, 4, None, 5, 6, None],
+        "b": [True, True, True, True, False, True, True, False, True],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("expr", "values"),
+    [
+        (pl.col("a").filter("b").drop_nulls().len(), [3, 1, 0, 0]),
+        (pl.col("a").drop_nans().drop_nulls().len(), [3, 1, 1, 0]),
+        (pl.col("a").unique().drop_nulls().len(), [3, 1, 1, 0]),
+        (pl.col("a").filter("b").drop_nans().len(), [3, 2, 0, 1]),
+        (pl.col("i").filter("b").drop_nans().len(), [4, 2, 0, 1]),
+        (pl.col("a").filter("b").drop_nans().last(), [None, 3.0, None, None]),
+    ],
+)
+def test_group_by_drop_nulls_nans_over_non_elementwise(
+    expr: pl.Expr, values: list[Any]
+) -> None:
+    q = _DROP_NULLS_NANS_LF.group_by("g").agg(expr.alias("x"))
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in dot
+
+    dtype = pl.Float64 if isinstance(values[1], float) else get_index_type()
+    expected = pl.DataFrame(
+        {"g": [1, 2, 3, 4], "x": values}, schema_overrides={"x": dtype}
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+
+def test_over_drop_nulls_over_non_elementwise() -> None:
+    q = _DROP_NULLS_NANS_LF.select(pl.col("a").filter("b").drop_nulls().len().over("g"))
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in dot
+
+    expected = pl.DataFrame(
+        {"a": [3, 3, 3, 3, 3, 1, 1, 0, 0]}, schema_overrides={"a": get_index_type()}
+    )
+    assert_frame_equal(q.collect(), expected)
 
 
 @pytest.mark.slow
@@ -2874,6 +2949,7 @@ def test_group_bool_unique_25267(maintain_order: bool, stable: bool) -> None:
             assert_series_equal(df_s, ls_s, check_order=stable)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("group_as_slice", [False, True])
 @pytest.mark.parametrize("n", [10, 100, 519])
 @pytest.mark.parametrize(
@@ -3240,7 +3316,7 @@ def test_group_by_cse_alias_26423() -> None:
 def test_group_by_agg_get_oob_error_26747() -> None:
     df = pl.DataFrame({"x": [1, 1, 2, 3]})
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.group_by("x").agg(y=pl.col.x.get(100))
 
 
@@ -3600,7 +3676,7 @@ def test_group_by_arg_min_max_by_scalar_column_29504() -> None:
     ("op", "dtype"),
     [
         (op, dtype)
-        for op in ["mean", "median", "std", "var"]
+        for op in ["mean", "median", "quantile", "std", "var"]
         for dtype in [
             pl.String,
             pl.Binary,
@@ -3623,8 +3699,8 @@ def test_moment_agg_unsupported_dtype_raises_27309(
         {"a": [1, 1, 2], "b": [None, None, None]},
         schema={"a": pl.Int64, "b": dtype},
     )
-    expr = getattr(pl.col("b"), op)()
-    for q in [lf.group_by("a").agg(expr), lf.select(expr)]:
+    expr = pl.col("b").quantile(0.5) if op == "quantile" else getattr(pl.col("b"), op)()
+    for q in [lf.group_by("a").agg(expr), lf.select(expr), lf.select(expr.over("a"))]:
         with pytest.raises(
             InvalidOperationError, match=f"`{op}` operation not supported"
         ):
@@ -3968,3 +4044,22 @@ def test_group_by_reduce_value_per_group() -> None:
     assert out["g"].to_list() == [False] * 4
     out = df.select(empty.over("g", mapping_strategy="explode"))
     assert out.to_series().to_list() == [False] * 3
+
+
+def test_group_by_keys_without_input_columns_31324() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+
+    q = lf.group_by(pl.int_range(3).sum().over(1).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [3], "len": [3]}, schema={"k": pl.Int64, "len": get_index_type()}
+    )
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(2)).agg(x=pl.lit(1).first())
+    with pytest.raises(ShapeError):
+        q.collect()
+
+    q = lf.clear().group_by(pl.int_range(1).alias("k")).agg(x=pl.lit(1).over(1))
+    assert_frame_equal(
+        q.collect(), pl.DataFrame(schema={"k": pl.Int64, "x": pl.List(pl.Int32)})
+    )

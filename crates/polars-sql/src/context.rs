@@ -46,13 +46,15 @@ use crate::catalog::{
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
     RewrittenName, alter_table_column, alter_table_properties, call_parts, create_schema_options,
     create_table_columns, create_table_options, create_table_partitioning, display_name,
-    hint_unsupported_part, name_parts, name_position, rewrite_catalog_names, set_partitioning,
-    set_sort_order, table_name_parts,
+    hint_unsupported_part, name_parts, name_position, refuse_at_alias, refuse_at_name,
+    rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::function_registry::{DefaultFunctionRegistry, FunctionRegistry};
-use crate::functions::{PolarsSQLFunctions, is_builtin_function, is_random, random_once};
+use crate::functions::{
+    PolarsSQLFunctions, UNNEST_OPTIONS, is_builtin_function, is_random, random_once,
+};
 use crate::group_context::{
     AggregateOutputs, GroupContextSplitter, OutputNames, assume_groups_have_rows,
     check_columns_in_aggregates, has_marked_aggregate, has_random_outside_aggregates,
@@ -64,13 +66,17 @@ use crate::grouping_sets::{
     expand_grouping_sets, is_grouping_placeholder, new_placeholder,
 };
 use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
-use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
+use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
+use crate::lateral::series_call;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
 use crate::macros::{MacroStatement, Macros, check_macro, is_callable_name};
 use crate::params::{QueryParams, bind_params, check_no_params};
 use crate::positional_join::{has_positional_join, is_positional_join};
+use crate::show::{
+    ShowParts, check_show_keywords, show_schemas_parts, show_tables_parts, sql_name,
+};
 use crate::sql_expr::{
     convert_int_literal_for_string, is_string_expr, order_by_sort_options, parse_sql_array,
     parse_sql_expr, resolve_compound_identifier, resolve_expr_dtype, series_from_literals,
@@ -88,7 +94,10 @@ use crate::subquery::{
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
 use crate::table_functions::{PolarsTableFunctions, expand_home_dir};
-use crate::time_travel::{split_version, unversioned_key, with_version};
+use crate::time_travel::{
+    VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
+    unversioned_key, with_version,
+};
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
 use crate::{col, unique_column_name};
 
@@ -110,6 +119,19 @@ type UpdateParts<'a> = (
     Vec<(String, SQLExpr)>,
     Option<&'a SQLExpr>,
 );
+
+/// The stack kept free for the walks over a query's AST that do not grow the stack, such as
+/// clones. These walks go as deep as the parser's recursion limit allows.
+const QUERY_RED_ZONE: usize = if cfg!(debug_assertions) {
+    8 << 20
+} else {
+    2 << 20
+};
+
+/// Runs `f` with at least [`QUERY_RED_ZONE`] of stack free.
+fn with_query_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(QUERY_RED_ZONE, 4 * QUERY_RED_ZONE, f)
+}
 
 /// Columns of a catalog `MERGE`'s frames; the Python side uses the same names.
 const MERGE_FILE: &str = "__polars_merge_file";
@@ -577,25 +599,47 @@ impl SQLContext {
 
     /// The catalog tables that `query` reads, once per table and version.
     pub fn catalog_tables(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
+        with_query_stack(|| self.catalog_tables_impl(query))
+    }
+
+    fn catalog_tables_impl(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
         // these ALTER TABLE operations read no table
         let Ok(mut stmt) = iceberg_alter::parse_single_statement_or_alter(query)? else {
             return Ok(Vec::new());
         };
+        // The branch a write names is no read.
+        take_write_version(&mut stmt)?;
         copy_table_as_query(&mut stmt)?;
         self.macros.expand(&mut stmt)?;
-        let mut reads = Vec::new();
-        for (_, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
+        let mut reads: Vec<CatalogRead> = Vec::new();
+        for (written, key) in self.rewrite_catalog_names(&mut stmt)?.0 {
             let (full_name, version) = split_version(&key);
+            // The written name decides: `ns.branch_x` can be a ref, `branch_x` (same key) not.
+            let ref_suffix = self
+                .catalogs
+                .resolve(split_version(&written).0)
+                .and_then(|table| table.ref_suffix);
             let read = CatalogRead {
                 table: CatalogTable {
                     catalog: full_name[0].clone(),
                     identifier: full_name[1..].to_vec(),
+                    ref_suffix,
+                    branch: None,
                 },
                 version,
                 key: key.clone(),
+                ref_spellings_differ: false,
             };
-            if !reads.contains(&read) {
-                reads.push(read);
+            match reads.iter_mut().find(|r| r.key == read.key) {
+                // The caller refuses it only if the name means a ref.
+                Some(other) if other.table.ref_suffix != read.table.ref_suffix => {
+                    other.ref_spellings_differ = true;
+                    if other.table.ref_suffix.is_none() {
+                        other.table.ref_suffix = read.table.ref_suffix;
+                    }
+                },
+                Some(_) => {},
+                None => reads.push(read),
             }
         }
         Ok(reads)
@@ -604,6 +648,10 @@ impl SQLContext {
     /// The catalog statement of `query`, if any, for the caller to perform:
     /// [`SQLContext::execute`] rejects it.
     pub fn catalog_statement(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
+        with_query_stack(|| self.catalog_statement_impl(query))
+    }
+
+    fn catalog_statement_impl(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
         let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => {
@@ -611,11 +659,16 @@ impl SQLContext {
             },
             Err(OtherStatement::Macro(_)) => return Ok(None),
         };
+        check_show_keywords(query, &stmt)?;
         let expanded = self
             .macros
             .expand(&mut stmt)
             .map_err(|e| locate_in_statement(e, query))?;
-        self.describe_catalog_statement(stmt)
+        take_write_version(&mut stmt)
+            .and_then(|branch| {
+                let described = self.describe_catalog_statement(stmt)?;
+                with_write_branch(described, branch)
+            })
             .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))
     }
 
@@ -638,6 +691,8 @@ impl SQLContext {
             Statement::Update(update) => return self.catalog_update(update),
             Statement::Merge(merge) => return self.catalog_merge(merge),
             Statement::Call(function) => return self.catalog_call(function).map(Some),
+            Statement::ShowTables { .. } => return self.catalog_show_tables(&stmt),
+            Statement::ShowSchemas { .. } => return self.catalog_show_schemas(&stmt),
             Statement::Query(query) => {
                 let insert = match query.body.as_ref() {
                     SetExpr::Insert(Statement::Insert(insert)) => insert,
@@ -704,6 +759,7 @@ impl SQLContext {
             return Ok(None);
         };
         if let Some(table) = self.catalogs.resolve(&parts) {
+            refuse_at_name(name)?;
             return Ok(Some(table));
         }
         let temp_hint = match named {
@@ -714,6 +770,75 @@ impl SQLContext {
             SQLInterface: "table '{}' has no namespace: catalog '{}' has no default namespace; write '{}.<namespace>.{}'{}",
             display_name(&parts), catalog, catalog, parts.last().unwrap(), temp_hint
         )
+    }
+
+    /// The catalog statement of a `SHOW TABLES IN <schema>`, if catalogs are attached.
+    fn catalog_show_tables(&self, stmt: &Statement) -> PolarsResult<Option<CatalogStatement>> {
+        let ShowParts { parent, pattern } = show_tables_parts(stmt)?;
+        let Some(parent) = parent.filter(|_| !self.catalogs.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(parts) = name_parts(parent)
+            && let [one] = parts.as_slice()
+            && let Some(catalog) = self.catalogs.catalog_name(one)
+        {
+            let catalog = sql_name([catalog]);
+            polars_bail!(
+                SQLInterface: "'{}' is an attached catalog; write `SHOW TABLES IN {}.<schema>`, `SHOW SCHEMAS IN {}` for its schemas, or '<catalog>.{}' for a schema of that name",
+                one, catalog, catalog, sql_name([one.as_str()])
+            );
+        }
+        let Some((name, namespace)) = self.catalog_schema_target(parent)? else {
+            return Err(no_catalog_error(parent));
+        };
+        Ok(Some(CatalogStatement::ShowTables {
+            name,
+            namespace,
+            pattern,
+        }))
+    }
+
+    /// The catalog statement of a `SHOW SCHEMAS`, if catalogs are attached.
+    fn catalog_show_schemas(&self, stmt: &Statement) -> PolarsResult<Option<CatalogStatement>> {
+        let ShowParts { parent, pattern } = show_schemas_parts(stmt)?;
+        if self.catalogs.is_empty() {
+            return Ok(None);
+        }
+        let parents = match parent {
+            None => self
+                .catalogs
+                .names()
+                .map(|catalog| CatalogNamespace {
+                    catalog: catalog.to_string(),
+                    namespace: Vec::new(),
+                })
+                .collect(),
+            Some(name) => {
+                let parts = name_parts(name).filter(|parts| parts.iter().all(|p| !p.is_empty()));
+                let Some(parts) = parts else {
+                    polars_bail!(SQLInterface: "invalid schema name '{}'", name)
+                };
+                let Some(catalog) = self.catalogs.catalog_name(&parts[0]) else {
+                    let catalog = match self.catalogs.default_catalog() {
+                        Some(catalog) => sql_name([catalog]),
+                        None => "<catalog>".to_string(),
+                    };
+                    polars_bail!(
+                        SQLInterface: "'{}' is not an attached catalog; write `SHOW SCHEMAS IN {}.{}` for the schemas in a schema",
+                        parts[0], catalog, sql_name(parts.iter().map(String::as_str))
+                    )
+                };
+                vec![CatalogNamespace {
+                    catalog: catalog.to_string(),
+                    namespace: parts[1..].to_vec(),
+                }]
+            },
+        };
+        Ok(Some(CatalogStatement::ShowSchemas {
+            parents,
+            current: self.catalogs.current_namespace(),
+            pattern,
+        }))
     }
 
     /// The catalog statement of a `CREATE TABLE`, if its name resolves to a catalog table.
@@ -727,6 +852,7 @@ impl SQLContext {
         self.validate_create_table(create_table, true)?;
         let CreateTable {
             name,
+            or_replace,
             if_not_exists,
             columns,
             query,
@@ -741,6 +867,9 @@ impl SQLContext {
         polars_ensure!(query.is_none() || columns.is_empty(), SQLInterface: "`CREATE TABLE ... AS SELECT` does not take column definitions");
         polars_ensure!(query.is_some() || !columns.is_empty(), SQLInterface: "CREATE TABLE expected a query, column definitions, or LIKE clause");
         let (schema, required) = create_table_columns(columns)?;
+        if let Some(query) = query {
+            ensure_query_reads_only(query, "CREATE TABLE")?;
+        }
         let query = query.as_deref().map(catalog_query_sql).transpose()?;
         let location = hive_formats.as_ref().and_then(|f| f.location.as_deref());
         let (location, properties) = create_table_options(table_options, location)?;
@@ -771,6 +900,7 @@ impl SQLContext {
         Ok(Some(CatalogStatement::CreateTable {
             name: tbl_name,
             table,
+            or_replace: *or_replace,
             if_not_exists: *if_not_exists,
             schema,
             query,
@@ -947,7 +1077,7 @@ impl SQLContext {
     }
 
     /// The schema and relation name of a `MERGE`'s target, resolved as a table read.
-    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(SchemaRef, RelationName)> {
+    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(Arc<Schema>, RelationName)> {
         self.check_target_is_no_file(target, "MERGE")?;
         let twj = TableWithJoins {
             relation: target.clone(),
@@ -1256,6 +1386,8 @@ impl SQLContext {
     /// As `parse_catalog_dml`, on the clock of the statement's earlier planning calls.
     fn parse_catalog_dml_keeping_clock(&mut self, query: &str) -> PolarsResult<Statement> {
         let mut stmt = parse_single_statement(query)?;
+        // The written branch is scanned under the table's name.
+        take_write_version(&mut stmt)?;
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
@@ -1464,13 +1596,26 @@ impl SQLContext {
         query: &str,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
+        with_query_stack(|| self.execute_with_params_impl(query, params))
+    }
+
+    fn execute_with_params_impl(
+        &mut self,
+        query: &str,
+        params: &QueryParams,
+    ) -> PolarsResult<LazyFrame> {
         let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => return Err(self.alter_table_error(&alter.name)),
-            Err(OtherStatement::Macro(stmt)) => {
+            Err(OtherStatement::Macro(mut stmt)) => {
+                refuse_write_versions(&mut stmt)?;
                 return self.execute_macro_statement(stmt, params);
             },
         };
+        check_show_keywords(query, &stmt)?;
+        if let Some(version) = take_write_version(&mut stmt)? {
+            polars_bail!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version);
+        }
         let bound = bind_params(&mut stmt, params).map_err(|e| locate_in_statement(e, query))?;
         copy_table_as_query(&mut stmt)?;
         // A view expands its macros when it is read.
@@ -1530,7 +1675,7 @@ impl SQLContext {
     /// its output: [`SQLContext::execute`] rejects it. It is not a file that SQL writes, so
     /// [`SQLContext::with_file_writes`] does not limit it.
     pub fn copy_to_stdout(&mut self, query: &str) -> PolarsResult<Option<CopyToStdout>> {
-        self.describe_copy_to_stdout(query)
+        with_query_stack(|| self.describe_copy_to_stdout(query))
             .map_err(|e| complete_location(e, query))
     }
 
@@ -1538,6 +1683,7 @@ impl SQLContext {
         let Ok(mut stmt) = iceberg_alter::parse_single_statement_or_alter(query)? else {
             return Ok(None);
         };
+        refuse_write_versions(&mut stmt)?;
         if !matches!(
             stmt,
             Statement::Copy {
@@ -1644,6 +1790,16 @@ impl SQLContext {
     /// resolve into the arenas of the ongoing conversion. `cached` is the desugared statement
     /// the node was built with, and `query` is only parsed when it is absent.
     pub(crate) fn execute_with_arenas(
+        &mut self,
+        query: &str,
+        cached: Option<&Statement>,
+        lp_arena: &mut Arena<IR>,
+        expr_arena: &mut Arena<AExpr>,
+    ) -> PolarsResult<DslPlan> {
+        with_query_stack(|| self.execute_with_arenas_impl(query, cached, lp_arena, expr_arena))
+    }
+
+    fn execute_with_arenas_impl(
         &mut self,
         query: &str,
         cached: Option<&Statement>,
@@ -1806,6 +1962,19 @@ impl SQLContext {
             },
             stmt @ Statement::ShowTables { .. } => self.execute_show_tables(stmt)?,
             Statement::ShowFunctions { filter } => self.execute_show_functions(filter.as_ref())?,
+            stmt @ Statement::ShowSchemas { .. } => self.execute_show_schemas(stmt)?,
+            Statement::ShowDatabases { .. } => polars_bail!(
+                SQLInterface: "`SHOW DATABASES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
+            ),
+            Statement::ShowVariable { variable }
+                if variable.first().is_some_and(|word| {
+                    word.quote_style.is_none() && word.value.eq_ignore_ascii_case("NAMESPACES")
+                }) =>
+            {
+                polars_bail!(
+                    SQLInterface: "`SHOW NAMESPACES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
+                )
+            },
             stmt @ Statement::CreateTable { .. } => self.execute_create_table(stmt)?,
             stmt @ Statement::Drop {
                 object_type: ObjectType::Table,
@@ -1846,18 +2015,29 @@ impl SQLContext {
             Statement::Update(update) => self.execute_update(update)?,
             Statement::Merge(merge) => self.execute_merge(merge)?,
             stmt @ Statement::Copy { .. } => self.execute_copy(stmt)?,
+            stmt @ (Statement::StartTransaction { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::Set(sqlparser::ast::Set::SetTransaction { .. })) => polars_bail!(
+                SQLInterface: "`{}` is not supported: there are no transactions, and each statement applies as it runs",
+                transaction_keywords(stmt)
+            ),
             _ => polars_bail!(
-                SQLInterface: "statement type is not supported:\n{:?}", ast,
+                SQLInterface: "`{}` statements are not supported", kind_of(ast)
             ),
         })
     }
 
     pub(crate) fn execute_query(&mut self, query: &Query) -> PolarsResult<LazyFrame> {
-        // A nested query does not read the SELECT aliases around it.
-        let outer_aliases = std::mem::take(&mut self.select_aliases);
-        let lf = self.execute_query_body(query);
-        self.select_aliases = outer_aliases;
-        lf
+        with_query_stack(|| {
+            // A nested query does not read the SELECT aliases around it.
+            let outer_aliases = std::mem::take(&mut self.select_aliases);
+            let lf = self.execute_query_body(query);
+            self.select_aliases = outer_aliases;
+            lf
+        })
     }
 
     fn execute_query_body(&mut self, query: &Query) -> PolarsResult<LazyFrame> {
@@ -1868,7 +2048,7 @@ impl SQLContext {
         self.process_limit_offset(lf, &query.limit_clause, &query.fetch)
     }
 
-    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<SchemaRef> {
+    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<Arc<Schema>> {
         frame.schema_with_arenas(&mut self.lp_arena, &mut self.expr_arena)
     }
 
@@ -2713,11 +2893,12 @@ impl SQLContext {
         alias: &Option<TableAlias>,
         array_exprs: &[SQLExpr],
         with_offset: bool,
+        with_ordinality: bool,
     ) -> PolarsResult<LazyFrame> {
         let alias = alias
             .as_ref()
             .ok_or_else(|| polars_err!(SQLSyntax: "UNNEST table must have an alias"))?;
-        polars_ensure!(!with_offset, SQLInterface: "UNNEST tables do not (yet) support WITH ORDINALITY|OFFSET");
+        polars_ensure!(!with_offset, SQLInterface: "UNNEST tables do not support WITH OFFSET; use WITH ORDINALITY");
 
         let (mut explode_cols, mut rename_from, mut rename_to) = (
             Vec::with_capacity(array_exprs.len()),
@@ -2736,7 +2917,7 @@ impl SQLContext {
                     SQLInterface: "CROSS JOIN UNNEST with both literal arrays and column references is not supported"
                 ),
                 other => polars_bail!(
-                    SQLSyntax: "UNNEST expects column references or array literals, found {:?}", other
+                    SQLSyntax: "UNNEST expects column references or array literals, found `{}`", other
                 ),
             };
             // alias: column name from "AS t(col)", or table alias
@@ -2752,17 +2933,39 @@ impl SQLContext {
             }
             explode_cols.push(col_name);
         }
+        // WITH ORDINALITY: the 1-based position in the (first) list, as in Postgres.
+        let mut lf = lf;
+        if with_ordinality {
+            let n = array_exprs.len();
+            polars_ensure!(
+                alias.columns.len() <= n + 1,
+                SQLSyntax: "UNNEST table alias takes at most {} column names with the WITH ORDINALITY column, found {}", n + 1, alias.columns.len()
+            );
+            let name = ordinality_name(alias, n);
+            let schema = lf.clone().collect_schema()?;
+            polars_ensure!(
+                !schema.contains(&name) && !rename_to.contains(&name),
+                SQLInterface: "the WITH ORDINALITY column '{}' is a column already; give it another name in the alias", name
+            );
+            let first = col(explode_cols[0].clone());
+            let len = match schema.get(&explode_cols[0]) {
+                Some(DataType::Array(..)) => first.arr().len(),
+                _ => first.list().len(),
+            }
+            .cast(DataType::Int64);
+            lf = lf.with_column(
+                int_ranges(lit(1i64), len + lit(1i64), lit(1i64), DataType::Int64)
+                    .alias(name.clone()),
+            );
+            explode_cols.push(name);
+        }
 
         let mut lf = lf.explode(
             Selector::ByName {
                 names: Arc::from(explode_cols),
                 strict: true,
             },
-            ExplodeOptions {
-                // As in Postgres: an empty or NULL list gives no row.
-                empty_as_null: false,
-                keep_nulls: false,
-            },
+            UNNEST_OPTIONS,
         );
         if !rename_from.is_empty() {
             lf = lf.rename(rename_from, rename_to, true);
@@ -2876,7 +3079,12 @@ impl SQLContext {
                     ),
                 };
                 let lf = self.execute_query(query)?;
-                let plan = lf.describe_optimized_plan()?;
+                // As `collect` runs it.
+                let mut flags = lf.get_current_optimizations();
+                if !flags.eager() {
+                    flags |= OptFlags::STREAMING;
+                }
+                let plan = lf.with_optimizations(flags).describe_optimized_plan()?;
                 let plan = plan
                     .split('\n')
                     .collect::<Series>()
@@ -2889,11 +3097,40 @@ impl SQLContext {
         }
     }
 
-    // SHOW TABLES
-    fn execute_show_tables(&mut self, _: &Statement) -> PolarsResult<LazyFrame> {
+    // SHOW TABLES [LIKE|ILIKE '<pattern>']: the registered tables and views.
+    fn execute_show_tables(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+        let ShowParts { parent, pattern } = show_tables_parts(stmt)?;
+        if let Some(parent) = parent {
+            if let Some((name, namespace)) = self.catalog_schema_target(parent)? {
+                polars_bail!(
+                    SQLInterface: "SHOW TABLES of catalog schema '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
+                    name, display_name(&namespace.full_name())
+                );
+            }
+            polars_ensure!(
+                !self.catalogs.is_empty(),
+                SQLInterface: "`SHOW TABLES IN <schema>` is supported only for attached catalogs; `SHOW TABLES` lists the registered tables"
+            );
+            return Err(no_catalog_error(parent));
+        }
         let tables = Column::new("name".into(), self.get_tables());
-        let df = DataFrame::new_infer_height(vec![tables])?;
-        Ok(df.lazy())
+        let lf = DataFrame::new_infer_height(vec![tables])?.lazy();
+        Ok(match pattern {
+            None => lf,
+            Some(pattern) => lf.filter(col("name").str().contains(lit(pattern.regex()), true)),
+        })
+    }
+
+    // SHOW SCHEMAS, which only a catalog has.
+    fn execute_show_schemas(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+        show_schemas_parts(stmt)?;
+        polars_ensure!(
+            !self.catalogs.is_empty(),
+            SQLInterface: "`SHOW SCHEMAS` is supported only for attached catalogs"
+        );
+        polars_bail!(
+            SQLInterface: "SHOW SCHEMAS of attached catalogs must be performed on the catalogs (see `SQLContext::catalog_statement`)"
+        )
     }
 
     // SHOW FUNCTIONS [LIKE '<pattern>']: the function names, matched ignoring case.
@@ -3171,6 +3408,7 @@ impl SQLContext {
             if self.registered_table_key(&tbl)?.is_some() {
                 continue;
             }
+            refuse_at_name(name)?;
             polars_ensure!(
                 names.len() == 1,
                 SQLInterface: "DROP TABLE of catalog table '{}' ('{}') takes one table name",
@@ -3228,10 +3466,7 @@ impl SQLContext {
             !self.catalogs.is_empty(),
             SQLInterface: "`{}` is supported only for attached catalogs", statement
         );
-        polars_bail!(
-            SQLInterface: "schema '{}' has no catalog: no default catalog is set; write '<catalog>.{}'",
-            object_name_to_string(name), object_name_to_string(name)
-        )
+        Err(no_catalog_error(name))
     }
 
     /// The catalog table an `ALTER TABLE` or `INSERT` of `name` changes, with its name as written.
@@ -3244,9 +3479,15 @@ impl SQLContext {
         if self.registered_table_key(&tbl)?.is_some() {
             return Ok(None);
         }
-        Ok(name_parts(name)
-            .and_then(|parts| self.catalogs.resolve(&parts))
-            .map(|table| (tbl, table)))
+        polars_ensure!(
+            !name_parts(name).is_some_and(|parts| parts.iter().any(|part| is_version_part(part))),
+            SQLInterface: "invalid table name {}", name
+        );
+        let Some(table) = name_parts(name).and_then(|parts| self.catalogs.resolve(&parts)) else {
+            return Ok(None);
+        };
+        refuse_at_name(name)?;
+        Ok(Some((tbl, table)))
     }
 
     /// The catalog statement of an `ALTER TABLE`, if its name resolves to a catalog table.
@@ -3434,16 +3675,10 @@ impl SQLContext {
         // Postgres: its rows join the table as data, so that the table's plan never holds itself,
         // which would double it with each such INSERT. Its reads of the table share one plan,
         // computed once. The query is planned with the table in a cache, which tells.
-        let shared = match reads_no_table {
-            true => None,
-            false => self.share_target(&tbl)?,
+        let (rows, reads_target) = match reads_no_table {
+            true => (self.execute_query(&query)?, false),
+            false => self.plan_sharing_target(&tbl, |ctx| ctx.execute_query(&query))?,
         };
-        let rows = self.execute_query(&query);
-        if shared.is_some() {
-            self.set_registered(&tbl, table.clone())?;
-        }
-        let rows = rows?;
-        let reads_target = shared.is_some_and(|id| holds_cache(&rows.logical_plan, id, 1));
         let added = Added {
             statement,
             from: "the query",
@@ -3561,23 +3796,13 @@ impl SQLContext {
         // The types of the columns that the file fills, in order: a CSV field is read as the
         // type of its column.
         let target = self.get_frame_schema(&mut table)?;
-        let mut schema = Schema::with_capacity(target.len());
-        let names: Vec<&str> = match columns.is_empty() {
-            true => target.iter_names().map(|c| c.as_str()).collect(),
-            false => columns.iter().map(|c| c.as_str()).collect(),
-        };
-        for (i, name) in names.iter().enumerate() {
-            let Some(dtype) = target.get(name) else {
-                polars_bail!(
-                    ColumnNotFound: "column '{}' not found in table '{}'; column names are case-sensitive", name, tbl
-                )
-            };
-            polars_ensure!(
-                !names[..i].contains(name),
-                Duplicate: "column '{}' is listed more than once in COPY FROM", name
-            );
-            schema.with_column((*name).into(), dtype.clone());
-        }
+        let schema: Schema = listed_columns(&target, &columns, &tbl, "COPY FROM")?
+            .into_iter()
+            .map(|name| {
+                let dtype = target.get(&name).unwrap().clone();
+                (name, dtype)
+            })
+            .collect();
         // Another format keeps the columns of the file, by position.
         let rows = match copy::read_rows(path, &schema, options, legacy_options)? {
             (_, Some(rows)) => rows,
@@ -3592,34 +3817,49 @@ impl SQLContext {
         self.add_rows(&tbl, table, rows, &columns, added)
     }
 
-    /// Put the plan of registered table `tbl` in a cache, for a statement that changes the table
-    /// and may also read it, and give the cache's id: a plan that holds it reads the table, and
-    /// all its reads share one plan, computed once. `None` for a table that is not registered,
-    /// which is left for the statement to report. Restore the table with `set_registered`.
-    fn share_target(&self, tbl: &str) -> PolarsResult<Option<UniqueId>> {
-        let mut table_map = self.table_map.write().unwrap();
-        let Some(key) = key_ignoring_case(&table_map, tbl)?.cloned() else {
-            return Ok(None);
+    /// The frame that `plan` gives, planned with the plan of registered table `tbl` in a cache,
+    /// for a statement that changes the table and may also read it; and whether the frame
+    /// reads the table, through the cache. All its reads share one plan, computed once.
+    fn plan_sharing_target(
+        &mut self,
+        tbl: &str,
+        plan: impl FnOnce(&mut Self) -> PolarsResult<LazyFrame>,
+    ) -> PolarsResult<(LazyFrame, bool)> {
+        let shared = {
+            let mut table_map = self.table_map.write().unwrap();
+            match key_ignoring_case(&table_map, tbl)?.cloned() {
+                Some(key) => {
+                    let original = table_map[&key].clone();
+                    let cached = match original.logical_plan {
+                        DslPlan::Cache { .. } => original.clone(),
+                        _ => original.clone().cache(),
+                    };
+                    let DslPlan::Cache { id, .. } = cached.logical_plan else {
+                        unreachable!()
+                    };
+                    table_map.insert(key, cached);
+                    Some((id, original))
+                },
+                // Not registered: left for the statement to report.
+                None => None,
+            }
         };
-        let table = table_map.get(&key).unwrap();
-        let shared = match table.logical_plan {
-            DslPlan::Cache { .. } => table.clone(),
-            _ => table.clone().cache(),
+        let lf = plan(self);
+        let Some((id, original)) = shared else {
+            return Ok((lf?, false));
         };
-        let DslPlan::Cache { id, .. } = shared.logical_plan else {
-            unreachable!()
-        };
-        table_map.insert(key, shared);
-        Ok(Some(id))
-    }
-
-    /// Register `lf` again as table `tbl`, under the name it has.
-    fn set_registered(&self, tbl: &str, lf: LazyFrame) -> PolarsResult<()> {
+        // Looked up again: planning may have changed the table map.
         let mut table_map = self.table_map.write().unwrap();
         if let Some(key) = key_ignoring_case(&table_map, tbl)?.cloned() {
-            table_map.insert(key, lf);
+            table_map.insert(key, original);
         }
-        Ok(())
+        drop(table_map);
+        let lf = lf?;
+        let reads_target = lf
+            .logical_plan
+            .into_iter()
+            .any(|p| matches!(p, DslPlan::Cache { id: cache, .. } if *cache == id));
+        Ok((lf, reads_target))
     }
 
     // DELETE FROM <tbl> [WHERE ...]
@@ -3646,20 +3886,11 @@ impl SQLContext {
         // A condition whose subquery reads the table itself, also through a view, is computed now,
         // as in Postgres (see `execute_insert`). The subquery is planned with the table in a
         // cache, which tells; the rows it filters are `lf`, taken before.
-        let original = match selection.is_some_and(expr_contains_subquery) {
-            true => get_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.cloned(),
-            false => None,
+        let (mut remaining, reads_target) = match selection.is_some_and(expr_contains_subquery) {
+            true => self.plan_sharing_target(&tbl, |ctx| ctx.delete_remaining(lf, selection))?,
+            false => (self.delete_remaining(lf, selection)?, false),
         };
-        let shared = match original {
-            Some(_) => self.share_target(&tbl)?,
-            None => None,
-        };
-        let remaining = self.delete_remaining(lf, selection);
-        if let Some(original) = original {
-            self.set_registered(&tbl, original)?;
-        }
-        let mut remaining = remaining?;
-        if shared.is_some_and(|id| holds_cache(&remaining.logical_plan, id, 1)) {
+        if reads_target {
             remaining = remaining.collect()?.lazy();
         }
         // Later statements see the remaining rows, as after TRUNCATE. Locked only now:
@@ -3683,8 +3914,21 @@ impl SQLContext {
             None => lf.clear(),
             // apply constraint as inverted filter (drops rows matching the selection)
             Some(selection) => {
-                let remaining =
+                // A subquery can become a join, which doesn't keep the row order of the table.
+                let row_index = expr_contains_subquery(selection).then(|| {
+                    format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name())
+                });
+                let lf = match &row_index {
+                    Some(name) => lf.with_row_index(name.clone(), None),
+                    None => lf,
+                };
+                let mut remaining =
                     self.process_where(lf, Some(selection), FilterMode::RemoveTrue, None)?;
+                if let Some(name) = row_index {
+                    remaining = remaining
+                        .sort([name.clone()], SortMultipleOptions::default())
+                        .drop(cols([name]));
+                }
                 // A missing column fails here, before the table changes (no data is read).
                 LazyFrame::from(remaining.logical_plan.clone()).collect_schema()?;
                 remaining
@@ -3702,13 +3946,13 @@ impl SQLContext {
     /// The catalog statement of a `DELETE`, if its table resolves to a catalog table.
     fn catalog_delete(&self, delete: &Delete) -> PolarsResult<Option<CatalogStatement>> {
         let (from, selection) = delete_parts(delete)?;
-        ensure_no_version(&from.relation, "DELETE")?;
-        let TableFactor::Table { name, .. } = &from.relation else {
+        let TableFactor::Table { name, alias, .. } = &from.relation else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Delete {
             name: tbl,
             table,
@@ -3721,13 +3965,13 @@ impl SQLContext {
     /// The catalog statement of an `UPDATE`, if its table resolves to a catalog table.
     fn catalog_update(&self, update: &Update) -> PolarsResult<Option<CatalogStatement>> {
         let (target, assignments, selection) = update_parts(update)?;
-        ensure_no_version(&target.relation, "UPDATE")?;
-        let TableFactor::Table { name, .. } = &target.relation else {
+        let TableFactor::Table { name, alias, .. } = &target.relation else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Update {
             name: tbl,
             table,
@@ -3817,13 +4061,13 @@ impl SQLContext {
     /// The catalog statement of a `MERGE`, if its target resolves to a catalog table.
     fn catalog_merge(&self, merge: &Merge) -> PolarsResult<Option<CatalogStatement>> {
         let parts = merge_parts(merge)?;
-        ensure_no_version(parts.target, "MERGE")?;
-        let TableFactor::Table { name, .. } = parts.target else {
+        let TableFactor::Table { name, alias, .. } = parts.target else {
             return Ok(None);
         };
         let Some((tbl, table)) = self.catalog_change_target(name)? else {
             return Ok(None);
         };
+        refuse_at_alias(name, alias.as_ref())?;
         Ok(Some(CatalogStatement::Merge { name: tbl, table }))
     }
 
@@ -4257,6 +4501,16 @@ impl SQLContext {
                     std::iter::once(&join.relation),
                     &self.catalog_spellings,
                 ));
+                let merges_using_keys = matches!(
+                    join.join_operator,
+                    JoinOperator::FullOuter(JoinConstraint::Using(_))
+                        | JoinOperator::Right(JoinConstraint::Using(_))
+                        | JoinOperator::RightOuter(JoinConstraint::Using(_))
+                );
+                let using_left_relations = match merges_using_keys {
+                    true => left_relations.clone(),
+                    false => Vec::new(),
+                };
                 let (keep_left, keep_right) = join_keeps_inputs(&join.join_operator);
                 if !keep_left {
                     kept.clear();
@@ -4275,12 +4529,19 @@ impl SQLContext {
                         alias,
                         array_exprs,
                         with_offset,
+                        with_ordinality,
                         ..
                     },
                 ) = (&join.join_operator, &join.relation)
                 {
                     if array_exprs.iter().any(|e| !matches!(e, SQLExpr::Array(_))) {
-                        lf = self.process_unnest_lateral(lf, alias, array_exprs, *with_offset)?;
+                        lf = self.process_unnest_lateral(
+                            lf,
+                            alias,
+                            array_exprs,
+                            *with_offset,
+                            *with_ordinality,
+                        )?;
                         continue;
                     }
                 }
@@ -4361,8 +4622,8 @@ impl SQLContext {
                                 | JoinOperator::RightSemi(_) => JoinType::Semi,
                                 join_type => polars_bail!(
                                     SQLInterface:
-                                    "join type '{:?}' not currently supported",
-                                    join_type
+                                    "`{}` joins are not supported",
+                                    kind_of(join_type)
                                 ),
                             },
                             keep_right,
@@ -4412,7 +4673,7 @@ impl SQLContext {
                         )
                     },
                     join_type => {
-                        polars_bail!(SQLInterface: "join type '{:?}' not currently supported", join_type)
+                        polars_bail!(SQLInterface: "`{}` joins are not supported", kind_of(join_type))
                     },
                 };
                 if let Some(keys) = lateral_keys {
@@ -4434,9 +4695,58 @@ impl SQLContext {
                     self.join_using_cols
                         .extend(cols.map(|c| (r_name.clone(), c)));
                 }
+                if merges_using_keys && let Some(cols) = get_using_cols(&join.join_operator) {
+                    let full = matches!(join.join_operator, JoinOperator::FullOuter(_));
+                    lf = self.merge_using_keys(lf, cols, &r_name, &using_left_relations, full)?;
+                }
             }
         };
         Ok(lf)
+    }
+
+    /// As in Postgres, the unqualified USING key of a FULL or RIGHT join takes the value of either
+    /// side; the left relations read their own key under a hidden name.
+    fn merge_using_keys(
+        &mut self,
+        mut lf: LazyFrame,
+        keys: impl Iterator<Item = String>,
+        r_name: &str,
+        left_relations: &[String],
+        full: bool,
+    ) -> PolarsResult<LazyFrame> {
+        let schema = self.get_frame_schema(&mut lf)?;
+        let mut exprs = Vec::new();
+        for key in keys {
+            let right = format!("{key}:{r_name}");
+            if !schema.contains(&key) || !schema.contains(&right) {
+                continue;
+            }
+            let left = format!("{USING_LEFT_KEY_PREFIX}{}", unique_column_name());
+            exprs.push(col(&key).alias(&left));
+            // The right key itself where the types match keeps a filter on it pushed down.
+            let merged = match full {
+                true => coalesce(&[col(&key), col(&right)]),
+                false if schema.get(&key) == schema.get(&right) => col(&right),
+                false => coalesce(&[col(&right), col(&key)]),
+            };
+            exprs.push(merged.alias(&key));
+            for relation in left_relations {
+                let Some(mut relation_lf) = self.get_relation_frame(relation)? else {
+                    continue;
+                };
+                if !self.get_frame_schema(&mut relation_lf)?.contains(&key) {
+                    continue;
+                }
+                let aliases = self.joined_aliases.entry(relation.clone()).or_default();
+                if aliases.get(&key).is_none_or(|name| *name == key) {
+                    aliases.insert(key.clone(), left.clone());
+                }
+            }
+        }
+        Ok(match exprs.is_empty() {
+            true => lf,
+            false => lf.with_columns(exprs),
+        })
     }
 
     /// Check that the SELECT statement only contains supported clauses.
@@ -4541,9 +4851,9 @@ impl SQLContext {
             columns: _,
             query: _,
             like: _,
+            temporary: _,
             ref if_not_exists,
             ref or_replace,
-            ref temporary,
 
             // Unsupported `CREATE [...] TABLE` modifiers
             ref copy_grants,
@@ -4611,8 +4921,6 @@ impl SQLContext {
         polars_ensure!(!dynamic, SQLInterface: "`CREATE DYNAMIC TABLE` is not supported");
         polars_ensure!(!external, SQLInterface: "`CREATE EXTERNAL TABLE` is not supported");
         polars_ensure!(!iceberg, SQLInterface: "`CREATE ICEBERG TABLE` is not supported");
-        polars_ensure!(!*or_replace || *temporary || !for_catalog, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported for catalog tables");
-        polars_ensure!(!*or_replace || *temporary, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported");
         polars_ensure!(!(*or_replace && *if_not_exists), SQLInterface: "`OR REPLACE` and `IF NOT EXISTS` cannot be combined");
         polars_ensure!(!require_user, SQLInterface: "`REQUIRE USER` is not supported");
         polars_ensure!(!snapshot, SQLInterface: "`CREATE SNAPSHOT TABLE` is not supported");
@@ -5063,11 +5371,7 @@ impl SQLContext {
                     names: Arc::from(explode_names),
                     strict: true,
                 },
-                ExplodeOptions {
-                    // As in Postgres: an empty or NULL list gives no row.
-                    empty_as_null: false,
-                    keep_nulls: false,
-                },
+                UNNEST_OPTIONS,
             );
             projections = projections
                 .into_iter()
@@ -5191,6 +5495,12 @@ impl SQLContext {
                 } else {
                     group_by_keys.retain(|key| !is_literal(key));
                 }
+            }
+        }
+        // Unnamed constant keys would all be called `literal`.
+        for key in group_by_keys.iter_mut() {
+            if !matches!(key, Expr::Alias(..)) && is_constant(key) {
+                *key = key.clone().alias(unique_column_name());
             }
         }
 
@@ -5423,13 +5733,13 @@ impl SQLContext {
         &mut self,
         projection: &[SelectItem],
         flavor: SelectFlavor,
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<Vec<(Expr, bool)>> {
         if projection.is_empty() && flavor == SelectFlavor::FromFirstNoSelect {
             // eg: bare "FROM tbl" is equivalent to "SELECT * FROM tbl".
             return Ok(schema
                 .iter_names()
-                .filter(|name| !is_correlated_result_col(name))
+                .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
                 .map(|name| (col(name.clone()), false))
                 .collect());
         }
@@ -5470,7 +5780,7 @@ impl SQLContext {
     fn projection_items(
         &mut self,
         projection: &[SelectItem],
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<(Vec<ProjectionItem>, bool)> {
         let mut items: Vec<ProjectionItem> = Vec::with_capacity(projection.len());
         let mut has_qualified_wildcard = false;
@@ -5544,7 +5854,7 @@ impl SQLContext {
                     items.push(ProjectionItem::Exprs(vec![expr.alias(name)], true));
                 },
                 SelectItem::ExprWithAliases { .. } => {
-                    polars_bail!(SQLSyntax: "multiple aliases per expression are not supported: {:?}", select_item)
+                    polars_bail!(SQLSyntax: "multiple aliases per expression are not supported: `{}`", select_item)
                 },
                 SelectItem::QualifiedWildcard(kind, wildcard_options) => match kind {
                     SelectItemQualifiedWildcardKind::ObjectName(obj_name) => {
@@ -5560,13 +5870,13 @@ impl SQLContext {
                         has_qualified_wildcard = true;
                     },
                     SelectItemQualifiedWildcardKind::Expr(_) => {
-                        polars_bail!(SQLSyntax: "qualified wildcard on expressions not yet supported: {:?}", select_item)
+                        polars_bail!(SQLSyntax: "qualified wildcard on expressions not yet supported: `{}`", select_item)
                     },
                 },
                 SelectItem::Wildcard(wildcard_options) => {
                     let cols = schema
                         .iter_names()
-                        .filter(|name| !is_correlated_result_col(name))
+                        .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
                         .map(|name| col(name.clone()))
                         .collect();
                     items.push(ProjectionItem::Exprs(
@@ -5586,7 +5896,7 @@ impl SQLContext {
     fn filter_on_where(
         &mut self,
         mut lf: LazyFrame,
-        schema: &mut SchemaRef,
+        schema: &mut Arc<Schema>,
         where_expr: Option<&SQLExpr>,
         bindings: &mut SubqueryBindings,
         select_stmt: Option<&Select>,
@@ -5674,7 +5984,7 @@ impl SQLContext {
         mut lf: LazyFrame,
         expr: Option<&SQLExpr>,
         filter_mode: FilterMode,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
     ) -> PolarsResult<LazyFrame> {
         if let Some(expr) = expr {
             self.reject_aggregate_in_where(expr)?;
@@ -5812,6 +6122,36 @@ impl SQLContext {
         Ok(independent.then_some(predicate))
     }
 
+    /// The key pairs of a join condition made only of `IS NOT DISTINCT FROM` comparisons that
+    /// each give a join key pair, which join like `=` keys with nulls equal. `None` for any
+    /// other condition.
+    fn nulls_equal_join_keys(
+        &mut self,
+        expr: &SQLExpr,
+        tbl_left: &TableInfo,
+        tbl_right: &TableInfo,
+    ) -> Option<(Vec<Expr>, Vec<Expr>)> {
+        if expr_contains_subquery(expr) || contains_random(expr, false) {
+            return None;
+        }
+        let eq_conditions = flatten_and_conditions(expr)
+            .into_iter()
+            .map(|cond| match cond {
+                SQLExpr::IsNotDistinctFrom(left, right) => Some(SQLExpr::BinaryOp {
+                    left: left.clone(),
+                    op: SQLBinaryOperator::Eq,
+                    right: right.clone(),
+                }),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let eq_expr = combine_conditions(eq_conditions, SQLBinaryOperator::And)?;
+        let (left_on, right_on, predicates) =
+            process_join_constraint(&JoinConstraint::On(eq_expr), tbl_left, tbl_right, self)
+                .ok()?;
+        predicates.is_empty().then_some((left_on, right_on))
+    }
+
     /// Join `tbl_left` with `tbl_right`. With `keep_right` (`RIGHT SEMI` / `RIGHT ANTI`),
     /// `join_type` is a semi or anti join that keeps the rows of `tbl_right`.
     pub(super) fn process_join(
@@ -5883,6 +6223,7 @@ impl SQLContext {
         join_type: JoinType,
         keep_right: bool,
     ) -> PolarsResult<LazyFrame> {
+        let mut nulls_equal = false;
         let (mut left_on, mut right_on, predicates) = match constraint {
             // A condition that reads no input (eg: `ON TRUE`, `ON 1 = 1`) pairs every row with
             // every row, or none: join on the condition itself as a boolean key (a null key
@@ -5895,6 +6236,18 @@ impl SQLContext {
                     vec![lit(true)],
                     vec![],
                 )
+            },
+            // Semi and anti joins reject conditions other than key pairs, so comparisons where
+            // nulls compare equal (`IS NOT DISTINCT FROM`) become keys here; other joins leave
+            // this to the optimizer. Extra keys would also get nulls equal, so there must be none.
+            Some(JoinConstraint::On(expr))
+                if join_type.is_semi_anti()
+                    && extra_keys.0.is_empty()
+                    && let Some((left_on, right_on)) =
+                        self.nulls_equal_join_keys(expr, tbl_left, tbl_right) =>
+            {
+                nulls_equal = true;
+                (left_on, right_on, vec![])
             },
             Some(constraint) => {
                 let keys = process_join_constraint(constraint, tbl_left, tbl_right, self)?;
@@ -5937,8 +6290,11 @@ impl SQLContext {
             right_on.push(lit(true));
         }
         let (mut left_frame, mut right_frame) = (tbl_left.frame.clone(), tbl_right.frame.clone());
+        let mut key_columns: Vec<PlSmallStr> = Vec::new();
+        // Semi and anti joins only keep the left columns, so their key columns stay as they are.
+        let coalesced =
+            matches!(constraint, Some(JoinConstraint::Natural)) && !join_type.is_semi_anti();
         if predicates.is_empty() {
-            let natural = matches!(constraint, Some(JoinConstraint::Natural));
             let key_dtype = |key: &Expr, schema: &Schema| match key {
                 Expr::Column(name) => schema.get(name).cloned(),
                 key => key.to_field(schema).ok().map(|f| f.dtype),
@@ -5956,32 +6312,50 @@ impl SQLContext {
                     continue;
                 };
                 // A coalesced key column takes the common type.
-                if natural && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
+                if coalesced && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
                     left_frame = left_frame.with_column(l_cast.alias(l_name.clone()));
                     right_frame = right_frame.with_column(r_cast.alias(r_name.clone()));
                 } else {
                     (*l, *r) = (l_cast, r_cast);
                 }
             }
+            key_columns = distinct_key_names(
+                &mut left_frame,
+                &mut right_frame,
+                &mut left_on,
+                &mut right_on,
+                &tbl_left.schema,
+                &tbl_right.schema,
+            );
         }
+        let drop_key_columns = |lf: LazyFrame| match key_columns.is_empty() {
+            true => lf,
+            false => lf.drop(Selector::ByName {
+                names: key_columns.clone().into(),
+                strict: false,
+            }),
+        };
         if keep_right {
             polars_ensure!(
                 predicates.is_empty(),
                 InvalidOperation: "'{}' join is not supported with non-equi join conditions",
                 join_type
             );
-            return right_frame
-                .join_builder()
-                .with(left_frame)
-                .left_on(right_on)
-                .right_on(left_on)
-                .how(join_type)
-                .finish();
+            return Ok(drop_key_columns(
+                right_frame
+                    .join_builder()
+                    .with(left_frame)
+                    .left_on(right_on)
+                    .right_on(left_on)
+                    .how(join_type)
+                    .join_nulls(nulls_equal)
+                    .finish()?,
+            ));
         }
-        let coalesce_type = match constraint {
-            // "NATURAL" joins should coalesce; otherwise we disambiguate
-            Some(JoinConstraint::Natural) => JoinCoalesce::CoalesceColumns,
-            _ => JoinCoalesce::KeepColumns,
+        let coalesce_type = if coalesced {
+            JoinCoalesce::CoalesceColumns
+        } else {
+            JoinCoalesce::KeepColumns
         };
         // `join_where` and the filter on the joined rows resolve the right columns that the
         // left input also has under their suffixed names.
@@ -5993,7 +6367,7 @@ impl SQLContext {
                 } else {
                     name.clone()
                 };
-                joined_schema.insert(name, dtype.clone());
+                joined_schema.with_column(name, dtype.clone());
             }
         }
 
@@ -6005,6 +6379,7 @@ impl SQLContext {
                 .left_on(left_on)
                 .right_on(right_on)
                 .how(join_type)
+                .join_nulls(nulls_equal)
                 .suffix(suffix)
                 .coalesce(coalesce_type)
                 .finish()?
@@ -6038,10 +6413,12 @@ impl SQLContext {
         let random_predicates = random_predicates.into_iter().map(|p| {
             sql_join_where_predicate(strip_join_aliases(p), &tbl_left.schema, &joined_schema)
         });
-        Ok(match random_predicates.reduce(Expr::and) {
-            Some(predicate) => joined.filter(predicate),
-            None => joined,
-        })
+        Ok(drop_key_columns(
+            match random_predicates.reduce(Expr::and) {
+                Some(predicate) => joined.filter(predicate),
+                None => joined,
+            },
+        ))
     }
 
     /// Whether the relation `name` is the right input of a join; any other relation in
@@ -6878,7 +7255,8 @@ impl SQLContext {
                 },
                 Err(err)
                     if tbl_expr.joins.is_empty()
-                        && matches!(tbl_expr.relation, TableFactor::Derived { .. }) =>
+                        && (matches!(tbl_expr.relation, TableFactor::Derived { .. })
+                            || series_call(&tbl_expr.relation).is_some()) =>
                 {
                     Err(err)
                 },
@@ -7137,9 +7515,9 @@ impl SQLContext {
                     SQLInterface: "'{}' is a view, not a table", existing
                 );
                 polars_ensure!(
-                    !*temporary || *or_replace,
-                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE TEMP TABLE`, or `IF NOT EXISTS`",
-                    existing
+                    *or_replace,
+                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE {}TABLE`, or `DROP TABLE` first",
+                    existing, if *temporary { "TEMP " } else { "" }
                 );
             }
             // A table matching ignoring case is replaced under its existing name.
@@ -7327,11 +7705,22 @@ impl SQLContext {
                         SQLSyntax:
                         "UNNEST table alias must also declare column names, eg: {} (a,b,c)", alias.name.to_string()
                     );
+                    // WITH ORDINALITY may name its column after those of the values
+                    let column_names =
+                        match *with_ordinality && column_names.len() == column_values.len() + 1 {
+                            true => column_names[..column_values.len()].to_vec(),
+                            false => column_names,
+                        };
                     if column_names.len() != column_values.len() {
-                        let plural = if column_values.len() > 1 { "s" } else { "" };
+                        let n = column_values.len();
+                        let plural = if n > 1 { "s" } else { "" };
+                        let with_ordinality = match *with_ordinality {
+                            true => format!(", or {} with the WITH ORDINALITY column", n + 1),
+                            false => String::new(),
+                        };
                         polars_bail!(
                             SQLSyntax:
-                            "UNNEST table alias requires {} column name{}, found {}", column_values.len(), plural, column_names.len()
+                            "UNNEST table alias requires {} column name{}{}, found {}", n, plural, with_ordinality, column_names.len()
                         );
                     }
                     let column_series: Vec<Column> = column_values
@@ -7347,12 +7736,18 @@ impl SQLContext {
                         .map(Column::from)
                         .collect();
 
-                    let lf = DataFrame::new_infer_height(column_series)?.lazy();
-
-                    if *with_offset || *with_ordinality {
-                        // TODO: support 'WITH ORDINALITY|OFFSET' modifier.
-                        polars_bail!(SQLInterface: "UNNEST tables do not (yet) support WITH ORDINALITY|OFFSET");
+                    let mut df = DataFrame::new_infer_height(column_series)?;
+                    polars_ensure!(!*with_offset, SQLInterface: "UNNEST tables do not support WITH OFFSET; use WITH ORDINALITY");
+                    if *with_ordinality {
+                        let name = ordinality_name(alias, array_exprs.len());
+                        polars_ensure!(
+                            !df.schema().contains(&name),
+                            SQLInterface: "the WITH ORDINALITY column '{}' is a column already; give it another name in the alias", name
+                        );
+                        let positions: Vec<i64> = (1..=df.height() as i64).collect();
+                        df.with_column(Column::new(name, positions))?;
                     }
+                    let lf = df.lazy();
                     let table_name = alias.name.value.clone();
                     self.from_item_frames.insert(table_name.clone(), lf.clone());
                     Ok((table_name, lf))
@@ -7368,8 +7763,21 @@ impl SQLContext {
                 // just group, so their relation aliases stay visible to the enclosing query.
                 match alias {
                     Some(alias) => {
-                        let lf = self
+                        let mut lf = self
                             .execute_isolated(|ctx| ctx.execute_from_statement(table_with_joins))?;
+                        // The hidden USING keys go out of scope with its relations.
+                        let hidden: Vec<PlSmallStr> = self
+                            .get_frame_schema(&mut lf)?
+                            .iter_names()
+                            .filter(|name| is_using_left_key(name))
+                            .cloned()
+                            .collect();
+                        if !hidden.is_empty() {
+                            lf = lf.drop(Selector::ByName {
+                                names: hidden.into(),
+                                strict: true,
+                            });
+                        }
                         let lf = self.rename_columns_from_table_alias(lf, alias)?;
                         let name = alias.name.value.clone();
                         self.from_item_frames.insert(name.clone(), lf.clone());
@@ -8322,7 +8730,8 @@ impl SQLContext {
             .collect();
         idents_with_wildcard.push(Ident::new("*"));
 
-        let exprs = resolve_compound_identifier(self, &idents_with_wildcard, Some(schema))?;
+        let mut exprs = resolve_compound_identifier(self, &idents_with_wildcard, Some(schema))?;
+        exprs.retain(|e| !matches!(e, Expr::Column(name) if is_using_left_key(name)));
         self.process_wildcard_additional_options(exprs, options, schema)
     }
 
@@ -8447,7 +8856,7 @@ impl SQLContext {
     }
 }
 
-fn expand_exprs(expr: Expr, schema: &SchemaRef) -> Vec<Expr> {
+fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
     match expr {
         Expr::Selector(s) => s
             .into_columns(schema, &Default::default())
@@ -8714,6 +9123,17 @@ fn asof_key_pair(
     Ok((to_ticks(l, l_dtype), to_ticks(r, r_dtype)))
 }
 
+/// The `WITH ORDINALITY` column of an `UNNEST` of `n_values` arrays: its alias or `ordinality`.
+fn ordinality_name(alias: &TableAlias, n_values: usize) -> PlSmallStr {
+    alias
+        .columns
+        .get(n_values)
+        .map(|c| c.name.value.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("ordinality")
+        .into()
+}
+
 /// Extract column names from a USING clause in a JoinOperator (if present).
 fn get_using_cols(op: &JoinOperator) -> Option<impl Iterator<Item = String> + '_> {
     use JoinOperator::*;
@@ -8782,6 +9202,14 @@ pub(crate) const CORRELATED_COL_PREFIX: &str = "__POLARS_CORR_";
 
 pub(crate) fn is_correlated_result_col(name: &str) -> bool {
     name.starts_with(CORRELATED_COL_PREFIX)
+}
+
+/// The prefix of the left keys that `merge_using_keys` hides.
+const USING_LEFT_KEY_PREFIX: &str = "__POLARS_USING_LEFT_";
+
+/// Whether `name` is a left key that `merge_using_keys` hid.
+pub(crate) fn is_using_left_key(name: &str) -> bool {
+    name.starts_with(USING_LEFT_KEY_PREFIX)
 }
 
 /// The relations of a `FROM` (see `factor_relations`).
@@ -8861,7 +9289,8 @@ pub(crate) fn relation_name(factor: &TableFactor) -> Option<RelationName> {
             .map(|a| RelationName::new(vec![a.name.value.clone()]))
     };
     match factor {
-        TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| {
+        TableFactor::Table { name, alias: a, .. }
+        | TableFactor::Function { name, alias: a, .. } => alias(a).or_else(|| {
             let parts = name.0.iter().filter_map(|p| p.as_ident());
             Some(RelationName::new(parts.map(|i| i.value.clone()).collect()))
         }),
@@ -9340,7 +9769,7 @@ fn process_join_predicate(
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;
     for (name, dtype) in tbl_right.schema.iter().filter(|(name, _)| conflicts(name)) {
-        joined_schema.insert(
+        joined_schema.with_column(
             PlSmallStr::from_string(format!("{name}{suffix}")),
             dtype.clone(),
         );
@@ -9531,7 +9960,9 @@ fn process_join_constraint(
             }
             Ok((on.clone(), on, vec![]))
         },
-        _ => polars_bail!(SQLInterface: "unsupported SQL join constraint:\n{:?}", constraint),
+        _ => {
+            polars_bail!(SQLInterface: "`{}` join constraints are not supported", kind_of(constraint))
+        },
     }
 }
 
@@ -9674,7 +10105,10 @@ pub fn extract_table_identifiers(
 ) -> PolarsResult<Vec<String>> {
     let mut tables = Vec::new();
     match iceberg_alter::parse_statements_or_alter(query)? {
-        Ok(ast) => {
+        Ok(mut ast) => {
+            for stmt in &mut ast {
+                take_write_version(stmt)?;
+            }
             for stmt in &ast {
                 tables.extend(statement_table_identifiers(stmt, include_schema, false));
             }
@@ -9788,6 +10222,50 @@ fn cast_matching_struct_fields(name: &PlSmallStr, dtype: &DataType, to: &DataTyp
         expr
     };
     expr.strict_cast(to.clone())
+}
+
+/// The kind of a parsed statement or clause, from its variant name: `CREATE INDEX` for
+/// `CreateIndex`.
+pub(crate) fn kind_of(node: &impl std::fmt::Debug) -> String {
+    let debug = format!("{node:?}");
+    let name = debug
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    let mut kind = String::new();
+    for (i, c) in name.char_indices() {
+        if i > 0 && c.is_ascii_uppercase() {
+            kind.push(' ');
+        }
+        kind.push(c.to_ascii_uppercase());
+    }
+    kind
+}
+
+/// The leading keywords of transaction statement `statement`: `BEGIN`, `SET TRANSACTION`.
+fn transaction_keywords(statement: &Statement) -> String {
+    const WORDS: &[&str] = &[
+        "ABORT",
+        "BEGIN",
+        "COMMIT",
+        "END",
+        "RELEASE",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "SET",
+        "START",
+        "TRANSACTION",
+        "WORK",
+    ];
+    let text = statement.to_string();
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .take_while(|w| WORDS.contains(w))
+        .collect();
+    match words.is_empty() {
+        true => kind_of(statement),
+        false => words.join(" "),
+    }
 }
 
 /// Whether `stmt` is a query that only reads; `INSERT`/`UPDATE` bodies write to the context.
@@ -10654,7 +11132,7 @@ fn tuple_values(value: &SQLExpr) -> Option<Vec<SQLExpr>> {
 }
 
 /// Whether `expr` gives each row a value from that row alone, `RANDOM()` included.
-fn is_row_wise(expr: &Expr, schema: &Schema) -> PolarsResult<bool> {
+pub(crate) fn is_row_wise(expr: &Expr, schema: &Schema) -> PolarsResult<bool> {
     let probe = expr
         .clone()
         .map_expr(|e| if is_random(&e) { lit(0u64) } else { e });
@@ -10882,13 +11360,7 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
         !matches!(source.body.as_ref(), SetExpr::Table(_)),
         SQLInterface: "`{} ... TABLE <name>` is not supported; write `SELECT * FROM <name>`", statement
     );
-    polars_ensure!(
-        !matches!(
-            source.body.as_ref(),
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
-        ),
-        SQLInterface: "the query of {} must not change a table", statement
-    );
+    ensure_query_reads_only(source, statement)?;
     let mut source = (**source).clone();
     if let Some(outer) = outer {
         polars_ensure!(
@@ -10907,15 +11379,6 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
         }
     }
     Ok(Some(source))
-}
-
-/// Whether `plan` holds the cache `id` at least `times` times.
-fn holds_cache(plan: &DslPlan, id: UniqueId, times: usize) -> bool {
-    plan.into_iter()
-        .filter(|p| matches!(p, DslPlan::Cache { id: cache, .. } if *cache == id))
-        .take(times)
-        .count()
-        == times
 }
 
 /// The columns an `INSERT` lists; empty for all columns.
@@ -10942,18 +11405,14 @@ struct Added<'a> {
     overwrite: bool,
 }
 
-/// The rows that a statement (`added`) adds to table `tbl` of schema `target`: the columns of
-/// `rows`, of schema `source`, go by position into `columns` (every column if empty),
-/// converted to the column types. Other columns are NULL.
-fn rows_to_insert(
-    rows: LazyFrame,
-    source: &Schema,
+/// The columns of table `tbl` of schema `target` that `statement` writes: `columns`, or every
+/// column if empty.
+fn listed_columns(
     target: &Schema,
     columns: &[String],
     tbl: &str,
-    added: &Added<'_>,
-) -> PolarsResult<LazyFrame> {
-    let statement = added.statement;
+    statement: &str,
+) -> PolarsResult<Vec<PlSmallStr>> {
     let columns: Vec<PlSmallStr> = match columns.is_empty() {
         true => target.iter_names().cloned().collect(),
         false => columns.iter().map(|c| c.as_str().into()).collect(),
@@ -10968,6 +11427,22 @@ fn rows_to_insert(
             Duplicate: "column '{}' is listed more than once in {}", column, statement
         );
     }
+    Ok(columns)
+}
+
+/// The rows that a statement (`added`) adds to table `tbl` of schema `target`: the columns of
+/// `rows`, of schema `source`, go by position into `columns` (every column if empty),
+/// converted to the column types. Other columns are NULL.
+fn rows_to_insert(
+    rows: LazyFrame,
+    source: &Schema,
+    target: &Schema,
+    columns: &[String],
+    tbl: &str,
+    added: &Added<'_>,
+) -> PolarsResult<LazyFrame> {
+    let statement = added.statement;
+    let columns = listed_columns(target, columns, tbl, statement)?;
     polars_ensure!(
         source.len() == columns.len(),
         SQLInterface: "{} writes {} columns of table '{}', but {} gives {}",
@@ -11047,28 +11522,42 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
                 && source
-                    .iter()
-                    .zip(target)
-                    .all(|(s, t)| s.name == t.name && assignable(&s.dtype, &t.dtype, false))
+                    .iter_field_refs()
+                    .zip(target.iter_field_refs())
+                    .all(|(s, t)| s.name == t.name && assignable(s.dtype, t.dtype, false))
         },
         _ => false,
     }
 }
 
-/// An error for a time travel clause on the table a statement changes: only reads can travel.
-fn ensure_no_version(target: &TableFactor, statement: &str) -> PolarsResult<()> {
-    if let TableFactor::Table {
-        name,
-        version: Some(version),
-        ..
-    } = target
-    {
+/// The catalog write `described`, on the branch its clause names, if any.
+fn with_write_branch(
+    described: Option<CatalogStatement>,
+    version: Option<VersionSpec>,
+) -> PolarsResult<Option<CatalogStatement>> {
+    let Some(version) = version else {
+        return Ok(described);
+    };
+    let mut described = described.ok_or_else(|| {
+        polars_err!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version)
+    })?;
+    let VersionSpec::Ref(branch) = version else {
         polars_bail!(
-            SQLInterface: "{} cannot change table '{}' as of a version (`{}`): time travel is for reads only",
-            statement, name, version
+            SQLInterface: "a write takes a branch, not `{}`: write FOR VERSION AS OF '<branch>'", version
         );
-    }
-    Ok(())
+    };
+    let table = match &mut described {
+        CatalogStatement::Insert { table, .. }
+        | CatalogStatement::Delete { table, .. }
+        | CatalogStatement::Update { table, .. }
+        | CatalogStatement::Merge { table, .. }
+        | CatalogStatement::Truncate { table, .. } => table,
+        _ => {
+            polars_bail!(SQLInterface: "`FOR VERSION AS OF '{}'` must follow the name of a table", branch)
+        },
+    };
+    table.branch = Some(branch);
+    Ok(Some(described))
 }
 
 /// `COPY <table> [(<columns>)] TO` as `COPY (SELECT <columns> FROM <table>) TO`, so that the
@@ -11112,10 +11601,35 @@ fn copy_table_as_query(stmt: &mut Statement) -> PolarsResult<()> {
     Ok(())
 }
 
+/// The error for a schema name that no attached catalog applies to.
+fn no_catalog_error(name: &ObjectName) -> PolarsError {
+    let written = object_name_to_string(name);
+    let hint = name_parts(name).map_or_else(
+        || written.clone(),
+        |parts| sql_name(parts.iter().map(String::as_str)),
+    );
+    polars_err!(
+        SQLInterface: "schema '{}' has no catalog: no default catalog is set; write '<catalog>.{}'",
+        written, hint
+    )
+}
+
 fn parse_single_statement(query: &str) -> PolarsResult<Statement> {
     let ast = parse_sql(query)?;
     polars_ensure!(ast.len() == 1, SQLInterface: "one (and only one) statement can be parsed at a time");
     Ok(ast.into_iter().next().unwrap())
+}
+
+/// An error if the query of `statement` changes a table (`INSERT INTO t1 DELETE FROM t2`).
+fn ensure_query_reads_only(query: &Query, statement: &str) -> PolarsResult<()> {
+    polars_ensure!(
+        !matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ),
+        SQLInterface: "the query of {} must not change a table", statement
+    );
+    Ok(())
 }
 
 /// `query` as the SQL that a catalog write runs. A positional join would print as a CROSS JOIN.

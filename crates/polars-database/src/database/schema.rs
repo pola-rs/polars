@@ -36,12 +36,9 @@ pub fn normalize_dtype(dtype: &DataType) -> DataType {
             Box::new(normalize_dtype(key)),
             Box::new(normalize_dtype(value)),
         ),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), normalize_dtype(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.map_values(|f| normalize_dtype(f.dtype())).into())
+        },
         dt => dt.clone(),
     }
 }
@@ -60,7 +57,7 @@ fn has_utc_alias(dtype: &DataType) -> bool {
         DataType::Datetime(_, Some(tz)) => is_utc_alias(tz.as_str()),
         DataType::List(inner) | DataType::Array(inner, _) => has_utc_alias(inner),
         DataType::Map(key, value) => has_utc_alias(key) || has_utc_alias(value),
-        DataType::Struct(fields) => fields.iter().any(|f| has_utc_alias(f.dtype())),
+        DataType::Struct(fields) => fields.iter_field_refs().any(|f| has_utc_alias(f.dtype())),
         _ => false,
     }
 }
@@ -334,7 +331,54 @@ pub fn cast_to_user_schema(
         &PlHashSet::new(),
         &PlHashMap::new(),
         &PlHashSet::new(),
+        false,
     )
+}
+
+/// Check JSON kinds before casting. An unobserved leaf uses a String fallback for
+/// scalars only, and the regular cast checks numeric exactness.
+pub(crate) fn check_bigquery_json(df: &DataFrame, sampled: &Schema) -> PolarsResult<()> {
+    for (name, planned) in sampled.iter() {
+        if let Ok(col) = df.column(name) {
+            check_bigquery_json_kind(col.dtype(), planned, name)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_bigquery_json_kind(actual: &DataType, planned: &DataType, path: &str) -> PolarsResult<()> {
+    if actual == planned {
+        return Ok(());
+    }
+    match (actual, planned) {
+        (DataType::List(_) | DataType::Struct(_), DataType::Null) => polars_bail!(
+            SchemaMismatch:
+            "BigQuery JSON field '{path}' is {actual} but no non-null value was sampled: \
+            the String fallback only accepts scalar JSON values; use TO_JSON_STRING(<json>) in the source query"
+        ),
+        (DataType::Null, _) | (_, DataType::Null) => Ok(()),
+        (DataType::List(a), DataType::List(b)) => {
+            check_bigquery_json_kind(a, b, &format!("{path}[]"))
+        },
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            for field in b.iter_field_refs() {
+                if let Some(actual) = a.get(field.name()) {
+                    check_bigquery_json_kind(
+                        actual,
+                        field.dtype(),
+                        &format!("{path}.{}", field.name()),
+                    )?;
+                }
+            }
+            Ok(())
+        },
+        (a, b) if is_number(a) && is_number(b) => Ok(()),
+        _ => polars_bail!(
+            SchemaMismatch:
+            "BigQuery JSON field '{path}' is {actual} but {planned} was sampled: \
+            the JSON type changed since the scan was planned; use TO_JSON_STRING(<json>) in the source query"
+        ),
+    }
 }
 
 /// [`cast_to_user_schema`], where `plugin_converted` are the columns the plugin reads through a
@@ -352,6 +396,7 @@ pub fn cast_columns(
     plugin_converted: &PlHashSet<PlSmallStr>,
     time_text_risk: &PlHashMap<PlSmallStr, String>,
     truncating: &PlHashSet<PlSmallStr>,
+    bigquery: bool,
 ) -> PolarsResult<DataFrame> {
     let height = df.height();
     let mut columns = Vec::with_capacity(schema.len());
@@ -435,7 +480,12 @@ pub fn cast_columns(
             if has_values
                 && !user_typed
                 && (kind_changed(col.dtype(), dtype)
-                    || value_kind_changed(col.dtype(), dtype, plugin_converted.contains(name)))
+                    || value_kind_changed(
+                        col.dtype(),
+                        dtype,
+                        plugin_converted.contains(name),
+                        bigquery,
+                    ))
             {
                 polars_bail!(
                     SchemaMismatch:
@@ -479,28 +529,33 @@ fn any_leaf_pair(
         },
         // a map cast to its storage, a list of `key` / `value` structs, and back
         (DataType::Map(k, v), DataType::List(entries)) => match entries.as_ref() {
-            DataType::Struct(fields) => fields.iter().any(|fb| match fb.name().as_str() {
-                "key" => any_leaf_pair(k, fb.dtype(), f),
-                "value" => any_leaf_pair(v, fb.dtype(), f),
-                _ => false,
-            }),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().any(|fb| match fb.name().as_str() {
+                    "key" => any_leaf_pair(k, fb.dtype(), f),
+                    "value" => any_leaf_pair(v, fb.dtype(), f),
+                    _ => false,
+                })
+            },
             _ => false,
         },
         (DataType::List(entries), DataType::Map(k, v)) => match entries.as_ref() {
-            DataType::Struct(fields) => fields.iter().any(|fa| match fa.name().as_str() {
-                "key" => any_leaf_pair(fa.dtype(), k, f),
-                "value" => any_leaf_pair(fa.dtype(), v, f),
-                _ => false,
-            }),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().any(|fa| match fa.name().as_str() {
+                    "key" => any_leaf_pair(fa.dtype(), k, f),
+                    "value" => any_leaf_pair(fa.dtype(), v, f),
+                    _ => false,
+                })
+            },
             _ => false,
         },
-        (DataType::Struct(a), DataType::Struct(b)) => b.iter().any(|fb| {
-            a.iter()
-                .find(|fa| fa.name() == fb.name())
-                .is_some_and(|fa| any_leaf_pair(fa.dtype(), fb.dtype(), f))
+        (DataType::Struct(a), DataType::Struct(b)) => b.iter_field_refs().any(|fb| {
+            a.get(fb.name())
+                .is_some_and(|fa| any_leaf_pair(fa, fb.dtype(), f))
         }),
         // a value cast to a struct of one field is cast to the field
-        (_, DataType::Struct(b)) if b.len() == 1 => any_leaf_pair(from, b[0].dtype(), f),
+        (_, DataType::Struct(b)) if b.len() == 1 => {
+            any_leaf_pair(from, b.field_at(0).unwrap().dtype(), f)
+        },
         _ => f(from, to),
     }
 }
@@ -510,7 +565,9 @@ fn temporal_leaves_are(dtype: &DataType, ticks: &DataType) -> bool {
     match dtype {
         DataType::List(inner) | DataType::Array(inner, _) => temporal_leaves_are(inner, ticks),
         DataType::Map(k, v) => temporal_leaves_are(k, ticks) && temporal_leaves_are(v, ticks),
-        DataType::Struct(fields) => fields.iter().all(|f| temporal_leaves_are(f.dtype(), ticks)),
+        DataType::Struct(fields) => fields
+            .iter_field_refs()
+            .all(|f| temporal_leaves_are(f.dtype(), ticks)),
         DataType::Datetime(unit, _) => matches!(ticks, DataType::Datetime(u, _) if u == unit),
         DataType::Date | DataType::Time | DataType::Duration(_) => dtype == ticks,
         _ => true,
@@ -554,16 +611,25 @@ fn kind_changed(from: &DataType, to: &DataType) -> bool {
 /// instant): text where an integer or float was planned (`'42'` is no 42), a boolean where a number
 /// was (read as 1), and a naive timestamp where one with a time zone was (its wall clock would be
 /// read as UTC). Nested too.
-fn value_kind_changed(from: &DataType, to: &DataType, converted: bool) -> bool {
-    !converted
+fn value_kind_changed(from: &DataType, to: &DataType, converted: bool, bigquery: bool) -> bool {
+    (!converted || bigquery)
         && any_leaf_pair(from, to, &|from, to| {
             let plain_number = |d: &DataType| d.is_integer() || d.is_float();
-            (matches!(from, DataType::String) && plain_number(to))
-                || (matches!(from, DataType::Boolean) && is_number(to))
-                || matches!(
-                    (from, to),
-                    (DataType::Datetime(_, None), DataType::Datetime(_, Some(_)))
-                )
+            // BigQuery marks columns converted even when the driver infers JSON
+            // leaves per batch. Preserve the distinction between numbers and booleans.
+            if bigquery
+                && ((matches!(from, DataType::Boolean) && plain_number(to))
+                    || (plain_number(from) && matches!(to, DataType::Boolean)))
+            {
+                return true;
+            }
+            !converted
+                && ((matches!(from, DataType::String) && plain_number(to))
+                    || (matches!(from, DataType::Boolean) && is_number(to))
+                    || matches!(
+                        (from, to),
+                        (DataType::Datetime(_, None), DataType::Datetime(_, Some(_)))
+                    ))
         })
 }
 
@@ -598,11 +664,13 @@ fn relabel_map_zones(s: &Series) -> PolarsResult<Option<Series>> {
         DataType::Array(inner, _) if inner.contains_map() => {
             Some(s.array()?.apply_to_inner(&nested)?.into_series())
         },
-        DataType::Struct(fields) if fields.iter().any(|f| f.dtype().contains_map()) => Some(
-            s.struct_()?
-                .try_apply_fields(|f| nested(f.clone()))?
-                .into_series(),
-        ),
+        DataType::Struct(fields) if fields.iter_field_refs().any(|f| f.dtype().contains_map()) => {
+            Some(
+                s.struct_()?
+                    .try_apply_fields(|f| nested(f.clone()))?
+                    .into_series(),
+            )
+        },
         _ => None,
     })
 }
@@ -734,7 +802,7 @@ fn check_exact_at(src: &Column, cast: &Column, root: &PlSmallStr) -> PolarsResul
         },
         (DataType::List(_), DataType::Map(key, value)) => {
             // checked as the list of entries, before a repeated key collapses them
-            let entries = DataType::List(Box::new(DataType::Struct(vec![
+            let entries = DataType::List(Box::new(DataType::new_struct(vec![
                 Field::new("key".into(), key.as_ref().clone()),
                 Field::new("value".into(), value.as_ref().clone()),
             ])));
@@ -1218,7 +1286,7 @@ mod tests {
             &map(DataType::Float64)
         ));
         // and of its storage
-        let entries = DataType::List(Box::new(DataType::Struct(vec![
+        let entries = DataType::List(Box::new(DataType::new_struct(vec![
             Field::new("key".into(), DataType::String),
             Field::new(
                 "value".into(),
@@ -1226,14 +1294,14 @@ mod tests {
             ),
         ])));
         assert!(numeric_to_temporal(&map(DataType::Int64), &entries));
-        let ints = DataType::List(Box::new(DataType::Struct(vec![
+        let ints = DataType::List(Box::new(DataType::new_struct(vec![
             Field::new("key".into(), DataType::String),
             Field::new("value".into(), DataType::Int64),
         ])));
         let ticks = map(DataType::Datetime(TimeUnit::Microseconds, None));
         assert!(numeric_to_temporal(&ints, &ticks));
         // a struct of one field
-        let one = DataType::Struct(vec![Field::new("t".into(), DataType::Date)]);
+        let one = DataType::new_struct([Field::new("t".into(), DataType::Date)]);
         assert!(numeric_to_temporal(&DataType::Int64, &one));
     }
 
@@ -1268,10 +1336,10 @@ mod tests {
             TimeZone::opt_try_new(Some("Etc/UTC")).unwrap(),
         );
         let utc = DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC));
-        let nested = DataType::Struct(vec![Field::new("b".into(), est.clone())]);
+        let nested = DataType::new_struct([Field::new("b".into(), est.clone())]);
         assert_eq!(
             normalize_dtype(&nested),
-            DataType::Struct(vec![Field::new("b".into(), utc.clone())])
+            DataType::new_struct([Field::new("b".into(), utc.clone())])
         );
         assert_eq!(
             normalize_dtype(&DataType::Array(Box::new(est), 2)),
@@ -1304,7 +1372,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(
-            fields[0].dtype(),
+            fields.field_at(0).unwrap().dtype(),
             &DataType::Map(
                 Box::new(DataType::Datetime(tu, Some(TimeZone::UTC))),
                 Box::new(DataType::Int32)
@@ -1404,7 +1472,7 @@ mod tests {
         let st = StructChunked::from_series("x".into(), 1, [field].iter())
             .unwrap()
             .into_column();
-        let target = DataType::Struct(vec![Field::new("a".into(), DataType::Int64)]);
+        let target = DataType::new_struct([Field::new("a".into(), DataType::Int64)]);
         let e = cast(st.clone(), target.clone()).unwrap_err();
         assert!(e.to_string().contains("x.a"), "{e}");
         let in_list = Series::new("x".into(), &[st.as_materialized_series().clone()]);
@@ -1431,14 +1499,14 @@ mod tests {
             Series::new("b".into(), &[1.0]),
         );
         // by name, not position: `a` (1.5) is the one that would be cut
-        let reordered = DataType::Struct(vec![
+        let reordered = DataType::new_struct(vec![
             Field::new("b".into(), DataType::Float64),
             Field::new("a".into(), DataType::Int64),
         ]);
         // (the strict cast refuses these itself; the check pairs by name regardless)
         assert!(cast(st(&[a.clone(), b.clone()]), reordered).is_err());
         // a planned field the column lacks
-        let missing = DataType::Struct(vec![Field::new("c".into(), DataType::Int64)]);
+        let missing = DataType::new_struct([Field::new("c".into(), DataType::Int64)]);
         assert!(cast(st(&[a.clone(), b.clone()]), missing).is_err());
         // decimals in a struct and in a list of structs
         let dec = |v: &str, scale: usize| {
@@ -1446,7 +1514,7 @@ mod tests {
                 .cast(&DataType::Decimal(20, scale))
                 .unwrap()
         };
-        let target = DataType::Struct(vec![Field::new("d".into(), DataType::Decimal(20, 1))]);
+        let target = DataType::new_struct([Field::new("d".into(), DataType::Decimal(20, 1))]);
         let e = cast(st(&[dec("1.25", 2)]), target.clone()).unwrap_err();
         assert!(e.to_string().contains("round"), "{e}");
         assert!(cast(st(&[dec("1.20", 2)]), target.clone()).is_ok());

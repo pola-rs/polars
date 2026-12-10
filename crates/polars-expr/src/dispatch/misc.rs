@@ -205,12 +205,8 @@ pub(super) fn drop_nulls(s: &Column) -> PolarsResult<Column> {
 pub fn quantile(s: &[Column], method: QuantileMethod) -> PolarsResult<Column> {
     assert!(s.len() == 2);
     let input = &s[0];
-    let quantile = s[1].as_materialized_series();
-    let quantiles = extract_quantiles(quantile)?;
-    let out = match quantile.dtype() {
-        DataType::List(_) => input.quantiles_reduce(&quantiles, method)?,
-        _ => input.quantile_reduce(quantiles[0], method)?,
-    };
+    let fraction = s[1].as_materialized_series();
+    let out = quantile_reduce_fraction(input.as_materialized_series(), fraction, method)?;
     Ok(out.into_column(input.name().clone()))
 }
 
@@ -722,6 +718,17 @@ pub fn as_list(s: &mut [Column]) -> PolarsResult<Column> {
         .list()?
         .lst_concat(&other)
         .map(IntoColumn::into_column)
+}
+
+pub(super) fn raise_error(s: &Column) -> PolarsResult<Column> {
+    if let Some(idx) = s.first_non_null() {
+        polars_bail!(ComputeError: "{}", s.str()?.get(idx).unwrap());
+    }
+    Ok(Column::full_null(
+        s.name().clone(),
+        s.len(),
+        &DataType::Null,
+    ))
 }
 
 /// The truncated remainder or quotient. Decimals (with integers) use the exact decimal

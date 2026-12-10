@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import (
+    ComputeError,
+    SchemaError,
+    SQLInterfaceError,
+    SQLSyntaxError,
+)
 from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -813,8 +818,33 @@ def test_decimal_mod_and_integer_division() -> None:
 
 def test_quantile_rejects_exact_literal_out_of_range() -> None:
     df = pl.DataFrame({"v": [1, 2, 3]})
-    with pytest.raises(SQLSyntaxError, match="must be between 0 and 1"):
+    with pytest.raises(ComputeError, match=r"between 0\.0 and 1\.0"):
         df.sql("SELECT APPROX_QUANTILE(v, 1.5) FROM self")
+
+
+@pytest.mark.parametrize(
+    ("quantile", "error", "match"),
+    [
+        ("1.5", ComputeError, r"between 0\.0 and 1\.0"),
+        ("NULL", ComputeError, "got null"),
+        ("TRUE", SchemaError, "dtype 'numeric'"),
+    ],
+)
+@pytest.mark.parametrize(
+    "func",
+    [
+        "QUANTILE_CONT(v, {q})",
+        "QUANTILE_DISC(v, {q})",
+        "APPROX_QUANTILE(v, {q})",
+        "PERCENTILE_CONT({q}) WITHIN GROUP (ORDER BY v)",
+    ],
+)
+def test_quantile_invalid_literal(
+    func: str, quantile: str, error: type[Exception], match: str
+) -> None:
+    df = pl.DataFrame({"v": [1, 2, 3]})
+    with pytest.raises(error, match=match):
+        df.sql(f"SELECT {func.format(q=quantile)} FROM self")
 
 
 def test_mod_and_integer_division_truncate() -> None:
@@ -1172,3 +1202,66 @@ def test_random_join_condition(condition: str) -> None:
 def test_random_errors(query: str, err: str) -> None:
     with pytest.raises(SQLInterfaceError, match=err):
         pl.SQLContext(t=pl.DataFrame({"x": [1, 2]})).execute(query, eager=True)
+
+
+def test_factorial() -> None:
+    df = pl.DataFrame({"n": [0, 1, 5, 20, 33, None]}, schema={"n": pl.Int32})
+    assert_sql_matches(
+        df,
+        query="SELECT n, FACTORIAL(n) AS f FROM self",
+        compare_with="duckdb",
+        expected={
+            "n": [0, 1, 5, 20, 33, None],
+            "f": [
+                1,
+                1,
+                120,
+                2432902008176640000,
+                8683317618811886495518194401280000000,
+                None,
+            ],
+        },
+        engines=["in-memory", "streaming"],
+    )
+    assert pl.sql("SELECT FACTORIAL(5) AS f", eager=True).schema == {"f": pl.Int128}
+
+    # Rows that don't reach FACTORIAL don't raise.
+    df = pl.DataFrame({"n": [3, -1, 40]}, schema={"n": pl.Int32})
+    query = """
+      SELECT
+        CASE WHEN n BETWEEN 0 AND 33 THEN FACTORIAL(n) END AS f,
+        CASE WHEN n BETWEEN 0 AND 10 THEN FACTORIAL(n) + 1 END AS g
+      FROM self
+    """
+    assert_sql_matches(
+        df,
+        query=query,
+        compare_with="duckdb",
+        expected={"f": [6, None, None], "g": [7, None, None]},
+        engines=["in-memory", "streaming"],
+    )
+    with pytest.raises(ComputeError, match="only defined for integers"):
+        pl.sql("SELECT FACTORIAL(2.5)", eager=True)
+    with pytest.raises(ComputeError, match="only defined for integers"):
+        pl.DataFrame({"f": [2.5]}).select(pl.sql_expr("FACTORIAL(f)"))
+    with pytest.raises(SQLInterfaceError, match="FACTORIAL expects a number"):
+        pl.sql("SELECT FACTORIAL(DATE '1970-01-03')", eager=True)
+    for n, msg in [(-1, "factorial of a negative number"), (34, "above 33")]:
+        for engine in ("in-memory", "streaming"):
+            with pytest.raises(ComputeError, match=msg):
+                df.lazy().sql(f"SELECT FACTORIAL(n + {n} - n) AS f FROM self").collect(
+                    engine=engine
+                )
+
+
+def test_log_one_argument() -> None:
+    df = pl.DataFrame({"x": [1.0, 100.0, 1000]})
+    assert_sql_matches(
+        df,
+        query="SELECT LOG(x) AS a, LOG(100) AS b, LOG(x, 10) AS c FROM self",
+        compare_with=None,
+        expected={"a": [0.0, 2.0, 3.0], "b": [2.0] * 3, "c": [0.0, 2.0, 3.0]},
+    )
+    assert_sql_matches(
+        df, query="SELECT LOG(x) AS a, LOG(100) AS b FROM self", compare_with="duckdb"
+    )

@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
-from polars.exceptions import InvalidOperationError, SQLSyntaxError
+from polars.exceptions import (
+    ColumnNotFoundError,
+    ComputeError,
+    InvalidOperationError,
+    SQLSyntaxError,
+)
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -1247,9 +1252,7 @@ def test_approx_quantile_method_arg(method: str) -> None:
 @pytest.mark.parametrize("quantile", ["-1", "2", "-0.01", "1.01", "1.5"])
 def test_approx_quantile_out_of_range(quantile: str) -> None:
     df = pl.DataFrame({"x": [1.0, 2.0, 3.0]})
-    with pytest.raises(
-        SQLSyntaxError, match="APPROX_QUANTILE value must be between 0 and 1"
-    ):
+    with pytest.raises(ComputeError, match=r"between 0\.0 and 1\.0"):
         df.sql(f"SELECT APPROX_QUANTILE(x, {quantile}) FROM self")
 
 
@@ -1479,7 +1482,9 @@ def test_group_by_constants_empty_and_having(grouped: pl.DataFrame) -> None:
     )
 
 
-@pytest.mark.parametrize("key", ["'all'", "NULL", "'a', UPPER('b')", "1 + 1"])
+@pytest.mark.parametrize(
+    "key", ["'all'", "NULL", "'a', UPPER('b')", "1 + 1", "1 + 1, UPPER('b')"]
+)
 def test_group_by_constant_keys(grouped: pl.DataFrame, key: str) -> None:
     # one group, and no group over no rows
     query = f"SELECT 'all' AS k, SUM(b) AS s, COUNT(*) AS n FROM t GROUP BY {key}"
@@ -1509,6 +1514,8 @@ def test_group_by_constant_keys(grouped: pl.DataFrame, key: str) -> None:
         "SELECT a, GROUPING(1 + 1) AS g FROM t GROUP BY a, 1 + 1 ORDER BY a",
         "SELECT a, GROUPING_ID(a, 'x') AS g FROM t GROUP BY a, 'x' ORDER BY a",
         "SELECT a FROM t GROUP BY a, 1 + 1 HAVING GROUPING(1 + 1) = 0 ORDER BY a",
+        "SELECT GROUPING(1 + 1, UPPER('b')) AS g FROM t GROUP BY 1 + 1, UPPER('b')",
+        "SELECT COUNT(*) AS n FROM t GROUP BY ROLLUP (1 + 1, UPPER('b')) ORDER BY n",
     ],
 )
 def test_group_by_constant_key_in_grouping(grouped: pl.DataFrame, query: str) -> None:
@@ -1685,7 +1692,7 @@ def test_percentile_within_group_over(engine: EngineType) -> None:
         ("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x, g)", "expects one argument"),
         ("PERCENTILE_CONT(0.5)", "expects one argument"),
         ("PERCENTILE_CONT(x, 0.5)", "expects one argument"),
-        ("PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY x)", "between 0 and 1"),
+        ("PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY x)", r"between 0\.0 and 1\.0"),
         ("QUANTILE_CONT(x, 0.5) WITHIN GROUP (ORDER BY x)", "WITHIN GROUP"),
         (
             "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 1) "
@@ -1783,3 +1790,47 @@ def test_aggregate_in_where() -> None:
         df.sql("SELECT g FROM self WHERE x > 0 AND SUM(x) > 5000 GROUP BY g")
     res = df.sql("SELECT g, x FROM self WHERE x > (SELECT AVG(x) FROM self)")
     assert res.rows() == [(1, 4000)]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_aggregate_order_by(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 1, 2, 2],
+            "a": [1, 2, 3, 5, 4],
+            "k": [3, 2, 1, 1, 2],
+            "b": [7, 7, 1, 2, 2],
+        }
+    )
+    assert_sql_matches(
+        df,
+        query="""
+        SELECT
+          g,
+          SUM(a ORDER BY k DESC) AS s,
+          MIN(a ORDER BY k) AS mn,
+          COUNT(a ORDER BY k) AS c,
+          FIRST(a ORDER BY k DESC) AS f,
+          LAST(a ORDER BY k DESC) AS l,
+          ANY_VALUE(a ORDER BY k) AS av,
+          ARG_MAX(a, b ORDER BY k DESC) AS mb,
+          ARG_MIN(a, b ORDER BY k) AS nb,
+          FIRST(a ORDER BY k) FILTER (WHERE a > 1) AS ff
+        FROM self
+        GROUP BY g
+        ORDER BY g
+        """,
+        compare_with="duckdb",
+        engines=[engine],
+    )
+    # The ORDER BY picks which of the rows tied on `b` gives the value.
+    query = "SELECT MAX_BY(a, b ORDER BY a DESC) AS m FROM self"
+    assert df.lazy().sql(query).collect(engine=engine).item() == 2
+
+    # An ORDER BY that is not applied is still checked.
+    with pytest.raises(ColumnNotFoundError, match="missing"):
+        df.sql("SELECT SUM(a ORDER BY missing) FROM self")
+    with pytest.raises(SQLSyntaxError, match="cannot be nested"):
+        df.sql("SELECT SUM(a ORDER BY SUM(a)) FROM self")
+    with pytest.raises(ColumnNotFoundError, match="missing"):
+        df.sql("SELECT FIRST(1 ORDER BY missing) FROM self")

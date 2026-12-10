@@ -1,5 +1,7 @@
 use std::fmt::Write;
+use std::sync::Arc;
 
+use polars_core::schema::Schema;
 use polars_defs::join::JoinArgs;
 use polars_defs::time::group_by::ClosedWindow;
 #[cfg(feature = "dynamic_group_by")]
@@ -175,6 +177,20 @@ fn fmt_join_label(base_label: &str, left_on: &str, right_on: &str, args: &JoinAr
         write!(label, r"\njoin-nulls").unwrap();
     }
     label
+}
+
+fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&Arc<Schema>>, node: &PhysNode) {
+    if let Some(schema) = pre_drop_schema {
+        let kept = node.output_schema(0);
+        write!(
+            EscapeLabel(label),
+            "\nproject {} / {}: {}",
+            kept.len(),
+            schema.len(),
+            kept.iter_names().join(", "),
+        )
+        .unwrap();
+    }
 }
 
 #[recursive::recursive]
@@ -532,6 +548,16 @@ fn visualize_plan_rec(
             )
         },
         PhysNodeKind::Repeat { value, repeats } => ("repeat".to_owned(), &[*value, *repeats][..]),
+        #[cfg(feature = "range")]
+        PhysNodeKind::IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => (
+            format!("int-range\\nstep: {step}\\ndtype: {dtype}"),
+            &[*start, *end][..],
+        ),
         #[cfg(feature = "cum_agg")]
         PhysNodeKind::CumAgg { input, kind } => {
             use crate::nodes::cum_agg::CumAggKind;
@@ -618,12 +644,15 @@ fn visualize_plan_rec(
             cloud_options: _,
             file_projection_builder,
             output_schema,
+            output_schema_after_predicate,
             row_index,
             pre_slice,
             predicate,
             predicate_file_skip_applied: _,
             hive_parts,
             include_file_paths,
+            file_row_position,
+            source_metadata,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -678,12 +707,35 @@ fn visualize_plan_rec(
                 write!(f, "\nfile path column: {col_name}").unwrap();
             }
 
+            if let Some(col_name) = file_row_position {
+                write!(f, "\nfile row position column: {col_name}").unwrap();
+            }
+
+            if let Some(file_ids) = &source_metadata.file_ids {
+                write!(f, "\nfile id column: {}", file_ids.name).unwrap();
+            }
+
             if let Some(pre_slice) = pre_slice {
                 write!(f, "\nslice: {pre_slice}").unwrap();
             }
 
             if let Some(predicate) = predicate {
                 write!(f, "\nfilter: {}", predicate.display(expr_arena)).unwrap();
+            }
+
+            if let Some(after) = output_schema_after_predicate {
+                write!(
+                    f,
+                    "\nproject after filter: {} / {}: {}",
+                    after.len(),
+                    output_schema.len(),
+                    after
+                        .iter_names()
+                        .map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
             }
 
             if let Some(v) = hive_parts.as_ref().map(|h| h.df().width()) {
@@ -853,6 +905,7 @@ fn visualize_plan_rec(
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
             let mut tmp_arena: Arena<AExpr> = Arena::with_capacity(2);
@@ -864,12 +917,13 @@ fn visualize_plan_rec(
                 .iter()
                 .map(|on| ExprIR::from_column_name(on.clone(), &mut tmp_arena))
                 .collect_vec();
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "merge-join",
                 &fmt_exprs_to_label(&left_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 &fmt_exprs_to_label(&right_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         PhysNodeKind::InMemoryJoin {
@@ -972,6 +1026,7 @@ fn visualize_plan_rec(
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
             let mut tmp_arena: Arena<AExpr> = Arena::with_capacity(3);
@@ -983,33 +1038,54 @@ fn visualize_plan_rec(
                 .iter()
                 .map(|on| ExprIR::from_column_name(on.clone(), &mut tmp_arena))
                 .collect_vec();
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "range-join",
                 &fmt_exprs_to_label(&left_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 &fmt_exprs_to_label(&right_on_exprs, &tmp_arena, FormatExprStyle::NoAliases),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         PhysNodeKind::CrossJoin {
             input_left,
             input_right,
-            args: _,
-        } => ("cross-join".to_string(), &[*input_left, *input_right][..]),
+            fused_predicate,
+            ..
+        } => {
+            let mut label = "cross-join".to_string();
+            if let Some((predicate, joined_schema)) = fused_predicate {
+                let predicate =
+                    fmt_exprs_to_label(from_ref(predicate), expr_arena, FormatExprStyle::NoAliases);
+                let schema = phys_sm[node_key].output_schema(0);
+                write!(label, "\\nfused predicate: {predicate}").unwrap();
+                write!(
+                    EscapeLabel(&mut label),
+                    "\nproject {} / {}: {}",
+                    schema.len(),
+                    joined_schema.len(),
+                    schema.iter_names().join(", "),
+                )
+                .unwrap();
+            }
+            (label, &[*input_left, *input_right][..])
+        },
         PhysNodeKind::AsOfJoin {
             input_left,
             input_right,
             left_on,
             right_on,
             args,
+            pre_drop_schema,
             ..
         } => {
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "asof-join",
                 &escape_graphviz(&left_on[..]),
                 &escape_graphviz(&right_on[..]),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         #[cfg(feature = "merge_sorted")]

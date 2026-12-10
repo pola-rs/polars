@@ -4,16 +4,20 @@ pub mod builder;
 pub mod capabilities;
 pub mod output;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use output::FileReaderOutputRecv;
 use polars_arrow::datatypes::ArrowSchemaRef;
 use polars_async::executor::JoinHandle;
 use polars_async::primitives::oneshot_channel;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_plan::dsl::{CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy};
 use polars_utils::IdxSize;
+use polars_utils::aliases::PlHashSet;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
 
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
@@ -50,7 +54,7 @@ pub trait FileReader: Send + Sync {
     ) -> PolarsResult<(FileReaderOutputRecv, JoinHandle<PolarsResult<()>>)>;
 
     /// Schema of the file.
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         // Currently only gets called if the reader is taking predicates.
         unimplemented!()
     }
@@ -137,6 +141,16 @@ pub trait FileReader: Send + Sync {
     }
 }
 
+/// How a sequential reader (CSV, NDJSON, lines) reads ahead of its consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchStrategy {
+    /// Fill the read-ahead window from the start.
+    #[default]
+    Eager,
+    /// Start small and grow read-ahead with the bytes received. Local files only.
+    Progressive,
+}
+
 #[derive(Debug)]
 pub struct BeginReadArgs {
     /// Columns to project from the file.
@@ -145,6 +159,11 @@ pub struct BeginReadArgs {
     pub row_index: Option<RowIndex>,
     pub pre_slice: Option<Slice>,
     pub predicate: Option<Predicate>,
+    /// Columns that are only in `projection` to evaluate `predicate`, which the reader fully
+    /// applies. The reader may omit them from the morsels it emits (they are not read by
+    /// anything after the predicate), and need not gather them. It may also ignore this, as
+    /// anything emitted for them is dropped in post.
+    pub drop_columns_after_predicate: PlHashSet<PlSmallStr>,
 
     /// User-configured policy for when datatypes do not match.
     ///
@@ -165,6 +184,8 @@ pub struct BeginReadArgs {
     /// file-level parallelism already saturates the pipeline and per-file last-morsel
     /// splitting just inflates metadata overhead.
     pub last_morsel_pipelines: usize,
+    /// The read-ahead the multi-scan asks for. Only local files read with `pread` apply it.
+    pub fetch_strategy: FetchStrategy,
     pub callbacks: FileReaderCallbacks,
     // TODO
     // We could introduce dynamic `Option<Box<dyn Any>>` for the reader to use. That would help
@@ -175,10 +196,11 @@ pub struct BeginReadArgs {
 impl Default for BeginReadArgs {
     fn default() -> Self {
         BeginReadArgs {
-            projection: Projection::Plain(SchemaRef::default()),
+            projection: Projection::Plain(Arc::default()),
             row_index: None,
             pre_slice: None,
             predicate: None,
+            drop_columns_after_predicate: Default::default(),
             // TODO: Use less restrictive default
             cast_columns_policy: CastColumnsPolicy::ERROR_ON_MISMATCH,
             extra_columns_policy: ExtraColumnsPolicy::Raise,
@@ -187,6 +209,7 @@ impl Default for BeginReadArgs {
             disable_morsel_split: false,
             maintain_order: true,
             last_morsel_pipelines: 1,
+            fetch_strategy: FetchStrategy::Eager,
             callbacks: FileReaderCallbacks::default(),
         }
     }
@@ -198,7 +221,7 @@ impl Default for BeginReadArgs {
 #[derive(Default)]
 pub struct FileReaderCallbacks {
     /// Full file schema
-    pub file_schema_tx: Option<oneshot_channel::Sender<SchemaRef>>,
+    pub file_schema_tx: Option<oneshot_channel::Sender<Arc<Schema>>>,
 
     /// Callback for full physical row count. Avoid using this as it can trigger a full row count
     /// on the source. Prefer instead to use `row_position_on_end_tx`, which can be much faster.

@@ -447,29 +447,19 @@ impl Series {
                 #[cfg(feature = "dtype-struct")]
                 D::Struct(fields) => {
                     // @NOTE: We only allocate if we really need to.
+                    let (i, first) = fields
+                        .iter_field_refs()
+                        .enumerate()
+                        .find_map(|(i, f)| Some((i, cast_dtype(f.dtype)?)))?;
 
-                    let mut field_iter = fields.iter().enumerate();
-                    let mut new_fields = loop {
-                        let (i, field) = field_iter.next()?;
-
-                        if let Some(dtype) = cast_dtype(&field.dtype) {
-                            let mut new_fields = Vec::with_capacity(fields.len());
-                            new_fields.extend(fields.iter().take(i).cloned());
-                            new_fields.push(Field {
-                                name: field.name.clone(),
-                                dtype,
-                            });
-                            break new_fields;
+                    let mut new_fields = fields.clone();
+                    let mut dtypes = Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
+                    *dtypes.next().unwrap() = first;
+                    for dtype in dtypes {
+                        if let Some(new_dtype) = cast_dtype(dtype) {
+                            *dtype = new_dtype;
                         }
-                    };
-
-                    new_fields.extend(fields.iter().skip(new_fields.len()).cloned().map(|field| {
-                        let dtype = cast_dtype(&field.dtype).unwrap_or(field.dtype);
-                        Field {
-                            name: field.name,
-                            dtype,
-                        }
-                    }));
+                    }
 
                     Some(D::Struct(new_fields))
                 },
@@ -615,7 +605,7 @@ impl Series {
             (D::Struct(_), D::Struct(to)) => unsafe {
                 self.struct_()
                     .unwrap()
-                    .from_physical_unchecked(to.as_slice())
+                    .from_physical_unchecked(to)
                     .map(|ca| ca.into_series())
             },
 
@@ -647,11 +637,14 @@ impl Series {
         ext.into_series()
     }
 
-    /// Cast numerical types to f64, and keep floats as is.
+    /// Cast numeric, Boolean, Decimal and null Series to f64, and keep f32 and f64 as is.
     pub fn to_float(&self) -> PolarsResult<Series> {
         match self.dtype() {
             DataType::Float32 | DataType::Float64 => Ok(self.clone()),
-            _ => self.cast_with_options(&DataType::Float64, CastOptions::Overflowing),
+            dt if dt.is_numeric() || dt.is_bool() || dt.is_null() => {
+                self.cast_with_options(&DataType::Float64, CastOptions::Overflowing)
+            },
+            dt => polars_bail!(InvalidOperation: "cannot convert dtype `{dt}` to a float"),
         }
     }
 
@@ -854,6 +847,9 @@ impl Series {
     /// Traverse and collect every nth element in a new array.
     pub fn gather_every(&self, n: usize, offset: usize) -> PolarsResult<Series> {
         polars_ensure!(n > 0, ComputeError: "cannot perform gather every for `n=0`");
+        if n == 1 {
+            return Ok(self.slice((offset.min(self.len()) as i64, self.len())));
+        }
         let idx = ((offset as IdxSize)..self.len() as IdxSize)
             .step_by(n)
             .collect_ca(PlSmallStr::EMPTY);
@@ -922,6 +918,26 @@ impl Series {
     /// Cast throws an error if conversion had overflows
     pub fn strict_cast(&self, dtype: &DataType) -> PolarsResult<Series> {
         self.cast_with_options(dtype, CastOptions::Strict)
+    }
+
+    /// Cast just the (possibly nested) time units to those at the same positions in `dtype`,
+    /// leaving any other differences to the caller; values that overflow raise if `strict`,
+    /// else become null.
+    pub fn cast_time_units_like(&self, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+        if !self.dtype().contains_time_units() {
+            return Ok(self.clone());
+        }
+        let mut target = self.dtype().clone();
+        target.adopt_time_units_from(dtype);
+        if &target == self.dtype() {
+            return Ok(self.clone());
+        }
+        let options = if strict {
+            CastOptions::Strict
+        } else {
+            CastOptions::NonStrict
+        };
+        self.cast_with_options(&target, options)
     }
 
     /// Cast non-strictly, also returning the rows the cast did not represent exactly.
@@ -1269,8 +1285,8 @@ mod test {
     #[test]
     #[cfg(feature = "dtype-struct")]
     fn new_series_from_empty_structs() {
-        let dtype = DataType::Struct(vec![]);
-        let empties = vec![AnyValue::StructOwned(Box::new((vec![], vec![]))); 3];
+        let dtype = DataType::Struct(Default::default());
+        let empties = vec![AnyValue::StructOwned(Box::new((vec![], Default::default()))); 3];
         let s = Series::from_any_values_and_dtype("".into(), &empties, &dtype, false).unwrap();
         assert_eq!(s.len(), 3);
     }

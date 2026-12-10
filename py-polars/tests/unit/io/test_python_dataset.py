@@ -372,6 +372,29 @@ def test_python_dataset_resolves_heavy_footers(
     assert "parquet resolve: pinned 1 / 1 heavy sources" in captured
 
 
+def test_python_dataset_samples_footers_for_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Keeping chunk statistics also reads a sample of the other footers, for their
+    # statistics. The three sources fit the default footer budget, so all are read.
+    paths = []
+    for i, n in enumerate([1, 1, 4000]):
+        path = tmp_path / f"{i}.parquet"
+        pl.DataFrame({"x": range(n)}).write_parquet(path, row_group_size=500)
+        paths.append(path)
+
+    def retained() -> list[list[tuple[int, int]]]:
+        dataset = ParquetDataset(paths)
+        lf = wrap_ldf(
+            PyLazyFrame.new_from_dataset_object(dataset, resolve_heavy_sources=4)
+        )
+        return lf._ldf._retained_parquet_footers()
+
+    assert retained() == [[(0, 1), (2, 8)]]
+    plmonkeypatch.setenv("POLARS_SCAN_CHUNK_STATISTICS", "1")
+    assert retained() == [[(0, 1), (1, 1), (2, 8)]]
+
+
 def test_python_dataset_leaves_footers_alone_without_the_flag(
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
@@ -499,3 +522,69 @@ def test_python_dataset_join_with_every_row_deleted(tmp_path: Path) -> None:
         pl.LazyFrame({"k": [1, 2]}), on="k"
     )
     assert q.collect().height == 0
+
+
+class DerivedColumnsDataset(ParquetDataset):
+    """Parquet provider whose scan computes a file id and a file row position."""
+
+    file_ids: tuple[int, ...] = (7, 9)
+
+    def to_dataset_scan(self, **_kwargs: Any) -> tuple[pl.LazyFrame, str]:
+        lf = pl.scan_parquet(
+            self.paths,
+            _expand_paths=False,
+            _file_ids=("f", list(self.file_ids)),
+            _file_row_position="p",
+        )
+        return lf, "v1"
+
+
+def test_python_dataset_derived_columns(tmp_path: Path) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [10 * i, 10 * i + 1]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    expect = pl.DataFrame(
+        {"v": [0, 1, 10, 11], "f": [7, 7, 9, 9], "p": [0, 1, 0, 1]}, schema=schema
+    )
+    assert_frame_equal(lf.collect(), expect)
+    # Again, through the cached expansion.
+    assert_frame_equal(lf.collect(), expect)
+    assert_frame_equal(lf.select("f").collect(), expect.select("f"))
+    assert_frame_equal(lf.select("v").collect(), expect.select("v"))
+
+
+@pytest.mark.parametrize("name", ["f", "p"])
+def test_python_dataset_derived_columns_file_column(tmp_path: Path, name: str) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i], name: [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    # A file column named as a computed column is extra, also when pruned.
+    for q in [lf, lf.select("v")]:
+        with pytest.raises(pl.exceptions.SchemaError, match="extra column in file"):
+            q.collect()
+
+
+def test_python_dataset_derived_columns_wrong_count(tmp_path: Path) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    dataset.file_ids = (7,)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    # Also when projection pushdown prunes the file ids.
+    for q in [lf, lf.select("v"), lf.select(pl.len())]:
+        with pytest.raises(pl.exceptions.ShapeError, match="file ids have 1 values"):
+            q.collect()

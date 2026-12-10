@@ -1,10 +1,10 @@
 use std::cmp;
 use std::iter::Iterator;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use polars_buffer::Buffer;
 use polars_core::prelude::Schema;
-use polars_core::schema::SchemaRef;
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 
 use crate::csv::read::schema_inference::infer_file_schema_impl;
@@ -30,7 +30,7 @@ pub type InspectContentFn<'a> = Box<dyn FnMut(&[u8]) + 'a>;
 #[inline(never)]
 pub fn read_until_start_and_infer_schema_from_compressed_reader(
     options: &CsvReadOptions,
-    projected_schema: Option<SchemaRef>,
+    projected_schema: Option<Arc<Schema>>,
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
     mut inspect_first_content_row_fn: Option<InspectContentFn<'_>>,
@@ -212,7 +212,7 @@ pub fn read_until_start_and_infer_schema_from_compressed_reader(
 #[inline(never)]
 pub fn read_until_start_and_infer_schema(
     options: &CsvReadOptions,
-    projected_schema: Option<SchemaRef>,
+    projected_schema: Option<Arc<Schema>>,
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
     decompressed_file_size_hint: Option<usize>,
@@ -773,7 +773,7 @@ fn infer_schema(
     content_lines: &[Buffer<u8>],
     infer_all_as_str: bool,
     options: &CsvReadOptions,
-    projected_schema: Option<SchemaRef>,
+    projected_schema: Option<Arc<Schema>>,
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
 ) -> PolarsResult<Schema> {
@@ -851,6 +851,20 @@ fn infer_schema(
                 };
 
                 if num_missing_names != 0 {
+                    if !options.has_header && options.column_names_overwrite.is_none() {
+                        // Without a header or `new_columns`, the file's width is its first row's.
+                        polars_bail!(
+                            SchemaMismatch:
+                            "the schema has {} columns, but the first row of the CSV file has {} \
+                            fields (n_missing = {num_missing_names}). Remove the last \
+                            {num_missing_names} columns from the schema, or pass \
+                            `missing_columns='insert'` to read them, NULL where a row has fewer \
+                            fields.",
+                            schema.len(),
+                            inferred_schema.len(),
+                        );
+                    }
+
                     let mut names = String::new();
 
                     if !missing_names.is_empty() {
@@ -871,7 +885,7 @@ fn infer_schema(
             inferred_schema = schema.as_ref().clone();
         } else {
             for (name, dtype) in schema.iter() {
-                inferred_schema.insert(name.clone(), dtype.clone());
+                inferred_schema.with_column(name.clone(), dtype.clone());
             }
         }
     }

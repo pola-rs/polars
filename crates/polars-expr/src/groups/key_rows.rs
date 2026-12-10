@@ -74,6 +74,32 @@ impl KeyRowHashGrouper {
             }
         }
     }
+
+    /// Calls `f` for each key in `subset` with its group, or `None` if the key
+    /// is null or not found.
+    ///
+    /// # Safety
+    /// The subset indices must be in-bounds, and `keys` must have the layout of
+    /// this grouper.
+    #[inline(always)]
+    unsafe fn probe_subset_impl(
+        &self,
+        keys: &HashKeys,
+        subset: &[IdxSize],
+        mut f: impl FnMut(IdxSize, Option<IdxSize>),
+    ) {
+        let HashKeys::KeyRows(keys) = keys else {
+            unreachable!()
+        };
+        let mut found = Vec::with_capacity(BLOCK_SIZE);
+        for block in subset.chunks(BLOCK_SIZE) {
+            found.clear();
+            unsafe { self.idx_map.get_indices_of(keys, block, &mut found) };
+            for (idx, group_idx) in block.iter().zip(&found) {
+                f(*idx, (*group_idx != IdxSize::MAX).then_some(*group_idx));
+            }
+        }
+    }
 }
 
 impl Grouper for KeyRowHashGrouper {
@@ -184,6 +210,37 @@ impl Grouper for KeyRowHashGrouper {
                     marks
                         .get_unchecked_mut(p)
                         .set_unchecked(group_idx as usize, true);
+                }
+            });
+        }
+    }
+
+    unsafe fn probe_subset(
+        &self,
+        keys: &HashKeys,
+        subset: &[IdxSize],
+        invert: bool,
+        probe_matches: &mut Vec<IdxSize>,
+    ) {
+        unsafe {
+            self.probe_subset_impl(keys, subset, |idx, found| {
+                if found.is_some() != invert {
+                    probe_matches.push(idx);
+                }
+            });
+        }
+    }
+
+    unsafe fn mark_groups_subset(
+        &self,
+        keys: &HashKeys,
+        subset: &[IdxSize],
+        marks: &mut MutableBitmap,
+    ) {
+        unsafe {
+            self.probe_subset_impl(keys, subset, |_, found| {
+                if let Some(group_idx) = found {
+                    marks.set_unchecked(group_idx as usize, true);
                 }
             });
         }

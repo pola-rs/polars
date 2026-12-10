@@ -695,7 +695,7 @@ def test_list_series_construction_with_dtype_11849_11878() -> None:
 def test_as_list_logical_type() -> None:
     df = pl.select(timestamp=pl.date(2000, 1, 1), value=0)
     assert df.group_by(True).agg(
-        pl.col("timestamp").gather(pl.col("value").arg_max())
+        pl.col("timestamp").gather(pl.col("value").arg_sort())
     ).to_dict(as_series=False) == {"literal": [True], "timestamp": [[date(2000, 1, 1)]]}
 
 
@@ -902,6 +902,7 @@ def test_list_implode_concat_agg_schema_23974(maintain_order: bool) -> None:
     assert q.collect_schema() == out.schema
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("inner_dtype", [pl.Int32, pl.Date])
 def test_list_physical_repr_many_slices(inner_dtype: PolarsDataType) -> None:
     # Every slice keeps the whole values array; together they exceed the maximum length.

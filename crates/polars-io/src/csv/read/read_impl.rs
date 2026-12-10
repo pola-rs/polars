@@ -106,7 +106,7 @@ pub(crate) struct CoreReader<'a> {
     reader_bytes: Option<ReaderBytesAndDependents<'a>>,
 
     /// Explicit schema for the CSV file
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     parse_options: CsvParseOptions,
     /// Optional projection for which columns to load (zero-based column indices)
     projection: Option<Vec<usize>>,
@@ -143,10 +143,10 @@ impl<'a> CoreReader<'a> {
         max_records: Option<usize>,
         has_header: bool,
         ignore_errors: bool,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         columns: Option<Arc<[PlSmallStr]>>,
         n_threads: Option<usize>,
-        schema_overwrite: Option<SchemaRef>,
+        schema_overwrite: Option<Arc<Schema>>,
         dtype_overwrite: Option<Arc<Vec<DataType>>>,
         predicate: Option<Arc<dyn PhysicalIoExpr>>,
         mut to_cast: Vec<Field>,
@@ -286,6 +286,9 @@ impl<'a> CoreReader<'a> {
             .take()
             .map(|mut v| {
                 v.sort_unstable();
+                if let Some(w) = v.windows(2).find(|w| w[0] == w[1]) {
+                    polars_bail!(Duplicate: "projection index {} appears more than once", w[0]);
+                }
                 if let Some(idx) = v.last() {
                     polars_ensure!(*idx < self.schema.len(), OutOfBounds: "projection index: {} is out of bounds for csv schema with length: {}", idx, self.schema.len())
                 }
@@ -333,16 +336,7 @@ impl<'a> CoreReader<'a> {
             let mut df = if projection.len() == self.schema.len() {
                 DataFrame::empty_with_schema(self.schema.as_ref())
             } else {
-                DataFrame::empty_with_schema(
-                    &projection
-                        .iter()
-                        .map(|&i| self.schema.get_at_index(i).unwrap())
-                        .map(|(name, dtype)| Field {
-                            name: name.clone(),
-                            dtype: dtype.clone(),
-                        })
-                        .collect::<Schema>(),
-                )
+                DataFrame::empty_with_schema(&self.schema.try_project_indices(&projection)?)
             };
 
             cast_columns(&mut df, &self.to_cast, false, self.ignore_errors)?;

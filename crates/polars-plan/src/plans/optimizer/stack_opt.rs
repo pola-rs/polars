@@ -126,8 +126,10 @@ impl StackOptimizer {
                                 .to_field_impl(&ToFieldContext::new(expr_arena, schema))?;
 
                             let mut eval_schema = (**schema).clone();
-                            eval_schema
-                                .insert(get_pl_structfields_name(), struct_field.dtype().clone());
+                            eval_schema.with_column(
+                                get_pl_structfields_name(),
+                                struct_field.dtype().clone(),
+                            );
                             let eval_schema_idx = schema_stack.len();
                             schema_stack.push(Arc::new(eval_schema));
 

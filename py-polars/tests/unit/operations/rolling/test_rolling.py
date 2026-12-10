@@ -22,6 +22,7 @@ from polars.exceptions import (
     ArgumentRemovedError,
     ComputeError,
     InvalidOperationError,
+    SchemaError,
 )
 from polars.meta.index_type import get_index_type
 from polars.testing import assert_frame_equal, assert_series_equal
@@ -471,6 +472,7 @@ def _rolling_extrema_naive(
     }, counts
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("length", "stride", "invert", "with_nan"),
     [
@@ -1535,6 +1537,7 @@ def interval_defs() -> SearchStrategy[ClosedInterval]:
     return st.sampled_from(closed)
 
 
+@pytest.mark.slow
 @given(
     period=st.timedeltas(
         min_value=timedelta(microseconds=0), max_value=timedelta(days=1000)
@@ -1600,6 +1603,7 @@ def test_rolling_parametric(
     assert_frame_equal(result, expected)
 
 
+@pytest.mark.slow
 @given(
     window_size=st.timedeltas(
         min_value=timedelta(microseconds=0), max_value=timedelta(days=2)
@@ -1836,6 +1840,23 @@ def test_rolling_quantile_nearest_23392() -> None:
         # shuffled:
         out = s_shuffled.rolling_quantile(q, interpolation="nearest", window_size=11)
         assert_series_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    ("quantile", "error", "match"),
+    [
+        *[(q, ComputeError, r"between 0\.0 and 1\.0") for q in [1.5, -0.5, nan, None]],
+        *[(q, SchemaError, "dtype 'numeric'") for q in [True, [0.5], "0.5"]],
+    ],
+)
+def test_rolling_quantile_invalid_fraction(
+    quantile: Any, error: type[Exception], match: str
+) -> None:
+    s = pl.Series("a", [1.0, 2.0, 3.0])
+    with pytest.raises(error, match=match):
+        s.rolling_quantile(quantile, window_size=2)
+    with pytest.raises(error, match=match):
+        pl.col("a").rolling_quantile_by("a", "2i", quantile=quantile)
 
 
 def test_rolling_quantile_temporals() -> None:
@@ -2245,6 +2266,7 @@ def test_rolling_sum_non_finite_23115(with_nulls: bool) -> None:
     assert_series_equal(pl.Series(data).rolling_sum(4, min_samples=2), pl.Series(naive))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("method", "out_dtype"),
     [
@@ -2290,6 +2312,7 @@ def test_rolling_rank(
     assert_frame_equal(actual.collect(), expected)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("center", [False, True])
 @given(
     s=series(
@@ -3133,3 +3156,16 @@ def test_rolling_by_keys_matches_each_key_28597() -> None:
     )
     env = {**os.environ, "POLARS_MAX_THREADS": "8"}
     subprocess.run([sys.executable, "-c", script], env=env, check=True)
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (pl.lit(5), pl.Series("literal", [5, 5, 5], dtype=pl.Int32)),
+        (pl.len(), pl.Series("len", [3, 3, 3], dtype=get_index_type())),
+    ],
+)
+def test_rolling_literal_index_31006(expr: pl.Expr, expected: pl.Series) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    out = lf.select(expr.rolling(pl.lit(1).cast(pl.Int64), period="1i")).collect()
+    assert_frame_equal(out, expected.to_frame())

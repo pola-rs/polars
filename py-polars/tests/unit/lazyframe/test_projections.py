@@ -10,6 +10,7 @@ import pytest
 import polars as pl
 from polars.exceptions import InvalidOperationError
 from polars.testing import assert_frame_equal
+from tests.conftest import PlMonkeyPatch
 
 
 def test_projection_on_semi_join_4789() -> None:
@@ -1123,3 +1124,25 @@ def test_projection_pushdown_select_non_column_height_27807() -> None:
     )
 
     assert_frame_equal(q.collect(), pl.Series("y", [10, 10, 10]).to_frame())
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("height", [1, 3])
+def test_strict_hconcat_zero_column_input_keeps_height_check(
+    engine: Literal["in-memory", "streaming"], height: int, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.delenv(
+        "POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS", raising=False
+    )
+    lf = pl.concat(
+        [pl.LazyFrame({"x": [1, 2], "y": [3, 4]}), pl.DataFrame(height=height).lazy()],
+        how="horizontal",
+    )
+    for q in (lf, lf.select("x"), lf.select(pl.len())):
+        with pytest.raises(pl.exceptions.ShapeError):
+            q.collect(engine=engine)
+
+    plmonkeypatch.setenv("POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS", "1")
+    assert_frame_equal(
+        lf.select("x").collect(engine=engine), pl.DataFrame({"x": [1, 2]})
+    )

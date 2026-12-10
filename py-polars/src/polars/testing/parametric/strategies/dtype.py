@@ -352,7 +352,7 @@ def _instantiate_nested_dtype(
         raise InvalidArgument(msg)
 
 
-def _map_key_dtypes() -> SearchStrategy[DataTypeClass]:
+def _map_key_dtypes() -> SearchStrategy[PolarsDataType]:
     """Flat dtypes usable as a Map key.
 
     Excludes `Null`, which is never a valid key, and the floats: Python dicts treat

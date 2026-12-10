@@ -2,6 +2,11 @@ name: Test Python
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - Cargo.lock
       - py-polars/**
@@ -14,9 +19,9 @@ on:
       - "1.x"
     paths:
       - Cargo.lock
-      - crates/**
-      - docs/source/src/python/**
       - py-polars/**
+      - docs/source/src/python/**
+      - crates/**
       - .github/workflows/test-python.yml
   # Called by the release workflow, which tests against the released polars-iceberg and
   # polars-database from PyPI.
@@ -53,16 +58,17 @@ defaults:
 
 jobs:
   test-python:
+    if: ${{ !github.event.pull_request.draft && github.event_name != 'push' }}
     runs-on: ${{ matrix.os }}
-    env:
+    env: &test-python-env
       POLARS_IDEAL_MORSEL_SIZE: ${{ matrix.ideal_morsel_size }}
-      # Slow tests are prohibitively slow with a tiny morsel size.
-      EXTRA_PYTEST_MARKERS: ${{ matrix.ideal_morsel_size < 10 && ' and not slow' || '' }}
+      # Slow tests are prohibitively slow with a tiny morsel size; PRs run them on 3.14 only.
+      EXTRA_PYTEST_MARKERS: ${{ (matrix.ideal_morsel_size < 10 || (github.event_name == 'pull_request' && matrix.python-version != '3.14')) && ' and not slow' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15t']
+        python-version: ['3.11', '3.12', '3.13', '3.14']
         variant: [null]
         ideal_morsel_size: [100000]
         include:
@@ -70,10 +76,6 @@ jobs:
             python-version: '3.14'
             ideal_morsel_size: 100000
             variant: null
-          - os: windows-latest
-            python-version: '3.14'
-            variant: engine_affinity_in_memory
-            ideal_morsel_size: 100000
           - os: ubuntu-latest
             python-version: '3.14'
             variant: null
@@ -83,7 +85,7 @@ jobs:
             variant: engine_affinity_in_memory
             ideal_morsel_size: 100000
 
-    steps:
+    steps: &test-python-steps
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}
@@ -138,6 +140,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           env-vars: ImageVersion
+          shared-key: test-python
           save-if: ${{ github.event_name == 'push' }}
 
       - name: Install Polars
@@ -238,3 +241,46 @@ jobs:
         run: |
           uv pip install $(grep -E '^(numpy|pandas|pyarrow|pydantic|hypothesis|pytest|pytest-xdist)([<>=!~]|$)' requirements-dev.txt)
           pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/constructors tests/unit/operations/test_comparison.py
+
+  # A job-level `if` cannot see the matrix, so draft PRs get their own job reusing the steps above.
+  test-python-draft:
+    if: ${{ github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ['3.14']
+        variant: [null, engine_affinity_in_memory]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps
+
+  # Not on PRs, to spare Windows runners.
+  test-python-release:
+    if: ${{ !contains(fromJSON('["pull_request", "push"]'), github.event_name) }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      matrix:
+        os: [windows-latest]
+        python-version: ['3.14']
+        variant: [engine_affinity_in_memory]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps
+
+  # Only builds Polars, once per OS, to save the Rust cache that the jobs above restore.
+  test-python-cache:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.14']
+        variant: [null]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps

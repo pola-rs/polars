@@ -1,28 +1,29 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures::FutureExt;
 use polars_arrow::array::builder::ShareStrategy;
-use polars_async::parallel::for_each_parallel;
 use polars_core::config;
 use polars_core::frame::builder::DataFrameBuilder;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_expr::idx_table::IdxTable;
-use polars_ooc::{MemoryGrant, MostRecentSpillContext, memory_manager};
+use polars_ooc::{MostRecentSpillContext, memory_manager};
 use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::hashing::HashPartitioner;
 
+use super::flush::EquiFlushTable;
 use super::probe::{ProbePartitions, ProbeState, ProbeTable};
-use super::{EquiJoinParams, JoinPartition, select_keys_with_columns, select_payload};
+use super::{EquiJoinParams, select_keys_with_columns, select_payload};
 use crate::hash_shuffle::batches::{
     BuildPartition, build_from_batches, make_batches, make_ordered_batches,
 };
 use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
-use crate::hash_shuffle::split::{NullRows, rows_or_all, unhashed_validity};
+use crate::hash_shuffle::split::{NullRows, rows_or_all};
 use crate::hash_shuffle::store::StoredPartition;
-use crate::hash_shuffle::writer::PartitionedWriter;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
+use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
 
@@ -56,7 +57,7 @@ impl PartitionBuilder {
     pub fn new(
         index: usize,
         table: &dyn IdxTable,
-        payload_schema: SchemaRef,
+        payload_schema: Arc<Schema>,
         estimated_keys: usize,
     ) -> Self {
         let mut table = table.new_empty();
@@ -103,12 +104,6 @@ impl PartitionBuilder {
             row_positions: self.row_positions,
         }
     }
-}
-
-/// Where the build rows of one partition go: into a table, or into stored frames.
-enum BuildTarget {
-    Table(PartitionBuilder),
-    Stored(StoredPartition),
 }
 
 pub struct BuildState {
@@ -174,11 +169,7 @@ impl BuildState {
                 keys: hash_keys,
                 mask: None,
             };
-            local.stats.rows += frame.keys.len() as u64;
-            local.stats.null_rows +=
-                unhashed_validity(&frame.keys).map_or(0, |v| v.unset_bits()) as u64;
-            local.stats.bytes += frame.estimated_size() as u64;
-            local.stats.key_bytes += frame.keys.estimated_size() as u64;
+            local.stats.add_frame(&frame);
             let frame = SpillFrameWithKeys::new(frame, spill_ctx).await;
             local.frames.push((morsel.seq(), frame));
         }
@@ -245,19 +236,11 @@ impl BuildState {
         };
 
         let table_bytes = stats.all_tables_bytes(null_rows_in_tables);
-        // Ordered joins keep all their tables in memory, so they ask for all of it.
-        let wanted_grant_bytes = if unordered {
-            table_bytes.min(tuning.max_grant_bytes())
-        } else {
-            table_bytes
-        };
-        let grant = MemoryGrant::take(wanted_grant_bytes, tuning.max_grant_fraction);
-        let stored_partitions = if unordered {
-            tuning.num_partitions(table_bytes, grant.bytes(), state.num_pipelines)
-        } else {
-            None
-        };
-        let num_partitions = stored_partitions.unwrap_or(state.num_pipelines);
+        let table_rows = stats.table_rows(null_rows_in_tables);
+        let spill_ctx =
+            MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
+        let plan = BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state);
+        let num_partitions = plan.num_partitions;
         let partitioner = HashPartitioner::new(num_partitions, 0);
         let partition_keys = sketch.estimate() / num_partitions;
 
@@ -283,21 +266,11 @@ impl BuildState {
         };
         let num_batches = batches.len();
 
-        let spill_ctx =
-            MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
-        // With `NullRows::Separate` the rows without a hash are stored after the last partition.
-        let mut targets: Vec<BuildTarget> = (0..num_partitions + usize::from(null_frames))
-            .map(|index| {
-                if stored_partitions.is_none() && index < num_partitions {
-                    let schema = payload_schema.clone();
-                    BuildTarget::Table(PartitionBuilder::new(index, table, schema, partition_keys))
-                } else {
-                    BuildTarget::Stored(StoredPartition::new(index, 2, spill_ctx.clone()))
-                }
-            })
-            .collect();
+        let mut targets = plan.targets(null_frames, |index| {
+            PartitionBuilder::new(index, table, payload_schema.clone(), partition_keys)
+        });
 
-        let add_batch: &BuildPartition<'_, BuildTarget> = &|target, batch, _| {
+        let add_batch: &BuildPartition<'_, BuildTarget<PartitionBuilder>> = &|target, batch, _| {
             match target {
                 BuildTarget::Stored(stored) => stored.write_batch(batch),
                 BuildTarget::Table(p) if params.preserve_order_build => {
@@ -320,8 +293,7 @@ impl BuildState {
             }
             async { Ok(()) }.boxed()
         };
-        let reservation = stored_partitions
-            .is_none()
+        let reservation = (!plan.stores_partitions)
             .then(|| memory_manager().reserve_blocking(table_bytes.saturating_sub(stats.bytes)));
         build_from_batches(batches, &partitioner, &mut targets, nulls, add_batch, state)?;
         drop(reservation);
@@ -330,16 +302,11 @@ impl BuildState {
             Some(BuildTarget::Stored(stored)) => stored,
             _ => unreachable!(),
         });
-        let table_rows = if null_rows_in_tables {
-            stats.rows
-        } else {
-            stats.rows - stats.null_rows
-        };
-        let mut partitions: Vec<JoinPartition> = targets
+        let mut partitions: Vec<JoinPartition<ProbeTable>> = targets
             .into_iter()
             .map(|target| match target {
                 BuildTarget::Table(builder) => {
-                    let stored = StoredPartition::new(builder.index, 2, spill_ctx.clone());
+                    let stored = StoredPartition::new(builder.index, 2, plan.spill_ctx.clone());
                     let table = builder.finish();
                     let share = table.payload.height() as f64 / table_rows.max(1) as f64;
                     JoinPartition {
@@ -356,39 +323,22 @@ impl BuildState {
             })
             .collect();
 
-        let num_in_memory = if stored_partitions.is_some() {
-            let grant_bytes = grant.bytes();
-            build_smallest_tables(
-                &mut partitions,
-                table,
-                params,
-                &stats,
-                tuning,
-                grant_bytes,
-                state,
-            )?
-        } else {
-            num_partitions
+        let flush_table = EquiFlushTable {
+            table: table.new_empty(),
+            stats,
         };
+        let (num_in_memory, writers) =
+            plan.build_in_memory(&mut partitions, &flush_table, params, tuning, state)?;
         if config::verbose() {
             eprintln!(
-                "[equi-join]: building {num_partitions} partitions ({num_in_memory} in memory) from {} rows ({} bytes, {} estimated keys) in {num_frames} frames, {num_batches} batches, {table_bytes} estimated table bytes, memory grant of {} bytes ({wanted_grant_bytes} wanted)",
-                stats.rows,
-                stats.bytes,
-                stats.estimated_keys,
-                grant.bytes(),
+                "[equi-join]: building {num_partitions} partitions ({num_in_memory} in memory) from {} rows ({} bytes, {} estimated keys) in {num_frames} frames, {num_batches} batches, {table_bytes} estimated table bytes, memory grant of {} bytes ({} wanted)",
+                flush_table.stats.rows,
+                flush_table.stats.bytes,
+                flush_table.stats.estimated_keys,
+                plan.grant.bytes(),
+                plan.wanted_grant_bytes,
             );
         }
-
-        let num_stored = num_partitions - num_in_memory;
-        let writers = if num_stored > 0 {
-            let frame_bytes = tuning.writer_frame_bytes(state.num_pipelines, num_stored);
-            (0..state.num_pipelines)
-                .map(|_| PartitionedWriter::new(num_partitions, frame_bytes, spill_ctx.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
         Ok(ProbeState {
             partitions: ProbePartitions {
                 partitions,
@@ -397,43 +347,10 @@ impl BuildState {
             },
             writers,
             null_build_rows,
-            stats,
-            grant: Some(grant),
+            flush_table: Some(flush_table),
+            grant: Some(plan.grant),
             max_seq_sent: MorselSeq::default(),
             sampled_probe_morsels: core::mem::take(&mut self.sampled_probe_morsels),
         })
     }
-}
-
-/// Builds the tables of the stored partitions with the smallest tables in parallel: as many as fit
-/// in `grant_bytes`, or as forced. Returns how many.
-fn build_smallest_tables(
-    partitions: &mut [JoinPartition],
-    table: &dyn IdxTable,
-    params: &EquiJoinParams,
-    stats: &BuildStats,
-    tuning: &JoinTuning,
-    grant_bytes: u64,
-    state: &StreamingExecutionState,
-) -> PolarsResult<usize> {
-    let track_unmatchable = params.emit_unmatched_build();
-    let mut by_size: Vec<&mut JoinPartition> = partitions.iter_mut().collect();
-    by_size.sort_by_key(|p| p.table_bytes);
-    let sizes: Vec<u64> = by_size.iter().map(|p| p.table_bytes).collect();
-    let num_in_memory = tuning.num_in_memory_partitions(&sizes, grant_bytes);
-    by_size.truncate(num_in_memory);
-
-    let net_bytes = by_size.iter().map(|p| p.net_table_bytes()).sum();
-    let _reservation = memory_manager().reserve_blocking(net_bytes);
-    for_each_parallel(by_size, state.task_metrics(), &|p| async move {
-        let mut builder = p.table_builder(table, params, stats);
-        while let Some((_, frame)) = p.stored.pop_frame() {
-            let frame = frame.load().await;
-            builder.add_rows(&frame, None, track_unmatchable, None);
-            memory_manager().spill().await;
-        }
-        p.table = Some(builder.finish());
-        Ok(())
-    })?;
-    Ok(num_in_memory)
 }

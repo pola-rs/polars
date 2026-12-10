@@ -112,9 +112,9 @@ pub enum AnyValue<'a> {
     // - The array itself
     // - The fields
     #[cfg(feature = "dtype-struct")]
-    Struct(usize, &'a StructArray, &'a [Field]),
+    Struct(usize, &'a StructArray, &'a Arc<Schema>),
     #[cfg(feature = "dtype-struct")]
-    StructOwned(Box<(Vec<AnyValue<'static>>, Vec<Field>)>),
+    StructOwned(Box<(Vec<AnyValue<'static>>, Arc<Schema>)>),
     /// An UTF8 encoded string type.
     StringOwned(PlSmallStr),
     Binary(&'a [u8]),
@@ -196,7 +196,7 @@ impl AnyValue<'static> {
             #[cfg(feature = "dtype-struct")]
             DT::Struct(fields) => AV::StructOwned(Box::new((
                 fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|f| AnyValue::default_value(f.dtype(), numeric_to_one, num_list_values))
                     .collect(),
                 fields.clone(),
@@ -211,6 +211,91 @@ impl AnyValue<'static> {
                 AnyValue::default_value(storage, numeric_to_one, num_list_values)
             },
             DT::Unknown(_) => unreachable!(),
+        }
+    }
+
+    /// This datetime or duration rescaled to `time_unit` (other values are returned as-is);
+    /// values that overflow `time_unit` raise if `strict`, else become null.
+    #[cfg(any(feature = "dtype-datetime", feature = "dtype-duration"))]
+    pub fn cast_time_unit(self, time_unit: TimeUnit, strict: bool) -> PolarsResult<Self> {
+        let converted = match &self {
+            #[cfg(feature = "dtype-datetime")]
+            AnyValue::Datetime(v, tu, tz) => tu
+                .rescale_to(time_unit)
+                .datetime_value(*v)
+                .map(|v| AnyValue::Datetime(v, time_unit, *tz)),
+            #[cfg(feature = "dtype-datetime")]
+            AnyValue::DatetimeOwned(v, tu, tz) => tu
+                .rescale_to(time_unit)
+                .datetime_value(*v)
+                .map(|v| AnyValue::DatetimeOwned(v, time_unit, tz.clone())),
+            #[cfg(feature = "dtype-duration")]
+            AnyValue::Duration(v, tu) => tu
+                .rescale_to(time_unit)
+                .duration_value(*v)
+                .map(|v| AnyValue::Duration(v, time_unit)),
+            _ => return Ok(self),
+        };
+        match converted {
+            Some(av) => Ok(av),
+            None if strict => {
+                let from = self.dtype();
+                let to = match &from {
+                    #[cfg(feature = "dtype-datetime")]
+                    DataType::Datetime(_, tz) => DataType::Datetime(time_unit, tz.clone()),
+                    #[cfg(feature = "dtype-duration")]
+                    DataType::Duration(_) => DataType::Duration(time_unit),
+                    _ => unreachable!("only datetimes and durations are rescaled"),
+                };
+                Err(time_unit::time_unit_conversion_error(&from, &to, &self))
+            },
+            None => Ok(AnyValue::Null),
+        }
+    }
+
+    /// This value with its (possibly nested) time units cast to those at the same positions in
+    /// `dtype`, leaving any other differences to the caller; values that overflow raise if
+    /// `strict`, else become null.
+    #[cfg(any(feature = "dtype-datetime", feature = "dtype-duration"))]
+    pub fn cast_time_units_like(self, dtype: &DataType, strict: bool) -> PolarsResult<Self> {
+        match (self, dtype) {
+            #[cfg(feature = "dtype-datetime")]
+            (
+                av @ (AnyValue::Datetime(..) | AnyValue::DatetimeOwned(..)),
+                DataType::Datetime(tu, _),
+            ) => av.cast_time_unit(*tu, strict),
+            #[cfg(feature = "dtype-duration")]
+            (av @ AnyValue::Duration(..), DataType::Duration(tu)) => av.cast_time_unit(*tu, strict),
+            (AnyValue::List(s), DataType::List(inner)) => {
+                Ok(AnyValue::List(s.cast_time_units_like(inner, strict)?))
+            },
+            // (a Python list is a list value, also for an array column)
+            #[cfg(feature = "dtype-array")]
+            (AnyValue::List(s), DataType::Array(inner, _)) => {
+                Ok(AnyValue::List(s.cast_time_units_like(inner, strict)?))
+            },
+            #[cfg(feature = "dtype-array")]
+            (AnyValue::Array(s, width), DataType::Array(inner, _)) => Ok(AnyValue::Array(
+                s.cast_time_units_like(inner, strict)?,
+                width,
+            )),
+            #[cfg(feature = "dtype-struct")]
+            (AnyValue::StructOwned(payload), DataType::Struct(targets)) => {
+                let (values, mut fields) = *payload;
+                let values = values
+                    .into_iter()
+                    .zip(Arc::make_mut(&mut fields).iter_mut())
+                    .map(|(value, (name, dtype))| match targets.get(name) {
+                        Some(target) => {
+                            dtype.adopt_time_units_from(target);
+                            value.cast_time_units_like(target, strict)
+                        },
+                        None => Ok(value),
+                    })
+                    .collect::<PolarsResult<Vec<_>>>()?;
+                Ok(AnyValue::StructOwned(Box::new((values, fields))))
+            },
+            (av, _) => Ok(av),
         }
     }
 }
@@ -265,14 +350,14 @@ impl<'a> AnyValue<'a> {
                     unimplemented!("Map AnyValue payload must be a Struct")
                 };
                 DataType::Map(
-                    Box::new(fields[0].dtype().clone()),
-                    Box::new(fields[1].dtype().clone()),
+                    Box::new(fields.field_at(0).unwrap().dtype().clone()),
+                    Box::new(fields.field_at(1).unwrap().dtype().clone()),
                 )
             },
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),
             #[cfg(feature = "dtype-struct")]
-            Struct(_, _, fields) => DataType::Struct(fields.to_vec()),
+            Struct(_, _, fields) => DataType::Struct((*fields).clone()),
             #[cfg(feature = "dtype-struct")]
             StructOwned(payload) => DataType::Struct(payload.1.clone()),
             #[cfg(feature = "dtype-decimal")]
@@ -516,12 +601,12 @@ impl<'a> AnyValue<'a> {
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::String(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::StringOwned(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             // to string
@@ -553,11 +638,7 @@ impl<'a> AnyValue<'a> {
             },
             #[cfg(all(feature = "dtype-datetime", feature = "dtype-date"))]
             (AnyValue::Date(v), DataType::Datetime(tu, _)) => AnyValue::Datetime(
-                match tu {
-                    TimeUnit::Nanoseconds => (*v as i64) * NS_IN_DAY,
-                    TimeUnit::Microseconds => (*v as i64) * US_IN_DAY,
-                    TimeUnit::Milliseconds => (*v as i64) * MS_IN_DAY,
-                },
+                (*v as i64).checked_mul(NS_IN_DAY / tu.nanoseconds())?,
                 *tu,
                 None,
             ),
@@ -566,15 +647,7 @@ impl<'a> AnyValue<'a> {
                 AnyValue::Datetime(v, tu, _) | AnyValue::DatetimeOwned(v, tu, _),
                 DataType::Datetime(tu_r, tz_r),
             ) => AnyValue::Datetime(
-                match (tu, tu_r) {
-                    (TimeUnit::Nanoseconds, TimeUnit::Microseconds) => *v / 1_000i64,
-                    (TimeUnit::Nanoseconds, TimeUnit::Milliseconds) => *v / 1_000_000i64,
-                    (TimeUnit::Microseconds, TimeUnit::Nanoseconds) => *v * 1_000i64,
-                    (TimeUnit::Microseconds, TimeUnit::Milliseconds) => *v / 1_000i64,
-                    (TimeUnit::Milliseconds, TimeUnit::Microseconds) => *v * 1_000i64,
-                    (TimeUnit::Milliseconds, TimeUnit::Nanoseconds) => *v * 1_000_000i64,
-                    _ => *v,
-                },
+                tu.rescale_to(*tu_r).datetime_value(*v)?,
                 *tu_r,
                 tz_r.as_ref(),
             ),
@@ -586,11 +659,7 @@ impl<'a> AnyValue<'a> {
             },
             #[cfg(all(feature = "dtype-date", feature = "dtype-datetime"))]
             (AnyValue::Datetime(v, tu, _) | AnyValue::DatetimeOwned(v, tu, _), DataType::Date) => {
-                AnyValue::Date(match tu {
-                    TimeUnit::Nanoseconds => *v / NS_IN_DAY,
-                    TimeUnit::Microseconds => *v / US_IN_DAY,
-                    TimeUnit::Milliseconds => *v / MS_IN_DAY,
-                } as i32)
+                AnyValue::Date(i32::try_from(v.div_euclid(NS_IN_DAY / tu.nanoseconds())).ok()?)
             },
 
             // to time
@@ -600,11 +669,7 @@ impl<'a> AnyValue<'a> {
             },
             #[cfg(all(feature = "dtype-time", feature = "dtype-datetime"))]
             (AnyValue::Datetime(v, tu, _) | AnyValue::DatetimeOwned(v, tu, _), DataType::Time) => {
-                AnyValue::Time(match tu {
-                    TimeUnit::Nanoseconds => *v % NS_IN_DAY,
-                    TimeUnit::Microseconds => (*v % US_IN_DAY) * 1_000i64,
-                    TimeUnit::Milliseconds => (*v % MS_IN_DAY) * 1_000_000i64,
-                })
+                AnyValue::Time(v.rem_euclid(NS_IN_DAY / tu.nanoseconds()) * tu.nanoseconds())
             },
 
             // to duration
@@ -617,19 +682,9 @@ impl<'a> AnyValue<'a> {
                 AnyValue::Duration(tu.from_nsecs(*v), *tu)
             },
             #[cfg(feature = "dtype-duration")]
-            (AnyValue::Duration(v, tu), DataType::Duration(tu_r)) => AnyValue::Duration(
-                match (tu, tu_r) {
-                    (_, _) if tu == tu_r => *v,
-                    (TimeUnit::Nanoseconds, TimeUnit::Microseconds) => *v / 1_000i64,
-                    (TimeUnit::Nanoseconds, TimeUnit::Milliseconds) => *v / 1_000_000i64,
-                    (TimeUnit::Microseconds, TimeUnit::Nanoseconds) => *v * 1_000i64,
-                    (TimeUnit::Microseconds, TimeUnit::Milliseconds) => *v / 1_000i64,
-                    (TimeUnit::Milliseconds, TimeUnit::Microseconds) => *v * 1_000i64,
-                    (TimeUnit::Milliseconds, TimeUnit::Nanoseconds) => *v * 1_000_000i64,
-                    _ => *v,
-                },
-                *tu_r,
-            ),
+            (AnyValue::Duration(v, tu), DataType::Duration(tu_r)) => {
+                AnyValue::Duration(tu.rescale_to(*tu_r).duration_value(*v)?, *tu_r)
+            },
 
             #[cfg(feature = "dtype-decimal")]
             (av, DataType::Decimal(p, s)) if av.is_integer() => {
@@ -761,14 +816,7 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Self::StructOwned(values) => Self::StructOwned(Box::new((
                 values.0.into_iter().map(|v| v.to_physical()).collect(),
-                values
-                    .1
-                    .into_iter()
-                    .map(|mut f| {
-                        f.dtype = f.dtype.to_physical();
-                        f
-                    })
-                    .collect(),
+                values.1.map_values(|f| f.dtype().to_physical()).into(),
             ))),
 
             #[cfg(feature = "dtype-decimal")]
@@ -1146,7 +1194,7 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Struct(idx, arr, fields) => {
                 let avs = struct_to_avs_static(idx, arr, fields);
-                StructOwned(Box::new((avs, fields.to_vec())))
+                StructOwned(Box::new((avs, fields.clone())))
             },
             #[cfg(feature = "dtype-struct")]
             StructOwned(v) => StructOwned(v),
@@ -1199,8 +1247,9 @@ impl<'a> From<AnyValue<'a>> for Option<i64> {
 impl AnyValue<'_> {
     #[inline]
     pub fn eq_missing(&self, other: &Self, null_equal: bool) -> bool {
+        #[cfg(feature = "dtype-struct")]
         fn struct_owned_value_iter<'a>(
-            v: &'a (Vec<AnyValue<'_>>, Vec<Field>),
+            v: &'a (Vec<AnyValue<'_>>, Arc<Schema>),
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             v.0.iter().map(|v| v.as_borrowed())
         }
@@ -1208,19 +1257,19 @@ impl AnyValue<'_> {
         fn struct_value_iter<'a>(
             idx: usize,
             arr: &'a StructArray,
-            fields: &'a [Field],
+            fields: &'a Schema,
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             assert!(idx < arr.len());
             assert_eq!(arr.values().len(), fields.len());
 
             arr.values()
                 .iter()
-                .zip(fields)
-                .map(move |(field_arr, field)| unsafe {
+                .zip(fields.iter_values())
+                .map(move |(field_arr, dtype)| unsafe {
                     // SAFETY: We asserted before that idx is smaller than the array length. Since
                     // it is an invariant of StructArray that all fields have the same length this
                     // is fine to do.
-                    arr_to_any_value(field_arr.as_ref(), idx, &field.dtype)
+                    arr_to_any_value(field_arr.as_ref(), idx, dtype)
                 })
         }
 
@@ -1518,7 +1567,7 @@ impl TotalEq for AnyValue<'_> {
 }
 
 #[cfg(feature = "dtype-struct")]
-fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<AnyValue<'static>> {
+fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &Schema) -> Vec<AnyValue<'static>> {
     assert!(idx < arr.len());
 
     let arrs = arr.values();
@@ -1526,12 +1575,12 @@ fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<
     debug_assert_eq!(arrs.len(), fields.len());
 
     arrs.iter()
-        .zip(fields)
-        .map(|(arr, field)| {
+        .zip(fields.iter_values())
+        .map(|(arr, dtype)| {
             // SAFETY: We asserted above that the length of StructArray is larger than `idx`. Since
             // StructArray has the invariant that each array is the same length. This is okay to do
             // now.
-            unsafe { arr_to_any_value(arr.as_ref(), idx, &field.dtype) }.into_static()
+            unsafe { arr_to_any_value(arr.as_ref(), idx, dtype) }.into_static()
         })
         .collect()
 }
@@ -1676,7 +1725,7 @@ mod test {
         ];
 
         for (dt_a, dt_p) in dtypes {
-            let dt = DataType::from_arrow_dtype(&dt_a);
+            let dt = DataType::from_arrow_dtype(&dt_a).unwrap();
 
             assert_eq!(dt_p, dt);
         }

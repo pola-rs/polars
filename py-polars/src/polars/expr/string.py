@@ -1084,7 +1084,9 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         self, pattern: str | Expr, *, literal: bool = False, strict: bool = True
     ) -> Expr:
         """
-        Return the bytes offset of the first substring matching a pattern.
+        Return the character offset of the first substring matching a pattern.
+
+        The offset is in Unicode code points, the same unit as :meth:`slice`.
 
         If the pattern is not found, returns None.
 
@@ -2368,6 +2370,37 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         """
         return wrap_expr(self._pyexpr.str_from_code_point())
 
+    def to_code_point(self) -> Expr:
+        """
+        Get the Unicode code point of the first character of each string.
+
+        An empty string gives null.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        See Also
+        --------
+        from_code_point
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"s": ["A", "é", "€uro", "", None]})
+        >>> df.with_columns(pl.col("s").str.to_code_point().alias("code"))
+        shape: (5, 2)
+        ┌──────┬──────┐
+        │ s    ┆ code │
+        │ ---  ┆ ---  │
+        │ str  ┆ u32  │
+        ╞══════╪══════╡
+        │ A    ┆ 65   │
+        │ é    ┆ 233  │
+        │ €uro ┆ 8364 │
+        │      ┆ null │
+        │ null ┆ null │
+        └──────┴──────┘
+        """
+        return wrap_expr(self._pyexpr.str_to_code_point())
+
     def slice(
         self, offset: int | IntoExprColumn, length: int | IntoExprColumn | None = None
     ) -> Expr:
@@ -3022,7 +3055,8 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         """
         Use the Aho-Corasick algorithm to find many matches.
 
-        The function will return the bytes offset of the start of each match.
+        The function will return the character offset (in Unicode code points) of
+        the start of each match.
         The return type will be `List<UInt32>`
 
         .. engine-support:: in-memory, streaming, distributed

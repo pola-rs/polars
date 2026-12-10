@@ -13,7 +13,8 @@ use polars_core::prelude::{
 use polars_core::scalar::Scalar;
 use polars_core::series::Series;
 use polars_core::utils::polars_arrow::array::{Array, Utf8ViewArray, View};
-use polars_core::utils::polars_arrow::bitmap::{Bitmap, MutableBitmap};
+use polars_core::utils::polars_arrow::bitmap::Bitmap;
+use polars_core::utils::polars_arrow::bitmap::bitmask::BitMask;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_io::predicates::{DynamicPredicateSource, PhysicalIoExpr, ScanIOPredicate};
@@ -127,6 +128,15 @@ pub(super) struct RowGroupDecoder {
     pub(super) passes: Mutex<Arc<Vec<Vec<usize>>>>,
     /// Indices into `projected_arrow_fields. This must be sorted.
     pub(super) non_predicate_field_indices: Arc<[usize]>,
+    /// Per projected field: whether it is only read to evaluate the predicate, so that it is not
+    /// part of the output. `None` if all fields are kept.
+    pub(super) dropped_fields: Option<Bitmap>,
+    /// Columns to keep in ordinary decode order, including the row index if present.
+    /// `None` if all columns are kept.
+    pub(super) output_keep_mask: Option<Bitmap>,
+    /// Per projected field: whether it is dropped (see `dropped_fields`) and not read by
+    /// `rest_predicate`, so that it can be dropped right after its own evaluation.
+    pub(super) early_dropped_fields: Option<Bitmap>,
     pub(super) target_values_per_thread: usize,
     pub(super) runtime_range_skipper: Option<Arc<RuntimeRangeSkipper>>,
 }
@@ -140,6 +150,26 @@ impl RowGroupDecoder {
             n_cols.min(self.num_pipelines)
         } else {
             n_cols.div_ceil(calc_cols_per_thread(n_rows, self.target_values_per_thread))
+        }
+    }
+
+    fn is_dropped_early(&self, source: Source) -> bool {
+        match source {
+            Source::Field(i) => self
+                .early_dropped_fields
+                .as_ref()
+                .is_some_and(|fields| fields.get_bit(i)),
+            Source::RowIndex => false,
+        }
+    }
+
+    fn is_dropped(&self, source: Source) -> bool {
+        match source {
+            Source::Field(i) => self
+                .dropped_fields
+                .as_ref()
+                .is_some_and(|fields| fields.get_bit(i)),
+            Source::RowIndex => false,
         }
     }
 
@@ -189,7 +219,9 @@ impl RowGroupDecoder {
             .chain(
                 self.projected_arrow_fields
                     .iter()
-                    .map(|p| Column::new_empty(p.output_name().clone(), &p.output_dtype())),
+                    .enumerate()
+                    .filter(|&(i, _)| !self.is_dropped(Source::Field(i)))
+                    .map(|(_, p)| Column::new_empty(p.output_name().clone(), p.output_dtype())),
             )
             .collect();
         unsafe { DataFrame::new_unchecked(0, columns) }
@@ -244,36 +276,41 @@ impl RowGroupDecoder {
 
         let df = unsafe { DataFrame::new_unchecked(projection_height, out_columns) };
 
-        let df = if let Some(predicate) = self
+        let mask = self
             .predicate
             .as_ref()
             .filter(|p| p.filters_rows && !nothing_to_evaluate)
-        {
-            let mask = predicate.predicate.evaluate_io(&df)?;
-            let mask = mask.bool().unwrap();
+            .map(|p| p.predicate.evaluate_io(&df))
+            .transpose()?;
 
-            let filtered = filter_cols(
-                df.into_columns(),
+        let mut columns = df.into_columns();
+        // Drop columns only needed for the predicate before gathering rows.
+        let expected_width = if let Some(keep) = &self.output_keep_mask {
+            let mut keep_iter = keep.iter();
+            columns.retain(|_| keep_iter.next().unwrap());
+            keep.set_bits()
+        } else {
+            out_width
+        };
+        assert_eq!(columns.len(), expected_width);
+
+        let height = if let Some(mask) = &mask {
+            let mask = mask.bool().unwrap();
+            columns = filter_cols(
+                columns,
                 mask,
                 self.target_values_per_thread,
                 self.task_metrics.as_deref(),
             )
             .await?;
-
-            let height = if let Some(fst) = filtered.first() {
-                fst.len()
-            } else {
-                mask.num_trues()
-            };
-
-            unsafe { DataFrame::new_unchecked(height, filtered) }
+            columns
+                .first()
+                .map_or_else(|| mask.num_trues(), Column::len)
         } else {
-            df
+            projection_height
         };
 
-        assert_eq!(df.width(), out_width); // `out_width` should have been calculated correctly
-
-        Ok(df)
+        Ok(unsafe { DataFrame::new_unchecked(height, columns) })
     }
 
     fn materialize_row_index(
@@ -307,14 +344,12 @@ impl RowGroupDecoder {
             let predicate_field_indices = self.predicate_field_indices.clone();
             let non_predicate_field_indices = self.non_predicate_field_indices.clone();
 
-            move |i: usize| {
-                if predicate_field_indices.is_empty() {
-                    i
-                } else if i < predicate_field_indices.len() {
-                    predicate_field_indices[i]
-                } else {
-                    non_predicate_field_indices[i - predicate_field_indices.len()]
-                }
+            move |i| {
+                projected_field_at_output_index(
+                    i,
+                    &predicate_field_indices,
+                    &non_predicate_field_indices,
+                )
             }
         };
 
@@ -378,6 +413,21 @@ impl RowGroupDecoder {
     }
 }
 
+/// Fields are decoded in predicate-first order when there are any predicate fields.
+pub(super) fn projected_field_at_output_index(
+    i: usize,
+    predicate_field_indices: &[usize],
+    non_predicate_field_indices: &[usize],
+) -> usize {
+    if predicate_field_indices.is_empty() {
+        i
+    } else if i < predicate_field_indices.len() {
+        predicate_field_indices[i]
+    } else {
+        non_predicate_field_indices[i - predicate_field_indices.len()]
+    }
+}
+
 fn row_index_column(
     row_index: &RowIndex,
     row_group_data: &RowGroupData,
@@ -422,7 +472,7 @@ fn decode_column(
             Column::full_null(
                 arrow_field.name.clone(),
                 expected_num_rows,
-                &DataType::from_arrow_field(arrow_field),
+                &DataType::from_arrow_field(arrow_field)?,
             ),
             Bitmap::default(),
         ));
@@ -708,6 +758,9 @@ impl Pass {
         // The rows of `column` that its active dynamic conjuncts keep, `None` when
         // there is none.
         let dynamic_mask = |c: &PredicateColumn, column: &Column| -> PolarsResult<Option<Bitmap>> {
+            if c.dynamic.is_empty() {
+                return Ok(None);
+            }
             let mut mask: Option<Bitmap> = None;
             let df = column.clone().into_frame();
             for d in c.dynamic.iter().filter(|d| d.is_active()) {
@@ -890,9 +943,13 @@ impl RowGroupDecoder {
 
             let mut pass_mask: Option<Bitmap> = None;
             let mut filtered = Vec::new();
+            // A dropped column the rest predicate does not read is not needed after its own
+            // evaluation.
             for d in decoded {
                 let Some((c, kept_rows)) = d.predicate else {
-                    live_columns.push((d.source, d.column));
+                    if !self.is_dropped_early(d.source) {
+                        live_columns.push((d.source, d.column));
+                    }
                     continue;
                 };
                 let m = match &kept_rows {
@@ -905,6 +962,9 @@ impl RowGroupDecoder {
                 };
                 if let Some(m) = m {
                     pass_mask = Some(and_masks(pass_mask, m.clone()));
+                }
+                if self.is_dropped_early(d.source) {
+                    continue;
                 }
                 match kept_rows {
                     Kept::All | Kept::Masked(_) => live_columns.push((d.source, d.column)),
@@ -947,6 +1007,9 @@ impl RowGroupDecoder {
             let columns = live_columns.iter().map(|(_, c)| c.clone()).collect();
             let df = unsafe { DataFrame::new_unchecked(kept, columns) };
             let rest_mask = evaluate_mask(rest.as_ref(), &df)?;
+            drop(df);
+            // Columns only needed for the predicate are not gathered.
+            live_columns.retain(|(source, _)| !self.is_dropped(*source));
             if rest_mask.unset_bits() > 0 {
                 let rest_mask_ck =
                     BooleanChunked::from_bitmap(PlSmallStr::EMPTY, rest_mask.clone());
@@ -974,6 +1037,7 @@ impl RowGroupDecoder {
             .decode_items(
                 self.non_predicate_field_indices
                     .iter()
+                    .filter(|&&f| !self.is_dropped(Source::Field(f)))
                     .map(|&f| Item::Source(Source::Field(f)))
                     .collect(),
                 &row_group_data,
@@ -1113,14 +1177,44 @@ fn compose_masks(outer: &Bitmap, inner: &Bitmap) -> Bitmap {
     if inner.unset_bits() == 0 {
         return outer.clone();
     }
-    let mut out = MutableBitmap::from_len_zeroed(outer.len());
-    for (idx, keep) in outer.true_idx_iter().zip(inner.iter()) {
-        if keep {
-            // SAFETY: `idx` indexes `outer`, which has the same length as `out`.
-            unsafe { out.set_unchecked(idx, true) };
-        }
+    let outer_mask = BitMask::from_bitmap(outer);
+    let inner_mask = BitMask::from_bitmap(inner);
+    let fast_pdep = polars_utils::cpuid::has_fast_bmi2();
+    let mut out: Vec<u8> = Vec::with_capacity(outer.len().div_ceil(32) * 4);
+    let mut inner_idx = 0;
+    for idx in (0..outer.len()).step_by(32) {
+        let word = outer_mask.get_u32(idx);
+        let bits = inner_mask.get_u32(inner_idx);
+        inner_idx += word.count_ones() as usize;
+        let composed = if word == u32::MAX {
+            bits
+        } else {
+            deposit_u32(bits, word, fast_pdep)
+        };
+        out.extend_from_slice(&composed.to_le_bytes());
     }
-    out.freeze()
+    Bitmap::from_u8_vec(out, outer.len())
+}
+
+/// Places the low bits of `bits` at the set bits of `mask`, lowest first.
+#[inline(always)]
+fn deposit_u32(mut bits: u32, mut mask: u32, fast_pdep: bool) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if fast_pdep {
+        // SAFETY: `has_fast_bmi2` is only true when BMI2 is available.
+        return unsafe { std::arch::x86_64::_pdep_u32(bits, mask) };
+    }
+    let _ = fast_pdep;
+    let mut out = 0;
+    while mask != 0 {
+        let lowest = mask.isolate_lowest_one();
+        if bits & 1 != 0 {
+            out |= lowest;
+        }
+        bits >>= 1;
+        mask &= mask - 1;
+    }
+    out
 }
 
 fn decode_column_prefiltered(
@@ -1134,7 +1228,7 @@ fn decode_column_prefiltered(
         return Ok(Column::full_null(
             arrow_field.name.clone(),
             expected_num_rows,
-            &DataType::from_arrow_field(arrow_field),
+            &DataType::from_arrow_field(arrow_field)?,
         ));
     };
 
@@ -1200,6 +1294,7 @@ fn decode_column_prefiltered(
     Ok(series.into_column())
 }
 
+#[cfg(test)]
 mod tests {
     #[test]
     fn test_calc_cols_per_thread() {
@@ -1234,5 +1329,48 @@ mod tests {
             ],
             [usize::MAX, usize::MAX, 1, 1],
         )
+    }
+
+    use super::{Bitmap, compose_masks, deposit_u32};
+
+    fn compose_masks_reference(outer: &Bitmap, inner: &Bitmap) -> Vec<bool> {
+        let mut inner = inner.iter();
+        outer.iter().map(|o| o && inner.next().unwrap()).collect()
+    }
+
+    #[test]
+    fn test_compose_masks() {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [1, 31, 32, 33, 64, 100, 1000] {
+            for density in [0, 1, 2, 4, 8] {
+                // Set bits around both slices must not leak into the result.
+                let outer: Bitmap = (0..len + 3)
+                    .map(|_| next() % 8 < density)
+                    .chain(std::iter::repeat_n(true, 7))
+                    .collect();
+                let outer = outer.sliced(3, len);
+                let inner: Bitmap = (0..outer.set_bits() + 5)
+                    .map(|_| next() % 2 == 0)
+                    .chain(std::iter::repeat_n(true, 7))
+                    .collect();
+                let inner = inner.sliced(5, outer.set_bits());
+                let out = compose_masks(&outer, &inner);
+                assert_eq!(out.len(), len);
+                assert_eq!(
+                    out.iter().collect::<Vec<_>>(),
+                    compose_masks_reference(&outer, &inner)
+                );
+            }
+        }
+        for fast_pdep in [false, polars_utils::cpuid::has_fast_bmi2()] {
+            assert_eq!(deposit_u32(0b1011, 0b1111_0000, fast_pdep), 0b1011_0000);
+            assert_eq!(deposit_u32(0b110, 0b1010_0001, fast_pdep), 0b1010_0000);
+        }
     }
 }

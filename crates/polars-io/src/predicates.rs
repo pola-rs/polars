@@ -46,6 +46,9 @@ pub struct ColumnPredicateExpr {
     /// Lets dictionary values be compared as strings, without adding them to the categories.
     #[cfg(feature = "parquet")]
     dictionary_needles: Option<DictionaryNeedles>,
+    /// Whether `expr` can raise on some value, e.g. a strict cast.
+    #[cfg(feature = "parquet")]
+    fallible: bool,
     expr: Arc<dyn PhysicalIoExpr>,
 }
 
@@ -56,6 +59,7 @@ impl ColumnPredicateExpr {
         source_arrow_dtype: ArrowDataType,
         expr: Arc<dyn PhysicalIoExpr>,
         specialized: Option<SpecializedColumnPredicate>,
+        fallible: bool,
     ) -> Self {
         use SpecializedColumnPredicate as S;
         #[cfg(feature = "parquet")]
@@ -129,6 +133,8 @@ impl ColumnPredicateExpr {
             specialized,
             #[cfg(feature = "parquet")]
             dictionary_needles,
+            #[cfg(feature = "parquet")]
+            fallible,
             expr,
         };
         // Values that are not in an Enum are read as null, which this predicate can keep.
@@ -202,6 +208,11 @@ impl ParquetColumnExpr for ColumnPredicateExpr {
     }
 
     fn can_evaluate_null_slots(&self) -> bool {
+        // A placeholder under a null row is no value of the column, e.g. an empty string, so a
+        // predicate that can raise could raise on it.
+        if self.fallible {
+            return false;
+        }
         // Evaluating dictionary values adds them to the categories.
         self.dictionary_needles.is_some()
             || !matches!(self.source_arrow_dtype, ArrowDataType::Dictionary(..))
@@ -326,7 +337,7 @@ pub struct ColumnStatistics {
 }
 
 pub trait SkipBatchPredicate: Send + Sync {
-    fn schema(&self) -> &SchemaRef;
+    fn schema(&self) -> &Arc<Schema>;
 
     fn can_skip_batch(
         &self,
@@ -380,12 +391,9 @@ pub trait SkipBatchPredicate: Send + Sync {
 fn null_count_dtype(dtype: &DataType) -> DataType {
     match dtype {
         #[cfg(feature = "dtype-struct")]
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), null_count_dtype(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.map_values(|f| null_count_dtype(f.dtype())).into())
+        },
         _ => IDX_DTYPE,
     }
 }
@@ -396,6 +404,8 @@ pub struct ColumnPredicate {
     /// The static conjuncts, conjoined. `None` when the column only has dynamic ones.
     pub predicate: Option<Arc<dyn PhysicalIoExpr>>,
     pub specialized: Option<SpecializedColumnPredicate>,
+    /// Whether `predicate` can raise on some value, e.g. a strict cast.
+    pub fallible: bool,
     /// The conjuncts a producer sets at run time, each on its own.
     pub dynamic: Vec<DynamicColumnPredicate>,
 }
@@ -437,7 +447,7 @@ pub struct PhysicalExprWithConstCols<T> {
 }
 
 impl SkipBatchPredicate for PhysicalExprWithConstCols<Arc<dyn SkipBatchPredicate>> {
-    fn schema(&self) -> &SchemaRef {
+    fn schema(&self) -> &Arc<Schema> {
         self.child.schema()
     }
 
@@ -475,6 +485,10 @@ pub struct StagedScanIOPredicate {
     pub column_predicates: Arc<PlIndexMap<PlSmallStr, ColumnPredicate>>,
     /// The conjuncts that read no or several columns, conjoined.
     pub rest: Option<Arc<dyn PhysicalIoExpr>>,
+    /// Input columns used by `rest`. Per-file constants can remain in this set
+    /// if they were already present. Newly moved conjuncts get their columns
+    /// from the constant-column wrapper.
+    pub rest_columns: Arc<PlHashSet<PlSmallStr>>,
 }
 
 impl StagedScanIOPredicate {
@@ -493,6 +507,7 @@ impl StagedScanIOPredicate {
         }
         Self {
             column_predicates: Arc::new(column_predicates),
+            rest_columns: self.rest_columns.clone(),
             rest: rest.map(|rest| {
                 Arc::new(PhysicalExprWithConstCols {
                     constants: constants.to_vec(),

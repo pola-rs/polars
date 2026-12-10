@@ -362,6 +362,19 @@ def test_scan_ndjson_http_empty_file_range_ignored() -> None:
 
 
 @pytest.mark.slow
+def test_scan_ndjson_http_extra_key_error_omits_query_29330() -> None:
+    # A signed URL's query string carries credentials.
+    data = b'{"a": 1}\n{"a": 2, "b": 3}\n'
+    files = {"/a.ndjson": data, "/a.ndjson?X-Amz-Signature=secret": data}
+    with _http_file_server(files) as (endpoint, _):
+        url = f"{endpoint}/a.ndjson?X-Amz-Signature=secret"
+        with pytest.raises(pl.exceptions.ComputeError) as exc:
+            pl.scan_ndjson(url, infer_schema_length=1).collect()
+    assert f"in file '{endpoint}/a.ndjson'," in str(exc.value)
+    assert "secret" not in str(exc.value)
+
+
+@pytest.mark.slow
 def test_scan_ndjson_http_prefix_metrics_retried_body(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -516,6 +529,28 @@ def test_cloud_timeout_error() -> None:
             q.collect()
 
     assert "operation timed out" in str(exc.value)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op", ["scan", "sink"])
+def test_cloud_error_names_failing_path_29446(s3: CountingS3, op: str) -> None:
+    storage_options = {**s3.storage_options, "max_retries": 0}
+
+    # Builds the bucket's cached store, then removes the object for later tests.
+    df = pl.DataFrame({"x": range(10)})
+    df.lazy().sink_parquet("s3://bucket/a.parquet", storage_options=storage_options)
+    s3.client.delete_object(Bucket="bucket", Key="a.parquet")
+
+    s3.on_request = lambda environ: environ["PATH_INFO"].endswith("/b.parquet") or None
+    url = "s3://bucket/query=B/b.parquet"
+    run = (
+        pl.scan_parquet(url, storage_options=storage_options).collect
+        if op == "scan"
+        else partial(df.lazy().sink_parquet, url, storage_options=storage_options)
+    )
+
+    with pytest.raises(OSError, match=re.escape(f"(path: {url})")):
+        run()
 
 
 @pytest.mark.slow

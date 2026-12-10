@@ -1309,6 +1309,7 @@ def test_correlated_membership_in_join_on(query: str) -> None:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("join_type", ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
 @pytest.mark.parametrize(
     "condition",
@@ -1356,6 +1357,7 @@ def test_correlated_one_input_condition_in_join_on_many_rows(condition: str) -> 
         ctx.execute(f"SELECT a.id FROM a JOIN b ON {condition}").collect()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("join_type", ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
 @pytest.mark.parametrize(
     "condition",
@@ -2249,6 +2251,7 @@ def test_correlated_in_subquery_aggregate_rejected(condition: str) -> None:
         )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "nested",
     [
@@ -2861,3 +2864,212 @@ def test_nested_subquery_reading_outermost_query() -> None:
     with pytest.raises(pl.exceptions.SQLInterfaceError) as exc:
         ctx.execute(query, eager=True)
     assert "named 'a'" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT a, (SELECT b.v FROM (SELECT o.a * 10 AS v) AS b) AS r FROM t AS o",
+            [(1, 10), (2, 20), (3, 30), (4, 40)],
+        ),
+        (
+            """
+            SELECT a, (SELECT MAX(s.x) FROM (SELECT x FROM u WHERE u.k = o.a) AS s) AS r
+            FROM t AS o
+            """,
+            [(1, 6), (2, 7), (3, 8), (4, None)],
+        ),
+        (
+            """
+            SELECT a, (
+                SELECT COUNT(*) FROM (SELECT x AS y FROM u WHERE u.k = o.a) AS s
+                WHERE s.y > 5
+            ) AS r FROM t AS o
+            """,
+            [(1, 1), (2, 1), (3, 1), (4, 0)],
+        ),
+        (
+            "SELECT a, (SELECT MIN(x) FROM (SELECT u.x FROM u WHERE u.k = o.a) AS s) AS r FROM t AS o",
+            [(1, 5), (2, 7), (3, 8), (4, None)],
+        ),
+        (
+            """
+            SELECT a, NULL AS r FROM t AS o
+            WHERE (SELECT MAX(s.x) FROM (SELECT x FROM u WHERE u.k = o.a) AS s) > 6
+            """,
+            [(2, None), (3, None)],
+        ),
+        (
+            "SELECT a, (SELECT b.v FROM (SELECT a * 10 AS v) AS b) AS r FROM t AS o",
+            [(1, 10), (2, 20), (3, 30), (4, 40)],
+        ),
+        (
+            """
+            SELECT a, (
+                SELECT MIN(s.y) FROM (SELECT x AS y FROM u WHERE k = a) AS s
+            ) AS r FROM t AS o
+            """,
+            [(1, 5), (2, 7), (3, 8), (4, None)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_scalar_subquery_derived_table_reads_outer(
+    query: str, expected: list[tuple[int, int | None]], engine: EngineType
+) -> None:
+    ctx = pl.SQLContext(
+        t=pl.DataFrame({"a": [1, 2, 3, 4]}),
+        u=pl.DataFrame({"k": [1, 1, 2, 3], "x": [5, 6, 7, 8]}),
+    )
+    res = ctx.execute(query).sort("a").collect(engine=engine)
+    assert res.rows() == expected
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # A limit of the derived table applies per outer row.
+        """
+        SELECT a, (
+            SELECT SUM(s.x) FROM (SELECT x FROM u WHERE u.k = o.a ORDER BY x LIMIT 1) AS s
+        ) AS r FROM t AS o
+        """,
+        # The aggregate of a value of the outer row would aggregate the outer query.
+        "SELECT a, (SELECT MAX(b.v) FROM (SELECT o.a * 10 AS v FROM u) AS b) AS r FROM t AS o",
+        # `u.k` reads the outer `u`, not the relation of the derived table.
+        """
+        SELECT o.a, (
+            SELECT MAX(s.x) FROM (SELECT x FROM u WHERE u.k = o.a) AS s WHERE s.x > u.k
+        ) AS r FROM t AS o CROSS JOIN (SELECT 5 AS k) AS u
+        """,
+        # An item that is not read must still resolve.
+        "SELECT a, (SELECT COUNT(*) FROM (SELECT o.b AS v FROM u) AS d) AS r FROM t AS o",
+        # The selector reads the columns of the derived table.
+        """
+        SELECT a, (
+            SELECT MAX(COLUMNS('^x$')) FROM (SELECT k AS x FROM u WHERE u.k = o.a) AS d
+        ) AS r FROM t AS o
+        """,
+    ],
+)
+def test_scalar_subquery_derived_table_reads_outer_unsupported(query: str) -> None:
+    ctx = pl.SQLContext(
+        t=pl.DataFrame({"a": [1, 2, 3, 4]}),
+        u=pl.DataFrame({"k": [1, 1, 2, 3], "x": [5, 6, 7, 8]}),
+    )
+    with pytest.raises(pl.exceptions.SQLInterfaceError, match="named 'o'"):
+        ctx.execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            """
+            SELECT a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a = o.a)
+                ) AS s
+            ) AS n FROM t AS o
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a <= o.a)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # The `o` of the derived table in the nested query is visible only there.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM (SELECT a FROM t AS o) AS i
+                    WHERE i.a = m.a AND i.a = o.a
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        # `rec.a` reads the outer row, and the struct column `rec` in the nested query.
+        (
+            """
+            SELECT rec.a, x.n FROM t AS rec, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE m.a <= rec.a AND EXISTS (SELECT 1 FROM v AS i WHERE rec.a = 2)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # `x.a` reads the outer row, as the column `x` of `u` is no struct.
+        (
+            """
+            SELECT x.a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.k = x.a)
+                ) AS s
+            ) AS n FROM t AS x
+            """,
+            [(1, 1), (2, 1), (3, 0)],
+        ),
+        # The `o` of the nested query is its own relation.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS o WHERE o.a = m.a)
+            ) AS x
+            """,
+            [(1, 3), (2, 3), (3, 3)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM u WHERE u.k = m.a AND EXISTS (
+                        SELECT 1 FROM t AS z WHERE z.a = u.k AND z.a <= o.a
+                    )
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 2)],
+        ),
+        (
+            """
+            SELECT o.a, x.v FROM t AS o, LATERAL (
+                SELECT m.a AS v FROM t AS m
+                WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.x > o.a + 4)
+            ) AS x
+            """,
+            [(1, 3), (2, 1), (2, 3), (3, 1), (3, 2), (3, 3)],
+        ),
+        (
+            "SELECT a, (SELECT MAX(s.a) FROM (SELECT * FROM t AS m WHERE m.a < o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, None), (2, 1), (3, 2)],
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM (SELECT x FROM u WHERE u.k = o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, 2), (2, 1), (3, 0)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_exists_in_derived_table_reads_outer(
+    query: str, expected: list[tuple[int, int | None]], engine: EngineType
+) -> None:
+    ctx = pl.SQLContext(
+        t=pl.DataFrame({"a": [1, 2, 3]}),
+        u=pl.DataFrame({"k": [1, 1, 2, None], "x": [5, 6, 7, 8]}),
+        v=pl.DataFrame({"rec": [{"a": 2}]}),
+    )
+    res = ctx.execute(query).collect(engine=engine)
+    assert sorted(res.rows(), key=str) == expected

@@ -1479,6 +1479,20 @@ def test_join_coalesce(how: JoinStrategy) -> None:
     assert out.columns == ["a", "b", "c"]
 
 
+def test_full_join_coalesce_repeated_left_key_upcast() -> None:
+    left = pl.LazyFrame(
+        {"a": pl.Series([1, 2, 3], dtype=pl.Int32), "l": ["x", "y", "z"]}
+    )
+    right = pl.LazyFrame({"b": [1, 2, 4], "c": [1, 5, 4]})
+    q = left.join(
+        right, left_on=["a", "a"], right_on=["b", "c"], how="full", coalesce=True
+    )
+    expected = pl.DataFrame(
+        {"a": [1, 2, 3, 2, 4], "l": ["x", "y", "z", None, None]},
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+
 @pytest.mark.parametrize("how", ["left", "inner", "full"])
 def test_join_empties(how: JoinStrategy) -> None:
     df1 = pl.DataFrame({"col1": [], "col2": [], "col3": []})
@@ -1813,6 +1827,7 @@ def test_join_preserve_order_full() -> None:
     ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "dtypes",
     [
