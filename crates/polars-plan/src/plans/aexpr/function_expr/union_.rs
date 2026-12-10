@@ -19,7 +19,7 @@ impl IRUnionFunction {
                 let DataType::Union(fields) = dtype else {
                     unreachable!()
                 };
-                let expected = fields[fields.try_index_of(variant)?].dtype();
+                let expected = fields.variant(fields.try_index_of(variant)?).dtype();
                 // Type coercion casts these to the variant's dtype.
                 polars_ensure!(
                     value_fits(input, expected),
@@ -35,7 +35,7 @@ impl IRUnionFunction {
             };
             Ok(match self {
                 Self::Tag => fields.tag_dtype(),
-                Self::Field(name) => fields[fields.try_index_of(name)?].dtype().clone(),
+                Self::Field(name) => fields.variant(fields.try_index_of(name)?).dtype().clone(),
                 Self::Value { .. } => unreachable!(),
             })
         })
@@ -86,8 +86,8 @@ pub(crate) fn value_fits(input: &DataType, to: &DataType) -> bool {
         (DataType::Struct(input), DataType::Struct(to)) => {
             input.len() == to.len()
                 && input
-                    .iter()
-                    .zip(to)
+                    .iter_field_refs()
+                    .zip(to.iter_field_refs())
                     .all(|(i, t)| i.name() == t.name() && value_fits(i.dtype(), t.dtype()))
         },
         _ => false,

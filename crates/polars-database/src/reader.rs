@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     fn bigquery_reader_round_trips_json_with_unobserved_leaves() {
         let json_dtype = |leaf: DataType| {
-            DataType::List(Box::new(DataType::Struct(vec![
+            DataType::List(Box::new(DataType::new_struct(vec![
                 Field::new("n".into(), DataType::Int64),
                 Field::new("a".into(), leaf),
             ])))
@@ -1231,10 +1231,10 @@ mod tests {
         );
         config
             .bigquery_sampled_schema
-            .insert("j".into(), json_dtype(DataType::Null));
+            .with_column("j".into(), json_dtype(DataType::Null));
         config
             .bigquery_sampled_schema
-            .insert("empty".into(), DataType::Null);
+            .with_column("empty".into(), DataType::Null);
 
         let schema = config.schema.clone();
         let reader = ReaderBuilder::new(Arc::new(config), schema.clone());

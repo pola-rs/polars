@@ -253,23 +253,10 @@ impl IRFunctionExpr {
             }),
             AsList => mapper.map_to_list_of_dtypes(),
             #[cfg(feature = "dtype-struct")]
-            AsStruct => {
-                let mut field_names = PlIndexSet::with_capacity(fields.len() - 1);
-                let struct_fields = fields
-                    .iter()
-                    .map(|f| {
-                        polars_ensure!(
-                            field_names.insert(f.name.as_str()),
-                            duplicate_field = f.name()
-                        );
-                        Ok(f.clone())
-                    })
-                    .collect::<PolarsResult<Vec<_>>>()?;
-                Ok(Field::new(
-                    fields[0].name().clone(),
-                    DataType::Struct(struct_fields),
-                ))
-            },
+            AsStruct => Ok(Field::new(
+                fields[0].name().clone(),
+                DataType::try_new_struct(fields.to_vec())?,
+            )),
             #[cfg(feature = "top_k")]
             TopK { .. } => mapper.with_same_dtype(),
             #[cfg(feature = "top_k")]
@@ -280,13 +267,13 @@ impl IRFunctionExpr {
                 parallel: _,
                 name,
                 normalize,
-            } => mapper.map_dtype(|dt| {
+            } => mapper.try_map_dtype(|dt| {
                 let count_dt = if *normalize {
                     DataType::Float64
                 } else {
                     IDX_DTYPE
                 };
-                DataType::Struct(vec![
+                DataType::try_new_struct(vec![
                     Field::new(fields[0].name().clone(), dt.clone()),
                     Field::new(name.clone(), count_dt),
                 ])
@@ -337,7 +324,7 @@ impl IRFunctionExpr {
                         ));
                     }
                     fields.push(Field::new(PlSmallStr::from_static("count"), IDX_DTYPE));
-                    mapper.with_dtype(DataType::Struct(fields))
+                    mapper.with_dtype(DataType::new_struct(fields))
                 } else {
                     mapper.with_dtype(IDX_DTYPE)
                 }
@@ -496,7 +483,7 @@ impl IRFunctionExpr {
                     cut_labels.iter().map(|s| s.as_str()),
                 )?);
                 if *include_breaks {
-                    let struct_dt = DataType::Struct(vec![
+                    let struct_dt = DataType::new_struct(vec![
                         Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                         Field::new(PlSmallStr::from_static("category"), enum_dtype),
                     ]);
@@ -528,7 +515,7 @@ impl IRFunctionExpr {
                 include_breaks: true,
                 ..
             } => {
-                let struct_dt = DataType::Struct(vec![
+                let struct_dt = DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                     Field::new(
                         PlSmallStr::from_static("category"),
@@ -558,7 +545,7 @@ impl IRFunctionExpr {
                 }
                 // The input has been converted to the correct type during DSL -> IR conversion.
                 let bound = mapper.args()[0].dtype().clone();
-                mapper.with_dtype(DataType::Struct(vec![
+                mapper.with_dtype(DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("bin"), bin_dtype),
                     Field::new(PlSmallStr::from_static("left"), bound.clone()),
                     Field::new(PlSmallStr::from_static("right"), bound),
@@ -566,7 +553,7 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "rle")]
             RLE => mapper.map_dtype(|dt| {
-                DataType::Struct(vec![
+                DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("len"), IDX_DTYPE),
                     Field::new(PlSmallStr::from_static("value"), dt.clone()),
                 ])
@@ -596,13 +583,12 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "dtype-struct")]
             CumReduceHorizontal { return_dtype, .. } => match return_dtype {
-                None => mapper.with_dtype(DataType::Struct(fields.to_vec())),
-                Some(dtype) => mapper.with_dtype(DataType::Struct(
+                None => mapper.with_dtype(DataType::try_new_struct(fields.to_vec())?),
+                Some(dtype) => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
-                        .map(|f| Field::new(f.name().clone(), dtype.clone()))
-                        .collect(),
-                )),
+                        .map(|f| Field::new(f.name().clone(), dtype.clone())),
+                )?),
             },
             #[cfg(feature = "dtype-struct")]
             CumFoldHorizontal {
@@ -610,20 +596,18 @@ impl IRFunctionExpr {
                 include_init,
                 ..
             } => match return_dtype {
-                None => mapper.with_dtype(DataType::Struct(
+                None => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
                         .skip(usize::from(!include_init))
-                        .map(|f| Field::new(f.name().clone(), fields[0].dtype().clone()))
-                        .collect(),
-                )),
-                Some(dtype) => mapper.with_dtype(DataType::Struct(
+                        .map(|f| Field::new(f.name().clone(), fields[0].dtype().clone())),
+                )?),
+                Some(dtype) => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
                         .skip(usize::from(!include_init))
-                        .map(|f| Field::new(f.name().clone(), dtype.clone()))
-                        .collect(),
-                )),
+                        .map(|f| Field::new(f.name().clone(), dtype.clone())),
+                )?),
             },
 
             MaxHorizontal => mapper.map_to_supertype(),
@@ -676,7 +660,9 @@ impl IRFunctionExpr {
                 Ok(Field::new(PlSmallStr::from_static("row_encoded"), dtype))
             }),
             #[cfg(feature = "dtype-struct")]
-            RowDecode { fields, .. } => mapper.with_dtype(DataType::Struct(fields.to_vec())),
+            RowDecode { fields, .. } => {
+                mapper.with_dtype(DataType::try_new_struct(fields.to_vec())?)
+            },
             DynamicPred { .. } | DynamicSkipBatch { .. } => mapper.with_dtype(DataType::Boolean),
         }
     }

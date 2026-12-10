@@ -64,7 +64,7 @@ pub(crate) fn union_from_arrow(
             .enumerate()
             .all(|(i, m)| m.is_none_or(|m| m == Some(i)));
 
-    let dtype = DataType::Union(UnionFields::try_new(kept_fields)?);
+    let dtype = DataType::try_new_union(kept_fields)?;
     let arrow_dtype = dtype.to_physical_arrow(CompatLevel::newest());
     let n = kept_children.len();
 

@@ -150,8 +150,11 @@ fn whole_dataset_scan(ir: &IR) -> Option<(&PythonDatasetProvider, &Schema)> {
     let FileScanIR::PythonDataset { dataset_object, .. } = scan_type.as_ref() else {
         return None;
     };
-    (args.row_index.is_none() && args.pre_slice.is_none() && args.include_file_paths.is_none())
-        .then_some((dataset_object.as_ref(), file_info.schema.as_ref()))
+    (args.row_index.is_none()
+        && args.pre_slice.is_none()
+        && args.include_file_paths.is_none()
+        && args.derived_columns().next().is_none())
+    .then_some((dataset_object.as_ref(), file_info.schema.as_ref()))
 }
 
 /// Collects the aggregates under `node`. Anything besides literals, casts and arithmetic

@@ -126,8 +126,10 @@ impl StackOptimizer {
                                 .to_field_impl(&ToFieldContext::new(expr_arena, schema))?;
 
                             let mut eval_schema = (**schema).clone();
-                            eval_schema
-                                .insert(get_pl_structfields_name(), struct_field.dtype().clone());
+                            eval_schema.with_column(
+                                get_pl_structfields_name(),
+                                struct_field.dtype().clone(),
+                            );
                             let eval_schema_idx = schema_stack.len();
                             schema_stack.push(Arc::new(eval_schema));
 
@@ -156,8 +158,10 @@ impl StackOptimizer {
                             exprs.extend(default.map(|d| (d, schema_idx, false)));
                             for (name, arm) in names.iter().zip(arms).rev() {
                                 let mut arm_schema = (*schema_stack[schema_idx]).clone();
-                                let variant = fields[fields.try_index_of(name)?].dtype().clone();
-                                arm_schema.insert(crate::constants::get_pl_element_name(), variant);
+                                let variant =
+                                    fields.variant(fields.try_index_of(name)?).dtype().clone();
+                                arm_schema
+                                    .with_column(crate::constants::get_pl_element_name(), variant);
                                 exprs.push((arm, schema_stack.len(), false));
                                 schema_stack.push(Arc::new(arm_schema));
                             }

@@ -128,7 +128,7 @@ where
             },
             Struct(fields) => IpcField {
                 fields: fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|x| self.dtype_to_ipc_field(x.dtype()))
                     .collect(),
                 dictionary_id: None,

@@ -496,7 +496,10 @@ impl OptimizationRule for TypeCoercionRule {
                 let DataType::Union(fields) = dtype else {
                     unreachable!()
                 };
-                let to = fields[fields.try_index_of(variant)?].dtype().clone();
+                let to = fields
+                    .variant(fields.try_index_of(variant)?)
+                    .dtype()
+                    .clone();
                 let from = try_get_dtype(expr_arena, input[0].node(), schema)?;
                 if from == to || !union_value_fits(&from, &to) {
                     return Ok(None);
@@ -1783,8 +1786,10 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             if to_fields.len() != from_fields.len() {
                 false
             } else {
-                return to_fields.iter().zip(from_fields.iter()).try_for_each(
-                    |(to_field, from_field)| {
+                return to_fields
+                    .iter_field_refs()
+                    .zip(from_fields.iter_field_refs())
+                    .try_for_each(|(to_field, from_field)| {
                         polars_ensure!(
                             to_field.name == from_field.name,
                             InvalidOperation:
@@ -1792,9 +1797,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
                             from,
                             to
                         );
-                        can_cast_to_lossless(&to_field.dtype, &from_field.dtype)
-                    },
-                );
+                        can_cast_to_lossless(to_field.dtype, from_field.dtype)
+                    });
             }
         },
         _ => false,

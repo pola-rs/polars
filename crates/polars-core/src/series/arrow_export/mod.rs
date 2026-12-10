@@ -263,7 +263,7 @@ impl ToArrowConverter {
 
                 self.attach_pl_field_metadata(
                     struct_fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|x| x.dtype())
                         .zip(arrow_struct_fields.iter_mut()),
                 );
@@ -271,7 +271,7 @@ impl ToArrowConverter {
                 let values: Vec<ArrayRef> = arr
                     .values()
                     .iter()
-                    .zip(struct_fields.iter())
+                    .zip(struct_fields.iter_field_refs())
                     .zip(arrow_struct_fields.iter())
                     .map(|((values, pl_field), arrow_field)| {
                         self.array_to_arrow(
@@ -294,7 +294,7 @@ impl ToArrowConverter {
                     && u.fields.len() == union_fields.len()
                     && u.fields
                         .iter()
-                        .zip(union_fields)
+                        .zip(union_fields.iter())
                         .all(|(a, p)| a.name == *p.name()) =>
             {
                 use polars_arrow::array::LargeUnionArray;
@@ -318,7 +318,7 @@ impl ToArrowConverter {
                     |t, child| {
                         self.array_to_arrow(
                             child,
-                            union_fields[t].dtype(),
+                            union_fields.variant(t).dtype(),
                             Cow::Borrowed(&arrow_fields[t]),
                         )
                     },

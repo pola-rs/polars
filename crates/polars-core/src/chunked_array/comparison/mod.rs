@@ -941,7 +941,7 @@ fn union_scalar_helper(
         };
     }
     let (t, pos) = scalar_arr.index(i);
-    let dtype = a.union_fields()[t].dtype();
+    let dtype = a.union_fields().variant(t).dtype();
     let child = |arr: &dyn Array, offset: usize, len: usize| {
         // SAFETY: the children of a union have the physical dtypes of its variants.
         unsafe {

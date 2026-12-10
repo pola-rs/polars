@@ -392,7 +392,7 @@ def _union_variants(inner: SearchStrategy[DataType]) -> SearchStrategy[list[Data
     )
 
 
-def _map_key_dtypes() -> SearchStrategy[DataTypeClass]:
+def _map_key_dtypes() -> SearchStrategy[PolarsDataType]:
     """Flat dtypes usable as a Map key.
 
     Excludes `Null`, which is never a valid key, and the floats: Python dicts treat

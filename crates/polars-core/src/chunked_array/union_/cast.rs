@@ -33,7 +33,7 @@ impl UnionChunked {
     fn cast_variants(
         &self,
         dtype: &DataType,
-        to_fields: &[Field],
+        to_fields: &UnionFields,
         options: CastOptions,
     ) -> PolarsResult<Series> {
         let from_fields = self.union_fields();
@@ -46,7 +46,7 @@ impl UnionChunked {
         let recast: Vec<bool> = from_fields
             .iter()
             .zip(&target)
-            .map(|(f, &t)| !f.dtype().widens_to(to_fields[t].dtype()))
+            .map(|(f, &t)| !f.dtype().widens_to(to_fields.variant(t).dtype()))
             .collect();
         let arrow_dtype = dtype.to_physical_arrow(CompatLevel::newest());
         let cast_child = |child: ArrayRef, from: &DataType, to: &DataType, options| {
@@ -99,8 +99,8 @@ impl UnionChunked {
                         let nulls = values.null_count();
                         let cast = cast_child(
                             values,
-                            from_fields[s].dtype(),
-                            to_fields[target[s]].dtype(),
+                            from_fields.variant(s).dtype(),
+                            to_fields.variant(target[s]).dtype(),
                             options,
                         )?;
                         newly_null |= cast.null_count() > nulls;
@@ -127,7 +127,7 @@ impl UnionChunked {
                         continue;
                     }
                     let child = arr.fields()[s].clone();
-                    let (from, to) = (from_fields[s].dtype(), to_fields[t].dtype());
+                    let (from, to) = (from_fields.variant(s).dtype(), to_fields.variant(t).dtype());
                     children[t] = Some(if from == to {
                         child
                     } else {
@@ -137,7 +137,7 @@ impl UnionChunked {
                 }
                 let children = children
                     .into_iter()
-                    .zip(to_fields)
+                    .zip(to_fields.iter())
                     .map(|(c, f)| {
                         c.unwrap_or_else(|| {
                             new_empty_array(f.dtype().to_physical_arrow(CompatLevel::newest()))
@@ -206,7 +206,7 @@ impl UnionChunked {
                     Series::from_chunks_and_dtype_unchecked(
                         PlSmallStr::EMPTY,
                         vec![values],
-                        fields[s].dtype(),
+                        fields.variant(s).dtype(),
                     )
                 };
                 strings.append_owned(

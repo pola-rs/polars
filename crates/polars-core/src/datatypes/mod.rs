@@ -296,7 +296,7 @@ unsafe impl PolarsDataType for StructType {
     where
         Self: Sized,
     {
-        DataType::Struct(vec![])
+        DataType::Struct(Default::default())
     }
 }
 

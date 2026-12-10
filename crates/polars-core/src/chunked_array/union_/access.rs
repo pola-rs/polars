@@ -1,5 +1,8 @@
 //! Building a union from one variant, and reading the variant and the values of a union.
-use polars_arrow::array::{ChildPositions, LargeUnionArray, PrimitiveArray, new_empty_array};
+#[cfg(feature = "dtype-categorical")]
+use polars_arrow::array::PrimitiveArray;
+use polars_arrow::array::{ChildPositions, LargeUnionArray, new_empty_array};
+#[cfg(feature = "dtype-struct")]
 use polars_arrow::bitmap::Bitmap;
 use polars_buffer::Buffer;
 use polars_compute::gather::gather_child;
@@ -17,7 +20,7 @@ impl UnionFields {
 
     /// The index of the variant called `name`.
     pub fn try_index_of(&self, name: &str) -> PolarsResult<usize> {
-        self.iter().position(|f| f.name() == name).ok_or_else(|| {
+        self.index_of(name).ok_or_else(|| {
             polars_err!(
                 StructFieldNotFound: "union has no variant `{name}`; the variants are [{}]",
                 self.iter().map(|f| format!("`{}`", f.name())).collect::<Vec<_>>().join(", ")
@@ -33,7 +36,7 @@ impl UnionChunked {
         let DataType::Union(fields) = dtype else {
             polars_bail!(InvalidOperation: "expected a Union dtype, got `{dtype}`");
         };
-        let field = &fields[variant];
+        let field = fields.variant(variant);
         polars_ensure!(
             values.dtype() == field.dtype(),
             SchemaMismatch: "variant `{}` of `{dtype}` has dtype `{}`, got `{}`",
@@ -145,7 +148,7 @@ impl UnionChunked {
 
     /// The values of `variant`: null for null rows and rows of other variants.
     pub fn variant(&self, variant: usize) -> Series {
-        let field = &self.union_fields()[variant];
+        let field = self.union_fields().variant(variant);
         let chunks = self
             .downcast_iter()
             .map(|arr| {
@@ -264,7 +267,7 @@ impl Series {
             DataType::Union(fields) => {
                 let ca = self.union()?;
                 let members = (0..fields.len())
-                    .map(|t| rec(ca.variant(t).with_name(fields[t].name().clone())))
+                    .map(|t| rec(ca.variant(t).with_name(fields.variant(t).name().clone())))
                     .collect::<PolarsResult<Vec<_>>>()?;
                 // A null row is a null struct rather than one with null members, so that readers
                 // that see the struct see a null member for every variant but the row's.
@@ -295,8 +298,8 @@ impl Series {
                     unreachable!()
                 };
                 let dtype = DataType::Map(
-                    Box::new(kv[0].dtype().clone()),
-                    Box::new(kv[1].dtype().clone()),
+                    Box::new(kv.get_at_index(0).unwrap().1.clone()),
+                    Box::new(kv.get_at_index(1).unwrap().1.clone()),
                 );
                 // SAFETY: replacing unions by structs keeps the entries, and with them the keys.
                 unsafe { MapChunked::from_storage_unchecked(dtype, storage) }.into_series()

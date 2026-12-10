@@ -609,3 +609,53 @@ def test_merge_sorted_row_index_29052() -> None:
             lf.with_row_index("i").collect(engine="streaming").drop("i"),
             expected,
         )
+
+
+@pytest.mark.parametrize("n_left_nulls", [7, 8])
+def test_merge_sorted_maintain_order_leading_nulls_across_morsels(
+    n_left_nulls: int,
+) -> None:
+    left = pl.DataFrame(
+        {"k": [None] * n_left_nulls + [1] * (1024 - n_left_nulls), "side": "l"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+    right = pl.DataFrame(
+        {"k": [None] * 6 + [1] + [2] * 1017, "side": "r"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+
+    with pl.Config(streaming_chunk_size=4):
+        out = (
+            left.lazy()
+            .merge_sorted(right.lazy(), key="k", maintain_order=True)
+            .collect()
+        )
+
+    expected = pl.concat([left, right]).sort("k", "side", maintain_order=True)
+    assert_frame_equal(out, expected)
+
+
+def test_merge_sorted_maintain_order_trailing_nulls_across_morsels() -> None:
+    # Note that this behavior is *not* actually supported by polars. We just want to
+    # get a heads-up when it breaks.
+    left = pl.DataFrame(
+        {"k": [1] * 4 + [None] * 1020, "side": "l"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+    right = pl.DataFrame(
+        {"k": [2] * 7 + [None] * 1017, "side": "r"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+
+    # Only the streaming engine accepts trailing nulls.
+    with pl.Config(streaming_chunk_size=4):
+        out = (
+            left.lazy()
+            .merge_sorted(right.lazy(), key="k", maintain_order=True)
+            .collect(engine="streaming")
+        )
+
+    expected = pl.concat([left, right]).sort(
+        "k", "side", nulls_last=True, maintain_order=True
+    )
+    assert_frame_equal(out, expected)

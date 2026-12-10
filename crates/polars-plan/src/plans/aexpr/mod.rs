@@ -238,7 +238,7 @@ pub enum AExpr {
         options: FunctionOptions,
         fmt_str: Box<PlSmallStr>,
         /// Resolved when converting from the DSL, as it can depend on the input dtypes.
-        output_field: FieldRef,
+        output_field: Arc<Field>,
     },
     /// Evaluates the `evaluation` expression on the output of the `expr`.
     ///

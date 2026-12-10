@@ -155,6 +155,23 @@ impl<T: fmt::Debug + Clone + TotalOrd> FinalizedSketch<T> {
         Some(&self.items[idx])
     }
 
+    /// Estimates how many ingested items are below `item`, or at or below it if `inclusive`.
+    ///
+    /// The estimate is within `error * n` of the true count w.p. >= 1 - `failure_probability`
+    /// for a *single* query value. It lies in `0..=num_items()`.
+    pub fn estimate_rank(&self, item: &T, inclusive: bool) -> u64 {
+        let idx = match inclusive {
+            false => self.items.partition_point(|x| x.tot_lt(item)),
+            true => self.items.partition_point(|x| x.tot_le(item)),
+        };
+        let weight_below = match (&self.cum_weight, idx) {
+            (_, 0) => 0,
+            (Some(cum_weight), _) => cum_weight[idx - 1],
+            (None, _) => idx as u64,
+        };
+        (weight_below + self.weight_factor / 2) / self.weight_factor
+    }
+
     /// Split into the retained items and each item's individual weight.
     fn into_items_and_weights(self) -> (Vec<T>, Vec<u64>) {
         let items = self.items.into_vec();
@@ -1757,6 +1774,136 @@ mod tests {
                         "{method:?} with chunks of {chunk_size}: q={q} estimated {estimate}"
                     );
                 }
+            }
+        }
+    }
+
+    /// 2^-96: small enough to make a flake impossible, even over many queries.
+    const NEGLIGIBLE_FAILURE_PROBABILITY: f64 = 1.0 / (1u128 << 96) as f64;
+
+    const METHODS: [ApproxQuantileMethod; 4] = [
+        ApproxQuantileMethod::KLL,
+        ApproxQuantileMethod::ReqSketch { hra: false },
+        ApproxQuantileMethod::ReqSketch { hra: true },
+        ApproxQuantileMethod::DoubleReqSketch,
+    ];
+
+    /// `n` scrambled items in `0..n / 4`, so every value occurs about four times.
+    fn scrambled_items(n: u64) -> Vec<u64> {
+        (0..n)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % (n / 4))
+            .collect()
+    }
+
+    fn sketch_of(method: &ApproxQuantileMethod, error: f64, items: &[u64]) -> FinalizedSketch<u64> {
+        let mut sketch = Sketch::new(method, error, NEGLIGIBLE_FAILURE_PROBABILITY);
+        sketch.update::<u64>(items.iter());
+        sketch.finalize()
+    }
+
+    fn true_rank(sorted: &[u64], item: u64, inclusive: bool) -> u64 {
+        match inclusive {
+            false => sorted.partition_point(|x| *x < item) as u64,
+            true => sorted.partition_point(|x| *x <= item) as u64,
+        }
+    }
+
+    /// Assert every rank estimate of `sketch` is within `error * n` of the rank in `sorted`.
+    fn assert_ranks_within_bound(sketch: &FinalizedSketch<u64>, sorted: &[u64], error: f64) {
+        let n = sorted.len() as u64;
+        assert_eq!(sketch.num_items(), n);
+        let max_item = *sorted.last().unwrap();
+        let step = usize::max(1, max_item as usize / 500);
+        for item in (0..=max_item + 1).step_by(step) {
+            for inclusive in [false, true] {
+                let estimate = sketch.estimate_rank(&item, inclusive);
+                let truth = true_rank(sorted, item, inclusive);
+                assert!(estimate <= n);
+                assert!(
+                    estimate.abs_diff(truth) as f64 <= error * n as f64,
+                    "item {item} (inclusive: {inclusive}): estimated {estimate}, true rank {truth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_rank_is_exact_without_compaction() {
+        let items = [5u64, 3, 9, 3, 3, 7, 1, 9];
+        let mut sorted = items.to_vec();
+        sorted.sort();
+        for method in METHODS {
+            let sketch = sketch_of(&method, 0.01, &items);
+            assert!(sketch.cum_weight.is_none());
+            // Below the minimum, a run of duplicates, absent, the maximum, above the maximum.
+            for item in [0, 1, 3, 4, 9, 10] {
+                for inclusive in [false, true] {
+                    assert_eq!(
+                        sketch.estimate_rank(&item, inclusive),
+                        true_rank(&sorted, item, inclusive),
+                        "{method:?}: item {item} (inclusive: {inclusive})"
+                    );
+                }
+            }
+        }
+
+        let empty = sketch_of(&ApproxQuantileMethod::KLL, 0.01, &[]);
+        assert_eq!(empty.estimate_rank(&0, false), 0);
+        assert_eq!(empty.estimate_rank(&0, true), 0);
+    }
+
+    #[test]
+    fn estimate_rank_is_within_bound() {
+        const N: u64 = 100_000;
+        const ERROR: f64 = 0.05;
+        let items = scrambled_items(N);
+        let mut sorted = items.clone();
+        sorted.sort();
+        for method in METHODS {
+            let sketch = sketch_of(&method, ERROR, &items);
+            assert!(sketch.cum_weight.is_some(), "{method:?} did not compact");
+            assert_ranks_within_bound(&sketch, &sorted, ERROR);
+        }
+    }
+
+    #[test]
+    fn estimate_rank_is_within_bound_after_union() {
+        const N: u64 = 100_000;
+        const ERROR: f64 = 0.05;
+        let items = scrambled_items(N);
+        let mut sorted = items.clone();
+        sorted.sort();
+        let split = N / 4 / 3;
+        let parts = [
+            items.iter().copied().filter(|x| *x < split).collect_vec(),
+            items.iter().copied().filter(|x| *x >= split).collect_vec(),
+        ];
+        // `DoubleReqSketch` halves have a weight factor of 2.
+        for method in [
+            ApproxQuantileMethod::KLL,
+            ApproxQuantileMethod::DoubleReqSketch,
+        ] {
+            let sketch = FinalizedSketch::union(
+                parts.iter().map(|p| sketch_of(&method, ERROR, p)).collect(),
+            );
+            assert_ranks_within_bound(&sketch, &sorted, ERROR);
+        }
+    }
+
+    #[test]
+    fn estimate_rank_inverts_estimate_at_rank() {
+        const N: u64 = 100_000;
+        let items = scrambled_items(N);
+        for method in METHODS {
+            let sketch = sketch_of(&method, 0.05, &items);
+            for rank in (0..N).step_by(97) {
+                let item = sketch.estimate_at_rank(rank).unwrap();
+                let below = sketch.estimate_rank(item, false);
+                let at_or_below = sketch.estimate_rank(item, true);
+                assert!(
+                    below <= rank + 1 && rank <= at_or_below,
+                    "{method:?}: rank {rank} gave {item}, which has rank {below}..{at_or_below}"
+                );
             }
         }
     }

@@ -97,3 +97,10 @@ def test_no_dynamic_predicate_pushdown_28629(engine: EngineType) -> None:
 
     assert received
     assert not any("dynamic_pred" in str(p) for p in received if p is not None)
+
+
+def test_io_source_pyarrow_schema_duplicate_names() -> None:
+    pa = pytest.importorskip("pyarrow")
+    schema = pa.schema([("a", pa.int64()), ("a", pa.string())])
+    with pytest.raises(pl.exceptions.DuplicateError):
+        register_io_source(lambda *_: iter([]), schema=schema)  # type: ignore[arg-type]

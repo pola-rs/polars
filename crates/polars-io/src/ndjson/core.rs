@@ -330,8 +330,8 @@ pub fn parse_ndjson(
     // columns are parsed in source order.
     let decoded = |dt: &DataType| dt.contains_map() || dt.contains_union();
     let has_map = schema.iter_values().any(|dt| dt.contains_map());
-    let guide_dtype = has_map
-        .then(|| DataType::Struct(schema.iter_fields().collect()).to_arrow(CompatLevel::newest()));
+    let guide_dtype =
+        has_map.then(|| DataType::Struct(schema.clone().into()).to_arrow(CompatLevel::newest()));
     let guide = guide_dtype.as_ref().map(TapeGuide::new);
     let decode_schema: Option<Schema> = schema.iter_values().any(decoded).then(|| {
         schema

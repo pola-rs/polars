@@ -214,7 +214,7 @@ impl ConversionOptimizer {
                     .map_err(|e| add_context(e, expr_arena))?;
 
                 let mut schema = schema.clone();
-                schema.insert(get_pl_structfields_name(), struct_dtype);
+                schema.with_column(get_pl_structfields_name(), struct_dtype);
                 self.schemas.push(schema);
                 for e in evaluation {
                     self.scratch
@@ -242,8 +242,8 @@ impl ConversionOptimizer {
                 };
                 for (name, arm) in names.iter().zip(arms) {
                     let mut schema = schema.clone();
-                    let variant = fields[fields.try_index_of(name)?].dtype().clone();
-                    schema.insert(get_pl_element_name(), variant);
+                    let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
+                    schema.with_column(get_pl_element_name(), variant);
                     self.schemas.push(schema);
                     self.scratch.push((*arm, root, self.schemas.len(), false));
                 }

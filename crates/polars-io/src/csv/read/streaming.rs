@@ -885,7 +885,7 @@ fn infer_schema(
             inferred_schema = schema.as_ref().clone();
         } else {
             for (name, dtype) in schema.iter() {
-                inferred_schema.insert(name.clone(), dtype.clone());
+                inferred_schema.with_column(name.clone(), dtype.clone());
             }
         }
     }

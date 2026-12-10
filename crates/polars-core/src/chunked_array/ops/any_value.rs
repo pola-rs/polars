@@ -109,7 +109,7 @@ pub(crate) unsafe fn arr_to_any_value<'a>(
             let arr = &*(arr as *const dyn Array as *const LargeUnionArray);
             let (t, offset) = arr.index_unchecked(idx);
             let child = arr.fields().get_unchecked(t).as_ref();
-            let value = arr_to_any_value(child, offset, flds.get_unchecked(t).dtype());
+            let value = arr_to_any_value(child, offset, flds.variant(t).dtype());
             AnyValue::Union(t, Box::new(value), flds)
         },
         #[cfg(feature = "dtype-datetime")]
@@ -177,8 +177,8 @@ impl<'a> AnyValue<'a> {
         unsafe {
             arr.values()
                 .iter()
-                .zip(*flds)
-                .map(move |(arr, fld)| arr_to_any_value(&**arr, *idx, fld.dtype()))
+                .zip(flds.iter_values())
+                .map(move |(arr, dtype)| arr_to_any_value(&**arr, *idx, dtype))
         }
     }
 

@@ -68,12 +68,9 @@ impl DataType {
         use DataType as D;
         match self {
             #[cfg(all(feature = "dtype-union", feature = "dtype-struct"))]
-            D::Union(fields) => D::Struct(
-                fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), f.dtype.json_decode_dtype()))
-                    .collect(),
-            ),
+            D::Union(fields) => {
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
+            },
             #[cfg(feature = "dtype-map")]
             D::Map(_, value) => D::Map(Box::new(D::String), Box::new(value.json_decode_dtype()))
                 .map_storage_dtype()
@@ -82,12 +79,9 @@ impl DataType {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, _) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => D::Struct(
-                fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), f.dtype.json_decode_dtype()))
-                    .collect(),
-            ),
+            D::Struct(fields) => {
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
+            },
             #[cfg(feature = "dtype-extension")]
             D::Extension(_, storage) => storage.json_decode_dtype(),
             #[cfg(feature = "dtype-categorical")]
@@ -191,7 +185,7 @@ fn from_json_decoded_rec(
         DataType::Struct(fields) => {
             let ca = series.struct_()?;
             // The decode dtype keeps the target's fields in order.
-            let mut fields = fields.iter();
+            let mut fields = fields.iter_field_refs();
             let out = ca.try_apply_fields(|field| {
                 let f = fields.next().unwrap();
                 debug_assert_eq!(f.name(), field.name());
@@ -256,7 +250,7 @@ fn union_from_json_decoded(
                 ignore_errors,
                 ComputeError:
                 "a JSON value of `{target}` must have one variant as its only key, got `{}` and `{}`",
-                fields[tag.unwrap()].name(), fields[second].name()
+                fields.variant(tag.unwrap()).name(), fields.variant(second).name()
             );
             tag = None;
         }

@@ -132,7 +132,7 @@ impl CategoricalToArrowConverter {
             Array(inner, _width) => self.initialize(inner),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => {
-                for field in fields {
+                for field in fields.iter_field_refs() {
                     self.initialize(field.dtype())
                 }
             },
@@ -143,8 +143,8 @@ impl CategoricalToArrowConverter {
             },
             #[cfg(feature = "dtype-union")]
             Union(fields) => {
-                for field in fields {
-                    self.initialize(field.dtype())
+                for dtype in fields.iter_values() {
+                    self.initialize(dtype)
                 }
             },
             #[cfg(feature = "dtype-extension")]

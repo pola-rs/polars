@@ -164,15 +164,16 @@ pub fn create_scan_predicate(
 
             let mut skip_batch_schema = Schema::with_capacity(1 + live_columns.len());
 
-            skip_batch_schema.insert(PlSmallStr::from_static("len"), IDX_DTYPE);
+            skip_batch_schema.with_column(PlSmallStr::from_static("len"), IDX_DTYPE);
             for (col, dtype) in schema.iter() {
                 if !live_columns.contains(col) {
                     continue;
                 }
 
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_min"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_max"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_min"), dtype.clone());
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_max"), dtype.clone());
+                skip_batch_schema
+                    .with_column(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
             }
 
             skip_batch_predicate = Some(create_physical_expr(
@@ -718,6 +719,8 @@ where
         missing_columns_policy: _,
         extra_columns_policy: _,
         include_file_paths: _,
+        file_row_position: _,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions: _,
@@ -751,6 +754,8 @@ where
             .map(|i| IdxSize::try_from(i).unwrap())
             .collect::<Vec<_>>()
     });
+
+    source_metadata.select_sources(selected_path_indices.clone());
 
     *deletion_files = deletion_files.take().and_then(|x| match x {
         DeletionFilesList::Iceberg(deletions) => {

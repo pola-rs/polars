@@ -687,7 +687,7 @@ fn create_physical_expr_inner(
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
 
             let mut eval_schema = schema.as_ref().clone();
-            eval_schema.insert(get_pl_structfields_name(), input_field.dtype().clone());
+            eval_schema.with_column(get_pl_structfields_name(), input_field.dtype().clone());
             let eval_schema = Arc::new(eval_schema);
 
             let evaluation = evaluation
@@ -857,15 +857,15 @@ fn create_union_match(
 
     let mut branch_schema = Schema::with_capacity(columns.len() + 2);
     for name in &columns {
-        branch_schema.insert(name.clone(), schema.try_get(name)?.clone());
+        branch_schema.with_column(name.clone(), schema.try_get(name)?.clone());
     }
     if let Some(dtype) = schema.get(&get_pl_structfields_name()) {
-        branch_schema.insert(get_pl_structfields_name(), dtype.clone());
+        branch_schema.with_column(get_pl_structfields_name(), dtype.clone());
     }
     let mut branch = |node: Node, element: Option<&DataType>, variant| {
         let mut schema = branch_schema.clone();
         if let Some(dtype) = element {
-            schema.insert(get_pl_element_name(), dtype.clone());
+            schema.with_column(get_pl_element_name(), dtype.clone());
         }
         let expr = create_physical_expr_inner(node, expr_arena, &Arc::new(schema), state)?;
         PolarsResult::Ok(MatchBranch { expr, variant })
@@ -876,7 +876,11 @@ fn create_union_match(
         .zip(arm_reads_values)
         .map(|((name, arm), reads_values)| {
             let t = fields.try_index_of(name)?;
-            branch(*arm, Some(fields[t].dtype()), Some((t, reads_values)))
+            branch(
+                *arm,
+                Some(fields.variant(t).dtype()),
+                Some((t, reads_values)),
+            )
         })
         .collect::<PolarsResult<Vec<_>>>()?;
     let default_branch = default

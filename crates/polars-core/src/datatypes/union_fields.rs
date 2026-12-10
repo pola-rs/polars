@@ -9,39 +9,36 @@ use super::*;
 /// The kernels rely on every value of this type having between 1 and [`MAX_UNION_VARIANTS`]
 /// uniquely named variants, none of which is stored as `Null`, `Object` or `Unknown`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(try_from = "Vec<Field>", into = "Vec<Field>")
-)]
-pub struct UnionFields(Vec<Field>);
+pub struct UnionFields(Arc<Schema>);
 
 impl UnionFields {
-    pub fn try_new(fields: Vec<Field>) -> PolarsResult<Self> {
+    pub fn try_new(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
+        let schema = Schema::try_from_iter_check_duplicates_with(
+            fields.into_iter().map(Ok),
+            |name| polars_err!(Duplicate: "Union variant name `{name}` is not unique"),
+        )?;
+        Self::try_from_schema(Arc::new(schema))
+    }
+
+    pub fn try_from_schema(schema: Arc<Schema>) -> PolarsResult<Self> {
         polars_ensure!(
-            !fields.is_empty() && fields.len() <= MAX_UNION_VARIANTS,
+            !schema.is_empty() && schema.len() <= MAX_UNION_VARIANTS,
             InvalidOperation: "a Union must have between 1 and {MAX_UNION_VARIANTS} variants, got {}",
-            fields.len()
+            schema.len()
         );
-        let mut names = PlHashSet::with_capacity(fields.len());
-        for fld in &fields {
-            polars_ensure!(
-                names.insert(fld.name()),
-                Duplicate: "Union variant name `{}` is not unique", fld.name()
-            );
+        for dtype in schema.iter_values() {
             #[allow(unused_mut)]
-            let mut storage = fld.dtype();
+            let mut storage = dtype;
             #[cfg(feature = "dtype-extension")]
             while let DataType::Extension(_, inner) = storage {
                 storage = inner;
             }
             polars_ensure!(
                 !(storage.is_null() || storage.is_object() || storage.is_unknown()),
-                InvalidOperation: "`{}` cannot be used as a Union variant dtype", fld.dtype()
+                InvalidOperation: "`{dtype}` cannot be used as a Union variant dtype"
             );
         }
-        drop(names);
-        Ok(Self(fields))
+        Ok(Self(schema))
     }
 
     /// Replaces the dtype of every variant, keeping the names.
@@ -49,51 +46,40 @@ impl UnionFields {
         &self,
         mut f: impl FnMut(&DataType) -> PolarsResult<DataType>,
     ) -> PolarsResult<Self> {
-        let fields = self
-            .iter()
-            .map(|fld| Ok(Field::new(fld.name().clone(), f(fld.dtype())?)))
-            .collect::<PolarsResult<_>>()?;
-        Self::try_new(fields)
+        Self::try_from_schema(Arc::new(self.try_map_values(|fld| f(fld.dtype()))?))
     }
 
-    pub fn into_fields(self) -> Vec<Field> {
+    pub fn schema(&self) -> &Arc<Schema> {
+        &self.0
+    }
+
+    pub fn into_schema(self) -> Arc<Schema> {
         self.0
+    }
+
+    /// The variant at `index`, which must be in bounds.
+    pub fn variant(&self, index: usize) -> FieldRef<'_> {
+        self.0.field_at(index).unwrap()
+    }
+
+    /// The variants, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = FieldRef<'_>> {
+        self.0.iter_field_refs()
     }
 
     /// The dtype of `ChunkedArray<UnionType>` before it holds data, which no array can have.
     pub(crate) fn placeholder() -> Self {
-        Self(Vec::new())
+        Self(Arc::default())
     }
 }
+
+type FieldRef<'a> = polars_schema::FieldRef<'a, DataType>;
 
 impl Deref for UnionFields {
-    type Target = [Field];
+    type Target = Schema;
 
-    fn deref(&self) -> &[Field] {
+    fn deref(&self) -> &Schema {
         &self.0
-    }
-}
-
-impl<'a> IntoIterator for &'a UnionFields {
-    type Item = &'a Field;
-    type IntoIter = std::slice::Iter<'a, Field>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl TryFrom<Vec<Field>> for UnionFields {
-    type Error = PolarsError;
-
-    fn try_from(fields: Vec<Field>) -> PolarsResult<Self> {
-        Self::try_new(fields)
-    }
-}
-
-impl From<UnionFields> for Vec<Field> {
-    fn from(fields: UnionFields) -> Self {
-        fields.0
     }
 }
 

@@ -147,7 +147,7 @@ fn narrow_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
         DataType::Struct(fields) => {
             let ca = s.struct_()?.rechunk();
             let fields = fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| narrow_series(&ca.field_by_name(f.name())?, f.dtype()))
                 .collect::<PolarsResult<Vec<_>>>()?;
             let mut out = StructChunked::from_series(s.name().clone(), s.len(), fields.iter())?;

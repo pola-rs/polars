@@ -2453,11 +2453,12 @@ impl SQLExprVisitor<'_> {
         // built from literals: one literal, which VALUES takes
         if let Some(values) = values.iter().map(literal_value).collect::<Option<Vec<_>>>() {
             let (dtypes, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();
-            let fields: Vec<Field> = fields
-                .iter()
-                .zip(dtypes)
-                .map(|(field, dtype)| Field::new(field.key.value.as_str().into(), dtype))
-                .collect();
+            let fields = DataType::try_struct_fields(
+                fields
+                    .iter()
+                    .zip(dtypes)
+                    .map(|(field, dtype)| Field::new(field.key.value.as_str().into(), dtype)),
+            )?;
             let dtype = DataType::Struct(fields.clone());
             return Ok(lit(Scalar::new(
                 dtype,
@@ -2553,10 +2554,10 @@ impl SQLExprVisitor<'_> {
             && let DataType::Struct(fields) = entry.as_ref()
         {
             // each converted from its own type, as the map converts it
-            let mut keys = Series::new_empty("key".into(), fields[0].dtype());
+            let mut keys = Series::new_empty("key".into(), fields.field_at(0).unwrap().dtype());
             for (dtype, value) in constant_keys {
                 let key = Series::from_any_values_and_dtype("key".into(), &[value], &dtype, true)?;
-                keys.append(&key.strict_cast(fields[0].dtype())?)?;
+                keys.append(&key.strict_cast(fields.field_at(0).unwrap().dtype())?)?;
             }
             ensure_unique_keys(&keys)?;
         }
@@ -3844,15 +3845,12 @@ fn read_struct_fields<'a>(
         match dtype {
             Some(DataType::Struct(fields)) if is_wildcard(ident) => {
                 return Ok(fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|fld| struct_field(column.clone(), fld.name.clone()))
                     .collect());
             },
             Some(DataType::Struct(fields)) => {
-                dtype = fields
-                    .iter()
-                    .find(|fld| fld.name == name)
-                    .map(|fld| &fld.dtype);
+                dtype = fields.get(name);
             },
             Some(dtype) if is_wildcard(ident) => {
                 polars_bail!(SQLSyntax: "cannot expand '*' on non-Struct dtype; found {:?}", dtype)
@@ -4148,11 +4146,11 @@ fn nested_cast_mismatch(target: &DataType, source: &DataType) -> Option<NestedCa
             DataType::List(source) | DataType::Array(source, _),
         ) => within("list element".into(), nested_cast_mismatch(target, source)),
         (DataType::Struct(target_fields), DataType::Struct(source_fields)) => {
-            target_fields.iter().find_map(|field| {
-                let source_field = source_fields.iter().find(|f| f.name == field.name)?;
+            target_fields.iter_field_refs().find_map(|field| {
+                let source_dtype = source_fields.get(field.name)?;
                 within(
                     format!("field '{}'", field.name),
-                    nested_cast_mismatch(&field.dtype, &source_field.dtype),
+                    nested_cast_mismatch(field.dtype, source_dtype),
                 )
             })
         },

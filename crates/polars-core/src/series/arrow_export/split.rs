@@ -201,7 +201,7 @@ mod tests {
             Field::new("m".into(), map_dtype()),
             Field::new("i".into(), DataType::Int32),
         ];
-        let dtype = DataType::Union(UnionFields::try_new(fields).unwrap());
+        let dtype = DataType::new_union(fields);
         let mut next = [0i64; 2];
         let offsets: Vec<i64> = types
             .iter()
@@ -297,7 +297,7 @@ mod tests {
             maps,
             Some(Bitmap::from([false, true])),
         );
-        let dtype = DataType::Struct(vec![Field::new(
+        let dtype = DataType::new_struct([Field::new(
             "l".into(),
             DataType::List(Box::new(map_dtype())),
         )]);
@@ -550,7 +550,7 @@ mod union_tests {
     #[test]
     fn a_union_chunk_is_cut_at_i32_max_rows() {
         let fields = vec![Field::new("i".into(), DataType::Int32)];
-        let dtype = DataType::Union(UnionFields::try_new(fields).unwrap());
+        let dtype = DataType::new_union(fields);
         let row = UnionChunked::from_variant(&dtype, 0, &Series::new("u".into(), [1i32]))
             .unwrap()
             .into_series();

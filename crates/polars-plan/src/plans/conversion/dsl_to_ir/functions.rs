@@ -89,8 +89,6 @@ pub(super) fn convert_functions(
                             "arr.to_struct() number of field names provided ({fields_len})
                             does not match width of input ({width})."
                         );
-                        ensure_unique_field_names(&fields)?;
-
                         fields
                     } else {
                         (0..width)
@@ -205,17 +203,14 @@ pub(super) fn convert_functions(
                     .dtype(ctx.schema, ctx.arena)?
                     .clone()
                     .materialize_unknown(false)?;
-                let fields = UnionFields::try_new(vec![Field::new(variant.clone(), value.clone())])
+                let dtype = DataType::try_new_union([Field::new(variant.clone(), value.clone())])
                     .map_err(|_| {
-                        polars_err!(
-                            InvalidOperation: "a variant cannot have dtype `{value}`; pass the \
-                            Union dtype to `pl.union_value` with `dtype=`"
-                        )
-                    })?;
-                IRUnionFunction::Value {
-                    dtype: DataType::Union(fields),
-                    variant,
-                }
+                    polars_err!(
+                        InvalidOperation: "a variant cannot have dtype `{value}`; pass the \
+                        Union dtype to `pl.union_value` with `dtype=`"
+                    )
+                })?;
+                IRUnionFunction::Value { dtype, variant }
             },
             UnionFunction::Match { .. } => unreachable!("lowered above"),
         }),
@@ -286,10 +281,7 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "dtype-array")]
                 L::ToArray(v) => IL::ToArray(v),
                 #[cfg(feature = "list_to_struct")]
-                L::ToStruct(names) => {
-                    ensure_unique_field_names(&names)?;
-                    IL::ToStruct(names)
-                },
+                L::ToStruct(names) => IL::ToStruct(names),
                 #[cfg(feature = "dtype-map")]
                 L::ToMap => IL::ToMap,
             })
@@ -1478,19 +1470,6 @@ pub(super) fn convert_functions(
         options,
     };
     Ok((ctx.arena.add(ae_function), output_name))
-}
-
-/// Errors if two of the struct field names in `names` are equal.
-#[cfg(any(
-    feature = "list_to_struct",
-    all(feature = "dtype-array", feature = "array_to_struct")
-))]
-fn ensure_unique_field_names(names: &[PlSmallStr]) -> PolarsResult<()> {
-    let mut seen = PlIndexSet::with_capacity(names.len());
-    for name in names {
-        polars_ensure!(seen.insert(name), duplicate_field = name);
-    }
-    Ok(())
 }
 
 /// Checks the fraction given to `quantile` or `approx_quantile`, and returns its non-null values if

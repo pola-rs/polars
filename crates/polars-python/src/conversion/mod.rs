@@ -209,12 +209,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<NullValues> {
 fn struct_dict<'a, 'py>(
     py: Python<'py>,
     vals: impl Iterator<Item = AnyValue<'a>>,
-    flds: &[Field],
+    flds: &Schema,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    flds.iter().zip(vals).try_for_each(|(fld, val)| {
-        dict.set_item(fld.name().as_str(), Wrap(val).into_pyobject(py)?)
-    })?;
+    flds.iter_names()
+        .zip(vals)
+        .try_for_each(|(name, val)| dict.set_item(name.as_str(), Wrap(val).into_pyobject(py)?))?;
     Ok(dict)
 }
 
@@ -356,7 +356,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
             DataType::Time => pl.getattr(intern!(py, "Time")).and_then(|x| x.call0()),
             DataType::Struct(fields) => {
                 let field_class = pl.getattr(intern!(py, "Field"))?;
-                let iter = fields.iter().map(|fld| {
+                let iter = fields.iter_field_refs().map(|fld| {
                     let name = fld.name().as_str();
                     let dtype = Wrap(fld.dtype().clone());
                     field_class.call1((name, &dtype)).unwrap()
@@ -470,7 +470,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     "Duration" => DataType::Duration(TimeUnit::Microseconds),
                     "List" => DataType::List(Box::new(DataType::Null)),
                     "Array" => DataType::Array(Box::new(DataType::Null), 0),
-                    "Struct" => DataType::Struct(vec![]),
+                    "Struct" => DataType::Struct(Default::default()),
                     #[cfg(feature = "dtype-map")]
                     "Map" => {
                         // `Map(Null, _)` is not a valid dtype, so there is no bare
@@ -585,7 +585,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                DataType::Struct(fields)
+                DataType::try_new_struct(fields).map_err(PyPolarsErr::from)?
             },
             #[cfg(feature = "dtype-union")]
             "Union" => {
@@ -595,7 +595,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                DataType::Union(UnionFields::try_new(fields).map_err(PyPolarsErr::from)?)
+                DataType::try_new_union(fields).map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]
@@ -670,16 +670,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let items = ob.cast::<PyMapping>()?.items()?;
+        let fields = items
+            .iter()
+            .map(|item| {
+                let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
+                Ok(Field::new((&*key).into(), val.0))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(Wrap(
-            items
-                .iter()
-                .map(|item| {
-                    let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
-                    Ok(Field::new((&*key).into(), val.0))
-                })
-                .collect::<PyResult<Schema>>()?,
-        ))
+        let schema = Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?;
+        Ok(Wrap(schema))
     }
 }
 

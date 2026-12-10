@@ -6,9 +6,9 @@ use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Scalar;
-#[cfg(feature = "dtype-union")]
-use crate::prelude::UnionFields;
 use crate::prelude::{AnyValue, DataType, Field};
+#[cfg(feature = "dtype-union")]
+use crate::prelude::{SchemaExt, UnionFields};
 use crate::series::Series;
 
 #[cfg(feature = "dsl-schema")]
@@ -141,11 +141,7 @@ pub enum SerializableScalar {
 
     /// The variant index, the variants and the value as a scalar of the variant's dtype.
     #[cfg(feature = "dtype-union")]
-    Union(
-        usize,
-        #[cfg_attr(feature = "dsl-schema", schemars(with = "Vec<Field>"))] UnionFields,
-        Box<SerializableScalar>,
-    ),
+    Union(usize, Vec<Field>, Box<SerializableScalar>),
 }
 
 impl TryFrom<Scalar> for SerializableScalar {
@@ -227,8 +223,12 @@ impl TryFrom<Scalar> for SerializableScalar {
             #[cfg(feature = "dtype-union")]
             av @ (AnyValue::Union(..) | AnyValue::UnionOwned(_)) => {
                 let (tag, value, fields) = av.into_union_owned().unwrap();
-                let inner = Scalar::new(fields[tag].dtype().clone(), value);
-                Self::Union(tag, fields, Box::new(Self::try_from(inner)?))
+                let inner = Scalar::new(fields.variant(tag).dtype().clone(), value);
+                Self::Union(
+                    tag,
+                    fields.iter_fields().collect(),
+                    Box::new(Self::try_from(inner)?),
+                )
             },
 
             #[cfg(feature = "object")]
@@ -244,7 +244,7 @@ impl TryFrom<Scalar> for SerializableScalar {
                 Self::Struct(
                     arr.values()
                         .iter()
-                        .zip(fields.iter())
+                        .zip(fields.iter_field_refs())
                         .map(|(arr, field)| {
                             let series = unsafe {
                                 Series::from_chunks_and_dtype_unchecked(
@@ -270,11 +270,11 @@ impl TryFrom<Scalar> for SerializableScalar {
 
                 Self::Struct(
                     avs.into_iter()
-                        .zip(fields)
+                        .zip(fields.iter_field_refs())
                         .map(|(av, field)| {
                             PolarsResult::Ok((
-                                field.name,
-                                Self::try_from(Scalar::new(field.dtype, av.into_static()))?,
+                                field.name.clone(),
+                                Self::try_from(Scalar::new(field.dtype.clone(), av.into_static()))?,
                             ))
                         })
                         .collect::<Result<Vec<_>, _>>()?,
@@ -348,11 +348,15 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let dtype = DataType::Struct(fields.clone());
-                Self::new(dtype, AnyValue::StructOwned(Box::new((avs, fields))))
+                let fields = DataType::try_struct_fields(fields)?;
+                Self::new(
+                    DataType::Struct(fields.clone()),
+                    AnyValue::StructOwned(Box::new((avs, fields))),
+                )
             },
             #[cfg(feature = "dtype-union")]
             S::Union(tag, fields, value) => {
+                let fields = UnionFields::try_new(fields)?;
                 polars_ensure!(
                     tag < fields.len(),
                     ComputeError: "union scalar variant {tag} is out of range"

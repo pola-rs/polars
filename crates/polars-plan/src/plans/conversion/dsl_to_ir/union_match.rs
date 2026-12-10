@@ -70,8 +70,8 @@ pub(super) fn lower_union_match(
         .zip(arms)
         .map(|(name, arm)| {
             let mut schema = ctx.schema.clone();
-            let variant = fields[fields.try_index_of(name)?].dtype().clone();
-            schema.insert(get_pl_element_name(), variant);
+            let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
+            schema.with_column(get_pl_element_name(), variant);
             lower(arm, format!("variant `{name}`"), &schema, ctx)
         })
         .collect::<PolarsResult<Vec<_>>>()?;
