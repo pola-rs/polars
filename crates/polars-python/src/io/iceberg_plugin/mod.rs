@@ -4,7 +4,7 @@
 //! [`SUPPORTED_IDS`] and calls [`_iceberg_plugin_scan`]. Dispatch is by exact capsule name; any
 //! other name is refused.
 pub mod metadata_cache;
-mod v1;
+pub(crate) mod v1;
 
 use polars::prelude::{CastColumnsPolicy, CloudScheme};
 use polars_error::{PolarsResult, polars_bail, polars_err};
