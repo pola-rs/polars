@@ -103,6 +103,10 @@ pub fn match_struct_fields(
         },
         #[cfg(feature = "dtype-array")]
         (D::List(l), D::Array(r, _)) => D::List(Box::new(recurse(l, r))),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(l_key, l_value), D::Map(_, r_value)) => {
+            D::Map(l_key.clone(), Box::new(recurse(l_value, r_value)))
+        },
         _ => input_dtype.clone(),
     }
 }

@@ -420,6 +420,27 @@ def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
             assert_frame_equal(result, expected)
 
 
+def test_from_rows_strict_map_value_struct_fields() -> None:
+    wide = pl.Map(pl.String, pl.Struct({"x": pl.Int8, "y": pl.String}))
+    narrow = pl.Map(pl.String, pl.Struct({"x": pl.Int64}))
+    wide_row = {"a": pl.Series([{"k": {"x": 1, "y": "a"}}], dtype=wide)}
+    narrow_row = {"a": pl.Series([{"k": {"x": 2}}], dtype=narrow)}
+    wide_value = [{"k": {"x": 1, "y": "a"}}]
+
+    # A field missing from a map value is null.
+    expected = [wide_value, [{"k": {"x": 2, "y": None}}]]
+    assert pl.from_dicts([wide_row, narrow_row])["a"].to_list() == expected
+    assert pl.from_dicts([narrow_row, wide_row])["a"].to_list() == expected[::-1]
+
+    # A value that doesn't fit a matched field still raises.
+    rows = [wide_row, {"a": pl.Series([{"k": {"x": 1000}}], dtype=narrow)}]
+    with pytest.raises(SchemaError, match="unexpected value"):
+        pl.from_dicts(rows, infer_schema_length=1)
+    result = pl.from_dicts(rows, infer_schema_length=1, strict=False)
+    assert result.schema == {"a": pl.List(wide)}
+    assert result["a"].to_list() == [wide_value, [{"k": {"x": None, "y": None}}]]
+
+
 @pytest.mark.parametrize(
     ("dtype", "first", "last", "expected_dtype"),
     [
