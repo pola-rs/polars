@@ -363,6 +363,8 @@ def test_from_dicts_nested_cast_across_batches() -> None:
         (pl.Array(pl.Struct({"x": pl.Int8}), 1), [{"x": 1000}], [{"x": None}]),
         (pl.Struct({"x": pl.List(pl.List(pl.Int8))}), {"x": [[1000]]}, {"x": [[None]]}),
         (pl.List(pl.List(pl.Enum(["a"]))), [["b"]], [[None]]),
+        (pl.List(pl.Struct({"x": pl.Int8})), [{"x": "1.5"}], [{"x": None}]),
+        (pl.Array(pl.Struct({"x": pl.Int8}), 1), [{"x": "1.5"}], [{"x": None}]),
     ],
 )
 @pytest.mark.parametrize("n_valid", [0, 1024])
@@ -406,6 +408,16 @@ def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
     )
     assert_frame_equal(pl.from_dicts(rows), expected)
     assert_frame_equal(pl.from_dicts(rows, schema=list_schema), expected)
+
+    # A missing or extra field doesn't change how the other fields convert.
+    for dtype in (pl.List, lambda inner: pl.Array(inner, 1)):
+        nested_schema = {"a": dtype(pl.Struct({"x": pl.String, "y": pl.Int64}))}
+        expected = pl.DataFrame(
+            {"a": [[{"x": "abc", "y": None}]]}, schema=nested_schema
+        )
+        for struct in ({"x": b"abc"}, {"x": b"abc", "y": None}, {"x": b"abc", "z": 1}):
+            result = pl.from_dicts([{"a": [struct]}], schema=nested_schema)
+            assert_frame_equal(result, expected)
 
 
 @pytest.mark.parametrize(

@@ -10214,7 +10214,7 @@ fn statement_table_identifiers(
 
 /// Strictly cast column `name` of type `dtype` to `to`, aligning struct fields by name first.
 fn cast_matching_struct_fields(name: &PlSmallStr, dtype: &DataType, to: &DataType) -> Expr {
-    let shape = match_struct_fields(dtype, to);
+    let shape = match_struct_fields(dtype, to, false);
     let expr = col(name.clone());
     let expr = if shape != *dtype {
         expr.cast(shape)

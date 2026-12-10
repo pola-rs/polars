@@ -70,34 +70,39 @@ pub fn check_is_valid_struct_cast(
 /// matched by name.
 ///
 /// Matched fields keep their `input_dtype` dtype and missing fields get their `output_dtype`
-/// dtype. A struct with fields that are not in `output_dtype` is left as is. A non-strict cast to
-/// the result, followed by a strict cast to `output_dtype`, aligns struct fields by name while
-/// value conversions stay strict.
-pub fn match_struct_fields(input_dtype: &DataType, output_dtype: &DataType) -> DataType {
+/// dtype. A struct with fields that are not in `output_dtype` loses them if `drop_extra_fields`,
+/// and is left as is otherwise. A non-strict cast to the result, followed by a strict cast to
+/// `output_dtype`, aligns struct fields by name while value conversions stay strict.
+pub fn match_struct_fields(
+    input_dtype: &DataType,
+    output_dtype: &DataType,
+    drop_extra_fields: bool,
+) -> DataType {
     use DataType as D;
 
+    let recurse = |l: &DataType, r: &DataType| match_struct_fields(l, r, drop_extra_fields);
     match (input_dtype, output_dtype) {
         #[cfg(feature = "dtype-struct")]
         (D::Struct(l_fields), D::Struct(r_fields)) => {
-            if !l_fields.iter_names().all(|l| r_fields.contains(l)) {
+            if !drop_extra_fields && !l_fields.iter_names().all(|l| r_fields.contains(l)) {
                 return input_dtype.clone();
             }
             D::Struct(
                 r_fields
                     .map_values(|r| match l_fields.get(r.name()) {
-                        Some(l) => match_struct_fields(l, r.dtype()),
+                        Some(l) => recurse(l, r.dtype()),
                         None => r.dtype().clone(),
                     })
                     .into(),
             )
         },
-        (D::List(l), D::List(r)) => D::List(Box::new(match_struct_fields(l, r))),
+        (D::List(l), D::List(r)) => D::List(Box::new(recurse(l, r))),
         #[cfg(feature = "dtype-array")]
         (D::Array(l, width), D::Array(r, _) | D::List(r)) => {
-            D::Array(Box::new(match_struct_fields(l, r)), *width)
+            D::Array(Box::new(recurse(l, r)), *width)
         },
         #[cfg(feature = "dtype-array")]
-        (D::List(l), D::Array(r, _)) => D::List(Box::new(match_struct_fields(l, r))),
+        (D::List(l), D::Array(r, _)) => D::List(Box::new(recurse(l, r))),
         _ => input_dtype.clone(),
     }
 }

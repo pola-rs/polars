@@ -14,7 +14,7 @@ use crate::datatypes::time_unit::time_unit_conversion_error;
 #[cfg(feature = "dtype-struct")]
 use crate::prelude::any_value::arr_to_any_value;
 use crate::prelude::*;
-use crate::utils::any_values_to_supertype;
+use crate::utils::{any_values_to_supertype, match_struct_fields};
 
 /// How values that do not match the target dtype are converted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -828,21 +828,13 @@ fn cast_list_values(values: &Series, dtype: &DataType, strict: bool) -> PolarsRe
     if !strict {
         return values.cast(dtype);
     }
-    values.strict_cast(dtype).or_else(|err| {
-        if !dtype.is_nested() {
-            return Err(err);
-        }
-        // A strict cast also rejects structs with other fields, which building from values
-        // accepts.
-        let avs: Vec<AnyValue> = values.iter().collect();
-        let out = Series::from_any_values_and_dtype_checked(&avs, dtype)?;
-        // A `Null` struct field takes the dtype of its values.
-        polars_ensure!(
-            out.dtype() == dtype,
-            SchemaMismatch: "expected values of type {dtype}, got {}", out.dtype()
-        );
-        Ok(out)
-    })
+    // A strict cast rejects structs with other fields, which building from values accepts.
+    let shape = match_struct_fields(values.dtype(), dtype, true);
+    if &shape == values.dtype() {
+        values.strict_cast(dtype)
+    } else {
+        values.cast(&shape)?.strict_cast(dtype)
+    }
 }
 
 fn any_values_to_list(
