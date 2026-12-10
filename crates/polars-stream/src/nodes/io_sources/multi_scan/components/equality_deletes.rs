@@ -497,6 +497,7 @@ impl EqualityDeletes {
                 Some(ops) => ops,
                 None => ops.insert(
                     ApplyExtraOps::Uninitialized {
+                        derived_columns: None,
                         final_output_schema: output_schema.clone(),
                         projection: projection_to_post.clone(),
                         cast_columns_policy: self.cast_columns_policy.clone(),
