@@ -660,31 +660,96 @@ fn string_to_temporal(expr: Expr, dtype: &DataType, strict: bool) -> Option<Expr
 /// `expr`, if it is an ISO string literal, as a value of the temporal `dtype` it is
 /// compared with or read as; else `expr` itself.
 pub(crate) fn temporal_string_as(expr: &Expr, dtype: Option<&DataType>) -> Expr {
-    let Some(s) = (match expr {
-        Expr::Literal(lv) => lv.extract_str(),
-        _ => None,
-    }) else {
-        return expr.clone();
+    dtype
+        .and_then(|dtype| read_temporal_string(expr, dtype))
+        .unwrap_or_else(|| expr.clone())
+}
+
+/// Reads the untyped string literals among `branches`, the values a CASE, IF or COALESCE
+/// can take, as the common Date, Datetime or Time type of the other branches: only if every
+/// other branch of a known type other than Null has such a type, at least one does, and each
+/// literal reads as ISO. Else `branches` are left as they are.
+pub(crate) fn read_temporal_strings(
+    branches: &mut [Expr],
+    mut dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
+) -> PolarsResult<()> {
+    let is_string_literal = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
+    let is_untyped_null = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.is_null() && lv.get_datatype() == DataType::Null);
+    let is_readable = |dtype: &DataType| {
+        matches!(
+            dtype,
+            DataType::Date | DataType::Datetime(_, _) | DataType::Time
+        )
     };
-    let parsed = match dtype {
-        Some(dtype @ DataType::Time) if is_iso_time(s) => Some((s.to_string(), dtype)),
-        Some(dtype @ DataType::Date) if is_iso_date(s) => Some((s.to_string(), dtype)),
-        Some(dtype @ DataType::Datetime(_, _)) if is_iso_datetime(s) || is_iso_date(s) => {
-            let s = if s.len() == 10 {
+    if !branches.iter().any(is_string_literal) {
+        return Ok(());
+    }
+    let mut common: Option<DataType> = None;
+    for branch in branches
+        .iter()
+        .filter(|e| !is_string_literal(e) && !is_untyped_null(e))
+    {
+        let dtype = match branch {
+            Expr::Cast { dtype, .. } => dtype.as_literal().cloned(),
+            _ => None,
+        };
+        let Some(dtype) = dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))? else {
+            continue;
+        };
+        if dtype.is_null() {
+            continue;
+        }
+        if !is_readable(&dtype) {
+            return Ok(());
+        }
+        common = match common {
+            None => Some(dtype),
+            Some(acc) => match try_get_supertype(&acc, &dtype) {
+                Ok(dtype) if is_readable(&dtype) => Some(dtype),
+                _ => return Ok(()),
+            },
+        };
+    }
+    let Some(dtype) = common else {
+        return Ok(());
+    };
+    let readable = |e: &Expr| !is_string_literal(e) || iso_temporal_string(e, &dtype).is_some();
+    if !branches.iter().all(readable) {
+        return Ok(());
+    }
+    for branch in branches.iter_mut().filter(|e| is_string_literal(e)) {
+        *branch = temporal_string_as(branch, Some(&dtype));
+    }
+    Ok(())
+}
+
+/// `expr`, if it is an ISO string literal, as a value of the temporal `dtype`.
+fn read_temporal_string(expr: &Expr, dtype: &DataType) -> Option<Expr> {
+    // A string that does not parse keeps its strict parse, which fails
+    // when the query runs.
+    string_to_temporal(lit(iso_temporal_string(expr, dtype)?), dtype, true)
+}
+
+/// The text of `expr`, if it is an ISO string literal of the temporal `dtype`, in the
+/// layout its parse reads.
+fn iso_temporal_string(expr: &Expr, dtype: &DataType) -> Option<String> {
+    let s = match expr {
+        Expr::Literal(lv) => lv.extract_str()?,
+        _ => return None,
+    };
+    match dtype {
+        DataType::Time if is_iso_time(s) => Some(s.to_string()),
+        DataType::Date if is_iso_date(s) => Some(s.to_string()),
+        DataType::Datetime(_, _) if is_iso_datetime(s) || is_iso_date(s) => {
+            Some(if s.len() == 10 {
                 // handle upcast from ISO date string (10 chars) to datetime
                 format!("{s}T00:00:00")
             } else {
                 s.replacen(' ', "T", 1)
-            };
-            Some((s, dtype))
+            })
         },
         _ => None,
-    };
-    // A string that does not parse keeps its strict parse, which fails
-    // when the query runs.
-    parsed
-        .and_then(|(s, dtype)| string_to_temporal(lit(s), dtype, true))
-        .unwrap_or_else(|| expr.clone())
+    }
 }
 
 /// The operator of `b <op> a` given that of `a <op> b`.
@@ -1053,9 +1118,12 @@ impl SQLExprVisitor<'_> {
                 } else {
                     self.array_expr_to_series(list).ok()
                 };
+                let elements = match elements {
+                    Some(elems) => self.cast_array_elements_for(elems, Some(&expr))?,
+                    None => None,
+                };
                 match elements {
                     Some(elems) => {
-                        let elems = self.cast_array_elements_for(elems, Some(&expr))?;
                         let set_has_null = elems.null_count() > 0;
                         // a list scalar, as from the Python API: type coercion gives it
                         // the column's type, so the filter can be pushed down
@@ -1509,6 +1577,25 @@ impl SQLExprVisitor<'_> {
         temporal_string_as(right, self.cast_or_expr_dtype(left).as_ref())
     }
 
+    /// [`Self::convert_temporal_strings`], with each subquery of `left` typed by its result.
+    fn convert_temporal_strings_typed(&mut self, left: &Expr, right: &Expr) -> PolarsResult<Expr> {
+        if !matches!(right, Expr::Literal(lv) if lv.extract_str().is_some()) {
+            return Ok(right.clone());
+        }
+        let dtype = self.typed_cast_or_expr_dtype(left)?;
+        Ok(temporal_string_as(right, dtype.as_ref()))
+    }
+
+    /// [`Self::cast_or_expr_dtype`], with each subquery typed by its result.
+    fn typed_cast_or_expr_dtype(&mut self, expr: &Expr) -> PolarsResult<Option<DataType>> {
+        if let Expr::Cast { dtype, .. } = expr
+            && let Some(dtype) = dtype.as_literal()
+        {
+            return Ok(Some(dtype.clone()));
+        }
+        self.typed_expr_dtype(expr)
+    }
+
     fn struct_field_access_expr(
         &mut self,
         expr: &Expr,
@@ -1879,8 +1966,18 @@ impl SQLExprVisitor<'_> {
         if let Some(expr) = self.visit_interval_offset(left, op, right)? {
             return Ok(expr);
         }
-        let (mut lhs, mut rhs) = (self.visit_expr(left)?, self.visit_expr(right)?);
-        rhs = self.convert_temporal_strings(&lhs, &rhs);
+        let (lhs, rhs) = (self.visit_expr(left)?, self.visit_expr(right)?);
+        self.visit_binary_exprs(lhs, op, rhs)
+    }
+
+    /// [`Self::visit_binary_op`] once its operands are visited.
+    fn visit_binary_exprs(
+        &mut self,
+        mut lhs: Expr,
+        op: &SQLBinaryOperator,
+        mut rhs: Expr,
+    ) -> PolarsResult<Expr> {
+        rhs = self.convert_temporal_strings_typed(&lhs, &rhs)?;
         if matches!(
             op,
             SQLBinaryOperator::Eq
@@ -1892,7 +1989,7 @@ impl SQLExprVisitor<'_> {
                 | SQLBinaryOperator::GtEq
                 | SQLBinaryOperator::Minus
         ) {
-            lhs = self.convert_temporal_strings(&rhs, &lhs);
+            lhs = self.convert_temporal_strings_typed(&rhs, &lhs)?;
         }
         // An operator with a decimal literal operand is resolved once the operand types are
         // known, so that the literal can take a float operand's type.
@@ -2055,7 +2152,7 @@ impl SQLExprVisitor<'_> {
                         expr
                     },
                     _ => {
-                        polars_bail!(SQLSyntax: "invalid json/struct path-extract definition: {:?}", right)
+                        polars_bail!(SQLSyntax: "invalid json/struct path-extract definition: {:?}", rhs)
                     },
                 }
             },
@@ -2378,12 +2475,12 @@ impl SQLExprVisitor<'_> {
         polars_ensure!(!list.is_empty(), SQLSyntax: "IN list must not be empty");
         let mut elements = list.iter();
         let first = self.visit_expr(elements.next().unwrap())?;
-        let (lhs, rhs) = self.convert_int_literal_for_string(expr.clone(), first);
-        let mut membership = lhs.eq(rhs);
+        let mut membership =
+            self.visit_binary_exprs(expr.clone(), &SQLBinaryOperator::Eq, first)?;
         for e in elements {
             let e = self.visit_expr(e)?;
-            let (lhs, rhs) = self.convert_int_literal_for_string(expr.clone(), e);
-            membership = membership.or(lhs.eq(rhs));
+            membership =
+                membership.or(self.visit_binary_exprs(expr.clone(), &SQLBinaryOperator::Eq, e)?);
         }
         Ok(if negated {
             membership.not()
@@ -2394,27 +2491,32 @@ impl SQLExprVisitor<'_> {
 
     /// Handle implicit temporal strings, eg: "dt IN ('2024-04-30','2024-05-01')", and
     /// integer literals tested against a String expression, eg: "str IN (13, 31)".
-    /// (not yet as versatile as the temporal string conversions in visit_binary_op)
+    /// `None` if the strings are compared with a date/time value but not all of them
+    /// read as one: compared one by one, such a string raises as in `=`.
     fn cast_array_elements_for(
-        &self,
+        &mut self,
         elems: Series,
         dtype_expr_match: Option<&Expr>,
-    ) -> PolarsResult<Series> {
-        let target = dtype_expr_match.and_then(|expr| self.expr_dtype(expr));
-        if let (Some(Expr::Column(_)), Some(dtype)) = (dtype_expr_match, &target) {
+    ) -> PolarsResult<Option<Series>> {
+        let target = match dtype_expr_match {
+            Some(expr) => self.typed_cast_or_expr_dtype(expr)?,
+            None => None,
+        };
+        if let Some(dtype) = &target {
             if elems.dtype() == &DataType::String
                 && matches!(
                     dtype,
                     DataType::Date | DataType::Time | DataType::Datetime(_, _)
                 )
             {
-                return cast_literal_series(&elems, dtype);
+                let read = cast_literal_series(&elems, dtype)?;
+                return Ok((read.null_count() == elems.null_count()).then_some(read));
             }
         }
         if elems.dtype().is_integer() && target == Some(DataType::String) {
-            return elems.cast(&DataType::String);
+            return elems.cast(&DataType::String).map(Some);
         }
-        Ok(elems)
+        Ok(Some(elems))
     }
 
     /// Visit a SQL `ARRAY` list (including `IN` values).
@@ -2425,7 +2527,10 @@ impl SQLExprVisitor<'_> {
         dtype_expr_match: Option<&Expr>,
     ) -> PolarsResult<Expr> {
         let elems = self.array_expr_to_series(elements)?;
-        let elems = self.cast_array_elements_for(elems, dtype_expr_match)?;
+        let elems = match self.cast_array_elements_for(elems.clone(), dtype_expr_match)? {
+            Some(cast) => cast,
+            None => elems,
+        };
 
         // if we are parsing the list as an element in a series, the result is one
         // (scalar) list value; otherwise, return the series as-is.
@@ -2960,14 +3065,15 @@ impl SQLExprVisitor<'_> {
         } else {
             (SQLBinaryOperator::GtEq, SQLBinaryOperator::LtEq)
         };
-        let bound = |op: &SQLBinaryOperator, value: Expr| {
-            let value = self.convert_temporal_strings(&expr, &value);
-            let expr = self.convert_temporal_strings(&value, &expr);
-            self.compare_date_with_timestamp(&expr, op, &value)
+        let mut bound = |op: &SQLBinaryOperator, value: Expr| -> PolarsResult<Expr> {
+            let value = self.convert_temporal_strings_typed(&expr, &value)?;
+            let expr = self.convert_temporal_strings_typed(&value, &expr)?;
+            Ok(self
+                .compare_date_with_timestamp(&expr, op, &value)
                 .or_else(|| compare(expr.clone(), op, value))
-                .unwrap()
+                .unwrap())
         };
-        let (low, high) = (bound(&low_op, low), bound(&high_op, high));
+        let (low, high) = (bound(&low_op, low)?, bound(&high_op, high)?);
         Ok(if negated { low.or(high) } else { low.and(high) })
     }
 
@@ -3113,78 +3219,54 @@ impl SQLExprVisitor<'_> {
 
     /// Visit `CASE` control flow expression.
     fn visit_case_when_then(&mut self, expr: &SQLExpr) -> PolarsResult<Expr> {
-        if let SQLExpr::Case {
+        let SQLExpr::Case {
             case_token: _,
             end_token: _,
             operand,
             conditions,
             else_result,
         } = expr
-        {
-            polars_ensure!(
-                !conditions.is_empty(),
-                SQLSyntax: "WHEN and THEN expressions must have at least one element"
-            );
-
-            let mut when_thens = conditions.iter();
-            let first = when_thens.next();
-            if first.is_none() {
-                polars_bail!(SQLSyntax: "WHEN and THEN expressions must have at least one element");
-            }
-            let else_res = match else_result {
-                Some(else_res) => self.visit_expr(else_res)?,
-                None => lit(LiteralValue::untyped_null()), // ELSE clause is optional; when omitted, it is implicitly NULL
-            };
-            if let Some(operand_expr) = operand {
-                let operand_expr = self.visit_expr(operand_expr)?;
-
-                let first = first.unwrap();
-                let first_cond = operand_expr.clone().eq(self.visit_expr(&first.condition)?);
-                let first_then = self.visit_expr(&first.result)?;
-                let expr = when(first_cond).then(first_then);
-                let next = when_thens.next();
-
-                let mut when_then = if let Some(case_when) = next {
-                    let cond = operand_expr
-                        .clone()
-                        .eq(self.visit_expr(&case_when.condition)?);
-                    let res = self.visit_expr(&case_when.result)?;
-                    expr.when(cond).then(res)
-                } else {
-                    return Ok(expr.otherwise(else_res));
-                };
-                for case_when in when_thens {
-                    let cond = operand_expr
-                        .clone()
-                        .eq(self.visit_expr(&case_when.condition)?);
-                    let res = self.visit_expr(&case_when.result)?;
-                    when_then = when_then.when(cond).then(res);
-                }
-                return Ok(when_then.otherwise(else_res));
-            }
-
-            let first = first.unwrap();
-            let first_cond = self.visit_expr(&first.condition)?;
-            let first_then = self.visit_expr(&first.result)?;
-            let expr = when(first_cond).then(first_then);
-            let next = when_thens.next();
-
-            let mut when_then = if let Some(case_when) = next {
-                let cond = self.visit_expr(&case_when.condition)?;
-                let res = self.visit_expr(&case_when.result)?;
-                expr.when(cond).then(res)
-            } else {
-                return Ok(expr.otherwise(else_res));
-            };
-            for case_when in when_thens {
-                let cond = self.visit_expr(&case_when.condition)?;
-                let res = self.visit_expr(&case_when.result)?;
-                when_then = when_then.when(cond).then(res);
-            }
-            Ok(when_then.otherwise(else_res))
-        } else {
+        else {
             unreachable!()
+        };
+        polars_ensure!(
+            !conditions.is_empty(),
+            SQLSyntax: "WHEN and THEN expressions must have at least one element"
+        );
+        // ELSE, then each THEN
+        let mut results = Vec::with_capacity(conditions.len() + 1);
+        results.push(match else_result {
+            Some(else_res) => self.visit_expr(else_res)?,
+            None => lit(LiteralValue::untyped_null()), // ELSE clause is optional; when omitted, it is implicitly NULL
+        });
+        let operand = operand.as_ref().map(|e| self.visit_expr(e)).transpose()?;
+        let mut whens = Vec::with_capacity(conditions.len());
+        for case_when in conditions {
+            let condition = self.visit_expr(&case_when.condition)?;
+            // `CASE x WHEN v` compares as `x = v`.
+            whens.push(match &operand {
+                Some(operand) => {
+                    self.visit_binary_exprs(operand.clone(), &SQLBinaryOperator::Eq, condition)?
+                },
+                None => condition,
+            });
+            results.push(self.visit_expr(&case_when.result)?);
         }
+        read_temporal_strings(&mut results, |e| self.typed_expr_dtype(e))?;
+
+        let mut results = results.into_iter();
+        let else_res = results.next().unwrap();
+        let mut branches = whens.into_iter().zip(results);
+        let (cond, then) = branches.next().unwrap();
+        let first = when(cond).then(then);
+        let Some((cond, then)) = branches.next() else {
+            return Ok(first.otherwise(else_res));
+        };
+        let mut when_then = first.when(cond).then(then);
+        for (cond, then) in branches {
+            when_then = when_then.when(cond).then(then);
+        }
+        Ok(when_then.otherwise(else_res))
     }
 }
 
