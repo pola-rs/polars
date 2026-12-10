@@ -565,11 +565,10 @@ mod test {
         }
 
         fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
-            let pairs = xs.iter().map(|x| x.map(|x| (x, x)));
-            self.0
-                .update_iter(pairs)
-                .map(|x| x.map(|x| x.sqrt()))
-                .collect()
+            // Through the path the streaming engine takes.
+            let out = self.ewm_state_update(&PrimitiveArray::from_iter(xs.iter().copied()));
+            let out: &PrimitiveArray<T> = out.as_any().downcast_ref().unwrap();
+            out.iter().map(|x| x.copied()).collect()
         }
 
         fn combine(&mut self, other: &Self) {
@@ -613,12 +612,14 @@ mod test {
     }
 
     /// Asserts that a partitioned standard deviation is within the square roots of the ends of a
-    /// sequential variance's interval, plus one ulp for the final rounding.
+    /// sequential variance's interval, plus one ulp for the final rounding; rows where either is
+    /// infinite are skipped only with `overflow_edge`.
     fn assert_std_in_interval<T: TestFloat>(
         context: &dyn std::fmt::Debug,
         var: &[Option<T>],
         bound: &[f64],
         std: &[Option<T>],
+        overflow_edge: bool,
     ) {
         for (i, (&v, &s)) in var.iter().zip(std).enumerate() {
             match (v, s) {
@@ -626,13 +627,12 @@ mod test {
                 (Some(v), Some(s)) => {
                     let (v, s): (f64, f64) = (v.as_(), s.as_());
                     assert_eq!(v.is_nan(), s.is_nan(), "{context:?}: row {i}: {v} vs {s}");
-                    if !(v.is_finite() && s.is_finite()) {
-                        // The overflow edge.
+                    if v.is_nan() || overflow_edge && (v.is_infinite() || s.is_infinite()) {
                         continue;
                     }
                     let lo = (v - 64.0 * bound[i]).max(0.0).sqrt();
                     let hi = (v + 64.0 * bound[i]).sqrt();
-                    let ulp = s.max(min_normal::<T>()) * epsilon::<T>();
+                    let ulp = hi.max(min_normal::<T>()) * epsilon::<T>();
                     assert!(
                         lo - ulp <= s && s <= hi + ulp,
                         "{context:?}: row {i}: {s:e} not in [{lo:e}, {hi:e}]"
@@ -666,7 +666,7 @@ mod test {
                         }
                         let std = distributed::<Std<T>>(&options, &split(&xs, &cuts)).0;
                         let context = (suite, case, &options, &cuts);
-                        assert_std_in_interval(&context, &var, &bound, &std);
+                        assert_std_in_interval(&context, &var, &bound, &std, true);
                     }
                 }
             }
@@ -683,7 +683,7 @@ mod test {
         let var = sequential::<Var<f64>>(&options, &xs);
         let bound = error_bound(Stat::Var, &options, 0.5, &xs);
         let std = distributed::<Std<f64>>(&options, &split(&xs, &[1, 3])).0;
-        assert_std_in_interval(&"scaled", &var, &bound, &std);
+        assert_std_in_interval(&"scaled", &var, &bound, &std, false);
 
         std_within_variance_interval::<pf16>();
         std_within_variance_interval::<f32>();
