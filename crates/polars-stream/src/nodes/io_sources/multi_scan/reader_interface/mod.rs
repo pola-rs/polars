@@ -4,12 +4,14 @@ pub mod builder;
 pub mod capabilities;
 pub mod output;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use output::FileReaderOutputRecv;
 use polars_arrow::datatypes::ArrowSchemaRef;
 use polars_async::executor::JoinHandle;
 use polars_async::primitives::oneshot_channel;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_plan::dsl::{CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy};
@@ -52,7 +54,7 @@ pub trait FileReader: Send + Sync {
     ) -> PolarsResult<(FileReaderOutputRecv, JoinHandle<PolarsResult<()>>)>;
 
     /// Schema of the file.
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         // Currently only gets called if the reader is taking predicates.
         unimplemented!()
     }
@@ -194,7 +196,7 @@ pub struct BeginReadArgs {
 impl Default for BeginReadArgs {
     fn default() -> Self {
         BeginReadArgs {
-            projection: Projection::Plain(SchemaRef::default()),
+            projection: Projection::Plain(Arc::default()),
             row_index: None,
             pre_slice: None,
             predicate: None,
@@ -219,7 +221,7 @@ impl Default for BeginReadArgs {
 #[derive(Default)]
 pub struct FileReaderCallbacks {
     /// Full file schema
-    pub file_schema_tx: Option<oneshot_channel::Sender<SchemaRef>>,
+    pub file_schema_tx: Option<oneshot_channel::Sender<Arc<Schema>>>,
 
     /// Callback for full physical row count. Avoid using this as it can trigger a full row count
     /// on the source. Prefer instead to use `row_position_on_end_tx`, which can be much faster.

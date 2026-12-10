@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_plan::dsl::ScanFieldSelection;
 use polars_plan::plans::hive::HivePartitionsDf;
 
@@ -16,7 +16,7 @@ pub fn resolve_projections(
     // projection is applied.
     final_output_schema: &Schema,
     // Full schema inferred for the file
-    file_schema: &SchemaRef,
+    file_schema: &Arc<Schema>,
     // Struct fields selected by projection pushdown. These columns are read with their pruned
     // dtypes from the final output schema.
     field_selection: Option<&ScanFieldSelection>,
@@ -28,7 +28,7 @@ pub fn resolve_projections(
     include_file_paths: Option<&str>,
     // Columns the scan computes per file.
     derived_columns: &[&str],
-) -> (SchemaRef, SchemaRef) {
+) -> (Arc<Schema>, Arc<Schema>) {
     if let Some(hive_parts) = hive_parts.as_mut() {
         *hive_parts = hive_parts.filter_columns(final_output_schema)
     }

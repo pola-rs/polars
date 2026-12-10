@@ -278,7 +278,7 @@ pub(super) fn insert_row_index_to_schema(
 fn prepare_output_schema(
     mut schema: Schema,
     row_index: Option<&RowIndex>,
-) -> PolarsResult<SchemaRef> {
+) -> PolarsResult<Arc<Schema>> {
     if let Some(rc) = row_index {
         insert_row_index_to_schema(&mut schema, rc.name.clone())?;
     }
@@ -289,7 +289,7 @@ fn prepare_output_schema(
 fn prepare_schemas(
     mut schema: Schema,
     row_index: Option<&RowIndex>,
-) -> PolarsResult<(SchemaRef, SchemaRef)> {
+) -> PolarsResult<(Arc<Schema>, Arc<Schema>)> {
     Ok(if let Some(rc) = row_index {
         let reader_schema = schema.clone();
         insert_row_index_to_schema(&mut schema, rc.name.clone())?;
@@ -2068,7 +2068,7 @@ pub async fn ndjson_file_info(
 enum CachedSourceKey {
     ParquetIpc {
         paths: Buffer<PlRefPath>,
-        schema_overwrite: Option<SchemaRef>,
+        schema_overwrite: Option<Arc<Schema>>,
         resolve_heavy_sources: Option<NonZeroU32>,
         // Heavy-source selection depends on the sizes, not just the paths.
         bytes_per_source: Option<Buffer<u64>>,
@@ -2079,8 +2079,8 @@ enum CachedSourceKey {
     },
     CsvJson {
         paths: Buffer<PlRefPath>,
-        schema: Option<SchemaRef>,
-        schema_overwrite: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
+        schema_overwrite: Option<Arc<Schema>>,
         dtype_overwrite: Option<Arc<Vec<DataType>>>,
     },
 }

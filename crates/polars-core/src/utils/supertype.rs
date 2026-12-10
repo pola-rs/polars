@@ -552,11 +552,6 @@ pub fn get_supertype_with_options(
                         } else {
                             materialize_smallest_dyn_int(*v).dtype()
                         };
-                        // Without Int128 the column rule falls back to Float64; keep literals integer.
-                        #[cfg(not(feature = "dtype-i128"))]
-                        if matches!(dt, UInt64) && matches!(smallest_fitting_dtype, Int8 | Int16 | Int32 | Int64) {
-                            return Some(Int64);
-                        }
                         get_supertype(dt, &smallest_fitting_dtype)
                     }
                     UnknownKind::Int(v) if dt.is_bool() => {

@@ -7,9 +7,10 @@ use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_err};
 use polars_io::HiveOptions;
 use polars_io::external_reader::ExternalReaderBuilder;
@@ -74,9 +75,7 @@ impl FfiDslResolver {
         Ok(self.package == other.package && self.fingerprint() == other.fingerprint())
     }
 
-    pub fn schema(
-        &self,
-    ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
+    pub fn schema(&self) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>> {
         let this = self.clone();
         // The plugin may connect to find the schema: on a blocking thread.
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {

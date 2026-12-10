@@ -6,7 +6,7 @@ use polars_async::primitives::connector;
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_core::utils::polars_arrow::io::ipc::write::WriteOptions;
 use polars_error::PolarsResult;
 use polars_io::ipc::IpcWriterOptions;
@@ -28,7 +28,7 @@ mod record_batch_encoder;
 
 pub struct IpcWriterStarter {
     pub options: Arc<IpcWriterOptions>,
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     pub record_batch_size: Option<IdxSize>,
     pub bytes_bufferer_config: BytesBuffererConfig,
 }

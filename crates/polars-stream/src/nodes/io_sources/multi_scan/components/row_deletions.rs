@@ -9,7 +9,7 @@ use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, Task
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{BooleanChunked, DataType, NamedFrom};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_core::series::Series;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::{PolarsResult, feature_gated, polars_bail, polars_err};
@@ -57,7 +57,7 @@ pub enum DeletionFilesProvider {
         equality: Option<Arc<EqualityDeletes>>,
         // Amortized allocations
         reader_builder: Box<ParquetReaderBuilder>,
-        projected_schema: SchemaRef,
+        projected_schema: Arc<Schema>,
         deletion_load_tasks: Arc<
             parking_lot::Mutex<
                 PlHashMap<PlRefPath, Arc<tokio::sync::OnceCell<PuffinDeletionVectors>>>,
@@ -607,7 +607,7 @@ fn single_pass_scan(
 /// A builder for reading delete files and key columns, with a fixed byte window.
 #[cfg(feature = "parquet")]
 fn delete_reader_builder(
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     execution_state: &crate::execute::StreamingExecutionState,
     io_metrics: Option<Arc<IOMetrics>>,
 ) -> ParquetReaderBuilder {
@@ -959,7 +959,7 @@ type SharedPositionDeletes = Arc<tokio::sync::OnceCell<Arc<PlHashMap<PlSmallStr,
 #[cfg(feature = "parquet")]
 async fn read_position_delete_file(
     reader: PolarsResult<Box<dyn FileReader>>,
-    projected_schema: SchemaRef,
+    projected_schema: Arc<Schema>,
     num_pipelines: usize,
 ) -> PolarsResult<DataFrame> {
     use crate::nodes::io_sources::multi_scan::components::projection::Projection;

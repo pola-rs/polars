@@ -23,7 +23,7 @@ impl FunctionIR {
         }
     }
 
-    pub fn schema<'a>(&self, input_schema: &'a SchemaRef) -> PolarsResult<Cow<'a, SchemaRef>> {
+    pub fn schema<'a>(&self, input_schema: &'a Arc<Schema>) -> PolarsResult<Cow<'a, Arc<Schema>>> {
         use FunctionIR::*;
         match self {
             Opaque { schema, .. } => match schema {
@@ -106,9 +106,9 @@ impl FunctionIR {
 
 fn row_index_schema(
     cached_schema: &CachedSchema,
-    input_schema: &SchemaRef,
+    input_schema: &Arc<Schema>,
     name: PlSmallStr,
-) -> SchemaRef {
+) -> Arc<Schema> {
     let mut guard = cached_schema.lock().unwrap();
     if let Some(schema) = &*guard {
         return schema.clone();
@@ -124,7 +124,7 @@ fn explode_schema<'a>(
     cached_schema: &CachedSchema,
     schema: &'a Schema,
     columns: &[PlSmallStr],
-) -> PolarsResult<Cow<'a, SchemaRef>> {
+) -> PolarsResult<Cow<'a, Arc<Schema>>> {
     let mut guard = cached_schema.lock().unwrap();
     if let Some(schema) = &*guard {
         return Ok(Cow::Owned(schema.clone()));
@@ -156,7 +156,7 @@ fn unpivot_schema<'a>(
     args: &UnpivotArgsIR,
     cached_schema: &CachedSchema,
     input_schema: &'a Schema,
-) -> PolarsResult<Cow<'a, SchemaRef>> {
+) -> PolarsResult<Cow<'a, Arc<Schema>>> {
     let mut guard = cached_schema.lock().unwrap();
     if let Some(schema) = &*guard {
         return Ok(Cow::Owned(schema.clone()));

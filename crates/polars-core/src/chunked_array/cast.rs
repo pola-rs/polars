@@ -502,7 +502,19 @@ impl ChunkCast for ListChunked {
                 let ca = s.list().unwrap();
                 let inner_dtype = ca.inner_dtype();
                 let physical_type = Array(Box::new(inner_dtype.to_physical()), *width);
-                let chunks = cast_chunks(ca.chunks(), &physical_type, options)?;
+                // The kernel nulls rows of the wrong width, so raise the width error here.
+                let chunk_options = match options {
+                    CastOptions::Strict => CastOptions::NonStrict,
+                    o => o,
+                };
+                let chunks = cast_chunks(ca.chunks(), &physical_type, chunk_options)?;
+                if options.is_strict() {
+                    let null_count: usize = chunks.iter().map(|arr| arr.null_count()).sum();
+                    polars_ensure!(
+                        null_count == ca.null_count(),
+                        ComputeError: "not all elements have the specified width {width}"
+                    );
+                }
                 // SAFETY: we just cast so the dtype matches.
                 unsafe {
                     Ok(Series::from_chunks_and_dtype_unchecked(

@@ -43,7 +43,7 @@ impl HivePartitionsDf {
         &self.0
     }
 
-    pub fn schema(&self) -> &SchemaRef {
+    pub fn schema(&self) -> &Arc<Schema> {
         self.0.schema()
     }
 }
@@ -93,7 +93,7 @@ pub fn get_hive_parts_iter(path: &PlRefPath) -> impl Iterator<Item = (&str, Cow<
 pub fn hive_partitions_from_paths(
     paths: &[PlRefPath],
     hive_start_idx: usize,
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     reader_schema: &Schema,
     try_parse_dates: bool,
 ) -> PolarsResult<Option<HivePartitionsDf>> {

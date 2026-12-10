@@ -4,7 +4,7 @@ use std::sync::Arc;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 #[cfg(feature = "json")]
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
@@ -25,7 +25,7 @@ use crate::nodes::io_sources::shared::file_init::CLOUD_PRE_INIT_LIMIT;
 pub struct NDJsonReaderBuilder {
     pub options: Arc<NDJsonReadOptions>,
     /// The full file schema.
-    pub file_schema: SchemaRef,
+    pub file_schema: Arc<Schema>,
     /// Applies to keys at every level. Taken from the scan, since row-count reads pass defaults.
     pub extra_columns_policy: ExtraColumnsPolicy,
     pub prefetch_limit: RelaxedCell<usize>,

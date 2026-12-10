@@ -59,7 +59,7 @@ pub enum DslPlan {
     /// In memory DataFrame
     DataFrameScan {
         df: Arc<DataFrame>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// Polars' `select` operation, this can mean projection, but also full data access.
     Select {
@@ -75,7 +75,7 @@ pub enum DslPlan {
         aggs: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     /// Join operation
     Join {
@@ -102,7 +102,7 @@ pub enum DslPlan {
         /// The schema to match to.
         ///
         /// This is also always the output schema.
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
 
         per_column: Arc<[MatchToSchemaPerColumn]>,
 
@@ -110,7 +110,7 @@ pub enum DslPlan {
     },
     PipeWithSchema {
         input: Arc<[DslPlan]>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
         /// Output of `callback`, so that converting this plan again does not need to convert the
         /// inputs and call `callback` again.
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
@@ -187,7 +187,7 @@ pub enum DslPlan {
     /// The rows of the round before, inside the `step` of the `Recursive` with this `id`.
     WorkingTable {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// A SQL query that is resolved during DSL -> IR conversion.
     SQL {
@@ -211,7 +211,7 @@ pub enum DslPlan {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Arc<Mutex<Option<SchemaRef>>>,
+        resolver_schema: Arc<Mutex<Option<Arc<Schema>>>>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip, default))]
         resolved_cache: Arc<Mutex<PlIndexMap<ResolveDslArgs, ResolvedDsl>>>,
     },

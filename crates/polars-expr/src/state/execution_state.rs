@@ -124,7 +124,7 @@ pub struct EvalColumns {
 pub struct ExecutionState {
     // cached by a `.cache` call and kept in memory for the duration of the plan.
     df_cache: Arc<RwLock<PlHashMap<UniqueId, Arc<CachedValue>>>>,
-    pub schema_cache: Arc<RwLock<Option<SchemaRef>>>,
+    pub schema_cache: Arc<RwLock<Option<Arc<Schema>>>>,
     /// Used by Window Expressions to cache intermediate state
     pub window_cache: Arc<WindowCache>,
     // every join/union split gets an increment to distinguish between schema state
@@ -192,7 +192,7 @@ impl ExecutionState {
         }
     }
 
-    pub fn set_schema(&self, schema: SchemaRef) {
+    pub fn set_schema(&self, schema: Arc<Schema>) {
         let mut lock = self.schema_cache.write().unwrap();
         *lock = Some(schema);
     }
@@ -204,7 +204,7 @@ impl ExecutionState {
     }
 
     /// Get the schema.
-    pub fn get_schema(&self) -> Option<SchemaRef> {
+    pub fn get_schema(&self) -> Option<Arc<Schema>> {
         let lock = self.schema_cache.read().unwrap();
         lock.clone()
     }

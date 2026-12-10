@@ -2453,12 +2453,12 @@ impl SQLExprVisitor<'_> {
         // built from literals: one literal, which VALUES takes
         if let Some(values) = values.iter().map(literal_value).collect::<Option<Vec<_>>>() {
             let (dtypes, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();
-            let fields = DataType::try_struct_fields(
+            let fields = Arc::new(Schema::from_iter_check_duplicate_fields(
                 fields
                     .iter()
                     .zip(dtypes)
                     .map(|(field, dtype)| Field::new(field.key.value.as_str().into(), dtype)),
-            )?;
+            )?);
             let dtype = DataType::Struct(fields.clone());
             return Ok(lit(Scalar::new(
                 dtype,

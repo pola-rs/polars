@@ -8,7 +8,7 @@ use polars_core::chunked_array::ops::row_encode::{
     encode_rows_unordered, encode_rows_with_layout, get_row_encoding_layout, rows_dtype,
 };
 use polars_core::prelude::{BinaryOffsetChunked, BooleanChunked, Column, DataType, PlHashMap};
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_core::series::Series;
 use polars_error::{PolarsResult, polars_bail};
@@ -187,7 +187,7 @@ pub struct EqualityProbeInit {
     /// The scan's projection plus the hidden key columns.
     pub projection_builder: ProjectionBuilder,
     /// The key columns read for the probe only.
-    pub hidden_columns: SchemaRef,
+    pub hidden_columns: Arc<Schema>,
     pub scan_source_idx: usize,
     pub data_sequence_number: i64,
     /// The names of the key columns in the morsels.
@@ -231,7 +231,7 @@ impl EqualityProbeInit {
 /// What the read of a data file with an equality probe needs.
 pub struct EqualityProbeRead {
     pub projection_builder: ProjectionBuilder,
-    pub hidden_columns: SchemaRef,
+    pub hidden_columns: Arc<Schema>,
     pub probe: EqualityProbe,
 }
 
