@@ -355,6 +355,10 @@ def delete_iceberg(
     match only partly are written to new files, which replace them in the same
     snapshot (copy-on-write). Rows removed by earlier delete files stay deleted.
 
+    With the table property `write.delete.mode` set to `merge-on-read` on an Iceberg
+    v2 table, the matching rows of each such data file are instead written to a
+    position delete file, and the data files stay.
+
     .. warning::
         This functionality is currently considered **unstable**. It may be
         changed at any point without it being considered a breaking change.
@@ -383,6 +387,7 @@ def delete_iceberg(
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows, _WriteBase
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._utils import predicate_to_pyiceberg_delete_filter
 
     issue_unstable_warning("`delete_iceberg` is considered unstable.")
@@ -399,6 +404,7 @@ def delete_iceberg(
             f"yet: table '{name}'"
         )
         raise NotImplementedError(msg)
+    mor = merge_on_read(table, "delete")
     delete_filter = predicate_to_pyiceberg_delete_filter(predicate, table)
     if delete_filter == AlwaysFalse():
         return
@@ -412,6 +418,7 @@ def delete_iceberg(
             f"rows of Iceberg table '{name}' may have been deleted (commit state "
             "unknown)"
         ),
+        merge_on_read=mor,
     )
 
 

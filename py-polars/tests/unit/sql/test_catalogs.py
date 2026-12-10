@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import io
 import json
 import os
@@ -5742,12 +5743,16 @@ def test_merge_catalog_table_deletes_whole_file(
 
 @pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
 def test_delete_catalog_table_merge_on_read(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute(
         "ALTER TABLE orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')"
     )
-    # copy-on-write, as UPDATE: no delete files
+    # a delete file, then every live row: the file goes
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         ctx.execute("DELETE FROM orders WHERE k = 1")
@@ -11653,3 +11658,36 @@ def test_call_rewrite_data_files_equality_delete_threshold(
     # The snapshot before the rewrite still applies the delete.
     old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
     assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
+def test_delete_merge_on_read(lake: CountingCatalog, planner: str) -> None:
+    from pyiceberg.manifest import ManifestContent
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k INT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "DELETE FROM t WHERE k IN (1, 3)",
+        "DELETE FROM t.branch_dev WHERE v = 'd'",
+    ]:
+        ctx.execute(statement)
+
+    assert ctx.execute("SELECT k FROM t ORDER BY k", eager=True).rows() == [(2,), (4,)]
+    query = "SELECT k FROM t.branch_dev ORDER BY k"
+    assert ctx.execute(query, eager=True).rows() == [(1,), (2,), (3,)]
+    table = lake.load_table(("tpch", "t"))
+    for ref in ["main", "dev"]:
+        snapshot = table.snapshot_by_name(ref)
+        assert snapshot is not None
+        assert snapshot.summary is not None
+        assert snapshot.summary.operation.value == "delete"
+        contents = [m.content for m in snapshot.manifests(table.io)]
+        assert contents.count(ManifestContent.DELETES) == 1
+    assert table_rows(lake, "tpch", "t") == [(2, "b"), (4, "d")]

@@ -150,6 +150,13 @@ ctx.execute("UPDATE lake.sales.orders SET quantity = quantity + 1 WHERE id = 2")
 ctx.execute("TRUNCATE TABLE lake.sales.orders")
 ```
 
+`DELETE`, `UPDATE` and `MERGE` rewrite the data files that hold matching rows (copy-on-write). On an
+Iceberg v2 table with the property `write.delete.mode` set to `merge-on-read`, `DELETE` instead
+writes a position delete file for each data file with a matching row, and the data files stay.
+Delete files are always written per data file: `write.delete.granularity` is not read. If another
+writer adds delete files for any of those data files before the `DELETE` commits, the `DELETE` is
+refused and nothing is deleted.
+
 See `SQLContext.register_catalog` for the details.
 
 !!! warning "Serialized plans"

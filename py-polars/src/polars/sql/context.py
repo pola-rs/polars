@@ -2076,11 +2076,13 @@ def _delete_catalog_table(
 
     Data files whose rows all match are dropped. If a file matches only partly, the
     candidate files are read and those with a match replaced, in one commit, by files
-    with the other rows (copy-on-write, as `UPDATE`).
+    with the other rows (copy-on-write, as `UPDATE`), or given position delete files
+    (`write.delete.mode=merge-on-read`).
     """
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._row_delta import merge_on_read
 
     name = stmt["name"]
     full_name = _display_name([stmt["catalog"], *stmt["identifier"]])
@@ -2100,6 +2102,7 @@ def _delete_catalog_table(
             f"yet: catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    mor = merge_on_read(table, "delete")
     response = (
         f"DELETE FROM {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
     )
@@ -2119,6 +2122,7 @@ def _delete_catalog_table(
             storage_options,
             refused=refused,
             unknown=unknown,
+            merge_on_read=mor,
         )
     return response
 

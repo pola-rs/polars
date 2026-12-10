@@ -1,0 +1,824 @@
+"""Merge-on-read deletes of Iceberg v2 tables (`write.delete.mode=merge-on-read`)."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import io
+import struct
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from pyiceberg.exceptions import (
+    CommitFailedException,
+    CommitStateUnknownException,
+    ValidationException,
+)
+from pyiceberg.io.pyarrow import schema_to_pyarrow
+from pyiceberg.manifest import DataFileContent, ManifestContent, ManifestEntryStatus
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema as IcebergSchema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import LongType, NestedField
+
+import polars as pl
+import polars.selectors as cs
+from polars.exceptions import InvalidOperationError
+from polars.testing import assert_frame_equal
+from tests.unit.io.test_iceberg import (  # noqa: F401
+    _add_equality_deletes,
+    _add_position_deletes,
+    new_iceberg_table,
+    sqlcatalog_uses_null_pool_connections,
+)
+from tests.unit.io.test_iceberg_delete import DATA, SCHEMA, new_table, read
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pyiceberg.table
+    from pyiceberg.manifest import DataFile, ManifestEntry
+
+    from tests.conftest import PlMonkeyPatch
+
+pytestmark = pytest.mark.write_disk
+
+FILE_PATH_ID = 2147483546
+POS_ID = 2147483545
+
+
+# Tests that pass with any PyIceberg. The others need the tested release.
+ANY_PYICEBERG = {
+    "test_merge_on_read_delete_mode",
+    "test_merge_on_read_delete_untested_pyiceberg",
+    "test_file_io_properties_credentials",
+}
+
+
+@pytest.fixture(autouse=True)
+def _pyiceberg_planner(
+    plmonkeypatch: PlMonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
+    if (
+        not importlib.metadata.version("pyiceberg").startswith("0.12.")
+        and request.function.__name__ not in ANY_PYICEBERG
+    ):
+        pytest.skip("merge-on-read deletes are written with PyIceberg 0.12")
+
+
+def set_properties(table: pyiceberg.table.Table, properties: dict[str, str]) -> None:
+    with table.transaction() as tx:
+        tx.set_properties(properties)
+
+
+def set_mode(table: pyiceberg.table.Table, mode: str) -> pyiceberg.table.Table:
+    set_properties(table, {"write.delete.mode": mode})
+    return table
+
+
+def merge_on_read(table: pyiceberg.table.Table) -> pyiceberg.table.Table:
+    return set_mode(table, "merge-on-read")
+
+
+def subdir(tmp_path: Path, name: str) -> Path:
+    path = tmp_path / name
+    path.mkdir()
+    return path
+
+
+def delete_entries(table: pyiceberg.table.Table) -> list[ManifestEntry]:
+    """The live delete files of the current snapshot."""
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    return [
+        entry
+        for manifest in snapshot.manifests(table.io)
+        if manifest.content == ManifestContent.DELETES
+        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
+    ]
+
+
+def orphans(tmp_path: Path, table: pyiceberg.table.Table) -> set[str]:
+    """Parquet files on disk that no snapshot of `table` references."""
+    table = table.catalog.load_table(table.name())
+    referenced = {
+        entry.data_file.file_path.removeprefix("file://")
+        for snapshot in table.snapshots()
+        for manifest in snapshot.manifests(table.io)
+        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)
+    }
+    on_disk = {str(p) for p in tmp_path.rglob("*.parquet")}
+    return on_disk - referenced
+
+
+def data_files(table: pyiceberg.table.Table) -> list[DataFile]:
+    return [task.file for task in table.scan().plan_files()]
+
+
+def data_manifest_paths(table: pyiceberg.table.Table, snapshot: Any) -> list[str]:
+    return sorted(
+        m.manifest_path
+        for m in snapshot.manifests(table.io)
+        if m.content == ManifestContent.DATA
+    )
+
+
+def summary(table: pyiceberg.table.Table) -> dict[str, Any]:
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.summary is not None
+    return {
+        "operation": snapshot.summary.operation.value,
+        **snapshot.summary.additional_properties,
+    }
+
+
+def read_all_ways(table: pyiceberg.table.Table) -> list[pl.DataFrame]:
+    """The table read natively, with Polars' PyIceberg reader and by PyIceberg."""
+    return [
+        pl.scan_iceberg(table).sort("id").collect(),
+        pl.scan_iceberg(table, reader_override="pyiceberg").sort("id").collect(),
+        pl.DataFrame(table.scan().to_arrow()).sort("id"),
+    ]
+
+
+def test_merge_on_read_delete(tmp_path: Path) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    parent = table.current_snapshot()
+    (data_file,) = data_files(table)
+
+    pl.delete_iceberg(table, pl.col("id").is_in([3, 1]))
+
+    expected = DATA.remove(pl.col("id").is_in([1, 3]))
+    for df in read_all_ways(table):
+        assert_frame_equal(df, expected, check_dtypes=False)
+    assert pl.scan_iceberg(table).select(pl.len()).collect().item() == 4
+    s = summary(table)
+    assert s["operation"] == "delete"
+    assert s["added-delete-files"] == "1"
+    assert s["added-position-delete-files"] == "1"
+    assert s["added-position-deletes"] == "2"
+    assert s["total-position-deletes"] == "2"
+    assert s["total-data-files"] == "1"
+    # the data files stay: their manifests are the parent's
+    snapshot = table.current_snapshot()
+    assert data_manifest_paths(table, snapshot) == data_manifest_paths(table, parent)
+
+    (entry,) = delete_entries(table)
+    assert entry.status == ManifestEntryStatus.ADDED
+    assert snapshot is not None
+    assert entry.sequence_number == snapshot.sequence_number
+    delete_file = entry.data_file
+    assert delete_file.content == DataFileContent.POSITION_DELETES
+    assert delete_file.spec_id == data_file.spec_id
+    assert delete_file.record_count == 2
+    path = data_file.file_path.encode()
+    assert delete_file.lower_bounds[FILE_PATH_ID] == path
+    assert delete_file.upper_bounds[FILE_PATH_ID] == path
+
+    # read by field id by other engines: reserved ids, required, sorted
+    with table.io.new_input(delete_file.file_path).open() as f:
+        content = f.read()
+    assert delete_file.file_size_in_bytes == len(content)
+    rows = pq.read_table(io.BytesIO(content))
+    fields = {f.name: f for f in rows.schema}
+    assert list(fields) == ["file_path", "pos"]
+    assert pa.types.is_large_string(fields["file_path"].type)
+    assert fields["pos"].type == pa.int64()
+    for name, field_id in [("file_path", FILE_PATH_ID), ("pos", POS_ID)]:
+        assert not fields[name].nullable
+        assert fields[name].metadata[b"PARQUET:field_id"] == str(field_id).encode()
+    assert rows.to_pylist() == [
+        {"file_path": data_file.file_path, "pos": 1},
+        {"file_path": data_file.file_path, "pos": 3},
+    ]
+
+
+def test_merge_on_read_delete_after_earlier_deletes(tmp_path: Path) -> None:
+    table, _ = new_iceberg_table(tmp_path, schema=SCHEMA)
+    for part in DATA.iter_slices(2):
+        table.append(part.to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    paths = {
+        int.from_bytes(f.lower_bounds[1], "little"): f.file_path
+        for f in data_files(table)
+    }
+    # id 1 by a file-scoped delete file, ids 2 and 4 by one shared delete file
+    table = _add_position_deletes(table, {paths[0]: [1]})
+    table = _add_position_deletes(
+        table, {paths[2]: [0], paths[4]: [0]}, single_delete_file=True
+    )
+    merge_on_read(table)
+
+    # matches deleted rows too, which must not come back or count twice
+    pl.delete_iceberg(table, pl.col("id") >= 1)
+
+    assert_frame_equal(read(table), DATA.filter(pl.col("id") == 0))
+    assert (
+        pl.scan_iceberg(table, fast_deletion_count=True)
+        .select(pl.len())
+        .collect()
+        .item()
+        == 1
+    )
+    added = [
+        e
+        for e in delete_entries(table)
+        if e.snapshot_id == table.current_snapshot().snapshot_id
+    ]  # type: ignore[union-attr]
+    # one delete file per data file with a live match: ids 3 and 5
+    assert sorted(e.data_file.record_count for e in added) == [1, 1]
+
+
+def test_merge_on_read_delete_files_and_specs(tmp_path: Path) -> None:
+    # a long location: file statistics would truncate the path bounds
+    location = tmp_path / ("long_directory_name_" * 4)
+    location.mkdir()
+    table, _ = new_iceberg_table(
+        location,
+        schema=SCHEMA,
+        properties={"write.metadata.metrics.default": "none"},
+    )
+    table.append(DATA[:2].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    table.append(DATA[2:4].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    with table.update_spec() as update:
+        update.add_identity("b")
+    table.append(DATA[4:].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    merge_on_read(table)
+    by_path = {f.file_path: f for f in data_files(table)}
+
+    pl.delete_iceberg(table, pl.col("id").is_in([3, 4, 5]))
+
+    for df in read_all_ways(table):
+        assert_frame_equal(df, DATA.filter(pl.col("id") <= 2), check_dtypes=False)
+    from polars.io.iceberg._dataset import _referenced_data_file
+
+    entries = delete_entries(table)
+    assert len(entries) == 3
+    for entry in entries:
+        delete_file = entry.data_file
+        target = _referenced_data_file(delete_file)
+        assert target in by_path
+        assert delete_file.spec_id == by_path[target].spec_id
+        assert delete_file.partition == by_path[target].partition
+        with table.io.new_input(delete_file.file_path).open() as f:
+            rows = pq.read_table(io.BytesIO(f.read()))
+        assert set(rows["file_path"].to_pylist()) == {target}
+    assert sorted(e.data_file.spec_id for e in entries) == [0, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected"),
+    [
+        ({}, "overwrite"),
+        ({"write.delete.mode": "copy-on-write"}, "overwrite"),
+        ({"write.update.mode": "merge-on-read"}, "overwrite"),
+        ({"write.delete.mode": "Merge-On-Read"}, "delete"),
+        # v1 tables have no delete files
+        ({"format-version": "1", "write.delete.mode": "merge-on-read"}, "overwrite"),
+        ({"write.delete.mode": "merge-on-write"}, "write.delete.mode"),
+        # case-sensitive, as PyIceberg reads it
+        (
+            {
+                "write.delete.mode": "merge-on-read",
+                "write.delete.isolation-level": "SERIALIZABLE",
+            },
+            "write.delete.isolation-level",
+        ),
+    ],
+)
+def test_merge_on_read_delete_mode(
+    tmp_path: Path, properties: dict[str, str], expected: str
+) -> None:
+    tested = importlib.metadata.version("pyiceberg").startswith("0.12.")
+    if expected == "delete" and not tested:
+        pytest.skip("merge-on-read deletes are written with PyIceberg 0.12")
+    table, _ = new_iceberg_table(tmp_path, schema=SCHEMA, properties=properties)
+    table.append(DATA.to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    snapshot_id = table.metadata.current_snapshot_id
+
+    if expected.startswith("write."):
+        with pytest.raises(ValueError, match=f"unknown value .* '{expected}'"):
+            pl.delete_iceberg(table, pl.col("id") == 1)
+        table.refresh()
+        assert table.metadata.current_snapshot_id == snapshot_id
+        return
+    pl.delete_iceberg(table, pl.col("id") == 1)
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    assert summary(table)["operation"] == expected
+    assert bool(delete_entries(table)) == (expected == "delete")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_merge_on_read_delete_untested_pyiceberg(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, missing: bool
+) -> None:
+    import pyiceberg
+
+    import polars.io.iceberg._row_delta as row_delta
+
+    table = merge_on_read(new_table(tmp_path))
+    snapshot_id = table.metadata.current_snapshot_id
+    if missing:
+        plmonkeypatch.setattr(row_delta, "_missing_pyiceberg_names", lambda: ("x",))
+    else:
+        plmonkeypatch.setattr(pyiceberg, "__version__", "0.13.0")
+
+    with pytest.raises(
+        NotImplementedError, match=r"'write\.delete\.mode' to 'copy-on-write'"
+    ):
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+
+
+def test_merge_on_read_delete_whole_files(tmp_path: Path) -> None:
+    spec = PartitionSpec(
+        PartitionField(
+            source_id=6, field_id=1000, transform=IdentityTransform(), name="b"
+        )
+    )
+    table = merge_on_read(new_table(tmp_path, spec))
+    parent = table.current_snapshot()
+
+    # metadata only: whole files go, no delete file
+    pl.delete_iceberg(table, pl.col("b"))
+    assert_frame_equal(read(table), DATA.remove(pl.col("b")))
+    assert summary(table)["operation"] == "delete"
+    assert not delete_entries(table)
+    assert summary(table)["total-data-files"] == "2"
+
+    # a whole file and a part of another: both get delete files, the files stay
+    table = merge_on_read(new_table(subdir(tmp_path, "mixed"), spec))
+    parent = table.current_snapshot()
+    predicate = pl.col("b").is_null() | (pl.col("id") == 1)
+    pl.delete_iceberg(table, predicate)
+    assert_frame_equal(read(table), DATA.remove(predicate))
+    snapshot = table.current_snapshot()
+    assert data_manifest_paths(table, snapshot) == data_manifest_paths(table, parent)
+    assert sorted(e.data_file.record_count for e in delete_entries(table)) == [1, 2]
+
+    # every row: every file goes
+    pl.delete_iceberg(table, pl.lit(True))
+    assert read(table).is_empty()
+    assert summary(table)["total-data-files"] == "0"
+
+
+def test_merge_on_read_delete_no_match_and_time_travel(tmp_path: Path) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    snapshot_id = table.metadata.current_snapshot_id
+
+    pl.delete_iceberg(table, pl.col("id") == 99)
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+
+    pl.delete_iceberg(table, pl.col("id") == 1)
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    before = pl.scan_iceberg(table, snapshot_id=snapshot_id).sort("id").collect()
+    assert_frame_equal(before, DATA)
+
+
+def test_merge_on_read_delete_then_copy_on_write(tmp_path: Path) -> None:
+    from polars.io.iceberg._maintenance import rewrite_data_files
+
+    table = merge_on_read(new_table(tmp_path))
+    pl.delete_iceberg(table, pl.col("id") == 1)
+
+    set_mode(table, "copy-on-write")
+    pl.delete_iceberg(table, pl.col("id") == 2)
+    assert_frame_equal(read(table), DATA.remove(pl.col("id").is_in([1, 2])))
+
+    merge_on_read(table)
+    pl.delete_iceberg(table, pl.col("id") == 3)
+    rewrite_data_files(
+        table,
+        options={"rewrite-all": "true"},
+        row_filter=None,
+        storage_options=None,
+    )
+    table.refresh()
+    assert_frame_equal(read(table), DATA.remove(pl.col("id").is_in([1, 2, 3])))
+    assert pl.scan_iceberg(table).select(pl.len()).collect().item() == 3
+
+
+def stale(table: pyiceberg.table.Table) -> pyiceberg.table.Table:
+    """Another load of `table`, which another writer then commits ahead of."""
+    return table.catalog.load_table(table.name())
+
+
+def two_file_table(tmp_path: Path) -> tuple[pyiceberg.table.Table, list[str]]:
+    table, _ = new_iceberg_table(tmp_path, schema=SCHEMA)
+    for part in [DATA[:3], DATA[3:]]:
+        table.append(part.to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    merge_on_read(table)
+    paths = sorted(
+        data_files(table), key=lambda f: int.from_bytes(f.lower_bounds[1], "little")
+    )
+    return table, [f.file_path for f in paths]
+
+
+def test_merge_on_read_delete_conflicts(tmp_path: Path) -> None:
+    # a concurrent merge-on-read delete from the same file is refused
+    root = subdir(tmp_path, "same")
+    table, _ = two_file_table(root)
+    other = stale(table)
+    pl.delete_iceberg(table, pl.col("id") == 0)
+    with pytest.raises(ValidationException, match="deleted rows of the files"):
+        pl.delete_iceberg(other, pl.col("id") == 1)
+    table.refresh()
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 0))
+    assert not orphans(root, table)
+
+    # from another file it commits
+    table, _ = two_file_table(subdir(tmp_path, "other"))
+    other = stale(table)
+    pl.delete_iceberg(table, pl.col("id") == 0)
+    pl.delete_iceberg(other, pl.col("id") == 4)
+    table.refresh()
+    assert_frame_equal(read(table), DATA.remove(pl.col("id").is_in([0, 4])))
+
+    # a concurrent rewrite of the file is refused
+    root = subdir(tmp_path, "rewrite")
+    table, _ = two_file_table(root)
+    other = stale(table)
+    set_mode(table, "copy-on-write")
+    pl.delete_iceberg(table, pl.col("id") == 0)
+    with pytest.raises(ValidationException, match="removed data files"):
+        pl.delete_iceberg(other, pl.col("id") == 1)
+    table.refresh()
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 0))
+    assert not orphans(root, table)
+
+
+@pytest.mark.parametrize("isolation", ["serializable", "snapshot"])
+def test_merge_on_read_delete_concurrent_append(tmp_path: Path, isolation: str) -> None:
+    table, _ = two_file_table(tmp_path)
+    set_properties(table, {"write.delete.isolation-level": isolation})
+    other = stale(table)
+    # a row the delete would have matched
+    table.append(DATA[1:2].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+
+    if isolation == "serializable":
+        with pytest.raises(ValidationException):
+            pl.delete_iceberg(other, pl.col("id") == 1)
+        table.refresh()
+        assert read(table)["id"].to_list() == [0, 1, 1, 2, 3, 4, 5]
+    else:
+        pl.delete_iceberg(other, pl.col("id") == 1)
+        table.refresh()
+        # the appended row was not seen by the delete
+        assert read(table)["id"].to_list() == [0, 1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pl.last() < 2.0,
+        pl.nth(-1) < 2.0,
+        ~pl.all_horizontal(cs.integer() >= 1),
+        (pl.col("id") >= 0) & (pl.last() < 2.0),
+    ],
+)
+def test_merge_on_read_delete_columns_by_position(
+    tmp_path: Path, predicate: pl.Expr
+) -> None:
+    # the scan has position columns too, which these would select
+    table = merge_on_read(new_table(tmp_path))
+    snapshot_id = table.metadata.current_snapshot_id
+
+    with pytest.raises(InvalidOperationError, match="selects columns by name"):
+        pl.delete_iceberg(table, predicate)
+
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+    assert not orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_columns_by_name(tmp_path: Path) -> None:
+    # a position before the position columns selects the same column
+    table = merge_on_read(new_table(subdir(tmp_path, "nth")))
+    pl.delete_iceberg(table, pl.nth(0).is_in([1, 3]) & pl.col("x").is_not_null())
+    assert_frame_equal(read(table), DATA.remove(pl.col("id").is_in([1, 3])))
+
+    # columns with the names of the position columns: those get other names
+    schema = IcebergSchema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "__polars_delete_file", LongType()),
+        NestedField(3, "__polars_delete_pos", LongType()),
+    )
+    table, _ = new_iceberg_table(
+        subdir(tmp_path, "names"),
+        schema=schema,
+        properties={"write.delete.mode": "merge-on-read"},
+    )
+    df = pl.DataFrame(
+        {
+            "id": [0, 1, 2],
+            "__polars_delete_file": [7, 8, 9],
+            "__polars_delete_pos": [5, 4, 3],
+        }
+    )
+    table.append(df.to_arrow().cast(schema_to_pyarrow(schema)))
+
+    pl.delete_iceberg(table, pl.col("__polars_delete_pos") == 4)
+
+    assert_frame_equal(read(table), df.remove(pl.col("id") == 1))
+    assert len(delete_entries(table)) == 1
+
+
+def test_merge_on_read_delete_write_failure(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from pyiceberg.manifest import DataFile
+
+    table, _ = two_file_table(tmp_path)
+    snapshot_id = table.metadata.current_snapshot_id
+    from_args = DataFile.from_args
+    calls = []
+
+    def second_fails(**kwargs: Any) -> DataFile:
+        calls.append(kwargs["file_path"])
+        if len(calls) == 2:
+            msg = "write failed"
+            raise RuntimeError(msg)
+        return from_args(**kwargs)
+
+    plmonkeypatch.setattr(DataFile, "from_args", second_fails)
+
+    with pytest.raises(RuntimeError, match="write failed") as exc:
+        pl.delete_iceberg(table, pl.col("id").is_in([1, 4]))
+
+    assert any("were deleted" in note for note in exc.value.__notes__)
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+    assert len(calls) == 2
+    assert not orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize("suffix", ["#x", "?x", "[x]"])
+def test_merge_on_read_delete_location_fragment(tmp_path: Path, suffix: str) -> None:
+    table, _ = two_file_table(tmp_path)
+    # FileIOs drop a fragment or query, fsspec expands globs: removing the delete
+    # files could hit the file `deletes`
+    target = tmp_path / "deletes"
+    target.write_bytes(b"not ours")
+    set_properties(table, {"write.data.path": f"file://{target}{suffix}"})
+    snapshot_id = table.metadata.current_snapshot_id
+
+    with pytest.raises(ValueError, match="one of the characters"):
+        pl.delete_iceberg(table, pl.col("id").is_in([1, 4]))
+
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+    assert target.read_bytes() == b"not ours"
+
+
+def test_merge_on_read_delete_unsupported_scheme(tmp_path: Path) -> None:
+    table, _ = two_file_table(tmp_path)
+    # Polars would take the unknown scheme as part of a local path
+    set_properties(table, {"write.data.path": "oss://bucket/deletes"})
+
+    with pytest.raises(NotImplementedError, match="unsupported scheme"):
+        pl.delete_iceberg(table, pl.col("id").is_in([1, 4]))
+    assert not orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize(
+    ("properties", "codec"),
+    [
+        ({}, "ZSTD"),
+        ({"write.parquet.compression-codec": "gzip"}, "GZIP"),
+        # The delete files' own codec comes first, as in Iceberg Java.
+        # `lz4_raw` and `none` are PyArrow's names.
+        (
+            {
+                "write.parquet.compression-codec": "gzip",
+                "write.delete.parquet.compression-codec": "lz4_raw",
+            },
+            "LZ4",
+        ),
+        ({"write.delete.parquet.compression-codec": "none"}, "UNCOMPRESSED"),
+    ],
+)
+def test_merge_on_read_delete_codec(
+    tmp_path: Path, properties: dict[str, str], codec: str
+) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    set_properties(table, properties)
+
+    pl.delete_iceberg(table, pl.col("id") == 1)
+
+    (entry,) = delete_entries(table)
+    with table.io.new_input(entry.data_file.file_path).open() as f:
+        metadata = pq.read_metadata(io.BytesIO(f.read()))
+    assert metadata.row_group(0).column(1).compression == codec
+
+
+def test_position_delete_files_split() -> None:
+    from pyiceberg.manifest import DataFile, FileFormat
+
+    from polars.io.iceberg._delete import _position_delete_files
+
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path="s3://b/data/a.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=10,
+        file_size_in_bytes=100,
+    )
+    data_file.spec_id = 0
+    runs = pl.DataFrame({"k": [7], "len": [5], "first": [2], "last": [9]})
+    keys = pl.DataFrame({"k": [7]})
+    # the sink closed and reopened the file of one data file
+    files: list[Any] = [
+        ("s3://b/d/1.parquet", 3, 50, b"", keys),
+        ("s3://b/d/2.parquet", 2, 40, b"", keys),
+    ]
+
+    out = _position_delete_files(files, "k", runs, {7: data_file})
+
+    assert [(f.file_path, f.record_count, f.file_size_in_bytes) for f in out] == [
+        ("s3://b/d/1.parquet", 3, 50),
+        ("s3://b/d/2.parquet", 2, 40),
+    ]
+    for f in out:
+        # the bounds of all the data file's positions
+        assert f.lower_bounds[POS_ID] == struct.pack("<q", 2)
+        assert f.upper_bounds[POS_ID] == struct.pack("<q", 9)
+        assert f.lower_bounds[FILE_PATH_ID] == b"s3://b/data/a.parquet"
+
+    with pytest.raises(RuntimeError, match="do not have the matched positions"):
+        _position_delete_files(files[:1], "k", runs, {7: data_file})
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_merge_on_read_delete_fails_after_commit(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, rename: bool
+) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState, _PositionDeletes
+
+    table = merge_on_read(new_table(tmp_path))
+    name = table.name()
+    new_name = (name[0], "renamed")
+
+    def fails(self: IcebergSinkState) -> None:
+        if isinstance(self.replace_files, _PositionDeletes):
+            return  # the sink that writes the delete files
+        if rename:
+            # by its old name, the table is not found
+            table.catalog.rename_table(name, new_name)
+        msg = "after the commit"
+        raise RuntimeError(msg)
+
+    plmonkeypatch.setattr(IcebergSinkState, "_keep_written_files", fails)
+
+    with pytest.raises(RuntimeError, match="after the commit") as exc:
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    assert any("may have been committed" in note for note in exc.value.__notes__)
+    # the committed delete file is kept, so the table stays readable
+    table = table.catalog.load_table(new_name if rename else name)
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+
+
+def test_merge_on_read_delete_lost_response(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    catalog_class = type(table.catalog)
+    commit_table = catalog_class.commit_table
+
+    def lands_then_fails(self: Any, *args: Any, **kwargs: Any) -> Any:
+        commit_table(self, *args, **kwargs)
+        plmonkeypatch.setattr(catalog_class, "commit_table", commit_table)
+        msg = "connection reset"
+        raise OSError(msg)
+
+    plmonkeypatch.setattr(catalog_class, "commit_table", lands_then_fails)
+
+    # the sink finds its commit landed
+    pl.delete_iceberg(table, pl.col("id") == 1)
+
+    table = table.catalog.load_table(table.name())
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    assert len(delete_entries(table)) == 1
+    assert not orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_unknown_commit_state(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState, _PositionDeletes
+
+    _commit = IcebergSinkState._commit
+
+    def unknown(self: IcebergSinkState, *args: Any, **kwargs: Any) -> None:
+        if isinstance(self.replace_files, _PositionDeletes):
+            return _commit(self, *args, **kwargs)  # the sink that writes them
+        msg = "lost"
+        raise CommitStateUnknownException(msg)
+
+    table = merge_on_read(new_table(tmp_path))
+    plmonkeypatch.setattr(IcebergSinkState, "_commit", unknown)
+
+    with pytest.raises(CommitStateUnknownException):
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    # the commit may have landed: its delete file is kept
+    assert len(orphans(tmp_path, table)) == 1
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("change", ["append", "schema", "shared", "equality"])
+def test_merge_on_read_delete_concurrent_change(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, change: str, refresh: bool
+) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState, _PositionDeletes
+
+    table, paths = two_file_table(tmp_path)
+    writer = stale(table)
+
+    def concurrent_change() -> None:
+        # after the delete files are written, before the commit
+        if change == "append":
+            writer.append(DATA[1:2].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+        elif change == "schema":
+            with writer.update_schema() as update:
+                update.add_column("z", LongType())
+        elif change == "shared":
+            # of the other file, but not file-scoped
+            _add_position_deletes(writer, {paths[1]: [0]}, path_bounds=False)
+        else:
+            _add_equality_deletes(
+                writer, pa.table({"id": pa.array([4], pa.int64())}), [1]
+            )
+        if refresh:
+            # the commit then stages on the newer snapshot at once
+            table.refresh()
+
+    commit = IcebergSinkState.commit
+
+    def commit_after_change(self: IcebergSinkState, files: Any) -> Any:
+        if not isinstance(self.replace_files, _PositionDeletes):
+            concurrent_change()
+        return commit(self, files)
+
+    plmonkeypatch.setattr(IcebergSinkState, "commit", commit_after_change)
+    # a changed schema fails the catalog's requirement when staged on it at once
+    with pytest.raises((ValidationException, CommitFailedException)):
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    assert not orphans(tmp_path, table)
+    table = table.catalog.load_table(table.name())
+    assert read(table)["id"].to_list().count(1) == (2 if change == "append" else 1)
+
+
+@pytest.mark.parametrize(
+    ("storage_options", "kept"),
+    [
+        # no credentials: the vended ones stay
+        ({"s3.endpoint": "http://localhost:9000"}, True),
+        # credentials the FileIO cannot use (no FileIO property): the vended ones stay
+        ({"aws_profile": "dev"}, True),
+        # the user's credentials replace the vended ones as a whole
+        ({"s3.access-key-id": "user", "s3.secret-access-key": "secret"}, False),
+        ({"aws_access_key_id": "user", "aws_secret_access_key": "secret"}, False),
+        ({"client.access-key-id": "user"}, False),
+        ({"s3.role-arn": "arn:aws:iam::1:role/r"}, False),
+        ({"adls.sas-token.acc.dfs.core.windows.net": "sas"}, False),
+    ],
+)
+def test_file_io_properties_credentials(
+    storage_options: dict[str, str], kept: bool
+) -> None:
+    from polars.io.iceberg._sink import _file_io_properties, _file_io_user_properties
+
+    vended = {
+        "s3.access-key-id": "vended",
+        "s3.secret-access-key": "vended-secret",
+        "s3.session-token": "session",
+        "s3.session-token-expires-at-ms": "1",
+        "s3.anonymous": "false",
+        "s3.region": "local-01",
+        # a catalog property, not a credential of the FileIO
+        "token": "catalog-token",
+    }
+    user = _file_io_user_properties(storage_options)
+    properties = {**_file_io_properties(vended, user), **user}
+    if kept:
+        assert properties == {**vended, **user}
+    else:
+        # expiries stay: PyArrow needs one with a GCS token
+        assert properties == {
+            "s3.session-token-expires-at-ms": "1",
+            "s3.region": "local-01",
+            "token": "catalog-token",
+            **user,
+        }
+    # object store keys reach the FileIO under its own names
+    if "aws_access_key_id" in storage_options:
+        assert properties["s3.access-key-id"] == "user"
+        assert properties["s3.secret-access-key"] == "secret"
