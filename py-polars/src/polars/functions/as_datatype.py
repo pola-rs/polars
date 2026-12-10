@@ -333,6 +333,11 @@ def duration(
     For non-fixed durations such as "calendar month" or "calendar day",
     please use :meth:`polars.Expr.dt.offset_by` instead.
 
+    Integer components are combined exactly, and float components with float
+    precision; their sum is then truncated (towards zero) to `time_unit`. Totals that
+    do not fit into `time_unit`, or are not finite, are null (integer inputs that do
+    not fit into Int64 raise an error).
+
     Examples
     --------
     >>> from datetime import datetime

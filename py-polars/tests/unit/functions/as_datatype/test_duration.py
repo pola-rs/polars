@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
+from polars.exceptions import InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -16,6 +18,13 @@ def test_empty_duration() -> None:
     s = pl.DataFrame([], {"days": pl.Int32}).select(pl.duration(days="days"))
     assert s.dtypes == [pl.Duration("us")]
     assert s.shape == (0, 1)
+
+    # (an empty input only broadcasts against scalars)
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    empty = pl.col("a").filter(pl.col("a") > 100)
+    assert df.select(pl.duration(days=1, hours=empty)).shape == (0, 1)
+    with pytest.raises(ShapeError):
+        df.select(pl.duration(days="a", hours=empty))
 
 
 @pytest.mark.parametrize(
@@ -261,3 +270,150 @@ def test_duration_from_i128_23050() -> None:
             )
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("components", "unit", "expected"),
+    [
+        # Sum integers before truncating towards zero in the output unit.
+        ({"microseconds": 1, "nanoseconds": 999_999}, "ms", 1),
+        ({"milliseconds": 2, "nanoseconds": -2_000_999}, "us", 0),
+        ({"weeks": 50_000, "days": -349_999}, "ns", 86_400 * 10**9),
+        ({"weeks": -50_000, "days": 349_999}, "ns", -86_400 * 10**9),
+        ({"days": 300 * 365, "nanoseconds": 1}, "us", 300 * 365 * 86_400 * 10**6),
+        ({"weeks": 15_000, "days": 2_000}, "ns", None),
+        # Sum floats before truncating. Multiplying by a reciprocal can round up.
+        ({"seconds": 1.0, "microseconds": -1.0}, "ms", 999),
+        ({"nanoseconds": 4_413_651_200_609_999.5}, "us", 4_413_651_200_609),
+        ({"nanoseconds": 71, "microseconds": 0.9289999999999999}, "us", 0),
+        # Add the float subtotal to the exact integer subtotal, then truncate once.
+        ({"nanoseconds": 999, "microseconds": 0.9995}, "us", 1),
+        ({"nanoseconds": 500, "microseconds": -1.2}, "us", 0),
+        ({"seconds": 1, "nanoseconds": -1, "milliseconds": 0.5}, "ms", 1_000),
+        ({"nanoseconds": 2**53 + 1, "seconds": 0.0}, "ns", 2**53 + 1),
+        (
+            {"nanoseconds": 2**53 + 1, "seconds": 0.5, "milliseconds": -500.0},
+            "ns",
+            2**53 + 1,
+        ),
+        (
+            {"seconds": 10**10, "nanoseconds": 1_000, "microseconds": 0.0},
+            "us",
+            10**16 + 1,
+        ),
+        ({"days": 200_000, "hours": -4_800_000.0}, "ns", 0),
+        ({"nanoseconds": -(9 * 10**18), "seconds": 1.8e10}, "ns", 9 * 10**18),
+        # Add the float subtotal's integer part exactly, rounding only the fractions.
+        ({"nanoseconds": 2**53 + 1, "microseconds": 0.5}, "ns", 2**53 + 501),
+        ({"nanoseconds": 2**60 + 1, "seconds": 1e-9}, "ns", 2**60 + 2),
+        ({"nanoseconds": 2**60, "microseconds": -0.0005}, "ns", 2**60 - 1),
+        ({"nanoseconds": -(2**60), "microseconds": 0.0005}, "ns", -(2**60) + 1),
+        (
+            {"nanoseconds": 9_100_000_000_000_001_999, "microseconds": 1.5},
+            "us",
+            9_100_000_000_000_003,
+        ),
+        (
+            {"nanoseconds": 1_700_000_000_123_456_789, "seconds": 0.5},
+            "ns",
+            1_700_000_000_623_456_789,
+        ),
+        (
+            {"days": 200_000, "nanoseconds": 1, "hours": -4_800_000.5},
+            "us",
+            -1_799_999_999,
+        ),
+        # Near the Int64 limits.
+        ({"nanoseconds": -(2**63), "microseconds": -0.0005}, "ns", -(2**63)),
+        ({"nanoseconds": 2**63 - 2, "microseconds": 0.0015}, "ns", 2**63 - 1),
+        ({"nanoseconds": 2**63 - 2, "microseconds": 0.0025}, "ns", None),
+        ({"days": 1, "seconds": float("nan")}, "ns", None),
+        ({"milliseconds": float("inf")}, "ms", None),
+        ({"milliseconds": float(2**63)}, "ms", None),
+        ({"milliseconds": float(2**63 - 1024)}, "ms", 2**63 - 1024),
+        ({"milliseconds": float(-(2**63))}, "ms", -(2**63)),
+    ],
+)
+def test_duration_combines_components(
+    components: dict[str, float], unit: TimeUnit, expected: int | None
+) -> None:
+    folded = pl.duration(**components, time_unit=unit)  # type: ignore[arg-type]
+    assert folded.meta.is_literal(allow_aliasing=True)
+    assert pl.select(folded.to_physical())["duration"].item() == expected
+
+    df = pl.DataFrame({k: [v, None] for k, v in components.items()})
+    columns = {k: pl.col(k) for k in components}
+    physical = pl.duration(**columns, time_unit=unit).to_physical()  # type: ignore[arg-type]
+    assert df.select(physical).to_series().to_list() == [expected, None]
+    assert df.head(1).select(physical).item() == expected
+
+
+def test_duration_broadcast_scalars() -> None:
+    df = pl.DataFrame(
+        {"h": [-4_800_000.0, -4_799_999.0, None], "i": [2, -25, 2**61]}
+    ).with_columns(ns=pl.lit(1501), missing=pl.lit(None, dtype=pl.Int64))
+    result = df.select(
+        wide=pl.duration(days=200_000, hours="h", time_unit="ns"),
+        int_col=pl.duration(days=1, hours="i"),
+        scalar=pl.duration(nanoseconds="ns"),
+        mixed=pl.duration(nanoseconds="ns", seconds=pl.col("h").first()),
+        null_int=pl.duration(nanoseconds="missing", hours="h"),
+        null_float=pl.duration(
+            nanoseconds="ns", seconds=pl.lit(None, dtype=pl.Float64)
+        ),
+    ).select(pl.all().to_physical())
+    assert result.to_dict(as_series=False) == {
+        "wide": [0, 3_600 * 10**9, None],
+        "int_col": [93_600 * 10**6, -3_600 * 10**6, None],
+        "scalar": [1501] * 3,
+        "mixed": [1501 - 4_800_000 * 10**9] * 3,
+        "null_int": [None] * 3,
+        "null_float": [None] * 3,
+    }
+
+
+def test_duration_misaligned_chunks_with_overflow() -> None:
+    days = pl.Series("days", [200_000, 200_000]).append(pl.Series([None, 3, 4]))
+    hours = pl.Series("hours", [-4_800_000, 0, 1]).append(pl.Series([4, 5]))
+    df = pl.DataFrame([days, hours]).with_columns(
+        s=pl.Series([0.25, 0.5, 1.0, 2.5, None])
+    )
+    result = (
+        df.lazy()
+        .select_seq(
+            ns=pl.duration(days="days", hours="hours", seconds="s", time_unit="ns"),
+            us=pl.duration(days="days", nanoseconds=1, seconds="s", time_unit="us"),
+            masked=pl.duration(
+                days=pl.when(pl.col("days") < 10).then("days"), hours=1, time_unit="ns"
+            ),
+        )
+        .collect(engine="in-memory")
+    )
+    assert result["ns"].n_chunks() > 1
+    assert result.rows() == [
+        (timedelta(seconds=0.25), timedelta(days=200_000, seconds=0.25), None),
+        (None, timedelta(days=200_000, seconds=0.5), None),
+        (None, None, None),
+        (
+            timedelta(days=3, hours=4, seconds=2.5),
+            timedelta(days=3, seconds=2.5),
+            timedelta(days=3, hours=1),
+        ),
+        (None, None, timedelta(days=4, hours=1)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        (pl.lit(True), "expected integer or float dtype"),
+        (pl.lit("1"), "expected integer or float dtype"),
+        (pl.lit(Decimal("1.5")), "expected integer or float dtype"),
+        (pl.lit(date(2020, 1, 1)), "expected integer or float dtype"),
+        (pl.lit(2**63, dtype=pl.UInt64), "conversion from `u64` to `i64`"),
+    ],
+)
+def test_duration_invalid_input(value: pl.Expr, error: str) -> None:
+    for days in (value, pl.col("x")):
+        with pytest.raises(InvalidOperationError, match=error):
+            pl.select(x=value).select(pl.duration(days=days))
