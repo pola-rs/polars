@@ -530,7 +530,7 @@ def test_merge_join_ignores_projected_out_dataframe_columns() -> None:
         ([datetime(2024, 1, x, 12, 0) for x in [1, 3, 2]], pl.Datetime),
         ([timedelta(days=x) for x in [1, 3, 2]], pl.Duration),
         ([1, 3, 2], pl.Decimal),
-        ([pl.Null, pl.Null, pl.Null], pl.Null),
+        ([None, None, None], pl.Null),
         (["a", "c", "b"], pl.Enum(["a", "b", "c"])),
         (["a", "c", "b"], pl.Categorical),
     ],

@@ -1121,6 +1121,49 @@ def test_iceberg_plugin_prunes_partitions(tmp_path: Path) -> None:
     check((pl.col("b") == "x") & (pl.col("ts") < pl.datetime(2025, 1, 2)), 1)
 
 
+def test_iceberg_plugin_prunes_strict_bounds_through_transforms_31495(
+    tmp_path: Path,
+) -> None:
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import DayTransform, TruncateTransform
+    from pyiceberg.types import TimestampType
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "ts", TimestampType()),
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, TruncateTransform(10), "a_trunc"),
+            PartitionField(2, 1001, DayTransform(), "ts_day"),
+        ),
+        # Without column statistics, only partition values can prune.
+        properties={"write.metadata.metrics.default": "none"},
+    )
+    df = pl.DataFrame(
+        {
+            "a": [5, 15, 25],
+            "ts": pl.Series(
+                ["2025-01-01 10:00", "2025-01-02 10:00", "2025-01-03 10:00"]
+            ).str.to_datetime(time_unit="us"),
+        }
+    )
+    tbl.append(df.to_arrow())
+    assert len(_data_file_paths(tbl)) == 3
+
+    def check(predicate: pl.Expr, n_files: int) -> None:
+        lf = pl.scan_iceberg(tbl).filter(predicate)
+        assert_frame_equal(lf.collect(), df.filter(predicate), check_row_order=False)
+        assert _num_sources(lf) == n_files
+
+    # A strict bound on a partition boundary excludes the partition it starts.
+    check(pl.col("ts") < pl.datetime(2025, 1, 2), 1)
+    check(pl.col("ts") > pl.datetime(2025, 1, 2, 23, 59, 59, 999999), 1)
+    check(pl.col("a") < 20, 2)
+    check(pl.col("a") > 9, 2)
+
+
 def test_iceberg_plugin_negated_predicates_keep_nulls(tmp_path: Path) -> None:
     from pyiceberg.partitioning import PartitionField, PartitionSpec
     from pyiceberg.transforms import IdentityTransform

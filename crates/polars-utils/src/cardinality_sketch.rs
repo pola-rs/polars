@@ -52,7 +52,7 @@ impl CardinalitySketch {
 
     pub fn estimate(&self) -> usize {
         let m = 256.0;
-        let alpha_m = 0.7123 / (1.0 + 1.079 / m);
+        let alpha_m = 0.7213 / (1.0 + 1.079 / m);
 
         let mut sum = 0.0;
         let mut num_zero = 0;
