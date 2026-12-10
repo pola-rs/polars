@@ -1033,6 +1033,7 @@ fn lower_ir_inner(
                         Arc::new(crate::nodes::io_sources::csv::builder::CsvReaderBuilder {
                             options: options.clone(),
                             prefetch_limit: RelaxedCell::new_usize(0),
+                            local_prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
                             progressive_carry: Default::default(),
@@ -1056,6 +1057,7 @@ fn lower_ir_inner(
                             },
                             extra_columns_policy: unified_scan_args.extra_columns_policy,
                             prefetch_limit: RelaxedCell::new_usize(0),
+                            local_prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
                             progressive_carry: Default::default(),
@@ -1084,6 +1086,7 @@ fn lower_ir_inner(
                     FileScanIR::Lines { name: _ } => {
                         Arc::new(crate::nodes::io_sources::lines::LineReaderBuilder {
                             prefetch_limit: RelaxedCell::new_usize(0),
+                            local_prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
                             progressive_carry: Default::default(),
