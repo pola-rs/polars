@@ -111,7 +111,7 @@ fn normalize_bounds(
             let mut mins = min_ca.fields_as_series();
             let mut maxs = max_ca.fields_as_series();
             let mut changed = false;
-            for field in fields {
+            for field in fields.iter_field_refs() {
                 let min = mins.iter_mut().find(|s| s.name() == field.name());
                 let max = maxs.iter_mut().find(|s| s.name() == field.name());
                 let (Some(min), Some(max)) = (min, max) else {

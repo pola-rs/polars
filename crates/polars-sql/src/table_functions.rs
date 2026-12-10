@@ -271,13 +271,15 @@ impl PolarsTableFunctions {
                 _ => polars_bail!(SQLSyntax: "`{}` expects positional arguments; found {}", fname, arg),
             })
             .collect::<PolarsResult<Vec<_>>>()?;
-        let mut expr = series_expr(fname, &args, include_end, None, |e| {
+        let mut expr = series_expr(fname, &args, include_end, |e| {
             let expr = parse_sql_expr(e, ctx, None)?;
             polars_ensure!(
                 expr_to_leaf_column_names_iter(&expr).next().is_none(),
                 SQLInterface: "`{}` in FROM takes only constant arguments; use UNNEST({}(...)) in the SELECT list for a series per row", fname, fname
             );
-            Ok(expr)
+            let typed = ctx.with_typed_subqueries(&expr)?;
+            let dtype = ctx.expr_dtype(&typed, None);
+            Ok((expr, dtype))
         })?;
         let (lf, _) = ctx.process_subqueries(
             DataFrame::empty_with_height(1).lazy(),
@@ -795,6 +797,23 @@ const READ_IPC_EXCLUDED_OPTIONS: &[(&str, &str)] = &[
 ];
 
 impl PolarsTableFunctions {
+    /// The named options the function accepts; `None` when it takes none.
+    pub(crate) fn named_options(&self) -> Option<&'static [&'static str]> {
+        match self {
+            #[cfg(feature = "csv")]
+            PolarsTableFunctions::ReadCsv => Some(READ_CSV_OPTIONS),
+            #[cfg(feature = "parquet")]
+            PolarsTableFunctions::ReadParquet => Some(READ_PARQUET_OPTIONS),
+            #[cfg(feature = "ipc")]
+            PolarsTableFunctions::ReadIpc => Some(READ_IPC_OPTIONS),
+            #[cfg(feature = "json")]
+            PolarsTableFunctions::ReadNdjson => Some(READ_NDJSON_OPTIONS),
+            #[cfg(feature = "json")]
+            PolarsTableFunctions::ReadJson => None,
+            PolarsTableFunctions::GenerateSeries | PolarsTableFunctions::Range => None,
+        }
+    }
+
     // list sql names of all table functions
     pub(crate) fn keywords() -> &'static [&'static str] {
         &[

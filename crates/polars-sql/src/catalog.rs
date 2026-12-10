@@ -16,6 +16,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::dyn_visit;
+use crate::show::ShowPattern;
 use crate::sql_expr::order_by_sort_options;
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
@@ -127,6 +128,24 @@ pub enum CatalogStatement {
         namespace: CatalogNamespace,
         /// `IF EXISTS`.
         if_exists: bool,
+    },
+    /// `SHOW TABLES {IN|FROM} <schema> [LIKE|ILIKE '<pattern>']`: the tables of a namespace.
+    ShowTables {
+        /// The schema name as the statement wrote it.
+        name: String,
+        /// The catalog namespace to list.
+        namespace: CatalogNamespace,
+        /// The pattern the table names match.
+        pattern: Option<ShowPattern>,
+    },
+    /// `SHOW SCHEMAS [{IN|FROM} <catalog>[.<schema>]] [LIKE|ILIKE '<pattern>']`.
+    ShowSchemas {
+        /// The namespaces to list the children of: each catalog's root, or the one written.
+        parents: Vec<CatalogNamespace>,
+        /// The namespace that one-part table names resolve to, if any.
+        current: Option<CatalogNamespace>,
+        /// The pattern the namespace names match.
+        pattern: Option<ShowPattern>,
     },
     /// `INSERT INTO <name> [(<column>, ...)] <query>`, or `INSERT OVERWRITE ...`.
     Insert {
@@ -747,6 +766,20 @@ impl CatalogRegistry {
         self.default.as_deref()
     }
 
+    /// The attached catalogs' names, in the order they were attached.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.catalogs.iter().map(|c| c.name.as_str())
+    }
+
+    /// The default catalog's default namespace, which one-part table names resolve to.
+    pub(crate) fn current_namespace(&self) -> Option<CatalogNamespace> {
+        let catalog = &self.catalogs[self.position(self.default.as_deref()?)?];
+        Some(CatalogNamespace {
+            catalog: catalog.name.clone(),
+            namespace: catalog.default_namespace.clone()?,
+        })
+    }
+
     /// Make an attached catalog (exact name, else ignoring case) the default.
     pub(crate) fn set_default(&mut self, name: &str) -> PolarsResult<()> {
         let Some(name) = self.catalog_name(name).map(str::to_string) else {
@@ -1239,10 +1272,9 @@ pub(crate) fn create_table_columns(columns: &[ColumnDef]) -> PolarsResult<(Schem
             not_null = Some(is_not_null);
         }
         let dtype = map_sql_dtype_to_polars(&col.data_type)?;
-        polars_ensure!(
-            schema.insert(name.into(), dtype).is_none(),
-            Duplicate: "column '{}' is defined more than once", name
-        );
+        schema
+            .try_insert(name.into(), dtype)
+            .map_err(|_| polars_err!(Duplicate: "column '{}' is defined more than once", name))?;
         if not_null == Some(true) {
             required.push(name.to_string());
         }

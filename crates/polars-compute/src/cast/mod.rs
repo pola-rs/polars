@@ -653,6 +653,12 @@ pub fn cast(
             ),
             #[cfg(feature = "dtype-decimal")]
             Decimal(_, _) => Ok(decimal_to_utf8view_dyn(array).boxed()),
+            Binary | LargeBinary | FixedSizeBinary(_) => {
+                from_to_binview(array, from_type, to_type)?
+                    .to_utf8view()
+                    .map(|arr| arr.boxed())
+            },
+            // SAFETY: numbers are written as UTF-8.
             _ => from_to_binview(array, from_type, to_type)
                 .map(|arr| unsafe { arr.to_utf8view_unchecked() }.boxed()),
         },

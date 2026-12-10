@@ -20,6 +20,8 @@ from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    OutOfBoundsError,
+    ShapeError,
 )
 from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_series_equal
@@ -1772,6 +1774,29 @@ def test_group_by_input_independent_with_len_23868() -> None:
     )
 
 
+def test_group_by_input_independent_no_columns_read_31325() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    idx = pl.get_index_type()
+
+    q = lf.group_by(pl.int_range(3).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [0, 1, 2], "len": [1, 1, 1]}, schema={"k": pl.Int64, "len": idx}
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(3)))
+    expected = pl.DataFrame({"len": [1, 1, 1]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(1).alias("k")).len()
+    expected = pl.DataFrame({"k": [0], "len": [3]}, schema={"k": pl.Int64, "len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(1)))
+    expected = pl.DataFrame({"len": [3, 3, 3]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+
 @pytest.mark.parametrize("maintain_order", [False, True])
 def test_group_by_head_tail_24215(maintain_order: bool) -> None:
     df = pl.DataFrame(
@@ -3291,7 +3316,7 @@ def test_group_by_cse_alias_26423() -> None:
 def test_group_by_agg_get_oob_error_26747() -> None:
     df = pl.DataFrame({"x": [1, 1, 2, 3]})
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.group_by("x").agg(y=pl.col.x.get(100))
 
 
@@ -4019,3 +4044,22 @@ def test_group_by_reduce_value_per_group() -> None:
     assert out["g"].to_list() == [False] * 4
     out = df.select(empty.over("g", mapping_strategy="explode"))
     assert out.to_series().to_list() == [False] * 3
+
+
+def test_group_by_keys_without_input_columns_31324() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+
+    q = lf.group_by(pl.int_range(3).sum().over(1).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [3], "len": [3]}, schema={"k": pl.Int64, "len": get_index_type()}
+    )
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(2)).agg(x=pl.lit(1).first())
+    with pytest.raises(ShapeError):
+        q.collect()
+
+    q = lf.clear().group_by(pl.int_range(1).alias("k")).agg(x=pl.lit(1).over(1))
+    assert_frame_equal(
+        q.collect(), pl.DataFrame(schema={"k": pl.Int64, "x": pl.List(pl.Int32)})
+    )

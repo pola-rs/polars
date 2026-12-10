@@ -851,6 +851,20 @@ fn infer_schema(
                 };
 
                 if num_missing_names != 0 {
+                    if !options.has_header && options.column_names_overwrite.is_none() {
+                        // Without a header or `new_columns`, the file's width is its first row's.
+                        polars_bail!(
+                            SchemaMismatch:
+                            "the schema has {} columns, but the first row of the CSV file has {} \
+                            fields (n_missing = {num_missing_names}). Remove the last \
+                            {num_missing_names} columns from the schema, or pass \
+                            `missing_columns='insert'` to read them, NULL where a row has fewer \
+                            fields.",
+                            schema.len(),
+                            inferred_schema.len(),
+                        );
+                    }
+
                     let mut names = String::new();
 
                     if !missing_names.is_empty() {
@@ -871,7 +885,7 @@ fn infer_schema(
             inferred_schema = schema.as_ref().clone();
         } else {
             for (name, dtype) in schema.iter() {
-                inferred_schema.insert(name.clone(), dtype.clone());
+                inferred_schema.with_column(name.clone(), dtype.clone());
             }
         }
     }

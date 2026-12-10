@@ -67,12 +67,16 @@ use crate::grouping_sets::{
 };
 use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
 use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
+use crate::lateral::series_call;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
 use crate::macros::{MacroStatement, Macros, check_macro, is_callable_name};
 use crate::params::{QueryParams, bind_params, check_no_params};
 use crate::positional_join::{has_positional_join, is_positional_join};
+use crate::show::{
+    ShowParts, check_show_keywords, show_schemas_parts, show_tables_parts, sql_name,
+};
 use crate::sql_expr::{
     convert_int_literal_for_string, is_string_expr, order_by_sort_options, parse_sql_array,
     parse_sql_expr, resolve_compound_identifier, resolve_expr_dtype, series_from_literals,
@@ -655,6 +659,7 @@ impl SQLContext {
             },
             Err(OtherStatement::Macro(_)) => return Ok(None),
         };
+        check_show_keywords(query, &stmt)?;
         let expanded = self
             .macros
             .expand(&mut stmt)
@@ -686,6 +691,8 @@ impl SQLContext {
             Statement::Update(update) => return self.catalog_update(update),
             Statement::Merge(merge) => return self.catalog_merge(merge),
             Statement::Call(function) => return self.catalog_call(function).map(Some),
+            Statement::ShowTables { .. } => return self.catalog_show_tables(&stmt),
+            Statement::ShowSchemas { .. } => return self.catalog_show_schemas(&stmt),
             Statement::Query(query) => {
                 let insert = match query.body.as_ref() {
                     SetExpr::Insert(Statement::Insert(insert)) => insert,
@@ -763,6 +770,75 @@ impl SQLContext {
             SQLInterface: "table '{}' has no namespace: catalog '{}' has no default namespace; write '{}.<namespace>.{}'{}",
             display_name(&parts), catalog, catalog, parts.last().unwrap(), temp_hint
         )
+    }
+
+    /// The catalog statement of a `SHOW TABLES IN <schema>`, if catalogs are attached.
+    fn catalog_show_tables(&self, stmt: &Statement) -> PolarsResult<Option<CatalogStatement>> {
+        let ShowParts { parent, pattern } = show_tables_parts(stmt)?;
+        let Some(parent) = parent.filter(|_| !self.catalogs.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(parts) = name_parts(parent)
+            && let [one] = parts.as_slice()
+            && let Some(catalog) = self.catalogs.catalog_name(one)
+        {
+            let catalog = sql_name([catalog]);
+            polars_bail!(
+                SQLInterface: "'{}' is an attached catalog; write `SHOW TABLES IN {}.<schema>`, `SHOW SCHEMAS IN {}` for its schemas, or '<catalog>.{}' for a schema of that name",
+                one, catalog, catalog, sql_name([one.as_str()])
+            );
+        }
+        let Some((name, namespace)) = self.catalog_schema_target(parent)? else {
+            return Err(no_catalog_error(parent));
+        };
+        Ok(Some(CatalogStatement::ShowTables {
+            name,
+            namespace,
+            pattern,
+        }))
+    }
+
+    /// The catalog statement of a `SHOW SCHEMAS`, if catalogs are attached.
+    fn catalog_show_schemas(&self, stmt: &Statement) -> PolarsResult<Option<CatalogStatement>> {
+        let ShowParts { parent, pattern } = show_schemas_parts(stmt)?;
+        if self.catalogs.is_empty() {
+            return Ok(None);
+        }
+        let parents = match parent {
+            None => self
+                .catalogs
+                .names()
+                .map(|catalog| CatalogNamespace {
+                    catalog: catalog.to_string(),
+                    namespace: Vec::new(),
+                })
+                .collect(),
+            Some(name) => {
+                let parts = name_parts(name).filter(|parts| parts.iter().all(|p| !p.is_empty()));
+                let Some(parts) = parts else {
+                    polars_bail!(SQLInterface: "invalid schema name '{}'", name)
+                };
+                let Some(catalog) = self.catalogs.catalog_name(&parts[0]) else {
+                    let catalog = match self.catalogs.default_catalog() {
+                        Some(catalog) => sql_name([catalog]),
+                        None => "<catalog>".to_string(),
+                    };
+                    polars_bail!(
+                        SQLInterface: "'{}' is not an attached catalog; write `SHOW SCHEMAS IN {}.{}` for the schemas in a schema",
+                        parts[0], catalog, sql_name(parts.iter().map(String::as_str))
+                    )
+                };
+                vec![CatalogNamespace {
+                    catalog: catalog.to_string(),
+                    namespace: parts[1..].to_vec(),
+                }]
+            },
+        };
+        Ok(Some(CatalogStatement::ShowSchemas {
+            parents,
+            current: self.catalogs.current_namespace(),
+            pattern,
+        }))
     }
 
     /// The catalog statement of a `CREATE TABLE`, if its name resolves to a catalog table.
@@ -1536,6 +1612,7 @@ impl SQLContext {
                 return self.execute_macro_statement(stmt, params);
             },
         };
+        check_show_keywords(query, &stmt)?;
         if let Some(version) = take_write_version(&mut stmt)? {
             polars_bail!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version);
         }
@@ -1885,6 +1962,19 @@ impl SQLContext {
             },
             stmt @ Statement::ShowTables { .. } => self.execute_show_tables(stmt)?,
             Statement::ShowFunctions { filter } => self.execute_show_functions(filter.as_ref())?,
+            stmt @ Statement::ShowSchemas { .. } => self.execute_show_schemas(stmt)?,
+            Statement::ShowDatabases { .. } => polars_bail!(
+                SQLInterface: "`SHOW DATABASES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
+            ),
+            Statement::ShowVariable { variable }
+                if variable.first().is_some_and(|word| {
+                    word.quote_style.is_none() && word.value.eq_ignore_ascii_case("NAMESPACES")
+                }) =>
+            {
+                polars_bail!(
+                    SQLInterface: "`SHOW NAMESPACES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
+                )
+            },
             stmt @ Statement::CreateTable { .. } => self.execute_create_table(stmt)?,
             stmt @ Statement::Drop {
                 object_type: ObjectType::Table,
@@ -3007,11 +3097,40 @@ impl SQLContext {
         }
     }
 
-    // SHOW TABLES
-    fn execute_show_tables(&mut self, _: &Statement) -> PolarsResult<LazyFrame> {
+    // SHOW TABLES [LIKE|ILIKE '<pattern>']: the registered tables and views.
+    fn execute_show_tables(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+        let ShowParts { parent, pattern } = show_tables_parts(stmt)?;
+        if let Some(parent) = parent {
+            if let Some((name, namespace)) = self.catalog_schema_target(parent)? {
+                polars_bail!(
+                    SQLInterface: "SHOW TABLES of catalog schema '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
+                    name, display_name(&namespace.full_name())
+                );
+            }
+            polars_ensure!(
+                !self.catalogs.is_empty(),
+                SQLInterface: "`SHOW TABLES IN <schema>` is supported only for attached catalogs; `SHOW TABLES` lists the registered tables"
+            );
+            return Err(no_catalog_error(parent));
+        }
         let tables = Column::new("name".into(), self.get_tables());
-        let df = DataFrame::new_infer_height(vec![tables])?;
-        Ok(df.lazy())
+        let lf = DataFrame::new_infer_height(vec![tables])?.lazy();
+        Ok(match pattern {
+            None => lf,
+            Some(pattern) => lf.filter(col("name").str().contains(lit(pattern.regex()), true)),
+        })
+    }
+
+    // SHOW SCHEMAS, which only a catalog has.
+    fn execute_show_schemas(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+        show_schemas_parts(stmt)?;
+        polars_ensure!(
+            !self.catalogs.is_empty(),
+            SQLInterface: "`SHOW SCHEMAS` is supported only for attached catalogs"
+        );
+        polars_bail!(
+            SQLInterface: "SHOW SCHEMAS of attached catalogs must be performed on the catalogs (see `SQLContext::catalog_statement`)"
+        )
     }
 
     // SHOW FUNCTIONS [LIKE '<pattern>']: the function names, matched ignoring case.
@@ -3347,10 +3466,7 @@ impl SQLContext {
             !self.catalogs.is_empty(),
             SQLInterface: "`{}` is supported only for attached catalogs", statement
         );
-        polars_bail!(
-            SQLInterface: "schema '{}' has no catalog: no default catalog is set; write '<catalog>.{}'",
-            object_name_to_string(name), object_name_to_string(name)
-        )
+        Err(no_catalog_error(name))
     }
 
     /// The catalog table an `ALTER TABLE` or `INSERT` of `name` changes, with its name as written.
@@ -3798,8 +3914,21 @@ impl SQLContext {
             None => lf.clear(),
             // apply constraint as inverted filter (drops rows matching the selection)
             Some(selection) => {
-                let remaining =
+                // A subquery can become a join, which doesn't keep the row order of the table.
+                let row_index = expr_contains_subquery(selection).then(|| {
+                    format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name())
+                });
+                let lf = match &row_index {
+                    Some(name) => lf.with_row_index(name.clone(), None),
+                    None => lf,
+                };
+                let mut remaining =
                     self.process_where(lf, Some(selection), FilterMode::RemoveTrue, None)?;
+                if let Some(name) = row_index {
+                    remaining = remaining
+                        .sort([name.clone()], SortMultipleOptions::default())
+                        .drop(cols([name]));
+                }
                 // A missing column fails here, before the table changes (no data is read).
                 LazyFrame::from(remaining.logical_plan.clone()).collect_schema()?;
                 remaining
@@ -4722,9 +4851,9 @@ impl SQLContext {
             columns: _,
             query: _,
             like: _,
+            temporary: _,
             ref if_not_exists,
             ref or_replace,
-            ref temporary,
 
             // Unsupported `CREATE [...] TABLE` modifiers
             ref copy_grants,
@@ -4792,7 +4921,6 @@ impl SQLContext {
         polars_ensure!(!dynamic, SQLInterface: "`CREATE DYNAMIC TABLE` is not supported");
         polars_ensure!(!external, SQLInterface: "`CREATE EXTERNAL TABLE` is not supported");
         polars_ensure!(!iceberg, SQLInterface: "`CREATE ICEBERG TABLE` is not supported");
-        polars_ensure!(!*or_replace || *temporary || for_catalog, SQLInterface: "`CREATE OR REPLACE TABLE` is not supported");
         polars_ensure!(!(*or_replace && *if_not_exists), SQLInterface: "`OR REPLACE` and `IF NOT EXISTS` cannot be combined");
         polars_ensure!(!require_user, SQLInterface: "`REQUIRE USER` is not supported");
         polars_ensure!(!snapshot, SQLInterface: "`CREATE SNAPSHOT TABLE` is not supported");
@@ -6239,7 +6367,7 @@ impl SQLContext {
                 } else {
                     name.clone()
                 };
-                joined_schema.insert(name, dtype.clone());
+                joined_schema.with_column(name, dtype.clone());
             }
         }
 
@@ -7127,7 +7255,8 @@ impl SQLContext {
                 },
                 Err(err)
                     if tbl_expr.joins.is_empty()
-                        && matches!(tbl_expr.relation, TableFactor::Derived { .. }) =>
+                        && (matches!(tbl_expr.relation, TableFactor::Derived { .. })
+                            || series_call(&tbl_expr.relation).is_some()) =>
                 {
                     Err(err)
                 },
@@ -7386,9 +7515,9 @@ impl SQLContext {
                     SQLInterface: "'{}' is a view, not a table", existing
                 );
                 polars_ensure!(
-                    !*temporary || *or_replace,
-                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE TEMP TABLE`, or `IF NOT EXISTS`",
-                    existing
+                    *or_replace,
+                    SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE {}TABLE`, or `DROP TABLE` first",
+                    existing, if *temporary { "TEMP " } else { "" }
                 );
             }
             // A table matching ignoring case is replaced under its existing name.
@@ -9160,7 +9289,8 @@ pub(crate) fn relation_name(factor: &TableFactor) -> Option<RelationName> {
             .map(|a| RelationName::new(vec![a.name.value.clone()]))
     };
     match factor {
-        TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| {
+        TableFactor::Table { name, alias: a, .. }
+        | TableFactor::Function { name, alias: a, .. } => alias(a).or_else(|| {
             let parts = name.0.iter().filter_map(|p| p.as_ident());
             Some(RelationName::new(parts.map(|i| i.value.clone()).collect()))
         }),
@@ -9639,7 +9769,7 @@ fn process_join_predicate(
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;
     for (name, dtype) in tbl_right.schema.iter().filter(|(name, _)| conflicts(name)) {
-        joined_schema.insert(
+        joined_schema.with_column(
             PlSmallStr::from_string(format!("{name}{suffix}")),
             dtype.clone(),
         );
@@ -11392,9 +11522,9 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
                 && source
-                    .iter()
-                    .zip(target)
-                    .all(|(s, t)| s.name == t.name && assignable(&s.dtype, &t.dtype, false))
+                    .iter_field_refs()
+                    .zip(target.iter_field_refs())
+                    .all(|(s, t)| s.name == t.name && assignable(s.dtype, t.dtype, false))
         },
         _ => false,
     }
@@ -11469,6 +11599,19 @@ fn copy_table_as_query(stmt: &mut Statement) -> PolarsResult<()> {
         *source = CopySource::Query(query);
     }
     Ok(())
+}
+
+/// The error for a schema name that no attached catalog applies to.
+fn no_catalog_error(name: &ObjectName) -> PolarsError {
+    let written = object_name_to_string(name);
+    let hint = name_parts(name).map_or_else(
+        || written.clone(),
+        |parts| sql_name(parts.iter().map(String::as_str)),
+    );
+    polars_err!(
+        SQLInterface: "schema '{}' has no catalog: no default catalog is set; write '<catalog>.{}'",
+        written, hint
+    )
 }
 
 fn parse_single_statement(query: &str) -> PolarsResult<Statement> {

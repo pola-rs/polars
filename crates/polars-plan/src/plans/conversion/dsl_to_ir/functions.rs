@@ -84,8 +84,6 @@ pub(super) fn convert_functions(
                             "arr.to_struct() number of field names provided ({fields_len})
                             does not match width of input ({width})."
                         );
-                        ensure_unique_field_names(&fields)?;
-
                         fields
                     } else {
                         (0..width)
@@ -244,10 +242,7 @@ pub(super) fn convert_functions(
                 #[cfg(feature = "dtype-array")]
                 L::ToArray(v) => IL::ToArray(v),
                 #[cfg(feature = "list_to_struct")]
-                L::ToStruct(names) => {
-                    ensure_unique_field_names(&names)?;
-                    IL::ToStruct(names)
-                },
+                L::ToStruct(names) => IL::ToStruct(names),
                 #[cfg(feature = "dtype-map")]
                 L::ToMap => IL::ToMap,
             })
@@ -313,6 +308,7 @@ pub(super) fn convert_functions(
                 S::LenBytes => IS::LenBytes,
                 S::LenChars => IS::LenChars,
                 S::FromCodePoint => IS::FromCodePoint,
+                S::ToCodePoint => IS::ToCodePoint,
                 S::Lowercase => IS::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
                 S::JsonDecode(dtype) => IS::JsonDecode(dtype.into_datatype(ctx.schema)?),
@@ -664,7 +660,11 @@ pub(super) fn convert_functions(
         #[cfg(feature = "index_of")]
         F::IndexOf => I::IndexOf,
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => I::SearchSorted { side, descending },
+        F::SearchSorted { side, descending } => I::SearchSorted {
+            side,
+            descending,
+            returns_scalar: e.get(1).is_some_and(|value| value.is_scalar(ctx.arena)),
+        },
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
@@ -1017,6 +1017,7 @@ pub(super) fn convert_functions(
             ));
         },
         F::TruncArith(op) => I::TruncArith(op),
+        F::RaiseError => I::RaiseError,
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => I::RoundSF { digits },
         #[cfg(feature = "round_series")]
@@ -1430,19 +1431,6 @@ pub(super) fn convert_functions(
         options,
     };
     Ok((ctx.arena.add(ae_function), output_name))
-}
-
-/// Errors if two of the struct field names in `names` are equal.
-#[cfg(any(
-    feature = "list_to_struct",
-    all(feature = "dtype-array", feature = "array_to_struct")
-))]
-fn ensure_unique_field_names(names: &[PlSmallStr]) -> PolarsResult<()> {
-    let mut seen = PlIndexSet::with_capacity(names.len());
-    for name in names {
-        polars_ensure!(seen.insert(name), duplicate_field = name);
-    }
-    Ok(())
 }
 
 /// Checks the fraction given to `quantile` or `approx_quantile`, and returns its non-null values if

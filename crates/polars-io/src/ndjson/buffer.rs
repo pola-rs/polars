@@ -402,21 +402,23 @@ fn deserialize_all<'a>(
 
                 let mut n_found = 0;
                 let mut vals = Vec::with_capacity(fields.len());
-                for field in fields {
+                for field in fields.iter_field_refs() {
                     vals.push(match document.get(field.name.as_str()) {
                         Some(value) => {
                             n_found += 1;
                             let path = path.child(Some(field.name.as_str()));
-                            deserialize_all(value, &field.dtype, ignore_errors, extra_keys, path)?
+                            deserialize_all(value, field.dtype, ignore_errors, extra_keys, path)?
                         },
                         None => AnyValue::Null,
                     });
                 }
                 if let Some(extra_keys) = extra_keys
                     && n_found < document.len()
-                    && let Some(key) = document
-                        .keys()
-                        .find(|k| !fields.iter().any(|f| f.name.as_str() == k.as_ref()))
+                    && let Some(key) = document.keys().find(|k| {
+                        !fields
+                            .iter_field_refs()
+                            .any(|f| f.name.as_str() == k.as_ref())
+                    })
                 {
                     return Err(extra_keys.err(path.child(Some(key.as_ref()))));
                 }

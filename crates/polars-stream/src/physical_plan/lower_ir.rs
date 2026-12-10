@@ -28,7 +28,7 @@ use polars_plan::plans::{
     window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
-use polars_utils::aliases::PlIndexMap;
+use polars_utils::aliases::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
@@ -887,6 +887,10 @@ fn lower_ir_inner(
                 && let Some((physical_rows, deleted_rows)) = unified_scan_args.row_count
                 && unified_scan_args.pre_slice.is_none()
                 && predicate.is_none()
+                && !unified_scan_args
+                    .deletion_files
+                    .as_ref()
+                    .is_some_and(DeletionFilesList::has_equality_deletes)
             {
                 // Fast-count for scan_iceberg will hit here.
                 //
@@ -913,6 +917,8 @@ fn lower_ir_inner(
                     "pre_slice"
                 } else if unified_scan_args.include_file_paths.is_some() {
                     "include_file_paths"
+                } else if unified_scan_args.derived_columns().next().is_some() {
+                    "scan-derived columns"
                 } else if unified_scan_args.row_index.is_some() {
                     "row_index"
                 } else if predicate.is_some() {
@@ -1029,6 +1035,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             file_read_context: std::sync::OnceLock::new(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
@@ -1051,6 +1058,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                         },
@@ -1078,6 +1086,7 @@ fn lower_ir_inner(
                             prefetch_limit: RelaxedCell::new_usize(0),
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
+                            progressive_carry: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                             file_read_context: std::sync::OnceLock::new(),
@@ -1124,6 +1133,10 @@ fn lower_ir_inner(
                     let cloud_options = unified_scan_args.cloud_options.clone().map(Arc::new);
                     let file_schema = file_info.schema;
 
+                    let derived_columns: Vec<&str> = unified_scan_args
+                        .derived_columns()
+                        .map(|(name, _)| name.as_str())
+                        .collect();
                     let (projected_schema, file_schema) =
                         multi_scan::functions::resolve_projections::resolve_projections(
                             &output_schema,
@@ -1138,6 +1151,7 @@ fn lower_ir_inner(
                                 .include_file_paths
                                 .as_ref()
                                 .map(|x| x.as_str()),
+                            &derived_columns,
                         );
 
                     let file_projection_builder = ProjectionBuilder::new(
@@ -1209,6 +1223,8 @@ fn lower_ir_inner(
                         missing_columns_policy: unified_scan_args.missing_columns_policy,
                         forbid_extra_columns,
                         include_file_paths: unified_scan_args.include_file_paths,
+                        file_row_position: unified_scan_args.file_row_position,
+                        source_metadata: Box::new(unified_scan_args.source_metadata),
                         deletion_files,
                         table_statistics: unified_scan_args.table_statistics,
                         file_schema,
@@ -1649,6 +1665,7 @@ fn lower_ir_inner(
                                 descending: key_descending.unwrap(),
                                 nulls_last: key_nulls_last.unwrap(),
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1677,6 +1694,7 @@ fn lower_ir_inner(
                                 descending,
                                 args: args.clone(),
                                 options: range_options,
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1712,6 +1730,7 @@ fn lower_ir_inner(
                                 by_descending,
                                 by_nulls_last,
                                 args: args.clone(),
+                                pre_drop_schema: None,
                             },
                         ))
                     },
@@ -1759,6 +1778,7 @@ fn lower_ir_inner(
                             input_left: phys_left,
                             input_right: phys_right,
                             args: args.clone(),
+                            fused_predicate: None,
                         },
                     )),
                     _ => unreachable!(),
@@ -1831,7 +1851,12 @@ fn lower_ir_inner(
             // Create the key expressions.
             let all_col_names = input_schema.iter_names().cloned().collect_vec();
             let key_names = if let Some(subset) = &options.subset {
-                subset.to_vec()
+                subset
+                    .iter()
+                    .cloned()
+                    .collect::<PlIndexSet<_>>()
+                    .into_iter()
+                    .collect_vec()
             } else {
                 all_col_names.clone()
             };
@@ -1841,7 +1866,7 @@ fn lower_ir_inner(
                 .iter()
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     ExprIR::from_column_name(name.clone(), expr_arena)
                 })
                 .collect_vec();
@@ -1886,7 +1911,7 @@ fn lower_ir_inner(
             {
                 let distinct_name = unique_column_name();
                 let mut distinct_out_schema = (**input_schema).clone();
-                distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
+                distinct_out_schema.with_column(distinct_name.clone(), DataType::Boolean);
                 let is_first_distinct_node = phys_sm.insert(PhysNode::new(
                     Arc::new(distinct_out_schema),
                     PhysNodeKind::IsFirstDistinct {
@@ -1966,7 +1991,7 @@ fn lower_ir_inner(
                 .filter(|name| !key_name_set.contains(*name))
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     let col_expr = expr_arena.add(AExpr::Column(name.clone()));
                     use UniqueKeepStrategy::*;
                     let agg_expr = match options.keep_strategy {
@@ -1982,7 +2007,7 @@ fn lower_ir_inner(
             if options.keep_strategy == UniqueKeepStrategy::None {
                 // Track the length so we can filter out non-unique keys later.
                 let name = unique_column_name();
-                group_by_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                group_by_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
                 aggs.push(ExprIR::new(
                     expr_arena.add(AExpr::Len),
                     OutputName::Alias(name),
@@ -2144,11 +2169,10 @@ fn lower_ir_inner(
                     ctx_schema: _,
                 } => {
                     let func = function
-                        .clone()
                         .materialize()
                         .unwrap()
                         .into_inner()
-                        .as_column_udf();
+                        .as_column_udf(output_schema.get(&output_name).unwrap());
                     let format_str = Some(format!("ANONYMOUS {fmt_str}"));
                     PhysNodeKind::ColumnarFunction {
                         inputs: trans_inputs,

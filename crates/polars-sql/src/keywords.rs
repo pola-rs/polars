@@ -3,6 +3,7 @@
 //! This module defines:
 //! - all recognised Polars SQL keywords [`all_keywords`]
 //! - all recognised Polars SQL functions [`all_functions`]
+//! - the named options of each table function [`table_function_options`]
 use crate::functions::PolarsSQLFunctions;
 use crate::table_functions::PolarsTableFunctions;
 
@@ -81,6 +82,18 @@ pub fn all_functions() -> Vec<&'static str> {
     functions.extend_from_slice(PolarsTableFunctions::keywords());
     functions.extend_from_slice(PolarsSQLFunctions::keywords());
     functions
+}
+
+/// The named options of table function `function` (any case), as in `read_csv(f, sep => ';')`.
+///
+/// `None` when it takes none, is unknown, or is not in this build.
+pub fn table_function_options(function: &str) -> Option<&'static [&'static str]> {
+    // Checked first: parsing an unknown name panics under POLARS_PANIC_ON_ERR.
+    let name = function.to_lowercase();
+    if !PolarsTableFunctions::keywords().contains(&name.as_str()) {
+        return None;
+    }
+    name.parse::<PolarsTableFunctions>().ok()?.named_options()
 }
 
 #[cfg(test)]

@@ -154,7 +154,7 @@ pub(super) async fn dsl_to_ir(
                 unified_scan_args.hive_options.schema.clone(),
                 match file_schema {
                     Either::Left(v) => {
-                        owned = Some(Schema::from_arrow_schema(v.as_ref()));
+                        owned = Some(Schema::from_arrow_schema(v.as_ref())?);
                         owned.as_ref().unwrap()
                     },
                     Either::Right(v) => v.as_ref(),
@@ -186,6 +186,25 @@ pub(super) async fn dsl_to_ir(
             }
 
             schema.insert_at_index(schema.len(), file_path_col.clone(), DataType::String)?;
+        }
+
+        #[cfg(feature = "parquet")]
+        let is_parquet = matches!(&*scan_type, FileScanDsl::Parquet { .. });
+        #[cfg(not(feature = "parquet"))]
+        let is_parquet = false;
+        // Per-source values follow the given sources, so none may expand.
+        polars_ensure!(
+            unified_scan_args.source_metadata.is_empty() || !unified_scan_args.expand_paths,
+            InvalidOperation: "per-source values need path expansion disabled"
+        );
+        if unified_scan_args.derived_columns().next().is_some() {
+            unified_scan_args.resolve_derived_columns(
+                is_parquet,
+                sources.len(),
+                Arc::make_mut(&mut file_info.schema),
+                false,
+                &[],
+            )?;
         }
 
         unified_scan_args.projection = if let Some(file_schema) = file_info.reader_schema.as_ref() {
@@ -575,7 +594,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let schema = prepare_output_schema(
-        Schema::from_arrow_schema(resolved.reader_schema.as_ref()),
+        Schema::from_arrow_schema(resolved.reader_schema.as_ref())?,
         row_index,
     )?;
 
@@ -585,7 +604,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let columns = if use_statistics {
-        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref());
+        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref())?;
         let matching = match column_mapping {
             Some(mapping) => ColumnMatching::Mapped(mapping),
             None => ColumnMatching::ByName(&file_0_schema),
@@ -651,12 +670,17 @@ pub(crate) async fn planning_footers(
         None => ColumnMatching::ByName(&file_columns),
     };
     let metadata: Vec<_> = metadata_per_source.iter_resolved().collect();
-    let columns = parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    let mut columns =
+        parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    // A mapping can give a file column the name of a computed column.
+    for (name, _) in unified_scan_args.derived_columns() {
+        columns.remove(name);
+    }
     (metadata_per_source, columns)
 }
 
 /// The columns of `schema`, the scan's output schema, that come from the files: without
-/// the row index and file path columns, which a file's column of the same name must not
+/// the row index, file path and computed columns, which a file's column of the same name must not
 /// give its statistics to.
 #[cfg(feature = "parquet")]
 fn file_column_schema<'a>(
@@ -667,11 +691,15 @@ fn file_column_schema<'a>(
 
     let row_index = unified_scan_args.row_index.as_ref().map(|r| &r.name);
     let file_path = unified_scan_args.include_file_paths.as_ref();
-    if row_index.is_none() && file_path.is_none() {
+    let mut derived = unified_scan_args
+        .derived_columns()
+        .map(|(name, _)| name)
+        .peekable();
+    if row_index.is_none() && file_path.is_none() && derived.peek().is_none() {
         return Cow::Borrowed(schema);
     }
     let mut schema = schema.clone();
-    for name in row_index.into_iter().chain(file_path) {
+    for name in row_index.into_iter().chain(file_path).chain(derived) {
         schema.remove(name);
     }
     Cow::Owned(schema)
@@ -950,15 +978,15 @@ struct FileColumn {
 #[cfg(feature = "parquet")]
 impl FileColumn {
     /// The scan column `name` of type `dtype`, read from the root column `field`.
-    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> Self {
-        let file_dtype = DataType::from_arrow_field(field);
+    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> PolarsResult<Self> {
+        let file_dtype = DataType::from_arrow_field(field)?;
         let same_values = file_dtype == dtype || (file_dtype.is_integer() && dtype.is_integer());
-        Self {
+        Ok(Self {
             name,
             dtype,
             field: field.clone(),
             same_values,
-        }
+        })
     }
 }
 
@@ -981,9 +1009,10 @@ fn file_columns(
             .filter_map(|field| {
                 let dtype = schema.get(&field.name)?.clone();
                 let column = FileColumn::new(field, field.name.clone(), dtype);
-                Some((field.name.clone(), column))
+                Some(column.map(|column| (field.name.clone(), column)))
             })
-            .collect(),
+            .collect::<PolarsResult<_>>()
+            .ok()?,
         ColumnMatching::Mapped(ColumnMapping::Iceberg {
             schema: table,
             has_name_mapping,
@@ -999,11 +1028,14 @@ fn file_columns(
                 .filter_map(|column| {
                     let table_column = table.get(&column.physical_id)?;
                     let field = file_schema.get(&column.name)?;
-                    let dtype = table_column.type_.to_polars_dtype();
-                    let scan_column = FileColumn::new(field, table_column.name.clone(), dtype);
-                    Some((column.name.clone(), scan_column))
+                    let scan_column = table_column
+                        .type_
+                        .to_polars_dtype()
+                        .and_then(|dtype| FileColumn::new(field, table_column.name.clone(), dtype));
+                    Some(scan_column.map(|scan_column| (column.name.clone(), scan_column)))
                 })
-                .collect()
+                .collect::<PolarsResult<_>>()
+                .ok()?
         },
     };
     Some(columns)
@@ -1078,7 +1110,7 @@ fn row_group_stats(
         },
         _ => field,
     };
-    let dtype = DataType::from_arrow_field(field);
+    let dtype = DataType::from_arrow_field(field).ok()?;
     let bounds = polars_parquet::read::statistics::deserialize_all(
         field,
         std::slice::from_ref(row_group),
@@ -1483,7 +1515,7 @@ pub(super) async fn ipc_file_info(
 
     let file_info = FileInfo::new(
         prepare_output_schema(
-            Schema::from_arrow_schema(metadata.schema.as_ref()),
+            Schema::from_arrow_schema(metadata.schema.as_ref())?,
             row_index,
         )?,
         Some(Either::Left(Arc::clone(&metadata.schema))),
@@ -1811,7 +1843,24 @@ pub async fn csv_file_info(
         },
     );
 
-    let (inferred_schema, estimated_n_rows) = merge_func(si_results.0, si_results.1)?;
+    let (mut inferred_schema, estimated_n_rows) = merge_func(si_results.0, si_results.1)?;
+
+    // An added column that no sampled file has is read as String; a Null the user gave stays.
+    if missing_columns_policy == MissingColumnsPolicy::Insert
+        && csv_options.dtype_overwrite.is_none()
+        && let Some(names) = &csv_options.column_names_overwrite
+    {
+        for name in names.iter() {
+            let given = csv_options
+                .schema_overwrite
+                .as_ref()
+                .is_some_and(|s| s.contains(name));
+            if !given && inferred_schema.get(name) == Some(&DataType::Null) {
+                inferred_schema.set_dtype(name, DataType::String);
+            }
+        }
+    }
+
     let inferred_schema_ref = Arc::new(inferred_schema);
 
     let (schema, reader_schema) = if let Some(rc) = row_index {
@@ -2065,7 +2114,7 @@ impl SourcesToFileInfo {
 
         let exact_row_count = unified_scan_args
             .row_count
-            .map(|(total, deleted)| total - deleted);
+            .map(|(total, deleted)| total.saturating_sub(deleted));
 
         let cloud_options = unified_scan_args.cloud_options.as_ref();
 
@@ -2370,6 +2419,8 @@ impl SourcesToFileInfo {
         >,
         verbose: bool,
     ) -> PolarsResult<(FileInfo, FileScanIR)> {
+        unified_scan_args.normalize_deletes(sources.len())?;
+
         // Only cache non-empty paths. Others are directly parsed.
         let paths = match sources {
             ScanSources::Paths(paths) if !paths.is_empty() => paths.clone(),
@@ -2509,7 +2560,10 @@ mod tests {
             .unwrap();
         let metadata = polars_parquet::read::read_metadata(&mut Cursor::new(buf)).unwrap();
         let schema = polars_parquet::read::infer_schema(&metadata).unwrap();
-        (Arc::new(metadata), Schema::from_arrow_schema(&schema))
+        (
+            Arc::new(metadata),
+            Schema::from_arrow_schema(&schema).unwrap(),
+        )
     }
 
     /// The arrow field `name` of type `dtype`, with the parquet field ID `id`.

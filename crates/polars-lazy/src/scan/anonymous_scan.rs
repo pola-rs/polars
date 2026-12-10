@@ -61,6 +61,8 @@ impl LazyFrame {
                 missing_columns_policy: MissingColumnsPolicy::Raise,
                 extra_columns_policy: ExtraColumnsPolicy::Raise,
                 include_file_paths: None,
+                file_row_position: None,
+                source_metadata: Default::default(),
                 deletion_files: None,
                 table_statistics: None,
                 hive_partitions: None,
