@@ -249,11 +249,11 @@ fn series_to_merge_indicator(lhs: &Series, rhs: &Series) -> PolarsResult<Vec<boo
 // get a boolean values, left: true, right: false
 // that indicate from which side we should take a value
 fn get_merge_indicator<T>(
-    mut a_iter: impl ExactSizeIterator<Item = T>,
-    mut b_iter: impl ExactSizeIterator<Item = T>,
+    a_iter: impl ExactSizeIterator<Item = T>,
+    b_iter: impl ExactSizeIterator<Item = T>,
 ) -> Vec<bool>
 where
-    T: TotalOrd + Default + Copy,
+    T: TotalOrd + Copy,
 {
     const A_INDICATOR: bool = true;
     const B_INDICATOR: bool = false;
@@ -267,53 +267,29 @@ where
         return vec![A_INDICATOR; a_len];
     }
 
-    let mut current_a = T::default();
     let cap = a_len + b_len;
     let mut out = Vec::with_capacity(cap);
 
-    let mut current_b = b_iter.next().unwrap();
-
-    for a in &mut a_iter {
-        current_a = a;
-        if TotalOrd::tot_le(&a, &current_b) {
+    let mut a_iter = a_iter.peekable();
+    let mut b_iter = b_iter.peekable();
+    while a_iter.peek().is_some() && b_iter.peek().is_some() {
+        if TotalOrd::tot_le(a_iter.peek().unwrap(), b_iter.peek().unwrap()) {
             out.push(A_INDICATOR);
-            continue;
-        }
-        out.push(B_INDICATOR);
-
-        loop {
-            if let Some(b) = b_iter.next() {
-                current_b = b;
-                if TotalOrd::tot_ge(&b, &a) {
-                    out.push(A_INDICATOR);
-                    break;
-                }
-                out.push(B_INDICATOR);
-                continue;
-            }
-            // b is depleted fill with a indicator
-            let remaining = cap - out.len();
-            out.extend(std::iter::repeat_n(A_INDICATOR, remaining));
-            return out;
+            a_iter.next();
+        } else {
+            out.push(B_INDICATOR);
+            b_iter.next();
         }
     }
-    if TotalOrd::tot_lt(&current_a, &current_b) {
-        out.push(B_INDICATOR);
-    }
-    // check if current value already is added
-    if *out.last().unwrap() == A_INDICATOR {
-        out.push(B_INDICATOR);
-    }
-    // take remaining
+    out.extend(a_iter.map(|_| A_INDICATOR));
     out.extend(b_iter.map(|_| B_INDICATOR));
-    assert_eq!(out.len(), b_len + a_len);
-
+    assert_eq!(out.len(), a_len + b_len);
     out
 }
 
 #[test]
 fn test_merge_sorted() {
-    fn get_merge_indicator_sliced<T: TotalOrd + Default + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
+    fn get_merge_indicator_sliced<T: TotalOrd + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
         get_merge_indicator(a.iter().copied(), b.iter().copied())
     }
 
