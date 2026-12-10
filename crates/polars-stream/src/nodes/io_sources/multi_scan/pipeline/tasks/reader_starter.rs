@@ -32,7 +32,7 @@ use crate::nodes::io_sources::multi_scan::components::projection::builder::Proje
 use crate::nodes::io_sources::multi_scan::components::reader_operation_pushdown::ReaderOperationPushdown;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
     ExtraOperations, ReadBytesLimit, StartReaderArgsConstant, StartReaderArgsPerFile,
-    StartedReader, StartedReaderState, UnorderedFiles,
+    StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
@@ -361,7 +361,7 @@ impl ReaderStarter {
                 (None, Some(slots)) => Some(slots.clone().acquire_owned().await.unwrap()),
                 (None, None) => None,
             };
-            let (read_bytes, max_concurrent_scans_this_file) = match reader.local_read_size() {
+            let read_bytes = match reader.local_read_size() {
                 Some(bytes) => {
                     let permit = read_bytes_limit.acquire(bytes).await;
                     if verbose {
@@ -371,10 +371,9 @@ impl ReaderStarter {
                             permit.num_permits()
                         )
                     }
-                    let max_files = read_bytes_limit.max_files(bytes);
-                    (Some(permit), max_concurrent_scans.min(max_files))
+                    Some(permit)
                 },
-                None => (None, max_concurrent_scans),
+                None => None,
             };
 
             reader.prepare_read()?;
@@ -402,7 +401,6 @@ impl ReaderStarter {
                 callbacks,
                 external_filter_mask: external_filter_mask.clone(),
                 equality_probe,
-                max_concurrent_scans: max_concurrent_scans_this_file,
                 fetch_strategy,
             };
 
@@ -498,7 +496,7 @@ async fn start_reader_impl(
         maintain_order,
         last_morsel_pipelines,
         verbose,
-        task_metrics,
+        task_metrics: _,
     } = constant_args;
 
     let StartReaderArgsPerFile {
@@ -510,7 +508,6 @@ async fn start_reader_impl(
         mut callbacks,
         external_filter_mask,
         equality_probe,
-        max_concurrent_scans,
         fetch_strategy,
     } = args_this_file;
 
@@ -905,39 +902,40 @@ async fn start_reader_impl(
         );
     }
 
-    let (bridge_recv_port, post_apply_pipeline_handle) = match ops_applier {
+    let output = match ops_applier {
         ApplyExtraOps::Initialized { .. } => {
             let ops_applier = Arc::new(ops_applier);
             let first_morsel = first_morsel.unwrap();
 
-            let (rx, handle) = PostApplyExtraOps {
+            StartedReaderOutput::PostWork(PostApplyExtraOps {
                 reader_output_port,
                 ops_applier,
                 first_morsel,
                 first_morsel_position,
-                num_pipelines,
-                max_concurrent_scans,
-                task_metrics,
-            }
-            .run();
-
-            (BridgeRecvPort::Linearized { rx }, Some(handle))
+            })
         },
 
-        ApplyExtraOps::Noop => (
-            BridgeRecvPort::Direct {
+        ApplyExtraOps::Columns(columns) => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
                 rx: reader_output_port,
                 first_morsel,
+                columns: Some(columns),
             },
-            None,
-        ),
+        },
+
+        ApplyExtraOps::Noop => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
+                rx: reader_output_port,
+                first_morsel,
+                columns: None,
+            },
+        },
 
         ApplyExtraOps::Uninitialized { .. } => unreachable!(),
     };
 
     let state = StartedReaderState {
-        bridge_recv_port,
-        post_apply_pipeline_handle,
+        output,
         reader_handle,
     };
 

@@ -603,12 +603,12 @@ impl<'a> AnyValue<'a> {
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::String(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::StringOwned(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             // to string
