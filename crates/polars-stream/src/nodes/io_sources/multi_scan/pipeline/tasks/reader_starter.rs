@@ -382,7 +382,8 @@ impl ReaderStarter {
 
             reader.prepare_read()?;
 
-            // A bounded slice may stop early. One that reaches the known end reads the whole file.
+            // A bounded slice may stop early. One that reaches the known end reads the whole file,
+            // as does a negative slice (read from the end) that counts all rows for a row index.
             let fetch_strategy = match pre_slice_this_file.as_ref().map(|x| x.slice) {
                 Some(slice @ Slice::Positive { .. })
                     if n_rows_in_file.as_ref().is_none_or(|n| {
@@ -390,6 +391,12 @@ impl ReaderStarter {
                             .end_position()
                             .is_some_and(|end| end < n.num_physical_rows())
                     }) =>
+                {
+                    FetchStrategy::Progressive
+                },
+                Some(Slice::Negative { .. })
+                    if extra_ops_this_file.row_index.is_none()
+                        && callbacks.row_position_on_end_tx.is_none() =>
                 {
                     FetchStrategy::Progressive
                 },

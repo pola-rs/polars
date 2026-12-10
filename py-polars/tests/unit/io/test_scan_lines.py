@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import sys
 from typing import IO, TYPE_CHECKING, Any
 
 import pytest
@@ -213,6 +214,16 @@ def test_scan_lines_negative_slice_reversed_read(
     # This succeeds because the line counter simply counts '\n' bytes without
     # parsing to string.
     assert q.select(pl.len()).collect().item() == 5000
+
+
+def test_scan_lines_result_does_not_hold_input() -> None:
+    # Rows longer than a view inlines point into their batch, which is a copy.
+    data = b"".join(b"a line of more than twelve bytes %d\n" % i for i in range(10_000))
+    refs = sys.getrefcount(data)
+    for offset in [3, -3]:
+        df = pl.scan_lines(data).slice(offset, 3).collect()
+        assert df.height == 3
+        assert sys.getrefcount(data) == refs
 
 
 def test_scan_lines_slice_counts_skipped_rows() -> None:

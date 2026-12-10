@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,6 +14,7 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
     from typing import IO
 
@@ -443,3 +448,188 @@ def test_scan_ndjson_progressive_infer_schema_cut_off_compressed_file(
 
     with pytest.raises(OSError):
         pl.scan_ndjson(file_path).collect_schema()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson", "lines"])
+@pytest.mark.parametrize(
+    ("chunk_size", "one_chunk_in_flight"), [(16, False), (1000, False), (16, True)]
+)
+@pytest.mark.parametrize("read_size", [1, None])
+@pytest.mark.parametrize(("eol", "trailing_eol"), [("\n", True), ("\r\n", False)])
+def test_scan_ndjson_lines_chunk_boundaries(
+    reader: str,
+    chunk_size: int,
+    read_size: int | None,
+    eol: str,
+    trailing_eol: bool,
+    one_chunk_in_flight: bool,
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # Rows across chunks, a row longer than two chunks, blank and whitespace lines.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(chunk_size))
+    if read_size is not None:
+        plmonkeypatch.setenv("POLARS_FORCE_NDJSON_READ_SIZE", str(read_size))
+    if one_chunk_in_flight:
+        for var in [
+            "POLARS_NDJSON_CHUNK_PREFETCH_LIMIT",
+            "POLARS_LINES_CHUNK_PREFETCH_LIMIT",
+            "POLARS_LOCAL_CHUNK_PREFETCH_LIMIT",
+        ]:
+            plmonkeypatch.setenv(var, "1")
+
+    rows = [json.dumps({"a": i, "s": "x" * (i * 7 % 40)}) for i in range(60)]
+    rows[30] = json.dumps({"a": 30, "s": "y" * (2 * chunk_size + 500)})
+    lines = [*rows[:10], "", "   ", *rows[10:]]
+    data = (eol.join(lines) + (eol if trailing_eol else "")).encode()
+    path = tmp_path / "a.ndjson"
+    path.write_bytes(data)
+
+    scan: Callable[[Path | bytes], pl.LazyFrame]
+    if reader == "ndjson":
+        scan = pl.scan_ndjson
+        expected = pl.DataFrame([json.loads(row) for row in rows])
+    else:
+        scan = pl.scan_lines
+        expected = pl.DataFrame({"line": lines})
+
+    sources: list[Path | bytes] = [path, data]
+    for source in sources:
+        lf = scan(source)
+        assert_frame_equal(lf.collect(), expected)
+        assert_frame_equal(lf.slice(25, 10).collect(), expected.slice(25, 10))
+        assert_frame_equal(lf.tail(7).collect(), expected.tail(7))
+        assert_frame_equal(
+            lf.with_row_index().tail(7).collect(), expected.with_row_index().tail(7)
+        )
+        assert lf.select(pl.len()).collect().item() == expected.height
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.parametrize("reader", ["ndjson", "lines"])
+@pytest.mark.parametrize("row_index", [False, True])
+def test_scan_ndjson_tail_does_not_hold_file(
+    reader: str, row_index: bool, tmp_path: Path
+) -> None:
+    # A tail used to copy the whole file into memory.
+    path = tmp_path / "a.ndjson"
+    pl.select(a=pl.int_range(300_000), s=pl.lit("x" * 80)).write_ndjson(path)
+    threshold_mb = path.stat().st_size // 2**21
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """\
+import sys
+
+import polars as pl
+
+(_, path, reader, row_index) = sys.argv
+
+lf = pl.scan_ndjson(path) if reader == "ndjson" else pl.scan_lines(path)
+if row_index == "True":
+    lf = lf.with_row_index()
+assert lf.tail(5).collect().height == 5
+print("OK", end="")
+""",
+            str(path),
+            reader,
+            str(row_index),
+        ],
+        env={
+            **os.environ,
+            "POLARS_FORCE_ASYNC": "0",
+            # The memory held grows with the threads.
+            "POLARS_MAX_THREADS": "4",
+            "POLARS_OOMKILL_THRESHOLD_MB": str(threshold_mb),
+            "POLARS_NDJSON_CHUNK_SIZE": str(256 * 1024),
+            "POLARS_FORCE_NDJSON_READ_SIZE": str(4 * 1024),
+        },
+    )
+
+    assert out == b"OK"
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "strategy"),
+    [
+        (lambda lf: lf.head(5), "Progressive"),
+        # Read from the end of the file.
+        (lambda lf: lf.tail(5), "Progressive"),
+        (lambda lf: lf.slice(-1000, 5), "Progressive"),
+        # Counts all rows.
+        (lambda lf: lf.with_row_index().tail(5), "Eager"),
+    ],
+)
+def test_scan_lines_slice_bytes_requested(
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    strategy: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    chunk_size, prefetch_limit = 64 * 1024, 64
+    read_ahead_window = chunk_size * prefetch_limit
+    path = tmp_path / "a.ndjson"
+    df = pl.select(a=pl.int_range(150_000), s=pl.lit("x" * 50))
+    df.write_ndjson(path)
+    assert path.stat().st_size > 2 * read_ahead_window
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    # The read beyond the slice grows with the threads.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_LINES_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    plmonkeypatch.setenv("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    lf = pl.scan_lines(path)
+    expected = pl.DataFrame({"line": path.read_text().splitlines()})
+
+    capfd.readouterr()
+    out = query(lf).collect()
+    capture = capfd.readouterr().err
+
+    assert_frame_equal(out, query(expected.lazy()).collect())
+    assert re.findall(r"fetch_strategy: (\w+)", capture) == [strategy]
+    requested = sum(
+        int(m)
+        for m in re.findall(r"^multi-scan.*total_bytes_requested=(\d+)", capture, re.M)
+    )
+    if strategy == "Progressive":
+        # Main reads about the whole file.
+        assert 0 < requested <= read_ahead_window // 2
+    else:
+        # Once, besides the compression check.
+        assert path.stat().st_size <= requested < path.stat().st_size + 1024
+
+
+@pytest.mark.write_disk
+def test_scan_lines_slice_ramp_spans_files(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    # A large slice grows its batches over the scan's files, not again in each file.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "4")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    paths = [tmp_path / f"{i}.ndjson" for i in range(8)]
+    for i, path in enumerate(paths):
+        rows = pl.int_range(i * 10_000, (i + 1) * 10_000)
+        pl.select(a=rows, s=pl.lit("x" * 90)).write_ndjson(path)
+
+    def morsels(lf: pl.LazyFrame) -> int:
+        capfd.readouterr()
+        lf.collect()
+        err = capfd.readouterr().err
+        m = re.search(r"^multi-scan.*sent\(.*morsel=(\d+)", err, re.M)
+        assert m is not None
+        return int(m.group(1))
+
+    lf = pl.scan_lines(paths)
+    assert morsels(lf.head(10**9)) < 2 * morsels(lf)

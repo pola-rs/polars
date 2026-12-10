@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use async_trait::async_trait;
 use line_batch_processor::{LineBatchProcessor, LineBatchProcessorOutputPort};
@@ -34,7 +35,7 @@ use crate::nodes::compute_node_prelude::*;
 use crate::nodes::io_sources::multi_scan::reader_interface::Projection;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::ndjson::chunk_reader::ChunkReaderBuilder;
-use crate::nodes::io_sources::ndjson::line_batch_distributor::RowSkipper;
+use crate::nodes::io_sources::ndjson::line_batch_distributor::{RowSkipper, SliceRamp};
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext;
 pub(super) mod chunk_reader;
@@ -54,6 +55,8 @@ pub struct NDJsonFileReader {
     pub init_data: Option<InitializedState>,
     pub io_metrics: OptIOMetrics,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
+    /// Batches sent by the scan's sliced reads, see [`SliceRamp`].
+    pub slice_ramp_batches: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -134,9 +137,14 @@ impl FileReader for NDJsonFileReader {
         // streaming pipeline, or (b) an in-memory buffer, only to be used for uncompressed data
         // that is memory-mapped (local files) or fully fetched during initialization (small cloud
         // files).
-        // The `compressed_reader` (of type `ByteSourceReader`) abstracts these source types.
+        // `SliceSource` slices uncompressed local and in-memory input, and reads other input with
+        // a `ByteSourceReader`.
         // The `use_async_prefetch` flag controls the optional pipeline startup behavior.
         let use_async_prefetch = self.init_data.as_ref().unwrap().uses_async_prefetch();
+        // Uncompressed local and in-memory input is sliced without copying; cloud reads copy.
+        let zero_copy = compression.is_none() && !byte_source.is_cloud();
+        // A negative slice of a local file is fetched from the end of the file.
+        let reverse_fetch = is_negative_slice && zero_copy && use_async_prefetch;
 
         // NDJSON: We just use the projected schema - the parser will automatically append NULL if
         // the field is not found.
@@ -203,6 +211,14 @@ impl FileReader for NDJsonFileReader {
 
         // Rows before the offset of a positive slice are skipped by the line batch distributor.
         let limit = pre_slice.and_then(|x| x.len());
+        // Until the first rows pass the slice, each worker holds up to four batches: queued,
+        // parsing, and two in the linearizer. So a slice that may end early grows its batches once
+        // per round, to read little beyond its rows. Counting all rows reads everything.
+        let slice_ramp =
+            ((is_negative_slice || limit.is_some()) && !needs_total_row_count).then(|| SliceRamp {
+                batches_sent: Arc::clone(&self.slice_ramp_batches),
+                batches_per_round: 4 * num_pipelines,
+            });
         let needs_ordered_output = is_negative_slice || limit.is_some() || row_index.is_some();
 
         // Note: This counts from the end of file for negative slice.
@@ -296,7 +312,9 @@ impl FileReader for NDJsonFileReader {
             None
         };
 
-        let chunk_reader = self.chunk_reader_builder.build(schema, pre_slice.is_some());
+        let chunk_reader = self
+            .chunk_reader_builder
+            .build(schema, pre_slice.is_some(), zero_copy);
 
         let (line_batch_distribute_tx, line_batch_distribute_receivers) =
             distributor_channel(num_pipelines, 1);
@@ -361,8 +379,8 @@ impl FileReader for NDJsonFileReader {
             reverse: is_negative_slice,
         };
 
-        // Unify the two source options (uncompressed local file mmap'ed, or streaming async with
-        // transparent decompression), into one unified reader source.
+        // Unify the two source options (an in-memory buffer, or streaming async with transparent
+        // decompression), into one unified reader source.
         let reader_source = if use_async_prefetch {
             // Prepare parameters for Prefetch task.
             // TODO REFACTOR: use get_streaming_chunk_size()
@@ -395,7 +413,7 @@ impl FileReader for NDJsonFileReader {
                     Option::take(&mut self.chunk_prefetch_sync.prev_all_spawned);
                 let prefetch_current_all_spawned =
                     Option::take(&mut self.chunk_prefetch_sync.current_all_spawned);
-                let scan_prefetch_limit = self.chunk_prefetch_sync.prefetch_limit;
+                let local_prefetch_limit = self.chunk_prefetch_sync.local_prefetch_limit;
                 let progressive_carry = Arc::clone(&self.chunk_prefetch_sync.progressive_carry);
 
                 tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
@@ -409,8 +427,9 @@ impl FileReader for NDJsonFileReader {
                         prefetch_semaphore,
                         prefetch_current_all_spawned,
                         strategy: fetch_strategy,
-                        prefetch_limit: scan_prefetch_limit,
+                        local_prefetch_limit,
                         progressive_carry,
+                        reverse: reverse_fetch,
                     };
 
                     if let Some(prefetch_prev_all_spawned) = prefetch_prev_all_spawned {
@@ -450,6 +469,8 @@ impl FileReader for NDJsonFileReader {
                 compression,
                 uncompressed_file_size_hint,
                 use_async_prefetch,
+                zero_copy,
+                slice_ramp,
                 verbose,
             }
             .run(),

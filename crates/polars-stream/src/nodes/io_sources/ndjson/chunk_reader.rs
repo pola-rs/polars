@@ -36,11 +36,21 @@ pub enum ChunkReader {
     Lines {
         /// If this is `None` we are projecting 0-width morsels.
         projection: Option<PlSmallStr>,
+        /// Copy each batch before splitting it: rows point into their bytes, and a batch sliced
+        /// from the input would keep all of it alive.
+        copy_batches: bool,
     },
 }
 
 impl ChunkReaderBuilder {
-    pub(super) fn build(&self, projected_schema: SchemaRef, sliced: bool) -> ChunkReader {
+    /// `zero_copy`: batches are slices of the input, see [`ChunkReader::Lines`].
+    #[cfg_attr(not(feature = "scan_lines"), allow(unused_variables))]
+    pub(super) fn build(
+        &self,
+        projected_schema: SchemaRef,
+        sliced: bool,
+        zero_copy: bool,
+    ) -> ChunkReader {
         match self {
             Self::NDJson {
                 ignore_errors,
@@ -82,7 +92,10 @@ impl ChunkReaderBuilder {
                         projected_name.clone()
                     });
 
-                ChunkReader::Lines { projection }
+                ChunkReader::Lines {
+                    projection,
+                    copy_batches: zero_copy,
+                }
             },
         }
     }
@@ -111,7 +124,10 @@ impl ChunkReader {
                 }
             },
             #[cfg(feature = "scan_lines")]
-            Self::Lines { projection } => {
+            Self::Lines {
+                projection,
+                copy_batches,
+            } => {
                 use polars_core::prelude::IntoColumn;
                 use polars_core::series::Series;
                 use polars_io::scan_lines;
@@ -122,6 +138,11 @@ impl ChunkReader {
                     )));
                 };
 
+                let chunk = if *copy_batches {
+                    Buffer::from_vec(chunk.to_vec())
+                } else {
+                    chunk
+                };
                 let out: Series = scan_lines::split_lines_to_rows(chunk)?.with_name(name.clone());
                 let out = unsafe { DataFrame::new_unchecked(out.len(), vec![out.into_column()]) };
 
