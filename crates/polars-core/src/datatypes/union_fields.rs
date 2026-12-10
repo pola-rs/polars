@@ -72,7 +72,8 @@ impl UnionFields {
         self.0.iter_field_refs()
     }
 
-    /// The dtype of `ChunkedArray<UnionType>` before it holds data, which no array can have.
+    /// The static dtype of `ChunkedArray<UnionType>`, without variants. No union has it, so
+    /// `UnionChunked::default()` is only a stand-in to replace before use.
     pub(crate) fn placeholder() -> Self {
         Self(Arc::default())
     }

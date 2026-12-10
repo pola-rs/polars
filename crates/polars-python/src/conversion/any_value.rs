@@ -279,6 +279,11 @@ fn get_sequence_with_unions(
                 (Some(f), None) if f.dtype().contains_union() => {
                     get_sequence_with_unions(ob, strict, allow_object, f.dtype())
                 },
+                // A Map in the variant needs its dtype to tell it from a Struct.
+                #[cfg(feature = "dtype-map")]
+                (Some(f), None) if f.dtype().contains_map() => {
+                    get_container_of_map(ob, f.dtype(), strict).map(Some)
+                },
                 _ => Ok(None),
             }
         },
@@ -1010,10 +1015,17 @@ pub(crate) fn py_object_to_any_value(
         }
         // A dict is a Struct or a Map value, so the only variant of either kind decides.
         #[cfg(feature = "dtype-map")]
-        if (ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob))
-            && let Some(DataType::Map(key_dtype, value_dtype)) = union_dict_variant(dtype)
-        {
-            return get_map(ob, strict, key_dtype, value_dtype);
+        if ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob) {
+            match union_dict_variant(dtype) {
+                Some(DataType::Map(key_dtype, value_dtype)) => {
+                    return get_map(ob, strict, key_dtype, value_dtype);
+                },
+                // A Map in the variant needs its dtype to tell it from a Struct.
+                Some(dt @ DataType::Struct(_)) if dt.contains_map() => {
+                    return get_container_of_map(ob, dt, strict);
+                },
+                _ => {},
+            }
         }
     }
 

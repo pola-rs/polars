@@ -202,6 +202,22 @@ def test_union_from_python_values_raises(
     assert pl.Series(values, dtype=dtype, strict=False).to_list() == [None]
 
 
+@pytest.mark.parametrize(
+    ("variant", "value"),
+    [
+        (pl.Struct({"m": pl.Map(pl.String, pl.Int64)}), {"m": {"x": 1}}),
+        (pl.List(pl.Map(pl.String, pl.Int64)), [{"x": 1}]),
+        (pl.Array(pl.Map(pl.String, pl.Int64), 1), [{"x": 1}]),
+    ],
+)
+def test_union_from_python_map_in_variant(variant: pl.DataType, value: Any) -> None:
+    dtype = pl.Union({"v": variant, "i": pl.Int64})
+    s = pl.select(
+        pl.union_value("v", pl.lit(pl.Series([value], dtype=variant)), dtype)
+    ).to_series()
+    assert_series_equal(pl.Series(s.to_list(), dtype=dtype), s)
+
+
 def test_union_from_python_dict_picks_map_variant() -> None:
     dtype = pl.Union({"m": pl.Map(pl.String, pl.Int64), "i": pl.Int64})
     s = pl.Series([{"x": 1}, 2], dtype=dtype)

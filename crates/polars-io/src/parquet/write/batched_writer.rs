@@ -273,13 +273,10 @@ fn create_eager_serializer(
 /// read.
 fn record_batches(df: &DataFrame) -> Box<dyn Iterator<Item = PolarsResult<RecordBatch>> + '_> {
     #[cfg(feature = "dtype-union")]
-    if let Some(union) = df.columns().iter().find(|c| c.dtype().contains_union()) {
+    if df.columns().iter().any(|c| c.dtype().contains_union()) {
         // Converting a whole column can rechunk it, so convert one aligned chunk at a time.
-        let lengths: Vec<usize> = union.as_materialized_series().chunk_lengths().collect();
-        let mut offset = 0;
-        return Box::new(lengths.into_iter().flat_map(move |len| {
-            let chunk = df.slice(offset..offset + len);
-            offset += len;
+        let chunks: Vec<DataFrame> = df.clone().split_chunks().collect();
+        return Box::new(chunks.into_iter().flat_map(|chunk| {
             match unions_to_structs(&chunk) {
                 Ok(chunk) => chunk
                     .try_iter_chunks(CompatLevel::newest(), false)

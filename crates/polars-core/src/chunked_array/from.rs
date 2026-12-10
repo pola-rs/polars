@@ -57,10 +57,18 @@ where
         T: PolarsDataType<Array = <I as IntoIterator>::Item>,
         <I as IntoIterator>::Item: Array,
     {
-        let chunks = iter
+        let chunks: Vec<ArrayRef> = iter
             .into_iter()
             .map(|x| Box::new(x) as Box<dyn Array>)
             .collect();
+        // Callers build the chunks from `ca`'s own data, so they have its Arrow dtype.
+        debug_assert!(
+            ca.chunks()
+                .first()
+                .is_none_or(|template| chunks.iter().all(|c| c.dtype() == template.dtype())),
+            "a chunk's Arrow dtype differs from that of `{}`",
+            ca.dtype()
+        );
         unsafe {
             Self::from_chunks_and_dtype_unchecked(ca.name().clone(), chunks, ca.dtype().clone())
         }
@@ -134,7 +142,13 @@ where
                     chunks.iter().all(|c| c.dtype() == first.dtype()),
                     ComputeError: "the chunks of a union must have the same variants"
                 );
-                DataType::from_arrow_dtype(first.dtype())?
+                let dtype = DataType::from_arrow_dtype(first.dtype())?;
+                // Only Polars' own layout, e.g. `Utf8View` rather than `Utf8` for strings.
+                polars_ensure!(
+                    dtype.to_physical_arrow(CompatLevel::newest()) == *first.dtype(),
+                    ComputeError: "the chunks of a union must have Polars' physical layout"
+                );
+                dtype
             },
             dt => dt,
         };
