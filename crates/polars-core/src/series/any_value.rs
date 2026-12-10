@@ -265,7 +265,7 @@ impl Series {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
             #[cfg(feature = "dtype-union")]
-            DataType::Union(fields) => any_values_to_union(values, dtype, fields, strict)?,
+            DataType::Union(fields) => any_values_to_union(values, dtype, fields, mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => any_values_to_null(values, strict)?,
@@ -1246,9 +1246,11 @@ fn any_values_to_union(
     values: &[AnyValue],
     dtype: &DataType,
     fields: &UnionFields,
-    strict: bool,
+    mode: Strictness,
 ) -> PolarsResult<Series> {
     use polars_arrow::array::LargeUnionArray;
+
+    let strict = mode != Strictness::NonStrict;
 
     let mut types = Vec::with_capacity(values.len());
     let mut offsets = Vec::with_capacity(values.len());
@@ -1280,25 +1282,17 @@ fn any_values_to_union(
         .iter()
         .zip(fields.iter())
         .map(|(values, field)| {
-            // Built leniently, so that values convert as in a Series of the variant's dtype
-            // (`datetime` to milliseconds, say); one that doesn't fit becomes null.
-            let s = Series::from_any_values_and_dtype_unnamed(
-                values,
-                field.dtype(),
-                Strictness::NonStrict,
-                false,
-            )?;
-            if strict && s.null_count() > values.iter().filter(|v| v.is_null()).count() {
-                let (value, _) = values
-                    .iter()
-                    .zip(s.iter())
-                    .find(|(v, out)| !v.is_null() && out.is_null())
-                    .unwrap();
-                polars_bail!(
-                    SchemaMismatch: "the value {value} does not fit variant `{}` of `{dtype}`",
-                    field.name()
-                );
-            }
+            // Python values arrive in their own dtype (a `float` as `Float64`), so they convert
+            // as in a Series of the variant's dtype, but strictly no value may become null.
+            let mode = if strict {
+                Strictness::Checked
+            } else {
+                Strictness::NonStrict
+            };
+            let s = Series::from_any_values_and_dtype_unnamed(values, field.dtype(), mode, false)
+                .with_context(|| {
+                format!("while building variant `{}` of `{dtype}`", field.name())
+            })?;
             Ok(s.to_physical_repr().rechunk().chunks()[0].clone())
         })
         .collect::<PolarsResult<Vec<_>>>()?;
@@ -1377,7 +1371,24 @@ fn takes_kind_of(variant: &DataType, value: &DataType) -> bool {
         (_, v) if v.is_float() => variant.is_float(),
         (_, D::String) => variant.is_string() || variant.is_categorical() || variant.is_enum(),
         (_, D::List(_)) => variant.is_list() || variant.is_array(),
+        // Both are written as a dict in Python.
+        #[cfg(any(feature = "dtype-struct", feature = "dtype-map"))]
+        (_, v) if is_dict_like(v) => is_dict_like(variant),
         (_, v) => std::mem::discriminant(v) == std::mem::discriminant(variant),
+    }
+}
+
+#[cfg(all(
+    feature = "dtype-union",
+    any(feature = "dtype-struct", feature = "dtype-map")
+))]
+fn is_dict_like(dtype: &DataType) -> bool {
+    match dtype {
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(_) => true,
+        #[cfg(feature = "dtype-map")]
+        DataType::Map(..) => true,
+        _ => false,
     }
 }
 

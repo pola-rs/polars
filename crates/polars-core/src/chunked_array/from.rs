@@ -124,6 +124,9 @@ where
             dtype @ DataType::Array(_, _) => from_chunks_list_dtype(&chunks, dtype)?,
             #[cfg(feature = "dtype-struct")]
             dtype @ DataType::Struct(_) => from_chunks_list_dtype(&chunks, dtype)?,
+            // The static dtype is a placeholder without variants.
+            #[cfg(feature = "dtype-union")]
+            dtype @ DataType::Union(_) => from_chunks_list_dtype(&chunks, dtype)?,
             dt => dt,
         };
         Ok(unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) })

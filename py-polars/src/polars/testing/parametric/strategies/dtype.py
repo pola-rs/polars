@@ -373,13 +373,15 @@ def _union_kind(dtype: DataType) -> object:
         return "str"
     elif dtype in (List, Array):
         return "list"
+    elif dtype in (Map, Struct):
+        return "dict"
     return dtype.base_type()
 
 
 def _is_union_variant(dtype: DataType) -> bool:
-    # Python values can't pick a Map, Null or nested union variant, and objects and
+    # Python values can't pick a Null or nested union variant, and objects and
     # extensions have no kind.
-    return not (dtype in (Map, Null, Union, Object) or isinstance(dtype, BaseExtension))
+    return not (dtype in (Null, Union, Object) or isinstance(dtype, BaseExtension))
 
 
 def _union_variants(inner: SearchStrategy[DataType]) -> SearchStrategy[list[DataType]]:

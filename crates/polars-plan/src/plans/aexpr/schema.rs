@@ -129,6 +129,20 @@ impl AExpr {
             BinaryExpr { left, right, op } => {
                 use DataType::*;
 
+                #[cfg(feature = "dtype-union")]
+                if matches!(
+                    op,
+                    Operator::Lt | Operator::Gt | Operator::LtEq | Operator::GtEq
+                ) {
+                    for side in [*left, *right] {
+                        let dtype = ctx.arena.get(side).to_field_impl(ctx)?.dtype;
+                        polars_ensure!(
+                            !dtype.contains_union(),
+                            InvalidOperation: "`{op}` is not supported for `{dtype}`: unions \
+                            have no order"
+                        );
+                    }
+                }
                 let field = match op {
                     Operator::Lt
                     | Operator::Gt

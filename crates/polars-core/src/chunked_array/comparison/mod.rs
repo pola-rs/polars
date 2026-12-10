@@ -891,6 +891,14 @@ impl ChunkCompareEq<&StructChunked> for StructChunked {
 fn union_helper(a: &UnionChunked, b: &UnionChunked, missing: bool, is_ne: bool) -> BooleanChunked {
     use std::borrow::Cow;
 
+    // The kernels read the variants of `b` with the dtypes of `a`.
+    assert!(
+        a.dtype() == b.dtype(),
+        "cannot compare unions of dtypes `{}` and `{}`",
+        a.dtype(),
+        b.dtype()
+    );
+
     use polars_arrow::compute::utils::combine_validities_and;
 
     use crate::utils::align_chunks_binary;

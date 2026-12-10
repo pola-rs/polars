@@ -226,15 +226,9 @@ fn union_from_json_decoded(
             from_json_decoded_rec(member, f.dtype(), ignore_errors)
         })
         .collect::<PolarsResult<Vec<_>>>()?;
-    let not_null = |s: &Series| -> Bitmap {
-        s.is_not_null()
-            .rechunk()
-            .downcast_as_array()
-            .values()
-            .clone()
-    };
-    let row_valid = not_null(series);
-    let member_valid: Vec<Bitmap> = members.iter().map(not_null).collect();
+    let row_valid = series.rechunk_validity();
+    let member_valid: Vec<Option<Bitmap>> = members.iter().map(|m| m.rechunk_validity()).collect();
+    let is_valid = |v: &Option<Bitmap>, i: usize| v.as_ref().is_none_or(|v| v.get_bit(i));
 
     let n = series.len();
     let mut tags = Vec::with_capacity(n);
@@ -243,7 +237,7 @@ fn union_from_json_decoded(
         let mut valid = member_valid
             .iter()
             .enumerate()
-            .filter(|(_, v)| row_valid.get_bit(i) && v.get_bit(i));
+            .filter(|(_, v)| is_valid(&row_valid, i) && is_valid(v, i));
         let mut tag = valid.next().map(|(t, _)| t);
         if let Some((second, _)) = valid.next() {
             polars_ensure!(

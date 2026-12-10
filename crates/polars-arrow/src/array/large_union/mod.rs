@@ -30,7 +30,7 @@ pub struct LargeUnionArray {
 }
 
 impl LargeUnionArray {
-    /// Returns a new [`LargeUnionArray`], checking invariants 1 and 2.
+    /// Returns a new [`LargeUnionArray`], checking its invariants.
     pub fn try_new(
         dtype: ArrowDataType,
         types: Buffer<i8>,
@@ -66,7 +66,7 @@ impl LargeUnionArray {
         }
 
         let mut next = vec![0i64; fields.len()];
-        for (&t, &o) in types.iter().zip(offsets.iter()) {
+        for (i, (&t, &o)) in types.iter().zip(offsets.iter()).enumerate() {
             let Some(child) = usize::try_from(t).ok().filter(|t| *t < fields.len()) else {
                 polars_bail!(ComputeError: "union type id {t} is out of range");
             };
@@ -76,6 +76,10 @@ impl LargeUnionArray {
                 );
             }
             next[child] = o + 1;
+            polars_ensure!(
+                validity.as_ref().is_some_and(|v| !v.get_bit(i)) || fields[child].is_valid(o as usize),
+                ComputeError: "union slot {i} is valid but its value in variant {child} is null"
+            );
         }
 
         Ok(Self {

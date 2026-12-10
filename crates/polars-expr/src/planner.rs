@@ -954,16 +954,17 @@ impl BranchReads {
     /// is in, skipping the scopes nested in it that rebind `pl.element()` or `pl.field`.
     fn collect(&mut self, node: Node, arena: &Arena<AExpr>) -> bool {
         let mut reads_element = false;
-        // A node, and whether `pl.element()` and `pl.field` there are those of the scope.
-        let mut stack = vec![(node, true, true)];
+        // A node, and whether `pl.element()`, `pl.field` and the `EvalColumn`s there are those of
+        // the scope.
+        let mut stack = vec![(node, true, true, true)];
         let mut children = Vec::new();
-        while let Some((node, element, field)) = stack.pop() {
+        while let Some((node, element, field, eval_columns)) = stack.pop() {
             let ae = arena.get(node);
             match ae {
                 AExpr::Column(name) => {
                     self.columns.insert(name.clone());
                 },
-                AExpr::EvalColumn(name) => {
+                AExpr::EvalColumn(name) if eval_columns => {
                     self.eval_columns.insert(name.clone());
                 },
                 AExpr::Element => reads_element |= element,
@@ -971,17 +972,32 @@ impl BranchReads {
                 AExpr::StructField(name) if field => {
                     self.fields.insert(name.clone());
                 },
-                AExpr::Eval { expr, columns, .. } => {
-                    stack.push((*expr, element, field));
-                    stack.extend(columns.iter().map(|c| (c.node(), element, field)));
+                AExpr::Eval {
+                    expr,
+                    evaluation,
+                    columns,
+                    ..
+                } => {
+                    stack.push((*expr, element, field, eval_columns));
+                    stack.extend(
+                        columns
+                            .iter()
+                            .map(|c| (c.node(), element, field, eval_columns)),
+                    );
+                    // The evaluation rebinds `pl.element()` and its own columns, not `pl.field`.
+                    stack.push((*evaluation, false, field, false));
                     continue;
                 },
                 #[cfg(feature = "dtype-struct")]
                 AExpr::StructEval {
                     expr, evaluation, ..
                 } => {
-                    stack.push((*expr, element, field));
-                    stack.extend(evaluation.iter().map(|e| (e.node(), element, false)));
+                    stack.push((*expr, element, field, eval_columns));
+                    stack.extend(
+                        evaluation
+                            .iter()
+                            .map(|e| (e.node(), element, false, eval_columns)),
+                    );
                     continue;
                 },
                 AExpr::UnionMatch {
@@ -990,15 +1006,19 @@ impl BranchReads {
                     default,
                     ..
                 } => {
-                    stack.push((*expr, element, field));
-                    stack.extend(default.map(|d| (d, element, field)));
-                    stack.extend(arms.iter().map(|a| (*a, false, field)));
+                    stack.push((*expr, element, field, eval_columns));
+                    stack.extend(default.map(|d| (d, element, field, eval_columns)));
+                    stack.extend(arms.iter().map(|a| (*a, false, field, eval_columns)));
                     continue;
                 },
                 _ => {},
             }
             ae.children_rev(&mut children);
-            stack.extend(children.drain(..).map(|c| (c, element, field)));
+            stack.extend(
+                children
+                    .drain(..)
+                    .map(|c| (c, element, field, eval_columns)),
+            );
         }
         reads_element
     }

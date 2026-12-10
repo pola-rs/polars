@@ -989,6 +989,20 @@ pub(crate) fn py_object_to_any_value(
         if let Some(av) = get_sequence_with_unions(ob, strict, allow_object, dtype)? {
             return Ok(av);
         }
+        // A dict is a Struct or a Map value, so the only variant of either kind decides.
+        #[cfg(feature = "dtype-map")]
+        if let DataType::Union(fields) = dtype
+            && (ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob))
+        {
+            let mut dicts = fields
+                .iter()
+                .filter(|f| matches!(f.dtype(), DataType::Map(..) | DataType::Struct(_)));
+            if let (Some(f), None) = (dicts.next(), dicts.next())
+                && let DataType::Map(key_dtype, value_dtype) = f.dtype()
+            {
+                return get_map(ob, strict, key_dtype, value_dtype);
+            }
+        }
     }
 
     // A dict can be a Struct or a Map, so we decide using the target dtype.

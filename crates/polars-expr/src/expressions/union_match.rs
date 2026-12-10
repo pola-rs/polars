@@ -101,12 +101,7 @@ impl UnionMatchKernel {
 
 impl ColumnsUdf for UnionMatchKernel {
     fn call_udf(&self, inputs: &mut [Column]) -> PolarsResult<Column> {
-        let len = inputs.iter().map(|c| c.len()).max().unwrap();
-        polars_ensure!(
-            inputs.iter().all(|c| c.len() == len || c.len() == 1),
-            ShapeMismatch: "the union and the columns read by the arms of `union.match` must have \
-            the same length or length 1"
-        );
+        let len = polars_utils::broadcast::broadcast_len(inputs.iter())?;
         let union = &inputs[0];
         let union = if union.len() == len {
             union.clone()

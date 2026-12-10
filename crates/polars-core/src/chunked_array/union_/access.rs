@@ -136,9 +136,9 @@ impl UnionChunked {
     pub fn tag(&self) -> Series {
         let dtype = self.union_fields().tag_dtype();
         let chunks = self.downcast_iter().map(|arr| {
-            // Tags are non-negative, so the cast keeps them.
-            let tags = arr.types().iter().map(|&t| t as u8).collect::<Vec<_>>();
-            PrimitiveArray::from_vec(tags).with_validity(arr.validity().cloned())
+            // Tags are non-negative, so reading them as `u8` keeps them.
+            let tags = arr.types().clone().try_transmute::<u8>().unwrap();
+            PrimitiveArray::new(ArrowDataType::UInt8, tags, arr.validity().cloned())
         });
         let ca = UInt8Chunked::from_chunk_iter(self.name().clone(), chunks);
         // SAFETY: every tag is the index of a variant, so a valid category of `dtype`.
@@ -271,14 +271,8 @@ impl Series {
                     .collect::<PolarsResult<Vec<_>>>()?;
                 // A null row is a null struct rather than one with null members, so that readers
                 // that see the struct see a null member for every variant but the row's.
-                let validity = self
-                    .is_not_null()
-                    .rechunk()
-                    .downcast_as_array()
-                    .values()
-                    .clone();
                 StructChunked::from_series(self.name().clone(), self.len(), members.iter())?
-                    .with_outer_validity(Some(validity))
+                    .with_outer_validity(self.rechunk_validity())
                     .into_series()
             },
             DataType::List(_) => self.list()?.apply_to_inner(&rec)?.into_series(),

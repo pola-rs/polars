@@ -269,13 +269,18 @@ impl ColumnSelectorBuilder {
             return Ok(selector);
         }
 
-        // Unions cannot be cast, so their variants must match exactly.
+        // A union only widens, which never turns a value null.
         #[cfg(feature = "dtype-union")]
         if target_dtype.is_union() {
-            return if target_dtype == incoming_dtype {
-                Ok(input_selector)
-            } else {
-                mismatch_err("Union variants do not match")
+            return match incoming_dtype.matches_schema_type(target_dtype) {
+                Ok(false) => Ok(input_selector),
+                Ok(true) => Ok(ColumnTransform::Cast {
+                    dtype: target_dtype.clone(),
+                    options: CastOptions::NonStrict,
+                    preserves_null_count: true,
+                }
+                .into_selector(input_selector)),
+                Err(_) => mismatch_err("Union variants do not widen to the target's"),
             };
         }
 
