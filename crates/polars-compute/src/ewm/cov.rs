@@ -6,18 +6,20 @@ use polars_arrow::trusted_len::TrustedLen;
 use polars_arrow::types::NativeType;
 
 use super::merge::{
-    GapShares, decay, half_diff, ln_pos, ln_share, merge_mean, mul_exp, mul_exp2, round_mean, times,
+    GapShares, Tracking, decay, half_diff, ln_pos, ln_share, merge_mean, mul_exp, mul_exp2,
+    round_mean,
 };
 use crate::ewm::EwmStateUpdate;
 
+/// With `MERGEABLE`, the state also tracks what [`EwmCovState::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EwmCovState<T> {
+pub struct EwmCovState<T, const MERGEABLE: bool = false> {
+    /// The sum of the observation weights.
     weight: T,
     mean_x: T,
     mean_y: T,
     cov: T,
-    weight_sum: T,
     /// Sum of `w_i * w_j` over all pairs `i < j` of observation weights.
     weight_pair_sum: T,
     alpha: T,
@@ -26,26 +28,13 @@ pub struct EwmCovState<T> {
     bias: bool,
     min_samples: usize,
     ignore_nulls: bool,
-    /// The nulls that decayed the state (none with `ignore_nulls`), and those after its last value.
-    null_rows: u64,
-    trailing_nulls: u64,
-    /// The weights right after the last non-null pair, once nulls follow it.
-    weight_at_last: T,
-    weight_sum_at_last: T,
-    weight_pair_sum_at_last: T,
-    /// The first non-null pair and the decaying rows up to and including it.
-    first_x: T,
-    first_y: T,
-    rows_to_first: u64,
-    /// With `adjust=False`, the pairs that followed a null, and the sum of the logarithms of the
-    /// shares of the state they kept.
-    gap_values: usize,
-    gap_ln: f64,
+    /// `weight` and `weight_pair_sum`, and the first pair.
+    tracking: Tracking<(T, T), (T, T)>,
 }
 
-impl<T> EwmCovState<T>
+impl<T, const MERGEABLE: bool> EwmCovState<T, MERGEABLE>
 where
-    T: num_traits::Float,
+    T: NativeType + num_traits::Float,
 {
     pub fn new(alpha: T, adjust: bool, bias: bool, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
@@ -53,7 +42,6 @@ where
             mean_y: T::zero(),
             weight: T::zero(),
             cov: T::zero(),
-            weight_sum: T::zero(),
             weight_pair_sum: T::zero(),
             alpha,
             non_null_count: 0,
@@ -61,38 +49,29 @@ where
             bias,
             min_samples: min_samples.max(1),
             ignore_nulls,
-            null_rows: 0,
-            trailing_nulls: 0,
-            weight_at_last: T::zero(),
-            weight_sum_at_last: T::zero(),
-            weight_pair_sum_at_last: T::zero(),
-            first_x: T::zero(),
-            first_y: T::zero(),
-            rows_to_first: 0,
-            gap_values: 0,
-            gap_ln: 0.0,
+            tracking: Tracking::default(),
         }
     }
 }
 
-impl<T> EwmCovState<T>
+impl<T, const MERGEABLE: bool> EwmCovState<T, MERGEABLE>
 where
     T: NativeType
         + num_traits::Float
         + std::ops::AddAssign
         + std::ops::DivAssign
-        + std::ops::MulAssign
-        + AsPrimitive<f64>,
+        + std::ops::MulAssign,
 {
     pub fn update_iter<I>(&mut self, values: I) -> impl Iterator<Item = Option<T>>
     where
         I: IntoIterator<Item = Option<(T, T)>>,
     {
         let other_weight = if self.adjust { T::one() } else { self.alpha };
-        let mut gap_shares = GapShares::new(
-            ln_pos((T::one() - self.alpha).as_()),
-            ln_pos(self.alpha.as_()),
-        );
+        // Kept out of the state, so that a row loads no field next to the ones it stores.
+        let r = T::one() - self.alpha;
+        let r2 = r * r;
+        let to_f64 = |v: T| v.to_f64().unwrap_or(f64::NAN);
+        let mut gap_shares = GapShares::new(to_f64(r), to_f64(self.alpha));
 
         values.into_iter().map(move |opt_xy| {
             if self.non_null_count == 0
@@ -103,38 +82,24 @@ where
                 self.mean_x = x;
                 self.mean_y = y;
                 self.weight = T::one();
-                self.weight_sum = T::one();
                 self.weight_pair_sum = T::zero();
-                self.first_x = x;
-                self.first_y = y;
-                self.rows_to_first = self.null_rows + 1;
+                if MERGEABLE {
+                    self.tracking.on_first((x, y));
+                }
             } else {
-                if opt_xy.is_none() && !self.ignore_nulls {
-                    self.null_rows += 1;
-                    if self.non_null_count > 0 {
-                        if self.trailing_nulls == 0 {
-                            self.weight_at_last = self.weight;
-                            self.weight_sum_at_last = self.weight_sum;
-                            self.weight_pair_sum_at_last = self.weight_pair_sum;
-                        }
-                        self.trailing_nulls += 1;
-                    }
+                if MERGEABLE && opt_xy.is_none() && !self.ignore_nulls {
+                    self.tracking
+                        .on_null(self.non_null_count > 0, (self.weight, self.weight_pair_sum));
                 }
                 if opt_xy.is_some() || !self.ignore_nulls {
-                    self.weight_sum *= T::one() - self.alpha;
-                    self.weight_pair_sum *= (T::one() - self.alpha) * (T::one() - self.alpha);
-                    self.weight *= T::one() - self.alpha;
+                    self.weight_pair_sum *= r2;
+                    self.weight *= r;
                 }
 
                 if let Some((other_x, other_y)) = opt_xy {
                     self.non_null_count += 1;
-                    if self.trailing_nulls != 0 {
-                        if !self.adjust {
-                            // From the row count, not from `weight`, which may have stalled.
-                            self.gap_values += 1;
-                            self.gap_ln += gap_shares.ln_kept(self.trailing_nulls + 1);
-                        }
-                        self.trailing_nulls = 0;
+                    if MERGEABLE {
+                        self.tracking.on_value(self.adjust, &mut gap_shares);
                     }
 
                     let new_weight = self.weight + other_weight;
@@ -150,16 +115,13 @@ where
                         + other_weight * (other_x - new_mean_x) * (other_y - new_mean_y))
                         / new_weight;
 
+                    self.weight_pair_sum += self.weight * other_weight;
                     self.cov = cov;
                     self.weight = new_weight;
                     self.mean_x = new_mean_x;
                     self.mean_y = new_mean_y;
 
-                    self.weight_pair_sum += self.weight_sum * other_weight;
-                    self.weight_sum += other_weight;
-
                     if !self.adjust {
-                        self.weight_sum /= new_weight;
                         self.weight_pair_sum /= new_weight * new_weight;
                         self.weight = T::one();
                     }
@@ -172,7 +134,7 @@ where
                     if self.bias {
                         Some(cov)
                     } else {
-                        let numerator = self.weight_sum * self.weight_sum;
+                        let numerator = self.weight * self.weight;
                         // Equal to `numerator - sum(w_i^2)`, without the cancellation.
                         let denominator = self.weight_pair_sum + self.weight_pair_sum;
                         if denominator > T::zero() {
@@ -186,7 +148,7 @@ where
     }
 }
 
-impl<T> EwmCovState<T>
+impl<T> EwmCovState<T, true>
 where
     T: NativeType + Float + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
@@ -205,21 +167,17 @@ where
         let r = T::one() - self.alpha;
         let r2 = r * r;
         if other.non_null_count == 0 {
-            if self.non_null_count > 0 && other.null_rows > 0 {
-                self.set_at_last(self.at_last());
-                self.trailing_nulls += other.null_rows;
-            }
-            self.weight = decay(self.weight, r, other.null_rows);
-            self.weight_sum = decay(self.weight_sum, r, other.null_rows);
-            self.weight_pair_sum = decay(self.weight_pair_sum, r2, other.null_rows);
-            self.null_rows += other.null_rows;
+            let null_rows = other.tracking.null_rows();
+            self.tracking
+                .push_nulls(self.non_null_count > 0, self.weights(), null_rows);
+            self.weight = decay(self.weight, r, null_rows);
+            self.weight_pair_sum = decay(self.weight_pair_sum, r2, null_rows);
             return;
         }
         if self.non_null_count == 0 {
-            let null_rows = self.null_rows;
+            let null_rows = self.tracking.null_rows();
             *self = other.clone();
-            self.null_rows += null_rows;
-            self.rows_to_first += null_rows;
+            self.tracking.prepend_nulls(null_rows);
             return;
         }
 
@@ -228,16 +186,15 @@ where
         let (mx2, my2, cov2) = (f(other.mean_x), f(other.mean_y), f(other.cov));
         let finite = mx1.is_finite() && my1.is_finite() && mx2.is_finite() && my2.is_finite();
         let ln_r = ln_pos(f(r));
-        let trailing = other.trailing_nulls;
-        let (other_weight, other_weight_sum, other_weight_pair_sum) = other.at_last();
+        let trailing = other.tracking.trailing_nulls();
+        let (other_weight, other_weight_pair_sum) = other.tracking.weights_at_last(other.weights());
         if self.adjust {
-            let k = other.rows_at_last();
-            let weight = decay(self.weight, r, k) + other_weight;
-            let weight_sum = decay(self.weight_sum, r, k);
+            let k = other.tracking.rows_at_last(other.non_null_count);
+            let self_weight = decay(self.weight, r, k);
+            let weight = self_weight + other_weight;
             let weight_pair_sum = decay(self.weight_pair_sum, r2, k)
                 + other_weight_pair_sum
-                + weight_sum * other_weight_sum;
-            let weight_sum = weight_sum + other_weight_sum;
+                + self_weight * other_weight;
 
             let l1 = self.ln_weight_into(k, ln_r);
             let l2 = ln_pos(f(other_weight));
@@ -269,9 +226,8 @@ where
                     .as_()
             };
 
-            self.set_at_last((weight, weight_sum, weight_pair_sum));
+            self.tracking.set_weights_at_last((weight, weight_pair_sum));
             self.weight = decay(weight, r, trailing);
-            self.weight_sum = decay(weight_sum, r, trailing);
             self.weight_pair_sum = decay(weight_pair_sum, r2, trailing);
         } else if self.alpha == T::zero() {
             // Every pair after the first weighs nothing, but the row kernel's
@@ -284,13 +240,16 @@ where
         } else {
             // `other`'s first pair stands in for `self`, which takes over its share of `other`.
             let ln_alpha = ln_pos(f(self.alpha));
-            let ln_lambda = ln_share(self.ln_weight_into(other.rows_to_first, ln_r) - ln_alpha);
+            let rows_to_first = other.tracking.rows_to_first;
+            let ln_lambda = ln_share(self.ln_weight_into(rows_to_first, ln_r) - ln_alpha);
             // The kernel keeps a slightly different share of the means than of the covariance.
-            let ln_retention = other.ln_retention(self.ln_kept_cov());
+            let n = other.non_null_count;
+            let ln_retention = other.tracking.ln_retention(n, self.ln_kept_cov());
             let ln_cov_in = ln_retention + ln_lambda;
-            let ln_mean_in = other.ln_retention(self.ln_kept_mean()) + ln_lambda;
+            let ln_mean_in = other.tracking.ln_retention(n, self.ln_kept_mean()) + ln_lambda;
 
-            let (fx, fy) = (f(other.first_x), f(other.first_y));
+            let (fx, fy) = other.tracking.first;
+            let (fx, fy) = (f(fx), f(fy));
             let (ux, kux) = half_diff(mx1, fx);
             let (uy, kuy) = half_diff(my1, fy);
             if finite && fx.is_finite() && fy.is_finite() {
@@ -298,14 +257,16 @@ where
                 let (py, kpy) = half_diff(fy, my2);
                 let hx = mul_exp(ux, ln_mean_in);
                 let hy = mul_exp(uy, ln_mean_in);
-                let c = ln_mean_in.exp();
+                // `ln(c * (1 - c))` with `c` the share taken over, so that neither share is
+                // applied after the product of the differences.
+                let ln_both = ln_mean_in + ln_pos(-ln_mean_in.exp_m1());
                 self.mean_x = round_mean((mx2 / kux + hx) * kux);
                 self.mean_y = round_mean((my2 / kuy + hy) * kuy);
                 self.cov = (cov2
                     + mul_exp(cov1, ln_cov_in)
                     + mul_exp2(px, uy, ln_mean_in) * (kpx * kuy)
                     + mul_exp2(py, ux, ln_mean_in) * (kpy * kux)
-                    + (1.0 - c) * mul_exp2(ux, uy, ln_mean_in) * (kux * kuy))
+                    + mul_exp2(ux, uy, ln_both) * (kux * kuy))
                     .as_();
             } else {
                 let c = ln_mean_in.exp();
@@ -315,60 +276,39 @@ where
             }
 
             let lambda = ln_lambda.exp();
-            let (_, self_weight_sum, self_weight_pair_sum) = self.at_last();
-            let ws1 = f(self_weight_sum);
+            let (self_weight, self_weight_pair_sum) = self.tracking.weights_at_last(self.weights());
+            let ws1 = f(self_weight);
             let pair_share_in = if ws1 != 0.0 {
                 f(self_weight_pair_sum) / (ws1 * ws1)
             } else {
                 0.0
             };
-            let ws2 = f(other_weight_sum);
+            let ws2 = f(other_weight);
             let weight_pair_sum: T = (f(other_weight_pair_sum)
                 + ws2
                     * ws2
                     * (ln_retention + ln_cov_in).exp()
-                    * (lambda * pair_share_in + (1.0 - lambda)))
-                .as_();
+                    * (lambda * pair_share_in - ln_lambda.exp_m1()))
+            .as_();
 
             self.weight = other.weight;
-            self.weight_sum = other.weight_sum;
-            self.set_at_last((other_weight, other_weight_sum, weight_pair_sum));
+            self.tracking
+                .set_weights_at_last((other_weight, weight_pair_sum));
             self.weight_pair_sum = decay(weight_pair_sum, r2, trailing);
-            self.gap_values += other.gap_values + 1;
-            self.gap_ln += other.gap_ln + ln_lambda;
+            self.tracking.append_gaps(&other.tracking, ln_lambda);
         }
         self.non_null_count += other.non_null_count;
-        self.null_rows += other.null_rows;
-        self.trailing_nulls = other.trailing_nulls;
+        self.tracking.append(&other.tracking);
     }
 
-    /// The rows that decayed the state up to and including its last non-null pair.
-    fn rows_at_last(&self) -> u64 {
-        self.non_null_count as u64 + self.null_rows - self.trailing_nulls
+    fn weights(&self) -> (T, T) {
+        (self.weight, self.weight_pair_sum)
     }
 
-    /// `weight`, `weight_sum` and `weight_pair_sum` right after the last non-null pair.
-    fn at_last(&self) -> (T, T, T) {
-        if self.trailing_nulls == 0 {
-            (self.weight, self.weight_sum, self.weight_pair_sum)
-        } else {
-            (
-                self.weight_at_last,
-                self.weight_sum_at_last,
-                self.weight_pair_sum_at_last,
-            )
-        }
-    }
-
-    fn set_at_last(&mut self, (weight, weight_sum, weight_pair_sum): (T, T, T)) {
-        self.weight_at_last = weight;
-        self.weight_sum_at_last = weight_sum;
-        self.weight_pair_sum_at_last = weight_pair_sum;
-    }
-
-    /// `ln` of this state's weight `rows` rows into a later one, from its last non-null pair on.
+    /// `ln` of this state's weight `rows` rows into a later one, from its last pair on.
     fn ln_weight_into(&self, rows: u64, ln_r: f64) -> f64 {
-        ln_pos(self.at_last().0.as_()) + times(self.trailing_nulls + rows, ln_r)
+        let (weight, _) = self.tracking.weights_at_last(self.weights());
+        self.tracking.ln_weight_into(weight.as_(), rows, ln_r)
     }
 
     /// `ln` of the share of the means kept when a pair follows another without a null between them.
@@ -389,25 +329,20 @@ where
         let new_weight: f64 = (r + self.alpha).as_();
         ln_pos(r.as_()) - new_weight.ln()
     }
-
-    /// `ln` of the share of this state that its first pair holds, with `adjust=False`.
-    fn ln_retention(&self, ln_kept: f64) -> f64 {
-        let plain_values = self.non_null_count - 1 - self.gap_values;
-        times(plain_values as u64, ln_kept) + self.gap_ln
-    }
 }
 
+/// With `MERGEABLE`, the state also tracks what [`EwmVarState::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EwmVarState<T>(EwmCovState<T>);
+pub struct EwmVarState<T, const MERGEABLE: bool = false>(EwmCovState<T, MERGEABLE>);
 
-impl<T> EwmVarState<T> {
-    pub fn new(cov_state: EwmCovState<T>) -> Self {
+impl<T, const MERGEABLE: bool> EwmVarState<T, MERGEABLE> {
+    pub fn new(cov_state: EwmCovState<T, MERGEABLE>) -> Self {
         Self(cov_state)
     }
 }
 
-impl<T> EwmVarState<T>
+impl<T> EwmVarState<T, true>
 where
     T: NativeType + Float + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
@@ -420,7 +355,7 @@ where
 }
 
 /// [`EwmCovState::combine`] for a variance, which rounding in the merge can make negative.
-fn combine_variance<T>(state: &mut EwmCovState<T>, other: &EwmCovState<T>)
+fn combine_variance<T>(state: &mut EwmCovState<T, true>, other: &EwmCovState<T, true>)
 where
     T: NativeType + Float + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
@@ -431,14 +366,13 @@ where
     }
 }
 
-impl<T> EwmStateUpdate for EwmVarState<T>
+impl<T, const MERGEABLE: bool> EwmStateUpdate for EwmVarState<T, MERGEABLE>
 where
     T: NativeType
         + num_traits::Float
         + std::ops::AddAssign
         + std::ops::DivAssign
-        + std::ops::MulAssign
-        + AsPrimitive<f64>,
+        + std::ops::MulAssign,
 {
     fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
         let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
@@ -452,17 +386,18 @@ where
     }
 }
 
+/// With `MERGEABLE`, the state also tracks what [`EwmStdState::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EwmStdState<T>(EwmCovState<T>);
+pub struct EwmStdState<T, const MERGEABLE: bool = false>(EwmCovState<T, MERGEABLE>);
 
-impl<T> EwmStdState<T> {
-    pub fn new(cov_state: EwmCovState<T>) -> Self {
+impl<T, const MERGEABLE: bool> EwmStdState<T, MERGEABLE> {
+    pub fn new(cov_state: EwmCovState<T, MERGEABLE>) -> Self {
         Self(cov_state)
     }
 }
 
-impl<T> EwmStdState<T>
+impl<T> EwmStdState<T, true>
 where
     T: NativeType + Float + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
@@ -474,14 +409,13 @@ where
     }
 }
 
-impl<T> EwmStateUpdate for EwmStdState<T>
+impl<T, const MERGEABLE: bool> EwmStateUpdate for EwmStdState<T, MERGEABLE>
 where
     T: NativeType
         + num_traits::Float
         + std::ops::AddAssign
         + std::ops::DivAssign
-        + std::ops::MulAssign
-        + AsPrimitive<f64>,
+        + std::ops::MulAssign,
 {
     fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
         let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
@@ -507,9 +441,10 @@ pub fn ewm_var<I, T>(
 where
     I: IntoIterator<Item = Option<T>>,
     I::IntoIter: TrustedLen,
-    T: Float + NativeType + AddAssign + MulAssign + DivAssign + AsPrimitive<f64>,
+    T: Float + NativeType + AddAssign + MulAssign + DivAssign,
 {
-    let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+    let mut state: EwmCovState<T> =
+        EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
     let iter = state.update_iter(xs.into_iter().map(|x| x.map(|x| (x, x))));
 
     iter.collect()
@@ -529,10 +464,10 @@ where
         + num_traits::Float
         + std::ops::AddAssign
         + std::ops::DivAssign
-        + std::ops::MulAssign
-        + AsPrimitive<f64>,
+        + std::ops::MulAssign,
 {
-    let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+    let mut state: EwmCovState<T> =
+        EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
     let iter = state.update_iter(xs.into_iter().map(|x| x.map(|x| (x, x))));
 
     iter.map(|opt_x| opt_x.map(|x| x.sqrt())).collect()
@@ -544,6 +479,9 @@ mod test {
     use super::*;
     const ALPHA: f64 = 0.5;
     const EPS: f64 = 1e-14;
+    type Var<T> = EwmVarState<T, true>;
+    type Std<T> = EwmStdState<T, true>;
+    type Cov<T> = EwmCovState<T, true>;
     use std::f64::consts::SQRT_2;
 
     use polars_utils::float16::pf16;
@@ -551,7 +489,7 @@ mod test {
 
     use super::super::test_util::*;
 
-    fn cov_state<T: TestFloat>(options: &Options) -> EwmCovState<T>
+    fn cov_state<T: TestFloat>(options: &Options) -> Cov<T>
     where
         f64: AsPrimitive<T>,
     {
@@ -578,7 +516,7 @@ mod test {
                 state
                     .update_iter(std::iter::once(x.map(|x| (x, x))))
                     .for_each(drop);
-                let weight_sum: f64 = state.weight_sum.as_();
+                let weight_sum: f64 = state.weight.as_();
                 let weight_pair_sum: f64 = state.weight_pair_sum.as_();
                 if weight_pair_sum > 0.0 {
                     weight_sum * weight_sum / (2.0 * weight_pair_sum)
@@ -589,7 +527,7 @@ mod test {
             .collect()
     }
 
-    impl<T: TestFloat> Kernel for EwmVarState<T>
+    impl<T: TestFloat> Kernel for Var<T>
     where
         f64: AsPrimitive<T>,
     {
@@ -615,7 +553,7 @@ mod test {
         }
     }
 
-    impl<T: TestFloat> Kernel for EwmStdState<T>
+    impl<T: TestFloat> Kernel for Std<T>
     where
         f64: AsPrimitive<T>,
     {
@@ -639,75 +577,39 @@ mod test {
         }
     }
 
-    /// The covariance of `x` and `-x`, which is negative, through the two-column state.
-    impl<T: TestFloat> Kernel for EwmCovState<T>
-    where
-        f64: AsPrimitive<T>,
-    {
-        type T = T;
-        const STAT: Stat = Stat::Var;
-
-        fn new(options: &Options) -> Self {
-            cov_state(options)
-        }
-
-        fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
-            self.update_iter(xs.iter().map(|x| x.map(|x| (x, -x))))
-                .collect()
-        }
-
-        fn combine(&mut self, other: &Self) {
-            EwmCovState::combine(self, other)
-        }
-
-        fn bound_scale(options: &Options, xs: &[Option<T>]) -> Vec<f64> {
-            unbiased_scale(options, xs)
-        }
-    }
-
     const BOTH: [bool; 2] = [false, true];
 
     #[test]
     fn test_ewm_var_combine_splits() {
-        split_test::<EwmVarState<pf16>>(&BOTH, &BOTH);
-        split_test::<EwmVarState<f32>>(&BOTH, &BOTH);
-        split_test::<EwmVarState<f64>>(&BOTH, &BOTH);
-        split_test::<EwmCovState<pf16>>(&BOTH, &BOTH);
-        split_test::<EwmCovState<f32>>(&BOTH, &BOTH);
-        split_test::<EwmCovState<f64>>(&BOTH, &BOTH);
+        split_test::<Var<pf16>>(&BOTH, &BOTH);
+        split_test::<Var<f32>>(&BOTH, &BOTH);
+        split_test::<Var<f64>>(&BOTH, &BOTH);
     }
 
     #[test]
     fn test_ewm_var_combine_stress() {
-        stress_test::<EwmVarState<pf16>>(&BOTH, &BOTH);
-        stress_test::<EwmVarState<f32>>(&BOTH, &BOTH);
-        stress_test::<EwmVarState<f64>>(&BOTH, &BOTH);
-        stress_test::<EwmCovState<pf16>>(&BOTH, &BOTH);
-        stress_test::<EwmCovState<f32>>(&BOTH, &BOTH);
-        stress_test::<EwmCovState<f64>>(&BOTH, &BOTH);
+        stress_test::<Var<pf16>>(&BOTH, &BOTH);
+        stress_test::<Var<f32>>(&BOTH, &BOTH);
+        stress_test::<Var<f64>>(&BOTH, &BOTH);
     }
 
     #[test]
     fn test_ewm_var_combine_non_finite() {
-        non_finite_test::<EwmVarState<pf16>>(&BOTH, &BOTH);
-        non_finite_test::<EwmVarState<f32>>(&BOTH, &BOTH);
-        non_finite_test::<EwmVarState<f64>>(&BOTH, &BOTH);
-        non_finite_test::<EwmStdState<f64>>(&BOTH, &BOTH);
-        non_finite_test::<EwmCovState<f64>>(&BOTH, &BOTH);
+        non_finite_test::<Var<pf16>>(&BOTH, &BOTH);
+        non_finite_test::<Var<f32>>(&BOTH, &BOTH);
+        non_finite_test::<Var<f64>>(&BOTH, &BOTH);
+        non_finite_test::<Std<f64>>(&BOTH, &BOTH);
     }
 
     #[cfg(feature = "serde")]
     #[test]
     fn test_ewm_var_combine_serde() {
-        serde_test::<EwmVarState<pf16>>(&BOTH, &BOTH);
-        serde_test::<EwmVarState<f32>>(&BOTH, &BOTH);
-        serde_test::<EwmVarState<f64>>(&BOTH, &BOTH);
-        serde_test::<EwmStdState<pf16>>(&BOTH, &BOTH);
-        serde_test::<EwmStdState<f32>>(&BOTH, &BOTH);
-        serde_test::<EwmStdState<f64>>(&BOTH, &BOTH);
-        serde_test::<EwmCovState<pf16>>(&BOTH, &BOTH);
-        serde_test::<EwmCovState<f32>>(&BOTH, &BOTH);
-        serde_test::<EwmCovState<f64>>(&BOTH, &BOTH);
+        serde_test::<Var<pf16>>(&BOTH, &BOTH);
+        serde_test::<Var<f32>>(&BOTH, &BOTH);
+        serde_test::<Var<f64>>(&BOTH, &BOTH);
+        serde_test::<Std<pf16>>(&BOTH, &BOTH);
+        serde_test::<Std<f32>>(&BOTH, &BOTH);
+        serde_test::<Std<f64>>(&BOTH, &BOTH);
     }
 
     /// Asserts that a partitioned standard deviation is within the square roots of the ends of a
@@ -723,7 +625,9 @@ mod test {
                 (None, None) => {},
                 (Some(v), Some(s)) => {
                     let (v, s): (f64, f64) = (v.as_(), s.as_());
+                    assert_eq!(v.is_nan(), s.is_nan(), "{context:?}: row {i}: {v} vs {s}");
                     if !(v.is_finite() && s.is_finite()) {
+                        // The overflow edge.
                         continue;
                     }
                     let lo = (v - 64.0 * bound[i]).max(0.0).sqrt();
@@ -755,12 +659,12 @@ mod test {
                 for adjust in BOTH {
                     for bias in BOTH {
                         let options = Options::new(alpha, adjust, bias, ignore_nulls);
-                        let var = sequential::<EwmVarState<T>>(&options, &xs);
+                        let var = sequential::<Var<T>>(&options, &xs);
                         let mut bound = error_bound(Stat::Var, &options, alpha.as_(), &xs);
                         for (b, s) in bound.iter_mut().zip(unbiased_scale(&options, &xs)) {
                             *b *= s;
                         }
-                        let std = distributed::<EwmStdState<T>>(&options, &split(&xs, &cuts)).0;
+                        let std = distributed::<Std<T>>(&options, &split(&xs, &cuts)).0;
                         let context = (suite, case, &options, &cuts);
                         assert_std_in_interval(&context, &var, &bound, &std);
                     }
@@ -776,9 +680,9 @@ mod test {
         let xs: Vec<Option<f64>> = [1.0, 2.0, 3.0, 4.0]
             .map(|x| Some(x * 2f64.powi(-30)))
             .into();
-        let var = sequential::<EwmVarState<f64>>(&options, &xs);
+        let var = sequential::<Var<f64>>(&options, &xs);
         let bound = error_bound(Stat::Var, &options, 0.5, &xs);
-        let std = distributed::<EwmStdState<f64>>(&options, &split(&xs, &[1, 3])).0;
+        let std = distributed::<Std<f64>>(&options, &split(&xs, &[1, 3])).0;
         assert_std_in_interval(&"scaled", &var, &bound, &std);
 
         std_within_variance_interval::<pf16>();
@@ -799,7 +703,7 @@ mod test {
             repeat(None, 80),
             vec![Some(1.0)],
         ];
-        let (seq, out) = run_parts::<EwmVarState<pf16>>(&options, &parts);
+        let (seq, out) = run_parts::<Var<pf16>>(&options, &parts);
         assert_eq!(last(&seq), Some(f64::INFINITY));
         assert_eq!(last(&out), Some(f64::INFINITY));
     }
@@ -814,7 +718,7 @@ mod test {
         let options = Options::new(0.875, true, false, false);
         let first = [repeat(Some(0.0), 4), vec![Some(-2f64.powi(56))]].concat();
         let parts = [first, repeat(Some(0.0), 52), vec![Some(0.0)]];
-        let (_, out) = run_parts::<EwmVarState<f32>>(&options, &parts);
+        let (_, out) = run_parts::<Var<f32>>(&options, &parts);
         let want = 2.7977620220553945e-14;
         assert_relative::<f32>(&"f32", last(&out).unwrap(), want, tolerance(58, 0.875));
 
@@ -828,7 +732,7 @@ mod test {
                 repeat(Some(0.0), 1600),
                 vec![Some(0.0)],
             ];
-            let (_, out) = run_parts::<EwmVarState<f64>>(&options, &parts);
+            let (_, out) = run_parts::<Var<f64>>(&options, &parts);
             assert_relative::<f64>(&adjust, last(&out).unwrap(), want, tolerance(1602, 0.5));
         }
     }
@@ -858,14 +762,14 @@ mod test {
         xs.extend(values[10..].iter().map(|&v| Some(v)));
         let xs: Vec<Option<f32>> = from_f64(&xs);
         let options = Options::new(0.1, true, false, false);
-        let seq = sequential::<EwmVarState<f32>>(&options, &xs);
+        let seq = sequential::<Var<f32>>(&options, &xs);
         let mut bound = error_bound(Stat::Var, &options, 0.1, &xs);
         let scale = unbiased_scale(&options, &xs);
         assert!(scale[722] > 1e32);
         for (b, s) in bound.iter_mut().zip(scale) {
             *b *= s;
         }
-        let out = distributed::<EwmVarState<f32>>(&options, &split(&xs, &[134, 139, 677])).0;
+        let out = distributed::<Var<f32>>(&options, &split(&xs, &[134, 139, 677])).0;
         assert_rows_close(&"f32", &out, &seq, &bound, false);
     }
 
@@ -904,6 +808,56 @@ mod test {
     }
 
     #[test]
+    fn test_ewm_cov_combine_two_columns() {
+        // Fails if a cross term takes the wrong column's difference.
+        let parts = [
+            vec![Some((0.0, 0.0))],
+            vec![Some((2.0, 1.0)), Some((4.0, 7.0))],
+            vec![Some((0.0, 0.0))],
+        ];
+        for adjust in [false, true] {
+            let options = Options::new(0.5, adjust, true, false);
+            let (seq, out) = run_pairs(&options, &parts);
+            if !adjust {
+                assert_eq!(last(&seq), Some(4.90625));
+            }
+            let want = last(&seq).unwrap();
+            assert_relative::<f64>(&adjust, last(&out).unwrap(), want, 8.0);
+        }
+    }
+
+    #[test]
+    fn test_ewm_var_combine_product_of_differences_fits() {
+        // `c * dx * dy` overflows, `c * (1 - c) * dx * dy` doesn't.
+        let options = Options::new(0.01, false, true, false);
+        let parts = [vec![Some(0.0)], vec![Some(1.5e154)], vec![Some(0.0)]];
+        let (seq, out) = run_parts::<Var<f64>>(&options, &parts);
+        assert_eq!(last(&seq), Some(2.2054477500000005e306));
+        assert_relative::<f64>(&"f64", last(&out).unwrap(), last(&seq).unwrap(), 8.0);
+    }
+
+    #[test]
+    fn test_ewm_var_combine_share_close_to_one() {
+        // `1 - lambda` is about `1e-20`, but `lambda` rounds to one.
+        let options = Options::new(1e-20, false, false, false);
+        let parts = [vec![Some(0.0)], vec![Some(0.0)], vec![Some(1.0)]];
+        let (seq, out) = run_parts::<Var<f64>>(&options, &parts);
+        assert_eq!(last(&seq), Some(0.25));
+        assert_relative::<f64>(&"f64", last(&out).unwrap(), 0.25, 8.0);
+    }
+
+    #[test]
+    fn test_ewm_cov_tracks_only_when_mergeable() {
+        let xs = [Some((1.0, 1.0)), None, None, Some((2.0, 2.0))];
+        let mut plain: EwmCovState<f64> = EwmCovState::new(0.5, false, true, 1, false);
+        plain.update_iter(xs).for_each(drop);
+        assert_eq!(plain.tracking.null_rows(), 0);
+        let mut mergeable: Cov<f64> = EwmCovState::new(0.5, false, true, 1, false);
+        mergeable.update_iter(xs).for_each(drop);
+        assert_eq!(mergeable.tracking.null_rows(), 2);
+    }
+
+    #[test]
     fn test_ewm_cov_combine_at_the_maximum() {
         // The difference of the two `x` means overflows, the correction doesn't.
         let parts = [
@@ -923,14 +877,14 @@ mod test {
         let parts = [vec![Some(1.0)], vec![Some(2f64.powi(60))], vec![Some(0.0)]];
         for (bias, want) in [(true, Some(0.0)), (false, None)] {
             let options = Options::new(1e-50, false, bias, false);
-            let (seq, out) = run_parts::<EwmVarState<f32>>(&options, &parts);
+            let (seq, out) = run_parts::<Var<f32>>(&options, &parts);
             assert_eq!(seq, [want; 3]);
             assert_eq!(out, seq);
         }
         let options = Options::new(1e-50, false, true, false);
         for x in [f64::NAN, f64::INFINITY] {
             let parts = [vec![Some(1.0)], vec![Some(x)], vec![Some(0.0)]];
-            let (seq, out) = run_parts::<EwmVarState<f32>>(&options, &parts);
+            let (seq, out) = run_parts::<Var<f32>>(&options, &parts);
             for xs in [&seq, &out] {
                 assert_eq!(xs[0], Some(0.0));
                 assert!(xs[1].unwrap().is_nan() && xs[2].unwrap().is_nan(), "{xs:?}");
@@ -951,15 +905,22 @@ mod test {
             let cuts = random_cuts(&mut rng, n);
             let alpha = [0.9, 0.5, 0.1, 0.01][rng.random_range(0..4)];
             let options = Options::new(alpha, rng.random_bool(0.5), true, false);
-            let mut var = <EwmVarState<f64> as Kernel>::new(&options);
+            let mut var = <Var<f64> as Kernel>::new(&options);
+            let mut std = <Std<f64> as Kernel>::new(&options);
             let mut cov = cov_state::<f64>(&options);
             for part in split(&xs, &cuts) {
-                let mut summary = <EwmVarState<f64> as Kernel>::new(&options);
+                let mut summary = <Var<f64> as Kernel>::new(&options);
                 summary.run(part);
                 cov.combine(&summary.0);
                 var.combine(&summary);
+                std.combine(&Std::new(summary.0));
                 negative += (cov.cov < 0.0) as usize;
                 assert!(var.0.cov >= 0.0, "{case} {options:?} {xs:?} {cuts:?}");
+                let next = std.clone().run(&[Some(c)]);
+                assert!(
+                    !next[0].unwrap().is_nan(),
+                    "{case} {options:?} {xs:?} {cuts:?}"
+                );
             }
         }
         // The clamp did fire.
@@ -981,10 +942,10 @@ mod test {
             for adjust in BOTH {
                 let options = Options::new(alpha, adjust, true, ignore_nulls);
                 let shares = first_share(&to_f64(&xs), alpha, r, adjust, ignore_nulls);
-                let mut state = <EwmVarState<T> as Kernel>::new(&options);
+                let mut state = <Var<T> as Kernel>::new(&options);
                 let mut end = 0;
                 for part in split(&xs, &cuts) {
-                    let mut summary = <EwmVarState<T> as Kernel>::new(&options);
+                    let mut summary = <Var<T> as Kernel>::new(&options);
                     summary.run(part);
                     state.combine(&summary);
                     end += part.len();
@@ -1032,7 +993,8 @@ mod test {
         I::IntoIter: TrustedLen,
         T: Float + NativeType + AddAssign + MulAssign + DivAssign + AsPrimitive<f64>,
     {
-        let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+        let mut state: EwmCovState<T> =
+            EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
         let iter = state.update_iter(xs.into_iter().zip(ys).map(|(x, y)| x.zip(y)));
 
         iter.collect()

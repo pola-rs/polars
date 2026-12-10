@@ -529,8 +529,8 @@ where
     }
 }
 
-/// A combined state resumed after a serialization round trip gives the bits it gives resumed
-/// from a clone.
+/// States merged and resumed after serialization round trips, on either side of every `combine`,
+/// give the bits they give without.
 #[cfg(feature = "serde")]
 pub(crate) fn serde_test<K>(adjusts: &[bool], biases: &[bool])
 where
@@ -544,6 +544,10 @@ where
             .map(|x| x.map(|x| AsPrimitive::<f64>::as_(x).to_bits()))
             .collect()
     };
+    let round_trip = |state: &K| -> K {
+        let bytes = serialize_to_bytes::<_, false>(state).unwrap();
+        deserialize_from_reader::<_, _, false>(bytes.as_slice()).unwrap()
+    };
 
     let xs: Vec<Option<K::T>> = from_f64(&[
         Some(3.0),
@@ -556,23 +560,30 @@ where
         Some(8.0),
         None,
         Some(1.0),
+        None,
     ]);
+    let probe: Vec<Option<K::T>> = from_f64(&[Some(4.0), None, Some(-1.0)]);
     for &adjust in adjusts {
         for &bias in biases {
             for ignore_nulls in [false, true] {
                 let options = Options::new(0.3, adjust, bias, ignore_nulls);
-                let parts = split(&xs, &[3, 6]);
-                let mut incoming = K::new(&options);
-                for part in &parts[..2] {
+                let mut direct = K::new(&options);
+                let mut through = K::new(&options);
+                for part in split(&xs, &[3, 6]) {
+                    assert_eq!(
+                        bits(&through.clone().run(part)),
+                        bits(&direct.clone().run(part)),
+                        "{options:?}"
+                    );
                     let mut summary = K::new(&options);
                     summary.run(part);
-                    incoming.combine(&summary);
+                    direct.combine(&summary);
+                    through = round_trip(&through);
+                    through.combine(&round_trip(&summary));
                 }
-                let bytes = serialize_to_bytes::<_, false>(&incoming).unwrap();
-                let back: K = deserialize_from_reader::<_, _, false>(bytes.as_slice()).unwrap();
                 assert_eq!(
-                    bits(&back.clone().run(parts[2])),
-                    bits(&incoming.clone().run(parts[2])),
+                    bits(&through.run(&probe)),
+                    bits(&direct.run(&probe)),
                     "{options:?}"
                 );
             }

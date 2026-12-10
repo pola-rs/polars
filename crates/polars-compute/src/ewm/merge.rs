@@ -1,5 +1,5 @@
-//! Arithmetic for the ewm states' `combine`, which weighs states by shares kept as natural
-//! logarithms in `f64`, so that a share is never rounded to zero before it meets its value.
+//! Bookkeeping and arithmetic for the ewm states' `combine`, which weighs states by shares kept as
+//! natural logarithms in `f64`, so that a share is never rounded to zero before it meets its value.
 
 use num_traits::{AsPrimitive, Float};
 
@@ -89,17 +89,17 @@ pub(super) fn merge_mean(m1: f64, l1: f64, m2: f64, l2: f64) -> f64 {
 
 /// The logarithm of the share of an `adjust=False` state that a value keeps after a gap.
 pub(super) struct GapShares {
-    ln_r: f64,
-    ln_alpha: f64,
+    r: f64,
+    alpha: f64,
     /// Filled on first use for a gap of `i + 2` rows; the logarithm dominates the cost.
     short: [f64; 15],
 }
 
 impl GapShares {
-    pub(super) fn new(ln_r: f64, ln_alpha: f64) -> Self {
+    pub(super) fn new(r: f64, alpha: f64) -> Self {
         Self {
-            ln_r,
-            ln_alpha,
+            r,
+            alpha,
             short: [f64::NAN; 15],
         }
     }
@@ -107,15 +107,15 @@ impl GapShares {
     /// `ln(r^gap / (r^gap + alpha))` for a value `gap` rows after the previous one.
     #[inline]
     pub(super) fn ln_kept(&mut self, gap: u64) -> f64 {
-        let (ln_r, ln_alpha) = (self.ln_r, self.ln_alpha);
+        let (r, alpha) = (self.r, self.alpha);
         match self.short.get_mut((gap - 2) as usize) {
             Some(cached) => {
                 if cached.is_nan() {
-                    *cached = ln_kept_uncached(gap, ln_r, ln_alpha);
+                    *cached = ln_kept_uncached(gap, r, alpha);
                 }
                 *cached
             },
-            None => ln_kept_uncached(gap, ln_r, ln_alpha),
+            None => ln_kept_uncached(gap, r, alpha),
         }
     }
 }
@@ -123,8 +123,124 @@ impl GapShares {
 // Out of line and given only values, so that the row kernels keep their registers and loads.
 #[cold]
 #[inline(never)]
-fn ln_kept_uncached(gap: u64, ln_r: f64, ln_alpha: f64) -> f64 {
-    ln_share(times(gap, ln_r) - ln_alpha)
+fn ln_kept_uncached(gap: u64, r: f64, alpha: f64) -> f64 {
+    ln_share(times(gap, ln_pos(r)) - ln_pos(alpha))
+}
+
+/// What a mean or covariance state tracks for `combine` beyond its row kernel's fields: `W` holds
+/// the weights and `V` a value.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(super) struct Tracking<W, V> {
+    /// The nulls that decayed the state (none with `ignore_nulls`), and those after its last value.
+    null_rows: u64,
+    trailing_nulls: u64,
+    /// The weights right after the last value, once nulls follow it.
+    weights_at_last: W,
+    /// The first value and the decaying rows up to and including it.
+    pub(super) first: V,
+    pub(super) rows_to_first: u64,
+    /// With `adjust=False`, the values that followed a null, and the sum of the logarithms of the
+    /// shares of the state they kept.
+    gap_values: usize,
+    gap_ln: f64,
+}
+
+impl<W: Copy, V> Tracking<W, V> {
+    #[inline]
+    pub(super) fn on_first(&mut self, first: V) {
+        self.first = first;
+        self.rows_to_first = self.null_rows + 1;
+    }
+
+    /// A null that decays the state, whose current weights are `weights`.
+    #[inline]
+    pub(super) fn on_null(&mut self, seen_value: bool, weights: W) {
+        self.null_rows += 1;
+        if seen_value {
+            if self.trailing_nulls == 0 {
+                self.weights_at_last = weights;
+            }
+            self.trailing_nulls += 1;
+        }
+    }
+
+    /// A value after the first.
+    #[inline]
+    pub(super) fn on_value(&mut self, adjust: bool, gap_shares: &mut GapShares) {
+        if self.trailing_nulls != 0 {
+            if !adjust {
+                // From the row count, not from the weight, which may have stalled.
+                self.gap_values += 1;
+                self.gap_ln += gap_shares.ln_kept(self.trailing_nulls + 1);
+            }
+            self.trailing_nulls = 0;
+        }
+    }
+
+    pub(super) fn null_rows(&self) -> u64 {
+        self.null_rows
+    }
+
+    pub(super) fn trailing_nulls(&self) -> u64 {
+        self.trailing_nulls
+    }
+
+    /// The rows that decayed the state up to and including its last value.
+    pub(super) fn rows_at_last(&self, values: usize) -> u64 {
+        values as u64 + self.null_rows - self.trailing_nulls
+    }
+
+    /// The weights right after the last value, where `current` are the state's weights now.
+    pub(super) fn weights_at_last(&self, current: W) -> W {
+        if self.trailing_nulls == 0 {
+            current
+        } else {
+            self.weights_at_last
+        }
+    }
+
+    pub(super) fn set_weights_at_last(&mut self, weights: W) {
+        self.weights_at_last = weights;
+    }
+
+    /// `ln` of the weight `weight_at_last` after the trailing nulls and `rows` more rows.
+    pub(super) fn ln_weight_into(&self, weight_at_last: f64, rows: u64, ln_r: f64) -> f64 {
+        ln_pos(weight_at_last) + times(self.trailing_nulls + rows, ln_r)
+    }
+
+    /// `ln` of the share of the state that its first of `values` values holds, with `adjust=False`,
+    /// where `ln_kept` is the share kept by a value that no null preceded.
+    pub(super) fn ln_retention(&self, values: usize, ln_kept: f64) -> f64 {
+        times((values - 1 - self.gap_values) as u64, ln_kept) + self.gap_ln
+    }
+
+    /// Appends `null_rows` decaying nulls, from a state without values.
+    pub(super) fn push_nulls(&mut self, seen_value: bool, current: W, null_rows: u64) {
+        if seen_value && null_rows > 0 {
+            self.weights_at_last = self.weights_at_last(current);
+            self.trailing_nulls += null_rows;
+        }
+        self.null_rows += null_rows;
+    }
+
+    /// Prepends `null_rows` decaying nulls, from a state without values.
+    pub(super) fn prepend_nulls(&mut self, null_rows: u64) {
+        self.null_rows += null_rows;
+        self.rows_to_first += null_rows;
+    }
+
+    /// Takes over `later`'s gaps with `adjust=False`, its first value having kept `ln_lambda`.
+    pub(super) fn append_gaps(&mut self, later: &Self, ln_lambda: f64) {
+        self.gap_values += later.gap_values + 1;
+        self.gap_ln += later.gap_ln + ln_lambda;
+    }
+
+    /// Appends `later`'s rows, after the statistics are merged.
+    pub(super) fn append(&mut self, later: &Self) {
+        self.null_rows += later.null_rows;
+        self.trailing_nulls = later.trailing_nulls;
+    }
 }
 
 /// Rounds a mean of finite values into `T`, which can't overflow since it lies within their range.
