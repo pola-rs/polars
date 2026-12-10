@@ -1,7 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -15,10 +13,10 @@ enum BufferedStream {
 }
 
 impl BufferedStream {
-    fn new(task_metrics: Option<Arc<TaskMetricAggregator>>) -> Self {
+    fn new(state: &StreamingExecutionState) -> Self {
         Self::Open(
             VecDeque::new(),
-            MostRecentSpillContext::new("multiplexer".into(), task_metrics),
+            state.spill_context("multiplexer".into(), MostRecentSpillContext::new),
         )
     }
 }
@@ -50,9 +48,8 @@ impl ComputeNode for MultiplexerNode {
 
         // Initialize buffered streams, and mark those for which the receiver
         // is no longer interested as closed.
-        self.buffers.resize_with(send.len(), || {
-            BufferedStream::new(state.task_metrics.clone())
-        });
+        self.buffers
+            .resize_with(send.len(), || BufferedStream::new(state));
         for (s, b) in send.iter().zip(&mut self.buffers) {
             if *s == PortState::Done {
                 *b = BufferedStream::Closed;

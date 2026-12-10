@@ -293,6 +293,21 @@ impl StreamingQuery {
                     })
                     .collect::<String>();
 
+                let spill = node_metrics
+                    .spill
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            ", spill({}, spilled={}B, unspilled={}B, spill_time={:.2?}, unspill_time={:.2?})",
+                            s.name,
+                            s.bytes_spilled,
+                            s.bytes_unspilled,
+                            Duration::from_nanos(s.spill_time_ns),
+                            Duration::from_nanos(s.unspill_time_ns),
+                        )
+                    })
+                    .collect::<String>();
+
                 lines.push(
                     (total_time, format!(
                         "{name}: tot({total_time:.2?}), \
@@ -305,7 +320,7 @@ impl StreamingQuery {
                                     total_bytes_requested={io_total_bytes_requested}, \
                                     total_bytes_received={io_total_bytes_received}, \
                                     total_bytes_sent={io_total_bytes_sent})\
-                                 {custom}"))
+                                 {custom}{spill}"))
                 );
 
                 total_query_ns += total_ns;

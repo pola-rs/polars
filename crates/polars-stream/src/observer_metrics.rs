@@ -3,7 +3,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use polars_descriptions::{
     CustomMetricDescription, MetricsSnapshotDescription, NodeMetricsDescription,
-    QueryMetricsDescription,
+    QueryMetricsDescription, SpillMetricsDescription,
 };
 use polars_observer::QueryMetricsSnapshotter;
 use slotmap::{Key, SecondaryMap, SlotMap};
@@ -90,6 +90,17 @@ fn metrics_row(phys_node_key: u64, m: &NodeMetrics) -> NodeMetricsDescription {
                 key: metric.key.to_string(),
                 unit: metric.unit,
                 value: metric.value,
+            })
+            .collect(),
+        spill: m
+            .spill
+            .iter()
+            .map(|s| SpillMetricsDescription {
+                name: s.name.to_string(),
+                bytes_spilled: s.bytes_spilled,
+                bytes_unspilled: s.bytes_unspilled,
+                spill_time_ns: s.spill_time_ns,
+                unspill_time_ns: s.unspill_time_ns,
             })
             .collect(),
     }

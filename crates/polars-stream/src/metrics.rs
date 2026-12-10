@@ -5,6 +5,7 @@ use polars_async::executor::{TaskMetricAggregator, TaskMetricsSnapshot};
 pub use polars_descriptions::MetricUnit;
 use polars_io::metrics::QueryIOTimers;
 pub use polars_io::metrics::{IOMetrics, OptIOMetrics};
+use polars_ooc::{SpillMetricAggregator, SpillMetricsSnapshot};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 use slotmap::{SecondaryMap, SlotMap};
@@ -41,6 +42,9 @@ pub struct NodeMetrics {
     pub done: bool,
 
     pub custom: Vec<CustomMetric>,
+
+    /// One entry per spill context name.
+    pub spill: Vec<SpillMetricsSnapshot>,
 }
 
 impl NodeMetrics {
@@ -112,6 +116,7 @@ pub struct GraphMetrics {
     in_progress_io_metrics: SecondaryMap<GraphNodeKey, Arc<IOMetrics>>,
     in_progress_custom_metrics: SecondaryMap<GraphNodeKey, Arc<CustomMetrics>>,
     task_metrics: SecondaryMap<GraphNodeKey, Arc<TaskMetricAggregator>>,
+    spill_metrics: SecondaryMap<GraphNodeKey, Arc<SpillMetricAggregator>>,
     in_progress_pipe_metrics: SecondaryMap<LogicalPipeKey, Vec<Arc<PipeMetrics>>>,
 }
 
@@ -129,6 +134,11 @@ impl GraphMetrics {
     /// The aggregator for the metrics of all tasks spawned by this node.
     pub fn node_task_metrics(&mut self, key: GraphNodeKey) -> Arc<TaskMetricAggregator> {
         self.task_metrics.entry(key).unwrap().or_default().clone()
+    }
+
+    /// The aggregator for the metrics of all spill contexts of this node.
+    pub fn node_spill_metrics(&mut self, key: GraphNodeKey) -> Arc<SpillMetricAggregator> {
+        self.spill_metrics.entry(key).unwrap().or_default().clone()
     }
 
     pub fn add_pipe(&mut self, key: LogicalPipeKey, pipe_metrics: Arc<PipeMetrics>) {
@@ -155,6 +165,11 @@ impl GraphMetrics {
         for (key, task_metrics) in self.task_metrics.iter() {
             let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
             this_node_metrics.set_task_metrics(&task_metrics.snapshot());
+        }
+
+        for (key, spill_metrics) in self.spill_metrics.iter() {
+            let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
+            this_node_metrics.spill = spill_metrics.snapshot();
         }
 
         for (key, io_metrics) in self.in_progress_io_metrics.iter_mut() {
@@ -202,6 +217,7 @@ impl GraphMetrics {
     }
 }
 
+#[derive(Clone)]
 pub struct NodeMetricsRegistry {
     pub graph_key: GraphNodeKey,
     pub graph_metrics: Option<Arc<parking_lot::Mutex<GraphMetrics>>>,
@@ -217,6 +233,29 @@ impl NodeMetricsRegistry {
         self.graph_metrics
             .as_ref()
             .map(|m| m.lock().node_task_metrics(self.graph_key))
+    }
+
+    /// Creates a spill context with `new` that reports to this node's metrics, if tracked.
+    pub fn spill_context<C>(
+        &self,
+        name: PlSmallStr,
+        new: impl FnOnce(
+            PlSmallStr,
+            Option<Arc<TaskMetricAggregator>>,
+            Option<&SpillMetricAggregator>,
+        ) -> C,
+    ) -> C {
+        let Some(graph_metrics) = &self.graph_metrics else {
+            return new(name, None, None);
+        };
+        let (task_metrics, spill_metrics) = {
+            let mut graph_metrics = graph_metrics.lock();
+            (
+                graph_metrics.node_task_metrics(self.graph_key),
+                graph_metrics.node_spill_metrics(self.graph_key),
+            )
+        };
+        new(name, Some(task_metrics), Some(&spill_metrics))
     }
 
     /// Creates and registers this node's [`IOMetrics`], or returns `None` if metrics are not

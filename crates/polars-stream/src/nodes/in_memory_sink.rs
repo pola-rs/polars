@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::schema::Schema;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_ooc::{LeastRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::utils::in_memory_linearize::linearize;
 
 #[derive(Debug)]
@@ -17,11 +17,11 @@ pub struct InMemorySinkNode {
 }
 
 impl InMemorySinkNode {
-    pub fn new(schema: Arc<Schema>, task_metrics: Option<Arc<TaskMetricAggregator>>) -> Self {
+    pub fn new(schema: Arc<Schema>, metrics: &NodeMetricsRegistry) -> Self {
         Self {
             morsels_per_pipe: Mutex::default(),
             schema,
-            spill_ctx: LeastRecentSpillContext::new("in-memory-sink".into(), task_metrics),
+            spill_ctx: metrics.spill_context("in-memory-sink".into(), LeastRecentSpillContext::new),
         }
     }
 

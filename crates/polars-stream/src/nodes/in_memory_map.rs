@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::schema::Schema;
 use polars_plan::plans::DataFrameUdf;
 
 use super::compute_node_prelude::*;
 use super::in_memory_sink::InMemorySinkNode;
 use super::in_memory_source::InMemorySourceNode;
+use crate::metrics::NodeMetricsRegistry;
 
 pub enum InMemoryMapNode {
     Sink {
@@ -21,10 +21,10 @@ impl InMemoryMapNode {
     pub fn new(
         input_schema: Arc<Schema>,
         map: Arc<dyn DataFrameUdf>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self::Sink {
-            sink_node: InMemorySinkNode::new(input_schema, task_metrics),
+            sink_node: InMemorySinkNode::new(input_schema, metrics),
             map,
         }
     }

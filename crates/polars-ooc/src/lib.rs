@@ -5,6 +5,7 @@ mod memory_manager;
 mod spill_context;
 mod spill_file;
 mod spill_frame;
+mod spill_metrics;
 mod spill_token;
 
 pub use global_alloc::{Allocator, estimate_memory_usage};
@@ -17,6 +18,7 @@ pub use spill_context::{
 };
 pub use spill_file::{flush_ooc_cleanup, init_ooc_cleaner};
 pub use spill_frame::{PinnedFrameMut, SpillFrame};
+pub use spill_metrics::{SpillMetricAggregator, SpillMetricsSnapshot};
 pub use spill_token::{PinnedMut, PinnedRef, SpillToken};
 
 pub trait Spillable: Send + Sync + 'static {
