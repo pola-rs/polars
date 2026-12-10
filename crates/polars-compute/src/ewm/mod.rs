@@ -1,5 +1,6 @@
 pub mod cov;
 pub mod mean;
+mod merge;
 pub mod options;
 pub mod sum;
 pub use cov::{EwmCovState, EwmStdState, EwmVarState, ewm_std, ewm_var};
@@ -7,6 +8,8 @@ pub use mean::{EwmMeanState, ewm_mean};
 pub use options::EWMOptions;
 use polars_arrow::array::Array;
 pub use sum::{EwmSumState, ewm_sum};
+#[cfg(test)]
+mod test_util;
 
 pub trait EwmStateUpdate {
     fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array>;
