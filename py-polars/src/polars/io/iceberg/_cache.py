@@ -609,7 +609,10 @@ def _unwrapped(inner: FileIO) -> FileIO:
 
 
 def commit_file_io(inner: FileIO) -> FileIO:
-    """Wrap `inner` so a commit reads each manifest once (apache/iceberg-python#4686)."""
+    """Wrap `inner` so a commit reads each manifest once.
+
+    PyIceberg reads them twice until apache/iceberg-python#4686.
+    """
     from pyiceberg.io import FileIO
 
     # A `FileIO`, for catalogs that check it.
