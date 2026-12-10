@@ -123,7 +123,13 @@ impl IRListFunction {
             Sort(_) => mapper.ensure_is_list()?.with_same_dtype(),
             Length => mapper.ensure_is_list()?.with_dtype(IDX_DTYPE),
             #[cfg(feature = "list_sets")]
-            SetOperation(_) => mapper.ensure_is_list()?.with_same_dtype(),
+            SetOperation(_) => {
+                let mapper = mapper.ensure_is_list()?;
+                // Type coercion raises the clearer error for inputs without a supertype.
+                mapper
+                    .map_to_supertype()
+                    .or_else(|_| mapper.with_same_dtype())
+            },
             Join(_) => mapper.try_map_dtype(|dtype| {
                 let DataType::List(inner_dtype) = dtype else {
                     polars_bail!(

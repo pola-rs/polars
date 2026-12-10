@@ -19,6 +19,8 @@ use datetime::{ensure_datetime, ensure_int, temporal_range_output_type};
 #[cfg(any(feature = "is_in", feature = "dtype-map"))]
 use membership::MembershipForm;
 use polars_core::chunked_array::cast::CastOptions;
+#[cfg(feature = "is_between")]
+use polars_core::utils::get_supertype_with_options;
 #[cfg(any(
     all(
         feature = "range",
@@ -29,8 +31,8 @@ use polars_core::chunked_array::cast::CastOptions;
 ))]
 use polars_core::utils::try_get_supertype;
 use polars_core::utils::{
-    check_is_valid_struct_cast, get_numeric_upcast_supertype_lossless, get_supertype,
-    get_supertype_with_options, materialize_dyn_int,
+    SuperTypeOptions, check_is_valid_struct_cast, get_numeric_upcast_supertype_lossless,
+    get_supertype, materialize_dyn_int, try_get_supertype_with_options,
 };
 use polars_utils::format_list;
 use polars_utils::itertools::Itertools;
@@ -101,6 +103,28 @@ pub(crate) fn modify_supertype(
         _ => {},
     }
     st
+}
+
+/// The dtype that type coercion casts the inputs of a [`CastingRules::Supertype`] function to.
+pub(crate) fn function_supertype<D: AsRef<DataType>>(
+    dtypes: &[D],
+    inputs: Option<(&[ExprIR], &Arena<AExpr>)>,
+    options: SuperTypeOptions,
+) -> PolarsResult<DataType> {
+    let mut st = dtypes[0].as_ref().clone();
+    for dt in &dtypes[1..] {
+        st = try_get_supertype_with_options(&st, dt.as_ref(), options)?;
+    }
+    if let (Some(([left, right], arena)), [type_left, type_right]) = (inputs, dtypes) {
+        st = modify_supertype(
+            st,
+            arena.get(left.node()),
+            arena.get(right.node()),
+            type_left.as_ref(),
+            type_right.as_ref(),
+        );
+    }
+    Ok(st)
 }
 
 fn get_aexpr_and_type<'a>(
@@ -725,39 +749,18 @@ impl OptimizationRule for TypeCoercionRule {
                 if let Some(dtypes) =
                     functions::get_function_dtypes(&input, expr_arena, schema, &function)?
                 {
-                    let self_e = input[0].clone();
-                    let (self_ae, type_self) =
-                        unpack!(get_aexpr_and_type(expr_arena, self_e.node(), schema));
-                    let mut super_type = type_self.clone();
+                    let mut super_type = dtypes[0].clone();
                     match casting_rules {
                         CastingRules::Supertype(super_type_opts) => {
-                            for other in &input[1..] {
-                                let (other, type_other) =
-                                    unpack!(get_aexpr_and_type(expr_arena, other.node(), schema));
-
-                                let Some(new_st) = get_supertype_with_options(
-                                    &super_type,
-                                    &type_other,
-                                    super_type_opts,
-                                ) else {
-                                    raise_supertype(&function, &input, schema, expr_arena)?;
-                                    unreachable!()
-                                };
-                                if input.len() == 2 {
-                                    // modify_supertype is a bit more conservative of casting columns
-                                    // to literals
-                                    super_type = modify_supertype(
-                                        new_st,
-                                        self_ae,
-                                        other,
-                                        &type_self,
-                                        &type_other,
-                                    )
-                                } else {
-                                    // when dealing with more than 1 argument, we simply find the supertypes
-                                    super_type = new_st
-                                }
-                            }
+                            let Ok(st) = function_supertype(
+                                &dtypes,
+                                Some((&input, expr_arena)),
+                                super_type_opts,
+                            ) else {
+                                raise_supertype(&function, &input, schema, expr_arena)?;
+                                unreachable!()
+                            };
+                            super_type = st;
                         },
                         CastingRules::FirstArgLossless => {
                             for other in &input[1..] {

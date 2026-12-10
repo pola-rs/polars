@@ -40,6 +40,27 @@ def test_list_set_operations_float() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        (pl.lit([5]), pl.col("l8"), pl.List(pl.Int8)),
+        (pl.col("l8"), pl.col("l64"), pl.List(pl.Int64)),
+    ],
+)
+def test_list_set_operation_schema_31309(
+    left: pl.Expr, right: pl.Expr, expected: pl.DataType
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "l8": pl.Series([[1], None], dtype=pl.List(pl.Int8)),
+            "l64": pl.Series([[1], [2]], dtype=pl.List(pl.Int64)),
+        }
+    )
+    q = lf.select(left.list.set_union(right).alias("out"))
+    assert q.collect_schema()["out"] == expected
+    assert q.collect()["out"].dtype == expected
+
+
 def test_list_set_operations() -> None:
     df = pl.DataFrame(
         {
