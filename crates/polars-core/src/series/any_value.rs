@@ -822,6 +822,29 @@ fn any_values_to_decimal(
     builder.finish().into_decimal(precision, scale)
 }
 
+/// Casts the values of one list to `dtype`, raising if `strict` and a non-null value, at any
+/// nesting level, becomes null.
+fn cast_list_values(values: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+    if !strict {
+        return values.cast(dtype);
+    }
+    values.strict_cast(dtype).or_else(|err| {
+        if !dtype.is_nested() {
+            return Err(err);
+        }
+        // A strict cast also rejects structs with other fields, which building from values
+        // accepts.
+        let avs: Vec<AnyValue> = values.iter().collect();
+        let out = Series::from_any_values_and_dtype_checked(&avs, dtype)?;
+        // A `Null` struct field takes the dtype of its values.
+        polars_ensure!(
+            out.dtype() == dtype,
+            SchemaMismatch: "expected values of type {dtype}, got {}", out.dtype()
+        );
+        Ok(out)
+    })
+}
+
 fn any_values_to_list(
     avs: &[AnyValue],
     inner_type: &DataType,
@@ -883,13 +906,8 @@ fn any_values_to_list(
                         } else {
                             b
                         };
-                        match b.cast(inner_type) {
-                            Ok(casted) => {
-                                if casted.null_count() != b.null_count() {
-                                    valid = !strict;
-                                }
-                                builder.append_series(&casted)?;
-                            },
+                        match cast_list_values(b, inner_type, strict) {
+                            Ok(casted) => builder.append_series(&casted)?,
                             Err(_) => {
                                 valid = false;
                                 for _ in 0..b.len() {
@@ -968,11 +986,8 @@ fn any_values_to_array(
                     if b.dtype() == inner_type {
                         to_arr(b)
                     } else {
-                        let s = match b.cast(inner_type) {
-                            Ok(out) => {
-                                valid &= out.null_count() == b.null_count();
-                                out
-                            },
+                        let s = match cast_list_values(b, inner_type, strict) {
+                            Ok(out) => out,
                             Err(_) => {
                                 valid = false;
                                 Series::full_null(b.name().clone(), b.len(), inner_type)

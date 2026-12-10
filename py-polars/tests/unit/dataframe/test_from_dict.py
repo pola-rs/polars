@@ -354,6 +354,15 @@ def test_from_dicts_nested_cast_across_batches() -> None:
             {"x": {"y": 1000}},
             {"x": {"y": None}},
         ),
+        # A list or array of nested values (#31544).
+        (pl.List(pl.List(pl.Int8)), [[1000]], [[None]]),
+        (pl.List(pl.Array(pl.Int8, 1)), [[1000]], [[None]]),
+        (pl.List(pl.Struct({"x": pl.Int8})), [{"x": 1000}], [{"x": None}]),
+        (pl.List(pl.List(pl.List(pl.Int8))), [[[1000]]], [[[None]]]),
+        (pl.Array(pl.List(pl.Int8), 1), [[1000]], [[None]]),
+        (pl.Array(pl.Struct({"x": pl.Int8}), 1), [{"x": 1000}], [{"x": None}]),
+        (pl.Struct({"x": pl.List(pl.List(pl.Int8))}), {"x": [[1000]]}, {"x": [[None]]}),
+        (pl.List(pl.List(pl.Enum(["a"]))), [["b"]], [[None]]),
     ],
 )
 @pytest.mark.parametrize("n_valid", [0, 1024])
@@ -388,6 +397,15 @@ def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
     result = pl.from_dicts([{"a": {"x": 1.5}}], schema=schema)
     expected = pl.DataFrame({"a": [{"x": 1.5, "y": None}]}, schema=schema)
     assert_frame_equal(result, expected)
+
+    # Structs in a list may miss fields, as at the top level.
+    rows = [{"a": [{"x": 1}]}, {"a": [{"x": 2, "y": "b"}]}]
+    list_schema = {"a": pl.List(pl.Struct({"x": pl.Int64, "y": pl.String}))}
+    expected = pl.DataFrame(
+        {"a": [[{"x": 1, "y": None}], [{"x": 2, "y": "b"}]]}, schema=list_schema
+    )
+    assert_frame_equal(pl.from_dicts(rows), expected)
+    assert_frame_equal(pl.from_dicts(rows, schema=list_schema), expected)
 
 
 @pytest.mark.parametrize(
