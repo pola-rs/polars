@@ -193,7 +193,7 @@ mod tests {
             maps,
             Some(Bitmap::from([false, true])),
         );
-        let dtype = DataType::Struct(vec![Field::new(
+        let dtype = DataType::new_struct([Field::new(
             "l".into(),
             DataType::List(Box::new(map_dtype())),
         )]);

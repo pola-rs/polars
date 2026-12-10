@@ -227,7 +227,7 @@ impl TryFrom<Scalar> for SerializableScalar {
                 Self::Struct(
                     arr.values()
                         .iter()
-                        .zip(fields.iter())
+                        .zip(fields.iter_field_refs())
                         .map(|(arr, field)| {
                             let series = unsafe {
                                 Series::from_chunks_and_dtype_unchecked(
@@ -253,11 +253,11 @@ impl TryFrom<Scalar> for SerializableScalar {
 
                 Self::Struct(
                     avs.into_iter()
-                        .zip(fields)
+                        .zip(fields.iter_field_refs())
                         .map(|(av, field)| {
                             PolarsResult::Ok((
-                                field.name,
-                                Self::try_from(Scalar::new(field.dtype, av.into_static()))?,
+                                field.name.clone(),
+                                Self::try_from(Scalar::new(field.dtype.clone(), av.into_static()))?,
                             ))
                         })
                         .collect::<Result<Vec<_>, _>>()?,
@@ -331,8 +331,11 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let dtype = DataType::Struct(fields.clone());
-                Self::new(dtype, AnyValue::StructOwned(Box::new((avs, fields))))
+                let fields = DataType::try_struct_fields(fields)?;
+                Self::new(
+                    DataType::Struct(fields.clone()),
+                    AnyValue::StructOwned(Box::new((avs, fields))),
+                )
             },
         })
     }

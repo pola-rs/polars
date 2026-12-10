@@ -154,7 +154,7 @@ pub(super) async fn dsl_to_ir(
                 unified_scan_args.hive_options.schema.clone(),
                 match file_schema {
                     Either::Left(v) => {
-                        owned = Some(Schema::from_arrow_schema(v.as_ref()));
+                        owned = Some(Schema::from_arrow_schema(v.as_ref())?);
                         owned.as_ref().unwrap()
                     },
                     Either::Right(v) => v.as_ref(),
@@ -594,7 +594,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let schema = prepare_output_schema(
-        Schema::from_arrow_schema(resolved.reader_schema.as_ref()),
+        Schema::from_arrow_schema(resolved.reader_schema.as_ref())?,
         row_index,
     )?;
 
@@ -604,7 +604,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let columns = if use_statistics {
-        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref());
+        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref())?;
         let matching = match column_mapping {
             Some(mapping) => ColumnMatching::Mapped(mapping),
             None => ColumnMatching::ByName(&file_0_schema),
@@ -978,15 +978,15 @@ struct FileColumn {
 #[cfg(feature = "parquet")]
 impl FileColumn {
     /// The scan column `name` of type `dtype`, read from the root column `field`.
-    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> Self {
-        let file_dtype = DataType::from_arrow_field(field);
+    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> PolarsResult<Self> {
+        let file_dtype = DataType::from_arrow_field(field)?;
         let same_values = file_dtype == dtype || (file_dtype.is_integer() && dtype.is_integer());
-        Self {
+        Ok(Self {
             name,
             dtype,
             field: field.clone(),
             same_values,
-        }
+        })
     }
 }
 
@@ -1009,9 +1009,10 @@ fn file_columns(
             .filter_map(|field| {
                 let dtype = schema.get(&field.name)?.clone();
                 let column = FileColumn::new(field, field.name.clone(), dtype);
-                Some((field.name.clone(), column))
+                Some(column.map(|column| (field.name.clone(), column)))
             })
-            .collect(),
+            .collect::<PolarsResult<_>>()
+            .ok()?,
         ColumnMatching::Mapped(ColumnMapping::Iceberg {
             schema: table,
             has_name_mapping,
@@ -1027,11 +1028,14 @@ fn file_columns(
                 .filter_map(|column| {
                     let table_column = table.get(&column.physical_id)?;
                     let field = file_schema.get(&column.name)?;
-                    let dtype = table_column.type_.to_polars_dtype();
-                    let scan_column = FileColumn::new(field, table_column.name.clone(), dtype);
-                    Some((column.name.clone(), scan_column))
+                    let scan_column = table_column
+                        .type_
+                        .to_polars_dtype()
+                        .and_then(|dtype| FileColumn::new(field, table_column.name.clone(), dtype));
+                    Some(scan_column.map(|scan_column| (column.name.clone(), scan_column)))
                 })
-                .collect()
+                .collect::<PolarsResult<_>>()
+                .ok()?
         },
     };
     Some(columns)
@@ -1106,7 +1110,7 @@ fn row_group_stats(
         },
         _ => field,
     };
-    let dtype = DataType::from_arrow_field(field);
+    let dtype = DataType::from_arrow_field(field).ok()?;
     let bounds = polars_parquet::read::statistics::deserialize_all(
         field,
         std::slice::from_ref(row_group),
@@ -1511,7 +1515,7 @@ pub(super) async fn ipc_file_info(
 
     let file_info = FileInfo::new(
         prepare_output_schema(
-            Schema::from_arrow_schema(metadata.schema.as_ref()),
+            Schema::from_arrow_schema(metadata.schema.as_ref())?,
             row_index,
         )?,
         Some(Either::Left(Arc::clone(&metadata.schema))),
@@ -2556,7 +2560,10 @@ mod tests {
             .unwrap();
         let metadata = polars_parquet::read::read_metadata(&mut Cursor::new(buf)).unwrap();
         let schema = polars_parquet::read::infer_schema(&metadata).unwrap();
-        (Arc::new(metadata), Schema::from_arrow_schema(&schema))
+        (
+            Arc::new(metadata),
+            Schema::from_arrow_schema(&schema).unwrap(),
+        )
     }
 
     /// The arrow field `name` of type `dtype`, with the parquet field ID `id`.

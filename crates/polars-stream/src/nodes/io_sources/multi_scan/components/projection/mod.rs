@@ -100,7 +100,7 @@ impl Projection {
                         assert_eq!(existing, source_dtype);
                     }
 
-                    pre_projection.insert(source_name.clone(), source_dtype.clone());
+                    pre_projection.with_column(source_name.clone(), source_dtype.clone());
                 }
 
                 Projection::Plain(Arc::new(pre_projection))

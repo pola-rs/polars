@@ -4316,7 +4316,7 @@ fn correlated_join_predicates(
 ) -> Vec<Expr> {
     let mut joined_schema = outer_schema.clone();
     for (name, dtype) in inner_schema.iter() {
-        joined_schema.insert(prefixed_inner(prefix, name), dtype.clone());
+        joined_schema.with_column(prefixed_inner(prefix, name), dtype.clone());
     }
     predicates
         .into_iter()

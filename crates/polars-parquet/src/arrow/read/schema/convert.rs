@@ -5,7 +5,8 @@ use polars_arrow::datatypes::{
     ArrowDataType, ArrowSchema, ExtensionType, Field, IntervalUnit, MAINTAIN_PL_TYPE, Metadata,
     PARQUET_EMPTY_STRUCT, PL_KEY, TimeUnit,
 };
-use polars_error::{PolarsResult, polars_bail};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_utils::aliases::{InitHashMaps, PlHashSet};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -31,6 +32,7 @@ pub fn parquet_to_arrow_schema_with_options(
     options: &SchemaInferenceOptions,
     arrow_hints: Option<&ArrowSchema>,
 ) -> PolarsResult<ArrowSchema> {
+    ensure_unique_names(fields)?;
     let fields = fields
         .iter()
         .map(|f| {
@@ -42,11 +44,21 @@ pub fn parquet_to_arrow_schema_with_options(
         })
         .collect::<PolarsResult<Vec<Option<Field>>>>()?;
 
-    Ok(fields
-        .into_iter()
-        .flatten()
-        .map(|x| (x.name.clone(), x))
-        .collect())
+    ArrowSchema::try_from_iter_check_duplicates(
+        fields
+            .into_iter()
+            .flatten()
+            .map(|x| Ok((x.name.clone(), x))),
+    )
+}
+
+/// Errors if two of `fields` share a name, including fields without a physical column.
+pub(crate) fn ensure_unique_names(fields: &[ParquetType]) -> PolarsResult<()> {
+    let mut seen = PlHashSet::with_capacity(fields.len());
+    for f in fields {
+        polars_ensure!(seen.insert(f.name()), duplicate = f.name());
+    }
+    Ok(())
 }
 
 fn from_int32(

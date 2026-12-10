@@ -6367,7 +6367,7 @@ impl SQLContext {
                 } else {
                     name.clone()
                 };
-                joined_schema.insert(name, dtype.clone());
+                joined_schema.with_column(name, dtype.clone());
             }
         }
 
@@ -9769,7 +9769,7 @@ fn process_join_predicate(
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;
     for (name, dtype) in tbl_right.schema.iter().filter(|(name, _)| conflicts(name)) {
-        joined_schema.insert(
+        joined_schema.with_column(
             PlSmallStr::from_string(format!("{name}{suffix}")),
             dtype.clone(),
         );
@@ -11522,9 +11522,9 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
                 && source
-                    .iter()
-                    .zip(target)
-                    .all(|(s, t)| s.name == t.name && assignable(&s.dtype, &t.dtype, false))
+                    .iter_field_refs()
+                    .zip(target.iter_field_refs())
+                    .all(|(s, t)| s.name == t.name && assignable(s.dtype, t.dtype, false))
         },
         _ => false,
     }

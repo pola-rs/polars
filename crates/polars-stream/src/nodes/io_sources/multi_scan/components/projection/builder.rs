@@ -96,7 +96,7 @@ impl ProjectionBuilder {
                             let selection = field_selection
                                 .map_or(&FieldSelection::All, |s| s.get(output_name));
                             assert_eq!(
-                                &selection.prune_dtype(&column.type_.to_polars_dtype()),
+                                &selection.prune_dtype(&column.type_.to_polars_dtype().unwrap()),
                                 output_dtype
                             );
 
@@ -310,7 +310,7 @@ impl ProjectionBuilder {
                                 index,
                                 ProjectionTransform {
                                     source_name: incoming_column.name.clone(),
-                                    source_dtype: incoming_column.type_.to_polars_dtype(),
+                                    source_dtype: incoming_column.type_.to_polars_dtype()?,
                                     transform,
                                 },
                             );
@@ -337,7 +337,7 @@ impl ProjectionBuilder {
                                         source_name: incoming_iceberg_column.name.clone(),
                                         source_dtype: incoming_iceberg_column
                                             .type_
-                                            .to_polars_dtype(),
+                                            .to_polars_dtype()?,
                                         transform: selector,
                                     },
                                 );
@@ -397,9 +397,12 @@ impl ProjectionBuilder {
             while used_names.contains(&name) || schema.contains(&name) {
                 name = format_pl_smallstr!("{name}_");
             }
-            let dtype = key.type_.to_polars_dtype();
-            schema.insert(name.clone(), dtype.clone());
-            hidden.insert(name.clone(), dtype);
+            let dtype = key
+                .type_
+                .to_polars_dtype()
+                .map_err(|_| "key type not supported")?;
+            schema.with_column(name.clone(), dtype.clone());
+            hidden.with_column(name.clone(), dtype);
             iceberg_schema.insert(
                 *id,
                 IcebergColumn {
