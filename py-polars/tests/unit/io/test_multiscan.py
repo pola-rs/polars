@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime
 from functools import partial
@@ -1736,12 +1737,17 @@ def _assert_files_order(capture: str, expected: str) -> None:
 
 
 def _collect_verbose(
-    q: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+    q: pl.LazyFrame,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    optimizations: pl.QueryOptFlags | None = None,
 ) -> tuple[pl.DataFrame, str]:
     with plmonkeypatch.context() as cx:
         cx.setenv("POLARS_VERBOSE", "1")
         capfd.readouterr()
-        out = q.collect(engine="streaming")
+        out = q.collect(
+            engine="streaming", optimizations=optimizations or pl.QueryOptFlags()
+        )
         return out, capfd.readouterr().err
 
 
@@ -2019,24 +2025,26 @@ def test_multiscan_max_concurrent_scan_bytes(
     assert_frame_equal(lf.slice(15, 20).collect(engine="streaming"), df.slice(15, 20))
     assert lf.select(pl.len()).collect(engine="streaming").item() == 50
 
-    capfd.readouterr()
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
-    assert_frame_equal(lf.collect(engine="streaming"), df)
-    log = capfd.readouterr().err.splitlines()
+    # The filter runs as post work.
+    pred = pl.col("a") % 3 == 0
+    for q, expected in [(lf, df), (lf.filter(pred), df.filter(pred))]:
+        capfd.readouterr()
+        assert_frame_equal(q.collect(engine="streaming"), expected)
+        log = capfd.readouterr().err.splitlines()
 
-    # Each file takes its bytes before it starts and gives them back once it is done.
-    acquired = [line for line in log if "acquired read bytes" in line]
-    assert len(acquired) == 5
-    assert len([line for line in log if "releasing read bytes" in line]) == 5
-    if max_bytes == "1":
-        # A limit below one file reads the files one at a time.
-        active = 0
-        for line in log:
-            if "acquired read bytes" in line:
-                active += 1
-                assert active == 1
-            elif "releasing read bytes" in line:
-                active -= 1
+        acquired = [line for line in log if "acquired read bytes" in line]
+        assert len(acquired) == 5
+        assert len([line for line in log if "releasing read bytes" in line]) == 5
+        if max_bytes == "1":
+            # With one permit, the next file must wait for the current one to finish.
+            active = 0
+            for line in log:
+                if "acquired read bytes" in line:
+                    active += 1
+                    assert active == 1
+                elif "releasing read bytes" in line:
+                    active -= 1
 
 
 @pytest.mark.write_disk
@@ -2593,3 +2601,380 @@ def test_multiscan_post_column_only_ops_unordered(
         .agg(pl.col("a").sum(), pl.col("f").max())
     )
     assert_frame_equal(out, expected, check_row_order=False)
+
+
+def _write_files(
+    tmp_path: Path, dfs: list[pl.DataFrame], write: Any, row_group_size: int = 7
+) -> list[Path]:
+    paths = [tmp_path / f"{i}" for i in range(len(dfs))]
+    for df, path in zip(dfs, paths, strict=True):
+        if write is pl.DataFrame.write_parquet:
+            df.write_parquet(path, row_group_size=row_group_size)
+        else:
+            write(df, path)
+    return paths
+
+
+def _post_frames(sizes: list[int]) -> list[pl.DataFrame]:
+    starts = [sum(sizes[:i]) for i in range(len(sizes))]
+    return [
+        pl.DataFrame(
+            {"a": range(s, s + n), "b": [x % 5 for x in range(n)]},
+            schema={"a": pl.Int64, "b": pl.Int64},
+        )
+        for s, n in zip(starts, sizes, strict=True)
+    ]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write"), SCAN_AND_WRITE_FUNCS)
+@pytest.mark.parametrize("max_concurrent_scans", ["1", "2", "8"])
+def test_multiscan_ordered_post_queue(
+    tmp_path: Path,
+    scan: Any,
+    write: Any,
+    max_concurrent_scans: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_MAX_CONCURRENT_SCANS", max_concurrent_scans)
+    # Predicate, row index and slice run in post.
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+
+    dfs = _post_frames([40, 1, 0, 95, 3, 61])
+    paths = _write_files(tmp_path, dfs, write)
+    if scan in (pl.scan_csv, pl.scan_ndjson):
+        lf = scan(paths, schema=dfs[0].schema)
+    else:
+        lf = scan(paths)
+    df = pl.concat(dfs)
+
+    pred = pl.col("b") != 2
+    for q, expected in [
+        (lf.filter(pred), df.filter(pred)),
+        (lf.with_row_index().filter(pred), df.with_row_index().filter(pred)),
+        (lf.slice(30, 120), df.slice(30, 120)),
+        # Ends in a middle file.
+        (lf.slice(30, 60), df.slice(30, 60)),
+        (lf.filter(pred).head(50), df.filter(pred).head(50)),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, expected)
+        assert capture.count("[PostQueue]: ordered") == 1
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_queue_mixed_files(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    dfs = _post_frames([30, 25, 0, 41, 12])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_parquet, row_group_size=5)
+
+    # File 1 starts the queue. Later files must stay in order even without deletes.
+    deletes = {1: [3, 4, 5, 6, 24], 3: [0, 9, 10, 11, 40]}
+    delete_paths = {}
+    for i, positions in deletes.items():
+        delete_paths[i] = [str(tmp_path / f"delete_{i}")]
+        pl.DataFrame({"file_path": "", "pos": positions}).write_parquet(
+            delete_paths[i][0]
+        )
+    lf = pl.scan_parquet(
+        paths,
+        _deletion_files=("iceberg", (delete_paths, {})),  # type: ignore[arg-type]
+    )
+    expected = pl.concat(
+        [
+            df.with_row_index("i")
+            .filter(~pl.col("i").is_in(deletes.get(i, [])))
+            .drop("i")
+            for i, df in enumerate(dfs)
+        ]
+    )
+
+    for q, exp in [
+        (lf.select("b", "a"), expected.select("b", "a")),
+        (lf.with_row_index(), expected.with_row_index()),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd)
+        assert_frame_equal(out, exp)
+        assert "Initialized" in _post_ops_variants(capture)
+        assert capture.count("[PostQueue]: ordered") == 1
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("with_row_index", [False, True])
+def test_multiscan_ordered_post_queue_errors(
+    tmp_path: Path, with_row_index: bool, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_MAX_CONCURRENT_SCANS", "2")
+
+    def scan_csv(dfs: list[pl.DataFrame], ragged: int | None = None) -> pl.LazyFrame:
+        paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+        if ragged is not None:
+            paths[ragged].write_text("a,s\n1,1,1\n")
+        lf = pl.scan_csv(paths, schema={"a": pl.Int64, "s": pl.String})
+        return lf.with_row_index() if with_row_index else lf
+
+    dfs = [pl.DataFrame({"a": range(100), "s": ["1"] * 100}) for _ in range(6)]
+
+    dfs_bad = [*dfs[:3], dfs[3].with_columns(s=pl.lit("x")), *dfs[4:]]
+    q = scan_csv(dfs_bad).filter(pl.col("s").cast(pl.Int64) > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="streaming")
+
+    # The ragged file fails before its first morsel.
+    q = scan_csv(dfs, ragged=3).filter(pl.col("a") > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.ComputeError):
+            q.collect(engine="streaming")
+
+    # The cast in file 3 should surface before the reader error in file 4.
+    q = scan_csv(dfs_bad, ragged=4).filter(pl.col("s").cast(pl.Int64) > 0)
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="streaming")
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_queue_start_error(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
+    dfs = _post_frames([20] * 6)
+    dfs[4] = dfs[4].drop("b")
+    lf = pl.scan_parquet(_write_files(tmp_path, dfs, pl.DataFrame.write_parquet))
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            lf.filter(pl.col("b") != 2).collect(engine="streaming")
+
+    # File 1's cast error should win over file 4's missing column.
+    dfs[1] = dfs[1].with_columns(b=-pl.col("b") - 1)
+    lf = pl.scan_parquet(_write_files(tmp_path, dfs, pl.DataFrame.write_parquet))
+    for _ in range(5):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            lf.filter(pl.col("b").cast(pl.UInt8) != 2).collect(engine="streaming")
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_queue_phases(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    dfs = _post_frames([60, 0, 45, 80, 7])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+    lf = pl.scan_csv(paths, schema=dfs[0].schema)
+    df = pl.concat(dfs)
+
+    # Predicates on CSV files run in post.
+    pred = pl.col("b") != 2
+    lf, df = lf.filter(pred), df.filter(pred)
+    lf2 = lf.select(pl.col("a") * 10, "b")
+    df2 = df.select(pl.col("a") * 10, "b")
+
+    # Without common-subplan elimination, each side is its own scan with its own queue.
+    no_cse = pl.QueryOptFlags(comm_subplan_elim=False)
+    for q, expected, check_row_order in [
+        (pl.concat([lf, lf2]), pl.concat([df, df2]), True),
+        (lf.merge_sorted(lf2, key="a"), df.merge_sorted(df2, key="a"), True),
+        (lf.join(lf2, on="b"), df.join(df2, on="b"), False),
+    ]:
+        out, capture = _collect_verbose(q, plmonkeypatch, capfd, no_cse)
+        assert_frame_equal(out, expected, check_row_order=check_row_order)
+        assert capture.count("[PostQueue]: ordered") == 2
+
+    q = lf.select(pl.col("a").cum_sum()).head(5)
+    assert_frame_equal(
+        q.collect(engine="streaming"), df.select(pl.col("a").cum_sum()).head(5)
+    )
+
+
+@pytest.mark.write_disk
+def test_multiscan_ordered_post_queue_one_thread(tmp_path: Path) -> None:
+    dfs = _post_frames([60, 0, 45, 80, 7])
+    paths = _write_files(tmp_path, dfs, pl.DataFrame.write_csv)
+    df = pl.concat(dfs)
+    df.filter(pl.col("b") != 2).write_parquet(tmp_path / "expected")
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            f"""\
+import os
+os.environ["POLARS_MAX_THREADS"] = "1"
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+assert pl.thread_pool_size() == 1
+paths = {[str(p) for p in paths]!r}
+expected = pl.read_parquet({str(tmp_path / "expected")!r})
+schema = {{"a": pl.Int64, "b": pl.Int64}}
+out = pl.scan_csv(paths, schema=schema).filter(pl.col("b") != 2).collect(engine="streaming")
+assert_frame_equal(out, expected)
+print("OK", end="")
+""",
+        ],
+    )
+    assert out == b"OK"
+
+
+# IPC leaves every filter to post work; Parquet with `parallel="columns"` filters in the
+# reader and again in post. Small batches give each file several morsels.
+UNORDERED_POST_SCAN_AND_WRITE = [
+    pytest.param(
+        pl.scan_ipc,
+        partial(pl.DataFrame.write_ipc, record_batch_size=7),
+        "ipc",
+        id="ipc",
+    ),
+    pytest.param(
+        partial(pl.scan_parquet, parallel="columns"),
+        partial(pl.DataFrame.write_parquet, row_group_size=7),
+        "parquet",
+        id="parquet",
+    ),
+]
+
+
+def _ran_unordered(capture: str) -> bool:
+    _assert_files_order(capture, "unordered_files: true")
+    return "unordered_files: true" in capture
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("scan", "write", "ext"), UNORDERED_POST_SCAN_AND_WRITE)
+def test_multiscan_unordered_post_queue(
+    scan: Any,
+    write: Any,
+    ext: str,
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    sources, df = _multiscan_unordered_sources(write, ext, tmp_path, plmonkeypatch)
+    lf = scan(sources)
+    pred = pl.col("a") % 3 == 0
+    aggs = [pl.col("a").sum(), pl.len()]
+
+    out, capture = _collect_verbose(lf.filter(pred).select(aggs), plmonkeypatch, capfd)
+    assert_frame_equal(out, df.filter(pred).select(aggs))
+    if _ran_unordered(capture):
+        assert "Initialized" in _post_ops_variants(capture)
+        assert capture.count("[PostQueue]: unordered") == 1
+
+    # A join of two scans, each with its own queue.
+    q = lf.filter(pred).join(lf.filter(pl.col("a") % 2 == 0), on="a").select(aggs)
+    no_cse = pl.QueryOptFlags(comm_subplan_elim=False)
+    out, capture = _collect_verbose(q, plmonkeypatch, capfd, no_cse)
+    assert_frame_equal(out, df.filter(pl.col("a") % 6 == 0).select(aggs))
+    if _ran_unordered(capture):
+        assert capture.count("[PostQueue]: unordered") == 2
+
+    # Early stop.
+    batches = []
+
+    def stop(batch: pl.DataFrame) -> bool:
+        batches.append(batch)
+        return True
+
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        capfd.readouterr()
+        lf.filter(pred).sink_batches(
+            stop, chunk_size=1, maintain_order=False, engine="streaming"
+        )
+        _assert_files_order(capfd.readouterr().err, "unordered_files: true")
+    assert len(batches) == 1
+    assert batches[0].height == 1
+    assert batches[0]["a"].item() % 3 == 0
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_multiscan_unordered_post_queue_error(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # IPC leaves the filter to post work, so file 6 fails in its post work.
+    write = partial(pl.DataFrame.write_ipc, record_batch_size=7)
+    sources, _ = _multiscan_unordered_sources(write, "ipc", tmp_path, plmonkeypatch)
+    for i, path in enumerate(sources):
+        write(pl.read_ipc(path).with_columns(s=pl.lit("x" if i == 6 else "1")), path)
+    q = (
+        pl.scan_ipc(sources)
+        .filter(pl.col("s").cast(pl.Int64) > 0)
+        .select(pl.col("a").sum())
+    )
+
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        capfd.readouterr()
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="streaming")
+        capture = capfd.readouterr().err
+
+    _assert_files_order(capture, "unordered_files: true")
+    assert "scan_source_idx: 6, ApplyExtraOps::Initialized" in capture
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_multiscan_unordered_post_queue_releases_slot(tmp_path: Path) -> None:
+    # A file's slot is released when its reader is done, so with a paused consumer more
+    # files than slots start while their post work waits on the consumer.
+    dfs = [
+        pl.select(a=pl.int_range(i * 32, (i + 1) * 32), f=pl.lit(i, dtype=pl.Int64))
+        for i in range(16)
+    ]
+    paths = _write_files(
+        tmp_path, dfs, partial(pl.DataFrame.write_ipc, record_batch_size=7)
+    )
+
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"""\
+import os
+import sys
+import time
+os.environ.update(
+    POLARS_MAX_THREADS="2",
+    POLARS_MAX_CONCURRENT_SCANS="2",
+    POLARS_FORCE_ASYNC="1",
+    POLARS_VERBOSE="1",
+)
+
+import polars as pl
+
+assert pl.thread_pool_size() == 2
+batches = []
+
+def accept(batch):
+    if not batches:
+        time.sleep(0.3)
+        print("first batch accepted", file=sys.stderr, flush=True)
+    batches.append(batch)
+
+pl.scan_ipc({[str(p) for p in paths]!r}).filter(pl.col("a") % 3 == 0).sink_batches(
+    accept, maintain_order=False, engine="streaming"
+)
+assert sorted(pl.concat(batches)["a"]) == list(range(0, 16 * 32, 3))
+print("OK", end="")
+""",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    assert out.stdout == b"OK"
+
+    capture = out.stderr.decode()
+    if _ran_unordered(capture):
+        paused = capture.split("first batch accepted")[0]
+        assert paused.count("received reader") > 2

@@ -24,6 +24,7 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::predicate::Predicate;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
     FetchStrategy, FileReader, FileReaderCallbacks,
@@ -107,8 +108,6 @@ pub(super) struct StartReaderArgsPerFile {
     pub(super) callbacks: FileReaderCallbacks,
     pub(super) external_filter_mask: Option<ExternalFilterMask>,
     pub(super) equality_probe: Option<EqualityProbeRead>,
-    /// Number of files that can be read at the same time as this file.
-    pub(super) max_concurrent_scans: usize,
     pub(super) fetch_strategy: FetchStrategy,
 }
 
@@ -117,6 +116,7 @@ pub(super) struct StartReaderArgsPerFile {
 #[derive(Clone)]
 pub(super) struct UnorderedFiles {
     pub(super) reader_slots: Arc<Semaphore>,
+    pub(super) post_capacity: usize,
     pub(super) merge_capacity: usize,
 }
 
@@ -153,11 +153,6 @@ impl ReadBytesLimit {
             .await
             .unwrap()
     }
-
-    /// Number of files of `bytes` that fit in the limit at the same time.
-    pub(super) fn max_files(&self, bytes: usize) -> usize {
-        (self.max_permits / self.permits_for(bytes)) as usize
-    }
 }
 
 /// A reader that has been started but not yet attached to the bridge.
@@ -173,7 +168,14 @@ pub(super) struct StartedReader {
 
 /// State for a reader that has been started.
 pub(super) struct StartedReaderState {
-    pub(super) bridge_recv_port: BridgeRecvPort,
-    pub(super) post_apply_pipeline_handle: Option<AbortOnDropHandle<PolarsResult<()>>>,
+    pub(super) output: StartedReaderOutput,
     pub(super) reader_handle: AbortOnDropHandle<PolarsResult<()>>,
+}
+
+pub(super) enum StartedReaderOutput {
+    Bridge {
+        bridge_recv_port: BridgeRecvPort,
+    },
+    /// Row-level post work.
+    PostWork(PostApplyExtraOps),
 }
