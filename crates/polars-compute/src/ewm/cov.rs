@@ -9,7 +9,7 @@ use super::merge::{
     GapShares, Tracking, decay, half_diff, ln_pos, ln_share, merge_mean, mul_exp, mul_exp2,
     round_mean,
 };
-use crate::ewm::EwmStateUpdate;
+use crate::ewm::{EWMOptions, EwmMergeable, EwmStateUpdate};
 
 /// With `MERGEABLE`, the state also tracks what [`EwmCovState::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
@@ -36,6 +36,19 @@ impl<T, const MERGEABLE: bool> EwmCovState<T, MERGEABLE>
 where
     T: NativeType + num_traits::Float,
 {
+    pub fn from_options(options: &EWMOptions) -> Self
+    where
+        f64: AsPrimitive<T>,
+    {
+        Self::new(
+            options.alpha.as_(),
+            options.adjust,
+            options.bias,
+            options.min_samples,
+            options.ignore_nulls,
+        )
+    }
+
     pub fn new(alpha: T, adjust: bool, bias: bool, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
             mean_x: T::zero(),
@@ -301,6 +314,24 @@ where
         self.tracking.append(&other.tracking);
     }
 
+    /// The same state without the bookkeeping for `combine`, to produce output from.
+    pub fn into_plain(self) -> EwmCovState<T> {
+        EwmCovState {
+            weight: self.weight,
+            mean_x: self.mean_x,
+            mean_y: self.mean_y,
+            cov: self.cov,
+            weight_pair_sum: self.weight_pair_sum,
+            alpha: self.alpha,
+            non_null_count: self.non_null_count,
+            adjust: self.adjust,
+            bias: self.bias,
+            min_samples: self.min_samples,
+            ignore_nulls: self.ignore_nulls,
+            tracking: self.tracking,
+        }
+    }
+
     fn weights(&self) -> (T, T) {
         (self.weight, self.weight_pair_sum)
     }
@@ -331,7 +362,7 @@ where
     }
 }
 
-/// With `MERGEABLE`, the state also tracks what [`EwmVarState::combine`] needs, at a cost per row.
+/// With `MERGEABLE`, the state also tracks what [`EwmMergeable::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmVarState<T, const MERGEABLE: bool = false>(EwmCovState<T, MERGEABLE>);
@@ -340,18 +371,49 @@ impl<T, const MERGEABLE: bool> EwmVarState<T, MERGEABLE> {
     pub fn new(cov_state: EwmCovState<T, MERGEABLE>) -> Self {
         Self(cov_state)
     }
+
+    pub fn from_options(options: &EWMOptions) -> Self
+    where
+        T: NativeType + Float,
+        f64: AsPrimitive<T>,
+    {
+        Self(EwmCovState::from_options(options))
+    }
 }
 
-impl<T> EwmVarState<T, true>
+impl<T> EwmMergeable for EwmVarState<T, true>
 where
-    T: NativeType + Float + AsPrimitive<f64>,
+    T: NativeType + Float + AddAssign + DivAssign + MulAssign + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
 {
-    /// Turns `self` into the state after its rows and then `other`'s, up to rounding, where `other`
-    /// was run from empty with the same options.
-    pub fn combine(&mut self, other: &Self) {
+    type Plain = EwmVarState<T>;
+
+    fn from_options(options: &EWMOptions) -> Self {
+        Self::from_options(options)
+    }
+
+    fn combine(&mut self, other: &Self) {
         combine_variance(&mut self.0, &other.0);
     }
+
+    fn advance(&mut self, values: &dyn Array) {
+        advance_variance(&mut self.0, values);
+    }
+
+    fn into_plain(self) -> EwmVarState<T> {
+        EwmVarState(self.0.into_plain())
+    }
+}
+
+/// [`EwmMergeable::advance`] for a variance.
+fn advance_variance<T>(state: &mut EwmCovState<T, true>, values: &dyn Array)
+where
+    T: NativeType + Float + AddAssign + DivAssign + MulAssign,
+{
+    let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
+    state
+        .update_iter(values.iter().map(|x| x.map(|x| (*x, *x))))
+        .for_each(drop);
 }
 
 /// [`EwmCovState::combine`] for a variance, which rounding in the merge can make negative.
@@ -386,7 +448,7 @@ where
     }
 }
 
-/// With `MERGEABLE`, the state also tracks what [`EwmStdState::combine`] needs, at a cost per row.
+/// With `MERGEABLE`, the state also tracks what [`EwmMergeable::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmStdState<T, const MERGEABLE: bool = false>(EwmCovState<T, MERGEABLE>);
@@ -395,17 +457,37 @@ impl<T, const MERGEABLE: bool> EwmStdState<T, MERGEABLE> {
     pub fn new(cov_state: EwmCovState<T, MERGEABLE>) -> Self {
         Self(cov_state)
     }
+
+    pub fn from_options(options: &EWMOptions) -> Self
+    where
+        T: NativeType + Float,
+        f64: AsPrimitive<T>,
+    {
+        Self(EwmCovState::from_options(options))
+    }
 }
 
-impl<T> EwmStdState<T, true>
+impl<T> EwmMergeable for EwmStdState<T, true>
 where
-    T: NativeType + Float + AsPrimitive<f64>,
+    T: NativeType + Float + AddAssign + DivAssign + MulAssign + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
 {
-    /// Turns `self` into the state after its rows and then `other`'s, up to rounding, where `other`
-    /// was run from empty with the same options.
-    pub fn combine(&mut self, other: &Self) {
+    type Plain = EwmStdState<T>;
+
+    fn from_options(options: &EWMOptions) -> Self {
+        Self::from_options(options)
+    }
+
+    fn combine(&mut self, other: &Self) {
         combine_variance(&mut self.0, &other.0);
+    }
+
+    fn advance(&mut self, values: &dyn Array) {
+        advance_variance(&mut self.0, values);
+    }
+
+    fn into_plain(self) -> EwmStdState<T> {
+        EwmStdState(self.0.into_plain())
     }
 }
 
@@ -535,7 +617,7 @@ mod test {
         const STAT: Stat = Stat::Var;
 
         fn new(options: &Options) -> Self {
-            EwmVarState::new(cov_state(options))
+            EwmMergeable::from_options(&options.ewm())
         }
 
         fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
@@ -544,8 +626,16 @@ mod test {
                 .collect()
         }
 
-        fn combine(&mut self, other: &Self) {
-            EwmVarState::combine(self, other)
+        fn merge(&mut self, other: &Self) {
+            EwmMergeable::combine(self, other)
+        }
+
+        fn summarize(&mut self, xs: &[Option<T>]) {
+            advance(self, xs)
+        }
+
+        fn resume(&self, xs: &[Option<T>]) -> Vec<Option<T>> {
+            resume_plain(self, xs)
         }
 
         fn bound_scale(options: &Options, xs: &[Option<T>]) -> Vec<f64> {
@@ -561,7 +651,7 @@ mod test {
         const STAT: Stat = Stat::Var;
 
         fn new(options: &Options) -> Self {
-            EwmStdState::new(cov_state(options))
+            EwmMergeable::from_options(&options.ewm())
         }
 
         fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
@@ -571,8 +661,16 @@ mod test {
             out.iter().map(|x| x.copied()).collect()
         }
 
-        fn combine(&mut self, other: &Self) {
-            EwmStdState::combine(self, other)
+        fn merge(&mut self, other: &Self) {
+            EwmMergeable::combine(self, other)
+        }
+
+        fn summarize(&mut self, xs: &[Option<T>]) {
+            advance(self, xs)
+        }
+
+        fn resume(&self, xs: &[Option<T>]) -> Vec<Option<T>> {
+            resume_plain(self, xs)
         }
     }
 
@@ -583,6 +681,16 @@ mod test {
         split_test::<Var<pf16>>(&BOTH, &BOTH);
         split_test::<Var<f32>>(&BOTH, &BOTH);
         split_test::<Var<f64>>(&BOTH, &BOTH);
+    }
+
+    #[test]
+    fn test_ewm_var_mergeable_api() {
+        mergeable_api_test::<Var<pf16>>(&BOTH, &BOTH);
+        mergeable_api_test::<Var<f32>>(&BOTH, &BOTH);
+        mergeable_api_test::<Var<f64>>(&BOTH, &BOTH);
+        mergeable_api_test::<Std<pf16>>(&BOTH, &BOTH);
+        mergeable_api_test::<Std<f32>>(&BOTH, &BOTH);
+        mergeable_api_test::<Std<f64>>(&BOTH, &BOTH);
     }
 
     #[test]

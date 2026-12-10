@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashSet, PlIndexSet, PlRandomState};
@@ -2130,7 +2129,7 @@ fn to_graph_rec<'a>(
             use nodes::ewm::EwmNode;
             use polars_compute::ewm::mean::EwmMeanState;
             use polars_compute::ewm::sum::EwmSumState;
-            use polars_compute::ewm::{EwmCovState, EwmStateUpdate, EwmStdState, EwmVarState};
+            use polars_compute::ewm::{EwmStateUpdate, EwmStdState, EwmVarState};
             use polars_core::with_match_physical_float_type;
 
             let input_key = to_graph_rec(input.node, ctx)?;
@@ -2140,39 +2139,18 @@ fn to_graph_rec<'a>(
             let state: Box<dyn EwmStateUpdate + Send> = match ewm_variant {
                 EwmMean { .. } => {
                     with_match_physical_float_type!(dtype, |$T| {
-                        let state: EwmMeanState<$T> = EwmMeanState::new(
-                            AsPrimitive::<$T>::as_(options.alpha),
-                            options.adjust,
-                            options.min_samples,
-                            options.ignore_nulls,
-                        );
-
-                        Box::new(state)
+                        Box::new(EwmMeanState::<$T>::from_options(options))
                     })
                 },
                 EwmSum { .. } => {
                     with_match_physical_float_type!(dtype, |$T| {
-                        let state: EwmSumState<$T> = EwmSumState::new(
-                            AsPrimitive::<$T>::as_(options.alpha),
-                            options.min_samples,
-                            options.ignore_nulls,
-                        );
-
-                        Box::new(state)
+                        Box::new(EwmSumState::<$T>::from_options(options))
                     })
                 },
                 _ => with_match_physical_float_type!(dtype, |$T| {
-                    let state: EwmCovState<$T> = EwmCovState::new(
-                        AsPrimitive::<$T>::as_(options.alpha),
-                        options.adjust,
-                        options.bias,
-                        options.min_samples,
-                        options.ignore_nulls,
-                    );
-
                     match ewm_variant {
-                        EwmVar { .. } => Box::new(EwmVarState::new(state)),
-                        EwmStd { .. } => Box::new(EwmStdState::new(state)),
+                        EwmVar { .. } => Box::new(EwmVarState::<$T>::from_options(options)),
+                        EwmStd { .. } => Box::new(EwmStdState::<$T>::from_options(options)),
                         _ => unreachable!(),
                     }
                 }),

@@ -4,9 +4,12 @@ use std::fmt::Debug;
 use std::ops::{AddAssign, DivAssign, MulAssign};
 
 use num_traits::{AsPrimitive, Float};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 use polars_utils::float16::pf16;
 use rand::prelude::*;
+
+use super::{EWMOptions, EwmMergeable, EwmStateUpdate};
 
 pub(crate) trait TestFloat:
     NativeType + Float + AddAssign + DivAssign + MulAssign + AsPrimitive<f64> + Debug
@@ -49,6 +52,16 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    pub(crate) fn ewm(&self) -> EWMOptions {
+        EWMOptions {
+            alpha: self.alpha,
+            adjust: self.adjust,
+            bias: self.bias,
+            min_samples: self.min_samples,
+            ignore_nulls: self.ignore_nulls,
+        }
+    }
+
     pub(crate) fn new(alpha: f64, adjust: bool, bias: bool, ignore_nulls: bool) -> Self {
         Self {
             alpha,
@@ -73,12 +86,46 @@ pub(crate) trait Kernel: Clone + Debug {
 
     fn new(options: &Options) -> Self;
     fn run(&mut self, xs: &[Option<Self::T>]) -> Vec<Option<Self::T>>;
-    fn combine(&mut self, other: &Self);
+    fn merge(&mut self, other: &Self);
+
+    /// Advances a partition's summary over its rows.
+    fn summarize(&mut self, xs: &[Option<Self::T>]) {
+        self.run(xs);
+    }
+
+    /// The outputs of rows resumed from this state.
+    fn resume(&self, xs: &[Option<Self::T>]) -> Vec<Option<Self::T>> {
+        self.clone().run(xs)
+    }
 
     /// The factor between a sequential run's error bound and that of its outputs, row by row.
     fn bound_scale(_options: &Options, xs: &[Option<Self::T>]) -> Vec<f64> {
         vec![1.0; xs.len()]
     }
+}
+
+/// [`Kernel::summarize`] through [`EwmMergeable::advance`].
+pub(crate) fn advance<S: EwmMergeable, T: TestFloat>(state: &mut S, xs: &[Option<T>]) {
+    state.advance(&PrimitiveArray::from_iter(xs.iter().copied()));
+}
+
+/// [`Kernel::resume`] through [`EwmMergeable::into_plain`].
+pub(crate) fn resume_plain<S: EwmMergeable, T: TestFloat>(
+    state: &S,
+    xs: &[Option<T>],
+) -> Vec<Option<T>> {
+    let out = state
+        .clone()
+        .into_plain()
+        .ewm_state_update(&PrimitiveArray::from_iter(xs.iter().copied()));
+    let out: &PrimitiveArray<T> = out.as_any().downcast_ref().unwrap();
+    out.iter().map(|x| x.copied()).collect()
+}
+
+pub(crate) fn bits<T: TestFloat>(xs: &[Option<T>]) -> Vec<Option<u64>> {
+    xs.iter()
+        .map(|x| x.map(|x| AsPrimitive::<f64>::as_(x).to_bits()))
+        .collect()
 }
 
 pub(crate) fn split<'a, X>(xs: &'a [X], cuts: &[usize]) -> Vec<&'a [X]> {
@@ -105,10 +152,10 @@ pub(crate) fn distributed<K: Kernel>(
     let mut incoming = K::new(options);
     let mut out = Vec::new();
     for part in parts {
-        out.extend(incoming.clone().run(part));
+        out.extend(incoming.resume(part));
         let mut summary = K::new(options);
-        summary.run(part);
-        incoming.combine(&summary);
+        summary.summarize(part);
+        incoming.merge(&summary);
     }
     (out, incoming)
 }
@@ -150,8 +197,8 @@ pub(crate) fn fold_right<K: Kernel>(options: &Options, parts: &[&[Option<K::T>]]
     let mut acc = K::new(options);
     for part in parts.iter().rev() {
         let mut state = K::new(options);
-        state.run(part);
-        state.combine(&acc);
+        state.summarize(part);
+        state.merge(&acc);
         acc = state;
     }
     acc
@@ -323,7 +370,7 @@ where
                             let right = fold_right::<K>(&options, &parts);
                             assert_rows_close(&context, &out, &seq[..xs.len()], &bound, false);
                             for state in [left, right] {
-                                let tail = state.clone().run(&probe);
+                                let tail = state.resume(&probe);
                                 let tail_bound = &bound[xs.len()..];
                                 assert_rows_close(
                                     &context,
@@ -334,6 +381,64 @@ where
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resuming through the plain state gives the bits resuming the mergeable one gives, and a summary
+/// advanced without output is the one a run leaves.
+pub(crate) fn mergeable_api_test<K: Kernel>(adjusts: &[bool], biases: &[bool])
+where
+    f64: AsPrimitive<K::T>,
+{
+    let xs: Vec<Option<K::T>> = from_f64(&[
+        None,
+        Some(5.0),
+        None,
+        Some(7.0),
+        Some(0.1),
+        None,
+        None,
+        Some(-2.0),
+        Some(1.0),
+        Some(3.0),
+    ]);
+    let probe: Vec<Option<K::T>> = from_f64(&[Some(4.0), None, None, Some(-1.0)]);
+    for alpha in [0.3, 1.0] {
+        for &adjust in adjusts {
+            for &bias in biases {
+                for ignore_nulls in [false, true] {
+                    let options = Options::new(alpha, adjust, bias, ignore_nulls);
+                    for cuts in all_splits(xs.len()) {
+                        let context = (&options, &cuts);
+                        let mut incoming = K::new(&options);
+                        let mut through_run = K::new(&options);
+                        for part in split(&xs, &cuts) {
+                            assert_eq!(
+                                bits(&incoming.resume(part)),
+                                bits(&incoming.clone().run(part)),
+                                "{context:?}"
+                            );
+                            let mut summary = K::new(&options);
+                            summary.summarize(part);
+                            let mut run = K::new(&options);
+                            run.run(part);
+                            assert_eq!(
+                                bits(&summary.resume(&probe)),
+                                bits(&run.resume(&probe)),
+                                "{context:?}"
+                            );
+                            incoming.merge(&summary);
+                            through_run.merge(&run);
+                        }
+                        assert_eq!(
+                            bits(&incoming.resume(&probe)),
+                            bits(&through_run.resume(&probe)),
+                            "{context:?}"
+                        );
                     }
                 }
             }
@@ -539,11 +644,6 @@ where
 {
     use polars_utils::pl_serialize::{deserialize_from_reader, serialize_to_bytes};
 
-    let bits = |xs: &[Option<K::T>]| -> Vec<Option<u64>> {
-        xs.iter()
-            .map(|x| x.map(|x| AsPrimitive::<f64>::as_(x).to_bits()))
-            .collect()
-    };
     let round_trip = |state: &K| -> K {
         let bytes = serialize_to_bytes::<_, false>(state).unwrap();
         deserialize_from_reader::<_, _, false>(bytes.as_slice()).unwrap()
@@ -571,19 +671,19 @@ where
                 let mut through = K::new(&options);
                 for part in split(&xs, &[3, 6]) {
                     assert_eq!(
-                        bits(&through.clone().run(part)),
-                        bits(&direct.clone().run(part)),
+                        bits(&through.resume(part)),
+                        bits(&direct.resume(part)),
                         "{options:?}"
                     );
                     let mut summary = K::new(&options);
-                    summary.run(part);
-                    direct.combine(&summary);
+                    summary.summarize(part);
+                    direct.merge(&summary);
                     through = round_trip(&through);
-                    through.combine(&round_trip(&summary));
+                    through.merge(&round_trip(&summary));
                 }
                 assert_eq!(
-                    bits(&through.run(&probe)),
-                    bits(&direct.run(&probe)),
+                    bits(&through.resume(&probe)),
+                    bits(&direct.resume(&probe)),
                     "{options:?}"
                 );
             }

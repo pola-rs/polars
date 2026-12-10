@@ -3,7 +3,7 @@ use polars_arrow::array::{Array, PrimitiveArray};
 use polars_arrow::types::NativeType;
 
 use super::merge::decay;
-use crate::ewm::EwmStateUpdate;
+use crate::ewm::{EWMOptions, EwmMergeable, EwmStateUpdate};
 
 pub fn ewm_sum<I, T>(xs: I, alpha: T, min_samples: usize, ignore_nulls: bool) -> PrimitiveArray<T>
 where
@@ -14,7 +14,7 @@ where
     state.update_iter(xs).collect()
 }
 
-/// With `MERGEABLE`, the state also tracks what [`EwmSumState::combine`] needs, at a cost per row.
+/// With `MERGEABLE`, the state also tracks what [`EwmMergeable::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmSumState<T, const MERGEABLE: bool = false> {
@@ -31,6 +31,17 @@ impl<T, const MERGEABLE: bool> EwmSumState<T, MERGEABLE>
 where
     T: NativeType + num_traits::Float + std::ops::MulAssign,
 {
+    pub fn from_options(options: &EWMOptions) -> Self
+    where
+        f64: AsPrimitive<T>,
+    {
+        Self::new(
+            options.alpha.as_(),
+            options.min_samples,
+            options.ignore_nulls,
+        )
+    }
+
     pub fn new(alpha: T, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
             sum: T::zero(),
@@ -72,14 +83,18 @@ where
     }
 }
 
-impl<T> EwmSumState<T, true>
+impl<T> EwmMergeable for EwmSumState<T, true>
 where
     T: NativeType + num_traits::Float + std::ops::MulAssign + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
 {
-    /// Turns `self` into the state after its rows and then `other`'s, up to rounding, where `other`
-    /// was run from empty with the same options.
-    pub fn combine(&mut self, other: &Self) {
+    type Plain = EwmSumState<T>;
+
+    fn from_options(options: &EWMOptions) -> Self {
+        Self::from_options(options)
+    }
+
+    fn combine(&mut self, other: &Self) {
         assert!(
             self.alpha == other.alpha
                 && self.min_samples == other.min_samples
@@ -90,6 +105,23 @@ where
         self.sum = decay(self.sum, T::one() - self.alpha, rows) + other.sum;
         self.non_null_count += other.non_null_count;
         self.null_rows += other.null_rows;
+    }
+
+    fn advance(&mut self, values: &dyn Array) {
+        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
+        self.update_iter(values.iter().map(|x| x.copied()))
+            .for_each(drop);
+    }
+
+    fn into_plain(self) -> EwmSumState<T> {
+        EwmSumState {
+            sum: self.sum,
+            alpha: self.alpha,
+            non_null_count: self.non_null_count,
+            min_samples: self.min_samples,
+            ignore_nulls: self.ignore_nulls,
+            null_rows: self.null_rows,
+        }
     }
 }
 
@@ -124,19 +156,23 @@ mod test {
         const STAT: Stat = Stat::Sum;
 
         fn new(options: &Options) -> Self {
-            EwmSumState::new(
-                options.alpha.as_(),
-                options.min_samples,
-                options.ignore_nulls,
-            )
+            EwmMergeable::from_options(&options.ewm())
         }
 
         fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
             self.update_iter(xs.iter().copied()).collect()
         }
 
-        fn combine(&mut self, other: &Self) {
-            EwmSumState::combine(self, other)
+        fn merge(&mut self, other: &Self) {
+            EwmMergeable::combine(self, other)
+        }
+
+        fn summarize(&mut self, xs: &[Option<T>]) {
+            advance(self, xs)
+        }
+
+        fn resume(&self, xs: &[Option<T>]) -> Vec<Option<T>> {
+            resume_plain(self, xs)
         }
     }
 
@@ -145,6 +181,13 @@ mod test {
         split_test::<Sum<pf16>>(&[false], &[false]);
         split_test::<Sum<f32>>(&[false], &[false]);
         split_test::<Sum<f64>>(&[false], &[false]);
+    }
+
+    #[test]
+    fn test_ewm_sum_mergeable_api() {
+        mergeable_api_test::<Sum<pf16>>(&[false], &[false]);
+        mergeable_api_test::<Sum<f32>>(&[false], &[false]);
+        mergeable_api_test::<Sum<f64>>(&[false], &[false]);
     }
 
     #[test]

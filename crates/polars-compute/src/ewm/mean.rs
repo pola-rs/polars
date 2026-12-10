@@ -5,7 +5,7 @@ use polars_arrow::types::NativeType;
 use super::merge::{
     GapShares, Tracking, decay, half_diff, ln_pos, ln_share, merge_mean, mul_exp, round_mean,
 };
-use crate::ewm::EwmStateUpdate;
+use crate::ewm::{EWMOptions, EwmMergeable, EwmStateUpdate};
 
 pub fn ewm_mean<I, T>(
     xs: I,
@@ -22,7 +22,7 @@ where
     state.update_iter(xs).collect()
 }
 
-/// With `MERGEABLE`, the state also tracks what [`EwmMeanState::combine`] needs, at a cost per row.
+/// With `MERGEABLE`, the state also tracks what [`EwmMergeable::combine`] needs, at a cost per row.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmMeanState<T, const MERGEABLE: bool = false> {
@@ -40,6 +40,18 @@ impl<T, const MERGEABLE: bool> EwmMeanState<T, MERGEABLE>
 where
     T: NativeType + num_traits::Float + std::ops::MulAssign,
 {
+    pub fn from_options(options: &EWMOptions) -> Self
+    where
+        f64: AsPrimitive<T>,
+    {
+        Self::new(
+            options.alpha.as_(),
+            options.adjust,
+            options.min_samples,
+            options.ignore_nulls,
+        )
+    }
+
     pub fn new(alpha: T, adjust: bool, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
             weighted_mean: T::zero(),
@@ -118,14 +130,18 @@ where
     }
 }
 
-impl<T> EwmMeanState<T, true>
+impl<T> EwmMergeable for EwmMeanState<T, true>
 where
     T: NativeType + num_traits::Float + std::ops::MulAssign + AsPrimitive<f64>,
     f64: AsPrimitive<T>,
 {
-    /// Turns `self` into the state after its rows and then `other`'s, up to rounding, where `other`
-    /// was run from empty with the same options.
-    pub fn combine(&mut self, other: &Self) {
+    type Plain = EwmMeanState<T>;
+
+    fn from_options(options: &EWMOptions) -> Self {
+        Self::from_options(options)
+    }
+
+    fn combine(&mut self, other: &Self) {
         assert!(
             self.alpha == other.alpha
                 && self.adjust == other.adjust
@@ -193,6 +209,31 @@ where
         self.tracking.append(&other.tracking);
     }
 
+    fn advance(&mut self, values: &dyn Array) {
+        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
+        self.update_iter(values.iter().map(|x| x.copied()))
+            .for_each(drop);
+    }
+
+    fn into_plain(self) -> EwmMeanState<T> {
+        EwmMeanState {
+            weighted_mean: self.weighted_mean,
+            weight: self.weight,
+            alpha: self.alpha,
+            non_null_count: self.non_null_count,
+            adjust: self.adjust,
+            min_samples: self.min_samples,
+            ignore_nulls: self.ignore_nulls,
+            tracking: self.tracking,
+        }
+    }
+}
+
+impl<T> EwmMeanState<T, true>
+where
+    T: NativeType + num_traits::Float + std::ops::MulAssign + AsPrimitive<f64>,
+    f64: AsPrimitive<T>,
+{
     /// `ln` of this state's weight `rows` rows into a later one, from its last value on.
     fn ln_weight_into(&self, rows: u64, ln_r: f64) -> f64 {
         let weight = self.tracking.weights_at_last(self.weight);
@@ -244,20 +285,23 @@ mod test {
         const STAT: Stat = Stat::Mean;
 
         fn new(options: &Options) -> Self {
-            EwmMeanState::new(
-                options.alpha.as_(),
-                options.adjust,
-                options.min_samples,
-                options.ignore_nulls,
-            )
+            EwmMergeable::from_options(&options.ewm())
         }
 
         fn run(&mut self, xs: &[Option<T>]) -> Vec<Option<T>> {
             self.update_iter(xs.iter().copied()).collect()
         }
 
-        fn combine(&mut self, other: &Self) {
-            EwmMeanState::combine(self, other)
+        fn merge(&mut self, other: &Self) {
+            EwmMergeable::combine(self, other)
+        }
+
+        fn summarize(&mut self, xs: &[Option<T>]) {
+            advance(self, xs)
+        }
+
+        fn resume(&self, xs: &[Option<T>]) -> Vec<Option<T>> {
+            resume_plain(self, xs)
         }
     }
 
@@ -268,6 +312,13 @@ mod test {
         split_test::<Mean<pf16>>(&BOTH, &[false]);
         split_test::<Mean<f32>>(&BOTH, &[false]);
         split_test::<Mean<f64>>(&BOTH, &[false]);
+    }
+
+    #[test]
+    fn test_ewm_mean_mergeable_api() {
+        mergeable_api_test::<Mean<pf16>>(&BOTH, &[false]);
+        mergeable_api_test::<Mean<f32>>(&BOTH, &[false]);
+        mergeable_api_test::<Mean<f64>>(&BOTH, &[false]);
     }
 
     #[test]
