@@ -2549,6 +2549,19 @@ def _iceberg_plugin_scan(
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
 ) -> PyLazyFrame: ...
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    timestamp_ms: int | None,
+    storage_options: dict[str, str] | None,
+    verbose: bool,
+) -> tuple[dict[str, Any], dict[str, Any], PyDataFrame, PyDeltaSnapshot]: ...
+def _delta_plugin_dv_masks(
+    snapshot: PyDeltaSnapshot, descriptors: PyDataFrame
+) -> PyDataFrame: ...
+
+class PyDeltaSnapshot: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
