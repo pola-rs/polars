@@ -10,7 +10,6 @@ use std::sync::{Arc, LazyLock};
 use futures::TryStreamExt;
 use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_error::PolarsResult;
-use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{
     CloudLocation, CloudOptions, PolarsObjectStore, build_object_store,
     build_object_store_uncached, object_path_from_str,
@@ -189,28 +188,23 @@ fn spawn_local_io<T: Send + 'static>(
     .into_ffi()
 }
 
-/// `exec_with_rebuild_retry_on_err` without the rebuild for `NotFound`: Kernel reads optional
-/// files (`_last_checkpoint`) that are normally absent, and the retry would double the request.
-async fn exec_not_found_final<'s, O, Fut>(
+/// One call of `func` on the store as it is: no rebuild and no retry. The retry of
+/// `PolarsObjectStore::exec_with_rebuild_retry_on_err` rebuilds the store from the environment as
+/// it is by then, which can name another endpoint than the one the scan opened on, so a failed
+/// read would be answered by another store's object. A failure is an error, as with main's
+/// deltalake reads; `NotFound` of optional files (`_last_checkpoint`) is the kernel's to handle.
+async fn exec_once<'s, O, Fut>(
     store: &'s polars_io::cloud::PolarsObjectStore,
     path: &object_store::path::Path,
-    mut func: impl FnMut(std::borrow::Cow<'s, Arc<dyn ObjectStore>>) -> Fut,
+    func: impl FnOnce(std::borrow::Cow<'s, Arc<dyn ObjectStore>>) -> Fut,
 ) -> PolarsResult<O>
 where
     Fut: Future<Output = object_store::Result<O>>,
 {
-    let out = store
-        .exec_with_rebuild_retry_on_err(path, |s| {
-            let fut = func(s);
-            async move {
-                match fut.await {
-                    Err(e @ object_store::Error::NotFound { .. }) => Ok(Err(e)),
-                    other => other.map(Ok),
-                }
-            }
-        })
-        .await?;
-    out.map_err(|e| store.error_context(path).attach_err_info(e).into())
+    let s = store.to_dyn_object_store().await;
+    func(s)
+        .await
+        .map_err(|e| store.error_context(path).attach_err_info(e).into())
 }
 
 unsafe extern "C" fn storage_get(
@@ -219,7 +213,7 @@ unsafe extern "C" fn storage_get(
 ) -> FfiFuture<FfiResult<FfiBuf>> {
     on_store(storage, "storage_get", url, move |_, loc, _| async move {
         let path = &loc.path;
-        let bytes = exec_not_found_final(&loc.store, path, |s| async move {
+        let bytes = exec_once(&loc.store, path, |s| async move {
             s.get(path).await?.bytes().await
         })
         .await?;
@@ -242,7 +236,7 @@ unsafe extern "C" fn storage_get_range(
             let range: Range<u64> = offset..offset.saturating_add(length);
             // What `ObjectStoreExt::get_range` does, keeping the response's meta: its `size` is
             // the whole object's.
-            let (bytes, size) = exec_not_found_final(&loc.store, path, |s| {
+            let (bytes, size) = exec_once(&loc.store, path, |s| {
                 let options = GetOptions::new().with_range(Some(range.clone()));
                 async move {
                     let got = s.get_opts(path, options).await?;
@@ -264,8 +258,22 @@ unsafe extern "C" fn storage_head(
     url: FfiStr,
 ) -> FfiFuture<FfiResult<u64>> {
     on_store(storage, "storage_head", url, move |_, loc, _| async move {
-        let meta = loc.store.head(&loc.path, ConcurrencyStrategy::BytesBased);
-        Ok(meta.await?.size)
+        let path = &loc.path;
+        let size = exec_once(&loc.store, path, |s| async move {
+            match s.head(path).await {
+                Ok(meta) => Ok(meta.size),
+                // Pre-signed URLs forbid HEAD: a one-byte range read carries the size.
+                Err(e) => match s
+                    .get_opts(path, GetOptions::new().with_range(Some(0..1)))
+                    .await
+                {
+                    Ok(got) => Ok(got.meta.size),
+                    Err(_) => Err(e),
+                },
+            }
+        })
+        .await?;
+        Ok(size)
     })
 }
 
@@ -281,17 +289,15 @@ unsafe extern "C" fn storage_list(
         // The offset is a key of the same store.
         let after = after.map(|a| object_path_from_str(&a?)).transpose()?;
         let (prefix, after) = (&loc.path, &after);
-        let metas = loc
-            .store
-            .exec_with_rebuild_retry_on_err(prefix, |s| async move {
-                match after {
-                    Some(after) => s.list_with_offset(Some(prefix), after),
-                    None => s.list(Some(prefix)),
-                }
-                .try_collect::<Vec<_>>()
-                .await
-            })
-            .await?;
+        let metas = exec_once(&loc.store, prefix, |s| async move {
+            match after {
+                Some(after) => s.list_with_offset(Some(prefix), after),
+                None => s.list(Some(prefix)),
+            }
+            .try_collect::<Vec<_>>()
+            .await
+        })
+        .await?;
 
         Ok(FfiVec::from_vec(
             metas
