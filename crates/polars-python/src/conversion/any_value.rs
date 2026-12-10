@@ -286,6 +286,25 @@ fn get_sequence_with_unions(
     }
 }
 
+/// The Map or Struct dtype a dict takes in the union `dtype`, through nested unions, if exactly
+/// one variant at each level takes dicts.
+#[cfg(feature = "dtype-union")]
+fn union_dict_variant(dtype: &DataType) -> Option<&DataType> {
+    match dtype {
+        DataType::Union(fields) => {
+            let mut dicts = fields.iter().filter_map(|f| union_dict_variant(f.dtype()));
+            match (dicts.next(), dicts.next()) {
+                (Some(dt), None) => Some(dt),
+                _ => None,
+            }
+        },
+        #[cfg(feature = "dtype-map")]
+        dt @ DataType::Map(..) => Some(dt),
+        dt @ DataType::Struct(_) => Some(dt),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "dtype-union")]
 fn takes_sequence(dtype: &DataType) -> bool {
     match dtype {
@@ -991,17 +1010,10 @@ pub(crate) fn py_object_to_any_value(
         }
         // A dict is a Struct or a Map value, so the only variant of either kind decides.
         #[cfg(feature = "dtype-map")]
-        if let DataType::Union(fields) = dtype
-            && (ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob))
+        if (ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob))
+            && let Some(DataType::Map(key_dtype, value_dtype)) = union_dict_variant(dtype)
         {
-            let mut dicts = fields
-                .iter()
-                .filter(|f| matches!(f.dtype(), DataType::Map(..) | DataType::Struct(_)));
-            if let (Some(f), None) = (dicts.next(), dicts.next())
-                && let DataType::Map(key_dtype, value_dtype) = f.dtype()
-            {
-                return get_map(ob, strict, key_dtype, value_dtype);
-            }
+            return get_map(ob, strict, key_dtype, value_dtype);
         }
     }
 

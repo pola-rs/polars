@@ -677,8 +677,7 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
             #[cfg(feature = "dtype-union")]
-            // The physical dtype of a valid variant is a valid variant.
-            Union(fields) => Union(fields.try_map_dtypes(|dt| Ok(dt.to_physical())).unwrap()),
+            Union(fields) => Union(fields.to_physical()),
             #[cfg(feature = "dtype-extension")]
             Extension(_, storage) => storage.to_physical(),
             _ => self.clone(),

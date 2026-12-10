@@ -49,6 +49,11 @@ impl UnionFields {
         Self::try_from_schema(Arc::new(self.try_map_values(|fld| f(fld.dtype()))?))
     }
 
+    /// The variants with their physical dtypes, which are valid variant dtypes.
+    pub(crate) fn to_physical(&self) -> Self {
+        Self(Arc::new(self.map_values(|fld| fld.dtype().to_physical())))
+    }
+
     pub fn schema(&self) -> &Arc<Schema> {
         &self.0
     }

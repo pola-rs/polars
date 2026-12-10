@@ -207,6 +207,11 @@ def test_union_from_python_dict_picks_map_variant() -> None:
     s = pl.Series([{"x": 1}, 2], dtype=dtype)
     assert s.union.tag().to_list() == ["m", "i"]
     assert_series_equal(pl.Series(s.to_list(), dtype=dtype), s)
+    nested = pl.Union(
+        {"n": pl.Union({"m": pl.Map(pl.String, pl.Int64)}), "i": pl.Int64}
+    )
+    s = pl.Series([{"x": 1}, 2], dtype=nested)
+    assert_series_equal(pl.Series(s.to_list(), dtype=nested), s)
     both = pl.Union(
         {"m": pl.Map(pl.String, pl.Int64), "st": pl.Struct({"x": pl.Int64})}
     )
@@ -1016,6 +1021,8 @@ def test_union_equality_tags_and_large() -> None:
     five = pl.concat([one] * 5, rechunk=True)
     assert (five == five.reverse()).all()
     assert (five.gather([9, 0]) == five.gather([0, 9])).all()
+    # The child is longer than a Series may be; only the values in use are compared.
+    assert (five == five.slice(0, 1)).all()
 
 
 def test_union_zip() -> None:

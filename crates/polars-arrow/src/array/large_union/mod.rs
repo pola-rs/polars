@@ -213,8 +213,53 @@ impl LargeUnionArray {
     }
 
     impl_sliced!();
-    impl_mut_validity!();
     impl_into_array!();
+
+    /// Returns this array with a new validity.
+    ///
+    /// # Panics
+    /// Panics if `validity` has the wrong length or marks a slot valid whose value is null.
+    #[must_use]
+    pub fn with_validity(mut self, validity: Option<Bitmap>) -> Self {
+        self.set_validity(validity);
+        self
+    }
+
+    /// Sets the validity of this array.
+    ///
+    /// # Panics
+    /// Panics if `validity` has the wrong length or marks a slot valid whose value is null.
+    pub fn set_validity(&mut self, validity: Option<Bitmap>) {
+        if let Some(v) = &validity {
+            assert_eq!(
+                v.len(),
+                self.len(),
+                "validity must be equal to the array's length"
+            );
+        }
+        if self.fields.iter().any(|c| c.null_count() > 0) {
+            for i in 0..self.len() {
+                if validity.as_ref().is_none_or(|v| v.get_bit(i)) {
+                    let (t, o) = self.index(i);
+                    assert!(
+                        self.fields[t].is_valid(o),
+                        "union slot {i} is valid but its value in variant {t} is null"
+                    );
+                }
+            }
+        }
+        self.validity = validity;
+    }
+
+    /// Takes the validity of this array, leaving it without a validity mask.
+    ///
+    /// # Panics
+    /// Panics if a null slot's value is null, as that slot would become valid.
+    pub fn take_validity(&mut self) -> Option<Bitmap> {
+        let validity = self.validity.clone();
+        self.set_validity(None);
+        validity
+    }
 }
 
 impl LargeUnionArray {
@@ -295,8 +340,7 @@ impl Array for LargeUnionArray {
         self.validity.as_ref()
     }
 
-    /// Swaps the validity without touching the children. Only narrow it: marking a null slot
-    /// valid breaks invariant 3 unless its child value is known to be valid.
+    /// Swaps the validity without touching the children; see [`LargeUnionArray::set_validity`].
     #[inline]
     fn with_validity(&self, validity: Option<Bitmap>) -> Box<dyn Array> {
         Box::new(self.clone().with_validity(validity))

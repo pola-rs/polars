@@ -126,7 +126,16 @@ where
             dtype @ DataType::Struct(_) => from_chunks_list_dtype(&chunks, dtype)?,
             // The static dtype is a placeholder without variants.
             #[cfg(feature = "dtype-union")]
-            dtype @ DataType::Union(_) => from_chunks_list_dtype(&chunks, dtype)?,
+            DataType::Union(_) => {
+                let Some(first) = chunks.first() else {
+                    polars_bail!(ComputeError: "cannot infer the variants of a union from no chunks");
+                };
+                polars_ensure!(
+                    chunks.iter().all(|c| c.dtype() == first.dtype()),
+                    ComputeError: "the chunks of a union must have the same variants"
+                );
+                DataType::from_arrow_dtype(first.dtype())?
+            },
             dt => dt,
         };
         Ok(unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) })

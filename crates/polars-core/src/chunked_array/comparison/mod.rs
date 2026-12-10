@@ -937,7 +937,9 @@ fn union_scalar_helper(
     missing: bool,
     is_ne: bool,
 ) -> BooleanChunked {
+    use polars_arrow::array::ChildPositions;
     use polars_arrow::bitmap::BitmapBuilder;
+    use polars_compute::gather::gather_child;
 
     let (ci, i) = scalar.index_to_chunked_index(0);
     let scalar_arr = scalar.downcast_get(ci).unwrap();
@@ -963,15 +965,26 @@ fn union_scalar_helper(
     let value = child(scalar_arr.fields()[t].as_ref(), pos, 1);
 
     let chunks = a.downcast_iter().map(|arr| {
-        let values = child(arr.fields()[t].as_ref(), 0, arr.fields()[t].len());
-        // Valid rows hold valid values, so a null here is an unused slot or a null row.
-        let hits = values.equal_missing(&value).unwrap().rechunk().into_owned();
-        let hits = hits.downcast_as_array().values();
+        // Compare only the values of variant `t` that valid rows hold, in row order.
         let validity = arr.validity();
-        let mut out = BitmapBuilder::with_capacity(arr.len());
+        let is_valid = |r: usize| validity.is_none_or(|v| unsafe { v.get_bit_unchecked(r) });
+        let variant_child = arr.fields()[t].as_ref();
+        let mut positions = ChildPositions::new(variant_child.len());
         for (r, (&rt, &o)) in arr.types().iter().zip(arr.offsets().iter()).enumerate() {
-            let valid = validity.is_none_or(|v| unsafe { v.get_bit_unchecked(r) });
-            let eq = valid && rt as usize == t && unsafe { hits.get_bit_unchecked(o as usize) };
+            if rt as usize == t && is_valid(r) {
+                positions.push(Some(o as usize));
+            }
+        }
+        // SAFETY: the offsets of the union are in bounds of its children.
+        let values = unsafe { gather_child(variant_child, positions) };
+        let len = values.len();
+        let values = child(values.as_ref(), 0, len);
+        let hits = values.equal_missing(&value).unwrap().rechunk().into_owned();
+        let mut hits = hits.downcast_as_array().values().iter();
+        let mut out = BitmapBuilder::with_capacity(arr.len());
+        for (r, &rt) in arr.types().iter().enumerate() {
+            let valid = is_valid(r);
+            let eq = valid && rt as usize == t && hits.next().unwrap();
             out.push(eq != is_ne && (valid || missing));
         }
         let validity = if missing { None } else { validity.cloned() };
