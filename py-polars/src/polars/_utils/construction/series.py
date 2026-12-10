@@ -354,7 +354,7 @@ def sequence_to_pyseries(
                     name, values, dtype, strict=strict
                 )
             if dtype != pyseries.dtype():
-                pyseries = pyseries.cast(dtype, strict=False, wrap_numerical=False)
+                pyseries = pyseries.cast(dtype, strict=strict, wrap_numerical=False)
             return pyseries
 
     elif python_dtype == pl.Series:

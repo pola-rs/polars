@@ -3,9 +3,7 @@
 //! source order, an Array as a List and an Extension as its storage, and rebuild them with
 //! [`Series::from_json_decoded`].
 #[cfg(feature = "dtype-map")]
-use polars_arrow::bitmap::Bitmap;
-#[cfg(any(feature = "dtype-map", feature = "dtype-array"))]
-use polars_arrow::bitmap::BitmapBuilder;
+use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 
 use crate::chunked_array::cast::CastOptions;
 #[cfg(feature = "dtype-map")]
@@ -137,14 +135,14 @@ fn from_json_decoded_rec(
             Ok(ca.with_inner_values(&values).into_series())
         },
         #[cfg(feature = "dtype-array")]
-        DataType::Array(inner, width) => {
+        DataType::Array(inner, _) => {
             let ca = series.list()?;
             let values = from_json_decoded_rec(&ca.get_inner(), inner, ignore_errors)?;
-            let mut list = ca.with_inner_values(&values).into_series();
-            if ignore_errors {
-                list = null_rows_where(&list, |_, len| len != *width);
-            }
-            list.cast_with_options(target, CastOptions::Strict)
+            cast_leaf(
+                ca.with_inner_values(&values).into_series(),
+                target,
+                ignore_errors,
+            )
         },
         #[cfg(feature = "dtype-struct")]
         DataType::Struct(fields) => {
@@ -172,7 +170,7 @@ fn from_json_decoded_rec(
 
 /// Null the valid rows of a list series for which `bad(start, len)` holds. `start` indexes
 /// the concatenated offset windows of all chunks.
-#[cfg(any(feature = "dtype-map", feature = "dtype-array"))]
+#[cfg(feature = "dtype-map")]
 fn null_rows_where(list: &Series, mut bad: impl FnMut(usize, usize) -> bool) -> Series {
     let ca = list.list().unwrap();
     let mut validity = BitmapBuilder::with_capacity(ca.len());
