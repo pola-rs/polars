@@ -13,7 +13,7 @@ use polars_expr::state::ExecutionState;
 use polars_mem_engine::create_physical_plan;
 use polars_mem_engine::scan_predicate::create_scan_predicate;
 use polars_plan::dsl::{
-    FileSinkOptions, PartitionStrategyIR, PartitionedSinkOptionsIR, ScanSources,
+    FileSinkOptions, PartitionStrategyIR, PartitionedSinkOptionsIR, ScanSources, SourceMetadata,
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::options::JoinOptionsIR;
@@ -1124,6 +1124,8 @@ fn to_graph_rec<'a>(
             missing_columns_policy,
             cast_columns_policy,
             include_file_paths,
+            file_row_position,
+            source_metadata,
             forbid_extra_columns,
             deletion_files,
             table_statistics,
@@ -1219,6 +1221,8 @@ fn to_graph_rec<'a>(
             let pre_slice = *pre_slice;
             let hive_parts = hive_parts.map(Arc::new);
             let include_file_paths = include_file_paths.clone();
+            let file_row_position = file_row_position.clone();
+            let source_metadata = source_metadata.as_ref().clone();
             let extra_columns_policy = *extra_columns_policy;
             let missing_columns_policy = *missing_columns_policy;
             let forbid_extra_columns = forbid_extra_columns.clone();
@@ -1247,6 +1251,8 @@ fn to_graph_rec<'a>(
                             predicate_file_skip_applied,
                             hive_parts,
                             include_file_paths,
+                            file_row_position,
+                            source_metadata,
                             extra_columns_policy,
                             missing_columns_policy,
                             forbid_extra_columns,
@@ -2164,6 +2170,8 @@ fn to_graph_rec<'a>(
             let predicate_file_skip_applied = None;
             let hive_parts = None;
             let include_file_paths = None;
+            let file_row_position = None;
+            let source_metadata = SourceMetadata::default();
             let extra_columns_policy = ExtraColumnsPolicy::Raise;
             let missing_columns_policy = MissingColumnsPolicy::Raise;
             let forbid_extra_columns = None;
@@ -2191,6 +2199,8 @@ fn to_graph_rec<'a>(
                             predicate_file_skip_applied,
                             hive_parts,
                             include_file_paths,
+                            file_row_position,
+                            source_metadata,
                             extra_columns_policy,
                             missing_columns_policy,
                             forbid_extra_columns,

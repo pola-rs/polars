@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{AnyValue, Column, DataType};
+use polars_core::prelude::{AnyValue, Column, DataType, IdxSize, PlSmallStr};
 use polars_core::scalar::Scalar;
 use polars_core::schema::SchemaRef;
 use polars_error::{PolarsResult, polars_err};
@@ -10,7 +10,6 @@ use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
 use polars_plan::dsl::{CastColumnsPolicy, MissingColumnsPolicy, ScanSource};
 use polars_plan::plans::hive::HivePartitionsDf;
-use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
 use polars_utils::slice_enum::Slice;
 
@@ -19,6 +18,9 @@ use crate::nodes::io_sources::multi_scan::components::column_selector::builder::
 use crate::nodes::io_sources::multi_scan::components::column_selector::transform::ColumnTransform;
 use crate::nodes::io_sources::multi_scan::components::equality_keys::{EqualityProbe, ProbeKeep};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
+use crate::nodes::io_sources::multi_scan::components::physical_position::{
+    DerivedColumns, OutputSelector, PhysicalPosition,
+};
 use crate::nodes::io_sources::multi_scan::components::projection::Projection;
 use crate::nodes::io_sources::multi_scan::components::row_deletions::ExternalFilterMask;
 use crate::nodes::io_sources::multi_scan::pipeline::models::ExtraOperations;
@@ -31,6 +33,7 @@ pub enum ApplyExtraOps {
     /// the same schema. The initialized state can then be executed potentially in parallel by wrapping
     /// in Arc.
     Uninitialized {
+        derived_columns: Option<DerivedColumns>,
         final_output_schema: SchemaRef,
         projection: Projection,
         cast_columns_policy: CastColumnsPolicy,
@@ -52,12 +55,14 @@ pub enum ApplyExtraOps {
     Initialized {
         /// Physical - i.e. applied before `external_filter_mask`. This is calculated in `initialize()` if needed.
         physical_pre_slice: Option<Slice>,
+        /// Column name of a position attached here, before deletes remove rows.
+        post_position: Option<PlSmallStr>,
         external_filter_mask: Option<ExternalFilterMask>,
         equality_probe: Option<EqualityProbeStep>,
         /// `(_, insertion_position)`
         row_index: Option<(RowIndex, usize)>,
         /// This will have include_file_paths, hive columns, missing columns.
-        column_selectors: Option<Vec<ColumnSelector>>,
+        column_selectors: Option<Vec<OutputSelector>>,
         predicate: Option<ScanIOPredicate>,
         /// Indices of the columns to keep, applied after evaluating the predicate and before it
         /// filters the rows (so that columns only needed by the predicate are not gathered).
@@ -92,6 +97,7 @@ impl ApplyExtraOps {
             Noop => Ok(Noop),
 
             Uninitialized {
+                derived_columns,
                 final_output_schema,
                 projection,
                 cast_columns_policy,
@@ -125,10 +131,26 @@ impl ApplyExtraOps {
                 // Tracks if the input already has all columns in the right order and type.
                 let mut is_input_passthrough = incoming_schema.len() == final_output_schema.len();
 
-                for (output_index, (output_name, output_dtype)) in
-                    final_output_schema.iter().enumerate()
-                {
-                    let selector = if output_index == file_path_col_idx {
+                let position_index =
+                    match derived_columns.as_ref().and_then(|c| c.position.as_ref()) {
+                        Some(PhysicalPosition::Reader(name)) => {
+                            Some(incoming_schema.index_of(name).ok_or_else(|| {
+                                polars_err!(
+                                    ComputeError:
+                                    "file row position: reader did not emit '{name}'"
+                                )
+                            })?)
+                        },
+                        // Appended after the incoming columns.
+                        Some(PhysicalPosition::Post(_)) => Some(incoming_schema.len()),
+                        None => None,
+                    };
+
+                let base_selector = |output_index: usize,
+                                     output_name: &PlSmallStr,
+                                     output_dtype: &DataType|
+                 -> PolarsResult<ColumnSelector> {
+                    Ok(if output_index == file_path_col_idx {
                         ColumnSelector::Constant(Box::new((
                             include_file_paths.clone().unwrap(),
                             Scalar::new(
@@ -203,10 +225,34 @@ impl ApplyExtraOps {
                                 return Err(missing_column_err(output_name));
                             },
                         }
+                    })
+                };
+
+                for (output_index, (output_name, output_dtype)) in
+                    final_output_schema.iter().enumerate()
+                {
+                    let derived = derived_columns
+                        .as_ref()
+                        .and_then(|c| c.columns.iter().find(|d| d.name == *output_name));
+                    let selector = if let Some(derived) = derived {
+                        let stored = derived
+                            .kind
+                            .reads_stored()
+                            .then(|| base_selector(output_index, output_name, output_dtype))
+                            .transpose()?;
+                        derived.bind(stored, position_index)?
+                    } else {
+                        OutputSelector::Select(base_selector(
+                            output_index,
+                            output_name,
+                            output_dtype,
+                        )?)
                     };
 
                     is_input_passthrough &= match &selector {
-                        ColumnSelector::Position(input_index) => *input_index == output_index,
+                        OutputSelector::Select(ColumnSelector::Position(input_index)) => {
+                            *input_index == output_index
+                        },
                         _ => false,
                     };
 
@@ -219,13 +265,15 @@ impl ApplyExtraOps {
                             .key_names()
                             .iter()
                             .map(|name| {
-                                let idx = final_output_schema.index_of(name).ok_or_else(|| {
-                                    polars_err!(
-                                        ComputeError:
-                                        "iceberg equality deletes: key column {name} is not read"
-                                    )
-                                })?;
-                                PolarsResult::Ok(column_selectors[idx].clone())
+                                // Keys read the file's column, also under a derived name.
+                                let (idx, _, dtype) =
+                                    final_output_schema.get_full(name).ok_or_else(|| {
+                                        polars_err!(
+                                            ComputeError:
+                                            "iceberg equality deletes: key column {name} is not read"
+                                        )
+                                    })?;
+                                base_selector(idx, name, dtype)
                             })
                             .collect::<PolarsResult<_>>()?;
                         PolarsResult::Ok(EqualityProbeStep {
@@ -249,8 +297,14 @@ impl ApplyExtraOps {
                             .collect::<Vec<_>>()
                     });
 
+                let post_position = derived_columns
+                    .and_then(|c| c.position)
+                    .filter(|p| p.is_post())
+                    .map(|p| p.name().clone());
+
                 let out = Self::Initialized {
                     physical_pre_slice: pre_slice,
+                    post_position,
                     external_filter_mask,
                     equality_probe,
                     row_index: row_index.map(|ri| (ri, row_index_col_idx)),
@@ -264,6 +318,7 @@ impl ApplyExtraOps {
                 let out = match out {
                     Initialized {
                         physical_pre_slice: None,
+                        post_position: None,
                         external_filter_mask: None,
                         equality_probe: None,
                         row_index: None,
@@ -274,6 +329,7 @@ impl ApplyExtraOps {
 
                     Initialized {
                         physical_pre_slice: None,
+                        post_position: None,
                         external_filter_mask: None,
                         equality_probe: None,
                         row_index: None,
@@ -309,6 +365,7 @@ impl ApplyExtraOps {
     ) -> PolarsResult<()> {
         let Self::Initialized {
             physical_pre_slice,
+            post_position,
             external_filter_mask,
             equality_probe,
             row_index,
@@ -343,6 +400,17 @@ impl ApplyExtraOps {
             local_slice_offset = slice.positive_offset();
 
             *df = df.slice(slice)
+        }
+
+        // Attached before deletes, from unfiltered morsels in order.
+        if let Some(name) = post_position {
+            let start = current_row_position
+                .num_physical_rows()
+                .saturating_add(local_slice_offset);
+            let offset = IdxSize::try_from(start)
+                .map_err(|_| polars_err!(ComputeError: "file row position overflows IdxSize"))?;
+            let column = Column::new_row_index(name.clone(), offset, df.height())?;
+            df.with_column(column)?;
         }
 
         if let Some(external_filter_mask) = external_filter_mask {
@@ -436,10 +504,13 @@ enum InlineColumn {
 
 impl InlineColumns {
     /// `None` if any selector, also one narrowed away, is not column-only.
-    fn new(column_selectors: &[ColumnSelector], projection: Option<&[usize]>) -> Option<Self> {
+    fn new(column_selectors: &[OutputSelector], projection: Option<&[usize]>) -> Option<Self> {
         let columns = column_selectors
             .iter()
-            .map(InlineColumn::new)
+            .map(|selector| match selector {
+                OutputSelector::Select(selector) => InlineColumn::new(selector),
+                OutputSelector::Derived(_) => None,
+            })
             .collect::<Option<Vec<_>>>()?;
 
         Some(Self(match projection {

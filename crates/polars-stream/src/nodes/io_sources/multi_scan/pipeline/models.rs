@@ -10,7 +10,9 @@ use polars_core::prelude::PlHashMap;
 use polars_core::schema::SchemaRef;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
-use polars_plan::dsl::{CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy, ScanSource};
+use polars_plan::dsl::{
+    CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy, ScanSource, SourceMetadata,
+};
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
@@ -80,6 +82,8 @@ pub struct ResolvedSliceInfo {
 /// Constant over the file list.
 #[derive(Clone)]
 pub(super) struct StartReaderArgsConstant {
+    pub(super) file_row_position: Option<PlSmallStr>,
+    pub(super) source_metadata: SourceMetadata,
     pub(super) hive_parts: Option<Arc<HivePartitionsDf>>,
     pub(super) final_output_schema: SchemaRef,
     /// See `MultiScanConfig::output_schema_after_predicate`.
