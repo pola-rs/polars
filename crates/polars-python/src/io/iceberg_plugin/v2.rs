@@ -211,7 +211,7 @@ fn import_output(
 
 /// The types of the `files` columns, checked before any value is read.
 fn check_file_types(files: &Files) -> PolarsResult<()> {
-    let delete = DataType::Struct(vec![
+    let delete = DataType::new_struct([
         Field::new("kind".into(), DataType::String),
         Field::new("path".into(), DataType::String),
         Field::new("content_offset".into(), DataType::Int64),
@@ -237,7 +237,7 @@ fn check_file_types(files: &Files) -> PolarsResult<()> {
     if let Some(present) = files.column("constants_present") {
         polars_ensure!(
             matches!(present.dtype(), DataType::Struct(fields)
-                if fields.iter().all(|f| f.dtype() == &DataType::Boolean)),
+                if fields.iter_values().all(|dtype| dtype == &DataType::Boolean)),
             ComputeError: "iceberg plugin files: 'constants_present' has type {}",
             present.dtype()
         );
@@ -405,7 +405,7 @@ fn import_groups(
     )?;
     let ids = u32_lists(ids, "equality_groups.equality_ids")?;
     let files = column("files")?;
-    let file = DataType::Struct(vec![
+    let file = DataType::new_struct([
         Field::new("path".into(), DataType::String),
         Field::new("data_sequence_number".into(), DataType::Int64),
         Field::new("size".into(), DataType::UInt64),
