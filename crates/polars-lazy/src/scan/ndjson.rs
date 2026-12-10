@@ -157,6 +157,8 @@ impl LazyFileListReader for LazyJsonLineReader {
             missing_columns_policy: MissingColumnsPolicy::Raise,
             extra_columns_policy,
             include_file_paths: self.include_file_paths,
+            file_row_position: None,
+            source_metadata: Default::default(),
             deletion_files: None,
             table_statistics: None,
             hive_partitions: None,

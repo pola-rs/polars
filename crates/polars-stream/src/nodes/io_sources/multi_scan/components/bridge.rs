@@ -1,4 +1,4 @@
-use crate::morsel::{Morsel, MorselLinearizer};
+use crate::morsel::Morsel;
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::InlineColumns;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::{
     FileReaderOutputRecv, RecvError,
@@ -30,9 +30,8 @@ pub enum BridgeRecvPort {
         /// Applied to each received morsel.
         columns: Option<InlineColumns>,
     },
-    /// Parallel post-apply ops will connect through this.
-    Linearized { rx: MorselLinearizer },
-    /// Morsels of several concurrent files, in arrival order.
+    /// One port shared across files: unordered scans send morsels in arrival order, the ordered
+    /// post queue in file order.
     Merged {
         rx: tokio::sync::mpsc::Receiver<Morsel>,
     },
@@ -58,7 +57,6 @@ impl BridgeRecvPort {
                 }
                 Ok(first_morsel.take().unwrap())
             },
-            Linearized { rx } => rx.get().await.ok_or(RecvError),
             Merged { rx } => rx.recv().await.ok_or(RecvError),
         }
     }

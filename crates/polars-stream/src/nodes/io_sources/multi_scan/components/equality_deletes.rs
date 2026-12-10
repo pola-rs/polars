@@ -82,7 +82,7 @@ impl EqualityDeletes {
         let layouts = groups
             .iter()
             .map(|g| KeyLayout::new(&g.key_schema))
-            .collect();
+            .collect::<PolarsResult<_>>()?;
         let max_sequence_numbers = groups
             .iter()
             .map(|g| {
@@ -96,7 +96,7 @@ impl EqualityDeletes {
 
         for group in groups.iter() {
             for (id, column) in group.key_schema.iter() {
-                let dtype = column.type_.to_polars_dtype();
+                let dtype = column.type_.to_polars_dtype()?;
                 if let Some(defaults) = default_values.as_deref() {
                     let default_dtypes = defaults
                         .initial_defaults
@@ -417,10 +417,10 @@ impl EqualityDeletes {
         maintain_order: bool,
         mut on_morsel: impl FnMut(DataFrame) -> PolarsResult<()>,
     ) -> PolarsResult<()> {
-        let output_schema: SchemaRef = Arc::new(Schema::from_iter(
+        let output_schema: SchemaRef = Arc::new(Schema::try_from_iter_check_duplicates(
             keys.values()
-                .map(|c| (c.name.clone(), c.type_.to_polars_dtype())),
-        ));
+                .map(|c| Ok((c.name.clone(), c.type_.to_polars_dtype()?))),
+        )?);
         let column_mapping = ColumnMapping::Iceberg {
             schema: keys.clone(),
             has_name_mapping: self.table_has_name_mapping,
@@ -497,6 +497,7 @@ impl EqualityDeletes {
                 Some(ops) => ops,
                 None => ops.insert(
                     ApplyExtraOps::Uninitialized {
+                        derived_columns: None,
                         final_output_schema: output_schema.clone(),
                         projection: projection_to_post.clone(),
                         cast_columns_policy: self.cast_columns_policy.clone(),

@@ -81,7 +81,7 @@ impl DataFrame {
 
     pub fn deserialize_from_reader<T: Read + Seek>(reader: &mut T) -> PolarsResult<Self> {
         let mut md = read_stream_metadata(reader)?;
-        let pl_schema = Schema::from_arrow_schema(&md.schema);
+        let pl_schema = Schema::from_arrow_schema(&md.schema)?;
 
         let custom_metadata = md.custom_schema_metadata.take();
 
@@ -89,7 +89,7 @@ impl DataFrame {
         let dfs = reader
             .into_iter()
             .map_while(|batch| match batch {
-                Ok(StreamState::Some(batch)) => Some(Ok(DataFrame::from(batch))),
+                Ok(StreamState::Some(batch)) => Some(DataFrame::try_from(batch)),
                 Ok(StreamState::Waiting) => None,
                 Err(e) => Some(Err(e)),
             })

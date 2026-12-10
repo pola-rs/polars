@@ -650,6 +650,8 @@ fn visualize_plan_rec(
             predicate_file_skip_applied: _,
             hive_parts,
             include_file_paths,
+            file_row_position,
+            source_metadata,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -702,6 +704,14 @@ fn visualize_plan_rec(
 
             if let Some(col_name) = include_file_paths {
                 write!(f, "\nfile path column: {col_name}").unwrap();
+            }
+
+            if let Some(col_name) = file_row_position {
+                write!(f, "\nfile row position column: {col_name}").unwrap();
+            }
+
+            if let Some(file_ids) = &source_metadata.file_ids {
+                write!(f, "\nfile id column: {}", file_ids.name).unwrap();
             }
 
             if let Some(pre_slice) = pre_slice {
