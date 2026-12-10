@@ -37,18 +37,9 @@ fn split_lines_to_rows_impl(bytes: Buffer<u8>, max_row_size: usize) -> PolarsRes
         polars_bail!(ComputeError: "invalid utf8")
     }
 
-    let first_line_len = memchr::memchr(LF, &bytes).unwrap_or(bytes.len());
-    let last_line_len = memchr::memrchr(LF, &bytes).map_or(bytes.len(), |i| bytes.len() - 1 - i);
-
-    let n_lines_estimate = bytes
-        .len()
-        .div_ceil(first_line_len.min(last_line_len).max(1));
-
-    let mut views: Vec<View> = Vec::with_capacity(n_lines_estimate);
-    let mut data_buffers: Vec<Buffer<u8>> = Vec::new();
-    let mut total_bytes_len: usize = 0;
-    let mut total_buffer_len: usize = 0;
-    let mut active_buffer: Option<(usize, usize)> = None;
+    // Counted, not estimated from a few lines: a blank first or last line would reserve a view
+    // per byte.
+    let n_lines = count_lines(&bytes);
 
     let bytes = if bytes.last() == Some(&LF) {
         let len = bytes.len();
@@ -56,6 +47,12 @@ fn split_lines_to_rows_impl(bytes: Buffer<u8>, max_row_size: usize) -> PolarsRes
     } else {
         bytes
     };
+
+    let mut views: Vec<View> = Vec::with_capacity(n_lines);
+    let mut data_buffers: Vec<Buffer<u8>> = Vec::new();
+    let mut total_bytes_len: usize = 0;
+    let mut total_buffer_len: usize = 0;
+    let mut active_buffer: Option<(usize, usize)> = None;
 
     let slice: &[u8] = &bytes;
     let mut line_start: usize = 0;
@@ -221,5 +218,24 @@ EEEEEFFFFFGGGGGHHHHH
             .collect();
 
         assert_eq!(v.as_slice(), &[&[][..]]);
+    }
+
+    #[test]
+    fn test_split_lines_to_rows_impl_reserves_views_per_line() {
+        let data = b"AAAAABBBBBCCCCCDDDDD\n\n".repeat(100);
+
+        let out = split_lines_to_rows_impl(Buffer::from_vec(data), 20).unwrap();
+        let arr = out
+            .str()
+            .unwrap()
+            .clone()
+            .downcast_into_iter()
+            .next()
+            .unwrap();
+        drop(out);
+
+        let views = arr.into_inner().0.into_mut().right().unwrap();
+        assert_eq!(views.len(), 200);
+        assert!(views.capacity() < 2 * views.len(), "{}", views.capacity());
     }
 }

@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use polars_async::executor::TaskMetricAggregator;
@@ -19,14 +18,17 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 use crate::nodes::io_sources::ndjson::NDJsonFileReader;
 use crate::nodes::io_sources::ndjson::builder::ndjson_reader_capabilities;
 use crate::nodes::io_sources::ndjson::chunk_reader::ChunkReaderBuilder;
-use crate::nodes::io_sources::shared::file_init::CLOUD_PRE_INIT_LIMIT;
+use crate::nodes::io_sources::shared::file_init::{CLOUD_PRE_INIT_LIMIT, prefetch_limits};
 
 pub struct LineReaderBuilder {
     pub prefetch_limit: RelaxedCell<usize>,
+    pub local_prefetch_limit: RelaxedCell<usize>,
     pub prefetch_semaphore: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
     /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
     pub progressive_carry: Arc<std::sync::atomic::AtomicUsize>,
+    /// Batches sent by the scan's sliced reads, see `NDJsonFileReader::slice_ramp_batches`.
+    pub slice_ramp_batches: Arc<std::sync::atomic::AtomicUsize>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
@@ -36,6 +38,7 @@ impl std::fmt::Debug for LineReaderBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LineReaderBuilder")
             .field("prefetch_limit", &self.prefetch_limit)
+            .field("local_prefetch_limit", &self.local_prefetch_limit)
             .field("prefetch_semaphore", &self.prefetch_semaphore)
             .field("file_read_context", &self.file_read_context)
             .finish()
@@ -57,24 +60,18 @@ impl FileReaderBuilder for LineReaderBuilder {
         }
 
         // The maximum number of chunks actively being prefetched at any point in time.
-        let prefetch_limit = std::env::var("POLARS_LINES_CHUNK_PREFETCH_LIMIT")
-            .map(|x| {
-                x.parse::<NonZeroUsize>()
-                    .ok()
-                    .unwrap_or_else(|| {
-                        panic!("invalid value for POLARS_LINES_CHUNK_PREFETCH_LIMIT: {x}")
-                    })
-                    .get()
-            })
-            .unwrap_or(execution_state.num_pipelines.saturating_mul(2))
-            .max(1);
+        let (prefetch_limit, local_prefetch_limit) = prefetch_limits(
+            "POLARS_LINES_CHUNK_PREFETCH_LIMIT",
+            execution_state.num_pipelines,
+        );
 
         self.prefetch_limit.store(prefetch_limit);
+        self.local_prefetch_limit.store(local_prefetch_limit);
 
         if config::verbose() {
             eprintln!(
-                "[LineReaderBuilder]: prefetch_limit: {}",
-                self.prefetch_limit.load()
+                "[LineReaderBuilder]: prefetch_limit: {prefetch_limit}, \
+                local_prefetch_limit: {local_prefetch_limit}"
             );
         }
 
@@ -104,10 +101,8 @@ impl FileReaderBuilder for LineReaderBuilder {
         let chunk_reader_builder = ChunkReaderBuilder::Lines;
         let verbose = config::verbose();
 
-        // Note: Unlike mmap, `pread` returns chunks backed by ordinary heap memory. The rows
-        // produced by `split_lines_to_rows()` point directly into those chunks, and keeping
-        // file-backed pages mapped for the lifetime of the output is more expensive than the
-        // anonymous memory that `pread` reads into.
+        // Note: Rows are split from a copy of each batch (see `ChunkReader::Lines`), so the output
+        // keeps neither the chunks that `pread` returns nor file-backed pages alive.
         let byte_source_builder =
             if scan_source.is_cloud_url() || polars_config::config().force_async() {
                 DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())
@@ -130,6 +125,7 @@ impl FileReaderBuilder for LineReaderBuilder {
             byte_source_builder,
             chunk_prefetch_sync: ChunkPrefetchSync {
                 prefetch_limit: self.prefetch_limit.load(),
+                local_prefetch_limit: self.local_prefetch_limit.load(),
                 prefetch_semaphore: Arc::clone(self.prefetch_semaphore.get().unwrap()),
                 shared_prefetch_wait_group_slot: Arc::clone(&self.shared_prefetch_wait_group_slot),
                 progressive_carry: Arc::clone(&self.progressive_carry),
@@ -139,6 +135,7 @@ impl FileReaderBuilder for LineReaderBuilder {
             init_data: None,
             io_metrics: OptIOMetrics(self.io_metrics.get().cloned()),
             task_metrics: self.task_metrics.get().cloned(),
+            slice_ramp_batches: Arc::clone(&self.slice_ramp_batches),
         };
 
         Ok(Box::new(reader) as _)

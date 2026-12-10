@@ -17,6 +17,8 @@ const KIB: usize = 1024;
 /// First read and smallest window of a Progressive fetch, in KiB. Small, so `head(n)` on a slow
 /// disk reads little. The window doubles per round trip, so a larger start saves few steps.
 const PROGRESSIVE_START_KIB: u32 = 256;
+/// First read of a ramped Eager fetch, as for Progressive.
+pub(crate) const EAGER_RAMP_START: usize = PROGRESSIVE_START_KIB as usize * KIB;
 
 pub(crate) struct ChunkDataFetcher {
     pub(crate) memory_prefetch_func: fn(&[u8]) -> (),
@@ -30,15 +32,28 @@ pub(crate) struct ChunkDataFetcher {
     pub(crate) prefetch_semaphore: Arc<Semaphore>,
     pub(crate) prefetch_current_all_spawned: Option<WaitToken>,
     pub(crate) strategy: FetchStrategy,
-    /// Permits of `prefetch_semaphore`, the scan's chunks in flight. Progressive caps its window at
-    /// this many chunks, and a semaphore does not expose its total.
-    pub(crate) prefetch_limit: usize,
+    /// Limit on the chunks of a local file (`DynByteSource::File`) in flight. Eager takes a permit
+    /// before each read, and Progressive caps its window at this many chunks.
+    pub(crate) local_prefetch_limit: usize,
+    /// Double the reads of an Eager fetch of a local file (`DynByteSource::File`) from
+    /// [`EAGER_RAMP_START`] up to `chunk_size`, so that parsing starts before a small file is read
+    /// whole. One read per file was 1.2-1.7x slower on cold scans of many 3-50 MiB NDJSON files.
+    // @TODO: Ramp CSV too. Small warm CSV files were 10% slower with it, at twice the peak RSS.
+    pub(crate) ramp_local_reads: bool,
     /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
     pub(crate) progressive_carry: Arc<AtomicUsize>,
+    /// Read a local file (`DynByteSource::File`) from its end: each range is mirrored, so chunks
+    /// arrive in descending file order.
+    pub(crate) reverse: bool,
 }
 
 impl ChunkDataFetcher {
     pub(crate) async fn run(&mut self) -> PolarsResult<()> {
+        debug_assert!(
+            !self.reverse
+                || (self.prefix.is_none()
+                    && matches!(self.byte_source.as_ref(), DynByteSource::File(_)))
+        );
         let progressive = self.strategy == FetchStrategy::Progressive
             && self.prefix.is_none()
             && matches!(self.byte_source.as_ref(), DynByteSource::File(_));
@@ -61,7 +76,23 @@ impl ChunkDataFetcher {
         let mut prefix = self.prefix.take().filter(|x| !x.is_empty());
         debug_assert!(prefix.as_ref().is_none_or(|x| x.len() <= file_size));
 
+        // At most `local_prefetch_limit` chunks of a local file in flight.
+        let file_window = matches!(self.byte_source.as_ref(), DynByteSource::File(_))
+            .then(|| Arc::new(Semaphore::new(self.local_prefetch_limit.max(1))));
+
+        let mut read_size = if self.ramp_local_reads && file_window.is_some() {
+            EAGER_RAMP_START.min(self.chunk_size)
+        } else {
+            self.chunk_size
+        };
+
         while byte_offset < file_size {
+            // Before the scan's permit, so that one is only held by a spawned read.
+            let file_permit = match &file_window {
+                Some(window) => Some(window.clone().acquire_owned().await.unwrap()),
+                None => None,
+            };
+
             let fetch_permit = self
                 .prefetch_semaphore
                 .clone()
@@ -70,17 +101,18 @@ impl ChunkDataFetcher {
                 .unwrap();
 
             let prefix = prefix.take();
-            let chunk_size = prefix.as_ref().map_or(self.chunk_size, |x| x.len());
+            let chunk_size = prefix.as_ref().map_or(read_size, |x| x.len());
+            read_size = read_size.saturating_mul(2).min(self.chunk_size);
             let range = byte_offset..std::cmp::min(file_size, byte_offset + chunk_size);
             let range_len = range.len();
 
-            let handle = self.spawn_fetch(range, prefix);
+            let handle = self.spawn_fetch(self.oriented(range), prefix);
             if self
                 .prefetch_send
                 .send(PrefetchedChunk {
                     handle,
                     chunk_permit: fetch_permit,
-                    bytes_permit: None,
+                    file_permit,
                 })
                 .await
                 .is_err()
@@ -99,7 +131,7 @@ impl ChunkDataFetcher {
         let file_size = self.file_size;
         let mut window = ProgressiveWindow::new(
             self.chunk_size,
-            self.prefetch_limit,
+            self.local_prefetch_limit,
             self.progressive_carry.load(Ordering::Relaxed),
         );
         let byte_window = Arc::new(Semaphore::new(window.granted as usize));
@@ -147,13 +179,13 @@ impl ChunkDataFetcher {
                 byte_offset..byte_offset + std::cmp::min(file_size - byte_offset, read_kib * KIB);
             let range_end = range.end;
 
-            let handle = self.spawn_fetch(range, None);
+            let handle = self.spawn_fetch(self.oriented(range), None);
             if self
                 .prefetch_send
                 .send(PrefetchedChunk {
                     handle,
                     chunk_permit: fetch_permit,
-                    bytes_permit: Some(bytes_permit),
+                    file_permit: Some(bytes_permit),
                 })
                 .await
                 .is_err()
@@ -169,6 +201,15 @@ impl ChunkDataFetcher {
             _ = self
                 .progressive_carry
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        }
+    }
+
+    /// Maps a range counted from the start of the read to the file range.
+    fn oriented(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if self.reverse {
+            self.file_size - range.end..self.file_size - range.start
+        } else {
+            range
         }
     }
 
@@ -233,12 +274,13 @@ struct ProgressiveWindow {
 }
 
 impl ProgressiveWindow {
-    /// The window starts at `carry`, the bytes of earlier files spawned to the end.
-    fn new(chunk_size: usize, prefetch_limit: usize, carry: usize) -> Self {
+    /// The window starts at `carry`, the bytes of earlier files spawned to the end, and grows to at
+    /// most `chunk_limit` chunks.
+    fn new(chunk_size: usize, chunk_limit: usize, carry: usize) -> Self {
         let to_kib = |bytes: usize| u32::try_from(bytes.div_ceil(KIB)).unwrap_or(u32::MAX);
         let chunk = to_kib(chunk_size).max(1);
         let start = chunk.min(PROGRESSIVE_START_KIB);
-        let cap = chunk.saturating_mul(u32::try_from(prefetch_limit.max(1)).unwrap_or(u32::MAX));
+        let cap = chunk.saturating_mul(u32::try_from(chunk_limit.max(1)).unwrap_or(u32::MAX));
         Self {
             start,
             chunk,

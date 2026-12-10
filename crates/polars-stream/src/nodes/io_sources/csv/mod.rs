@@ -192,7 +192,7 @@ impl FileReader for CsvFileReader {
                     Option::take(&mut self.chunk_prefetch_sync.prev_all_spawned);
                 let prefetch_current_all_spawned =
                     Option::take(&mut self.chunk_prefetch_sync.current_all_spawned);
-                let scan_prefetch_limit = self.chunk_prefetch_sync.prefetch_limit;
+                let local_prefetch_limit = self.chunk_prefetch_sync.local_prefetch_limit;
                 let progressive_carry = Arc::clone(&self.chunk_prefetch_sync.progressive_carry);
 
                 tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
@@ -206,8 +206,10 @@ impl FileReader for CsvFileReader {
                         prefetch_semaphore,
                         prefetch_current_all_spawned,
                         strategy: fetch_strategy,
-                        prefetch_limit: scan_prefetch_limit,
+                        local_prefetch_limit,
+                        ramp_local_reads: false,
                         progressive_carry,
+                        reverse: false,
                     };
 
                     if let Some(prefetch_prev_all_spawned) = prefetch_prev_all_spawned {
