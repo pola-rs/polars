@@ -24,7 +24,7 @@ where
     T: num_traits::AsPrimitive<R>,
 {
     let is_optional = is_nullable(&type_.field_info);
-    let encode_options = EncodeNullability::new(is_optional);
+    let encode_options = EncodeNullability::for_nested_leaf(is_optional, array);
 
     let mut buffer = vec![];
 
