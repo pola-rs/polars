@@ -8,7 +8,7 @@ pub(super) fn process_group_by(
     input: Node,
     keys: Vec<ExprIR>,
     aggs: Vec<ExprIR>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     maintain_order: bool,
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     options: Arc<GroupbyOptionsIR>,

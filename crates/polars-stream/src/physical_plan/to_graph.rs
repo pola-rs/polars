@@ -4,7 +4,7 @@ use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashSet, PlIndexSet, PlRandomState};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_ensure, polars_err};
 use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::planner::{ExpressionConversionState, create_physical_expr, create_window_expr};
@@ -469,7 +469,7 @@ fn to_graph_rec<'a>(
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let input_key = to_graph_rec(input.node, ctx)?;
 
-            let file_schema: SchemaRef;
+            let file_schema: Arc<Schema>;
             let mut hstack_keys: Option<HStackColumns> = None;
             let mut include_keys_in_file = false;
 

@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use polars_core::prelude::{DataType, SchemaRef};
+use polars_core::prelude::{DataType, Schema};
 use polars_core::scalar::Scalar;
 use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Serialize};
@@ -204,7 +204,7 @@ pub struct DatabaseScanOptions {
     pub fetch: FetchOptions,
     pub pushdown: bool,
     /// Applied on top of the discovered schema. A full `schema=` lives in the scan args.
-    pub schema_overrides: Option<SchemaRef>,
+    pub schema_overrides: Option<Arc<Schema>>,
 }
 
 impl DatabaseScanOptions {

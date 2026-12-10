@@ -11,8 +11,8 @@ use polars_arrow::bitmap::MutableBitmap;
 use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, TaskPriority};
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, PlHashSet};
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
-use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
@@ -417,7 +417,7 @@ impl EqualityDeletes {
         maintain_order: bool,
         mut on_morsel: impl FnMut(DataFrame) -> PolarsResult<()>,
     ) -> PolarsResult<()> {
-        let output_schema: SchemaRef = Arc::new(Schema::try_from_iter_check_duplicates(
+        let output_schema: Arc<Schema> = Arc::new(Schema::try_from_iter_check_duplicates(
             keys.values()
                 .map(|c| Ok((c.name.clone(), c.type_.to_polars_dtype()?))),
         )?);

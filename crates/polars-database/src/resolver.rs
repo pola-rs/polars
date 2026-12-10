@@ -32,7 +32,7 @@ const SERDE_KIND: &str = "PLDBRS";
 pub struct Resolver {
     options: Arc<DatabaseScanOptions>,
     /// The user's `schema=`.
-    user_schema: Option<SchemaRef>,
+    user_schema: Option<Arc<Schema>>,
     /// Set by the first call that needs the schema.
     config: Mutex<Option<Arc<DatabaseScanConfig>>>,
 }
@@ -40,11 +40,11 @@ pub struct Resolver {
 #[derive(Serialize, Deserialize)]
 struct SerializedResolver {
     options: Arc<DatabaseScanOptions>,
-    user_schema: Option<SchemaRef>,
+    user_schema: Option<Arc<Schema>>,
 }
 
 impl Resolver {
-    pub fn new(options: DatabaseScanOptions, user_schema: Option<SchemaRef>) -> Self {
+    pub fn new(options: DatabaseScanOptions, user_schema: Option<Arc<Schema>>) -> Self {
         Self {
             options: Arc::new(options),
             user_schema,
@@ -205,7 +205,7 @@ impl Resolver {
 }
 
 pub struct ResolvedScanOwned {
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     pub sources: Vec<String>,
     pub reader: Arc<ReaderBuilder>,
     pub row_estimate: Option<u64>,

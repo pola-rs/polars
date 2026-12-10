@@ -760,7 +760,7 @@ impl SourceMetadata {
 pub struct UnifiedScanArgs {
     /// User-provided schema of the file. Will be inferred during IR conversion
     /// if None.
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub cloud_options: Option<CloudOptions>,
     pub hive_options: HiveOptions,
 

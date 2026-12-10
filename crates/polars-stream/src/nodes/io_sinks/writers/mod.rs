@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_config::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::FileWriteFormat;
@@ -21,7 +21,7 @@ mod parquet;
 
 pub fn create_file_writer_starter(
     file_format: &FileWriteFormat,
-    file_schema: &SchemaRef,
+    file_schema: &Arc<Schema>,
     bytes_bufferer_config: BytesBuffererConfig,
 ) -> PolarsResult<Arc<dyn FileWriterStarter>> {
     Ok(match file_format {

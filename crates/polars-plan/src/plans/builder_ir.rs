@@ -195,7 +195,7 @@ impl<'a> IRBuilder<'a> {
         }
     }
 
-    pub fn schema(&'a self) -> Cow<'a, SchemaRef> {
+    pub fn schema(&'a self) -> Cow<'a, Arc<Schema>> {
         self.lp_arena.get(self.root).schema(self.lp_arena)
     }
 

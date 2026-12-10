@@ -17,7 +17,7 @@ pub struct ScanArgsParquet {
     pub cloud_options: Option<CloudOptions>,
     pub hive_options: HiveOptions,
     pub use_statistics: bool,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub low_memory: bool,
     pub rechunk: bool,
     pub cache: bool,
