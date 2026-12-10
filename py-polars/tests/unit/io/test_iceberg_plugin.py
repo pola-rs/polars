@@ -30,6 +30,7 @@ import pytest
 
 import polars as pl
 import polars._plr as plr
+from polars._utils.various import parse_version
 from polars._utils.wrap import wrap_df
 from polars.io.iceberg._utils import _normalize_windows_iceberg_file_uri
 from polars.testing import assert_frame_equal
@@ -83,6 +84,12 @@ ID_V2 = "polars.io_plugin.iceberg.v2"
 requires_plugin_v2 = pytest.mark.skipif(
     ID_V2 not in polars_iceberg._polars_io_plugin_ids,
     reason="polars_iceberg without iceberg.v2",
+)
+
+# Released plugins before 0.2.0 lack the #31495 pruning fix.
+requires_plugin_0_2 = pytest.mark.skipif(
+    parse_version(importlib.metadata.version("polars_iceberg")) < (0, 2),
+    reason="polars_iceberg before 0.2.0",
 )
 
 
@@ -1179,6 +1186,7 @@ def test_iceberg_plugin_prunes_partitions(tmp_path: Path) -> None:
     check((pl.col("b") == "x") & (pl.col("ts") < pl.datetime(2025, 1, 2)), 1)
 
 
+@requires_plugin_0_2
 def test_iceberg_plugin_prunes_strict_bounds_through_transforms_31495(
     tmp_path: Path,
 ) -> None:
