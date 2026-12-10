@@ -7578,4 +7578,3 @@ def test_read_null_without_arrow_schema(store_schema: bool) -> None:
     assert_frame_equal(pl.read_parquet(f), expected)
     f.seek(0)
     assert_frame_equal(pl.scan_parquet(f, schema=expected.schema).collect(), expected)
-
