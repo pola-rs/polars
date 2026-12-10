@@ -46,6 +46,7 @@ extend-ignore-re = [
 ]
 
 [type.py.extend-identifiers]
+_decrypt_ags1 = "_decrypt_ags1"
 ba = "ba"
 ody = "ody"
 ND = "ND"
