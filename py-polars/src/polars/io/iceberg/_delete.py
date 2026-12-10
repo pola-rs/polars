@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     import pyiceberg.expressions
     import pyiceberg.table
-    from pyiceberg.manifest import DataFile
+    from pyiceberg.manifest import DataFile, ManifestFile
     from pyiceberg.schema import Schema
     from pyiceberg.table import FileScanTask
 
@@ -242,18 +242,22 @@ def _matching_files(
 def _live_data_files(base: _WriteBase) -> list[DataFile]:
     """The data files of `base`'s snapshot, read from its manifests."""
     from pyiceberg.manifest import ManifestContent
+    from pyiceberg.utils.concurrent import ExecutorFactory
 
     if base.snapshot_id is None:
         return []
     io = base.table.io
     snapshot = base.table.metadata.snapshot_by_id(base.snapshot_id)
     assert snapshot is not None
-    return [
-        entry.data_file
-        for manifest in snapshot.manifests(io)
-        if manifest.content == ManifestContent.DATA
-        for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
-    ]
+
+    def live(manifest: ManifestFile) -> list[DataFile]:
+        return [
+            e.data_file for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+        ]
+
+    manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
+    files = ExecutorFactory.get_or_create().map(live, manifests)
+    return [data_file for entries in files for data_file in entries]
 
 
 def _pruning_filter(
