@@ -647,7 +647,11 @@ def test_scan_delta_dv_single(
     strict=True,
     reason="canary: file_uris() and deletion_vector() both url-encode paths",
 )
-def test_scan_delta_dv_percent_encoded_path_canary(tmp_path: Path) -> None:
+def test_scan_delta_dv_percent_encoded_path_canary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Main's route; the native route applies these vectors correctly.
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     path = tmp_path / "file#1_delta"
     df = pl.DataFrame({"a": range(5)})
     create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])

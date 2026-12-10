@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import pickle
 import re
@@ -951,6 +952,13 @@ endpoint_url = http://127.0.0.1:54321
         pl.DataFrame({"x": 1}).write_delta("s3://.../...", mode="append")
 
 
+def _scan_delta_is_native() -> bool:
+    return (
+        importlib.util.find_spec("polars_delta") is not None
+        and os.environ.get("POLARS_DELTA_PLANNER") != "deltalake"
+    )
+
+
 def _df_many_types() -> pl.DataFrame:
     return pl.DataFrame(
         {
@@ -1044,7 +1052,12 @@ def test_scan_delta_filter_delta_log_statistics_23780(
         check_column_order=False,
         check_row_order=False,
     )
-    assert "skipping 2 / 3 files" in capfd.readouterr().err
+    err = capfd.readouterr().err
+    boolean_range = "bool" in expr.meta.root_names() and "is_null" not in str(expr)
+    if boolean_range and _scan_delta_is_native():
+        # Kernel keeps no Boolean min/max: the rows are right, nothing is skipped.
+        return
+    assert "skipping 2 / 3 files" in err
 
 
 @pytest.mark.write_disk
@@ -2016,6 +2029,7 @@ def test_scan_delta_aggregates_do_not_load_statistics(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Delta statistics are loose: aggregates neither use nor load them.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
     pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
     DeltaTable.create(tmp_path / "empty", pa.schema([("a", pa.int64())]))
@@ -2033,6 +2047,77 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("polars_delta") is None,
+    reason="polars_delta is not installed",
+)
+@pytest.mark.write_disk
+def test_scan_delta_native_aggregates_do_not_load_statistics(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # The native route keeps the statistics from its first open, but the builder only
+    # turns them into scan statistics when a filter or a statistics request asks.
+    import polars.io.delta._dataset as dataset
+
+    # Strict native: a fallback to deltalake would raise instead of passing quietly.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
+    pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
+    calls: list[list[str]] = []
+    extract = dataset._extract_table_statistics_from_delta_add_actions
+
+    def count(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs["filter_columns"])
+        return extract(*args, **kwargs)
+
+    plmonkeypatch.setattr(
+        dataset, "_extract_table_statistics_from_delta_add_actions", count
+    )
+    q = pl.scan_delta(tmp_path / "t").select(pl.col("a").max(), pl.len())
+    assert q.collect().row(0) == (3, 3)
+    assert pl.concat([q, q]).collect().rows() == [(3, 3), (3, 3)]
+    assert calls == []
+    # Control: a filter does load them.
+    assert pl.scan_delta(tmp_path / "t").filter(pl.col("a") > 2).collect().height == 1
+    assert calls == [["a"]]
+
+
+@pytest.mark.write_disk
+def test_deltalake_scan_input_rows_align(tmp_path: Path) -> None:
+    from polars.io.delta._dataset import _deltalake_scan_input
+
+    for i in range(2):
+        pl.DataFrame({"p": [i] * 3, "x": [i, i + 1, i + 2]}).write_delta(
+            tmp_path, mode="append", delta_write_options={"partition_by": "p"}
+        )
+
+    table = DeltaTable(tmp_path)
+    files = _deltalake_scan_input(
+        table, table_uri=table.table_uri, load_statistics=True, verbose=False
+    ).files
+
+    assert files.columns == [
+        "path",
+        "size",
+        "num_records",
+        "partition",
+        "min",
+        "max",
+        "null_count",
+    ]
+    assert files["size"].to_list() == [Path(p).stat().st_size for p in files["path"]]
+    assert files["num_records"].to_list() == [3, 3]
+    assert files["partition"].struct.field("p").sort().to_list() == [0, 1]
+    for path, p, x_min in zip(
+        files["path"],
+        files["partition"].struct.field("p"),
+        files["min"].struct.field("x"),
+        strict=True,
+    ):
+        assert f"p={p}" in path
+        assert x_min == p
 
 
 @pytest.mark.parametrize("planner", ["deltalake", None])
@@ -2088,11 +2173,19 @@ def test_scan_delta_struct_null_counts_cover_only_some_fields(
         assert sorted(out["a"].to_list()) == rows
 
 
+@pytest.mark.parametrize("planner", ["deltalake", None])
 @pytest.mark.parametrize("odd", ["*", "^.*$", "^o$", "a.b", "a b"])
 @pytest.mark.write_disk
 def test_scan_delta_struct_field_names_are_not_selectors(
-    tmp_path: Path, odd: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    odd: str,
+    planner: str | None,
 ) -> None:
+    if planner is None:
+        monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    else:
+        monkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
     # Field names are data: `*` or `^...$` must not act as a wildcard or a regex when
     # the statistics structs are rebuilt.
     inner = pa.struct([(odd, pa.int64()), ("o", pa.int64())])
