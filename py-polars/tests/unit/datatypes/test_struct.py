@@ -2872,6 +2872,21 @@ def test_struct_supertype_casts_30471() -> None:
     assert out.to_series().to_list() == [{"a": 0, "b": None}, {"a": 7, "b": 8}]
 
 
+def test_struct_supertype_function_inputs() -> None:
+    lf = pl.LazyFrame({"s": [{"a": 1}], "t": [{"b": 3}]})
+    q = lf.select(coalesce=pl.coalesce("s", "t"), concat_arr=pl.concat_arr("s", "t"))
+    st = pl.Struct({"a": pl.Int64, "b": pl.Int64})
+    expected = pl.DataFrame(
+        {
+            "coalesce": [{"a": 1, "b": None}],
+            "concat_arr": [[{"a": 1, "b": None}, {"a": None, "b": 3}]],
+        },
+        schema={"coalesce": st, "concat_arr": pl.Array(st, 2)},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
 def test_struct_supertype_cast_overflow_raises_30471() -> None:
     df = pl.DataFrame(
         {"c": [True], "l": [{"a": Decimal(10**36)}], "r": [{"a": Decimal(1), "b": 1}]},

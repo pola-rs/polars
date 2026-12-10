@@ -303,16 +303,6 @@ fn is_null_shape_of(element: &DataType, needle: &DataType) -> bool {
     }
 }
 
-/// `container` with its elements replaced by `inner`.
-fn with_inner(container: &DataType, inner: DataType) -> DataType {
-    match container {
-        DataType::List(_) => DataType::List(Box::new(inner)),
-        #[cfg(feature = "dtype-array")]
-        DataType::Array(_, width) => DataType::Array(Box::new(inner), *width),
-        _ => unreachable!("a List or Array container"),
-    }
-}
-
 /// Point an `is_in` on a Map at the Map namespace.
 #[cfg(feature = "is_in")]
 fn map_hint(

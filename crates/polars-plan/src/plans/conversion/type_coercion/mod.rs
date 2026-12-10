@@ -791,15 +791,8 @@ impl OptimizationRule for TypeCoercionRule {
                         _ => {},
                     }
 
-                    // A decimal supertype may not hold every value, raise instead of
-                    // producing nulls.
-                    let literal_options = if super_type.leaf_dtype().is_decimal() {
-                        CastOptions::Strict
-                    } else {
-                        CastOptions::NonStrict
-                    };
                     for (e, dtype) in input.iter_mut().zip(dtypes) {
-                        cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
+                        cast_expr_ir(e, &dtype, &super_type, expr_arena, CastOptions::Strict)?;
                     }
                 }
 
@@ -811,6 +804,15 @@ impl OptimizationRule for TypeCoercionRule {
                     options,
                 })
             },
+            AExpr::Function {
+                function: IRFunctionExpr::ListExpr(IRListFunction::Concat),
+                ..
+            } => coerce_concat_inputs(expr_node, expr_arena, schema)?,
+            #[cfg(feature = "dtype-array")]
+            AExpr::Function {
+                function: IRFunctionExpr::ArrayExpr(IRArrayFunction::Concat),
+                ..
+            } => coerce_concat_inputs(expr_node, expr_arena, schema)?,
             #[cfg(all(feature = "temporal", feature = "dtype-duration"))]
             AExpr::Function {
                 function: IRFunctionExpr::TemporalExpr(IRTemporalFunction::Duration(_)),
@@ -1485,7 +1487,11 @@ fn cast_expr_ir(
         return Ok(());
     }
 
-    check_cast(from_dtype, to_dtype)?;
+    let cast_options = supertype_cast_options(from_dtype, to_dtype);
+    // `can_cast_to` rejects struct field changes, which only a strict cast refuses.
+    if cast_options == CastOptions::Strict {
+        check_cast(from_dtype, to_dtype)?;
+    }
 
     if let AExpr::Literal(lv) = expr_arena.get(e.node()) {
         if let Some(literal) = try_inline_literal_cast(lv, to_dtype, options)? {
@@ -1498,7 +1504,7 @@ fn cast_expr_ir(
     e.set_node(expr_arena.add(AExpr::Cast {
         expr: e.node(),
         dtype: to_dtype.clone(),
-        options: supertype_cast_options(from_dtype, to_dtype),
+        options: cast_options,
     }));
     e.set_dtype(to_dtype.clone());
 
@@ -1551,6 +1557,44 @@ fn coerce_function_inputs(
         input,
         options,
     }))
+}
+
+/// Cast the inputs of `concat_list`/`concat_arr` to the planned inner dtype, which the kernels
+/// require of all inputs.
+fn coerce_concat_inputs(
+    node: Node,
+    expr_arena: &mut Arena<AExpr>,
+    schema: &Schema,
+) -> PolarsResult<Option<AExpr>> {
+    let out = try_get_dtype(expr_arena, node, schema)?;
+    let inner = out.inner_dtype().unwrap().clone();
+    if !inner.is_known() {
+        return Ok(None);
+    }
+
+    coerce_function_inputs(node, expr_arena, schema, CastOptions::Strict, |_, dtype| {
+        let is_container = match (&out, dtype) {
+            (DataType::List(_), DataType::List(_)) => true,
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(..), DataType::Array(..)) => true,
+            _ => false,
+        };
+        Ok(Some(if is_container {
+            with_inner(dtype, inner.clone())
+        } else {
+            inner.clone()
+        }))
+    })
+}
+
+/// `container` with its elements replaced by `inner`.
+fn with_inner(container: &DataType, inner: DataType) -> DataType {
+    match container {
+        DataType::List(_) => DataType::List(Box::new(inner)),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => DataType::Array(Box::new(inner), *width),
+        _ => unreachable!("a List or Array container"),
+    }
 }
 
 fn check_cast(from: &DataType, to: &DataType) -> PolarsResult<()> {

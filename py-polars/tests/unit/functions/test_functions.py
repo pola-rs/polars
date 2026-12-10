@@ -624,6 +624,21 @@ def test_coalesce_length_mismatch(engine: EngineType) -> None:
             lf.select(pl.coalesce(*exprs)).collect(engine=engine)
 
 
+def test_coalesce_literal_cast_to_supertype_is_strict() -> None:
+    lf = pl.LazyFrame(
+        {
+            "e": pl.Series(["a", None], dtype=pl.Enum(["a", "b"])),
+            "l": pl.Series([[1], None], dtype=pl.List(pl.Int8)),
+        }
+    )
+    for expr in [pl.coalesce("e", pl.lit("zzz")), pl.coalesce("l", pl.lit([1000]))]:
+        q = lf.select(expr)
+        with pytest.raises(InvalidOperationError, match="conversion from"):
+            q.collect_schema()
+        with pytest.raises(InvalidOperationError, match="conversion from"):
+            q.collect()
+
+
 def test_overflow_diff() -> None:
     df = pl.DataFrame({"a": [20, 10, 30]})
     assert df.select(pl.col("a").cast(pl.UInt64).diff()).to_dict(as_series=False) == {
