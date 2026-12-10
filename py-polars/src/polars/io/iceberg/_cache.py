@@ -511,6 +511,9 @@ class CachingFileIO:
     built-in classes. `stats` counts the cache reads through this wrapper.
     """
 
+    # Cache bytes in new_input() when PyIceberg consults its FileIO cache hook.
+    _read_cached = None
+
     def __init__(self, inner: FileIO, cache: IcebergMetadataFileCache) -> None:
         self._inner = inner
         self._cache = cache

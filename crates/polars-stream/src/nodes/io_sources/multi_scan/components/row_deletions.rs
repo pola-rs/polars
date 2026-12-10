@@ -89,11 +89,13 @@ impl DeletionFilesProvider {
             Some(DeletionFilesList::Iceberg(deletes)) => feature_gated!("parquet", {
                 deletes.validate(Some(selected_sources.len()))?;
 
+                let decryption = config.file_reader_builder.deletion_file_decryption();
                 let reader_builder = delete_reader_builder(
                     Some(Arc::new(Schema::from_iter([
                         (PlSmallStr::from_static("file_path"), DataType::String),
                         (PlSmallStr::from_static("pos"), DataType::Int64),
                     ]))),
+                    decryption.clone(),
                     execution_state,
                     io_metrics.clone(),
                 );
@@ -112,7 +114,12 @@ impl DeletionFilesProvider {
                     };
                     Some(Arc::new(EqualityDeletes::try_new(
                         deletes.clone(),
-                        Box::new(delete_reader_builder(None, execution_state, io_metrics)),
+                        Box::new(delete_reader_builder(
+                            None,
+                            decryption,
+                            execution_state,
+                            io_metrics,
+                        )),
                         config.reader_capabilities()?,
                         config.cast_columns_policy.clone(),
                         default_values.clone(),
@@ -394,6 +401,11 @@ impl DeletionFilesProvider {
 
                             let deletion_load_tasks = Arc::clone(deletion_load_tasks);
                             let data_path = data_paths[scan_source_idx].clone();
+                            let key_metadata = reader_builder
+                                .options
+                                .decryption
+                                .as_ref()
+                                .and_then(|d| d.puffin_key_metadata(path));
                             let path = path.clone();
                             let content_offset = *content_offset;
                             let cloud_options = cloud_options.clone();
@@ -428,7 +440,10 @@ impl DeletionFilesProvider {
                                             }));
 
                                         let puffin_bytes = fetch_bytes_handle.await.unwrap()?;
-                                        load_iceberg_puffin_deletes(puffin_bytes)
+                                        load_iceberg_puffin_deletes(
+                                            puffin_bytes,
+                                            key_metadata.as_deref(),
+                                        )
                                     })
                                     .await?
                                     .get(&dv_path, &data_path, content_offset)
@@ -608,6 +623,7 @@ fn single_pass_scan(
 #[cfg(feature = "parquet")]
 fn delete_reader_builder(
     schema: Option<SchemaRef>,
+    decryption: Option<polars_io::parquet::encryption::ParquetDecryption>,
     execution_state: &crate::execute::StreamingExecutionState,
     io_metrics: Option<Arc<IOMetrics>>,
 ) -> ParquetReaderBuilder {
@@ -622,7 +638,7 @@ fn delete_reader_builder(
             parallel: polars_io::prelude::ParallelStrategy::Auto,
             low_memory: false,
             use_statistics: false,
-            decryption: None,
+            decryption,
         }),
         pipeline_budget: std::sync::OnceLock::new(),
         shared_prefetch_wait_group_slot: Default::default(),
@@ -1095,7 +1111,10 @@ fn group_shared_position_deletes(
     Ok(by_path)
 }
 
-fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinDeletionVectors> {
+fn load_iceberg_puffin_deletes(
+    puffin_bytes: Buffer<u8>,
+    key_metadata: Option<&[u8]>,
+) -> PolarsResult<PuffinDeletionVectors> {
     #[cfg(feature = "python")]
     {
         use std::sync::LazyLock;
@@ -1115,7 +1134,7 @@ fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinD
             }
 
             // `[(offset, referenced data file, positions)]`
-            let blobs = LOAD_FROM_BYTES_FN.call1(py, (puffin_bytes.as_slice(),))?;
+            let blobs = LOAD_FROM_BYTES_FN.call1(py, (puffin_bytes.as_slice(), key_metadata))?;
             let blobs = blobs.bind(py);
 
             blobs

@@ -257,12 +257,15 @@ IcebergPositionDeleteFiles: TypeAlias = (
     dict[int, list[str]] | dict[int, tuple[str, list[tuple[str, bool]]]]
 )
 DeletionFiles: TypeAlias = (
-    tuple[Literal["iceberg"], tuple[IcebergPositionDeleteFiles, dict[int, str]]]
+    tuple[
+        Literal["iceberg"],
+        tuple[IcebergPositionDeleteFiles, Mapping[int, str | tuple[str, int]]],
+    ]
     | tuple[
         Literal["iceberg"],
         tuple[
             IcebergPositionDeleteFiles,
-            dict[int, str],
+            Mapping[int, str | tuple[str, int]],
             # (groups, {source index: (data sequence number, group indices)})
             tuple[list[IcebergEqualityDeleteGroup], dict[int, tuple[int, list[int]]]]
             | None,

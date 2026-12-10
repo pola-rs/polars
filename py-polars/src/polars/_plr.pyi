@@ -2256,6 +2256,11 @@ class PyDecryptionConfiguration:
 
 class PyParquetDecryption:
     @staticmethod
+    def from_iceberg_keys(
+        files: Sequence[tuple[str, bytes, bytes | None]],
+        puffin: Sequence[tuple[str, bytes]],
+    ) -> PyParquetDecryption: ...
+    @staticmethod
     def from_keys(
         footer_key: bytes,
         column_keys: pylist[tuple[str, bytes]],

@@ -116,6 +116,11 @@ def _new_pyiceberg_scan(
             limit=limit,
         )
 
+    if getattr(scan, "encryption_manager", None) is not None and hasattr(
+        scan, "catalog"
+    ):
+        # REST planned tasks may omit file keys.
+        scan.catalog = None
     return with_metadata_file_cache(scan)
 
 
@@ -536,37 +541,34 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
 
 def load_puffin_deletion_file(
     puffin_bytes: bytes,
+    key_metadata: bytes | None = None,
 ) -> list[tuple[int, str, pl.Series]]:
     """The deletion vectors of a Puffin file: `(blob offset, data file, positions)`."""
-    import pyiceberg.table.puffin
-    from pyiceberg.table.deletion_vector import (
-        DeletionVector,
-        _extract_vector_payload,
-    )
+    from pyiceberg.table.deletion_vector import deletion_vectors_from_puffin_file
+    from pyiceberg.table.puffin import PuffinFile
 
     import polars as pl
 
-    puffin = pyiceberg.table.puffin.PuffinFile(puffin_bytes)
+    if key_metadata is not None:
+        from pyiceberg.encryption.key_metadata import StandardKeyMetadata
+        from pyiceberg.encryption.stream import _decrypt_ags1
 
-    out = []
-    for blob in puffin.footer.blobs:
-        if blob.type != "deletion-vector-v1":
-            continue
-        positions = DeletionVector(
-            blob.properties["referenced-data-file"],
-            DeletionVector._deserialize_bitmap(
-                _extract_vector_payload(puffin.get_blob_payload(blob))
-            ),
-        ).to_vector()
-        out.append(
-            (
-                blob.offset,
-                blob.properties["referenced-data-file"],
-                pl.Series(positions, dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
-            )
+        puffin_bytes = _decrypt_ags1(
+            puffin_bytes, StandardKeyMetadata.from_bytes(key_metadata)
         )
-
-    return out
+    puffin = PuffinFile(puffin_bytes)
+    blobs = [blob for blob in puffin.footer.blobs if blob.type == "deletion-vector-v1"]
+    puffin.footer = puffin.footer.model_copy(update={"blobs": blobs})
+    return [
+        (
+            blob.offset,
+            vector.referenced_data_file,
+            pl.Series(vector.to_vector(), dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
+        )
+        for blob, vector in zip(
+            blobs, deletion_vectors_from_puffin_file(puffin), strict=True
+        )
+    ]
 
 
 def filter_for_pyiceberg_reader(

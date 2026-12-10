@@ -163,7 +163,10 @@ def plan_files(
     from pyiceberg.manifest import DataFileContent, ManifestContent
     from pyiceberg.table import DataScan
 
-    if not isinstance(scan, DataScan):
+    if (
+        not isinstance(scan, DataScan)
+        or getattr(scan, "encryption_manager", None) is not None
+    ):
         return list(scan.plan_files())  # type: ignore[arg-type]
 
     catalog = getattr(scan, "catalog", None)

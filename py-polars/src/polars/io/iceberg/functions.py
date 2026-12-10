@@ -20,6 +20,7 @@ from polars.io.iceberg._dataset import (
 if TYPE_CHECKING:
     import pyiceberg.catalog
     import pyiceberg.table
+    from pyiceberg.encryption.kms import KeyManagementClient
 
     import polars.io.iceberg
     from polars._typing import StorageOptionsDict
@@ -39,6 +40,7 @@ def scan_iceberg(
     | polars.io.iceberg.IcebergCatalogConfig
     | str
     | None = None,
+    kms_client: KeyManagementClient | None = None,
     reader_override: Literal["native", "pyiceberg"] | None = None,
     use_metadata_statistics: bool = True,
     fast_deletion_count: bool | None = None,
@@ -90,6 +92,19 @@ def scan_iceberg(
         .. warning::
             Passing a catalog name is considered **unstable**. It may be changed
             at any point without it being considered a breaking change.
+    kms_client
+        PyIceberg key management client for encrypted tables, such as
+        ``pyiceberg.encryption.aws_kms.AwsKeyManagementClient``. A PyIceberg
+        table may already have a client. Configure storage access separately
+        through the table's FileIO or ``storage_options``.
+
+        Encrypted snapshot and incremental append scans require a PyIceberg
+        build with table encryption support. Polars reads the Parquet data
+        and position deletes natively. Scans carrying a KMS client or
+        decrypted file keys cannot be serialized.
+
+        .. warning::
+            Encrypted Iceberg scans are considered **unstable**.
     reader_override
         Overrides the reader used to read the data.
 
@@ -287,6 +302,7 @@ def scan_iceberg(
             )
 
     dataset = IcebergScanResolver(
+        kms_client=kms_client,
         table=IcebergTableWrap(
             table_=NoPickleOption(table),
             table_descriptor_=table_descriptor_,
