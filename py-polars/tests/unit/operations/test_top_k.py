@@ -649,6 +649,13 @@ def test_top_k_union_null() -> None:
     )
 
 
+def test_top_k_dynamic_k_input_done_first() -> None:
+    lf = pl.LazyFrame({"x": [1, 2, 3]})
+    empty = pl.LazyFrame({"x": []}, schema={"x": pl.Int64})
+    out = lf.join(empty, on="x").select(pl.col.x.top_k(pl.len() + 1)).collect()
+    assert_frame_equal(out, pl.DataFrame({"x": []}, schema={"x": pl.Int64}))
+
+
 def test_top_k_dyn_pred_pushdown() -> None:
     df = pl.DataFrame({"x": [1], "y": [1]})
     plan = df.lazy().with_columns(pl.col.x * pl.col.x).sort("y").head(3).explain()
