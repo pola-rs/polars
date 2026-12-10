@@ -445,7 +445,7 @@ struct JoinBase {
 /// State of the query block being executed that its `GROUP BY` binds.
 #[derive(Clone, Default)]
 pub(crate) struct GroupScope {
-    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARK`): in the
+    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARKS`): in the
     /// clauses that run in the group context of the block. Marked calls cannot be nested.
     pub(crate) mark_aggregates: bool,
     /// Whether the inputs of a window function are being parsed. Aggregates there are
@@ -5159,6 +5159,7 @@ impl SQLContext {
 
         // Get `FROM` table/data
         let mut implicit_join_filter: Option<SQLExpr> = None;
+        let mut from_order: Option<Vec<PlSmallStr>> = None;
         let mut lf = if select_stmt.from.is_empty() {
             self.active_relations.clear();
             DataFrame::new(1, vec![])?.lazy()
@@ -5170,8 +5171,10 @@ impl SQLContext {
             self.active_relations = declared_relations(from, &self.catalog_spellings);
             let mut lf = self.execute_from_statement(first)?;
             if from.len() > 1 {
-                implicit_join_filter =
+                let (filter, order) =
                     self.process_implicit_joins(&mut lf, from, &select_stmt.selection)?;
+                implicit_join_filter = filter;
+                from_order = Some(order);
             }
             lf
         };
@@ -5197,6 +5200,23 @@ impl SQLContext {
             &mut bindings,
             Some(select_stmt),
         )?;
+
+        // Restore FROM order after WHERE, so its semi joins still push below the joins.
+        if let Some(from_order) = from_order {
+            let placed: PlIndexSet<PlSmallStr> = from_order
+                .into_iter()
+                .filter(|name| schema.contains(name))
+                .collect();
+            let order: Vec<PlSmallStr> = placed
+                .iter()
+                .chain(schema.iter_names().filter(|name| !placed.contains(*name)))
+                .cloned()
+                .collect();
+            if !order.iter().eq(schema.iter_names()) {
+                lf = lf.select(order.into_iter().map(col).collect::<Vec<_>>());
+                schema = self.get_frame_schema(&mut lf)?;
+            }
+        }
 
         // HAVING is parsed further below but lowered here, against the pre-aggregation
         // frame.
@@ -7223,13 +7243,14 @@ impl SQLContext {
     /// Extracts join predicates from the WHERE clause, joining each additional table with
     /// either an INNER JOIN (cross-table predicates found) or a CROSS JOIN (no predicates).
     /// Tables are joined in the order they become connectable rather than source order.
-    /// Returns the residual WHERE conditions not consumed as join predicates.
+    /// Returns the residual WHERE conditions not consumed as join predicates, and the
+    /// columns of the joined frame in FROM order.
     fn process_implicit_joins(
         &mut self,
         lf: &mut LazyFrame,
         from: &[TableWithJoins],
         where_clause: &Option<SQLExpr>,
-    ) -> PolarsResult<Option<SQLExpr>> {
+    ) -> PolarsResult<(Option<SQLExpr>, Vec<PlSmallStr>)> {
         let first = from.first().unwrap();
         let mut remaining_where = where_clause.clone();
         let mut joined_table_names: Vec<String> = kept_factors(first)
@@ -7267,12 +7288,19 @@ impl SQLContext {
             pending.push((tbl_expr, right, r_name, index));
         }
 
+        let mut item_columns: Vec<(usize, Vec<PlSmallStr>)> = Vec::with_capacity(pending.len() + 1);
+        item_columns.push((
+            0,
+            self.get_frame_schema(lf)?.iter_names().cloned().collect(),
+        ));
+
         // Each round takes the first pending relation with a join predicate against the
         // tables joined so far; relations with no predicate yet are deferred. Genuinely
         // disconnected relations fall through to a cross join, in source order. A LATERAL
         // join waits for the relations before it.
         while !pending.is_empty() {
             let mut left_schema = self.get_frame_schema(lf)?;
+            let columns_before = left_schema.clone();
             // Relations each pending entry brings into scope.
             let pending_relations: Vec<Vec<String>> = pending
                 .iter()
@@ -7401,6 +7429,14 @@ impl SQLContext {
             remaining_where = residual;
 
             let joined_schema = self.get_frame_schema(lf)?;
+            item_columns.push((
+                index,
+                joined_schema
+                    .iter_names()
+                    .filter(|name| !columns_before.contains(name))
+                    .cloned()
+                    .collect(),
+            ));
             self.record_joined_aliases(
                 &r_name,
                 &pending_relations[next],
@@ -7414,7 +7450,13 @@ impl SQLContext {
                     .filter_map(get_table_name),
             );
         }
-        Ok(remaining_where)
+
+        item_columns.sort_by_key(|(index, _)| *index);
+        let from_order = item_columns
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        Ok((remaining_where, from_order))
     }
 
     /// Resolve `Expr::SubPlan` nodes in `exprs` into columns of `lf`, returning the updated
