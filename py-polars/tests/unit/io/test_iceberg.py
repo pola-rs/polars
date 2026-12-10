@@ -9089,6 +9089,13 @@ def test_iceberg_metadata_file_cache_eviction() -> None:
     assert cache.get("b") == b"123456"
     assert stats.evicted == 1
 
+    # Without eviction, the first entries stay.
+    keep = IcebergMetadataFileCache(max_bytes=10, evict=False)
+    keep.put("a", b"123456")
+    keep.put("b", b"123456")
+    assert keep.get("a") == b"123456"
+    assert keep.get("b") is None
+
     # Entries larger than the budget are not stored.
     cache.put("c", b"12345678901", stats)
     assert cache.get("c") is None

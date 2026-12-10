@@ -10835,95 +10835,60 @@ def test_call_rewrite_data_files_older_spec(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
-def test_overwrite_commit_reads_each_manifest_once(
+def test_replace_commit_reads_each_manifest_once(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from concurrent.futures import ThreadPoolExecutor
+    from pyiceberg.io import FileIO
 
-    import pyiceberg
-    from pyiceberg.manifest import ManifestFile
-    from pyiceberg.utils.concurrent import ExecutorFactory
-
+    import polars.io.iceberg._cache as cache
     import polars.io.iceberg._sink as sink
-    from polars._utils.various import parse_version
-    from tests.unit.io.test_iceberg import _add_position_deletes
 
+    commit_file_io = cache.commit_file_io
+    fetch, read = cache.CachedInputFile._fetch, cache.CachedInputFile._bytes
+    ios: list[Any] = []
+    fetched: list[tuple[Any, str]] = []
+    reads: list[tuple[Any, str]] = []
+
+    def spy(inner: Any) -> Any:
+        ios.append(commit_file_io(inner))
+        return ios[-1]
+
+    def counted_fetch(self: Any) -> bytes:
+        fetched.append((self._cache, Path(self.location).name))
+        return fetch(self)
+
+    def counted_read(self: Any) -> bytes:
+        reads.append((self._cache, Path(self.location).name))
+        return read(self)
+
+    monkeypatch.setattr(cache, "commit_file_io", spy)
+    monkeypatch.setattr(sink, "commit_file_io", spy)
+    monkeypatch.setattr(cache.CachedInputFile, "_fetch", counted_fetch)
+    monkeypatch.setattr(cache.CachedInputFile, "_bytes", counted_read)
     ctx = lake_ctx(lake)
-    ctx.execute("CREATE TABLE p (k INT, g VARCHAR) PARTITION BY (g)")
-    ctx.execute("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
-    ctx.execute("INSERT INTO p VALUES (3, 'a')")
-    ctx.execute("INSERT INTO p VALUES (6, 'b')")
-    a = next(f for f in live_files(lake, "tpch", "p") if f.partition[0] == "a")
-    table = lake.load_table(("tpch", "p"))
-    _add_position_deletes(table, {a.file_path: [0]}, partition=a.partition)
-    ctx.execute("ALTER TABLE p SET PARTITIONED BY (k)")
-    ctx.execute("INSERT INTO p VALUES (4, 'c'), (5, 'c')")
-    # Two data manifests partly removed, one wholly, one pruned, a delete manifest kept.
-    removed = [f for f in live_files(lake, "tpch", "p") if f.partition[0] in ("a", 4)]
-    assert len(removed) == 3
-    fetch = ManifestFile.fetch_manifest_entry
-    reads: list[str] = []
-
-    def counted(self: ManifestFile, *args: Any, **kwargs: Any) -> Any:
-        reads.append(self.manifest_path)
-        return fetch(self, *args, **kwargs)
-
-    def key(e: Any) -> tuple[Any, ...]:
-        path = e.data_file.file_path
-        return (e.status, e.sequence_number, e.file_sequence_number, path)
-
-    def staged(*, once: bool) -> tuple[list[Any], list[Any]]:
-        table = lake.load_table(("tpch", "p"))
-        producer = table.transaction().update_snapshot().overwrite()
-        for data_file in removed:
-            producer.delete_data_file(data_file)
-        if once:
-            sink._read_manifests_once(producer)
-        producer._build_delete_files_partition_predicate()
-        reads.clear()
-        with monkeypatch.context() as m:
-            m.setattr(ManifestFile, "fetch_manifest_entry", counted)
-            deleted_entries = producer._deleted_entries()
-            existing = producer._existing_manifests()
-        assert {e.snapshot_id for e in deleted_entries} == {producer._snapshot_id}
-        deleted = [key(e) for e in deleted_entries]
-        if once and parse_version(pyiceberg.__version__)[:2] == (0, 12):
-            # Each selected manifest once, the two partly removed ones again.
-            assert sorted(set(reads)) == sorted(reads[:4])
-            assert len(reads) == 6
-        kept = [
-            (
-                m.partition_spec_id,
-                m.content,
-                m.existing_files_count,
-                m.min_sequence_number,
-                sorted(
-                    (e.snapshot_id, *key(e)) for e in m.fetch_manifest_entry(table.io)
-                ),
-            )
-            for m in existing
-        ]
-        return deleted, kept
-
-    # One worker: PyIceberg's own evaluators are not thread-safe.
-    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as m:
-        m.setattr(ExecutorFactory, "_instance", pool)
-        assert staged(once=True) == staged(once=False)
-
-    # Both overwrite commits use it.
-    calls = []
-    install = sink._read_manifests_once
-
-    def spy(producer: Any) -> None:
-        calls.append(producer)
-        install(producer)
-
-    monkeypatch.setattr(sink, "_read_manifests_once", spy)
-    expected = [(k, "d" if k == 5 else g) for k, g in table_rows(lake, "tpch", "p")]
-    ctx.execute("UPDATE p SET g = 'd' WHERE k = 5")
+    ctx.execute("CREATE TABLE p (k INT)")
+    for k in range(3):
+        ctx.execute(f"INSERT INTO p VALUES ({k})")
+    ctx.execute("UPDATE p SET k = 10 WHERE k = 0")
     ctx.execute(rewrite_all("p"))
-    assert len(calls) == 2
-    assert table_rows(lake, "tpch", "p") == expected
+    table = lake.load_table(("tpch", "p"))
+    pl.LazyFrame({"k": [7]}, schema={"k": pl.Int32}).sink_iceberg(
+        table, mode="overwrite"
+    )
+    assert len(ios) == 3
+    for commit_io in ios:
+        commit_cache = commit_io.cache
+        names = [n for c, n in fetched if c is commit_cache]
+        read_names = [n for c, n in reads if c is commit_cache]
+        # Also for catalogs that check the table's FileIO.
+        assert isinstance(commit_io, FileIO)
+        # Released after the commit.
+        assert len(commit_cache) == 0
+        # From storage once, and manifests, not only lists, again from memory.
+        assert len(names) == len(set(names))
+        assert any(read_names.count(n) > 1 for n in names if not n.startswith("snap-"))
+    assert not isinstance(table.io, cache.CachingFileIO)
+    assert table_rows(lake, "tpch", "p") == [(7,)]
 
 
 @pytest.mark.write_disk
