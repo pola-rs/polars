@@ -89,7 +89,7 @@ pub fn cancel_running_statements() {
 pub struct ReaderBuilder {
     config: Arc<DatabaseScanConfig>,
     /// The columns of the scan: the projected ones of the planned schema.
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     /// [`Self::compute_fingerprint`], taken once: it hashes every partition's SQL, and is asked
     /// on every comparison of plans.
     fingerprint: u64,
@@ -98,11 +98,11 @@ pub struct ReaderBuilder {
 #[derive(Serialize, Deserialize)]
 struct SerializedBuilder {
     config: Arc<DatabaseScanConfig>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 impl ReaderBuilder {
-    pub fn new(config: Arc<DatabaseScanConfig>, schema: SchemaRef) -> Self {
+    pub fn new(config: Arc<DatabaseScanConfig>, schema: Arc<Schema>) -> Self {
         let fingerprint = Self::compute_fingerprint(&config, &schema);
         Self {
             config,
@@ -111,7 +111,7 @@ impl ReaderBuilder {
         }
     }
 
-    fn compute_fingerprint(config: &DatabaseScanConfig, schema: &SchemaRef) -> u64 {
+    fn compute_fingerprint(config: &DatabaseScanConfig, schema: &Arc<Schema>) -> u64 {
         let mut h = polars_utils::aliases::PlFixedStateQuality::default().build_hasher();
         config.hash(&mut h);
         for name in schema.iter_names() {
@@ -405,7 +405,7 @@ impl Drop for Shared {
 /// One execution of a scan. Releasing it stops readers that wait for a session.
 struct Scan {
     shared: Arc<Shared>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 impl Drop for Scan {
@@ -435,7 +435,7 @@ fn count_buffer_bytes() -> PolarsResult<usize> {
 pub struct PartitionReader {
     shared: Arc<Shared>,
     /// The columns of the scan.
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     index: usize,
     partition: Arc<CompiledPartition>,
     n_rows: Mutex<Option<u64>>,

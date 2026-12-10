@@ -7,7 +7,7 @@ use polars_async::executor::{AbortOnDropHandle, TaskMetricAggregator};
 use polars_async::primitives::connector;
 use polars_async::primitives::wait_group::WaitToken;
 use polars_core::prelude::PlHashMap;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::RowIndex;
 use polars_plan::dsl::{
@@ -85,9 +85,9 @@ pub(super) struct StartReaderArgsConstant {
     pub(super) file_row_position: Option<PlSmallStr>,
     pub(super) source_metadata: SourceMetadata,
     pub(super) hive_parts: Option<Arc<HivePartitionsDf>>,
-    pub(super) final_output_schema: SchemaRef,
+    pub(super) final_output_schema: Arc<Schema>,
     /// See `MultiScanConfig::output_schema_after_predicate`.
-    pub(super) output_schema_after_predicate: Option<SchemaRef>,
+    pub(super) output_schema_after_predicate: Option<Arc<Schema>>,
     pub(super) reader_capabilities: ReaderCapabilities,
     pub(super) file_projection_builder: ProjectionBuilder,
     pub(super) cast_columns_policy: CastColumnsPolicy,

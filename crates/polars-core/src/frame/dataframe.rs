@@ -6,7 +6,7 @@ use polars_utils::broadcast::broadcast_len;
 
 use super::validation::validate_columns_slice;
 use crate::frame::column::Column;
-use crate::schema::{Schema, SchemaRef};
+use crate::schema::Schema;
 
 /// A contiguous growable collection of [`Column`]s that have the same length.
 ///
@@ -87,7 +87,7 @@ pub struct DataFrame {
     /// All columns must have length equal to `self.height`.
     columns: Vec<Column>,
     /// Cached schema. Must be cleared if column names / dtypes in `self.columns` change.
-    cached_schema: OnceLock<SchemaRef>,
+    cached_schema: OnceLock<Arc<Schema>>,
 }
 
 impl Default for DataFrame {
@@ -240,7 +240,7 @@ impl DataFrame {
     }
 
     /// Create an empty `DataFrame` with empty columns as per the `schema`.
-    pub fn empty_with_arc_schema(schema: SchemaRef) -> Self {
+    pub fn empty_with_arc_schema(schema: Arc<Schema>) -> Self {
         let mut df = DataFrame::empty_with_schema(&schema);
         unsafe { df.set_schema(schema) };
         df
@@ -328,7 +328,7 @@ impl DataFrame {
     ///
     /// # Panics
     /// Panics if there are duplicate column names.
-    pub fn schema(&self) -> &SchemaRef {
+    pub fn schema(&self) -> &Arc<Schema> {
         let out = self.cached_schema.get_or_init(|| {
             Arc::new(
                 Schema::from_iter_check_duplicates(
@@ -346,7 +346,7 @@ impl DataFrame {
     }
 
     #[inline]
-    pub fn cached_schema(&self) -> Option<&SchemaRef> {
+    pub fn cached_schema(&self) -> Option<&Arc<Schema>> {
         self.cached_schema.get()
     }
 
@@ -355,7 +355,7 @@ impl DataFrame {
     /// # Safety
     /// Schema must match the columns in `self`.
     #[inline]
-    pub unsafe fn set_schema(&mut self, schema: SchemaRef) -> &mut Self {
+    pub unsafe fn set_schema(&mut self, schema: Arc<Schema>) -> &mut Self {
         self.cached_schema = schema.into();
         self
     }
@@ -365,7 +365,7 @@ impl DataFrame {
     /// # Safety
     /// Schema must match the columns in `self`.
     #[inline]
-    pub unsafe fn with_schema(mut self, schema: SchemaRef) -> Self {
+    pub unsafe fn with_schema(mut self, schema: Arc<Schema>) -> Self {
         self.cached_schema = schema.into();
         self
     }
@@ -375,7 +375,7 @@ impl DataFrame {
     /// # Safety
     /// Schema must match the columns in `self`.
     #[inline]
-    pub unsafe fn set_opt_schema(&mut self, schema: Option<SchemaRef>) -> &mut Self {
+    pub unsafe fn set_opt_schema(&mut self, schema: Option<Arc<Schema>>) -> &mut Self {
         if let Some(schema) = schema {
             unsafe { self.set_schema(schema) };
         }

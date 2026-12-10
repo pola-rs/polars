@@ -516,7 +516,7 @@ fn is_mariadb(session: &mut dyn DatabaseSession) -> bool {
 /// Polars first needs the schema. Partitions and SQL are left to [`compile_scan`].
 pub fn resolve_scan(
     options: Arc<DatabaseScanOptions>,
-    user_schema: Option<SchemaRef>,
+    user_schema: Option<Arc<Schema>>,
 ) -> PolarsResult<DatabaseScanConfig> {
     let object = object_info(&options.connection)?;
     let dialect = detect_dialect(&options.connection, options.dialect, object.as_ref())?;
@@ -725,7 +725,7 @@ pub fn resolve_scan(
     let mut resolution: Option<Vec<String>> = None;
     let mut mixed_found: Vec<PlSmallStr> = Vec::new();
     let mut bigquery_sampled_schema = Schema::default();
-    let schema: SchemaRef;
+    let schema: Arc<Schema>;
     // the query columns SQL Server declares `money` or `smallmoney`
     let mut money_columns: PlHashMap<PlSmallStr, String> = PlHashMap::default();
     let volatility_unchecked = user_schema.is_some();

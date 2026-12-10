@@ -1,8 +1,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use polars_buffer::Buffer;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_utils::aliases::PlIndexSet;
 use polars_utils::arena::Arena;
@@ -80,7 +81,7 @@ pub trait DslResolverTrait {
         #[cfg(feature = "python")] py_node_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
-    ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>>;
+    ) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>>;
 
     fn resolve_dsl(
         &self,
@@ -88,7 +89,7 @@ pub trait DslResolverTrait {
         filters_eir: Buffer<ExprIR>,
         existing_resolved_version_key: Option<PlSmallStr>,
         expr_arena: &Arena<AExpr>,
-        resolver_schema: SchemaRef,
+        resolver_schema: Arc<Schema>,
         #[cfg(feature = "python")] py_node_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
@@ -113,7 +114,7 @@ impl DslResolverTrait for DslResolver {
         #[cfg(feature = "python")] py_node_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
-    ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
+    ) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>> {
         match &self.variant {
             #[cfg(feature = "python")]
             DslResolverVariant::Python(py_resolver) => {
@@ -131,7 +132,7 @@ impl DslResolverTrait for DslResolver {
         filters_eir: Buffer<ExprIR>,
         existing_resolved_version_key: Option<PlSmallStr>,
         expr_arena: &Arena<AExpr>,
-        resolver_schema: SchemaRef,
+        resolver_schema: Arc<Schema>,
         #[cfg(feature = "python")] py_node_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
