@@ -237,6 +237,8 @@ async fn finish_initialize_multi_scan_pipeline(
                 && reader_capabilities.contains(ReaderCapabilities::NEGATIVE_PRE_SLICE)
                 && (config.row_index.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::ROW_INDEX))
+                // Post positions and a row index moved to post need a resolved slice start.
+                && !config.needs_physical_position()
                 && (config.deletion_files.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::EXTERNAL_FILTER_MASK))
                 && (!config.file_reader_builder.may_be_compressed_file()
@@ -544,6 +546,8 @@ async fn finish_initialize_multi_scan_pipeline(
             skip_files_mask,
             extra_ops,
             constant_args: StartReaderArgsConstant {
+                file_row_position: config.file_row_position.clone(),
+                source_metadata: config.source_metadata.clone(),
                 hive_parts,
                 final_output_schema,
                 output_schema_after_predicate,

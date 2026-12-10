@@ -2701,6 +2701,21 @@ fn set_scan_projection(
         Arc::make_mut(&mut file_info.schema).shift_remove(&name);
     }
 
+    if let Some(name) = unified_scan_args
+        .file_row_position
+        .take_if(|name| !projection_schema.contains(name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&name);
+    }
+
+    if let Some(file_ids) = unified_scan_args
+        .source_metadata
+        .file_ids
+        .take_if(|f| !projection_schema.contains(&f.name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&file_ids.name);
+    }
+
     unified_scan_args.projection = Some(
         projection_schema
             .iter_names()
@@ -2717,7 +2732,7 @@ fn set_scan_projection(
                     return false;
                 }
 
-                true
+                !unified_scan_args.derived_columns().any(|(n, _)| n == name)
             })
             .cloned()
             .collect(),

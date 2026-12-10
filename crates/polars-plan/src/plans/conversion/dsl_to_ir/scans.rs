@@ -188,6 +188,25 @@ pub(super) async fn dsl_to_ir(
             schema.insert_at_index(schema.len(), file_path_col.clone(), DataType::String)?;
         }
 
+        #[cfg(feature = "parquet")]
+        let is_parquet = matches!(&*scan_type, FileScanDsl::Parquet { .. });
+        #[cfg(not(feature = "parquet"))]
+        let is_parquet = false;
+        // Per-source values follow the given sources, so none may expand.
+        polars_ensure!(
+            unified_scan_args.source_metadata.is_empty() || !unified_scan_args.expand_paths,
+            InvalidOperation: "per-source values need path expansion disabled"
+        );
+        if unified_scan_args.derived_columns().next().is_some() {
+            unified_scan_args.resolve_derived_columns(
+                is_parquet,
+                sources.len(),
+                Arc::make_mut(&mut file_info.schema),
+                false,
+                &[],
+            )?;
+        }
+
         unified_scan_args.projection = if let Some(file_schema) = file_info.reader_schema.as_ref() {
             maybe_init_projection_excluding_hive(
                 file_schema,
@@ -651,12 +670,17 @@ pub(crate) async fn planning_footers(
         None => ColumnMatching::ByName(&file_columns),
     };
     let metadata: Vec<_> = metadata_per_source.iter_resolved().collect();
-    let columns = parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    let mut columns =
+        parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    // A mapping can give a file column the name of a computed column.
+    for (name, _) in unified_scan_args.derived_columns() {
+        columns.remove(name);
+    }
     (metadata_per_source, columns)
 }
 
 /// The columns of `schema`, the scan's output schema, that come from the files: without
-/// the row index and file path columns, which a file's column of the same name must not
+/// the row index, file path and computed columns, which a file's column of the same name must not
 /// give its statistics to.
 #[cfg(feature = "parquet")]
 fn file_column_schema<'a>(
@@ -667,11 +691,15 @@ fn file_column_schema<'a>(
 
     let row_index = unified_scan_args.row_index.as_ref().map(|r| &r.name);
     let file_path = unified_scan_args.include_file_paths.as_ref();
-    if row_index.is_none() && file_path.is_none() {
+    let mut derived = unified_scan_args
+        .derived_columns()
+        .map(|(name, _)| name)
+        .peekable();
+    if row_index.is_none() && file_path.is_none() && derived.peek().is_none() {
         return Cow::Borrowed(schema);
     }
     let mut schema = schema.clone();
-    for name in row_index.into_iter().chain(file_path) {
+    for name in row_index.into_iter().chain(file_path).chain(derived) {
         schema.remove(name);
     }
     Cow::Owned(schema)

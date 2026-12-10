@@ -718,6 +718,8 @@ where
         missing_columns_policy: _,
         extra_columns_policy: _,
         include_file_paths: _,
+        file_row_position: _,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions: _,
@@ -751,6 +753,8 @@ where
             .map(|i| IdxSize::try_from(i).unwrap())
             .collect::<Vec<_>>()
     });
+
+    source_metadata.select_sources(selected_path_indices.clone());
 
     *deletion_files = deletion_files.take().and_then(|x| match x {
         DeletionFilesList::Iceberg(deletions) => {
