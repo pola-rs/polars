@@ -271,7 +271,7 @@ pub fn hash_dtype<H: Hasher>(dtype: &DataType, h: &mut H) {
         },
         DataType::Struct(fields) => {
             fields.len().hash(h);
-            for f in fields {
+            for f in fields.iter_field_refs() {
                 f.name().hash(h);
                 hash_dtype(f.dtype(), h);
             }
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn dtype_hash_covers_parameters() {
-        let struct_of = DataType::Struct;
+        let struct_of = |fields| DataType::new_struct(fields);
         let int = |name: &str| Field::new(name.into(), DataType::Int64);
         let pairs = [
             (DataType::Decimal(10, 2), DataType::Decimal(10, 4)),

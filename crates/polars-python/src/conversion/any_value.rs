@@ -764,6 +764,7 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), val.dtype()));
             vals.push(val);
         }
+        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -779,6 +780,7 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
+        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -797,6 +799,7 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
+        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
