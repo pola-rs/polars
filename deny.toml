@@ -21,10 +21,6 @@ ignore = [
   { crate = "serde@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
   { crate = "serde_core@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
   { crate = "serde_derive@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
-
-  # ecdsa 0.17.0 was yanked for a P-521 prehash bug (RustCrypto/signatures#1532). We only
-  # use it for P-256 (via aws-sigv4). Bump to 0.17.1 once it passes min-publish-age (2027-01-13).
-  { crate = "ecdsa@0.17.0", reason = "yanked for a P-521 bug, we only use P-256; RustCrypto/signatures#1532" },
 ]
 
 [licenses]
