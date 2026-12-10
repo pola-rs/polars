@@ -51,6 +51,8 @@ argument to `collect`
 
 {{code_block('user-guide/lazy/execution','stream',['scan_csv','collect'])}}
 
+See [Spilling to disk](spilling.md) for how the streaming engine uses memory and disk.
+
 ### Execution on a partial dataset
 
 While you're writing, optimizing or checking your query on a large dataset, querying all available
