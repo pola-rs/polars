@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -191,7 +192,7 @@ impl OptimizationRule for TypeCoercionRule {
                                 );
                             },
 
-                            Err(_) => {},
+                            Ok(true) | Err(_) => {},
                         }
                     }
                 }
