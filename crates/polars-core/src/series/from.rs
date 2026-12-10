@@ -863,6 +863,7 @@ unsafe fn to_physical_and_dtype(
         | ArrowDataType::Decimal256(_, _)
         | ArrowDataType::Date64
         | ArrowDataType::Union(_)
+        | ArrowDataType::LargeUnion(_)
         | ArrowDataType::Map(_, _)
         | ArrowDataType::Interval(_)) => {
             let dt = dt.clone();
