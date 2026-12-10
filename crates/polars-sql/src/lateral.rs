@@ -36,6 +36,7 @@ use sqlparser::ast::{
 
 use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
+use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
@@ -239,16 +240,11 @@ impl VisitorMut for AggregateColumns<'_> {
 
 /// Whether an aggregate is 0 over no rows rather than NULL.
 fn zero_over_no_rows(ctx: &SQLContext, aggregate: &SQLExpr) -> bool {
-    use PolarsSQLFunctions::*;
     let SQLExpr::Function(function) = aggregate else {
         return false;
     };
-    match PolarsSQLFunctions::try_from_sql(function, ctx) {
-        Ok(Count | CountIf | Total) => true,
-        #[cfg(feature = "approx_unique")]
-        Ok(ApproxCountDistinct) => true,
-        _ => false,
-    }
+    PolarsSQLFunctions::try_from_sql(function, ctx)
+        .is_ok_and(|f| f.value_over_no_rows() == Some(ValueOverNoRows::Zero))
 }
 
 /// Puts the domain table in front of the first FROM item.

@@ -39,7 +39,9 @@ use sqlparser::tokenizer::Span;
 
 use crate::context::{is_correlated_result_col, is_using_left_key};
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
-use crate::group_context::{has_marked_aggregate, is_marked_aggregate, mark_aggregate};
+use crate::group_context::{
+    ValueOverNoRows, has_marked_aggregate, is_marked_aggregate, mark_aggregate,
+};
 use crate::grouping_sets::MAX_GROUPING_ARGS;
 use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
 use crate::literal_folding::fold_scalar;
@@ -1737,11 +1739,21 @@ impl PolarsSQLFunctions {
         ctx: &SQLContext,
         call: &Expr,
     ) -> PolarsResult<bool> {
+        Ok(Self::aggregate_call_over_no_rows(function, ctx, call)?.is_some())
+    }
+
+    /// The value over no rows of `call`, if it is an aggregate call (see [`Self::is_aggregate_call`]).
+    pub(crate) fn aggregate_call_over_no_rows(
+        function: &SQLFunction,
+        ctx: &SQLContext,
+        call: &Expr,
+    ) -> PolarsResult<Option<ValueOverNoRows>> {
         Ok(match Self::try_from_sql(function, ctx)? {
             Self::Udf(_) => {
                 matches!(call, Expr::AnonymousFunction { options, .. } if options.returns_scalar())
+                    .then_some(ValueOverNoRows::Unknown)
             },
-            function => function.is_builtin_aggregate(),
+            function => function.value_over_no_rows(),
         })
     }
 
@@ -1756,20 +1768,26 @@ impl PolarsSQLFunctions {
 
     /// Whether this is a SQL aggregate function when called without OVER.
     pub(crate) fn is_builtin_aggregate(&self) -> bool {
+        self.value_over_no_rows().is_some()
+    }
+
+    /// The value over no rows of this SQL aggregate function; `None` if it is not one.
+    pub(crate) fn value_over_no_rows(&self) -> Option<ValueOverNoRows> {
         use PolarsSQLFunctions::*;
-        match self {
-            #[cfg(feature = "approx_quantile")]
-            ApproxQuantile => true,
+        Some(match self {
             #[cfg(feature = "approx_unique")]
-            ApproxCountDistinct => true,
-            ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | Count | CountIf
-            | CovarPop | CovarSamp | First | Last | Max | MaxBy | Median | Min | MinBy
-            | PercentileCont | PercentileDisc | QuantileCont | QuantileDisc | StdDev
-            | StringAgg | Sum | Total | Variance => true,
+            ApproxCountDistinct => ValueOverNoRows::Zero,
+            Count | CountIf | Total => ValueOverNoRows::Zero,
+            #[cfg(feature = "approx_quantile")]
+            ApproxQuantile => ValueOverNoRows::Null,
+            ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | CovarPop | CovarSamp
+            | First | Last | Max | MaxBy | Median | Min | MinBy | PercentileCont
+            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StringAgg | Sum
+            | Variance => ValueOverNoRows::Null,
             // Without OVER, FIRST_VALUE is FIRST.
-            FirstValue => true,
-            _ => false,
-        }
+            FirstValue => ValueOverNoRows::Null,
+            _ => return None,
+        })
     }
 }
 
@@ -4073,7 +4091,9 @@ impl SQLFunctionVisitor<'_> {
         // when it is an aggregate, whose value need not be computed.
         let e = match e {
             Expr::Literal(_) => name,
-            e if is_marked_aggregate(&e) => mark_aggregate(name.first()),
+            e if is_marked_aggregate(&e) => {
+                mark_aggregate(name.first(), ValueOverNoRows::Unchanged)
+            },
             e => when(e.is_null()).then(name.clone()).otherwise(name),
         };
         self.apply_window_spec(e)

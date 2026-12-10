@@ -445,7 +445,7 @@ struct JoinBase {
 /// State of the query block being executed that its `GROUP BY` binds.
 #[derive(Clone, Default)]
 pub(crate) struct GroupScope {
-    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARK`): in the
+    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARKS`): in the
     /// clauses that run in the group context of the block. Marked calls cannot be nested.
     pub(crate) mark_aggregates: bool,
     /// Whether the inputs of a window function are being parsed. Aggregates there are
