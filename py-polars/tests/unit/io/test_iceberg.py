@@ -1,6 +1,7 @@
 # mypy: disable-error-code="attr-defined"
 from __future__ import annotations
 
+import contextlib
 import copy
 import gzip
 import io
@@ -85,6 +86,7 @@ from polars.io.iceberg._sink import (
     _SINK_UUID_PROPERTY,
     IcebergSinkState,
     PlIcebergPathProviderConfig,
+    _HandBack,
 )
 from polars.io.iceberg._utils import (
     _convert_predicate,
@@ -95,13 +97,6 @@ from polars.io.iceberg._utils import (
 )
 from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.io.conftest import normalize_path_separator_pl
-from tests.unit.io.iceberg_utils import (
-    format_file_uri_iceberg,
-    iceberg_path_fixture,  # noqa: F401
-    new_iceberg_scan_resolver,
-    new_iceberg_table,
-    sqlcatalog_uses_null_pool_connections,  # noqa: F401
-)
 from tests.unit.io.test_scan_row_deletion import write_position_deletes  # noqa: F401
 
 
@@ -171,6 +166,57 @@ with warnings.catch_warnings():
     from pyiceberg.io.pyarrow import schema_to_pyarrow
 
 
+@pytest.fixture(autouse=True)
+def sqlcatalog_uses_null_pool_connections(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    # note: SqlCatalog is sqlite-backed, and pyiceberg builds its engine with
+    # a SingletonThreadPool that can raise a ResourceWarning on test shutdown;
+    # we ensure it uses a NullPool instead, resolving the connection "leak"
+    import pyiceberg.catalog.sql as pyiceberg_sql
+    from sqlalchemy.pool import NullPool
+
+    tmp_path = tmp_path_factory.mktemp("iceberg_catalogs")
+    original_create_engine = pyiceberg_sql.create_engine
+    counter = itertools.count()
+
+    def create_engine(url: str, **kwargs: Any) -> Any:
+        if url == "sqlite:///:memory:":
+            # need to use a file-backed catalog, otherwise NullPool connections
+            # will be working with different in-memory databases on each call
+            url = f"sqlite:///{tmp_path}/catalog_{next(counter)}.db"
+
+        kwargs["poolclass"] = NullPool
+        return original_create_engine(url, **kwargs)
+
+    monkeypatch.setattr(pyiceberg_sql, "create_engine", create_engine)
+
+
+def new_iceberg_scan_resolver(
+    source: str | pyiceberg.table.Table,
+) -> IcebergScanResolver:
+    return IcebergScanResolver(
+        table=IcebergTableWrap(
+            table_=NoPickleOption(
+                source if isinstance(source, pyiceberg.table.Table) else None
+            ),
+            table_descriptor_=source
+            if not isinstance(source, pyiceberg.table.Table)
+            else None,
+            serializer=IcebergScanTableSerializer(),
+            iceberg_storage_properties=None,
+        ),
+        snapshot_id=None,
+        from_snapshot_id_exclusive=None,
+        to_snapshot_id_inclusive=None,
+        reader_override=None,
+        use_metadata_statistics=True,
+        fast_deletion_count=False,
+        use_pyiceberg_filter=True,
+    )
+
+
 def resolve_scan(
     tbl: pyiceberg.table.Table, **kwargs: Any
 ) -> tuple[pl.LazyFrame, dict[str, Any]]:
@@ -205,6 +251,37 @@ def resolved_table_statistics(
     return pl.read_ipc_stream(bytes(frame))
 
 
+def new_iceberg_table(
+    tmp_path: Path,
+    *,
+    schema: IcebergSchema,
+    partition_spec: PartitionSpec | None = None,
+    sort_order: SortOrder | None = None,
+    name: str = "table",
+    properties: dict[str, str] | None = None,
+    catalog_properties: dict[str, str] | None = None,
+) -> tuple[pyiceberg.table.Table, SqlCatalog]:
+    # `catalog_properties` are passed to the tables' FileIO, as vended credentials.
+    catalog = SqlCatalog(
+        "default",
+        uri=f"sqlite:///{tmp_path / 'iceberg_catalog.sqlite'}",
+        warehouse=format_file_uri_iceberg(tmp_path),
+        **(catalog_properties or {}),
+    )
+    namespace = uuid.uuid4().bytes.hex()
+    catalog.create_namespace(namespace)
+
+    create_table_kwargs: dict[str, Any] = {"properties": properties or {}}
+    if partition_spec is not None:
+        create_table_kwargs["partition_spec"] = partition_spec
+    if sort_order is not None:
+        create_table_kwargs["sort_order"] = sort_order
+
+    return catalog.create_table(
+        (namespace, name), schema, **create_table_kwargs
+    ), catalog
+
+
 def nested_field_by_path(
     field_path: list[str], field_ids: Iterator[int]
 ) -> NestedField:
@@ -230,6 +307,34 @@ def nested_cell(field_path: list[str], value: Any) -> Any:
     if len(field_path) == 1:
         return value
     return {field_path[1]: nested_cell(field_path[1:], value)}
+
+
+# PyIceberg on Windows uses `file://C:/` rather than `file:///C:/`.
+def format_file_uri_iceberg(absolute_local_path: str | Path) -> str:
+    absolute_local_path = str(absolute_local_path)
+
+    if sys.platform == "win32":
+        assert absolute_local_path[0].isalpha()
+        assert absolute_local_path[1] == ":"
+        p = absolute_local_path.replace("\\", "/")
+        return f"file://{p}"
+
+    assert absolute_local_path.startswith("/")
+    return f"file://{absolute_local_path}"
+
+
+@pytest.fixture
+def iceberg_path(io_files_path: Path) -> str:
+    # Iceberg requires absolute paths, so we'll symlink
+    # the test table into /tmp/iceberg/t1/
+    Path("/tmp/iceberg").mkdir(parents=True, exist_ok=True)
+    current_path = Path(__file__).parent.resolve()
+
+    with contextlib.suppress(FileExistsError):
+        os.symlink(f"{current_path}/files/iceberg-table", "/tmp/iceberg/t1")  # noqa: PTH211
+
+    iceberg_path = io_files_path / "iceberg-table" / "metadata" / "v2.metadata.json"
+    return format_file_uri_iceberg(f"{iceberg_path.resolve()}")
 
 
 @pytest.mark.slow
@@ -923,6 +1028,7 @@ def test_sink_iceberg_overwrite_filter_keeps_deleted_rows_30616(tmp_path: Path) 
     assert _scan_sorted(tbl).rows() == [(3, "c"), (9, "z")]
 
 
+@pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("rows_per_file", "overwrite_filter", "deleted"),
@@ -1050,8 +1156,8 @@ def test_sink_iceberg_overwrite_rejected_removes_rewritten_files(
 @pytest.mark.write_disk
 def test_sink_iceberg_overwrite_whole_files_from_metadata(tmp_path: Path) -> None:
     tbl, path = _one_file_table(tmp_path)
-    # a delete file not limited to one data file, which the native reader refuses
-    tbl = _add_position_deletes(tbl, {path: [0]}, path_bounds=False)
+    # A delete file the native reader refuses.
+    tbl = _add_position_deletes(tbl, {path: [-1]})
 
     pl.LazyFrame({"k": [9], "v": ["z"]}).sink_iceberg(
         tbl, mode="overwrite", overwrite_filter="k >= 1"
@@ -1211,6 +1317,7 @@ def _overwrite_filter_table(
     return tbl, df
 
 
+@pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "predicate",
@@ -1860,6 +1967,7 @@ _ICEBERG_TEMPORAL_SORT_TRANSFORMS: list[Any] = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("partitioned", [False, True])
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize("nulls_last", [False, True])
@@ -3317,6 +3425,16 @@ def test_sink_iceberg_schema_overwrite(
         )
 
 
+@pytest.mark.parametrize(
+    "options", [{"schema_mode": "merge"}, {"create_if_not_exists": True}], ids=str
+)
+def test_sink_iceberg_branch_existing_schema(options: dict[str, Any]) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    with pytest.raises(NotImplementedError, match="branch of an existing table"):
+        IcebergSinkState.new("ns.t", branch="dev", **options)
+
+
 @pytest.mark.write_disk
 def test_sink_iceberg_partitioned_schema_overwrite_unsupported(
     tmp_path: Path,
@@ -3386,6 +3504,7 @@ def _sink_uncommitted(
     lf: pl.LazyFrame | None = None,
     *,
     mode: Literal["append", "overwrite"] = "append",
+    schema_mode: Literal["merge", "overwrite"] | None = None,
 ) -> tuple[IcebergSinkState, list[Any]]:
     if lf is None:
         lf = pl.LazyFrame({"a": [42]})
@@ -3397,7 +3516,7 @@ def _sink_uncommitted(
 
     with monkeypatch.context() as m:
         m.setattr(IcebergSinkState, "commit", commit)
-        lf.sink_iceberg(tbl, mode=mode)
+        lf.sink_iceberg(tbl, mode=mode, schema_mode=schema_mode)
 
     [(state, sinked_files)] = captured
     return state, sinked_files
@@ -3706,17 +3825,21 @@ def test_sink_iceberg_commit_twin_in_recreated_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
     )
     state, sinked_files = _sink_uncommitted(monkeypatch, tbl)
-    original_uuid = tbl.metadata.table_uuid
     original_metadata_location = tbl.metadata_location
     catalog.drop_table(tbl.name())
     catalog.create_table(tbl.name(), tbl.schema())
-    _twin(state).commit(sinked_files)
 
-    with pytest.raises(ValueError, match="Table UUID does not match"):
-        state.commit(sinked_files)
+    # the files were written for the dropped table: the reloaded commit and the one
+    # with the caller's table refuse
+    for commit in (_twin(state).commit, state.commit):
+        with pytest.raises(
+            pyiceberg.exceptions.ValidationException,
+            match="dropped and created again",
+        ):
+            commit(sinked_files)
 
-    assert tbl.metadata.table_uuid == original_uuid
     assert tbl.metadata_location == original_metadata_location
+    assert _rows(catalog.load_table(tbl.name())) == []
 
 
 @pytest.mark.write_disk
@@ -3834,6 +3957,369 @@ def test_sink_iceberg_commit_retries_after_concurrent_foreign_write(
 
     assert calls.call_count == 2
     assert _rows(tbl) == [7, 42]
+
+
+@pytest.mark.parametrize(
+    ("mode", "change", "retries"),
+    [
+        ("append", "schema-overwrite", "4"),
+        ("append", "add-column", "4"),
+        ("overwrite", "schema-overwrite", "4"),
+        ("overwrite", "add-column", "4"),
+        ("append", "add-column", "0"),
+    ],
+)
+@pytest.mark.write_disk
+def test_sink_iceberg_commit_refuses_concurrent_schema_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["append", "overwrite"],
+    change: str,
+    retries: str,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "a", LongType())),
+        properties={
+            "commit.retry.min-wait-ms": "0",
+            "commit.retry.num-retries": retries,
+        },
+    )
+    state, sinked_files = _sink_uncommitted(monkeypatch, tbl, mode=mode)
+    other = tbl.catalog.load_table(tbl.name())
+    if change == "schema-overwrite":
+        # column 'a' gets a new field id
+        pl.LazyFrame({"a": [7]}).sink_iceberg(
+            other, mode="overwrite", schema_mode="overwrite"
+        )
+    else:
+        with other.update_schema() as update:
+            update.add_column("b", LongType())
+
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="changed during the write"
+    ):
+        state.commit(sinked_files)
+
+    # the refusal refreshed the table: a rerun with it lands
+    rerun = pl.LazyFrame({"a": [42]})
+    if change == "add-column":
+        rerun = rerun.with_columns(b=pl.lit(None, pl.Int64))
+    rerun.sink_iceberg(tbl, mode="append")
+    assert _rows(tbl) == ([7, 42] if change == "schema-overwrite" else [42])
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_reloaded_commit_does_not_create_dropped_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state, sinked_files = _sink_uncommitted(monkeypatch, tbl)
+    state.create_if_not_exists = True
+    catalog.drop_table(tbl.name())
+
+    with pytest.raises(pyiceberg.exceptions.NoSuchTableError):
+        _twin(state).commit(sinked_files)
+
+    assert not catalog.table_exists(tbl.name())
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_reloaded_commit_refuses_schema_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state, sinked_files = _sink_uncommitted(monkeypatch, tbl)
+    with tbl.update_schema() as update:
+        update.add_column("b", LongType())
+
+    # the commit loads the table as it is now
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="schema changed"
+    ):
+        _twin(state).commit(sinked_files)
+
+    assert _rows(tbl) == []
+
+
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+@pytest.mark.write_disk
+def test_sink_iceberg_merge_commit_refuses_reused_schema_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["append", "overwrite"],
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "a", LongType())),
+        properties={"commit.retry.min-wait-ms": "0"},
+    )
+    # 'c' is written with field id 2
+    state, sinked_files = _sink_uncommitted(
+        monkeypatch,
+        tbl,
+        pl.LazyFrame({"a": [1], "c": [2]}),
+        mode=mode,
+        schema_mode="merge",
+    )
+    other = tbl.catalog.load_table(tbl.name())
+    with other.update_schema() as update:
+        update.add_column("x", LongType())
+    with other.update_schema(allow_incompatible_changes=True) as update:
+        update.delete_column("x")
+    # the schema id is back, field id 2 is taken
+    assert other.metadata.current_schema_id == tbl.metadata.current_schema_id
+
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="schema changed"
+    ):
+        state.commit(sinked_files)
+
+    assert _rows(tbl) == []
+
+
+@pytest.mark.write_disk
+def test_delete_iceberg_refusal_refreshes_table(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "a", LongType())),
+        properties={"commit.retry.min-wait-ms": "0"},
+    )
+    pl.DataFrame({"a": [1, 2]}).write_iceberg(tbl, mode="append")
+    other = tbl.catalog.load_table(tbl.name())
+    with other.update_spec() as update:
+        update.add_identity("a")
+
+    # all rows of the file match: dropped from metadata
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="partition spec changed"
+    ):
+        pl.delete_iceberg(tbl, pl.col("a") >= 1)
+
+    # a rerun with the refreshed table deletes
+    pl.delete_iceberg(tbl, pl.col("a") >= 1)
+    assert _rows(tbl) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "change", "retries"),
+    [
+        ("append", "schema-overwrite", "4"),
+        # PyIceberg refuses an overwrite onto a moved ref itself
+        ("overwrite", "column-replaced", "4"),
+        ("append", "partition-spec", "4"),
+        ("overwrite", "partition-spec", "4"),
+        ("append", "schema-overwrite", "0"),
+    ],
+)
+@pytest.mark.write_disk
+def test_write_iceberg_refuses_concurrent_layout_change(
+    tmp_path: Path, mode: Literal["append", "overwrite"], change: str, retries: str
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "a", LongType())),
+        properties={
+            "commit.retry.min-wait-ms": "0",
+            "commit.retry.num-retries": retries,
+        },
+    )
+    pl.DataFrame({"a": [1]}).write_iceberg(tbl, mode="append")
+    other = tbl.catalog.load_table(tbl.name())
+    if change == "schema-overwrite":
+        pl.LazyFrame({"a": [7]}).sink_iceberg(
+            other, mode="overwrite", schema_mode="overwrite"
+        )
+    elif change == "column-replaced":
+        # a new field id for 'a', without a snapshot
+        with other.transaction() as tx:
+            with tx.update_schema(allow_incompatible_changes=True) as update:
+                update.delete_column("a")
+            with tx.update_schema() as update:
+                update.add_column("a", LongType())
+    else:
+        with other.update_spec() as update:
+            update.add_identity("a")
+
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="changed during the write"
+    ):
+        pl.DataFrame({"a": [42]}).write_iceberg(tbl, mode=mode)
+
+    # the refusal refreshed the table: a rerun with it lands
+    pl.DataFrame({"a": [42]}).write_iceberg(tbl, mode="append")
+    tbl.refresh()
+    expected = {
+        "schema-overwrite": [7, 42],
+        "column-replaced": [42, None],
+        "partition-spec": [1, 42],
+    }[change]
+    assert pl.scan_iceberg(tbl).collect()["a"].sort(nulls_last=True).to_list() == (
+        expected
+    )
+
+
+def _expire_first_snapshot(tbl: pyiceberg.table.Table) -> None:
+    # a later snapshot still reads its files
+    tbl.refresh()
+    first = tbl.metadata.snapshots[0].snapshot_id
+    tbl.maintenance.expire_snapshots().by_id(first).commit()
+
+
+# the conftest check resolves the sink once more after a collect
+@pytest.mark.may_fail_lazy_schema
+@pytest.mark.parametrize("failure", ["commit", "before-resolve", "none"])
+@pytest.mark.write_disk
+def test_sink_iceberg_failed_run_keeps_files_of_landed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state = IcebergSinkState.new(tbl, mode="append", schema_mode="merge")
+    state.attach_sink(pl.LazyFrame({"a": [1]})).collect()
+    pl.LazyFrame({"a": [2]}).sink_iceberg(tbl, mode="append")
+    _expire_first_snapshot(tbl)
+    files = set(tmp_path.rglob("*.parquet"))
+
+    # the sink runs again (another state of it) and fails, or the landed one cleans up
+    def fail(*args: Any, **kwargs: Any) -> None:
+        msg = "commit failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(IcebergSinkState, "_commit", fail)
+    run = IcebergSinkState.new(tbl, mode="append", schema_mode="merge")
+    run.sink_uuid_str = state.sink_uuid_str
+    if failure == "commit":
+        with pytest.raises(RuntimeError, match="commit failed"):
+            run.attach_sink(pl.LazyFrame({"a": [1]})).collect()
+    elif failure == "before-resolve":
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            run.attach_sink(pl.LazyFrame({"a": [1]}).select(pl.col("missing")))
+    else:
+        run = state
+    monkeypatch.undo()
+    run.remove_written_files()
+
+    assert _rows(tbl) == [1, 2]
+    # the failed run's own files are gone
+    assert set(tmp_path.rglob("*.parquet")) == files
+
+
+# the conftest check resolves the sink once more after a collect
+@pytest.mark.may_fail_lazy_schema
+@pytest.mark.parametrize("committer", ["unknown-outcome", "serialized-copy"])
+@pytest.mark.write_disk
+def test_sink_iceberg_cleanup_gives_up_files_that_may_have_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committer: str
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state, sinked_files = _sink_uncommitted(monkeypatch, tbl)
+    if committer == "unknown-outcome":
+        # the commit lands, and its outcome is not known
+        commit = IcebergSinkState._commit
+
+        def land_unknown(self: IcebergSinkState, *args: Any, **kwargs: Any) -> None:
+            commit(self, *args, **kwargs)
+            msg = "response lost"
+            raise CommitStateUnknownException(msg)
+
+        monkeypatch.setattr(IcebergSinkState, "_commit", land_unknown)
+        with pytest.raises(CommitStateUnknownException):
+            state.commit(sinked_files)
+        monkeypatch.undo()
+    else:
+        # committed by a copy, as on another worker
+        _twin(state).commit(sinked_files)
+    pl.LazyFrame({"a": [2]}).sink_iceberg(tbl, mode="append")
+    _expire_first_snapshot(tbl)
+    files = set(tmp_path.rglob("*.parquet"))
+
+    state.remove_written_files()
+
+    assert set(tmp_path.rglob("*.parquet")) == files
+    assert _rows(tbl) == [2, 42]
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_state_attached_once(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state = IcebergSinkState.new(tbl, mode="append")
+    state.attach_sink(pl.LazyFrame({"a": [1]}))
+    with pytest.raises(RuntimeError, match="attached only once"):
+        state.attach_sink(pl.LazyFrame({"a": [2]}))
+
+
+@pytest.mark.parametrize("writer", ["overwrite", "compaction"])
+@pytest.mark.write_disk
+def test_sink_iceberg_failed_nested_write_removes_its_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    from polars.io.iceberg._maintenance import rewrite_data_files
+
+    tbl, _ = _one_file_table(tmp_path)
+    pl.LazyFrame({"k": [4], "v": ["d"]}).sink_iceberg(tbl, mode="append")
+    files = set(tmp_path.rglob("*.parquet"))
+    commit = IcebergSinkState._commit
+
+    def fail_nested(self: IcebergSinkState, *args: Any, **kwargs: Any) -> None:
+        # the nested writer's files are written, then its write fails
+        nested = isinstance(self.replace_files, _HandBack)
+        if nested:
+            msg = "nested write failed"
+            raise RuntimeError(msg)
+        commit(self, *args, **kwargs)
+
+    def write() -> None:
+        if writer == "overwrite":
+            pl.LazyFrame({"k": [9], "v": ["z"]}).sink_iceberg(
+                tbl, mode="overwrite", overwrite_filter=pl.col("k") == 1
+            )
+        else:
+            tbl.refresh()
+            rewrite_data_files(
+                tbl,
+                options={"rewrite-all": "true"},
+                row_filter=None,
+                storage_options=None,
+            )
+
+    monkeypatch.setattr(IcebergSinkState, "_commit", fail_nested)
+    with pytest.raises(RuntimeError, match="nested write failed"):
+        write()
+
+    # only the overwrite's own file is left; none of a compaction
+    left = set(tmp_path.rglob("*.parquet")) - files
+    assert len(left) == (1 if writer == "overwrite" else 0)
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_cleanup_without_run_directory_deletes_nothing(
+    tmp_path: Path,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    state = IcebergSinkState.new(tbl, mode="append")
+    state.attach_sink(pl.LazyFrame({"a": [1]})).collect()
+    pl.LazyFrame({"a": [2]}).sink_iceberg(tbl, mode="append")
+    _expire_first_snapshot(tbl)
+
+    # a copy (as on another worker) does not know which run's files are its own
+    copy: IcebergSinkState = pickle.loads(pickle.dumps(state))
+    assert copy.remove_written_files() is not None
+
+    assert _rows(tbl) == [1, 2]
 
 
 @pytest.mark.write_disk
@@ -4095,6 +4581,32 @@ def test_sink_iceberg_pickle(tmp_path: Path) -> None:
     assert snapshot_properties.items() <= summary_properties.items()
 
     assert new_md_path == tbl.metadata_location
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_committed_snapshot_id(tmp_path: Path) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+
+    sink_state = IcebergSinkState.new(tbl)
+    sink_state.attach_sink(pl.LazyFrame({"a": 1})).collect()
+    first_id = sink_state.committed_snapshot_id()
+    assert first_id is not None
+
+    pl.LazyFrame({"a": 2}).sink_iceberg(tbl, mode="append")
+
+    tbl = catalog.load_table(tbl.name())
+    assert first_id != tbl.metadata.current_snapshot_id
+    assert_frame_equal(
+        pl.scan_iceberg(tbl, snapshot_id=first_id).collect(), pl.DataFrame({"a": 1})
+    )
+
+    # A retried commit (e.g. on another process) lands nothing, and reports the
+    # sink's own snapshot rather than the table's current one.
+    retried = pickle.loads(pickle.dumps(sink_state))
+    retried.commit([])
+    assert retried.committed_snapshot_id() == first_id
 
 
 def _sql_catalog(tmp_path: Path, **properties: Any) -> SqlCatalog:
@@ -6885,6 +7397,7 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
     )
 
 
+@pytest.mark.slow
 @pytest.mark.write_disk
 def test_scan_iceberg_min_max_statistics_filter(
     tmp_path: Path,
@@ -8287,6 +8800,58 @@ def test_scan_iceberg_v3_field_initial_default(tmp_path: Path) -> None:
     assert_frame_equal(
         pl.scan_iceberg(table).collect(),
         expect,
+    )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_struct_field_initial_default_null_parent(
+    tmp_path: Path,
+) -> None:
+    # A non-null default is still null where the parent struct is null.
+    table, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "s", StructType(NestedField(2, "a", LongType())))
+        ),
+    )
+
+    schema = {"s": pl.Struct({"a": pl.Int64})}
+    pl.DataFrame({"s": [{"a": 1}, {"a": 2}]}, schema=schema).write_iceberg(
+        table, mode="append"
+    )
+    pl.DataFrame({"s": [None, {"a": 3}]}, schema=schema).write_iceberg(
+        table, mode="append"
+    )
+
+    md_path = Path(
+        table.metadata_location.removeprefix("file:")
+        # Windows //C:/... -> C:/...
+        .removeprefix("//")
+    )
+    md_object = json.loads(md_path.read_text())
+    md_object["format-version"] = 3
+    md_object["schemas"][-1]["fields"][0]["type"]["fields"].append(
+        {"id": 3, "name": "b", "required": False, "type": "long", "initial-default": 5}
+    )
+    md_path.write_text(json.dumps(md_object))
+    table = catalog.load_table(table.name())
+
+    lf = pl.scan_iceberg(table)
+    expect = pl.DataFrame(
+        {"s": [None]}, schema={"s": pl.Struct({"a": pl.Int64, "b": pl.Int64})}
+    )
+
+    assert_frame_equal(lf.filter(pl.col("s").is_null()).collect(), expect)
+    assert_frame_equal(
+        lf.filter(pl.col("s").struct.field("b").is_null()).collect(), expect
+    )
+    assert_frame_equal(
+        lf.filter(pl.col("s").struct.field("b") == 5).collect(),
+        pl.DataFrame(
+            {"s": [{"a": 1, "b": 5}, {"a": 2, "b": 5}, {"a": 3, "b": 5}]},
+            schema={"s": pl.Struct({"a": pl.Int64, "b": pl.Int64})},
+        ),
+        check_row_order=False,
     )
 
 
@@ -10973,9 +11538,10 @@ def _add_position_deletes(
     row_bounds: dict[int, tuple[bytes, bytes]] | None = None,
     summary: dict[str, str] | None = None,
     equality_ids: list[int] | None = None,
+    branch: str = "main",
 ) -> Any:
     """
-    Commit a snapshot adding one position delete file per data file.
+    Commit a snapshot to `branch` adding one position delete file per data file.
 
     `row_bounds` adds (lower, upper) bounds of the deleted rows' columns, by field ID.
     `summary` holds properties of the snapshot summary, written as given.
@@ -11056,7 +11622,7 @@ def _add_position_deletes(
         ]
     )
 
-    parent = tbl.current_snapshot()
+    parent = tbl.snapshot_by_name(branch)
     snapshot_id = uuid.uuid4().int >> 65
     sequence_number = tbl.metadata.last_sequence_number + 1
 
@@ -11208,7 +11774,7 @@ def _add_position_deletes(
         }
     )
     set_ref = SetSnapshotRefUpdate.model_validate(
-        {"ref-name": "main", "type": SnapshotRefType.BRANCH, "snapshot-id": snapshot_id}
+        {"ref-name": branch, "type": SnapshotRefType.BRANCH, "snapshot-id": snapshot_id}
     )
     tbl.catalog.commit_table(
         tbl,
@@ -11336,3 +11902,877 @@ def test_iceberg_native_storage_options(monkeypatch: pytest.MonkeyPatch) -> None
         "aws_access_key_id": "k",
         "aws_secret_access_key": "s",
     }
+
+
+def _add_equality_deletes(
+    tbl: Any,
+    rows: Any,
+    equality_ids: list[int],
+    *,
+    partition: Any = None,
+    spec_id: int | None = None,
+    data: Any = None,
+    position_deletes: dict[str, list[int]] | None = None,
+    manifests: int = 1,
+    stats: bool = False,
+    file_format: Any = None,
+    without_sequence_number: bool = False,
+    data_file_format: Any = None,
+) -> Any:
+    """
+    Commit a snapshot adding an equality delete file holding `rows`.
+
+    Without `partition`, the delete is global. `data` adds a data file in the same
+    snapshot (same sequence number); `position_deletes` maps "data" (that file) or a
+    data file path to deleted positions. `file_format` and `data_file_format` only label
+    the files. PyIceberg cannot write delete files, so this uses its low-level writers.
+    """
+    import uuid
+
+    import pyarrow.parquet as pq
+    from pyiceberg.avro.file import AvroOutputFile
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from pyiceberg.manifest import (
+        DataFile,
+        DataFileContent,
+        FileFormat,
+        ManifestContent,
+        ManifestEntry,
+        ManifestEntryStatus,
+        ManifestWriterV2,
+        write_manifest_list,
+    )
+    from pyiceberg.table.refs import SnapshotRefType
+    from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+    from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
+    from pyiceberg.typedef import Record
+
+    class DeleteManifestWriter(ManifestWriterV2):  # type: ignore[misc]
+        def content(self) -> ManifestContent:
+            return ManifestContent.DELETES
+
+        def new_writer(self) -> Any:
+            return AvroOutputFile[ManifestEntry](
+                output_file=self._output_file,
+                file_schema=self._with_partition(self.version),
+                record_schema=self._with_partition(self.version),
+                schema_name="manifest_entry",
+                metadata=self._meta,
+            )
+
+        @property
+        def _meta(self) -> dict[str, str]:
+            return {**super()._meta, "content": "deletes"}
+
+        def prepare_entry(self, entry: ManifestEntry) -> ManifestEntry:
+            # An existing entry without sequence number violates the spec.
+            if without_sequence_number:
+                return entry
+            return super().prepare_entry(entry)
+
+    spec = tbl.specs()[tbl.spec().spec_id if spec_id is None else spec_id]
+    partition = Record() if partition is None else partition
+    parent = tbl.current_snapshot()
+    snapshot_id = uuid.uuid4().int >> 65
+    sequence_number = tbl.metadata.last_sequence_number + 1
+
+    def write(t: Any, name: str) -> tuple[str, int]:
+        schema = schema_to_pyarrow(tbl.schema().select(*t.column_names))
+        path = f"{tbl.location()}/data/{name}-{uuid.uuid4()}.parquet"
+        local = path.removeprefix("file://")
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(t.cast(schema), local)
+        return path, Path(local).stat().st_size
+
+    def manifest(writer_cls: Any, files: list[Any], existing: bool = False) -> Any:
+        path = f"{tbl.location()}/metadata/{uuid.uuid4()}-m.avro"
+        with writer_cls(
+            spec=spec,
+            schema=tbl.schema(),
+            output_file=tbl.io.new_output(path),
+            snapshot_id=snapshot_id,
+            avro_compression="deflate",
+        ) as writer:
+            for file in files:
+                writer.add_entry(
+                    ManifestEntry.from_args(
+                        status=ManifestEntryStatus.EXISTING
+                        if existing
+                        else ManifestEntryStatus.ADDED,
+                        snapshot_id=snapshot_id,
+                        data_file=file,
+                    )
+                )
+        return writer.to_manifest_file()
+
+    path, size = write(rows, "eq-delete")
+    metrics: dict[str, Any] = {}
+    if stats:
+        from pyiceberg.conversions import to_bytes
+
+        lower, upper, nulls, values = {}, {}, {}, {}
+        for name in rows.column_names:
+            field = tbl.schema().find_field(name)
+            column = [v for v in rows[name].to_pylist() if v is not None]
+            nulls[field.field_id] = rows.num_rows - len(column)
+            values[field.field_id] = rows.num_rows
+            if column:
+                lower[field.field_id] = to_bytes(field.field_type, min(column))
+                upper[field.field_id] = to_bytes(field.field_type, max(column))
+        metrics = {
+            "lower_bounds": lower,
+            "upper_bounds": upper,
+            "null_value_counts": nulls,
+            "value_counts": values,
+        }
+    delete_file = DataFile.from_args(
+        content=DataFileContent.EQUALITY_DELETES,
+        equality_ids=equality_ids,
+        file_path=path,
+        file_format=FileFormat.PARQUET if file_format is None else file_format,
+        partition=partition,
+        record_count=rows.num_rows,
+        file_size_in_bytes=size,
+        **metrics,
+    )
+    delete_file.spec_id = spec.spec_id
+    new_manifests = [
+        manifest(DeleteManifestWriter, [delete_file], existing=without_sequence_number)
+        for _ in range(manifests)
+    ]
+
+    if data is not None:
+        data_path, data_size = write(data, "data")
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=data_path,
+            file_format=FileFormat.PARQUET
+            if data_file_format is None
+            else data_file_format,
+            partition=partition,
+            record_count=data.num_rows,
+            file_size_in_bytes=data_size,
+        )
+        data_file.spec_id = spec.spec_id
+        new_manifests.append(manifest(ManifestWriterV2, [data_file]))
+
+        position_files = []
+        for target, positions in (position_deletes or {}).items():
+            target = data_path if target == "data" else target
+            pos_path, pos_size = _write_position_delete_rows(tbl, target, positions)
+            pos_file = DataFile.from_args(
+                content=DataFileContent.POSITION_DELETES,
+                file_path=pos_path,
+                file_format=FileFormat.PARQUET,
+                partition=partition,
+                record_count=len(positions),
+                file_size_in_bytes=pos_size,
+                lower_bounds={2147483546: target.encode()},
+                upper_bounds={2147483546: target.encode()},
+            )
+            pos_file.spec_id = spec.spec_id
+            position_files.append(pos_file)
+        if position_files:
+            new_manifests.append(manifest(DeleteManifestWriter, position_files))
+
+    list_path = f"{tbl.location()}/metadata/snap-{snapshot_id}-{uuid.uuid4()}.avro"
+    with write_manifest_list(
+        format_version=2,
+        output_file=tbl.io.new_output(list_path),
+        snapshot_id=snapshot_id,
+        parent_snapshot_id=parent.snapshot_id,
+        sequence_number=sequence_number,
+        avro_compression="deflate",
+    ) as list_writer:
+        list_writer.add_manifests([*new_manifests, *parent.manifests(tbl.io)])
+
+    snapshot = Snapshot.model_validate(
+        {
+            "snapshot-id": snapshot_id,
+            "parent-snapshot-id": parent.snapshot_id,
+            "sequence-number": sequence_number,
+            "manifest-list": list_path,
+            "summary": Summary(
+                Operation.OVERWRITE if data is not None else Operation.DELETE
+            ),
+            "schema-id": tbl.schema().schema_id,
+        }
+    )
+    set_ref = SetSnapshotRefUpdate.model_validate(
+        {"ref-name": "main", "type": SnapshotRefType.BRANCH, "snapshot-id": snapshot_id}
+    )
+    tbl.catalog.commit_table(
+        tbl,
+        requirements=(),
+        updates=(AddSnapshotUpdate(snapshot=snapshot), set_ref),
+    )
+    return tbl.catalog.load_table(tbl.name())
+
+
+def _write_position_delete_rows(
+    tbl: Any, data_path: str, positions: list[int]
+) -> tuple[str, int]:
+    import uuid
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    schema = pa.schema(
+        [
+            pa.field(
+                "file_path",
+                pa.string(),
+                nullable=False,
+                metadata={"PARQUET:field_id": "2147483546"},
+            ),
+            pa.field(
+                "pos",
+                pa.int64(),
+                nullable=False,
+                metadata={"PARQUET:field_id": "2147483545"},
+            ),
+        ]
+    )
+    path = f"{tbl.location()}/data/pos-delete-{uuid.uuid4()}.parquet"
+    local = path.removeprefix("file://")
+    pq.write_table(
+        pa.table(
+            {"file_path": [data_path] * len(positions), "pos": positions}, schema=schema
+        ),
+        local,
+    )
+    return path, Path(local).stat().st_size
+
+
+def _equality_table(tmp_path: Path, **kwargs: Any) -> pyiceberg.table.Table:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "v", StringType())
+        ),
+        **kwargs,
+    )
+    return tbl
+
+
+def _keys(*values: int | None) -> Any:
+    import pyarrow as pa
+
+    return pa.table({"k": pa.array(values, pa.int64())})
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, None), [1])
+    after_first_delete = tbl.metadata.current_snapshot_id
+    # Same snapshot: the delete applies to older data only.
+    tbl = _add_equality_deletes(
+        tbl, _keys(3), [1], data=pa.table({"k": [3], "v": ["same commit"]})
+    )
+
+    q = pl.scan_iceberg(tbl)
+    expect = pl.DataFrame({"k": [1, 3], "v": ["a", "same commit"]})
+    assert_frame_equal(q.collect().sort("k"), expect)
+    assert q.select(pl.len()).collect().item() == 2
+    assert sorted(q.select("v").collect()["v"]) == ["a", "same commit"]
+    assert_frame_equal(q.filter(pl.col("v") != "x").collect().sort("k"), expect)
+    assert_frame_equal(
+        pl.scan_iceberg(tbl, snapshot_id=after_first_delete).collect().sort("k"),
+        pl.DataFrame({"k": [1, 3], "v": ["a", "c"]}),
+    )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_scopes(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+    )
+    tbl.append(pa.table({"k": [1, 2], "p": ["a", "a"]}))
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": [1, 2, 3, 1, 2, 3], "p": ["a"] * 3 + ["b"] * 3}))
+
+    # Partition `a` of spec 1 only: not the spec 0 file, not partition `b`.
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], spec_id=1, partition=Record("a"))
+    # Spec 0 is unpartitioned: every partition.
+    tbl = _add_equality_deletes(tbl, _keys(2), [1], spec_id=0)
+
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.collect().rows()) == [(1, "a"), (1, "b"), (3, "a"), (3, "b")]
+    # Both deletes apply under a partition filter.
+    assert sorted(q.filter(pl.col("p") == "a").collect().rows()) == [
+        (1, "a"),
+        (3, "a"),
+    ]
+    assert sorted(q.filter(pl.col("p") == "b").collect().rows()) == [
+        (1, "b"),
+        (3, "b"),
+    ]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_key_schema_evolution(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64())}))
+    with tbl.update_schema() as update:
+        update.add_column("k", IntegerType())
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array([3, 4, 5], pa.int64()),
+                "k": pa.array([10, 20, 30], pa.int32()),
+            }
+        )
+    )
+    # The key reads as null in the older file.
+    tbl = _add_equality_deletes(
+        tbl, pa.table({"k": pa.array([20, None], pa.int32())}), [2]
+    )
+    with tbl.update_schema() as update:
+        update.update_column("k", LongType())
+    with tbl.update_schema() as update:
+        update.rename_column("k", "kk")
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(3, 10), (5, 30)]
+    with tbl.update_schema() as update:
+        update.delete_column("kk")
+
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(3,), (5,)]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_key_date_to_timestamp(tmp_path: Path) -> None:
+    import datetime
+
+    import pyarrow as pa
+    from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
+    from pyiceberg.types import TimestampNanoType
+
+    from polars.io.iceberg._planning import _widest_type
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()), NestedField(2, "k", DateType())
+        ),
+    )
+    # Iceberg v3 promotes `date` to `timestamp`; PyIceberg's schema update cannot.
+    timestamp_schema = IcebergSchema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "k", TimestampType()),
+        schema_id=1,
+    )
+    tbl.catalog.commit_table(
+        tbl,
+        requirements=(),
+        updates=(
+            AddSchemaUpdate(schema=timestamp_schema),
+            SetCurrentSchemaUpdate(),
+        ),
+    )
+    tbl = tbl.catalog.load_table(tbl.name())
+    k = pa.array([datetime.datetime(2025, 1, 1), datetime.datetime(2025, 1, 2)])
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64()), "k": k}))
+    tbl = _add_equality_deletes(tbl, pa.table({"k": k[:1]}), [2])
+    # The dropped key takes the widest type it had.
+    with tbl.update_schema() as update:
+        update.delete_column("k")
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2,)]
+    assert _widest_type(2, [DateType(), TimestampNanoType()]) == TimestampNanoType()
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_upsert_in_one_commit(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [5, 6], "v": ["old", "x"]}))
+    # The equality delete removes the old row, the position delete `new 1`.
+    tbl = _add_equality_deletes(
+        tbl,
+        _keys(5),
+        [1],
+        data=pa.table({"k": [5, 5], "v": ["new 1", "new 2"]}),
+        position_deletes={"data": [0]},
+    )
+
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(5, "new 2"), (6, "x")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_with_deletion_vector(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
+    path = next(iter(tbl.scan().plan_files())).file.file_path
+    tbl = _add_position_deletes(tbl, {path: [0]}, deletion_vectors=True)
+    tbl = _add_equality_deletes(tbl, _keys(3), [1])
+
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (4, "d")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_aggregates(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 1, 2, 3, None], "v": ["a", "a", "b", "c", None]}))
+    # The minimum (two rows), the maximum and the null row.
+    tbl = _add_equality_deletes(tbl, _keys(1, 3, None), [1])
+
+    q = pl.scan_iceberg(tbl).select(
+        pl.len(),
+        pl.col("k").min().alias("min"),
+        pl.col("k").max().alias("max"),
+        pl.col("v").null_count(),
+    )
+    assert q.collect().row(0) == (1, 2, 2, 0)
+    q = pl.scan_iceberg(tbl, fast_deletion_count=True)
+    assert q.select(pl.len()).collect().item() == 1
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_key_in_several_files(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    # Only the last delete of key 1 is newer than its last version, in any read order.
+    for version in ("a2", "a3"):
+        tbl = _add_equality_deletes(tbl, _keys(1), [1])
+        pl.LazyFrame({"k": [1], "v": [version]}).sink_iceberg(tbl, mode="append")
+        tbl.refresh()
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [
+        (1, "a3"),
+        (2, "b"),
+        (3, "c"),
+    ]
+    for k in range(10, 15):
+        tbl = _add_equality_deletes(tbl, _keys(k), [1])
+    tbl = _add_equality_deletes(tbl, _keys(1, 2), [1])
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(3, "c")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_incremental_scan_with_equality_deletes(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1], "v": ["a"]}))
+    start = tbl.metadata.current_snapshot_id
+    tbl.append(pa.table({"k": [2], "v": ["b"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Deletes are not applied to appended rows.
+    rows = pl.scan_iceberg(tbl, from_snapshot_id_exclusive=start).collect().rows()
+    assert rows == [(2, "b")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("case", "expect"),
+    [
+        ("float_key", "key 'd' of type double"),
+        ("nested_key", "not a top-level column"),
+        ("other_file_format", "format AVRO"),
+        # The ORC data file makes the scan fall back to the PyIceberg reader.
+        ("reader_fallback", "PyIceberg reader"),
+        # An existing entry without sequence number violates the spec.
+        ("without_sequence_number", "no data sequence number"),
+        ("nan_partition", "floating-point value"),
+        ("nested_float_partition", "floating-point value"),
+        # Not refused: the delete applies once.
+        ("listed_twice", [(2, "b")]),
+    ],
+)
+def test_scan_iceberg_equality_deletes_refused(
+    tmp_path: Path, case: str, expect: str | list[tuple[Any, ...]]
+) -> None:
+    import pyarrow as pa
+    from pyiceberg.manifest import FileFormat
+    from pyiceberg.typedef import Record
+
+    if case == "float_key":
+        tbl, _ = new_iceberg_table(
+            tmp_path, schema=IcebergSchema(NestedField(1, "d", DoubleType()))
+        )
+        tbl.append(pa.table({"d": [1.0]}))
+        tbl = _add_equality_deletes(tbl, pa.table({"d": [1.0]}), [1])
+    elif case == "nested_key":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "s", StructType(NestedField(2, "a", LongType())))
+            ),
+        )
+        tbl.append(pa.table({"s": [{"a": 1}]}))
+        tbl = _add_equality_deletes(tbl, pa.table({"s": [{"a": 1}]}), [2])
+    elif case == "nan_partition":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
+            ),
+            partition_spec=PartitionSpec(
+                PartitionField(2, 1000, IdentityTransform(), "p")
+            ),
+        )
+        tbl.append(pa.table({"k": [0], "p": [1.0]}))
+        # PyIceberg cannot append NaN partition values: a NaN file with a no-op delete.
+        tbl = _add_equality_deletes(
+            tbl,
+            _keys(99),
+            [1],
+            partition=Record(float("nan")),
+            data=pa.table({"k": [1], "p": [float("nan")]}),
+        )
+        # Another NaN object than the data file's partition value.
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(float("nan")))
+    elif case == "nested_float_partition":
+        tbl, _ = new_iceberg_table(
+            tmp_path,
+            schema=IcebergSchema(
+                NestedField(1, "k", LongType()),
+                NestedField(2, "s", StructType(NestedField(3, "d", DoubleType()))),
+            ),
+            partition_spec=PartitionSpec(
+                PartitionField(3, 1000, IdentityTransform(), "d")
+            ),
+        )
+        tbl.append(pa.table({"k": [1], "s": [{"d": 1.0}]}))
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(1.0))
+    else:
+        tbl = _equality_table(tmp_path)
+        tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+        kwargs: dict[str, Any] = {
+            "other_file_format": {"file_format": FileFormat.AVRO},
+            "reader_fallback": {
+                "data": pa.table({"k": [3], "v": ["c"]}),
+                "data_file_format": FileFormat.ORC,
+            },
+            "without_sequence_number": {"without_sequence_number": True},
+            "listed_twice": {"manifests": 2},
+        }[case]
+        tbl = _add_equality_deletes(tbl, _keys(1), [1], **kwargs)
+
+    if isinstance(expect, str):
+        with pytest.raises(NotImplementedError, match=expect):
+            pl.scan_iceberg(tbl).collect()
+    else:
+        assert pl.scan_iceberg(tbl).collect().rows() == expect
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_filter_on_other_column(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    # The delete file's `v` statistics say nothing about the rows deleted by `k`.
+    tbl = _add_equality_deletes(
+        tbl, pa.table({"k": [1], "v": pa.array([None], pa.string())}), [1], stats=True
+    )
+
+    assert pl.scan_iceberg(tbl).filter(pl.col("v") == "a").collect().is_empty()
+    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
+    for query in [q, q.filter(pl.col("v") == "a")]:
+        with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
+            query.collect()
+    # The PyIceberg reader is refused only if a delete applies to a scanned file.
+    tbl.append(pa.table({"k": [10], "v": ["c"]}))
+    q = pl.scan_iceberg(tbl, reader_override="pyiceberg")
+    assert q.filter(pl.col("k") == 10).collect().rows() == [(10, "c")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_void_spec(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+        properties={"format-version": "1"},
+    )
+    tbl.append(pa.table({"k": [1, 1], "p": ["a", "b"]}))
+    # A v1 table keeps a removed partition field as `void`.
+    with tbl.update_spec() as update:
+        update.remove_field("p")
+    with tbl.transaction() as tx:
+        tx.upgrade_table_version(format_version=2)
+    tbl.refresh()
+    fields = tbl.spec().fields
+    assert fields
+    assert all(isinstance(f.transform, VoidTransform) for f in fields)
+    # Deletes of an all-void spec apply to every partition.
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(None))
+
+    assert pl.scan_iceberg(tbl).collect().is_empty()
+    assert pl.scan_iceberg(tbl).filter(pl.col("p") == "b").collect().is_empty()
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_older_than_scanned_files(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from pyiceberg.manifest import FileFormat
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1], "v": ["a"]}))
+    # The AVRO delete applies only to the pruned old file, so it is not refused.
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], file_format=FileFormat.AVRO)
+    tbl.append(pa.table({"k": [10, 11], "v": ["b", "c"]}))
+    tbl = _add_equality_deletes(tbl, _keys(11), [1])
+
+    out = pl.scan_iceberg(tbl).filter(pl.col("k") >= 10).collect()
+    assert out.rows() == [(10, "b")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_float_partitions(tmp_path: Path) -> None:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
+        ),
+    )
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": [1, 2], "p": [0.5, 1.5]}))
+    # Spec 0 is unpartitioned: a global delete.
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], spec_id=0)
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2, 1.5)]
+
+    # A delete of one double partition: refused.
+    tbl = _add_equality_deletes(tbl, _keys(2), [1], spec_id=1, partition=Record(1.5))
+    with pytest.raises(NotImplementedError, match="floating-point value"):
+        pl.scan_iceberg(tbl).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_double_partition_filter(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", DoubleType())
+        ),
+    )
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": [1, 2], "p": [0.1, 0.1]}))
+    # Spec 0 is unpartitioned: a global delete. PyIceberg's planning prunes it by
+    # its `p` statistics.
+    deletes = pa.table({"k": [1], "p": pa.array([None], pa.float64())})
+    tbl = _add_equality_deletes(tbl, deletes, [1], spec_id=0, stats=True)
+
+    assert pl.scan_iceberg(tbl).collect().rows() == [(2, 0.1)]
+    native = pl.scan_iceberg(tbl).filter(pl.col("p") == 0.1)
+    reader = pl.scan_iceberg(tbl, reader_override="pyiceberg").filter(
+        pl.col("p") == 0.1
+    )
+    if parse_version(pyiceberg.__version__) < (0, 13):
+        # PyIceberg reads the double partition value 0.1 as float32.
+        for q in (native, reader):
+            with pytest.raises(NotImplementedError, match=r"pyiceberg >= 0\.13"):
+                q.collect()
+    else:
+        assert native.collect().rows() == [(2, 0.1)]
+        with pytest.raises(NotImplementedError, match="PyIceberg reader cannot apply"):
+            reader.collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("predicate", "expect"),
+    [
+        (pl.col("v") == "c", [(1, "a"), (4, "d")]),
+        # Every live row matches.
+        (pl.col("v") != "b", []),
+    ],
+)
+def test_dml_iceberg_equality_deletes_delete(
+    tmp_path: Path, predicate: pl.Expr, expect: list[tuple[Any, ...]]
+) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # The rewrite keeps key 2 deleted.
+    pl.delete_iceberg(tbl, predicate)
+    tbl.refresh()
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == expect
+
+
+@pytest.mark.write_disk
+def test_dml_iceberg_equality_deletes_concurrent_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    commit_table = tbl.catalog.commit_table
+
+    def delete_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(tbl.catalog, "commit_table", commit_table)
+        # Another writer deletes key 1 before Polars commits its rewrite.
+        _add_equality_deletes(
+            tbl.catalog.load_table(tbl.name()), _keys(1), [1], stats=True
+        )
+        return commit_table(*args, **kwargs)
+
+    monkeypatch.setattr(tbl.catalog, "commit_table", delete_meanwhile)
+    with pytest.raises(
+        pyiceberg.exceptions.ValidationException, match="another writer deleted rows"
+    ):
+        pl.delete_iceberg(tbl, pl.col("k") == 3)
+
+    tbl = tbl.catalog.load_table(tbl.name())
+    assert sorted(pl.scan_iceberg(tbl).collect().rows()) == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_one_pass_and_two_passes(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
+    tbl.append(pa.table({"k": [4, 5], "v": ["d", "e"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, None, 5), [1])
+    # The key is renamed, and a new column takes its old name.
+    with tbl.update_schema() as update:
+        update.rename_column("k", "key")
+    with tbl.update_schema() as update:
+        update.add_column("k", StringType())
+    tbl.append(pa.table({"key": [2, 6], "v": ["b2", "f"], "k": ["x", "y"]}))
+
+    q = pl.scan_iceberg(tbl)
+    assert sorted(q.select("key", "v").collect().rows()) == [
+        (1, "a"),
+        (2, "b2"),
+        (3, "c"),
+        (4, "d"),
+        (6, "f"),
+    ]
+    # A slice in the scan makes every file use two passes.
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q,
+        lambda q: q.select("v", "k"),
+        lambda q: q.select(pl.len()),
+        lambda q: q.filter(pl.col("key") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_null()).select("v"),
+    ]
+    for query in queries:
+        assert_frame_equal(
+            query(q).collect(),
+            query(q.head(10**9)).collect(),
+            check_row_order=False,
+        )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_struct_field_selection(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(
+                2,
+                "s",
+                StructType(
+                    NestedField(3, "x", LongType()), NestedField(4, "y", StringType())
+                ),
+            ),
+        ),
+    )
+    tbl.append(
+        pa.table({"k": [1, 2, 3], "s": [{"x": x, "y": str(x)} for x in [10, 20, 30]]})
+    )
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+
+    # Only `x` of `s` is read, plus the key for the probe.
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.select(pl.col("s").struct.field("x"))
+
+    expect = pl.DataFrame({"x": [10, 30]})
+    assert_frame_equal(query(pl.scan_iceberg(tbl)).collect(), expect)
+    assert_frame_equal(query(pl.scan_iceberg(tbl).head(10**9)).collect(), expect)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_filter_in_reader(tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    # Deleted rows hold a `v` that does not cast to an integer, and the greatest keys.
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["1", "bad", "3"]}))
+    tbl.append(pa.table({"k": [4, 5, 6], "v": ["4", "bad", "bad"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, 5, 6), [1])
+
+    q = pl.scan_iceberg(tbl)
+    live = pl.LazyFrame({"k": [1, 3, 4], "v": ["1", "3", "4"]})
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda q: q.filter(pl.col("k") > 1).select("v"),
+        lambda q: q.filter(pl.col("k").is_in([2, 3])).select(pl.len()),
+        lambda q: q.filter((pl.col("v").cast(pl.Int64) > 3) | (pl.col("k") == 1)),
+        lambda q: q.sort("k", descending=True).head(2),
+        lambda q: q.filter(pl.col("k") >= 4).head(1),
+    ]
+    for query in queries:
+        expect = query(live).collect()
+        assert_frame_equal(query(q).collect(), expect, check_row_order=False)
+        assert_frame_equal(
+            query(q.head(10**9)).collect(), expect, check_row_order=False
+        )
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_equality_deletes_join_runtime_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import pyarrow as pa
+
+    # The scans here are far smaller than the probe sides worth filtering by default.
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    tbl = _equality_table(tmp_path)
+    for i in range(2):
+        ks = range(100 * i, 100 * i + 100)
+        tbl.append(pa.table({"k": pa.array(ks, pa.int64()), "v": [str(k) for k in ks]}))
+    tbl = _add_equality_deletes(tbl, _keys(150, 160), [1])
+
+    def query(q: pl.LazyFrame) -> pl.LazyFrame:
+        return q.join(small_build_side(150, 160, 170, key="k"), on="k")
+
+    q = pl.scan_iceberg(tbl)
+    assert 'col("k").dynamic_predicate()' in query(q).explain(engine="streaming")
+
+    expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
+    assert_frame_equal(query(q).collect(engine="streaming"), expect)
+    assert_frame_equal(query(q.head(10**9)).collect(), expect)

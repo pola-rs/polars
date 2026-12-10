@@ -3,7 +3,6 @@ use std::hash::Hash;
 
 use num_traits::NumCast;
 use polars_compute::rolling::QuantileMethod;
-use polars_utils::broadcast::broadcast_len;
 use polars_utils::format_pl_smallstr;
 use polars_utils::hashing::DirtyHash;
 use polars_utils::slice_enum::Slice;
@@ -38,17 +37,9 @@ impl DataFrame {
             ComputeError: "at least one key is required in a group_by operation"
         );
 
-        // Ensure all 'by' columns have the same common_height
-        // The condition self.width > 0 ensures we can still call this on a
-        // dummy dataframe where we provide the keys
-        let common_height = if self.width() > 0 {
-            self.height()
-        } else {
-            broadcast_len(by.iter()).context("group_by key")?
-        };
         for by_key in by.iter_mut() {
             by_key
-                .broadcast_in_place_to(common_height)
+                .broadcast_in_place_to(self.height())
                 .context("group_by keys should have the same length as the DataFrame")?;
         }
 

@@ -247,8 +247,30 @@ DefaultFieldValues: TypeAlias = tuple[
     tuple[dict[int, Union["Series", str]], dict[int, "Series"]]
     | tuple[dict[int, Union["Series", str]], dict[int, "Series"], dict[int, "Series"]],
 ]
+# (key schema with field IDs, key name mapping, [(delete file, data sequence number)]).
+# The name mapping covers keys dropped from the table.
+IcebergEqualityDeleteGroup: TypeAlias = tuple[
+    Any, dict[int, list[str]] | None, list[tuple[str, int]]
+]
+# By source: delete file paths, or (data file path, [(delete file path, shared)]).
+IcebergPositionDeleteFiles: TypeAlias = (
+    dict[int, list[str]] | dict[int, tuple[str, list[tuple[str, bool]]]]
+)
 DeletionFiles: TypeAlias = (
-    tuple[Literal["iceberg"], tuple[dict[int, list[str]], dict[int, str]]]
+    tuple[
+        Literal["iceberg"],
+        tuple[IcebergPositionDeleteFiles, Mapping[int, str | tuple[str, int]]],
+    ]
+    | tuple[
+        Literal["iceberg"],
+        tuple[
+            IcebergPositionDeleteFiles,
+            Mapping[int, str | tuple[str, int]],
+            # (groups, {source index: (data sequence number, group indices)})
+            tuple[list[IcebergEqualityDeleteGroup], dict[int, tuple[int, list[int]]]]
+            | None,
+        ],
+    ]
     | tuple[Literal["delta-deletion-vector"], Callable[["DataFrame"], "DataFrame"]]
 )
 FillNullStrategy: TypeAlias = Literal[

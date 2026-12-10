@@ -1,4 +1,3 @@
-use polars_utils::aliases::PlIndexMap;
 use polars_utils::idx_vec::UnitVec;
 use polars_utils::unitvec;
 
@@ -170,6 +169,13 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     true
 }
 
+/// Whether any expression in the tree of `node` can fail on the data values.
+pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena
+        .iter(node)
+        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+}
+
 /// Whether `ae` runs a nested evaluation that can fail.
 ///
 /// `inputs_rev` skips these subtrees, so a walk over inputs alone never sees them.
@@ -241,116 +247,109 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
+/// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
+/// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
+/// results with boolean operators.
+pub fn is_infallible_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let dtype = |node: Node| {
+        expr_arena
+            .get(node)
+            .to_dtype(&ctx)
+            .and_then(|dtype| dtype.materialize_unknown(false))
+            .ok()
+    };
+    let compare = |left: Node, right: Option<DataType>| {
+        dtype(left)
+            .zip(right)
+            .is_some_and(|(left, right)| compares_without_raise(&left, &right))
+    };
+
+    property_rec(node, expr_arena, |stack, ae, expr_arena| {
+        use IRBooleanFunction as B;
+        use Operator as O;
+
+        match ae {
+            AExpr::Column(_) => true,
+            AExpr::Literal(lv) => lv.is_scalar(),
+            AExpr::BinaryExpr { left, op, right } => {
+                stack.extend([*right, *left]);
+                match op {
+                    O::And | O::Or => true,
+                    O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::EqValidity => {
+                        compare(*left, dtype(*right))
+                    },
+                    _ => false,
+                }
+            },
+            AExpr::Function {
+                input, function, ..
+            } => {
+                let literal_args = || {
+                    input[1..]
+                        .iter()
+                        .all(|e| is_single_literal_ae(e.node(), expr_arena))
+                };
+                let infallible = match function {
+                    IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
+                    | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
+                    // The values are compared with the elements of the list.
+                    #[cfg(feature = "is_in")]
+                    IRFunctionExpr::Boolean(B::IsIn { .. }) => {
+                        input.len() == 2
+                            && literal_args()
+                            && compare(
+                                input[0].node(),
+                                dtype(input[1].node())
+                                    .map(|dt| dt.inner_dtype().cloned().unwrap_or(dt)),
+                            )
+                    },
+                    #[cfg(feature = "is_between")]
+                    IRFunctionExpr::Boolean(B::IsBetween { .. }) => {
+                        input.len() == 3
+                            && literal_args()
+                            && input[1..]
+                                .iter()
+                                .all(|e| compare(input[0].node(), dtype(e.node())))
+                    },
+                    _ => false,
+                };
+                if infallible {
+                    stack.push(input[0].node());
+                }
+                infallible
+            },
+            _ => false,
+        }
+    })
+}
+
+/// Whether comparing a value of `left` with a value of `right` never raises. Comparing a 128-bit
+/// integer with a decimal, or a string with a categorical that lacks it, can raise.
+fn compares_without_raise(left: &DataType, right: &DataType) -> bool {
+    let plain =
+        |dt: &DataType| dt.is_primitive() || dt.is_decimal() || dt.is_temporal() || dt.is_null();
+    let numeric = |dt: &DataType| dt.is_primitive_numeric() || dt.is_decimal();
+    let int128 = |dt: &DataType| matches!(dt, DataType::Int128 | DataType::UInt128);
+    plain(left)
+        && plain(right)
+        && (left == right
+            || left.is_null()
+            || right.is_null()
+            || (numeric(left)
+                && numeric(right)
+                && !(int128(left) && right.is_decimal())
+                && !(left.is_decimal() && int128(right))))
+}
+
 /// Whether `ae` yields an input-independent scalar when all its inputs do.
-fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
+pub(super) fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
     match ae {
         AExpr::Literal(lv) => lv.is_scalar(),
         AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
         AExpr::Function { options, .. } => options.is_elementwise(),
         _ => false,
     }
-}
-
-/// Checks if the top-level expression node is row-separable. If this is the case, then `stack` will
-/// be extended further with any nested expression nodes.
-///
-/// This doesn't check that the inputs it pushes line up within a batch, so walking it with
-/// `property_rec` accepts `a.filter(p) + b.filter(q)`; use [`is_row_separable_rec`] for a whole
-/// expression.
-pub fn is_row_separable(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
-    is_prop(stack, ae, expr_arena, |ae| ae.is_row_separable_top_level())
-}
-
-/// Whether each expression in `nodes` on its own is row-separable, see [`is_row_separable_rec`].
-/// Public API for downstream crates such as Polars Nanook.
-///
-/// This doesn't check that the outputs of several expressions line up with each other.
-pub fn all_row_separable<'a, N>(nodes: &'a [N], expr_arena: &Arena<AExpr>) -> bool
-where
-    Node: From<&'a N>,
-{
-    let mut memo = PlIndexMap::default();
-    nodes
-        .iter()
-        .all(|n| row_separability(n.into(), expr_arena, &mut memo).row_separable)
-}
-
-/// Whether the expression at `node` as a whole is row-separable, see [`row_separability`].
-pub fn is_row_separable_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    row_separability(node, expr_arena, &mut PlIndexMap::default()).row_separable
-}
-
-/// The properties of an expression that decide whether it is row-separable.
-#[derive(Clone, Copy, Debug)]
-pub struct RowSeparability {
-    /// Evaluating the expression on batches of rows and concatenating the results gives the same
-    /// output as evaluating it on the whole frame, where a scalar result is broadcast to the
-    /// frame's height.
-    pub row_separable: bool,
-    /// As [`is_elementwise_rec`].
-    pub elementwise: bool,
-    /// As [`is_input_independent_scalar_rec`].
-    pub input_independent_scalar: bool,
-    /// The expression reads a column or the frame's length.
-    pub frame_dependent: bool,
-}
-
-/// Derives the [`RowSeparability`] of the expression at `node`, memoizing it and that of the
-/// subexpressions it visits in `memo`, so that sharing `memo` across calls visits each node once.
-///
-/// Every node must be row-separable, and the inputs it zips must line up within a batch (see
-/// [`zipped_inputs_line_up`]). A node that isn't elementwise must also have an input that reads the
-/// frame: `lit([1, 2]).explode()` gives two rows per batch.
-#[recursive::recursive]
-pub fn row_separability(
-    node: Node,
-    expr_arena: &Arena<AExpr>,
-    memo: &mut PlIndexMap<Node, RowSeparability>,
-) -> RowSeparability {
-    if let Some(&props) = memo.get(&node) {
-        return props;
-    }
-    let ae = expr_arena.get(node);
-    let mut stack = unitvec![];
-    ae.inputs_rev(&mut stack);
-    let inputs: UnitVec<RowSeparability> = stack
-        .iter()
-        .map(|&n| row_separability(n, expr_arena, memo))
-        .collect();
-    let row_separable = ae.is_row_separable_top_level()
-        && inputs.iter().all(|p| p.row_separable)
-        && zipped_inputs_line_up(&inputs)
-        && (ae.is_elementwise_top_level() || inputs.iter().any(|p| p.frame_dependent));
-
-    // `is_elementwise` skips the single-literal right-hand side of `is_in`, as
-    // `is_elementwise_rec` does. Every input it pushes is in `memo` already.
-    stack.clear();
-    let elementwise =
-        is_elementwise(&mut stack, ae, expr_arena) && stack.iter().all(|n| memo[n].elementwise);
-
-    let input_independent_scalar = is_input_independent_scalar_top_level(ae)
-        && inputs.iter().all(|p| p.input_independent_scalar);
-    let frame_dependent =
-        matches!(ae, AExpr::Column(_) | AExpr::Len) || inputs.iter().any(|p| p.frame_dependent);
-
-    let props = RowSeparability {
-        row_separable,
-        elementwise,
-        input_independent_scalar,
-        frame_dependent,
-    };
-    memo.insert(node, props);
-    props
-}
-
-/// Whether `inputs`, zipped within a batch of rows, line up as they do over the whole frame: all
-/// are elementwise, or all but one are input-independent scalars.
-///
-/// This is sufficient, not necessary: two filters on the same predicate line up, but are
-/// rejected.
-pub fn zipped_inputs_line_up(inputs: &[RowSeparability]) -> bool {
-    let mut non_scalars = inputs.iter().filter(|p| !p.input_independent_scalar);
-    non_scalars.clone().all(|p| p.elementwise) || non_scalars.nth(1).is_none()
 }
 
 #[derive(Debug, Clone)]

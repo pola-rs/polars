@@ -17,7 +17,7 @@ use polars_io::utils::byte_source::{BufferByteSource, DynByteSource, DynByteSour
 use polars_parquet::read::schema::{SchemaInferenceOptions, infer_schema_with_options};
 use polars_plan::dsl::{ScanFieldSelection, ScanSource};
 use polars_utils::IdxSize;
-use polars_utils::aliases::PlHashMap;
+use polars_utils::aliases::{PlHashMap, PlHashSet};
 use polars_utils::mem::prefetch::get_memory_prefetch_func;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
@@ -98,7 +98,7 @@ fn int96_options(
         DataType::Struct(fields) => (
             default.int96_coerce_to_timeunit,
             fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| (f.name().clone(), int96_options(f.dtype(), default)))
                 .collect(),
         ),
@@ -127,7 +127,7 @@ struct InitializedState {
     file_metadata: Arc<FileMetadata>,
     file_schema: Arc<ArrowSchema>,
     /// The file schema, with pruned struct columns narrowed to the fields read.
-    file_schema_pl: Option<SchemaRef>,
+    file_schema_pl: SchemaRef,
     /// Struct columns read for some of their fields.
     pruned_fields: Arc<PlHashMap<PlSmallStr, Arc<PrunedField>>>,
     byte_source: Arc<DynByteSource>,
@@ -224,10 +224,17 @@ impl FileReader for ParquetFileReader {
             None => PlHashMap::default(),
         };
 
+        let mut file_schema_pl = Schema::from_arrow_schema(file_schema.as_ref())?;
+        for (name, pruned) in pruned_fields.iter() {
+            if let Some(dtype) = file_schema_pl.get_mut(name) {
+                *dtype = pruned.dtype.clone();
+            }
+        }
+
         self.init_data = Some(InitializedState {
             file_metadata,
             file_schema,
-            file_schema_pl: None,
+            file_schema_pl: Arc::new(file_schema_pl),
             pruned_fields: Arc::new(pruned_fields),
             byte_source,
         });
@@ -273,6 +280,7 @@ impl FileReader for ParquetFileReader {
             row_index: None,
             pre_slice,
             predicate: None,
+            drop_columns_after_predicate: _,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -280,6 +288,7 @@ impl FileReader for ParquetFileReader {
             disable_morsel_split: true,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx: _,
@@ -305,6 +314,7 @@ impl FileReader for ParquetFileReader {
             row_index,
             pre_slice: pre_slice_arg,
             predicate,
+            drop_columns_after_predicate,
             cast_columns_policy,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -312,6 +322,7 @@ impl FileReader for ParquetFileReader {
             disable_morsel_split,
             maintain_order,
             last_morsel_pipelines,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx,
@@ -443,6 +454,7 @@ impl FileReader for ParquetFileReader {
             projected_arrow_fields,
             is_full_projection,
             predicate: predicate.map(|x| x.scan_io_predicate),
+            drop_columns_after_predicate,
             // TODO: Refactor to avoid full clone
             options: Arc::unwrap_or_clone(self.config.clone()),
             byte_source,
@@ -508,24 +520,7 @@ impl FileReader for ParquetFileReader {
 
 impl ParquetFileReader {
     fn _file_schema(&mut self) -> &SchemaRef {
-        let InitializedState {
-            file_schema,
-            file_schema_pl,
-            pruned_fields,
-            ..
-        } = self.init_data.as_mut().unwrap();
-
-        if file_schema_pl.is_none() {
-            let mut schema = Schema::from_arrow_schema(file_schema.as_ref());
-            for (name, pruned) in pruned_fields.iter() {
-                if let Some(dtype) = schema.get_mut(name) {
-                    *dtype = pruned.dtype.clone();
-                }
-            }
-            *file_schema_pl = Some(Arc::new(schema))
-        }
-
-        file_schema_pl.as_ref().unwrap()
+        &self.init_data.as_ref().unwrap().file_schema_pl
     }
 
     fn _file_arrow_schema(&mut self) -> &ArrowSchemaRef {
@@ -555,6 +550,8 @@ struct ParquetReadImpl {
     projected_arrow_fields: Arc<[ArrowFieldProjection]>,
     is_full_projection: bool,
     predicate: Option<ScanIOPredicate>,
+    /// See `BeginReadArgs::drop_columns_after_predicate`.
+    drop_columns_after_predicate: PlHashSet<PlSmallStr>,
     options: ParquetOptions,
     byte_source: Arc<DynByteSource>,
     normalized_pre_slice: Option<(usize, usize)>,

@@ -2387,6 +2387,18 @@ def test_string_from_code_point_unicode() -> None:
     assert pl.Series([None, None]).str.from_code_point().to_list() == [None, None]
 
 
+def test_string_to_code_point() -> None:
+    s = pl.Series("s", ["A", "é", "€uro", "😀", "", None])
+    expected = pl.Series("s", [65, 233, 8364, 128512, None, None], dtype=pl.UInt32)
+    assert_series_equal(s.str.to_code_point(), expected)
+    for engine in ("in-memory", "streaming"):
+        out = s.to_frame().lazy().select(pl.col("s").str.to_code_point())
+        assert_series_equal(out.collect(engine=engine).to_series(), expected)
+    assert pl.Series([None, None]).str.to_code_point().dtype == pl.UInt32
+    first = ["A", "é", "€", "😀", None, None]
+    assert s.str.to_code_point().str.from_code_point().to_list() == first
+
+
 @pytest.mark.parametrize("value", [-1, 0x110000, 0xD800, 0xDFFF])
 def test_string_from_code_point_invalid(value: int) -> None:
     with pytest.raises(ComputeError, match=f"invalid Unicode code point: {value}"):
@@ -2709,6 +2721,18 @@ def test_json_decode_decimal_25789() -> None:
         s.str.json_decode(dtype=pl.Struct({"a": pl.Decimal(3, 2)}))
 
 
+def test_json_decode_array() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    lf = pl.LazyFrame({"json": ["[1,2]", None, "[3,null]"]})
+    assert_frame_equal(
+        lf.select(pl.col("json").str.json_decode(dtype)).collect(),
+        pl.DataFrame({"json": [[1, 2], None, [3, None]]}, schema={"json": dtype}),
+    )
+
+    with pytest.raises(ComputeError, match="width"):
+        pl.Series(["[1,2,3]"]).str.json_decode(dtype)
+
+
 def test_json_decode_i128() -> None:
     s = pl.Series(
         [
@@ -2903,6 +2927,17 @@ def test_find_many_null_patterns_broadcast() -> None:
         },
     )
     assert_frame_equal(out.collect(), expected)
+
+    null_str = pl.lit(None, dtype=pl.String)
+    result = df.select(
+        e=null_str.str.extract_many(pl.col("s").str.split("")),
+        f=null_str.str.find_many(pl.col("s").str.split("")),
+    )
+    expected = pl.DataFrame(
+        {"e": [None, None], "f": [None, None]},
+        schema={"e": pl.List(pl.String), "f": pl.List(pl.UInt32)},
+    )
+    assert_frame_equal(result, expected)
 
 
 def test_str_extract_and_split_per_row_pattern() -> None:

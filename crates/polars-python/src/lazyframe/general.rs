@@ -96,7 +96,7 @@ impl PyLazyFrame {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         source, sources, infer_schema_length, schema, schema_overrides, batch_size, n_rows, low_memory, rechunk,
-        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider
+        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider, extra_columns
     ))]
     fn new_from_ndjson(
         source: Option<Py<PyAny>>,
@@ -113,6 +113,7 @@ impl PyLazyFrame {
         include_file_paths: Option<String>,
         cloud_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
+        extra_columns: Option<Wrap<ExtraColumnsPolicy>>,
     ) -> PyResult<Self> {
         let row_index = row_index.map(|(name, offset)| RowIndex {
             name: name.into(),
@@ -149,6 +150,7 @@ impl PyLazyFrame {
             .with_row_index(row_index)
             .with_ignore_errors(ignore_errors)
             .with_include_file_paths(include_file_paths.map(|x| x.into()))
+            .with_extra_columns_policy(extra_columns.map(|x| x.0))
             .finish()
             .map_err(PyPolarsErr::from)?;
 
@@ -220,12 +222,16 @@ impl PyLazyFrame {
             offset,
         });
 
-        let overwrite_dtype = overwrite_dtype.map(|overwrite_dtype| {
-            overwrite_dtype
-                .into_iter()
-                .map(|(name, dtype)| Field::new((&*name).into(), dtype.0))
-                .collect::<Schema>()
-        });
+        let overwrite_dtype = overwrite_dtype
+            .map(|overwrite_dtype| {
+                Schema::from_iter_check_duplicates(
+                    overwrite_dtype
+                        .into_iter()
+                        .map(|(name, dtype)| Field::new((&*name).into(), dtype.0)),
+                )
+            })
+            .transpose()
+            .map_err(PyPolarsErr::from)?;
         let overwrite_dtype_slice = overwrite_dtype_slice.map(|overwrite_dtype| {
             overwrite_dtype
                 .into_iter()
@@ -299,11 +305,12 @@ impl PyLazyFrame {
                         ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
                         new_names.len(), schema.len(),
                     );
-                    Ok(schema
-                        .iter_values()
-                        .zip(new_names)
-                        .map(|(dtype, name)| Field::new(name.into(), dtype.clone()))
-                        .collect())
+                    Schema::try_from_iter_check_duplicates(
+                        schema
+                            .iter_values()
+                            .zip(new_names)
+                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                    )
                 })
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
@@ -531,11 +538,14 @@ impl PyLazyFrame {
         explain_name: Option<PyBackedStr>,
         explain_detail: Option<PyBackedStr>,
     ) -> PyResult<Self> {
-        let schema = Arc::new(Schema::from_iter(
-            schema
-                .into_iter()
-                .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
-        ));
+        let schema = Arc::new(
+            Schema::from_iter_check_duplicates(
+                schema
+                    .into_iter()
+                    .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
+            )
+            .map_err(PyPolarsErr::from)?,
+        );
         Ok(LazyFrame::scan_from_python_function(
             Either::Right(schema),
             scan_fn,

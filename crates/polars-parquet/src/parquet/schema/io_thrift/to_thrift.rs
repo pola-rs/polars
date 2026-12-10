@@ -1,20 +1,25 @@
 use polars_parquet_format::{ConvertedType, SchemaElement};
 
 use super::super::types::ParquetType;
-use crate::parquet::schema::types::PrimitiveType;
+use crate::parquet::error::{ParquetError, ParquetResult};
+use crate::parquet::schema::types::{FieldInfo, PrimitiveType};
 
 impl ParquetType {
     /// Method to convert to Thrift.
-    pub(crate) fn to_thrift(&self) -> Vec<SchemaElement> {
+    pub(crate) fn to_thrift(&self) -> ParquetResult<Vec<SchemaElement>> {
         let mut elements: Vec<SchemaElement> = Vec::new();
-        to_thrift_helper(self, &mut elements, true);
-        elements
+        to_thrift_helper(self, &mut elements, true)?;
+        Ok(elements)
     }
 }
 
 /// Constructs list of `SchemaElement` from the schema using depth-first traversal.
 /// Here we assume that schema is always valid and starts with group type.
-fn to_thrift_helper(schema: &ParquetType, elements: &mut Vec<SchemaElement>, is_root: bool) {
+fn to_thrift_helper(
+    schema: &ParquetType,
+    elements: &mut Vec<SchemaElement>,
+    is_root: bool,
+) -> ParquetResult<()> {
     match schema {
         ParquetType::PrimitiveType(PrimitiveType {
             field_info,
@@ -38,7 +43,10 @@ fn to_thrift_helper(schema: &ParquetType, elements: &mut Vec<SchemaElement>, is_
                 precision: maybe_decimal.map(|x| x.0),
                 scale: maybe_decimal.map(|x| x.1),
                 field_id: field_info.id,
-                logical_type: logical_type.map(|x| x.into()),
+                logical_type: logical_type
+                    .map(|x| x.try_into())
+                    .transpose()
+                    .map_err(|e| in_column(e, field_info))?,
             };
 
             elements.push(element);
@@ -68,15 +76,29 @@ fn to_thrift_helper(schema: &ParquetType, elements: &mut Vec<SchemaElement>, is_
                 scale: None,
                 precision: None,
                 field_id: field_info.id,
-                logical_type: logical_type.map(|x| x.into()),
+                logical_type: logical_type
+                    .map(|x| x.try_into())
+                    .transpose()
+                    .map_err(|e| in_column(e, field_info))?,
             };
 
             elements.push(element);
 
             // Add child elements for a group
             for field in fields {
-                to_thrift_helper(field, elements, false);
+                to_thrift_helper(field, elements, false)?;
             }
         },
+    }
+    Ok(())
+}
+
+/// Names the column in an error converting its logical type (e.g. an unrecognized one).
+fn in_column(error: ParquetError, field_info: &FieldInfo) -> ParquetError {
+    match error {
+        ParquetError::FeatureNotSupported(message) => {
+            ParquetError::not_supported(format!("{message} (parquet column '{}')", field_info.name))
+        },
+        error => error,
     }
 }

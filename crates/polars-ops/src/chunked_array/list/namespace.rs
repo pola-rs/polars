@@ -312,7 +312,7 @@ pub trait ListNameSpaceImpl: AsList {
     fn lst_get(&self, idx: i64, null_on_oob: bool) -> PolarsResult<Series> {
         let ca = self.as_list();
         if !null_on_oob && ca.downcast_iter().any(|arr| index_is_oob(arr, idx)) {
-            polars_bail!(ComputeError: "get index is out of bounds");
+            polars_bail!(OutOfBounds: "get index is out of bounds");
         }
 
         let chunks = ca
@@ -591,9 +591,9 @@ pub fn slice_broadcast_list(
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> ListChunked {
-    debug_assert!(target_len == offsets.len().max(lengths.len()));
+    debug_assert!(target_len == 0 || target_len == offsets.len().max(lengths.len()));
 
-    let Some(single_list) = single_list else {
+    let (Some(single_list), true) = (single_list, target_len > 0) else {
         return ListChunked::full_null_with_dtype(name, target_len, inner_dtype);
     };
 
@@ -608,6 +608,15 @@ pub fn slice_broadcast_list(
     });
 
     let mut out: ListChunked = iter.collect_trusted();
+    // With only null rows, the inner dtype is not known from the rows.
+    if out.inner_dtype() != inner_dtype {
+        out = out
+            .cast(&DataType::List(Box::new(inner_dtype.clone())))
+            .unwrap()
+            .list()
+            .unwrap()
+            .clone();
+    }
     out.rename(name);
     out
 }

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import os
 import threading
 from abc import ABC, abstractmethod
@@ -12,15 +11,23 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 import polars._reexport as pl
+from polars._dependencies import hashlib
 from polars._utils.logging import eprint, verbose, verbose_print_sensitive
 from polars._utils.various import qualified_type_name
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, ModuleUpgradeRequiredError
 from polars.io.iceberg._cache import (
     describe_metadata_file_cache,
     get_metadata_file_cache,
     load_static_table,
 )
 from polars.io.iceberg._catalog_resolver import catalog_from
+from polars.io.iceberg._planning import (
+    group_equality_deletes,
+    manifest_loader,
+    plan_files,
+    refuse_double_partition_values,
+)
+from polars.io.iceberg._planning import key_fields as equality_key_fields
 from polars.io.iceberg._plugin import (
     _data_location,
     _native_storage_options,
@@ -42,7 +49,6 @@ from polars.io.iceberg._utils import (
     name_mapping_by_field_id,
     try_convert_pyarrow_predicate,
 )
-from polars.io.parquet.encryption import ParquetDecryptionProperties
 from polars.io.scan_options.cast_options import ScanCastOptions
 
 if TYPE_CHECKING:
@@ -51,7 +57,10 @@ if TYPE_CHECKING:
     import pyiceberg.schema
     import pyiceberg.table
     import pyiceberg.typedef
+    from pyiceberg.encryption.kms import KeyManagementClient
+    from pyiceberg.manifest import DataFile
     from pyiceberg.table import FileScanTask
+    from pyiceberg.table.snapshots import Snapshot
 
     from polars._typing import StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
@@ -59,6 +68,7 @@ if TYPE_CHECKING:
         CredentialProviderBuilder,
     )
     from polars.io.iceberg._time_travel import TableVersion
+    from polars.io.parquet.encryption import ParquetDecryptionProperties
     from polars.lazyframe.frame import LazyFrame
 
 
@@ -350,6 +360,7 @@ class IcebergScanResolver:
     use_metadata_statistics: bool
     fast_deletion_count: bool
     use_pyiceberg_filter: bool
+    kms_client: KeyManagementClient | None = field(default=None, repr=False)
     # The table schema of the scan's output schema (without `snapshot_id`). Scans are
     # resolved by column name when collected, so they must not see another schema.
     schema_at_creation: pyiceberg.schema.Schema | None = field(
@@ -359,13 +370,69 @@ class IcebergScanResolver:
     file_tasks: list[FileScanTask] | None = field(default=None, repr=False)
     # A SQL time travel version, resolved to `snapshot_id` where the table loads.
     version: TableVersion | None = field(default=None, repr=False)
+    # The schema `version` reads with, pinned with `snapshot_id` (None: the snapshot's).
+    read_schema: pyiceberg.schema.Schema | None = field(default=None, repr=False)
+
+    def __getstate__(self) -> dict[str, Any]:
+        table = self.table.table_.get()
+        if self.kms_client is not None or (
+            table is not None and "encryption.key-id" in table.metadata.properties
+        ):
+            msg = "cannot serialize an Iceberg scan with a KMS client or file keys"
+            raise TypeError(msg)
+        return self.__dict__
 
     def _pin_version(self) -> None:
         """Resolve `version` once, so that the schema and the scan read one snapshot."""
         if self.version is not None and self.snapshot_id is None:
-            from polars.io.iceberg._time_travel import resolve_version
+            from polars.io.iceberg._time_travel import resolve_version, version_schema
 
-            self.snapshot_id = resolve_version(self.table.get(), self.version)
+            tbl = self.table.get()
+            # Set first: a set `snapshot_id` marks the version as pinned.
+            self.read_schema = version_schema(tbl, self.version)
+            self.snapshot_id = resolve_version(tbl, self.version)
+
+    def _snapshot_schema(
+        self, tbl: pyiceberg.table.Table
+    ) -> tuple[Snapshot, pyiceberg.schema.Schema]:
+        """The snapshot `snapshot_id` and the schema the scan reads it with."""
+        assert self.snapshot_id is not None
+        snapshot = tbl.snapshot_by_id(self.snapshot_id)
+
+        if snapshot is None:
+            msg = f"iceberg snapshot ID not found: {self.snapshot_id}"
+            raise ValueError(msg)
+
+        if self.read_schema is not None:
+            return snapshot, self.read_schema
+
+        schema_id = snapshot.schema_id
+
+        if schema_id is None:
+            msg = (
+                f"IcebergScanResolver: requested snapshot {self.snapshot_id} "
+                "did not contain a schema ID"
+            )
+            raise ValueError(msg)
+        return snapshot, tbl.schemas()[schema_id]
+
+    def _plugin_snapshot_id(
+        self, tbl: pyiceberg.table.Table, schema_id: int, *, newer_schema: bool
+    ) -> int | None:
+        """The snapshot the plugin reads, with that snapshot's schema."""
+        if not newer_schema:
+            return self.snapshot_id
+        if (
+            self.snapshot_id == tbl.metadata.current_snapshot_id
+            and schema_id == tbl.metadata.current_schema_id
+        ):
+            # The table's current state.
+            return None
+        msg = (
+            "iceberg: unsupported: a branch read with another schema than its head "
+            "snapshot's (unset POLARS_ICEBERG_PLANNER to plan it with PyIceberg)"
+        )
+        raise NotImplementedError(msg)
 
     #
     # PythonDatasetProvider interface functions
@@ -382,21 +449,7 @@ class IcebergScanResolver:
 
             return schema_to_pyarrow(self.schema_at_creation)
 
-        snapshot = self.table.get().snapshot_by_id(self.snapshot_id)
-
-        if snapshot is None:
-            msg = f"iceberg snapshot ID not found: {self.snapshot_id}"
-            raise ValueError(msg)
-
-        schema_id = snapshot.schema_id
-
-        if schema_id is None:
-            msg = (
-                f"IcebergScanResolver: requested snapshot {self.snapshot_id} "
-                "did not contain a schema ID"
-            )
-            raise ValueError(msg)
-        return schema_to_pyarrow(self.table.get().schemas()[schema_id])
+        return schema_to_pyarrow(self._snapshot_schema(self.table.get())[1])
 
     def has_tight_statistics(self) -> bool:
         """Whether aggregates may be answered from the statistics. No I/O."""
@@ -456,26 +509,15 @@ class IcebergScanResolver:
         schema_id = None
 
         if snapshot_id is not None:
-            snapshot = tbl.snapshot_by_id(snapshot_id)
-
-            if snapshot is None:
-                msg = f"iceberg snapshot ID not found: {snapshot_id}"
-                raise ValueError(msg)
-
-            schema_id = snapshot.schema_id
-
-            if schema_id is None:
-                msg = (
-                    f"IcebergScanResolver: requested snapshot {snapshot_id} "
-                    "did not contain a schema ID"
-                )
-                raise ValueError(msg)
-
-            iceberg_schema = tbl.schemas()[schema_id]
+            snapshot, iceberg_schema = self._snapshot_schema(tbl)
+            schema_id = iceberg_schema.schema_id
+            # A branch is read with the table's schema, newer than its head's.
+            newer_schema = schema_id != snapshot.schema_id
             snapshot_id_key = f"{snapshot.snapshot_id}"
         else:
             iceberg_schema = tbl.schema()
             schema_id = tbl.metadata.current_schema_id
+            newer_schema = False
 
             if (
                 self.schema_at_creation is not None
@@ -580,20 +622,35 @@ class IcebergScanResolver:
             )
             raise ValueError(msg)
 
-        from polars.io.iceberg._encryption import _load_kms_config
+        planning_table = tbl
+        encrypted = "encryption.key-id" in tbl.metadata.properties
+        if encrypted:
+            from pyiceberg.table import Table
 
-        kms_config = _load_kms_config(tbl, self.table.iceberg_storage_properties)
-        if kms_config is not None and reader_override == "pyiceberg":
-            msg = "encrypted Iceberg scans require the native Parquet reader"
-            raise NotImplementedError(msg)
-        if kms_config is not None and plugin_planner_required():
-            msg = "encrypted Iceberg scans require the PyIceberg planner"
-            raise NotImplementedError(msg)
+            from polars._utils.unstable import issue_unstable_warning
+
+            if not hasattr(Table, "encryption_manager"):
+                msg = "encrypted Iceberg scans require a PyIceberg version with table encryption support"
+                raise ModuleUpgradeRequiredError(msg)
+            if plugin_planner_required() or reader_override == "pyiceberg":
+                msg = "encrypted Iceberg scans require PyIceberg planning and the native Parquet reader"
+                raise NotImplementedError(msg)
+            issue_unstable_warning("encrypted Iceberg scans are considered unstable.")
+            if self.kms_client is not None:
+                planning_table = Table(  # type: ignore[call-arg]
+                    identifier=tbl.name(),
+                    metadata=tbl.metadata,
+                    metadata_location=tbl.metadata_location,
+                    io=tbl.io,
+                    catalog=tbl.catalog,
+                    config=tbl.config,
+                    kms_client=self.kms_client,
+                )
 
         # checked first: `use_plugin_planner` warns when the plugin is missing
         if (
             self.file_tasks is None
-            and kms_config is None
+            and not encrypted
             and reader_override != "pyiceberg"
             and use_plugin_planner()
         ):
@@ -606,7 +663,9 @@ class IcebergScanResolver:
             try:
                 lf = plugin_scan(
                     tbl,
-                    snapshot_id=self.snapshot_id,
+                    snapshot_id=self._plugin_snapshot_id(
+                        tbl, schema_id, newer_schema=newer_schema
+                    ),
                     from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
                     to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
                     projection=projection,
@@ -687,18 +746,20 @@ class IcebergScanResolver:
             is not None
         }
 
-        decryption_keys: dict[str, tuple[bytes, bytes | None]] = {}
+        parquet_keys: dict[str, bytes] = {}
+        puffin_keys: dict[str, bytes] = {}
 
-        def register_key(data_file: Any) -> None:
-            if data_file.key_metadata:
-                from polars.io.iceberg._encryption import decode_key_metadata
-
-                key, aad, _ = decode_key_metadata(data_file.key_metadata)
-                path = _normalize_windows_iceberg_file_uri(data_file.file_path)
-                if path in decryption_keys and decryption_keys[path] != (key, aad):
-                    msg = "Conflicting Iceberg encryption keys for the same file"
+        def register_key(file: DataFile) -> None:
+            if (key := file.key_metadata) is not None:
+                path = _normalize_windows_iceberg_file_uri(file.file_path)
+                keys = (
+                    puffin_keys
+                    if file.file_format == FileFormat.PUFFIN
+                    else parquet_keys
+                )
+                if keys.setdefault(path, key) != key:
+                    msg = f"conflicting Iceberg key metadata for {path!r}"
                     raise ComputeError(msg)
-                decryption_keys[path] = (key, aad)
 
         sources = []
         source_sizes = []
@@ -722,8 +783,17 @@ class IcebergScanResolver:
             and (filter_columns is not None or best_effort_statistics_columns)
             else None
         )
-        position_delete_files: dict[int, list[str]] = {}
-        deletion_vectors: dict[int, str] = {}
+        position_delete_files: dict[int, list[tuple[str, bool]]] = {}
+        # By source: (data file path, [(delete file path, shared)]).
+        position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]] = {}
+        deletion_vectors: dict[int, str | tuple[str, int]] = {}
+        # Per group: delete file -> data sequence number, and the key fields.
+        groups: list[Any] = []
+        keys_by_ids: dict[tuple[int, ...], list[Any]] = {}
+        equality_group_files: list[dict[str, int]] = []
+        equality_group_keys: list[list[Any]] = []
+        # Source index -> (data sequence number, group indices).
+        equality_files: dict[int, tuple[int, list[int]]] = {}
         # Deleted row counts of the deletion vectors of each Puffin file, by data file.
         puffin_deletion_vectors: dict[str, dict[str, int] | None] = {}
         total_physical_rows: int = 0
@@ -731,6 +801,23 @@ class IcebergScanResolver:
         record_counts_known = True
         total_position_delete_files = 0
         total_deletion_vectors = 0
+
+        snapshot_scan = _new_pyiceberg_scan(
+            planning_table,
+            snapshot_id=snapshot_id,
+            from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
+            to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
+        )
+        # The guard and the planning share one read of the manifest list.
+        load_manifests = manifest_loader(snapshot_scan)
+
+        if self.use_metadata_statistics and not encrypted:
+            refuse_double_partition_values(
+                snapshot_scan,
+                iceberg_schema,
+                [*(filter_columns or []), *(statistics_columns or [])],
+                load_manifests,
+            )
 
         if reader_override != "pyiceberg" and not fallback_reason:
             from pyiceberg.manifest import DataFileContent, FileFormat
@@ -741,7 +828,7 @@ class IcebergScanResolver:
             start_time = perf_counter()
 
             scan = _new_pyiceberg_scan(
-                tbl,
+                planning_table,
                 snapshot_id=snapshot_id,
                 from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
                 to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
@@ -749,29 +836,17 @@ class IcebergScanResolver:
                 selected_fields=selected_fields,
             )
 
-            if kms_config is not None:
-                from polars.io.iceberg._encryption import EncryptedFileIO
-
-                kms_client = kms_config.client
-                if kms_client is None:
-                    from polars._plr import PyIcebergKmsClient
-
-                    kms_client = PyIcebergKmsClient(kms_config.properties)
-                scan.io = EncryptedFileIO(tbl, scan.io, kms_client)
-                if not is_incremental:
-                    # REST scan tasks do not carry the file encryption keys.
-                    scan.catalog = None
-
             if self.file_tasks is not None:
                 file_infos = self.file_tasks
             elif iceberg_table_filter is not None:
                 try:
-                    file_infos = list(
+                    file_infos = plan_files(
                         scan.filter(
                             filter_with_nan_ordering(
                                 iceberg_table_filter, iceberg_schema
                             )
-                        ).plan_files()
+                        ),
+                        load_manifests,
                     )
                 except TypeError as e:
                     # PyIceberg's residual evaluator compares null partition values
@@ -782,12 +857,65 @@ class IcebergScanResolver:
                             "IcebergScanResolver: to_dataset_scan(): "
                             f"PyIceberg failed to plan with the filter, plan without: {e}"
                         )
-                    file_infos = list(scan.plan_files())
+                    file_infos = plan_files(scan, load_manifests)
             else:
-                file_infos = list(scan.plan_files())
+                file_infos = plan_files(scan, load_manifests)
+
+            # Equality delete groups: one per (equality field IDs, scope).
+            groups, equality_files = group_equality_deletes(file_infos)
+            equality_group_files = [g.files for g in groups]
+
+            for g in groups:
+                if g.equality_ids not in keys_by_ids:
+                    keys_by_ids[g.equality_ids] = equality_key_fields(
+                        tbl, iceberg_schema, g.equality_ids
+                    )
+            equality_group_keys = [keys_by_ids[g.equality_ids] for g in groups]
+            if equality_group_keys:
+                # Unprojected keys also take their defaults in files that lack them.
+                from pyiceberg.schema import Schema
+                from pyiceberg.types import NestedField
+
+                projected_ids = projected_iceberg_schema.field_ids
+                extra_keys = {
+                    f.field_id: f
+                    for keys in equality_group_keys
+                    for f in keys
+                    if f.field_id not in projected_ids
+                }
+                # Defaults are by field ID. The names only need to be distinct.
+                names = {f.name for f in projected_iceberg_schema.fields}
+
+                def unused_name(field_id: int) -> str:
+                    name = f"__polars_equality_key_{field_id}"
+                    while name in names:
+                        name += "_"
+                    names.add(name)
+                    return name
+
+                defaults_schema = Schema(
+                    *projected_iceberg_schema.fields,
+                    *(
+                        NestedField(
+                            field_id=f.field_id,
+                            name=unused_name(f.field_id),
+                            field_type=f.field_type,
+                            required=False,
+                            initial_default=f.initial_default,
+                        )
+                        for f in extra_keys.values()
+                    ),
+                )
+                missing_field_defaults = IdentityTransformedPartitionValuesBuilder(
+                    tbl, defaults_schema
+                )
+                for f in extra_keys.values():
+                    if (value := extract_field_initial_default(f)) is not None:
+                        initial_defaults[f.field_id] = value
 
             for i, file_info in enumerate(file_infos):
-                register_key(file_info.file)
+                if encrypted:
+                    register_key(file_info.file)
                 if file_info.file.file_format != FileFormat.PARQUET:
                     fallback_reason = (
                         f"non-parquet format: {file_info.file.file_format}"
@@ -800,7 +928,8 @@ class IcebergScanResolver:
                     deletion_vector_num_rows = 0
 
                     for deletion_file in file_info.delete_files:
-                        register_key(deletion_file)
+                        if encrypted:
+                            register_key(deletion_file)
                         if deletion_file.content != DataFileContent.POSITION_DELETES:
                             fallback_reason = (
                                 "unsupported deletion file type: "
@@ -810,29 +939,24 @@ class IcebergScanResolver:
 
                         match deletion_file.file_format:
                             case FileFormat.PARQUET:
-                                # The native reader reads position delete files of
-                                # one data file only. This also keeps the deleted row
-                                # count exact: the rows of a delete file scoped to a
-                                # partition may belong to data files that are no
-                                # longer live.
                                 referenced = _referenced_data_file(deletion_file)
 
-                                if referenced is None:
-                                    fallback_reason = (
-                                        "position delete file not limited to one "
-                                        f"data file: {deletion_file.file_path}"
-                                    )
-                                    break
-
-                                if referenced != file_info.file.file_path:
-                                    # PyIceberg associates a delete file without
-                                    # `file_path` bounds with every data file of its
-                                    # partition.
+                                if (
+                                    referenced is not None
+                                    and referenced != file_info.file.file_path
+                                ):
+                                    # Limited to another data file.
                                     continue
 
+                                # Shared: the reader keeps this data file's rows.
+                                shared = referenced is None
+
                                 position_delete_files[i].append(
-                                    _normalize_windows_iceberg_file_uri(
-                                        deletion_file.file_path
+                                    (
+                                        _normalize_windows_iceberg_file_uri(
+                                            deletion_file.file_path
+                                        ),
+                                        shared,
                                     )
                                 )
 
@@ -842,41 +966,6 @@ class IcebergScanResolver:
                                 position_delete_num_rows += deletion_file.record_count
 
                             case FileFormat.PUFFIN:
-                                # PyIceberg associates a deletion vector without
-                                # `file_path` bounds (as Iceberg Java writes them)
-                                # with every data file of its partition, and does not
-                                # read `referenced_data_file`. The Puffin footer
-                                # says which data files it holds deletes of.
-                                if (
-                                    deletion_file.file_path
-                                    not in puffin_deletion_vectors
-                                ):
-                                    puffin_deletion_vectors[deletion_file.file_path] = (
-                                        _read_puffin_deletion_vector_counts(
-                                            tbl.io,
-                                            deletion_file.file_path,
-                                            deletion_file.file_size_in_bytes,
-                                            deletion_file.key_metadata,
-                                        )
-                                    )
-
-                                if (
-                                    counts := puffin_deletion_vectors[
-                                        deletion_file.file_path
-                                    ]
-                                ) is None:
-                                    fallback_reason = (
-                                        "unsupported Puffin footer: "
-                                        f"{deletion_file.file_path}"
-                                    )
-                                    break
-
-                                num_rows = counts.get(
-                                    _normalize_windows_iceberg_file_uri(
-                                        file_info.file.file_path
-                                    )
-                                )
-
                                 # Read by Polars, which does not accept PyIceberg's
                                 # Windows `file://C:/` URIs.
                                 deletion_vector_path = (
@@ -885,8 +974,62 @@ class IcebergScanResolver:
                                     )
                                 )
 
-                                if num_rows is None or (
-                                    deletion_vectors.get(i) == deletion_vector_path
+                                vector: str | tuple[str, int] = deletion_vector_path
+                                num_rows: int | None
+                                target = offset = None
+                                if encrypted:
+                                    offset = getattr(
+                                        deletion_file, "content_offset", None
+                                    )
+                                    target = getattr(
+                                        deletion_file, "referenced_data_file", None
+                                    )
+                                if target is not None and offset is not None:
+                                    if target != file_info.file.file_path:
+                                        continue
+                                    vector = (deletion_vector_path, offset)
+                                    num_rows = deletion_file.record_count
+                                else:
+                                    # PyIceberg associates a deletion vector without
+                                    # `file_path` bounds (as Iceberg Java writes them)
+                                    # with every data file of its partition. Without
+                                    # `referenced_data_file`, the Puffin footer
+                                    # says which data files it holds deletes of.
+                                    if (
+                                        deletion_file.file_path
+                                        not in puffin_deletion_vectors
+                                    ):
+                                        puffin_deletion_vectors[
+                                            deletion_file.file_path
+                                        ] = _read_puffin_deletion_vector_counts(
+                                            tbl.io,
+                                            deletion_file.file_path,
+                                            deletion_file.file_size_in_bytes,
+                                            deletion_file.key_metadata
+                                            if encrypted
+                                            else None,
+                                        )
+
+                                    if (
+                                        counts := puffin_deletion_vectors[
+                                            deletion_file.file_path
+                                        ]
+                                    ) is None:
+                                        fallback_reason = (
+                                            "unsupported Puffin footer: "
+                                            f"{deletion_file.file_path}"
+                                        )
+                                        break
+
+                                    num_rows = counts.get(
+                                        _normalize_windows_iceberg_file_uri(
+                                            file_info.file.file_path
+                                        )
+                                    )
+
+                                if (
+                                    num_rows is None
+                                    or deletion_vectors.get(i) == vector
                                 ):
                                     # Not of this data file, or a deletion vector of
                                     # this data file in the same Puffin file.
@@ -896,7 +1039,9 @@ class IcebergScanResolver:
                                     fallback_reason = "multiple deletion vectors associated with one data file"
                                     break
 
-                                deletion_vectors[i] = deletion_vector_path
+                                deletion_vectors[i] = vector
+                                if num_rows < 0:
+                                    record_counts_known = False
                                 deletion_vector_num_rows += num_rows
 
                             case x:
@@ -914,6 +1059,13 @@ class IcebergScanResolver:
                     else:
                         total_deleted_rows += position_delete_num_rows
                         total_position_delete_files += len(position_delete_files[i])
+                        # A shared file's record count includes other data files.
+                        if any(shared for _, shared in position_delete_files[i]):
+                            record_counts_known = False
+                        position_deletes[i] = (
+                            file_info.file.file_path,
+                            position_delete_files[i],
+                        )
 
                 if fallback_reason:
                     break
@@ -959,7 +1111,9 @@ class IcebergScanResolver:
                     f"snapshot ID: {snapshot_id}, "
                     f"schema ID: {schema_id}, "
                     f"num_position_delete_files: {total_position_delete_files}, "
-                    f"num_deletion_vectors: {total_deletion_vectors}"
+                    f"num_deletion_vectors: {total_deletion_vectors}, "
+                    f"num_equality_delete_groups: {len(equality_group_files)}, "
+                    f"num_sources_with_equality_deletes: {len(equality_files)}"
                 )
 
             # The arrow schema returned by `schema_to_pyarrow` will contain
@@ -990,21 +1144,59 @@ class IcebergScanResolver:
                 _data_location(tbl),
                 catalog_name=self.table.catalog_name(),
             )
-            if kms_config is not None and storage_options is not None:
-                for key in ("py-kms-impl", "profile_name", "region_name"):
-                    storage_options.pop(key, None)
+
+            mapped_names = name_mapping_by_field_id(tbl)
+            key_schemas = {
+                ids: _equality_key_schema(keys) for ids, keys in keys_by_ids.items()
+            }
+            equality_deletes = (
+                (
+                    [
+                        (
+                            key_schemas[group.equality_ids],
+                            None
+                            if mapped_names is None
+                            else {
+                                f.field_id: mapped_names[f.field_id]
+                                for f in keys
+                                if f.field_id in mapped_names
+                            },
+                            list(files.items()),
+                        )
+                        for group, keys, files in zip(
+                            groups,
+                            equality_group_keys,
+                            equality_group_files,
+                            strict=True,
+                        )
+                    ],
+                    equality_files,
+                )
+                if equality_files
+                else None
+            )
+
+            decryption = None
+            if parquet_keys or puffin_keys:
+                from pyiceberg.encryption.key_metadata import StandardKeyMetadata
+
+                from polars.io.parquet.encryption import ParquetDecryptionProperties
+
+                parquet = []
+                for path, metadata in parquet_keys.items():
+                    key = StandardKeyMetadata.from_bytes(metadata)
+                    parquet.append((path, key.encryption_key, key.aad_prefix))
+                decryption = ParquetDecryptionProperties._from_iceberg_keys(
+                    parquet, puffin_keys
+                )
 
             return _NativeIcebergScanData(
+                decryption=decryption,
                 sources=sources,
-                decryption=ParquetDecryptionProperties._from_iceberg_keys(
-                    decryption_keys
-                )
-                if decryption_keys
-                else None,
                 source_sizes=source_sizes,
                 projected_iceberg_schema=projected_iceberg_schema,
                 column_mapping=column_mapping,
-                name_mapping=name_mapping_by_field_id(tbl),
+                name_mapping=mapped_names,
                 default_values=(
                     IdentityTransformedPartitionValuesBuilder.fill_absent_with_initial_defaults(
                         identity_transformed_values,
@@ -1019,8 +1211,9 @@ class IcebergScanResolver:
                         len(sources),
                     ),
                 ),
-                position_delete_files=position_delete_files,
+                position_deletes=position_deletes,
                 deletion_vectors=deletion_vectors,
+                equality_deletes=equality_deletes,
                 min_max_statistics=min_max_statistics,
                 statistics_loader=statistics_loader,
                 storage_options=storage_options or None,
@@ -1031,15 +1224,25 @@ class IcebergScanResolver:
                         self.use_metadata_statistics
                         and record_counts_known
                         and (self.fast_deletion_count or total_deleted_rows == 0)
+                        # Rows deleted by equality deletes are known after reading.
+                        and not equality_files
                     )
                     else None
                 ),
                 snapshot_id_key=snapshot_id_key,
             )
 
-        elif reader_override == "native" or kms_config is not None:
+        elif reader_override == "native" or encrypted:
             msg = f"iceberg reader_override='native' failed: {fallback_reason}"
             raise ComputeError(msg)
+
+        elif equality_files:
+            msg = (
+                f"iceberg: cannot read the table with the PyIceberg reader "
+                f"({fallback_reason}): it has equality deletes, which that reader "
+                "cannot apply"
+            )
+            raise NotImplementedError(msg)
 
         if verbose:
             eprint(
@@ -1057,6 +1260,7 @@ class IcebergScanResolver:
             snapshot_id=snapshot_id,
             from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
             to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
+            read_schema=iceberg_schema if newer_schema else None,
             n_rows=limit,
             with_columns=projection,
             iceberg_table_filter=(
@@ -1088,7 +1292,7 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     """Resolved parameters for a native Iceberg scan."""
 
     sources: list[str]
-    decryption: ParquetDecryptionProperties | None = None
+    decryption: ParquetDecryptionProperties | None = field(default=None, repr=False)
     source_sizes: list[int]
     projected_iceberg_schema: pyiceberg.schema.Schema
     column_mapping: pa.Schema
@@ -1098,8 +1302,10 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
     default_values: tuple[
         dict[int, pl.Series | str], dict[int, pl.Series], dict[int, pl.Series]
     ]
-    position_delete_files: dict[int, list[str]]
-    deletion_vectors: dict[int, str]
+    position_deletes: dict[int, tuple[str, list[tuple[str, bool]]]]
+    deletion_vectors: dict[int, str | tuple[str, int]]
+    # See `polars._typing.DeletionFiles`.
+    equality_deletes: Any
     min_max_statistics: pl.DataFrame | None
     # This is here for test purposes, as the `min_max_statistics` on this
     # dataclass can contain coalesced values from `default_values`. A test may
@@ -1133,7 +1339,11 @@ class _NativeIcebergScanData(_ResolvedScanDataBase):
             _default_values=("iceberg", self.default_values),
             _deletion_files=(
                 "iceberg",
-                (self.position_delete_files, self.deletion_vectors),
+                (
+                    self.position_deletes,
+                    self.deletion_vectors,
+                    self.equality_deletes,
+                ),
             ),
             _table_statistics=self.min_max_statistics,
             _table_statistics_tight=True,
@@ -1184,20 +1394,21 @@ def _read_puffin_deletion_vector_counts(
     """
     Deleted row counts of the deletion vectors of a Puffin file, by data file.
 
-    Only the footer is read for plaintext files.
-    Returns `None` if the footer is not supported.
+    Only the footer is read for plaintext files. Returns `None` for unsupported footers.
     """
     import json
 
-    input_file = io.new_input(path)
-    if key_metadata:
-        from polars.io.iceberg._encryption import _EncryptedInputFile
-
-        input_file = _EncryptedInputFile(input_file, key_metadata)
-
     # Footer: magic (4), payload, payload size (4, LE), flags (4), magic (4).
+    input_file = io.new_input(path)
+    if key_metadata is not None:
+        from pyiceberg.encryption.io import EncryptedInputFile
+        from pyiceberg.encryption.key_metadata import StandardKeyMetadata
+
+        input_file = EncryptedInputFile(
+            input_file, StandardKeyMetadata.from_bytes(key_metadata)
+        )
     with input_file.open() as f:
-        if key_metadata:
+        if key_metadata is not None:
             file_size = f.seek(0, 2)
         f.seek(file_size - 12)
         tail = f.read(12)
@@ -1336,3 +1547,25 @@ ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP: Final[dict[str, str]] = {
     # HuggingFace
     "hf.token": "token",
 }
+
+
+def _equality_key_schema(keys: list[Any]) -> Any:
+    """The key fields of an equality delete group as an Arrow schema with field IDs."""
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import NestedField
+
+    # Named by field ID: a dropped key may share its name with another column.
+    return schema_to_pyarrow(
+        Schema(
+            *(
+                NestedField(
+                    field_id=f.field_id,
+                    name=f"__polars_equality_key_{f.field_id}",
+                    field_type=f.field_type,
+                    required=False,
+                )
+                for f in keys
+            )
+        )
+    )

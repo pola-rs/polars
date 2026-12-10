@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
 
 
+@pytest.mark.slow
 @given(
     lf=dataframes(
         lazy=True,
@@ -32,6 +33,7 @@ def test_lf_serde_roundtrip_binary(lf: pl.LazyFrame) -> None:
     assert_frame_equal(result, lf, categorical_as_str=True)
 
 
+@pytest.mark.slow
 @given(
     lf=dataframes(
         lazy=True,
@@ -47,6 +49,22 @@ def test_lf_serde_roundtrip_json(lf: pl.LazyFrame) -> None:
     serialized = lf.serialize(format="json")
     result = pl.LazyFrame.deserialize(io.StringIO(serialized), format="json")
     assert_frame_equal(result, lf, categorical_as_str=True)
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_lf_deserialize_struct_duplicate_field_names() -> None:
+    lf = pl.LazyFrame({"x": [1]}).cast({"x": pl.Struct({"a": pl.Int64, "b": pl.Int64})})
+    serialized = lf.serialize(format="json").replace('"b"', '"a"')
+    with pytest.raises(ComputeError, match="multiple fields with name 'a'"):
+        pl.LazyFrame.deserialize(io.StringIO(serialized), format="json")
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_lf_deserialize_schema_duplicate_column_names() -> None:
+    lf = pl.LazyFrame({"a": [1], "b": ["x"]})
+    serialized = lf.serialize(format="json").replace('"b":"String"', '"a":"String"')
+    with pytest.raises(ComputeError, match="duplicate name 'a' in schema"):
+        pl.LazyFrame.deserialize(io.StringIO(serialized), format="json")
 
 
 @pytest.fixture

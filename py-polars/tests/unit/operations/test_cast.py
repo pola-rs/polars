@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import operator
 import re
 from datetime import date, datetime, time, timedelta
@@ -535,7 +536,7 @@ def test_cast_decimal_to_decimal_high_precision() -> None:
     assert result.to_list() == values
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), 1e9, -1e9])
 def test_invalid_cast_float_to_decimal(value: float) -> None:
     s = pl.Series([value], dtype=pl.Float64)
     with pytest.raises(
@@ -1239,3 +1240,83 @@ def test_int_cast_multi_chunk_and_slice() -> None:
     )
     assert s.cast(pl.UInt8).to_list() == [1, None, 255, 2]
     assert s.slice(1, 3).cast(pl.Int16).to_list() == [None, 255, 2]
+
+
+_FLOAT_DTYPES = {pl.Float16: np.float16, pl.Float32: np.float32, pl.Float64: np.float64}
+
+
+def _trunc_if_fits(x: float | None, lo: int, hi: int) -> int | None:
+    if x is None or not math.isfinite(x):
+        return None
+    t = math.trunc(x)
+    return t if lo <= t <= hi else None
+
+
+@pytest.mark.parametrize("from_dtype", _FLOAT_DTYPES)
+@pytest.mark.parametrize("to_dtype", _INT_BOUNDS)
+def test_float_to_int_cast_boundaries(from_dtype: Any, to_dtype: Any) -> None:
+    t_lo, t_hi = _INT_BOUNDS[to_dtype]
+    np_dtype = _FLOAT_DTYPES[from_dtype]
+    candidates = [0.0, -0.0, 0.5, -0.5, 1.9, -1.9, t_lo, t_hi, t_lo - 1, t_hi + 1]
+    candidates += [t_lo - 0.5, t_hi + 0.5, float("nan"), float("inf"), float("-inf")]
+    # Each candidate as the float type stores it, and its neighbours on either side.
+    with np.errstate(over="ignore"):
+        stored = np.array(candidates, dtype=np.float64).astype(np_dtype)
+        up = np.nextafter(stored, np.full_like(stored, np.inf))
+        down = np.nextafter(stored, np.full_like(stored, -np.inf))
+    values = np.concatenate([stored, up, down]).astype(np.float64).tolist()
+    expected = [_trunc_if_fits(v, t_lo, t_hi) for v in values]
+
+    s = pl.Series(values, dtype=from_dtype)
+    out = s.cast(to_dtype, strict=False)
+    assert out.dtype == to_dtype
+    assert out.to_list() == expected
+
+    with_nulls = pl.Series([None, *values, None], dtype=from_dtype)
+    assert with_nulls.cast(to_dtype, strict=False).to_list() == [None, *expected, None]
+
+    with pytest.raises(InvalidOperationError):
+        s.cast(to_dtype)  # NaN never fits
+
+    # Only the values that fit, spread over more than one 1024-value block of the check.
+    fitting = [v for v, e in zip(values, expected, strict=True) if e is not None]
+    reps = 1100 // len(fitting) + 1
+    s = pl.Series(fitting * reps, dtype=from_dtype)
+    fitting_expected = [e for e in expected if e is not None] * reps
+    assert s.cast(to_dtype).to_list() == fitting_expected
+    assert s.cast(to_dtype, strict=False).to_list() == fitting_expected
+
+
+@pytest.mark.parametrize("hidden", [float("nan"), float("inf"), 1e30, -1.0, 300.0])
+def test_float_to_int_cast_hidden_bad_value_under_null(hidden: float) -> None:
+    values = pa.py_buffer(np.array([1.5, hidden, 2.5], dtype=np.float64).tobytes())
+    validity = pa.py_buffer(np.packbits([1, 0, 1], bitorder="little").tobytes())
+    arr = pa.Array.from_buffers(pa.float64(), 3, [validity, values], null_count=1)
+    s = pl.Series(arr)
+    assert s.cast(pl.UInt8).to_list() == [1, None, 2]
+    assert s.cast(pl.UInt8, strict=False).to_list() == [1, None, 2]
+
+
+@pytest.mark.parametrize("pos", [0, 1023, 1024, 2999])
+@pytest.mark.parametrize("bad", [float("nan"), float("-inf"), 1e10])
+def test_float_to_int_cast_one_bad_value(pos: int, bad: float) -> None:
+    values = [1.5] * 3000
+    values[pos] = bad
+    s = pl.Series(values)
+    expected: list[int | None] = [1] * 3000
+    expected[pos] = None
+    assert s.cast(pl.Int32, strict=False).to_list() == expected
+    with pytest.raises(InvalidOperationError):
+        s.cast(pl.Int32)
+
+
+def test_float_to_int_cast_multi_chunk_and_slice() -> None:
+    s = pl.concat(
+        [pl.Series([1.5, None, float("nan")]), pl.Series([255.9, 2.0])],
+        rechunk=False,
+    )
+    assert s.n_chunks() == 2
+    assert s.cast(pl.UInt8, strict=False).to_list() == [1, None, None, 255, 2]
+    assert s.slice(3, 2).cast(pl.UInt8).to_list() == [255, 2]
+    with pytest.raises(InvalidOperationError):
+        s.cast(pl.UInt8)

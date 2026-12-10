@@ -9,7 +9,7 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
     from polars._plr import PyParquetDecryption, PyParquetEncryption
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 
 class ParquetEncryptionProperties:
@@ -161,11 +161,13 @@ class ParquetDecryptionProperties:
 
     @classmethod
     def _from_iceberg_keys(
-        cls, keys: Mapping[str, tuple[bytes, bytes | None]]
+        cls,
+        parquet: Sequence[tuple[str, bytes, bytes | None]],
+        puffin: Mapping[str, bytes],
     ) -> ParquetDecryptionProperties:
         properties = cls.__new__(cls)
         properties._pydecryption = PyParquetDecryption.from_iceberg_keys(
-            [(path, key, aad) for path, (key, aad) in keys.items()]
+            parquet, list(puffin.items())
         )
         return properties
 

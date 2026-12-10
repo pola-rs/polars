@@ -4,7 +4,6 @@ import contextlib
 import io
 import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache, reduce
 from io import BytesIO, StringIO
@@ -187,8 +186,6 @@ if TYPE_CHECKING:
     T = TypeVar("T")
     P = ParamSpec("P")
 
-
-_COLLECT_BATCHES_POOL = ThreadPoolExecutor(thread_name_prefix="pl_col_batch_")
 
 # Name of the placeholder column used by `LazyFrame._with_height_column()`.
 _HEIGHT_COLUMN = "__POLARS_INTERNAL_HEIGHT_COLUMN"
@@ -3231,8 +3228,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         (``scan_iceberg(from_snapshot_id_exclusive=...)``) read appended snapshots
         only, so they do not return the rows of an overwrite. Overwriting Iceberg v3
         tables, and rewriting a data file whose delete files cannot be applied (such
-        as equality deletes or position deletes that cover several data files), is
-        not supported yet.
+        as ORC or Avro delete files), is not supported yet.
         ``schema_mode="overwrite"`` is not supported for
         partitioned tables or tables with a sort order. Custom location providers
         are not supported.
@@ -3241,6 +3237,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         each new data file. Existing files are not rewritten. Sorting materializes
         the incoming data in memory. This does not guarantee a globally sorted table
         scan.
+
+        If the table's schema or partition spec changed after the table was loaded,
+        for example by another writer during the write, the commit raises a
+        `ValidationException`. A `Table` target then has the current state, so the
+        write can run again, with data for the current schema.
         """
         from polars.io.iceberg._sink import IcebergSinkState
 
@@ -7363,7 +7364,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         """
         Take every nth row in the LazyFrame and return as a new LazyFrame.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -8854,7 +8855,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         The output of this operation will also be sorted.
         It is the callers responsibility that the frames
         are sorted in ascending order by the key(s), with null
-        keys at the end, otherwise the order of the output
+        keys at the start, otherwise the order of the output
         will not make sense.
 
         The schemas of both LazyFrames must be equal.

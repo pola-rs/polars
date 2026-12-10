@@ -461,7 +461,7 @@ def read_csv(
         df = pl.DataFrame._from_arrow(tbl)
 
         if new_columns:
-            return _update_columns(df, new_columns)
+            df = _update_columns(df, new_columns)
 
         if row_index is not None:
             name, offset = row_index

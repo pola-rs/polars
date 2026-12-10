@@ -23,6 +23,7 @@ impl PyParquetDecryption {
     #[expect(clippy::type_complexity)]
     fn from_iceberg_keys(
         files: Vec<(Wrap<PlRefPath>, Vec<u8>, Option<Vec<u8>>)>,
+        puffin: Vec<(Wrap<PlRefPath>, Vec<u8>)>,
     ) -> PyResult<Self> {
         let files = files
             .into_iter()
@@ -36,7 +37,13 @@ impl PyParquetDecryption {
             .collect::<Result<_, _>>()
             .map_err(|e| PyPolarsErr::from(PolarsError::from(e)))?;
         Ok(Self {
-            inner: ParquetDecryption::from_file_properties(files),
+            inner: ParquetDecryption::from_iceberg_keys(
+                files,
+                puffin
+                    .into_iter()
+                    .map(|(path, key)| (path.0, key.into()))
+                    .collect(),
+            ),
         })
     }
 

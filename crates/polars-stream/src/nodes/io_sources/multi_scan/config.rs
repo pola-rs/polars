@@ -7,7 +7,7 @@ use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::deletion::DeletionFilesList;
 use polars_plan::dsl::{
     CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy, PredicateFileSkip, ScanSources,
-    TableStatistics,
+    SourceMetadata, TableStatistics,
 };
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_utils::pl_str::PlSmallStr;
@@ -30,6 +30,9 @@ pub struct MultiScanConfig {
 
     /// Final output schema of MultiScan node. Includes all e.g. row index / missing columns / file paths / hive etc.
     pub final_output_schema: SchemaRef,
+    /// If set, the schema actually sent out of MultiScan: `final_output_schema` without the
+    /// columns that are only read to evaluate the predicate.
+    pub output_schema_after_predicate: Option<SchemaRef>,
     /// Columns to be projected from the file.
     pub file_projection_builder: ProjectionBuilder,
 
@@ -40,6 +43,8 @@ pub struct MultiScanConfig {
 
     pub hive_parts: Option<Arc<HivePartitionsDf>>,
     pub include_file_paths: Option<PlSmallStr>,
+    pub file_row_position: Option<PlSmallStr>,
+    pub source_metadata: SourceMetadata,
     pub missing_columns_policy: MissingColumnsPolicy,
     pub cast_columns_policy: CastColumnsPolicy,
     pub extra_columns_policy: ExtraColumnsPolicy,
@@ -60,6 +65,11 @@ pub struct MultiScanConfig {
 }
 
 impl MultiScanConfig {
+    /// Whether a derived column reads the physical position.
+    pub fn needs_physical_position(&self) -> bool {
+        self.file_row_position.is_some()
+    }
+
     pub fn num_pipelines(&self) -> usize {
         self.num_pipelines.load()
     }

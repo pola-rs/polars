@@ -56,6 +56,7 @@ pub enum IRStringFunction {
     LenChars,
     Lowercase,
     FromCodePoint,
+    ToCodePoint,
     #[cfg(feature = "extract_jsonpath")]
     JsonDecode(DataType),
     #[cfg(feature = "extract_jsonpath")]
@@ -181,6 +182,7 @@ impl IRStringFunction {
             LenBytes => mapper.with_dtype(DataType::UInt32),
             LenChars => mapper.with_dtype(DataType::UInt32),
             FromCodePoint => mapper.with_dtype(DataType::String),
+            ToCodePoint => mapper.with_dtype(DataType::UInt32),
             #[cfg(feature = "regex")]
             Replace { .. } => mapper.with_same_dtype(),
             #[cfg(feature = "string_normalize")]
@@ -225,16 +227,15 @@ impl IRStringFunction {
             #[cfg(feature = "string_pad")]
             PadStart { .. } | PadEnd { .. } | ZFill => mapper.with_same_dtype(),
             #[cfg(feature = "dtype-struct")]
-            SplitExact { n, .. } => mapper.with_dtype(DataType::Struct(
-                (0..n + 1)
-                    .map(|i| Field::new(format_pl_smallstr!("field_{i}"), DataType::String))
-                    .collect(),
-            )),
+            SplitExact { n, .. } => {
+                mapper
+                    .with_dtype(DataType::new_struct((0..n + 1).map(|i| {
+                        Field::new(format_pl_smallstr!("field_{i}"), DataType::String)
+                    })))
+            },
             #[cfg(feature = "dtype-struct")]
-            SplitN(n) => mapper.with_dtype(DataType::Struct(
-                (0..*n)
-                    .map(|i| Field::new(format_pl_smallstr!("field_{i}"), DataType::String))
-                    .collect(),
+            SplitN(n) => mapper.with_dtype(DataType::new_struct(
+                (0..*n).map(|i| Field::new(format_pl_smallstr!("field_{i}"), DataType::String)),
             )),
             #[cfg(feature = "find_many")]
             ContainsAny { .. } => mapper.with_dtype(DataType::Boolean),
@@ -283,6 +284,7 @@ impl IRStringFunction {
             S::JsonPathMatch => FunctionOptions::elementwise(),
             S::LenBytes | S::LenChars | S::FromCodePoint => FunctionOptions::elementwise()
                 .with_flags(|f| f | FunctionFlags::PRESERVES_NULL_FIRST_INPUT),
+            S::ToCodePoint => FunctionOptions::elementwise(),
             #[cfg(feature = "regex")]
             S::Replace { .. } => {
                 FunctionOptions::elementwise().with_supertyping(Default::default())
@@ -368,6 +370,7 @@ impl Display for IRStringFunction {
             Lowercase => "to_lowercase",
             LenChars => "len_chars",
             FromCodePoint => "from_code_point",
+            ToCodePoint => "to_code_point",
             #[cfg(feature = "string_pad")]
             PadEnd { .. } => "pad_end",
             #[cfg(feature = "string_pad")]

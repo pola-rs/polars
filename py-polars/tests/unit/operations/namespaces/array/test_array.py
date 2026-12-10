@@ -9,7 +9,7 @@ import pytest
 
 import polars as pl
 import polars.selectors as cs
-from polars.exceptions import ComputeError, InvalidOperationError, ShapeError
+from polars.exceptions import InvalidOperationError, OutOfBoundsError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import INTEGER_DTYPES
 
@@ -724,7 +724,7 @@ def test_array_get() -> None:
 
     # Out-of-bounds index literal.
     with pytest.raises(
-        ComputeError,
+        OutOfBoundsError,
         match="get index 100 is out of bounds for array of width 4",
     ):
         s.to_frame().lazy().select(
@@ -737,7 +737,7 @@ def test_array_get() -> None:
     assert_series_equal(out, expected)
 
     # Test index expr.
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         out = s.arr.get(pl.Series([1, -2, 100]), null_on_oob=False)
 
     out = s.arr.get(pl.Series([1, -2, 0]), null_on_oob=False)
@@ -754,7 +754,7 @@ def test_array_get() -> None:
         ],
         dtype=pl.Array(pl.Date, 2),
     )
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         out = s.arr.get(pl.Series([1, -2, 4]), null_on_oob=False)
 
 
@@ -1258,6 +1258,10 @@ def test_array_get_broadcast_26217() -> None:
     expected = pl.DataFrame(
         {"literal": [42, 13, 37, 13, 37, 42, 13]}, schema={"literal": pl.UInt8}
     )
+    assert_frame_equal(out, expected)
+
+    out = df.select(pl.lit(None, pl.Array(pl.UInt8, 3)).arr.get(pl.col.idx))
+    expected = pl.DataFrame({"literal": [None] * 7}, schema={"literal": pl.UInt8})
     assert_frame_equal(out, expected)
 
 

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use polars::prelude::default_values::DefaultFieldValues;
 use polars::prelude::deletion::DeletionFilesList;
 use polars::prelude::{
-    CastColumnsPolicy, CloudScheme, ColumnMapping, ExtraColumnsPolicy, HivePartitions,
-    MissingColumnsPolicy, PlSmallStr, Schema, TableStatistics, UnifiedScanArgs,
+    CastColumnsPolicy, CloudScheme, ColumnMapping, ExtraColumnsPolicy, FileIds, HivePartitions,
+    MissingColumnsPolicy, PlSmallStr, Schema, SourceMetadata, TableStatistics, UnifiedScanArgs,
 };
 use polars_buffer::Buffer;
 use polars_io::{HiveOptions, RowIndex};
@@ -71,6 +71,8 @@ impl PyScanOptions<'_> {
             extra_columns: Wrap<ExtraColumnsPolicy>,
             missing_columns: Wrap<MissingColumnsPolicy>,
             include_file_paths: Option<Wrap<PlSmallStr>>,
+            file_row_position: Option<Wrap<PlSmallStr>>,
+            file_ids: Option<(Wrap<PlSmallStr>, Vec<u32>)>,
             glob: bool,
             expand_paths: bool,
             hidden_file_prefix: Option<Vec<PyBackedStr>>,
@@ -99,6 +101,8 @@ impl PyScanOptions<'_> {
             extra_columns,
             missing_columns,
             include_file_paths,
+            file_row_position,
+            file_ids,
             column_mapping,
             default_values,
             glob,
@@ -163,6 +167,13 @@ impl PyScanOptions<'_> {
             missing_columns_policy: missing_columns.0,
             extra_columns_policy: extra_columns.0,
             include_file_paths: include_file_paths.map(|x| x.0),
+            file_row_position: file_row_position.map(|x| x.0),
+            source_metadata: SourceMetadata {
+                file_ids: file_ids.map(|(name, ids)| FileIds {
+                    name: name.0,
+                    ids: ids.into(),
+                }),
+            },
             deletion_files,
             table_statistics: table_statistics.map(|x| {
                 let bounds = if table_statistics_tight {

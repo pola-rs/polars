@@ -1,9 +1,10 @@
 from datetime import datetime
 
+import pytest
 from hypothesis import given
 
 import polars as pl
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
 
 
@@ -68,6 +69,7 @@ def test_unique_counts_boolean_sorted_nulls_last() -> None:
     )
 
 
+@pytest.mark.slow
 @given(s=series(excluded_dtypes=[pl.Object]))
 def test_unique_counts_parametric(s: pl.Series) -> None:
     result = s.unique_counts()
@@ -79,3 +81,22 @@ def test_unique_counts_parametric(s: pl.Series) -> None:
     )
 
     assert_series_equal(result, expected, check_names=False)
+
+
+def test_unique_counts_literal_with_longer_input() -> None:
+    q = pl.LazyFrame({"x": range(10)}).select(
+        pl.lit(pl.Series("a", [1, 1, 2])).unique_counts()
+    )
+    expected = pl.Series("a", [2, 1], dtype=pl.get_index_type())
+    assert_series_equal(q.collect().to_series(), expected)
+
+
+def test_unique_counts_literal_next_to_input_column() -> None:
+    q = pl.LazyFrame({"x": range(10)}).select(
+        pl.col("x").sum(), pl.lit(pl.Series("a", [1, 1, 2, 3, 3])).unique_counts()
+    )
+    expected = pl.DataFrame(
+        {"x": [45, 45, 45], "a": [2, 1, 2]},
+        schema_overrides={"a": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect(), expected)

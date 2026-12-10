@@ -103,24 +103,26 @@ pub fn hive_partitions_from_paths(
 
     let hive_schema = if let Some(ref schema) = schema {
         let path = path.sliced(hive_start_idx..path.as_str().len());
-        Arc::new(get_hive_parts_iter(&path).map(|(name, _)| {
-                let Some(dtype) = schema.get(name) else {
-                    polars_bail!(
-                        SchemaFieldNotFound:
-                        "path contains column not present in the given Hive schema: {:?}, path = {:?}",
-                        name,
-                        path
-                    )
-                };
+        let mut hive_schema = Schema::default();
+        for (name, _) in get_hive_parts_iter(&path) {
+            let Some(dtype) = schema.get(name) else {
+                polars_bail!(
+                    SchemaFieldNotFound:
+                    "path contains column not present in the given Hive schema: {:?}, path = {:?}",
+                    name,
+                    path
+                )
+            };
 
-                let dtype = if !try_parse_dates && dtype.is_temporal() {
-                    DataType::String
-                } else {
-                    dtype.clone()
-                };
+            let dtype = if !try_parse_dates && dtype.is_temporal() {
+                DataType::String
+            } else {
+                dtype.clone()
+            };
 
-                Ok(Field::new(PlSmallStr::from_str(name), dtype))
-            }).collect::<PolarsResult<Schema>>()?)
+            hive_schema.with_column(PlSmallStr::from_str(name), dtype);
+        }
+        Arc::new(hive_schema)
     } else {
         let path = path.sliced(hive_start_idx..path.as_str().len());
 

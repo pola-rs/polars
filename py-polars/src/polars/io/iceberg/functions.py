@@ -20,6 +20,7 @@ from polars.io.iceberg._dataset import (
 if TYPE_CHECKING:
     import pyiceberg.catalog
     import pyiceberg.table
+    from pyiceberg.encryption.kms import KeyManagementClient
 
     import polars.io.iceberg
     from polars._typing import StorageOptionsDict
@@ -39,6 +40,7 @@ def scan_iceberg(
     | polars.io.iceberg.IcebergCatalogConfig
     | str
     | None = None,
+    kms_client: KeyManagementClient | None = None,
     reader_override: Literal["native", "pyiceberg"] | None = None,
     use_metadata_statistics: bool = True,
     fast_deletion_count: bool | None = None,
@@ -90,19 +92,19 @@ def scan_iceberg(
         .. warning::
             Passing a catalog name is considered **unstable**. It may be changed
             at any point without it being considered a breaking change.
+    kms_client
+        PyIceberg key management client for encrypted tables, such as
+        ``pyiceberg.encryption.aws_kms.AwsKeyManagementClient``. A PyIceberg
+        table may already have a client. Configure storage access separately
+        through the table's FileIO or ``storage_options``.
 
-        Encrypted scans use native AWS KMS when the catalog properties contain
-        ``encryption.kms-type=aws``. AWS credentials and region are resolved
-        through the AWS SDK's default provider chains, with optional overrides
-        from ``profile_name``, ``region_name``, ``aws_access_key_id``,
-        ``aws_secret_access_key``, and ``aws_session_token``. For static metadata
-        paths, provide KMS configuration through ``storage_options``.
-        Custom Python KMS implementations can be configured with ``py-kms-impl``.
+        Encrypted snapshot and incremental append scans require a PyIceberg
+        build with table encryption support. Polars reads the Parquet data
+        and position deletes natively. Scans carrying a KMS client or
+        decrypted file keys cannot be serialized.
 
-        Encrypted scan support is unstable. It supports local filesystem, S3,
-        GCS, and Azure Data Lake Storage tables. Predicates and projections use
-        the native Polars scan optimizations.
-        Incremental append scans can span snapshots with different encryption keys.
+        .. warning::
+            Encrypted Iceberg scans are considered **unstable**.
     reader_override
         Overrides the reader used to read the data.
 
@@ -300,6 +302,7 @@ def scan_iceberg(
             )
 
     dataset = IcebergScanResolver(
+        kms_client=kms_client,
         table=IcebergTableWrap(
             table_=NoPickleOption(table),
             table_descriptor_=table_descriptor_,
@@ -379,8 +382,7 @@ def delete_iceberg(
     Notes
     -----
     Not supported yet: Iceberg v3 tables, and rewriting a data file whose delete
-    files cannot be applied, such as equality deletes or position deletes that
-    cover several data files.
+    files cannot be applied, such as ORC or Avro delete files.
 
     Examples
     --------
@@ -389,7 +391,7 @@ def delete_iceberg(
     from pyiceberg.catalog import load_catalog
     from pyiceberg.expressions import AlwaysFalse
 
-    from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._delete import _delete_rows, _WriteBase
     from polars.io.iceberg._utils import predicate_to_pyiceberg_delete_filter
 
     issue_unstable_warning("`delete_iceberg` is considered unstable.")
@@ -410,7 +412,7 @@ def delete_iceberg(
     if delete_filter == AlwaysFalse():
         return
     _delete_rows(
-        table,
+        _WriteBase.of(table, "main"),
         delete_filter,
         predicate,
         storage_options,
@@ -446,6 +448,21 @@ def _catalog_table_wrap(
         serializer=IcebergScanTableSerializer(),
         iceberg_storage_properties=storage_options,
     )
+
+
+def _scan_loaded_table(
+    table: pyiceberg.table.Table,
+    storage_options: StorageOptionsDict | None,
+    version: TableVersion | None = None,
+) -> LazyFrame:
+    """Lazily scan a loaded table, as of `version`."""
+    wrap = IcebergTableWrap(
+        table_=NoPickleOption(table),
+        table_descriptor_=None,
+        serializer=IcebergScanTableSerializer(),
+        iceberg_storage_properties=storage_options,
+    )
+    return _scan_catalog_table(wrap, version)
 
 
 def _scan_catalog_table(

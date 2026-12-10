@@ -541,3 +541,19 @@ def test_polars_map_elements_with_list_of_structs_in_group_by(
         2 * elements_in_each_group,
         0,
     ]
+
+
+def test_map_elements_null_inferred_dtype_31401() -> None:
+    df = pl.DataFrame({"name": ["alice", "", "bob"]})
+
+    # The dummy input "" maps to None, so the inferred dtype is Null and the
+    # non-null results cannot be stored.
+    with pytest.raises(pl.exceptions.SchemaError, match="type Null"):
+        df.select(pl.col("name").map_elements(lambda s: s.upper() if s else None))
+
+    out = df.select(
+        pl.col("name").map_elements(
+            lambda s: s.upper() if s else None, return_dtype=pl.String
+        )
+    )
+    assert_frame_equal(out, pl.DataFrame({"name": ["ALICE", None, "BOB"]}))

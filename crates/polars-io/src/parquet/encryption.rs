@@ -33,41 +33,6 @@ pub trait EncryptionPropertiesFactory: Send + Sync {
 pub trait DecryptionPropertiesFactory: Send + Sync {
     /// Create decryption properties for a file.
     fn file_decryption_properties(&self) -> PolarsResult<Arc<FileDecryptionProperties>>;
-
-    /// Select properties by source path, returning none for a plaintext file.
-    fn file_decryption_properties_for_path(
-        &self,
-        _path: Option<&PlRefPath>,
-    ) -> PolarsResult<Option<Arc<FileDecryptionProperties>>> {
-        self.file_decryption_properties().map(Some)
-    }
-
-    /// Whether this factory also selects keys for associated deletion files.
-    fn applies_to_deletion_files(&self) -> bool {
-        false
-    }
-}
-
-struct PerFileDecryption(PlHashMap<PlRefPath, Arc<FileDecryptionProperties>>);
-
-impl DecryptionPropertiesFactory for PerFileDecryption {
-    fn file_decryption_properties(&self) -> PolarsResult<Arc<FileDecryptionProperties>> {
-        polars_bail!(InvalidOperation: "path-specific decryption requires a file path")
-    }
-
-    fn file_decryption_properties_for_path(
-        &self,
-        path: Option<&PlRefPath>,
-    ) -> PolarsResult<Option<Arc<FileDecryptionProperties>>> {
-        let path = path.ok_or_else(
-            || polars_err!(InvalidOperation: "path-specific decryption requires a file path"),
-        )?;
-        Ok(self.0.get(path).cloned())
-    }
-
-    fn applies_to_deletion_files(&self) -> bool {
-        true
-    }
 }
 
 /// File encryption properties can be specified directly and used as a factory.
@@ -186,19 +151,12 @@ enum DecryptionSource {
     /// Keys are unwrapped using a KMS.
     #[cfg(feature = "parquet_kms")]
     Kms(Arc<kms::KmsDecryption>),
+    Iceberg {
+        parquet: PlHashMap<PlRefPath, Arc<FileDecryptionProperties>>,
+        puffin: PlHashMap<PlRefPath, Arc<[u8]>>,
+    },
     /// Any other factory, which can't be serialized.
     Custom(Box<dyn DecryptionPropertiesFactory>),
-}
-
-impl DecryptionSource {
-    fn factory(&self) -> &dyn DecryptionPropertiesFactory {
-        match self {
-            Self::Fixed(properties) => properties,
-            #[cfg(feature = "parquet_kms")]
-            Self::Kms(kms) => kms.as_ref(),
-            Self::Custom(factory) => factory.as_ref(),
-        }
-    }
 }
 
 /// Determines how to decrypt Parquet files when reading.
@@ -219,33 +177,52 @@ impl ParquetDecryption {
     }
 
     /// Select keys by path for data and deletion files. Unlisted paths are plaintext.
-    pub fn from_file_properties(
-        files: PlHashMap<PlRefPath, Arc<FileDecryptionProperties>>,
+    pub fn from_iceberg_keys(
+        parquet: PlHashMap<PlRefPath, Arc<FileDecryptionProperties>>,
+        puffin: PlHashMap<PlRefPath, Arc<[u8]>>,
     ) -> Self {
-        Self::new(PerFileDecryption(files))
+        Self(Identified::new(DecryptionSource::Iceberg {
+            parquet,
+            puffin,
+        }))
     }
 
     /// Get the properties to use for decrypting a single file.
     pub fn file_properties(&self) -> PolarsResult<Arc<FileDecryptionProperties>> {
-        self.0.source.factory().file_decryption_properties()
+        match &self.0.source {
+            DecryptionSource::Fixed(properties) => Ok(Arc::clone(properties)),
+            #[cfg(feature = "parquet_kms")]
+            DecryptionSource::Kms(kms) => kms.file_decryption_properties(),
+            DecryptionSource::Custom(factory) => factory.file_decryption_properties(),
+            DecryptionSource::Iceberg { .. } => {
+                polars_bail!(InvalidOperation: "path-specific decryption requires a file path")
+            },
+        }
     }
 
     pub fn file_properties_for_path(
         &self,
         path: Option<&PlRefPath>,
     ) -> PolarsResult<Option<Arc<FileDecryptionProperties>>> {
-        self.0
-            .source
-            .factory()
-            .file_decryption_properties_for_path(path)
+        if let DecryptionSource::Iceberg { parquet, .. } = &self.0.source {
+            let path = path.ok_or_else(
+                || polars_err!(InvalidOperation: "path-specific decryption requires a file path"),
+            )?;
+            Ok(parquet.get(path).cloned())
+        } else {
+            self.file_properties().map(Some)
+        }
     }
 
     pub fn for_deletion_files(&self) -> Option<Self> {
-        self.0
-            .source
-            .factory()
-            .applies_to_deletion_files()
-            .then(|| self.clone())
+        matches!(self.0.source, DecryptionSource::Iceberg { .. }).then(|| self.clone())
+    }
+
+    pub fn puffin_key_metadata(&self, path: &PlRefPath) -> Option<Arc<[u8]>> {
+        match &self.0.source {
+            DecryptionSource::Iceberg { puffin, .. } => puffin.get(path).cloned(),
+            _ => None,
+        }
     }
 }
 
@@ -322,16 +299,18 @@ mod serialization {
 
     #[cfg_attr(not(feature = "serde"), allow(dead_code))]
     impl ParquetEncryption {
-        pub(super) fn to_serializable(&self) -> Option<SerializableParquetEncryption> {
+        pub(super) fn to_serializable(
+            &self,
+        ) -> Result<SerializableParquetEncryption, &'static str> {
             let source = match &self.0.source {
                 EncryptionSource::Fixed(properties) => {
                     SerializableEncryptionSource::Fixed(Arc::clone(properties))
                 },
                 #[cfg(feature = "parquet_kms")]
                 EncryptionSource::Kms(kms) => SerializableEncryptionSource::Kms(Arc::clone(kms)),
-                EncryptionSource::Custom(_) => return None,
+                EncryptionSource::Custom(_) => return Err("created by a custom factory"),
             };
-            Some(SerializableParquetEncryption {
+            Ok(SerializableParquetEncryption {
                 id: self.0.id,
                 source,
             })
@@ -353,16 +332,19 @@ mod serialization {
 
     #[cfg_attr(not(feature = "serde"), allow(dead_code))]
     impl ParquetDecryption {
-        pub(super) fn to_serializable(&self) -> Option<SerializableParquetDecryption> {
+        pub(super) fn to_serializable(
+            &self,
+        ) -> Result<SerializableParquetDecryption, &'static str> {
             let source = match &self.0.source {
                 DecryptionSource::Fixed(properties) => {
                     SerializableDecryptionSource::Fixed(Arc::clone(properties))
                 },
                 #[cfg(feature = "parquet_kms")]
                 DecryptionSource::Kms(kms) => SerializableDecryptionSource::Kms(Arc::clone(kms)),
-                DecryptionSource::Custom(_) => return None,
+                DecryptionSource::Custom(_) => return Err("created by a custom factory"),
+                DecryptionSource::Iceberg { .. } => return Err("containing Iceberg file keys"),
             };
-            Some(SerializableParquetDecryption {
+            Ok(SerializableParquetDecryption {
                 id: self.0.id,
                 source,
             })
@@ -424,14 +406,11 @@ macro_rules! impl_opaque_traits {
                 S: serde::Serializer,
             {
                 use serde::ser::Error;
-                match self.to_serializable() {
-                    Some(serializable) => serializable.serialize(serializer),
-                    None => Err(S::Error::custom(concat!(
-                        "cannot serialize ",
-                        $description,
-                        " created by a custom factory"
-                    ))),
-                }
+                self.to_serializable()
+                    .map_err(|reason| {
+                        S::Error::custom(format_args!("cannot serialize {} {reason}", $description))
+                    })?
+                    .serialize(serializer)
             }
         }
 
@@ -602,12 +581,26 @@ mod tests {
             .with_aad_prefix(b"delete-aad".to_vec())
             .build()
             .unwrap();
-        let decryption = ParquetDecryption::from_file_properties(
+        let decryption = ParquetDecryption::from_iceberg_keys(
             [(data_path.clone(), data), (delete_path.clone(), deletes)]
+                .into_iter()
+                .collect(),
+            [(PlRefPath::new("dv.puffin"), Arc::from([3_u8; 16]))]
                 .into_iter()
                 .collect(),
         );
         let deletion_decryption = decryption.for_deletion_files().unwrap();
+        assert_eq!(
+            deletion_decryption
+                .puffin_key_metadata(&PlRefPath::new("dv.puffin"))
+                .as_deref(),
+            Some([3_u8; 16].as_slice())
+        );
+        assert!(
+            deletion_decryption
+                .puffin_key_metadata(&data_path)
+                .is_none()
+        );
 
         std::thread::scope(|scope| {
             for factory in [&decryption, &deletion_decryption] {
@@ -722,16 +715,17 @@ mod tests {
         let properties = FileDecryptionProperties::builder(b"0123456789012345".to_vec())
             .build()
             .unwrap();
-        let decryption = ParquetDecryption::from_file_properties(
+        let decryption = ParquetDecryption::from_iceberg_keys(
             [(PlRefPath::new("data.parquet"), properties)]
                 .into_iter()
                 .collect(),
+            Default::default(),
         );
         let mut sharing = EncryptionSharing::default();
         let shared = sharing.share_decryption(decryption.clone());
         assert_eq!(shared, decryption);
         let err = serde_json::to_string(&shared).unwrap_err();
-        assert!(err.to_string().contains("created by a custom factory"));
+        assert!(err.to_string().contains("containing Iceberg file keys"));
         assert!(!err.to_string().contains("0123456789012345"));
     }
 }

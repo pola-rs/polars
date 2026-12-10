@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use crate::execute::StreamingExecutionState;
 use crate::nodes::io_sources::multi_scan::components::bridge::{BridgeRecvPort, BridgeState};
 use crate::nodes::io_sources::multi_scan::components::row_deletions::{
-    DeletionFilesProvider, ExternalFilterMask, RowDeletionsInit,
+    DeletionFilesProvider, ExternalFilterMask, FileDeletesInit, RowDeletionsInit,
 };
 use crate::nodes::io_sources::multi_scan::config::MultiScanConfig;
 use crate::nodes::io_sources::multi_scan::functions::resolve_slice::resolve_to_positive_slice;
@@ -31,6 +31,7 @@ use crate::nodes::io_sources::multi_scan::pipeline::models::{
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::attach_reader_to_bridge::AttachReaderToBridge;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::bridge::spawn_bridge;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_queue::post_queue_capacity;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::reader_starter::{
     InitializedReaderState, ReaderStarter,
 };
@@ -236,6 +237,8 @@ async fn finish_initialize_multi_scan_pipeline(
                 && reader_capabilities.contains(ReaderCapabilities::NEGATIVE_PRE_SLICE)
                 && (config.row_index.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::ROW_INDEX))
+                // Post positions and a row index moved to post need a resolved slice start.
+                && !config.needs_physical_position()
                 && (config.deletion_files.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::EXTERNAL_FILTER_MASK))
                 && (!config.file_reader_builder.may_be_compressed_file()
@@ -413,13 +416,8 @@ async fn finish_initialize_multi_scan_pipeline(
         // Note: The list of sources is fixed, so indexing via `scan_source_idx` is sound.
         // The list of sources is captured so that in the case of Delta deletion vector,
         // the first callback has everything needed to request all deletion vectors.
-        let deletion_files_provider = DeletionFilesProvider::try_new(
-            config.deletion_files.clone(),
-            config.file_reader_builder.as_ref(),
-            config.sources.clone(),
-            &execution_state,
-            io_metrics,
-        )?;
+        let deletion_files_provider =
+            DeletionFilesProvider::try_new(&config, &execution_state, io_metrics)?;
 
         let init_futures = futures::stream::iter(range).map(move |scan_source_idx| {
             let sources = sources.clone();
@@ -460,17 +458,20 @@ async fn finish_initialize_multi_scan_pipeline(
                 }
                 .await?;
 
-                let row_deletions: Option<RowDeletionsInit> = initialized_row_deletions
-                    .get(&scan_source_idx)
-                    .map(|x| RowDeletionsInit::Initialized(x.clone()))
-                    .or_else(|| {
-                        deletion_files_provider.spawn_row_deletions_init(
-                            scan_source_idx,
-                            cloud_options,
-                            num_pipelines,
-                            verbose,
-                        )
-                    });
+                let FileDeletesInit {
+                    mask: row_deletions,
+                    equality_probe,
+                } = match initialized_row_deletions.get(&scan_source_idx) {
+                    Some(mask) => {
+                        FileDeletesInit::mask(RowDeletionsInit::Initialized(mask.clone()))
+                    },
+                    None => deletion_files_provider.spawn_row_deletions_init(
+                        scan_source_idx,
+                        cloud_options,
+                        num_pipelines,
+                        verbose,
+                    ),
+                };
 
                 Ok(InitializedReaderState {
                     scan_source_idx,
@@ -478,6 +479,7 @@ async fn finish_initialize_multi_scan_pipeline(
                     reader,
                     n_rows_in_file,
                     row_deletions,
+                    equality_probe,
                 })
             }))
         });
@@ -493,6 +495,7 @@ async fn finish_initialize_multi_scan_pipeline(
     let sources = config.sources.clone();
     let hive_parts = config.hive_parts.clone();
     let final_output_schema = config.final_output_schema.clone();
+    let output_schema_after_predicate = config.output_schema_after_predicate.clone();
     let file_projection_builder = config.file_projection_builder.clone();
     let disable_morsel_split = config.disable_morsel_split;
 
@@ -523,6 +526,7 @@ async fn finish_initialize_multi_scan_pipeline(
 
     let unordered_files = unordered_files.then(|| UnorderedFiles {
         reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
+        post_capacity: post_queue_capacity(num_pipelines, false),
         merge_capacity: num_pipelines,
     });
 
@@ -542,8 +546,11 @@ async fn finish_initialize_multi_scan_pipeline(
             skip_files_mask,
             extra_ops,
             constant_args: StartReaderArgsConstant {
+                file_row_position: config.file_row_position.clone(),
+                source_metadata: config.source_metadata.clone(),
                 hive_parts,
                 final_output_schema,
+                output_schema_after_predicate,
                 reader_capabilities,
                 file_projection_builder,
                 cast_columns_policy,
@@ -562,14 +569,16 @@ async fn finish_initialize_multi_scan_pipeline(
         .run(),
     ));
 
+    // High for every multi-scan: it keeps the post queue fed when its workers are busy.
     let attach_to_bridge_handle = AbortOnDropHandle::new(executor::spawn(
-        TaskPriority::Low,
+        TaskPriority::High,
         execution_state.task_metrics(),
         AttachReaderToBridge {
             started_reader_rx,
             reader_starter_handle,
             bridge_recv_port_tx,
             unordered_files,
+            num_pipelines,
             verbose,
             task_metrics: execution_state.task_metrics.clone(),
         }

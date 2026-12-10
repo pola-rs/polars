@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -506,12 +508,13 @@ def test_streaming_int_range_over_length(
     # cast of the row index would, so that one keeps evaluating `int_range`.
     is_row_index = dtype != pl.Int32
     assert ("with-row-index" in plan) == is_row_index
-    assert ("columnar-function" in plan) != is_row_index
+    assert ("int-range" in plan) != is_row_index
 
     expected = pl.DataFrame({"literal": range(height)}, schema={"literal": dtype})
     assert_frame_equal(q.collect(), expected)
 
 
+@pytest.mark.slow
 def test_streaming_error_does_not_panic_on_teardown(tmp_path: Path, capfd: Any) -> None:
     # Leaving the task scope at the first error used to cancel a task while a
     # sibling was joining it: "joined on cancelled task", printed by the panic
@@ -555,3 +558,81 @@ def test_streaming_with_row_index_then_projection(
     assert_frame_equal(
         build(lf).collect(engine="streaming"), build(lf).collect(engine="in-memory")
     )
+
+
+def test_streaming_input_independent_fallback_skips_input() -> None:
+    lf = pl.LazyFrame({"a": range(10)})
+    s = pl.Series("s", range(5))
+    for q in [lf.select(pl.lit(s).median()), lf.with_columns(m=pl.lit(s).median())]:
+        plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
+        assert "in-memory-map" not in plan
+    assert_frame_equal(
+        lf.select(pl.lit(s).median()).collect(), pl.DataFrame({"s": [2.0]})
+    )
+
+
+def test_streaming_literal_repeat_lowers_to_repeat_node() -> None:
+    q = pl.LazyFrame().select(pl.repeat(1, 10))
+    plan = q.show_graph(raw_output=True, plan_stage="physical", engine="streaming")
+    assert '[label="repeat"' in plan
+    assert_frame_equal(q.collect(), pl.select(pl.repeat(1, 10, eager=True)))
+
+
+@pytest.mark.slow
+def test_streaming_collect_in_map_batches_threads_31405() -> None:
+    script = """
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+a_between = threading.Event()
+b_entered = threading.Event()
+results = []
+
+
+def nested(df):
+    results.append(df.lazy().filter(pl.col("v") < 0).collect(engine="streaming"))
+
+
+def udf_a(df):
+    nested(df)
+    a_between.set()
+    b_entered.wait()
+    nested(df)
+    return df
+
+
+def udf_b(df):
+    b_entered.set()
+    nested(df)
+    return df
+
+
+def run(udf):
+    return (
+        pl.LazyFrame({"v": [1.0]})
+        .map_batches(udf, streamable=True)
+        .collect(engine="streaming")
+    )
+
+
+with ThreadPoolExecutor(2) as pool:
+    fut_a = pool.submit(run, udf_a)
+    if not a_between.wait(timeout=10):
+        fut_a.result(timeout=0)
+    fut_b = pool.submit(run, udf_b)
+    for fut in (fut_a, fut_b):
+        assert_frame_equal(fut.result(), pl.DataFrame({"v": [1.0]}))
+assert len(results) == 3
+for r in results:
+    assert_frame_equal(r, pl.DataFrame(schema={"v": pl.Float64}))
+print("OK", end="")
+"""
+    out = subprocess.check_output(
+        [sys.executable, "-c", script],
+        env={**os.environ, "POLARS_MAX_THREADS": "1"},
+        timeout=30,
+    )
+    assert out == b"OK"

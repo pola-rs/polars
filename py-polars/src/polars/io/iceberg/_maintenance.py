@@ -10,6 +10,7 @@ import struct
 import uuid
 from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -519,9 +520,10 @@ class _BinPack:
 
     def has_delete_issues(self, task: FileScanTask) -> bool:
         from polars.io.iceberg._dataset import _referenced_data_file
+        from polars.io.iceberg._planning import equality_delete_count
 
         deletes = task.delete_files
-        if len(deletes) >= self.delete_file_threshold:
+        if len(deletes) + equality_delete_count(task) >= self.delete_file_threshold:
             return True
         rows = task.file.record_count
         if not deletes or rows <= 0:
@@ -641,6 +643,7 @@ def _unrewritable(
     from pyiceberg.manifest import DataFileContent, FileFormat
 
     from polars.io.iceberg._dataset import _referenced_data_file
+    from polars.io.iceberg._planning import group_equality_deletes, key_fields
 
     schema = table.schema()
     specs = table.specs()
@@ -659,7 +662,7 @@ def _unrewritable(
         if any(map(_is_nan, _partition_values(task.file.partition))):
             return f"data file '{task.file.file_path}' has a NaN partition value"
         for delete in task.delete_files:
-            # what the native reader reads
+            # Delete files of several data files outlive the rewrite.
             if (
                 delete.content != DataFileContent.POSITION_DELETES
                 or delete.file_format != FileFormat.PARQUET
@@ -669,21 +672,13 @@ def _unrewritable(
                     f"delete file '{delete.file_path}' is not a Parquet position "
                     "delete file of one data file"
                 )
+    try:
+        groups, _ = group_equality_deletes(selected)
+        for ids in {g.equality_ids for g in groups}:
+            key_fields(table, schema, ids)
+    except (NotImplementedError, ValueError) as e:
+        return str(e).removeprefix("iceberg: ")
     return None
-
-
-def _has_equality_deletes(table: pyiceberg.table.Table) -> bool:
-    from pyiceberg.manifest import DataFileContent, ManifestContent
-
-    snapshot = table.current_snapshot()
-    if snapshot is None:
-        return False
-    return any(
-        entry.data_file.content == DataFileContent.EQUALITY_DELETES
-        for manifest in snapshot.manifests(table.io)
-        if manifest.content == ManifestContent.DELETES
-        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
-    )
 
 
 def rewrite_data_files(
@@ -708,7 +703,8 @@ def rewrite_data_files(
     from pyiceberg.table import Table
 
     from polars.io.iceberg._credentials import refresh_file_io
-    from polars.io.iceberg._delete import _candidate_tasks
+    from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
+    from polars.io.iceberg._planning import plan_files
     from polars.io.iceberg._sink import (
         _SINK_UUID_PROPERTY,
         IcebergSinkState,
@@ -731,16 +727,10 @@ def rewrite_data_files(
     binpack = _BinPack.of(table.metadata.properties, options)
     if table.current_snapshot() is None:
         return 0, 0, 0
-    if _has_equality_deletes(table):
-        msg = (
-            f"rewrite_data_files of Iceberg table '{name}' is not supported: it has "
-            "equality delete files"
-        )
-        raise NotImplementedError(msg)
     tasks = (
-        list(table.scan().plan_files())
+        plan_files(table.scan())
         if row_filter is None
-        else _candidate_tasks(table, row_filter)
+        else _candidate_tasks(_WriteBase.of(table, "main"), row_filter)
     )
     groups = _plan_rewrite(table.metadata, tasks, binpack)
     if not groups:
@@ -763,6 +753,7 @@ def rewrite_data_files(
     replace = _ReplaceFiles(
         data_files=removed,
         conflict_filter=AlwaysFalse(),
+        snapshot_id=table.metadata.current_snapshot_id,
         schema_id=table.metadata.current_schema_id,
         spec_id=table.metadata.default_spec_id,
     )
@@ -791,7 +782,7 @@ def rewrite_data_files(
         # vended credentials may have expired while the groups were written
         refresh_file_io(table)
         wrapped.io = table.io
-        with _replace_transaction(wrapped, sink_uuid, replace) as tx:
+        with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
                 data_file
@@ -834,8 +825,6 @@ def rewrite_data_files(
                 state.storage_file_io(),
                 [file[0] for files, _ in written for file in files],
             )
-            if remaining := state.remove_written_files():
-                error.add_note(f"data files may remain under '{remaining}'")
             raise
     return counts
 
@@ -866,7 +855,13 @@ def _write_group(
         table, storage_options=storage_options, replace_files=hand_back
     )
     state.sink_uuid_str = sink_uuid
-    state.attach_sink(_scan_iceberg_files(table, group, storage_options)).collect()
+    try:
+        state.attach_sink(_scan_iceberg_files(table, group, storage_options)).collect()
+    except Exception as error:
+        # its files are in its own directory, which the caller does not know
+        if (remaining := state.remove_written_files()) is not None:
+            error.add_note(f"data files may remain under '{remaining}'")
+        raise
     assert hand_back.files is not None
     # a group whose rows were all deleted leaves no file
     if empty := [path for path, rows, *_ in hand_back.files if rows == 0]:
@@ -916,3 +911,1166 @@ def _as_compaction(producer: Any) -> None:
     # private in PyIceberg 0.12
     producer._summary = _summary
     producer._validate_concurrency = _validate_concurrency
+
+
+# The table property of the maximum age of non-main refs, as Iceberg Java.
+_MAX_REF_AGE_MS = "history.expire.max-ref-age-ms"
+
+
+@dataclass(frozen=True)
+class ExpiredFiles:
+    """The files an `expire_snapshots` deleted, as the procedure's result columns."""
+
+    deleted_data_files_count: int = 0
+    deleted_position_delete_files_count: int = 0
+    deleted_equality_delete_files_count: int = 0
+    deleted_manifest_files_count: int = 0
+    deleted_manifest_lists_count: int = 0
+    deleted_statistics_files_count: int = 0
+
+
+@dataclass(frozen=True)
+class _Expiry:
+    """The refs and snapshots an `expire_snapshots` removes."""
+
+    refs: list[str]
+    snapshot_ids: list[int]
+    # Snapshots whose partition statistics go with them.
+    partition_statistics: list[int]
+
+
+def expire_snapshots(
+    table: pyiceberg.table.Table,
+    *,
+    older_than_ms: int | None,
+    retain_last: int | None,
+    snapshot_ids: list[int],
+    name: str,
+) -> ExpiredFiles:
+    """
+    Expire snapshots of `table` as Iceberg's `expire_snapshots`, in one commit.
+
+    Each branch keeps its ancestors newer than its maximum snapshot age (default:
+    `older_than`) or among its newest minimum number (default: `retain_last`). Refs
+    older than their maximum ref age go, never `main`. Snapshots no ref reaches are
+    kept while newer than `older_than`. `snapshot_ids` are expired too. Then the files
+    only expired snapshots referenced are deleted, and counted.
+    """
+    from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
+    from pyiceberg.table import TableProperties
+    from pyiceberg.utils.properties import property_as_int
+
+    from polars.exceptions import InvalidOperationError
+
+    properties = table.metadata.properties
+    _refuse_without_gc(table.metadata, name)
+    _refuse_refs_loading(table, name)
+    for snapshot_id in snapshot_ids:
+        if table.metadata.snapshot_by_id(snapshot_id) is None:
+            msg = f"snapshot {snapshot_id} of table '{name}' not found"
+            raise InvalidOperationError(msg)
+
+    retries = max(
+        0,
+        property_as_int(
+            properties,
+            TableProperties.COMMIT_NUM_RETRIES,
+            TableProperties.COMMIT_NUM_RETRIES_DEFAULT,
+        )
+        or 0,
+    )
+    before = table.metadata
+    for attempt in range(retries + 1):
+        before = table.metadata
+        # Another writer may have disabled it meanwhile.
+        _refuse_without_gc(before, name)
+        expiry = _expiry(
+            before,
+            _now_ms(),
+            older_than_ms,
+            retain_last,
+            # Explicit ids another writer expired meanwhile are gone already.
+            [i for i in snapshot_ids if before.snapshot_by_id(i) is not None],
+            name,
+        )
+        if not expiry.refs and not expiry.snapshot_ids:
+            return ExpiredFiles()
+        try:
+            _commit_expiry(table, before, expiry)
+            break
+        except CommitFailedException:
+            # A ref moved: plan again on the table as it is now.
+            if attempt == retries:
+                raise
+            table.refresh()
+        except CommitStateUnknownException:
+            # Landed only if the planned snapshots and refs are gone now.
+            current_table = table.catalog.load_table(table.name())
+            current = current_table.metadata
+            if current.table_uuid != before.table_uuid or _expiry_overtaken(
+                current, expiry, all_gone=False
+            ):
+                raise
+            table.metadata = current
+            table.metadata_location = current_table.metadata_location
+            break
+        except Exception:
+            # Failed in another way: a catalog that applies the updates here, or that
+            # rejects removals another expiry made meanwhile, or a commit that landed
+            # and whose response could not be read.
+            current_table = table.catalog.load_table(table.name())
+            current = current_table.metadata
+            if current.table_uuid != before.table_uuid:
+                raise
+            if not _expiry_overtaken(current, expiry, all_gone=False):
+                # Every planned removal is done: clean up the files.
+                table.metadata = current
+                table.metadata_location = current_table.metadata_location
+                break
+            if attempt == retries or not _expiry_overtaken(current, expiry):
+                raise
+            table.refresh()
+    return _delete_expired_files(table, before, expiry.snapshot_ids, name)
+
+
+def _refuse_without_gc(
+    metadata: TableMetadata,
+    name: str,
+    refused: str = "snapshots of table '{}' cannot be expired",
+) -> None:
+    from pyiceberg.utils.properties import property_as_bool
+
+    from polars.exceptions import InvalidOperationError
+
+    if not property_as_bool(metadata.properties, "gc.enabled", True):
+        msg = (
+            f"{refused.format(name)}: its property gc.enabled is false (its files may "
+            "belong to other tables)"
+        )
+        raise InvalidOperationError(msg)
+
+
+def _refuse_refs_loading(
+    table: pyiceberg.table.Table,
+    name: str,
+    refused: str = "snapshots of table '{}' cannot be expired",
+) -> None:
+    from polars.exceptions import InvalidOperationError
+
+    mode = table.catalog.properties.get("snapshot-loading-mode", "all")
+    if str(mode).lower() == "refs":
+        msg = (
+            f"{refused.format(name)}: the catalog sends only the snapshots of branches "
+            "and tags; attach it with the property `snapshot-loading-mode` = `all`"
+        )
+        raise InvalidOperationError(msg)
+
+
+def _now_ms() -> int:
+    import time
+
+    return int(time.time() * 1000)
+
+
+def _expiry_overtaken(
+    current: TableMetadata, expiry: _Expiry, *, all_gone: bool = True
+) -> bool:
+    """
+    Whether planned removals are already gone from `current`.
+
+    With `all_gone`: some are (another writer removed them). Without: not all are (the
+    commit did not land).
+    """
+    partition_statistics = {s.snapshot_id for s in current.partition_statistics}
+    present = (
+        [current.snapshot_by_id(i) is not None for i in expiry.snapshot_ids]
+        + [r in current.refs for r in expiry.refs]
+        + [i in partition_statistics for i in expiry.partition_statistics]
+    )
+    return not all(present) if all_gone else any(present)
+
+
+def _expiry(
+    metadata: TableMetadata,
+    now_ms: int,
+    older_than_ms: int | None,
+    retain_last: int | None,
+    snapshot_ids: list[int],
+    name: str,
+) -> _Expiry:
+    """The refs and snapshots to remove, by Iceberg Java's rules (`RemoveSnapshots`)."""
+    from pyiceberg.table import TableProperties
+    from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRefType
+    from pyiceberg.table.snapshots import ancestors_of
+    from pyiceberg.utils.properties import property_as_int
+
+    from polars.exceptions import InvalidOperationError
+
+    properties = metadata.properties
+    if older_than_ms is None:
+        max_age = property_as_int(
+            properties,
+            TableProperties.MAX_SNAPSHOT_AGE_MS,
+            TableProperties.MAX_SNAPSHOT_AGE_MS_DEFAULT,
+        )
+        older_than_ms = now_ms - max_age  # type: ignore[operator]
+    if retain_last is None:
+        retain_last = property_as_int(
+            properties,
+            TableProperties.MIN_SNAPSHOTS_TO_KEEP,
+            TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT,
+        )
+    max_ref_age = property_as_int(properties, _MAX_REF_AGE_MS, None)
+
+    kept_refs = {}
+    removed_refs = []
+    for ref_name, ref in metadata.refs.items():
+        snapshot = metadata.snapshot_by_id(ref.snapshot_id)
+        ref_max_age = (
+            ref.max_ref_age_ms if ref.max_ref_age_ms is not None else max_ref_age
+        )
+        # A ref's age is its snapshot's.
+        if ref_name == MAIN_BRANCH or (
+            snapshot is not None
+            and (ref_max_age is None or now_ms - snapshot.timestamp_ms <= ref_max_age)
+        ):
+            kept_refs[ref_name] = ref
+        else:
+            removed_refs.append(ref_name)
+
+    keep = {ref.snapshot_id for ref in kept_refs.values()}
+    for snapshot_id in snapshot_ids:
+        if snapshot_id in keep:
+            refs = sorted(
+                n for n, r in kept_refs.items() if r.snapshot_id == snapshot_id
+            )
+            msg = (
+                f"snapshot {snapshot_id} of table '{name}' cannot be expired: it is the "
+                f"snapshot of {', '.join(repr(r) for r in refs)}"
+            )
+            raise InvalidOperationError(msg)
+
+    reached = set()
+    for ref in kept_refs.values():
+        head = metadata.snapshot_by_id(ref.snapshot_id)
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH or head is None:
+            reached.add(ref.snapshot_id)
+            continue
+        branch_older_than = (
+            now_ms - ref.max_snapshot_age_ms
+            if ref.max_snapshot_age_ms is not None
+            else older_than_ms
+        )
+        branch_keep = (
+            ref.min_snapshots_to_keep
+            if ref.min_snapshots_to_keep is not None
+            else retain_last
+        )
+        kept = 0
+        keeping = True
+        for ancestor in ancestors_of(head, metadata):
+            reached.add(ancestor.snapshot_id)
+            # The newest ancestors, until one is old enough and enough are kept.
+            keeping = keeping and (
+                kept < branch_keep or ancestor.timestamp_ms >= branch_older_than  # type: ignore[operator]
+            )
+            if keeping:
+                keep.add(ancestor.snapshot_id)
+                kept += 1
+    for snapshot in metadata.snapshots:
+        if (
+            snapshot.snapshot_id not in reached
+            and snapshot.timestamp_ms >= older_than_ms
+        ):
+            keep.add(snapshot.snapshot_id)
+
+    expired = {s.snapshot_id for s in metadata.snapshots if s.snapshot_id not in keep}
+    # Named snapshots go even if a branch's retention keeps them.
+    removed = expired | set(snapshot_ids)
+    return _Expiry(
+        removed_refs,
+        sorted(removed),
+        # Not every catalog drops partition statistics of removed snapshots.
+        sorted(
+            s.snapshot_id
+            for s in metadata.partition_statistics
+            if s.snapshot_id in removed
+        ),
+    )
+
+
+def _commit_expiry(
+    table: pyiceberg.table.Table, metadata: TableMetadata, expiry: _Expiry
+) -> None:
+    """Commit `expiry`, planned on `metadata`, failing if a ref moved since."""
+    from pyiceberg.table.update import (
+        RemovePartitionStatisticsUpdate,
+        RemoveSnapshotRefUpdate,
+        RemoveSnapshotsUpdate,
+    )
+
+    from polars.io.iceberg._sink import _ref_requirements
+
+    updates: list[Any] = [RemoveSnapshotRefUpdate(ref_name=r) for r in expiry.refs]  # type: ignore[call-arg]
+    updates += [
+        RemovePartitionStatisticsUpdate(snapshot_id=i)  # type: ignore[call-arg]
+        for i in expiry.partition_statistics
+    ]
+    if expiry.snapshot_ids:
+        updates.append(RemoveSnapshotsUpdate(snapshot_ids=expiry.snapshot_ids))  # type: ignore[call-arg]
+    # Every ref, in one `_stage`: PyIceberg keeps one requirement per kind across calls.
+    tx = table.transaction()
+    tx._stage(tuple(updates), _ref_requirements(metadata))
+    tx.commit_transaction()
+
+
+def _delete_expired_files(
+    table: pyiceberg.table.Table,
+    before: TableMetadata,
+    expired_ids: list[int],
+    name: str,
+) -> ExpiredFiles:
+    """
+    Delete the files only snapshots of `expired_ids` referenced, best effort.
+
+    A path goes if a removed snapshot referenced it (live in one of its manifests, its
+    manifests, its manifest list, its statistics) and no snapshot of the table as loaded
+    now uses it, in any role, under any name it may have (`_path_names`). Only the
+    manifests of removed snapshots that no kept
+    snapshot lists are read in full; kept manifests are read only while candidate files
+    remain. If a kept snapshot's manifests cannot be read, nothing is deleted.
+    """
+    from pyiceberg.manifest import DataFileContent
+    from pyiceberg.utils.concurrent import ExecutorFactory
+    from pyiceberg.utils.properties import property_as_bool
+
+    from polars._warnings import issue_warning
+
+    def keep_files(reason: str) -> ExpiredFiles:
+        issue_warning(
+            f"expired snapshots of table '{name}', but deleted no files: {reason}",
+            UserWarning,
+        )
+        return ExpiredFiles()
+
+    # The table as it is now: a commit of another writer may reference the files again.
+    try:
+        current = table.catalog.load_table(table.name()).metadata
+    except Exception as error:
+        return keep_files(f"the table could not be loaded again ({error})")
+    if current.table_uuid != before.table_uuid:
+        return keep_files("another table has its name now")
+    if not property_as_bool(current.properties, "gc.enabled", True):
+        return keep_files("its property gc.enabled is false now")
+    removed = [
+        s
+        for s in before.snapshots
+        if s.snapshot_id in expired_ids
+        and current.snapshot_by_id(s.snapshot_id) is None
+    ]
+    if not removed:
+        return ExpiredFiles()
+    io = table.io
+    executor = ExecutorFactory.get_or_create()
+
+    # Kept: the names of kept manifest lists, manifests and statistics.
+    kept: set[str] = set()
+    kept_manifests: dict[str, Any] = {}
+    try:
+        for snapshot in current.snapshots:
+            for manifest in snapshot.manifests(io):
+                kept_manifests.setdefault(manifest.manifest_path, manifest)
+            kept |= _path_names(snapshot.manifest_list)
+    except Exception as error:
+        return keep_files(f"a kept snapshot's manifests could not be read ({error})")
+    for path in [
+        *kept_manifests,
+        *(
+            s.statistics_path
+            for s in [*current.statistics, *current.partition_statistics]
+        ),
+    ]:
+        kept |= _path_names(path)
+
+    def unkept(path: str) -> bool:
+        return _path_names(path).isdisjoint(kept)
+
+    # Candidates: what removed snapshots referenced, that no kept one lists.
+    lists: dict[str, str] = {}
+    manifests: dict[str, Any] = {}
+    for snapshot in removed:
+        try:
+            for manifest in snapshot.manifests(io):
+                if unkept(manifest.manifest_path):
+                    manifests.setdefault(manifest.manifest_path, manifest)
+        except Exception:
+            # An unreadable removed snapshot's files are not candidates.
+            continue
+        if unkept(snapshot.manifest_list):
+            lists[snapshot.manifest_list] = snapshot.manifest_list
+
+    def live(manifest: Any) -> list[tuple[str, DataFileContent]]:
+        return [
+            (e.data_file.file_path, e.data_file.content)
+            for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+        ]
+
+    files: dict[str, tuple[str, DataFileContent]] = {}
+    for entries in executor.map(_or_none(live), list(manifests.values())):
+        for path, content in entries or []:
+            if unkept(path):
+                files.setdefault(path, (path, content))
+    stats = {
+        s.statistics_path: s.statistics_path
+        for s in [*before.statistics, *before.partition_statistics]
+        if s.snapshot_id in expired_ids and unkept(s.statistics_path)
+    }
+
+    # Kept manifests, read until no candidate is left: a path can be live in one (one
+    # a removed snapshot also listed, or one added since), in any role.
+    candidates = {
+        path: _path_names(path) for path in [*files, *stats, *manifests, *lists]
+    }
+    pending = list(kept_manifests.values())
+    while candidates and pending:
+        batch, pending = pending[:64], pending[64:]
+        try:
+            for entries in executor.map(live, batch):
+                live_names = {n for path, _ in entries for n in _path_names(path)}
+                candidates = {
+                    path: names
+                    for path, names in candidates.items()
+                    if names.isdisjoint(live_names)
+                }
+        except Exception as error:
+            return keep_files(f"a kept manifest could not be read ({error})")
+    files = {k: v for k, v in files.items() if k in candidates}
+    stats = {k: v for k, v in stats.items() if k in candidates and k not in files}
+    manifests = {k: v for k, v in manifests.items() if k in candidates}
+    lists = {k: v for k, v in lists.items() if k in candidates}
+
+    failed = 0
+
+    def delete(paths: list[str]) -> int:
+        nonlocal failed
+
+        def one(path: str) -> bool:
+            # FileIOs drop a query or fragment, and fsspec expands globs: both widen
+            # the delete.
+            if any(c in path for c in "?#*["):
+                return False
+            try:
+                io.delete(path)
+            except Exception:
+                return False
+            return True
+
+        done = sum(executor.map(one, paths))
+        failed += len(paths) - done
+        return done
+
+    def of(kind: DataFileContent) -> list[str]:
+        return sorted(path for path, content in files.values() if content == kind)
+
+    deleted = ExpiredFiles(
+        deleted_data_files_count=delete(of(DataFileContent.DATA)),
+        deleted_position_delete_files_count=delete(
+            of(DataFileContent.POSITION_DELETES)
+        ),
+        deleted_equality_delete_files_count=delete(
+            of(DataFileContent.EQUALITY_DELETES)
+        ),
+        # Metadata last: after a failure above, the metadata left still lists the files.
+        deleted_manifest_files_count=delete(
+            sorted(m.manifest_path for m in manifests.values())
+        ),
+        deleted_manifest_lists_count=delete(sorted(lists.values())),
+        deleted_statistics_files_count=delete(sorted(stats.values())),
+    )
+    if failed:
+        issue_warning(
+            f"expired snapshots of table '{name}', but {failed} of their files could "
+            "not be deleted",
+            UserWarning,
+        )
+    return deleted
+
+
+def _or_none(function: Any) -> Any:
+    """`function`, returning None where it raises."""
+
+    def call(*args: Any) -> Any:
+        try:
+            return function(*args)
+        except Exception:
+            return None
+
+    return call
+
+
+def _path_names(path: str) -> frozenset[str]:
+    """
+    Every name the file at `path` may have, as PyArrow's or fsspec's FileIO resolves it.
+
+    `s3a://b/k` is `s3://b/k`, with or without a `?query` or `#fragment` (PyArrow drops
+    them, fsspec keeps them), also as `s3:///b//./k`. Azure by container, whatever the
+    account host (`c@account.host/k`, `account.host/c/k`, `c/k`). HDFS by path, whatever
+    the name node. `file:///a/./b`, `file:/a/b`
+    and `/a/b` are one local file. Percent-encoded or not. A file is kept when any of
+    its names is a kept file's: more names only keep more files.
+    """
+    import posixpath
+    import unicodedata
+    from pathlib import Path
+    from urllib.parse import unquote, urlparse
+
+    from polars.io.iceberg._plugin import _AZURE_SCHEMES, _backend
+
+    names = {path}
+    parsed = urlparse(path)
+    scheme = parsed.scheme.lower()
+    if len(scheme) == 1:
+        # A Windows drive.
+        locals_ = [path]
+    elif not scheme or scheme == "file":
+        # Literal (fsspec), and parsed: without query or fragment (PyArrow).
+        literal = re.sub(r"^file:(//(localhost)?)?(?=/)", "", path, flags=re.IGNORECASE)
+        locals_ = [literal, f"{parsed.netloc}{parsed.path}"]
+    else:
+        schemes = _backend(path)
+        canonical = schemes[0] if schemes else scheme
+        for name in (
+            f"{canonical}:{path.split(':', 1)[1]}",
+            f"{canonical}://{parsed.netloc}{parsed.path}",
+        ):
+            names |= {name, unquote(name)}
+        # Loosest: the bucket or container (no account, host, port), the key with
+        # slashes collapsed and `.`/`..` resolved; HDFS by path alone.
+        netloc = parsed.netloc.lower()
+        if scheme in ("hdfs", "viewfs"):
+            netloc = ""
+        elif "@" in netloc:
+            # Azure `container@account.host`.
+            netloc = netloc.split("@", 1)[0]
+        elif schemes == _AZURE_SCHEMES and "." in netloc:
+            # Azure `account.host/container`.
+            netloc = ""
+        for key in {parsed.path, unquote(parsed.path)}:
+            loose = posixpath.normpath(f"/{netloc}/{key}").lstrip("/")
+            names.add(f"{canonical}:{loose}")
+        return frozenset(names)
+    locals_ += [str(Path(p).expanduser()) for p in locals_ if p.startswith("~")]
+    local_names = set()
+    for local in [*locals_, *map(unquote, locals_)]:
+        if re.match(r"^/[A-Za-z]:", local):
+            local = local[1:]
+        local_names.add(local)
+        with contextlib.suppress(OSError, ValueError):
+            local_names.add(str(Path(local).resolve()))
+    # A case-insensitive disk opens `A.parquet` as `a.parquet`, and some disks open a
+    # name in any Unicode normalization.
+    local_names |= {unicodedata.normalize("NFC", n) for n in local_names}
+    return frozenset(names | local_names | {n.casefold() for n in local_names})
+
+
+# Java's `remove_orphan_files` defaults and floor.
+_ORPHAN_AGE_DEFAULT_MS = 3 * 24 * 60 * 60 * 1000
+_ORPHAN_AGE_FLOOR_MS = 24 * 60 * 60 * 1000
+_ORPHANS_REFUSED = "orphan files of table '{}' cannot be removed"
+
+
+@dataclass(frozen=True)
+class _Listed:
+    """A file the listing found."""
+
+    # The URI, the table location's scheme and authority with the listed key.
+    uri: str
+    # The path the listing's filesystem names it by, for an exact delete.
+    fs_path: str
+    # Modification time in milliseconds (UTC), None when unknown.
+    mtime_ms: int | None
+
+
+def remove_orphan_files(
+    table: pyiceberg.table.Table,
+    *,
+    older_than_ms: int | None,
+    location: str | None,
+    dry_run: bool,
+    equal_schemes: dict[str, str],
+    equal_authorities: dict[str, str],
+    prefix_mismatch_mode: str,
+    name: str,
+) -> list[str]:
+    """
+    Delete the files under the table location that the table does not reference.
+
+    As Iceberg's `remove_orphan_files`, plus: a directory without referenced files keeps
+    its files while one of them is newer than `older_than` (a write still running).
+    Returns the URIs of the orphans, deleted or, with `dry_run`, found.
+    """
+    from polars._warnings import issue_warning
+    from polars.exceptions import InvalidOperationError
+
+    _refuse_without_gc(table.metadata, name, _ORPHANS_REFUSED)
+    _refuse_refs_loading(table, name, _ORPHANS_REFUSED)
+    now = _now_ms()
+    older = now - _ORPHAN_AGE_DEFAULT_MS if older_than_ms is None else older_than_ms
+    if not dry_run and older > now - _ORPHAN_AGE_FLOOR_MS:
+        msg = (
+            f"{_ORPHANS_REFUSED.format(name)} with an `older_than` less than 24 hours "
+            "ago: files of writes still running may not be referenced yet; use "
+            "`dry_run => true` to list them"
+        )
+        raise InvalidOperationError(msg)
+    table_location = table.location().rstrip("/")
+    root = table_location if location is None else location.rstrip("/")
+    _check_location(table.io, root, table_location, name)
+
+    before = table.metadata
+    # The files referenced before the listing must all be in it.
+    referenced = _readable_references(table, name)
+    referenced_location = table.metadata_location
+    try:
+        listed = _list_files(table.io, root)
+    except NotImplementedError:
+        raise
+    except Exception as error:
+        msg = f"{_ORPHANS_REFUSED.format(name)}: listing '{root}' failed ({error})"
+        raise InvalidOperationError(msg) from error
+    _check_listing(
+        table.io,
+        listed,
+        referenced,
+        table.metadata_location,
+        root,
+        table_location,
+        name,
+    )
+    retries = 3
+    for attempt in range(retries + 1):
+        # The valid set also from metadata loaded after the listing: a file listed and
+        # committed meanwhile is referenced.
+        current_table = table.catalog.load_table(table.name())
+        current = current_table.metadata
+        if current.table_uuid != before.table_uuid:
+            msg = f"{_ORPHANS_REFUSED.format(name)}: another table has its name now"
+            raise InvalidOperationError(msg)
+        _refuse_without_gc(current, name, _ORPHANS_REFUSED)
+        if current_table.metadata_location != referenced_location:
+            referenced = referenced | _readable_references(current_table, name)
+            referenced_location = current_table.metadata_location
+        orphans = _orphans(
+            table.io,
+            listed,
+            referenced,
+            current,
+            older,
+            root,
+            equal_schemes,
+            equal_authorities,
+            prefix_mismatch_mode,
+            name,
+        )
+        # Plan again if a commit landed meanwhile: it may reference a listed file.
+        latest = table.catalog.load_table(table.name())
+        if latest.metadata_location == current_table.metadata_location:
+            break
+        if attempt == retries:
+            msg = (
+                f"{_ORPHANS_REFUSED.format(name)}: the table changed during each of "
+                f"{retries + 1} attempts"
+            )
+            raise InvalidOperationError(msg)
+
+    orphans = _without_local_links(orphans, root)
+    if dry_run:
+        return sorted(f.uri for f in orphans)
+    from pyiceberg.utils.concurrent import ExecutorFactory
+
+    deleted = ExecutorFactory.get_or_create().map(
+        lambda f: _delete_listed(table.io, root, f), orphans
+    )
+    failed = sum(not done for done in deleted)
+    if failed:
+        issue_warning(
+            f"removed orphan files of table '{name}', but {failed} of them could not "
+            "be deleted",
+            UserWarning,
+        )
+    return sorted(f.uri for f in orphans)
+
+
+def _list_files(io: Any, root: str) -> list[_Listed]:
+    """Every file under `root`, through `io`'s own filesystem (PyArrow or fsspec)."""
+    from pyiceberg.io.fsspec import FsspecFileIO
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    if isinstance(io, PyArrowFileIO):
+        from pyarrow.fs import FileSelector, FileType
+
+        scheme, netloc, _ = io.parse_location(root, io.properties)
+        fs = io.fs_by_scheme(scheme, netloc)
+        base = _fs_base(io, root)
+        infos = fs.get_file_info(
+            FileSelector(base, recursive=True, allow_not_found=True)
+        )
+        files = []
+        for info in infos:
+            if info.type != FileType.File or not info.path.startswith(f"{base}/"):
+                continue
+            mtime = info.mtime
+            files.append(
+                _Listed(
+                    uri=f"{root}/{info.path[len(base) + 1 :]}",
+                    fs_path=info.path,
+                    mtime_ms=None if mtime is None else _datetime_ms(mtime),
+                )
+            )
+        return files
+
+    if isinstance(io, FsspecFileIO):
+        fs = _fsspec_fs(io, root)
+        base = fs._strip_protocol(root).rstrip("/")
+        # A cached listing would hide files committed since (and after this one).
+        fs.invalidate_cache()
+        # A listing error must not shorten the listing silently: fsspec's own walk
+        # omits errors below the top level, backends with their own `find` raise them.
+        from fsspec.asyn import AsyncFileSystem
+        from fsspec.spec import AbstractFileSystem
+
+        walks = (
+            type(fs)._find is AsyncFileSystem._find
+            if isinstance(fs, AsyncFileSystem)
+            else type(fs).find is AbstractFileSystem.find
+        )
+        try:
+            found = (
+                _fsspec_walk(fs, base)
+                if walks
+                else fs.find(base, withdirs=False, detail=True)
+            )
+        finally:
+            fs.invalidate_cache()
+        files = []
+        for path, info in found.items():
+            if info.get("type") != "file" or path.endswith("/"):
+                continue
+            if not path.startswith(f"{base}/"):
+                continue
+            files.append(
+                _Listed(
+                    uri=f"{root}/{path[len(base) + 1 :]}",
+                    fs_path=path,
+                    mtime_ms=_fsspec_mtime_ms(info),
+                )
+            )
+        return files
+
+    msg = f"listing files with {type(io).__name__} (PyArrowFileIO or FsspecFileIO)"
+    raise NotImplementedError(msg)
+
+
+def _fsspec_walk(fs: Any, base: str) -> dict[str, dict[str, Any]]:
+    """The files below `base`, raising on any error; symbolic links are not followed."""
+    found: dict[str, dict[str, Any]] = {}
+    pending = [base]
+    while pending:
+        for info in fs.ls(pending.pop(), detail=True):
+            if info.get("type") == "directory":
+                if not info.get("islink"):
+                    pending.append(info["name"].rstrip("/"))
+            else:
+                found[info["name"]] = info
+    return found
+
+
+def _fsspec_fs(io: Any, location: str) -> Any:
+    """The fsspec filesystem of `location` (a one-letter scheme is a Windows drive)."""
+    from urllib.parse import urlparse
+
+    uri = urlparse(location)
+    scheme = uri.scheme if len(uri.scheme) > 1 else "file"
+    return io.get_fs(scheme, uri.hostname if len(uri.scheme) > 1 else None)
+
+
+def _exists(io: Any, path: str) -> bool:
+    """Whether `path` exists, as the listing's filesystem sees it; unsure is yes."""
+    from pyiceberg.io.fsspec import FsspecFileIO
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    try:
+        if isinstance(io, PyArrowFileIO):
+            from pyarrow.fs import FileType
+
+            scheme, netloc, _ = io.parse_location(path, io.properties)
+            info = io.fs_by_scheme(scheme, netloc).get_file_info(_fs_base(io, path))
+            return bool(info.type != FileType.NotFound)
+        if isinstance(io, FsspecFileIO):
+            # `exists` answers no on any error: ask for the entry instead.
+            _fsspec_fs(io, path).info(_fs_base(io, path))
+            return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    return True
+
+
+def _fs_scheme(io: Any, location: str) -> str:
+    """The scheme `io` reads `location` with (a default for a scheme-less one)."""
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    if isinstance(io, PyArrowFileIO):
+        return io.parse_location(location, io.properties)[0]
+    return "file"
+
+
+def _fs_base(io: Any, location: str) -> str:
+    """`location` as the path `io`'s filesystem reads it."""
+    from pyiceberg.io.fsspec import FsspecFileIO
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    if isinstance(io, PyArrowFileIO):
+        # The filesystem's own form: forward slashes on Windows too.
+        scheme, netloc, path = io.parse_location(location, io.properties)
+        return str(io.fs_by_scheme(scheme, netloc).normalize_path(path)).rstrip("/")
+    if isinstance(io, FsspecFileIO):
+        return _fsspec_fs(io, location)._strip_protocol(location).rstrip("/")
+    msg = f"listing files with {type(io).__name__} (PyArrowFileIO or FsspecFileIO)"
+    raise NotImplementedError(msg)
+
+
+def _datetime_ms(value: Any) -> int | None:
+    from datetime import datetime
+
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            # A naive time from a listing: UTC, as PyArrow's.
+            value = value.replace(tzinfo=UTC)
+        return int(value.timestamp() * 1000)
+    return None
+
+
+def _fsspec_mtime_ms(info: dict[str, Any]) -> int | None:
+    """The modification time of an fsspec listing entry, None when unknown."""
+    for key in ("mtime", "LastModified", "last_modified"):
+        value = info.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, (int, float)):
+            return int(value * 1000)
+        if (ms := _datetime_ms(value)) is not None:
+            return ms
+    return None
+
+
+def _delete_listed(io: Any, root: str, file: _Listed) -> bool:
+    """Delete `file` exactly, through the listing's filesystem."""
+    from pyiceberg.io.fsspec import FsspecFileIO
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    try:
+        if isinstance(io, PyArrowFileIO):
+            scheme, netloc, _ = io.parse_location(root, io.properties)
+            io.fs_by_scheme(scheme, netloc).delete_file(file.fs_path)
+        elif isinstance(io, FsspecFileIO):
+            # Object store backends read `?versionId=` and the like out of a key.
+            if not _is_local(root) and any(c in file.fs_path for c in "?#"):
+                return False
+            _fsspec_fs(io, root).rm_file(file.fs_path)
+        else:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _readable_references(table: pyiceberg.table.Table, name: str) -> set[str]:
+    from polars.exceptions import InvalidOperationError
+
+    try:
+        return _referenced_files(table)
+    except Exception as error:
+        msg = (
+            f"{_ORPHANS_REFUSED.format(name)}: a manifest list or manifest could not "
+            f"be read ({error})"
+        )
+        raise InvalidOperationError(msg) from error
+
+
+def _referenced_files(table: pyiceberg.table.Table) -> set[str]:
+    """
+    Every path the table references, as Iceberg's orphan removal counts them.
+
+    Live content files of every manifest of every snapshot, the manifests, the manifest
+    lists, the current metadata file and those of its log, `version-hint.text`, and
+    statistics and partition statistics files. An unreadable file raises.
+    """
+    from pyiceberg.utils.concurrent import ExecutorFactory
+
+    metadata = table.metadata
+    io = table.io
+    paths: set[str] = set()
+    manifests: dict[str, Any] = {}
+    for snapshot in metadata.snapshots:
+        paths.add(snapshot.manifest_list)
+        for manifest in snapshot.manifests(io):
+            manifests.setdefault(manifest.manifest_path, manifest)
+    paths |= set(manifests)
+
+    def live(manifest: Any) -> list[str]:
+        return [
+            e.data_file.file_path
+            for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+        ]
+
+    executor = ExecutorFactory.get_or_create()
+    for entries in executor.map(live, list(manifests.values())):
+        paths.update(entries)
+    if table.metadata_location:
+        paths.add(table.metadata_location)
+    paths |= {entry.metadata_file for entry in metadata.metadata_log}
+    paths.add(f"{table.location().rstrip('/')}/metadata/version-hint.text")
+    paths |= {
+        s.statistics_path
+        for s in [*metadata.statistics, *metadata.partition_statistics]
+    }
+    return paths
+
+
+def _check_location(io: Any, root: str, table_location: str, name: str) -> None:
+    """Refuse a `location` that a listing could read as another directory."""
+    import os
+    from pathlib import Path
+    from urllib.parse import urlparse
+
+    from polars.exceptions import InvalidOperationError
+
+    def refuse(why: str) -> None:
+        msg = f"{_ORPHANS_REFUSED.format(name)} under '{root}': {why}"
+        raise InvalidOperationError(msg)
+
+    if root != table_location and not root.startswith(f"{table_location}/"):
+        refuse(f"`location` must be the table location '{table_location}' or below it")
+    if any(c in root for c in "?#"):
+        refuse("a location with `?` or `#` names another directory to file IOs")
+    relative = [p for p in root[len(table_location) :].split("/") if p]
+    if any(part in (".", "..") for part in relative):
+        refuse("a location with `.` or `..` may leave the table location")
+    uri = urlparse(root)
+    if not _scheme(root) and (scheme := _fs_scheme(io, root)) != "file":
+        # References may use either form: no name rule covers both.
+        refuse(
+            f"the file IO reads this location without a scheme as a '{scheme}' one; "
+            "orphan files are removed only from tables whose location has a scheme"
+        )
+    if not _is_local(root):
+        return
+    # Local: the path as the file IO reads it (a drive kept, `~` expanded) must be the
+    # one the URI names, and reach the table location without a link.
+    base = _fs_base(io, root)
+    literal = f"{uri.netloc}{uri.path}" if uri.scheme.lower() == "file" else root
+    if re.match(r"^/[A-Za-z]:", literal):
+        literal = literal[1:]
+    if os.path.normpath(base) != os.path.normpath(literal):
+        refuse(f"the file IO reads it as '{base}'")
+    table_base = _fs_base(io, table_location)
+    if Path(base).resolve() != Path(table_base).resolve().joinpath(*relative):
+        refuse("a location through a symbolic link may leave the table location")
+    # On a case-insensitive disk `DATA` opens `data`, under names no reference has.
+    parent = Path(table_base)
+    for part in relative:
+        if not parent.is_dir() or part not in {p.name for p in parent.iterdir()}:
+            refuse(
+                f"'{part}' is not a directory of '{parent}' (names are case-sensitive)"
+            )
+        parent = parent / part
+
+
+def _scheme(location: str) -> str:
+    """The scheme of `location`, as PyIceberg reads it (a Windows drive is none)."""
+    import os
+    from urllib.parse import urlparse
+
+    return "" if os.path.splitdrive(location)[0] else urlparse(location).scheme
+
+
+def _is_local(location: str) -> bool:
+    """Whether `location` is a local path: no scheme, `file:`, or a Windows drive."""
+    from urllib.parse import urlparse
+
+    scheme = urlparse(location).scheme.lower()
+    return scheme in ("", "file") or len(scheme) == 1
+
+
+def _without_local_links(files: list[_Listed], root: str) -> list[_Listed]:
+    """`files` without local files reached through a symbolic link below `root`."""
+    from pathlib import Path
+
+    if not _is_local(root):
+        return files
+    kept = []
+    for f in files:
+        base = f.fs_path[: len(f.fs_path) - len(f.uri) + len(root)]
+        relative = f.uri[len(root) + 1 :].split("/")
+        if Path(f.fs_path).resolve() == Path(base).resolve().joinpath(*relative):
+            kept.append(f)
+    return kept
+
+
+def _check_listing(
+    io: Any,
+    listed: list[_Listed],
+    referenced: set[str],
+    metadata_file: str | None,
+    root: str,
+    table_location: str,
+    name: str,
+) -> None:
+    """
+    Refuse when the listing misses a file the table references under `root`.
+
+    Such a listing would make every file an orphan. A dangling reference does not count.
+    """
+    from polars.exceptions import InvalidOperationError
+
+    version_hint = f"{table_location}/metadata/version-hint.text"
+    uris = {f.uri for f in listed}
+    rest = [
+        p
+        for p in referenced
+        if p.startswith(f"{root}/") and p != version_hint and p not in uris
+    ]
+    if not rest:
+        return
+    names = {n for f in listed for n in _path_names(f.uri)}
+    missing = sorted(p for p in rest if _path_names(p).isdisjoint(names))
+    # The current metadata file exists; others may be dangling references.
+    present = next((p for p in missing if p == metadata_file or _exists(io, p)), None)
+    if present is not None:
+        msg = (
+            f"{_ORPHANS_REFUSED.format(name)}: the listing of '{root}' misses "
+            f"'{present}', which the table references and exists"
+        )
+        raise InvalidOperationError(msg)
+
+
+def _orphans(
+    io: Any,
+    listed: list[_Listed],
+    referenced: set[str],
+    metadata: TableMetadata,
+    older: int,
+    root: str,
+    equal_schemes: dict[str, str],
+    equal_authorities: dict[str, str],
+    prefix_mismatch_mode: str,
+    name: str,
+) -> list[_Listed]:
+    """The listed files to delete."""
+    import posixpath
+    from urllib.parse import urlparse
+
+    from polars.exceptions import InvalidOperationError
+
+    hidden_ok = tuple(
+        f"{field.name}="
+        for spec in metadata.partition_specs
+        for field in spec.fields
+        if field.name.startswith(("_", "."))
+    )
+
+    def hidden(file: _Listed) -> bool:
+        parts = file.uri[len(root) + 1 :].split("/")
+        return any(
+            part.startswith(("_", "."))
+            and not (i < len(parts) - 1 and part.startswith(hidden_ok))
+            for i, part in enumerate(parts)
+        )
+
+    def mapped(path: str) -> str:
+        """`path` with the scheme and authority `equal_schemes` and co. map it to."""
+        scheme, sep, rest = path.partition("://")
+        if not sep:
+            return path
+        authority, slash, key = rest.partition("/")
+        scheme = schemes.get(scheme.lower(), scheme)
+        authority = authorities.get(authority, authority)
+        return f"{scheme}://{authority}{slash}{key}"
+
+    schemes = {
+        s.strip().lower(): target
+        for sources, target in equal_schemes.items()
+        for s in sources.split(",")
+    }
+    authorities = {
+        a.strip(): target
+        for sources, target in equal_authorities.items()
+        for a in sources.split(",")
+    }
+
+    def all_names(path: str) -> frozenset[str]:
+        names = _path_names(path)
+        for alias in (mapped(path), qualified(path), mapped(qualified(path))):
+            if alias != path:
+                names |= _path_names(alias)
+        return names
+
+    def qualified(path: str) -> str:
+        """A path without a scheme, as the file IO reads it (`DEFAULT_SCHEME`)."""
+        if _scheme(path) or (scheme := _fs_scheme(io, path)) == "file":
+            return path
+        return f"{scheme}://{_fs_base(io, path)}"
+
+    # Unreferenced: not referenced exactly, then by no name (aliases).
+    files = [f for f in listed if not hidden(f) and f.uri not in referenced]
+    if files:
+        names: set[str] = set()
+        for path in referenced:
+            names |= all_names(path)
+        files = [f for f in files if all_names(f.uri).isdisjoint(names)]
+
+    # A directory without referenced files where an unreferenced file is new (or of
+    # unknown age): a write still running there. Its files are kept.
+    unreferenced = {f.uri for f in files}
+    referencing: set[str] = set()
+    busy: set[str] = set()
+    for f in listed:
+        if hidden(f):
+            continue
+        directory = posixpath.dirname(f.uri)
+        if f.uri not in unreferenced:
+            referencing.add(directory)
+        elif f.mtime_ms is None or f.mtime_ms >= older:
+            busy.add(directory)
+    candidates = [
+        f
+        for f in files
+        if f.mtime_ms is not None
+        and f.mtime_ms < older
+        and (
+            posixpath.dirname(f.uri) in referencing
+            or posixpath.dirname(f.uri) not in busy
+        )
+    ]
+
+    # The path of a referenced file under another scheme or authority: Java's conflict.
+    if candidates:
+
+        def path_of(uri: str) -> str:
+            return posixpath.normpath(urlparse(qualified(uri)).path or "/")
+
+        paths = {path_of(p) for p in referenced}
+        conflicts = [f for f in candidates if path_of(f.uri) in paths]
+        if conflicts and prefix_mismatch_mode == "ERROR":
+            msg = (
+                f"{_ORPHANS_REFUSED.format(name)}: {len(conflicts)} listed file(s) have "
+                "the path of a referenced file under another scheme or authority, such "
+                f"as '{conflicts[0].uri}'; map them with `equal_schemes` or "
+                "`equal_authorities`, or keep them with `prefix_mismatch_mode => 'IGNORE'`"
+            )
+            raise InvalidOperationError(msg)
+        conflicting = {f.uri for f in conflicts}
+        candidates = [f for f in candidates if f.uri not in conflicting]
+    return candidates
