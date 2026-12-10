@@ -1368,6 +1368,47 @@ def test_scan_delta_column_mapping_raises_30179(
         dataset.schema()
 
 
+@pytest.mark.parametrize("use_pyarrow", [False, True])
+@pytest.mark.write_disk
+def test_scan_delta_v2_checkpoint_31546(tmp_path: Path, use_pyarrow: bool) -> None:
+    from deltalake import TableFeatures
+    from deltalake.table import SUPPORTED_READER_FEATURES
+
+    if "v2Checkpoint" not in SUPPORTED_READER_FEATURES or not hasattr(
+        TableFeatures, "V2Checkpoint"
+    ):
+        pytest.skip("installed deltalake cannot create v2 checkpoints")
+
+    df = pl.DataFrame(
+        {
+            "id": list(range(1000)),
+            "name": [f"n{i % 7}" for i in range(1000)],
+        }
+    )
+    df.write_delta(tmp_path)
+    DeltaTable(tmp_path).alter.add_feature(
+        TableFeatures.V2Checkpoint, allow_protocol_versions_increase=True
+    )
+    df.write_delta(tmp_path, mode="append")
+    DeltaTable(tmp_path).create_checkpoint()
+
+    protocol = DeltaTable(tmp_path).protocol()
+    assert protocol.reader_features is not None
+    assert "v2Checkpoint" in protocol.reader_features
+
+    expected = pl.concat([df, df])
+    assert_frame_equal(
+        pl.scan_delta(tmp_path, use_pyarrow=use_pyarrow).collect(),
+        expected,
+        check_row_order=False,
+    )
+    assert_frame_equal(
+        pl.read_delta(tmp_path, use_pyarrow=use_pyarrow),
+        expected,
+        check_row_order=False,
+    )
+
+
 @pytest.mark.parametrize("use_pyarrow", [True, False])
 @pytest.mark.write_disk
 def test_delta_partition_filter(tmp_path: Path, use_pyarrow: bool) -> None:
