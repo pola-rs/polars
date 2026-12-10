@@ -106,7 +106,7 @@ pub(crate) struct CoreReader<'a> {
     reader_bytes: Option<ReaderBytesAndDependents<'a>>,
 
     /// Explicit schema for the CSV file
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     parse_options: CsvParseOptions,
     /// Optional projection for which columns to load (zero-based column indices)
     projection: Option<Vec<usize>>,
@@ -143,10 +143,10 @@ impl<'a> CoreReader<'a> {
         max_records: Option<usize>,
         has_header: bool,
         ignore_errors: bool,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         columns: Option<Arc<[PlSmallStr]>>,
         n_threads: Option<usize>,
-        schema_overwrite: Option<SchemaRef>,
+        schema_overwrite: Option<Arc<Schema>>,
         dtype_overwrite: Option<Arc<Vec<DataType>>>,
         predicate: Option<Arc<dyn PhysicalIoExpr>>,
         mut to_cast: Vec<Field>,

@@ -13,7 +13,7 @@ use polars_buffer::Buffer;
 use polars_config::config;
 use polars_core::prelude::{ArrowDataType, ArrowSchema, DataType};
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_core::utils::polars_arrow::io::ipc::read::{
     BlockReader, FileMetadata, ProjectionInfo, prepare_projection, read_file_metadata,
 };
@@ -68,7 +68,7 @@ struct IpcFileReader {
     /// Struct fields to read of the columns not read whole.
     field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection`.
-    scan_schema: Option<SchemaRef>,
+    scan_schema: Option<Arc<Schema>>,
     metadata: Option<Arc<FileMetadata>>,
     byte_source_builder: DynByteSourceBuilder,
     record_batch_prefetch_sync: RecordBatchPrefetchSync,

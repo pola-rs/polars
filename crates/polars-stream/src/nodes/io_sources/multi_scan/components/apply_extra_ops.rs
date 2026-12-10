@@ -4,7 +4,7 @@ use std::sync::Arc;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{AnyValue, Column, DataType, IdxSize, PlSmallStr};
 use polars_core::scalar::Scalar;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
@@ -34,13 +34,13 @@ pub enum ApplyExtraOps {
     /// in Arc.
     Uninitialized {
         derived_columns: Option<DerivedColumns>,
-        final_output_schema: SchemaRef,
+        final_output_schema: Arc<Schema>,
         projection: Projection,
         cast_columns_policy: CastColumnsPolicy,
         missing_columns_policy: MissingColumnsPolicy,
         extra_ops: ExtraOperations,
         /// If set, the schema to narrow the output to after the predicate (if any) was evaluated. Must be a subset of `final_output_schema`.
-        output_schema_after_predicate: Option<SchemaRef>,
+        output_schema_after_predicate: Option<Arc<Schema>>,
         /// This here so that we can get the include file path name if needed.
         scan_source: ScanSource,
         scan_source_idx: usize,
@@ -89,7 +89,7 @@ impl ApplyExtraOps {
     pub fn initialize(
         self,
         // Schema of the incoming morsels.
-        incoming_schema: &SchemaRef,
+        incoming_schema: &Arc<Schema>,
     ) -> PolarsResult<Self> {
         use ApplyExtraOps::*;
         match self {

@@ -1,7 +1,7 @@
 //! Note: Currently only used for Iceberg / Delta.
 use std::sync::Arc;
 
-use polars::prelude::{DslPlan, PlSmallStr, Schema, SchemaRef};
+use polars::prelude::{DslPlan, PlSmallStr, Schema};
 use polars_core::config;
 use polars_error::PolarsResult;
 use polars_plan::plans::PyScanResolveThreadPool;
@@ -31,7 +31,7 @@ pub fn name(dataset_object: &PythonObject) -> PlSmallStr {
 pub fn schema(
     dataset_object: &PythonObject,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,
-) -> PolarsResult<SchemaRef> {
+) -> PolarsResult<Arc<Schema>> {
     Python::attach(|py| {
         extract_schema(
             py,
@@ -58,7 +58,7 @@ pub fn has_tight_statistics(dataset_object: &PythonObject) -> PolarsResult<bool>
     .map_err(Into::into)
 }
 
-pub fn extract_schema(py: Python<'_>, schema_obj: Py<PyAny>) -> PolarsResult<SchemaRef> {
+pub fn extract_schema(py: Python<'_>, schema_obj: Py<PyAny>) -> PolarsResult<Arc<Schema>> {
     let pyarrow_schema_cls = py
         .import("pyarrow")
         .ok()

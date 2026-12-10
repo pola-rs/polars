@@ -4,7 +4,7 @@ use std::sync::Arc;
 use polars_arrow::bitmap::Bitmap;
 use polars_core::prelude::{DataType, PlHashMap};
 use polars_core::scalar::Scalar;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -16,15 +16,15 @@ use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSel
 pub enum Projection {
     /// Represents a projection that does not have column renaming. Note however that the dtypes may
     /// not match that in the file.
-    /// Readers may directly take and use the inner `SchemaRef` of this enum variant.
-    Plain(SchemaRef),
+    /// Readers may directly take and use the inner `Arc<Schema>` of this enum variant.
+    Plain(Arc<Schema>),
     /// Constructed from physical ID schemas (e.g. Iceberg).
     /// Note: Do not access the inner fields of this directly - only use the function interface
     /// of the enum.
     Mapped {
         /// Projected output schema.
         /// Key: output_name.
-        projected_schema: SchemaRef,
+        projected_schema: Arc<Schema>,
         /// Contains entries for columns which require e.g. renaming / casting.
         /// Key: Index in `projected_schema`.
         /// Value: (source_name, source_dtype, transform).
@@ -40,7 +40,7 @@ impl Projection {
     }
 
     /// Returns the full projected schema, keyed by the output name.
-    pub fn projected_schema(&self) -> &SchemaRef {
+    pub fn projected_schema(&self) -> &Arc<Schema> {
         match self {
             Projection::Plain(schema) => schema,
             Projection::Mapped {

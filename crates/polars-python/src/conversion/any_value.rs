@@ -10,7 +10,7 @@ use polars::chunked_array::object::PolarsObjectSafe;
 #[cfg(feature = "object")]
 use polars::datatypes::OwnedObject;
 use polars::datatypes::{DataType, Field, TimeUnit};
-use polars::prelude::{AnyValue, PlSmallStr, Series, TimeZone};
+use polars::prelude::{AnyValue, PlSmallStr, Schema, Series, TimeZone};
 use polars_compute::decimal::{DEC128_MAX_PREC, DecimalFmtBuffer, dec128_fits};
 use polars_core::datatypes::time_unit::time_unit_conversion_error;
 use polars_core::prelude::{pack_map_entries, try_unpack_map_entries};
@@ -764,7 +764,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), val.dtype()));
             vals.push(val);
         }
-        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -780,7 +781,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
-        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -799,7 +801,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
-        let keys = DataType::try_struct_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 

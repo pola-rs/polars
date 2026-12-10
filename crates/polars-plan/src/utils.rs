@@ -311,7 +311,7 @@ pub(crate) fn expr_irs_to_schema<I: IntoIterator<Item = K>, K: AsRef<ExprIR>>(
 }
 
 /// Concatenate multiple schemas into one, disallowing duplicate field names
-pub fn merge_schemas(schemas: &[SchemaRef]) -> PolarsResult<Schema> {
+pub fn merge_schemas(schemas: &[Arc<Schema>]) -> PolarsResult<Schema> {
     let schema_size = schemas.iter().map(|schema| schema.len()).sum();
     let mut merged_schema = Schema::with_capacity(schema_size);
 
