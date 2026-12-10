@@ -5560,6 +5560,7 @@ impl SQLContext {
             // 'order by', clause then we can project the final column *expressions* directly.
             let mut final_cols = Vec::with_capacity(projections.len());
             let mut final_names = Vec::with_capacity(projections.len());
+            let mut output_names = Vec::with_capacity(projections.len());
             for p in &projections {
                 let name = p.to_field(schema.deref())?.name;
                 final_cols.push(if have_order_by {
@@ -5567,7 +5568,8 @@ impl SQLContext {
                 } else {
                     p.clone()
                 });
-                final_names.push(col(name));
+                final_names.push(col(name.clone()));
+                output_names.push(name);
             }
 
             // Without FROM the frame has one row, or none when WHERE removes it.
@@ -5594,22 +5596,22 @@ impl SQLContext {
                     // For these cases we truncate / extend the sorting columns with NULLs to match
                     // the output height. We do this by projecting independently and then joining
                     // back the original frame on the row index.
-                    const NAME: PlSmallStr = PlSmallStr::from_static("__PL_INDEX");
+                    let (index, suffix) = order_by_join_helper_names(&schema, &output_names);
                     // The row index pairs the two sides, so both must read one
                     // materialisation of the frame.
                     let cached = lf.cache();
                     lf = cached
                         .clone()
                         .select(projections)
-                        .with_row_index(NAME, None)
+                        .with_row_index(index.clone(), None)
                         .join(
-                            cached.with_row_index(NAME, None),
-                            [col(NAME)],
-                            [col(NAME)],
+                            cached.with_row_index(index.clone(), None),
+                            [col(index.clone())],
+                            [col(index)],
                             JoinArgs {
                                 how: JoinType::Left,
                                 validation: Default::default(),
-                                suffix: None,
+                                suffix: Some(suffix),
                                 slice: None,
                                 nulls_equal: false,
                                 coalesce: Default::default(),
@@ -11695,6 +11697,8 @@ impl ExprSqlProjectionHeightBehavior {
             use Expr::*;
             has_column |= matches!(e, Column(_) | Selector(_));
             has_independent |= match e {
+                // One row, whatever the lowering (e.g. `QUANTILE_CONT` is a function).
+                e if is_marked_aggregate(e) => true,
                 // @TODO: This is broken now with functions.
                 AnonymousFunction { options, .. } => {
                     options.returns_scalar() || !options.is_length_preserving()
@@ -11711,6 +11715,36 @@ impl ExprSqlProjectionHeightBehavior {
             Self::MaintainsColumn
         } else {
             Self::InheritsContext
+        }
+    }
+}
+
+/// Row-index name and join suffix for the ORDER BY join of an ungrouped SELECT: the defaults,
+/// or fresh names if those collide with a frame column or an output name.
+fn order_by_join_helper_names(
+    frame_schema: &Schema,
+    output_names: &[PlSmallStr],
+) -> (PlSmallStr, PlSmallStr) {
+    const INDEX: &str = "__PL_INDEX";
+    const SUFFIX: &str = "_right";
+    let taken = |name: &str| frame_schema.contains(name) || output_names.iter().any(|n| n == name);
+    let collides = |index: &str, suffix: &str| {
+        taken(index)
+            || output_names
+                .iter()
+                .any(|n| frame_schema.contains(n) && taken(&format!("{n}{suffix}")))
+    };
+    if !collides(INDEX, SUFFIX) {
+        return (
+            PlSmallStr::from_static(INDEX),
+            PlSmallStr::from_static(SUFFIX),
+        );
+    }
+    loop {
+        let index = unique_column_name();
+        let suffix = format_pl_smallstr!("_{}", unique_column_name());
+        if !collides(&index, &suffix) {
+            return (index, suffix);
         }
     }
 }
@@ -11737,5 +11771,33 @@ fn is_column(e: &SQLExpr) -> bool {
         SQLExpr::Identifier(_) => true,
         SQLExpr::Nested(e) => is_column(e),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_by_join_helper_names_skip_taken_names() {
+        // The frame takes the defaults and the next generated names.
+        let next: u64 = unique_column_name()
+            .rsplit('_')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut names: Vec<PlSmallStr> = vec!["v".into(), "v_right".into(), "__PL_INDEX".into()];
+        for i in next..next + 200 {
+            names.push(format_pl_smallstr!("_POLARS_TMP_SQL_{i}"));
+            names.push(format_pl_smallstr!("v__POLARS_TMP_SQL_{i}"));
+        }
+        let schema = Schema::from_iter(names.into_iter().map(|n| Field::new(n, DataType::Int32)));
+        let output_names = [PlSmallStr::from_static("v")];
+
+        let (index, suffix) = order_by_join_helper_names(&schema, &output_names);
+        assert!(!schema.contains(&index) && index != "v");
+        let suffixed = format!("v{suffix}");
+        assert!(!schema.contains(&suffixed) && suffixed != "v");
     }
 }
