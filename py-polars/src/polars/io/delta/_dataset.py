@@ -382,7 +382,7 @@ _UNRESOLVED: Any = object()
 
 
 def _version_timestamp_ms(version: datetime) -> int:
-    """Milliseconds since the epoch of a version time: naive is UTC, truncated to ms."""
+    """Milliseconds since the epoch of a version time: naive is UTC, floored to ms."""
     from datetime import UTC, datetime
 
     delta = (
@@ -391,8 +391,9 @@ def _version_timestamp_ms(version: datetime) -> int:
     microseconds = (
         delta.days * 86_400 + delta.seconds
     ) * 1_000_000 + delta.microseconds
-    # Truncated toward zero.
-    return -((-microseconds) // 1000) if microseconds < 0 else microseconds // 1000
+    # Floored, as deltalake does: before the epoch, a fraction of a millisecond is in
+    # the earlier millisecond.
+    return microseconds // 1000
 
 
 @dataclass(frozen=True)

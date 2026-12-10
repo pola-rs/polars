@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -419,7 +419,7 @@ def test_harness_file_tables_equal(
     assert [c for c in actual.files.columns if c != "deletion_vector"] == cols
     exp = expected.files.select(cols).sort("path")
     act = actual.files.select(cols).sort("path")
-    assert_frame_equal(act, exp)
+    assert_frame_equal(act, exp, check_exact=True)
 
     # Deletion vector masks per path.
     assert (expected.deletion_vector_callback is None) == (
@@ -885,6 +885,92 @@ def test_rejected_credentials_are_asked_again(
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@pytest.mark.parametrize("route", ["deltalake", "native"])
+def test_failed_deletion_vector_read_is_not_retried_on_another_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    import threading
+    from unittest.mock import patch
+    from uuid import UUID
+
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", route)
+    # Both servers share moto's backend: each serves its own physical bucket, under the
+    # one name the table is opened by.
+    servers = {"a": CountingS3(), "b": CountingS3()}
+    dv_requests: list[str] = []
+    fail_a = False
+
+    def route_to(name: str, app: Any) -> Any:
+        def handle(environ: Any, start_response: Any) -> Any:
+            path = environ["PATH_INFO"]
+            if path.startswith("/route-bucket"):
+                environ["PATH_INFO"] = path = path.replace(
+                    "/route-bucket", f"/physical-{name}", 1
+                )
+                if path.endswith(".bin"):
+                    dv_requests.append(name)
+                    if name == "a" and fail_a:
+                        body = b"<Error><Code>BadRequest</Code></Error>"
+                        start_response(
+                            "400 Bad Request",
+                            [
+                                ("Content-Type", "application/xml"),
+                                ("Content-Length", str(len(body))),
+                            ],
+                        )
+                        return [body]
+            return app(environ, start_response)
+
+        return handle
+
+    workers = []
+    try:
+        for name, server in servers.items():
+            server.server.app = route_to(name, server.server.app)
+            workers.append(threading.Thread(target=server.server.serve_forever))
+            workers[-1].start()
+            server.client.create_bucket(Bucket=f"physical-{name}")
+            local = tmp_path / name
+            # The same key on both, with different rows deleted.
+            with patch("uuid.uuid4", return_value=UUID(int=1)):
+                create_dv_table(
+                    local / "t",
+                    pa.table({"a": [0, 1, 2, 3, 4]}),
+                    [1, 3] if name == "a" else [0, 4],
+                )
+            for f in local.rglob("*"):
+                if f.is_file():
+                    server.client.put_object(
+                        Bucket=f"physical-{name}",
+                        Key=f.relative_to(local).as_posix(),
+                        Body=f.read_bytes(),
+                    )
+        options = {
+            k: v
+            for k, v in servers["a"].storage_options.items()
+            if k != "aws_endpoint_url"
+        }
+        monkeypatch.setenv("AWS_ENDPOINT_URL", servers["a"].endpoint)
+        lf = pl.scan_delta(
+            "s3://route-bucket/t", storage_options=options, credential_provider=None
+        )
+        lf.collect_schema()
+        # The environment now names the other endpoint; the first one fails the read.
+        monkeypatch.setenv("AWS_ENDPOINT_URL", servers["b"].endpoint)
+        fail_a = True
+        with pytest.raises(Exception, match=r"400|BadRequest|Bad Request"):
+            lf.collect()
+        assert dv_requests == ["a"]
+    finally:
+        for server, worker in zip(servers.values(), workers, strict=False):
+            server.server.shutdown()
+            server.server.server_close()
+            worker.join()
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
 @NATIVE_LOCAL
 @pytest.mark.parametrize("route", [None, "deltalake"])
 @pytest.mark.parametrize("populated_later", [False, True])
@@ -1265,6 +1351,36 @@ def test_version_time_before_the_first_commit_falls_back(table: Path) -> None:
     assert route.version == 1
     naive = _dataset(table, version=datetime(2100, 1, 1))
     assert naive._route().table is not None
+
+
+@pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
+@NATIVE_LOCAL
+def test_version_time_floors_a_fraction_of_a_millisecond_before_the_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "t"
+    for v in range(3):
+        write_deltalake(path, pa.table({"a": [v]}), mode="append")
+    for v, ms in enumerate([-1000, 0, 1000]):
+        os.utime(
+            path / "_delta_log" / f"{v:020}.json", ns=(ms * 1_000_000, ms * 1_000_000)
+        )
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    micro = timedelta(microseconds=1)
+    # One microsecond before a commit selects the version before it, also at -1 ms.
+    for when, rows in [
+        (epoch - micro, [0]),
+        (epoch, [0, 1]),
+        (epoch + timedelta(seconds=1) - micro, [0, 1]),
+        (epoch + timedelta(seconds=1), [0, 1, 2]),
+    ]:
+        out = {}
+        for planner in ("deltalake", "native"):
+            monkeypatch.setenv("POLARS_DELTA_PLANNER", planner)
+            out[planner] = sorted(
+                pl.scan_delta(path, version=when).collect()["a"].to_list()
+            )
+        assert out == {"deltalake": rows, "native": rows}, when
 
 
 @pytest.mark.skipif(not HAS_PLUGIN, reason="polars_delta is not installed")
