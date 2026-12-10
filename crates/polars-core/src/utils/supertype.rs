@@ -468,8 +468,8 @@ pub fn get_supertype_with_options(
             }
             #[cfg(feature = "dtype-struct")]
             (Struct(inner), right @ Unknown(UnknownKind::Float | UnknownKind::Int(_))) => {
-                match inner.first() {
-                    Some(inner) => get_supertype(&inner.dtype, right),
+                match inner.iter_values().next() {
+                    Some(inner) => get_supertype(inner, right),
                     None => None
                 }
             },
@@ -479,10 +479,9 @@ pub fn get_supertype_with_options(
             }
             #[cfg(feature = "dtype-struct")]
             (Struct(fields_a), rhs) if rhs.is_primitive_numeric() => {
-                let mut new_fields = Vec::with_capacity(fields_a.len());
-                for a in fields_a {
-                    let st = get_supertype(&a.dtype, rhs)?;
-                    new_fields.push(Field::new(a.name.clone(), st))
+                let mut new_fields = fields_a.clone();
+                for dtype in Arc::make_mut(&mut new_fields).iter_values_mut() {
+                    *dtype = get_supertype(dtype, rhs)?;
                 }
                 Some(Struct(new_fields))
             }
@@ -594,7 +593,7 @@ where
 }
 
 #[cfg(feature = "dtype-struct")]
-fn union_struct_fields(fields_a: &[Field], fields_b: &[Field]) -> Option<DataType> {
+fn union_struct_fields(fields_a: &Schema, fields_b: &Schema) -> Option<DataType> {
     let (longest, shortest) = {
         // if equal length we also take the lhs
         // so that the lhs determines the order of the fields
@@ -604,39 +603,38 @@ fn union_struct_fields(fields_a: &[Field], fields_b: &[Field]) -> Option<DataTyp
             (fields_b, fields_a)
         }
     };
-    let mut longest_map =
-        PlIndexMap::from_iter(longest.iter().map(|fld| (&fld.name, fld.dtype.clone())));
-    for field in shortest {
-        let dtype_longest = longest_map
-            .entry(&field.name)
-            .or_insert_with(|| field.dtype.clone());
-        if &field.dtype != dtype_longest {
-            let st = get_supertype(&field.dtype, dtype_longest)?;
-            *dtype_longest = st
+    let mut new_fields = longest.clone();
+    for (name, dtype) in shortest.iter() {
+        match new_fields.get_mut(name) {
+            Some(dtype_longest) => {
+                if dtype != dtype_longest {
+                    *dtype_longest = get_supertype(dtype, dtype_longest)?;
+                }
+            },
+            None => {
+                new_fields.with_column(name.clone(), dtype.clone());
+            },
         }
     }
-    let new_fields = longest_map
-        .into_iter()
-        .map(|(name, dtype)| Field::new(name.clone(), dtype))
-        .collect::<Vec<_>>();
-    Some(DataType::Struct(new_fields))
+    Some(DataType::Struct(new_fields.into()))
 }
 
 #[cfg(feature = "dtype-struct")]
-fn super_type_structs(fields_a: &[Field], fields_b: &[Field]) -> Option<DataType> {
-    if fields_a.len() != fields_b.len() {
-        union_struct_fields(fields_a, fields_b)
-    } else {
-        let mut new_fields = Vec::with_capacity(fields_a.len());
-        for (a, b) in fields_a.iter().zip(fields_b) {
-            if a.name != b.name {
-                return union_struct_fields(fields_a, fields_b);
-            }
-            let st = get_supertype(&a.dtype, &b.dtype)?;
-            new_fields.push(Field::new(a.name.clone(), st))
-        }
-        Some(DataType::Struct(new_fields))
+fn super_type_structs(fields_a: &Schema, fields_b: &Schema) -> Option<DataType> {
+    if fields_a.len() != fields_b.len()
+        || fields_a
+            .iter_names()
+            .zip(fields_b.iter_names())
+            .any(|(a, b)| a != b)
+    {
+        return union_struct_fields(fields_a, fields_b);
     }
+
+    let mut new_fields = fields_a.clone();
+    for (dtype, b) in new_fields.iter_values_mut().zip(fields_b.iter_values()) {
+        *dtype = get_supertype(dtype, b)?;
+    }
+    Some(DataType::Struct(Arc::new(new_fields)))
 }
 
 pub fn materialize_dyn_int(v: i128) -> AnyValue<'static> {
