@@ -143,6 +143,16 @@ pub fn get_list_builder(
                     Box::new(builder)
                 }};
             }
+            macro_rules! get_binary_offset_builder {
+                () => {{
+                    let builder = ListBinaryOffsetChunkedBuilder::new(
+                        name,
+                        list_capacity,
+                        5 * value_capacity,
+                    );
+                    Box::new(builder)
+                }};
+            }
             macro_rules! get_bool_builder {
                 () => {{
                     let builder =
@@ -169,6 +179,7 @@ pub fn get_list_builder(
                 get_primitive_builder,
                 get_string_builder,
                 get_binary_builder,
+                get_binary_offset_builder,
                 get_bool_builder
             )
         },
