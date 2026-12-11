@@ -748,6 +748,8 @@ class IcebergScanResolver:
         record_counts_known = True
         total_position_delete_files = 0
         total_deletion_vectors = 0
+        # The FileIO of the scan that plans the files.
+        data_io = tbl.io
 
         snapshot_scan = _new_pyiceberg_scan(
             tbl,
