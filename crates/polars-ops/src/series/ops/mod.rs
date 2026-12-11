@@ -8,6 +8,8 @@ mod binning;
 mod bitwise;
 #[cfg(feature = "business")]
 mod business;
+#[cfg(feature = "dtype-categorical")]
+mod categorical;
 mod clip;
 #[cfg(feature = "cum_agg")]
 mod cum_agg;
@@ -81,6 +83,8 @@ pub use binning::*;
 pub use bitwise::*;
 #[cfg(feature = "business")]
 pub use business::*;
+#[cfg(feature = "dtype-categorical")]
+pub use categorical::*;
 pub use clip::*;
 #[cfg(feature = "cum_agg")]
 pub use cum_agg::*;

@@ -799,7 +799,14 @@ impl OptimizationRule for TypeCoercionRule {
                     } else {
                         CastOptions::NonStrict
                     };
-                    for (e, dtype) in input.iter_mut().zip(dtypes) {
+                    // The kernels' Categorical lookups are gated on this feature too.
+                    let keep_strings = cfg!(feature = "dtype-categorical")
+                        && !matches!(casting_rules, CastingRules::Supertype(_))
+                        && (super_type.is_categorical() || super_type.is_enum());
+                    for (i, (e, dtype)) in input.iter_mut().zip(dtypes).enumerate() {
+                        if keep_strings && i > 0 && dtype.is_string() {
+                            continue;
+                        }
                         cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
                     }
                 }
