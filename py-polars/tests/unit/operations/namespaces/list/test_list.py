@@ -1233,6 +1233,30 @@ def test_list_sample_scalar_column_row_arguments() -> None:
         df.select(pl.col("x").list.sample(n=pl.Series([1, 2, 3])))
 
 
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (Decimal("1.23"), pl.Decimal(9, 2)),
+        ("a", pl.Enum(["a", "b"])),
+        ("a", pl.Categorical),
+    ],
+)
+def test_list_sample_single_list_keeps_logical_dtype(
+    value: Any, dtype: pl.DataType
+) -> None:
+    single = pl.lit([value], dtype=pl.List(dtype))
+    df = pl.DataFrame({"n": [1, 1, 1]}).with_columns(x=single)
+    out = df.select(
+        scalar_n=pl.col("x").list.sample(n=1),
+        scalar_fraction=pl.col("x").list.sample(fraction=1.0),
+        literal_n=single.list.sample(n=pl.col("n")),
+        literal_fraction=single.list.sample(fraction=pl.col("n").cast(pl.Float64)),
+    )
+    expected = pl.Series([[value]] * 3, dtype=pl.List(dtype))
+    for name in out.columns:
+        assert_series_equal(out[name], expected.alias(name))
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3

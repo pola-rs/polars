@@ -429,16 +429,15 @@ pub trait ListNameSpaceImpl: AsList {
             n.len()
         );
 
-        let target_len = n.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
+        if ca.len() == 1 && n.len() > 1 {
+            // `get_as_series` would give the physical dtype.
+            let single_list = ca.series_iter().next().flatten();
             let out = sample_n_broadcast_list(
                 single_list,
                 n,
                 with_replacement,
                 shuffle,
                 seed,
-                target_len,
                 ca.name().clone(),
                 ca.inner_dtype(),
             )?;
@@ -503,16 +502,15 @@ pub trait ListNameSpaceImpl: AsList {
             fraction.len()
         );
 
-        let target_len = fraction.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
+        if ca.len() == 1 && fraction.len() > 1 {
+            // `get_as_series` would give the physical dtype.
+            let single_list = ca.series_iter().next().flatten();
             let out = sample_frac_broadcast_list(
                 single_list,
                 fraction,
                 with_replacement,
                 shuffle,
                 seed,
-                target_len,
                 ca.name().clone(),
                 ca.inner_dtype(),
             )?;
@@ -645,30 +643,27 @@ fn shift_broadcast_list(
 }
 
 #[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
 fn sample_n_broadcast_list(
     single_list: Option<Series>,
     n: &IdxCa,
     with_replacement: bool,
     shuffle: Option<bool>,
     seed: Option<u64>,
-    target_len: usize,
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == n.len());
-
     let Some(single_list) = single_list else {
         return Ok(ListChunked::full_null_with_dtype(
             name,
-            target_len,
+            n.len(),
             inner_dtype,
         ));
     };
 
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match n.get(index) {
+    let mut out: ListChunked = n
+        .iter()
+        .map(|opt_n| -> PolarsResult<Option<Series>> {
+            match opt_n {
                 Some(n_val) => single_list
                     .sample_n(n_val as usize, with_replacement, shuffle, seed)
                     .map(Some),
@@ -682,30 +677,27 @@ fn sample_n_broadcast_list(
 }
 
 #[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
 fn sample_frac_broadcast_list(
     single_list: Option<Series>,
     fraction: &Float64Chunked,
     with_replacement: bool,
     shuffle: Option<bool>,
     seed: Option<u64>,
-    target_len: usize,
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == fraction.len());
-
     let Some(single_list) = single_list else {
         return Ok(ListChunked::full_null_with_dtype(
             name,
-            target_len,
+            fraction.len(),
             inner_dtype,
         ));
     };
 
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match fraction.get(index) {
+    let mut out: ListChunked = fraction
+        .iter()
+        .map(|opt_fraction| -> PolarsResult<Option<Series>> {
+            match opt_fraction {
                 Some(frac_val) => single_list
                     .sample_frac(frac_val, with_replacement, shuffle, seed)
                     .map(Some),
