@@ -63,8 +63,15 @@ def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
     root = table_uri.removeprefix("file://").replace("lakefs://", "s3://", 1)
-    # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
-    if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
+    # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t". Elsewhere
+    # "/C:/t" is a directory named `C:` below the root.
+    if (
+        sys.platform == "win32"
+        and len(root) > 2
+        and root[0] == "/"
+        and root[2] == ":"
+        and root[1].isalpha()
+    ):
         root = root[1:]
     return root if root.endswith("/") else root + "/"
 
@@ -149,6 +156,10 @@ def _deltalake_scan_input(
     table: DeltaTable, *, table_uri: str, load_statistics: bool, verbose: bool
 ) -> _DeltaScanInput:
     """Pair deltalake's file list, sizes and add actions into one file table."""
+    # Everything below is read from one snapshot: the version is read first and checked
+    # last, and a shared table refreshed in between raises (the schema, partition
+    # columns or files may belong to another version).
+    version = table.version()
     partition_columns = set(table.metadata().partition_columns)
     schema = Schema(table.schema())
 
@@ -157,7 +168,15 @@ def _deltalake_scan_input(
     if verbose:
         eprint("DeltaDataset: to_dataset_scan(): begin path expansion")
 
+    # file_uris(), the sizes and get_add_actions() are separate calls into delta-rs:
+    # for one loaded snapshot they list the same active files in the same order (both
+    # walk its materialized add batches), so a path and its add action pair by
+    # position.
     paths = table.file_uris()
+
+    if len(set(paths)) != len(paths):
+        msg = "deltalake listed two files of the table under the same path"
+        raise ComputeError(msg)
 
     if table_uri.startswith("lakefs://"):
         paths = [path.replace("lakefs://", "s3://") for path in paths]
@@ -176,29 +195,26 @@ def _deltalake_scan_input(
         paths, _table_root(table.table_uri), table._table.get_add_file_sizes()
     )
 
+    add_actions = None
+    if load_statistics or partition_columns:
+        add_actions = pl.DataFrame(table.get_add_actions())
+
+    protocol = table.protocol()
+    reader_features = protocol.reader_features
+    _check_reader_protocol(protocol.min_reader_version, reader_features)
+
+    if table.version() != version or (
+        add_actions is not None and add_actions.height != len(paths)
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
+
     if source_sizes is None and verbose:
         eprint(
             "DeltaDataset: to_dataset_scan(): "
             "cannot pair add file sizes with file_uris(), skipping sizes"
         )
 
-    # Partition values come from the log, as paths need not be hive-style, so
-    # partitioned tables load the add actions even when statistics are not needed.
-    add_actions = None
-    if load_statistics or partition_columns:
-        add_actions = pl.DataFrame(table.get_add_actions())
-        if partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
-                msg = "delta add actions are not in file_uris() order"
-                raise ComputeError(msg)
-
-    protocol = table.protocol()
-    reader_features = protocol.reader_features
     has_deletion_vectors = (
         reader_features is not None and "deletionVectors" in reader_features
     )
@@ -223,7 +239,7 @@ def _deltalake_scan_input(
     return _DeltaScanInput(
         schema=schema,
         partition_columns=partition_columns,
-        version=table.version(),
+        version=version,
         min_reader_version=protocol.min_reader_version,
         reader_features=reader_features,
         deletion_vector_callback=deletion_vector_callback,
@@ -243,6 +259,9 @@ def _scan_delta_files(
     verbose: bool,
 ) -> LazyFrame:
     """Build the `scan_parquet` of a file table, whichever planner produced it."""
+    # The protocol is read from the table in the same step as its files, so it is
+    # checked here: the table can be refreshed after `table()` checked it.
+    _check_reader_protocol(scan_input.min_reader_version, scan_input.reader_features)
     # The add actions where deltalake's route has them (as before the file table), else
     # the file table: the statistics and partition columns are the same.
     files = (

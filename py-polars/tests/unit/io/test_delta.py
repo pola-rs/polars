@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import re
+import sys
 import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -14,11 +16,13 @@ import pytest
 from deltalake import DeltaTable, WriterProperties, write_deltalake
 from deltalake.exceptions import DeltaError, DeltaProtocolError, TableNotFoundError
 from deltalake.table import TableMerger
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import polars as pl
 from polars._plr import PyLazyFrame
 from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ArgumentRemovedError
+from polars.exceptions import ArgumentRemovedError, ComputeError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
@@ -30,6 +34,7 @@ from polars.io.delta._dataset import (
 )
 from polars.io.delta._utils import (
     _extract_table_statistics_from_delta_add_actions,
+    _struct_by_name,
     _widen_truncated_timestamp_max,
 )
 from polars.meta import get_index_type
@@ -38,7 +43,7 @@ from polars.testing import assert_frame_equal, assert_frame_not_equal
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import TimeUnit
+    from polars._typing import PolarsDataType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -1716,7 +1721,8 @@ def test_scan_delta_source_sizes_match_the_file_list(
 def test_delta_table_root_normalisation() -> None:
     # Match local file URIs and Polars' lakefs-to-s3 rewrite.
     assert _table_root("file:///private/var/t") == "/private/var/t/"
-    assert _table_root("file:///C:/Users/t") == "C:/Users/t/"
+    drive = "C:/Users/t/" if sys.platform == "win32" else "/C:/Users/t/"
+    assert _table_root("file:///C:/Users/t") == drive
     assert _table_root("s3://bucket/t/") == "s3://bucket/t/"
     assert _table_root("lakefs://repo/main/t") == "s3://repo/main/t/"
 
@@ -2030,3 +2036,332 @@ def test_scan_delta_aggregates_do_not_load_statistics(
         # A duplicated subplan
         assert pl.concat([q, q]).collect().rows() == [expected, expected]
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        {"delta.dataSkippingNumIndexedCols": "2"},
+        {"delta.dataSkippingStatsColumns": "s.y"},
+    ],
+)
+@pytest.mark.write_disk
+def test_scan_delta_struct_null_counts_cover_only_some_fields(
+    tmp_path: Path,
+    configuration: dict[str, str],
+) -> None:
+    # The statistics of a struct column may cover only some of its fields: the missing
+    # ones are unknown (null), matched by name, and the filter still works.
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    dtype = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    first = pa.table(
+        {
+            "a": [1, 2],
+            "s": pa.array([{"x": None, "y": 1}, {"x": None, "y": 2}], type=dtype),
+        }
+    )
+    second = pa.table(
+        {
+            "a": [3, 4],
+            "s": pa.array([{"x": 5, "y": None}, {"x": 6, "y": None}], type=dtype),
+        }
+    )
+    path = tmp_path / "t"
+    write_deltalake(path, first, configuration=configuration)
+    write_deltalake(path, second, mode="append")
+
+    x, y = pl.col("s").struct.field("x"), pl.col("s").struct.field("y")
+    for pred, rows in [
+        (x.is_null(), [1, 2]),
+        (y.is_null(), [3, 4]),
+        (x.is_not_null(), [3, 4]),
+        (x > 4, [3, 4]),
+        (y > 1, [2]),
+    ]:
+        out = pl.scan_delta(path).filter(pred).collect()
+        assert sorted(out["a"].to_list()) == rows
+
+
+@pytest.mark.parametrize("odd", ["*", "^.*$", "^o$", "a.b", "a b"])
+@pytest.mark.write_disk
+def test_scan_delta_struct_field_names_are_not_selectors(
+    tmp_path: Path, odd: str
+) -> None:
+    # Field names are data: `*` or `^...$` must not act as a wildcard or a regex when
+    # the statistics structs are rebuilt.
+    inner = pa.struct([(odd, pa.int64()), ("o", pa.int64())])
+    outer = pa.struct([("n", inner), (odd, pa.int64())])
+    path = tmp_path / "t"
+    for i, rows in enumerate([[1, 2], [3, 4], [5, 6]]):
+        table = pa.table(
+            {
+                "a": rows,
+                "s": pa.array([{odd: r, "o": r + 10} for r in rows], type=inner),
+                "t": pa.array(
+                    [{"n": {odd: r, "o": r + 10}, odd: r} for r in rows], type=outer
+                ),
+            }
+        )
+        write_deltalake(path, table, mode="append" if i else "error")
+
+    s, t = pl.col("s"), pl.col("t")
+    eager = pl.read_delta(path)
+    preds = [
+        s.struct.field("o") == 13,
+        t.struct.field("n").struct.field("o") == 13,
+    ]
+    if odd in ("a.b", "a b"):
+        # Filtering on a selector-like name itself is not expressible by name.
+        preds += [
+            s.struct.field(odd) == 3,
+            t.struct.field("n").struct.field(odd) == 3,
+            t.struct.field(odd) == 3,
+        ]
+    for pred in preds:
+        expected = eager.filter(pred)
+        assert expected.height == 1
+        assert_frame_equal(pl.scan_delta(path).filter(pred).collect(), expected)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_struct_field_named_like_a_default_column_name(
+    tmp_path: Path,
+) -> None:
+    # An empty field name next to `column_0` (the name an unnamed column gets).
+    fields = [pa.field("", pa.int64()), pa.field("column_0", pa.int64())]
+    path = tmp_path / "t"
+    for i, second in enumerate([[3, 4], [9, 10]]):
+        struct = pa.StructArray.from_arrays(
+            [pa.array([None, 5], type=pa.int64()), pa.array(second)], fields=fields
+        )
+        write_deltalake(
+            path, pa.table({"id": [2 * i, 2 * i + 1], "s": struct}), mode="append"
+        )
+
+    pred = pl.col("s").struct.field("column_0") == 3
+    expected = pl.read_delta(path).filter(pred)
+    assert expected.height == 1
+    assert_frame_equal(pl.scan_delta(path).filter(pred).collect(), expected)
+
+
+_FIELD_NAMES = st.one_of(
+    st.sampled_from(
+        ["", "*", "^.*$", "^o$", "column_0", "column_1", "a.b", "a b", "\u00e9\u65e5"]
+    ),
+    st.text(max_size=3),
+)
+
+
+@st.composite
+def _struct_dtypes(draw: st.DrawFn, depth: int = 2) -> pl.Struct:
+    names = draw(st.lists(_FIELD_NAMES, min_size=1, max_size=4, unique=True))
+    return pl.Struct(
+        [
+            pl.Field(
+                n,
+                draw(_struct_dtypes(depth - 1))
+                if depth > 0 and draw(st.booleans())
+                else pl.Int64,
+            )
+            for n in names
+        ]
+    )
+
+
+@st.composite
+def _target_dtypes(draw: st.DrawFn, source: pl.Struct) -> pl.Struct:
+    """Some of the source's fields reordered, plus fields the source lacks."""
+    keep = draw(st.permutations(source.fields))
+    keep = keep[: draw(st.integers(0, len(keep)))]
+    fields = [
+        pl.Field(
+            f.name,
+            draw(_target_dtypes(f.dtype))
+            if isinstance(f.dtype, pl.Struct)
+            else f.dtype,
+        )
+        for f in keep
+    ]
+    taken = {f.name for f in source.fields}
+    extra = draw(
+        st.lists(_FIELD_NAMES.filter(lambda n: n not in taken), max_size=2, unique=True)
+    )
+    fields += [pl.Field(n, pl.Int64) for n in extra]
+    return pl.Struct(draw(st.permutations(fields)) or [pl.Field("__new__", pl.Int64)])
+
+
+def _struct_values(draw: Callable[..., Any], dtype: PolarsDataType) -> Any:
+    if isinstance(dtype, pl.Struct):
+        if draw(st.integers(0, 4)) == 0:
+            return None
+        return {f.name: _struct_values(draw, f.dtype) for f in dtype.fields}
+    return draw(st.none() | st.integers(-5, 5))
+
+
+def _expected_by_name(value: Any, dtype: pl.Struct) -> Any:
+    if value is None:
+        return None
+    return {
+        f.name: (
+            _expected_by_name(value[f.name], f.dtype)
+            if f.name in value and isinstance(f.dtype, pl.Struct)
+            else value.get(f.name)
+        )
+        for f in dtype.fields
+    }
+
+
+@settings(max_examples=100, deadline=None)
+@given(data=st.data())
+def test_struct_by_name_matches_fields_by_exact_name(data: st.DataObject) -> None:
+    source = data.draw(_struct_dtypes())
+    target = data.draw(_target_dtypes(source))
+    n = data.draw(st.integers(1, 4))
+    rows = [_struct_values(data.draw, source) for _ in range(n)]
+    s = pl.Series("s", rows, dtype=source)
+
+    out = _struct_by_name(s, target)
+
+    assert out.dtype == target
+    assert out.name == "s"
+    assert out.to_list() == [_expected_by_name(r, target) for r in rows]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_refreshed_to_column_mapping_raises(tmp_path: Path) -> None:
+    write_deltalake(tmp_path, pa.table({"old_id": [111]}))
+    log = tmp_path / "_delta_log"
+    lines = (log / f"{0:020d}.json").read_text().splitlines()
+    metadata = next(r["metaData"] for r in map(json.loads, lines) if "metaData" in r)
+    schema = json.loads(metadata["schemaString"])
+    schema["fields"][0]["metadata"] = {
+        "delta.columnMapping.id": 1,
+        "delta.columnMapping.physicalName": "old_id",
+    }
+    metadata["schemaString"] = json.dumps(schema)
+    metadata["configuration"] = {
+        "delta.columnMapping.mode": "name",
+        "delta.columnMapping.maxColumnId": "1",
+    }
+    commit = [
+        {"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}},
+        {"metaData": metadata},
+    ]
+    (log / f"{1:020d}.json").write_text("".join(json.dumps(r) + "\n" for r in commit))
+
+    # Another thread refreshes the shared table while the scan is planned.
+    table = DeltaTable(tmp_path, version=0)
+    original_schema = table.schema
+
+    def refreshing_schema() -> Any:
+        result = original_schema()
+        if sys._getframe(1).f_code.co_name == "_deltalake_scan_input":
+            table.schema = original_schema  # type: ignore[method-assign]
+            table.load_as_version(1)
+        return result
+
+    table.schema = refreshing_schema  # type: ignore[method-assign]
+    with pytest.raises(DeltaProtocolError):
+        pl.scan_delta(table).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_table_refreshed_between_reads(tmp_path: Path) -> None:
+    for partitioned in [False, True]:
+        root = tmp_path / str(partitioned)
+        options = {"partition_by": ["p"]} if partitioned else {}
+        # Version 0 holds one file with a=1; version 1 replaces it by one with a=3.
+        pl.DataFrame({"a": [1], "p": [1]}).write_delta(
+            root, mode="append", delta_write_options=options
+        )
+        pl.DataFrame({"a": [3], "p": [3]}).write_delta(
+            root, mode="overwrite", delta_write_options=options
+        )
+        table = DeltaTable(root, version=0)
+        get_add_actions = table.get_add_actions
+
+        def refreshed_add_actions(*args: Any, **kwargs: Any) -> Any:
+            # Another thread refreshes the shared table after file_uris() was read.
+            table.load_as_version(1)  # noqa: B023
+            return get_add_actions(*args, **kwargs)  # noqa: B023
+
+        table.get_add_actions = refreshed_add_actions  # type: ignore[method-assign]
+        # Pairing version 1's statistics with version 0's file would prune it.
+        with pytest.raises(ComputeError, match="changed while"):
+            pl.scan_delta(table).filter(pl.col("a") == 1).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_schema_refreshed_between_reads(tmp_path: Path) -> None:
+    pl.DataFrame({"a": [1], "b": [10]}).write_delta(tmp_path)
+    pl.DataFrame({"a": [2], "c": ["x"]}).write_delta(
+        tmp_path, mode="overwrite", delta_write_options={"schema_mode": "overwrite"}
+    )
+    table = DeltaTable(tmp_path, version=0)
+    original_schema = table.schema
+
+    def refreshing_schema() -> Any:
+        result = original_schema()
+        if sys._getframe(1).f_code.co_name == "_deltalake_scan_input":
+            table.schema = original_schema  # type: ignore[method-assign]
+            table.load_as_version(1)
+        return result
+
+    table.schema = refreshing_schema  # type: ignore[method-assign]
+    # The files of version 1 must not be read with the schema of version 0.
+    with pytest.raises(ComputeError, match="changed while"):
+        pl.scan_delta(table).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_duplicate_file_uris_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for a in [1, 2]:
+        pl.DataFrame({"a": [a]}).write_delta(tmp_path, mode="append")
+    table = DeltaTable(tmp_path)
+    uris = table.file_uris()
+    table.file_uris = lambda *_, **__: [uris[0], uris[0]]  # type: ignore[method-assign]
+    with pytest.raises(ComputeError, match="same path"):
+        pl.scan_delta(table).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_struct_fields_named_like_selectors(tmp_path: Path) -> None:
+    # Field names are data: `^rare$` and `*` must not be read as a regex or wildcard
+    # while the max statistics are widened.
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    dtype = pa.struct(
+        [
+            ("^rare$", pa.struct([("x", pa.int64()), ("y", pa.int64())])),
+            ("*", pa.int64()),
+            ("ordinary", pa.int64()),
+        ]
+    )
+    values = pa.array([{"^rare$": {"x": 1, "y": 5}, "*": 3, "ordinary": 7}], type=dtype)
+    write_deltalake(
+        tmp_path / "t",
+        pa.table({"s": values}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    q = pl.scan_delta(tmp_path / "t").filter(pl.col("s").struct.field("ordinary") == 7)
+    assert q.collect().height == 1
+
+
+def test_widen_truncated_timestamp_max_keeps_field_names() -> None:
+    names = ["^rare$", "*", "", "column_0", "ts"]
+    dtype = pl.Struct(
+        {
+            n: pl.Datetime("us") if n == "ts" else pl.Struct({"^a$": pl.Int64})
+            for n in names
+        }
+    )
+    s = pl.Series("^s*$", [None], dtype=dtype)
+    out = _widen_truncated_timestamp_max(s)
+    assert out.name == "^s*$"
+    assert out.dtype == dtype
+    assert out.alias("_").is_null().to_list() == [True]

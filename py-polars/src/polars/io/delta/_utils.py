@@ -119,28 +119,84 @@ def _widen_truncated_timestamp_max(s: Series) -> Series:
     import polars as pl
 
     dtype = s.dtype
+    name = s.name
+    # Series methods and `pl.select` run as expressions over names, and read `*` as a
+    # wildcard and `^...$` as a regex: work under a neutral name, restore it at the end.
+    s = s.alias("_")
 
     if isinstance(dtype, pl.Datetime):
         # Add in physical units to keep the time unit (adding a `timedelta` turns ns
         # into us) and map overflow to null (unknown) rather than wrapping around.
         one_ms = {"ms": 1, "us": 1_000, "ns": 1_000_000}[dtype.time_unit]
         phys = s.to_physical()
-        return pl.select(
-            pl.when(phys <= 2**63 - 1 - one_ms)
-            .then(phys + one_ms)
-            .cast(dtype)
-            .alias(s.name)
-        ).to_series()
+        return (
+            pl.select(
+                pl.when(phys <= 2**63 - 1 - one_ms)
+                .then(phys + one_ms)
+                .cast(dtype)
+                .alias("_")
+            )
+            .to_series()
+            .alias(name)
+        )
 
     if isinstance(dtype, pl.Struct) and dtype.fields:
+        columns = s.struct.unnest().iter_columns()
         fields = [
-            _widen_truncated_timestamp_max(f) for f in s.struct.unnest().iter_columns()
+            _widen_truncated_timestamp_max(c).alias(f"c{i}")
+            for i, c in enumerate(columns)
         ]
-        return pl.select(
-            pl.when(s.is_not_null()).then(pl.struct(fields)).alias(s.name)
-        ).to_series()
+        # Positional names in the expression; the field names go back by position.
+        widened = (
+            pl.DataFrame(fields)
+            .to_struct("_")
+            .struct.rename_fields([f.name for f in dtype.fields])
+        )
+        return (
+            pl.select(pl.when(s.is_not_null()).then(widened).alias("_"))
+            .to_series()
+            .alias(name)
+        )
 
-    return s
+    return s.alias(name)
+
+
+def _struct_by_name(s: Series, dtype: PolarsDataType) -> Series:
+    """
+    Return the struct statistics `s` in the layout of `dtype`, matched by field name.
+
+    A field the statistics lack (a column outside the indexed ones, or a type with no
+    min/max) is null, not an error and not a positional cast.
+    """
+    import polars as pl
+
+    if not isinstance(dtype, pl.Struct) or not isinstance(s.dtype, pl.Struct):
+        return s.cast(dtype)
+    if s.dtype == dtype:
+        return s
+    # Field names are data: look them up by exact name, never through `pl.col` or
+    # `struct.field`, which read `*` as a wildcard and `^...$` as a regex.
+    have = s.struct.unnest().to_dict(as_series=True)
+    fields = [
+        (
+            _struct_by_name(have[f.name], f.dtype)
+            if f.name in have and isinstance(f.dtype, pl.Struct)
+            else have[f.name].cast(f.dtype)
+            if f.name in have
+            else pl.Series(f.name, [None] * len(s), dtype=f.dtype)
+        )
+        for f in dtype.fields
+    ]
+    # The schema keeps the names: an unnamed (`""`) series would become `column_0`.
+    out = pl.DataFrame(
+        fields, schema=[(f.name, f.dtype) for f in dtype.fields]
+    ).to_struct(s.name)
+    # A null struct stays null.
+    # Series methods run as expressions over the series' name: use a neutral one.
+    valid = s.alias("_").is_not_null()
+    return pl.select(
+        pl.when(valid).then(out.alias("_")).otherwise(None).alias(s.name)
+    ).to_series()
 
 
 def _extract_table_statistics_from_delta_add_actions(
@@ -195,7 +251,9 @@ def _extract_table_statistics_from_delta_add_actions(
 
         stats: dict[str, Series] = {
             f"{col_name}_nc": (
-                col_nc.cast(nc_dtype) if col_nc is not None else null_col(nc_dtype)
+                _struct_by_name(col_nc, nc_dtype)
+                if col_nc is not None
+                else null_col(nc_dtype)
             )
         }
 
@@ -205,10 +263,14 @@ def _extract_table_statistics_from_delta_add_actions(
             # resolvable, letting the skip-batch predicate prune on an individual struct
             # field via `col("<c>_min").struct.field(..)`.
             stats[f"{col_name}_min"] = (
-                col_min.cast(dtype) if col_min is not None else null_col(dtype)
+                _struct_by_name(col_min, dtype)
+                if col_min is not None
+                else null_col(dtype)
             )
             stats[f"{col_name}_max"] = (
-                col_max.cast(dtype) if col_max is not None else null_col(dtype)
+                _struct_by_name(col_max, dtype)
+                if col_max is not None
+                else null_col(dtype)
             )
         else:
             stats[f"{col_name}_min"] = (
