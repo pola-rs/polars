@@ -48,10 +48,12 @@
 //!   statistics of the table's indexed columns (`delta.dataSkippingNumIndexedCols`,
 //!   `delta.dataSkippingStatsColumns`) that are not partition columns, null if unknown. They
 //!   mirror the column schema recursively: a struct column's `<value>` and `<count>` are
-//!   structs of its indexed leaves, each leaf's `<count>` an `i64`. Boolean columns have a null
-//!   count but no min or max field (Kernel has none), binary columns the same: a column may be
-//!   missing from `min` and `max` where it is in `null_count`, and `min` and `max` may be empty
-//!   structs. All three columns are absent together when no column has statistics.
+//!   structs of its indexed leaves, each leaf's `<count>` an `i64`. Columns of types without
+//!   bounds (Boolean, binary, arrays, maps and others Kernel gives none) have a null count but
+//!   no min or max field, and a struct with no bounded leaf is left out of `min` and `max`: a
+//!   column may be missing from `min` and `max` where it is in `null_count`, and `min` and
+//!   `max` themselves may be empty structs. All three columns are absent together when no
+//!   column has statistics.
 //!
 //!   Values are the log's statistics as written, not adjusted. Delta writes timestamp
 //!   statistics at millisecond precision, so a file may hold values up to 1 ms above its `max`:
