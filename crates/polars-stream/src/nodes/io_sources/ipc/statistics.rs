@@ -36,8 +36,8 @@ impl StatisticsColumns {
 /// - `projection`: the projection of the read, which may cast columns.
 /// - `row_index`: the row index of the read, whose statistics follow from the row counts.
 ///
-/// `None` if neither the footer nor the row index gives statistics for a column the predicate
-/// reads.
+/// `None` if no column the predicate reads has statistics, from the footer or the row index. A
+/// column without statistics does not prevent skipping by the other columns.
 pub(super) fn record_batch_skip_mask(
     sbp: &dyn SkipBatchPredicate,
     live_columns: &PlIndexSet<PlSmallStr>,
@@ -95,8 +95,9 @@ pub(super) fn record_batch_skip_mask(
 
 /// The footer statistics of the output column `name`, as `dtype`.
 ///
-/// `None` if the footer has none, if the writer does not store statistics for the dtype of the
-/// column in the file, or if a value does not fit that dtype.
+/// `None` if the column is missing from the file, the footer has no statistics for it, the writer
+/// does not store statistics for its dtype in the file, a value does not fit that dtype, or the
+/// statistics cannot be cast to `dtype` the way the scan casts the column.
 fn footer_statistics(
     name: &PlSmallStr,
     dtype: &DataType,
@@ -123,17 +124,32 @@ fn footer_statistics(
         return Ok(None);
     }
 
-    let Some([mut min, mut max, null_count]) = column.to_columns(&file_dtype) else {
+    let Some([mut min, mut max, mut null_count]) = column.to_columns(&file_dtype) else {
         return Ok(None);
     };
 
-    // Statistics are cast like the column they describe.
+    // The scan casts the column, so cast its minimum and maximum the same way. This is valid
+    // because the casts a scan allows keep the order of values.
     if let Some(transform) = mapped.resolved_transform {
         let selector = transform.attach_transforms(ColumnSelector::Position(0));
         let height = min.len();
-        min = selector.select_from_columns(&[min], height)?;
-        max = selector.select_from_columns(&[max], height)?;
+        // A cast can fail on the value of one record batch, e.g. a timestamp that overflows a
+        // finer time unit. The scan may not read that record batch, so this must not fail it.
+        let (Ok(cast_min), Ok(cast_max)) = (
+            selector.select_from_columns(&[min], height),
+            selector.select_from_columns(&[max], height),
+        ) else {
+            return Ok(None);
+        };
+        min = cast_min;
+        max = cast_max;
+        // A cast that can add nulls leaves the null count unknown.
+        null_count = selector
+            .null_count_transform()
+            .select_from_columns(&[null_count], height)?;
     }
+    // The predicate compares the statistics as `dtype`. Statistics of another dtype could
+    // compare differently, so they are not used.
     if min.dtype() != dtype {
         return Ok(None);
     }
