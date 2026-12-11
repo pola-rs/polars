@@ -119,28 +119,46 @@ def _widen_truncated_timestamp_max(s: Series) -> Series:
     import polars as pl
 
     dtype = s.dtype
+    name = s.name
+    # Series methods and `pl.select` run as expressions over names, and read `*` as a
+    # wildcard and `^...$` as a regex: work under a neutral name, restore it at the end.
+    s = s.alias("_")
 
     if isinstance(dtype, pl.Datetime):
         # Add in physical units to keep the time unit (adding a `timedelta` turns ns
         # into us) and map overflow to null (unknown) rather than wrapping around.
         one_ms = {"ms": 1, "us": 1_000, "ns": 1_000_000}[dtype.time_unit]
         phys = s.to_physical()
-        return pl.select(
-            pl.when(phys <= 2**63 - 1 - one_ms)
-            .then(phys + one_ms)
-            .cast(dtype)
-            .alias(s.name)
-        ).to_series()
+        return (
+            pl.select(
+                pl.when(phys <= 2**63 - 1 - one_ms)
+                .then(phys + one_ms)
+                .cast(dtype)
+                .alias("_")
+            )
+            .to_series()
+            .alias(name)
+        )
 
     if isinstance(dtype, pl.Struct) and dtype.fields:
+        columns = s.struct.unnest().iter_columns()
         fields = [
-            _widen_truncated_timestamp_max(f) for f in s.struct.unnest().iter_columns()
+            _widen_truncated_timestamp_max(c).alias(f"c{i}")
+            for i, c in enumerate(columns)
         ]
-        return pl.select(
-            pl.when(s.is_not_null()).then(pl.struct(fields)).alias(s.name)
-        ).to_series()
+        # Positional names in the expression; the field names go back by position.
+        widened = (
+            pl.DataFrame(fields)
+            .to_struct("_")
+            .struct.rename_fields([f.name for f in dtype.fields])
+        )
+        return (
+            pl.select(pl.when(s.is_not_null()).then(widened).alias("_"))
+            .to_series()
+            .alias(name)
+        )
 
-    return s
+    return s.alias(name)
 
 
 def _struct_by_name(s: Series, dtype: PolarsDataType) -> Series:

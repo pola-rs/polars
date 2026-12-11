@@ -2324,3 +2324,42 @@ def test_add_actions_in_file_uris_order() -> None:
     assert check(["s3://c/x/a%20b"], ["s3://c/x/a%20b"], s3)
     assert not check([s3 + "a"], ["s3://c/x/a"], s3)
     assert check(["/o/a"], ["file:///o/a"], "/t/")
+
+
+@pytest.mark.write_disk
+def test_scan_delta_struct_fields_named_like_selectors(tmp_path: Path) -> None:
+    # Field names are data: `^rare$` and `*` must not be read as a regex or wildcard
+    # while the max statistics are widened.
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    dtype = pa.struct(
+        [
+            ("^rare$", pa.struct([("x", pa.int64()), ("y", pa.int64())])),
+            ("*", pa.int64()),
+            ("ordinary", pa.int64()),
+        ]
+    )
+    values = pa.array([{"^rare$": {"x": 1, "y": 5}, "*": 3, "ordinary": 7}], type=dtype)
+    write_deltalake(
+        tmp_path / "t",
+        pa.table({"s": values}),
+        configuration={"delta.dataSkippingNumIndexedCols": "1"},
+    )
+    q = pl.scan_delta(tmp_path / "t").filter(pl.col("s").struct.field("ordinary") == 7)
+    assert q.collect().height == 1
+
+
+def test_widen_truncated_timestamp_max_keeps_field_names() -> None:
+    names = ["^rare$", "*", "", "column_0", "ts"]
+    dtype = pl.Struct(
+        {
+            n: pl.Datetime("us") if n == "ts" else pl.Struct({"^a$": pl.Int64})
+            for n in names
+        }
+    )
+    s = pl.Series("^s*$", [None], dtype=dtype)
+    out = _widen_truncated_timestamp_max(s)
+    assert out.name == "^s*$"
+    assert out.dtype == dtype
+    assert out.alias("_").is_null().to_list() == [True]
