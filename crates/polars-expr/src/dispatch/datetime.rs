@@ -420,6 +420,6 @@ pub(super) fn replace(s: &[Column]) -> PolarsResult<Column> {
             let out = polars_time::replace_date(time_series.date().unwrap(), year, month, day);
             out.map(|s| s.into_column())
         },
-        dt => polars_bail!(opq = round, got = dt, expected = "date/datetime"),
+        dt => polars_bail!(opq = replace, got = dt, expected = "date/datetime"),
     }
 }

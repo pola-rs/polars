@@ -513,7 +513,7 @@ fn resolve_join_where(
     let input_left =
         to_alp_impl(Arc::unwrap_or_clone(input_left), ctxt).context(failed_here!(join left))?;
     let input_right =
-        to_alp_impl(Arc::unwrap_or_clone(input_right), ctxt).context(failed_here!(join left))?;
+        to_alp_impl(Arc::unwrap_or_clone(input_right), ctxt).context(failed_here!(join right))?;
 
     let schema_left = ctxt
         .lp_arena

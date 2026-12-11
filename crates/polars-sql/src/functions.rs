@@ -2442,7 +2442,7 @@ impl SQLFunctionVisitor<'_> {
                             },
                             (Expr::Literal(_), _) => polars_bail!(SQLSyntax: "invalid 'start' for SUBSTR ({})", args[1]),
                             (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_)))) => {
-                                polars_bail!(SQLSyntax: "invalid 'length' for SUBSTR ({})", args[1])
+                                polars_bail!(SQLSyntax: "invalid 'length' for SUBSTR ({})", args[2])
                             },
                             _ => {
                                 let adjusted_start = substring_offset(start);

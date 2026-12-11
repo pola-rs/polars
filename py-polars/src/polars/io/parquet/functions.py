@@ -474,7 +474,7 @@ def read_parquet_metadata(
         source = normalize_filepath(source, check_not_directory=False)
 
     credential_provider_builder = _init_credential_provider_builder(
-        credential_provider, source, storage_options, "scan_parquet"
+        credential_provider, source, storage_options, "read_parquet_metadata"
     )
     del credential_provider
 

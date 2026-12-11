@@ -633,7 +633,8 @@ pub fn resolve_scan(
         {
             polars_bail!(
                 InvalidOperation:
-                "this query can't be partitioned: its ORDER BY would only order the rows                 within each partition; pass partition_on=None, or sort after the scan"
+                "this query can't be partitioned: its ORDER BY would only order the rows \
+                 within each partition; pass partition_on=None, or sort after the scan"
             );
         }
         // `SELECT …; -- done`: the trailing `;` and comments can't go inside `(...)`.
@@ -4521,7 +4522,8 @@ fn source_volatility(
             None => {
                 // can't tell: as for the other lookups that fail
                 out.volatile = Some(
-                    "a macro the database couldn't list (one of an operator's or a built-in's                     name may be volatile)"
+                    "a macro the database couldn't list (one of an operator's or a built-in's \
+                     name may be volatile)"
                         .into(),
                 );
                 out.all_columns = true;

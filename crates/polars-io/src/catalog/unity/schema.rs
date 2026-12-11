@@ -105,7 +105,7 @@ pub fn parse_type_json(type_json: &ColumnTypeJson) -> PolarsResult<DataType> {
                     type_json.fields.as_deref().ok_or_else(|| {
                         polars_err!(
                             ComputeError:
-                            "missing elementType in response for array type"
+                            "missing fields in response for struct type"
                         )
                     })?;
 

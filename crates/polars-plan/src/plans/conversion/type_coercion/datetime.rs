@@ -19,7 +19,7 @@ macro_rules! ensure_int {
     ($dtype:ident) => {
         polars_ensure!(
             $dtype.is_integer(),
-            ComputeError: "'{}' must be Date or Datetime, got {:?}", stringify!($dtype), $dtype
+            ComputeError: "'{}' must be an integer, got {:?}", stringify!($dtype), $dtype
         )
     }
 }

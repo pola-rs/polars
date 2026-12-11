@@ -51,8 +51,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn subtract(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = sub,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -69,7 +69,7 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
             opq = add,
-            rhs.dtype(),
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -82,8 +82,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn multiply(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = mul,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -96,8 +96,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn divide(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = div,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -110,8 +110,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn remainder(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = rem,
+            lhs.dtype(),
             rhs.dtype()
         );
 

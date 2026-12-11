@@ -704,7 +704,7 @@ impl fmt::Display for DataTypeSelector {
                 f.write_str(")")
             },
             Self::Array(inner_dst, swidth) => {
-                f.write_str("cs.list(")?;
+                f.write_str("cs.array(")?;
                 if let Some(inner_dst) = inner_dst {
                     fmt::Display::fmt(inner_dst.as_ref(), f)?;
                 }
