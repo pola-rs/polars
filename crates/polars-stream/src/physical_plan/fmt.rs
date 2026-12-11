@@ -49,6 +49,7 @@ impl NodeStyle {
             | K::CrossJoin { .. }
             | K::Multiplexer { .. }
             | K::Window { .. }
+            | K::UniqueLast { .. }
             | K::Gather { .. } => Self::MemoryIntensive,
             #[cfg(feature = "iejoin")]
             K::RangeJoin { .. } => Self::MemoryIntensive,
@@ -607,6 +608,16 @@ fn visualize_plan_rec(
             let mut out = String::from("sorted-unique\n");
             for key in keys.iter() {
                 writeln!(&mut out, "{key}",).unwrap();
+            }
+            (out, &[*input][..])
+        },
+        PhysNodeKind::UniqueLast { input, keys, slice } => {
+            let mut out = String::new();
+            let mut f = EscapeLabel(&mut out);
+            writeln!(f, "unique-last").unwrap();
+            write!(f, "key: {}", keys.join(", ")).unwrap();
+            if let Some(slice) = slice {
+                write!(f, "\nslice: {slice}").unwrap();
             }
             (out, &[*input][..])
         },

@@ -250,6 +250,10 @@ pub enum PhysicalPropsDescription {
     SortedUnique {
         keys: Vec<String>,
     },
+    UniqueLast {
+        keys: Vec<String>,
+        slice: Option<(i64, Option<usize>)>,
+    },
     IsFirstDistinct {
         keys: Vec<String>,
     },

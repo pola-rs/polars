@@ -612,18 +612,22 @@ def test_range_join_temporaries_attribute_to_join() -> None:
 
 
 def test_in_memory_fallback_attributes_to_its_ir_node() -> None:
-    """An order-preserving keep-last distinct lowers through an in-memory fallback.
+    """A `map_groups` group-by lowers through an in-memory fallback.
 
     The fallback builds a throwaway IR arena; the physical node it inserts must
-    still belong to the original `Distinct` IR node.
+    still belong to the original `GroupBy` IR node.
     """
-    lf = pl.LazyFrame({"a": [1, 1, 2, 2, 3]}).unique(keep="last", maintain_order=True)
+    lf = (
+        pl.LazyFrame({"a": [1, 1, 2, 2, 3]})
+        .group_by("a")
+        .map_groups(lambda df: df, schema=None)
+    )
     observer = _observe_streaming(lambda: lf.collect(engine="streaming"))
     ir, phys = _planned_payloads(observer)
 
     _assert_all_attributed(ir, phys)
-    (distinct_id,) = [n["id"] for n in ir if n["properties"]["type"] == "Distinct"]
-    assert any(n["ir_node_id"] == distinct_id for n in phys)
+    (group_by_id,) = [n["id"] for n in ir if n["properties"]["type"] == "GroupBy"]
+    assert any(n["ir_node_id"] == group_by_id for n in phys)
 
 
 def test_merged_reductions_attribute_to_filter() -> None:

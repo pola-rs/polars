@@ -951,6 +951,20 @@ fn to_graph_rec<'a>(
             )
         },
 
+        UniqueLast { input, keys, slice } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::unique_last::UniqueLastNode::new(
+                    input_schema,
+                    keys,
+                    *slice,
+                    ctx.num_pipelines,
+                )?,
+                [(input_key, input.port)],
+            )
+        },
+
         SortedUnique { input, keys } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             let input_schema = input.output_schema(ctx.phys_sm);
