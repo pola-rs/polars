@@ -672,6 +672,9 @@ fn get_arithmetic_field(
                 (Decimal(_, scale_left), Decimal(_, scale_right)) => {
                     Decimal(DEC128_MAX_PREC, *scale_left.max(scale_right))
                 },
+                (Binary, _) | (_, Binary) => {
+                    polars_bail!(InvalidOperation: "{} not allowed on {} and {}", op, left_field.dtype, right_field.dtype)
+                },
                 (left, right) => try_get_supertype(left, right)?,
             }
         },
@@ -736,6 +739,10 @@ fn get_arithmetic_field(
                 #[cfg(feature = "dtype-decimal")]
                 (Decimal(_, scale_left), Decimal(_, scale_right)) => {
                     Decimal(DEC128_MAX_PREC, *scale_left.max(scale_right))
+                },
+                (Binary, Binary) => Binary,
+                (Binary, _) | (_, Binary) => {
+                    polars_bail!(InvalidOperation: "{} not allowed on {} and {}", op, left_field.dtype, right_field.dtype)
                 },
                 (left, right) => try_get_supertype(left, right)?,
             }
@@ -847,6 +854,9 @@ fn get_arithmetic_field(
                     left_field.set_dtype(dtype);
                     return Ok(left_field);
                 },
+                (Binary, _) | (_, Binary) => {
+                    polars_bail!(InvalidOperation: "{} not allowed on {} and {}", op, left_field.dtype, right_field.dtype)
+                },
                 _ => {},
             }
 
@@ -880,6 +890,9 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 InvalidOperation: "division of {} with {} is not allowed", left, right,
             )
         },
+        (Binary, _) | (_, Binary) => polars_bail!(
+            InvalidOperation: "division with 'Binary' datatypes is not allowed"
+        ),
         #[cfg(feature = "dtype-decimal")]
         (Decimal(_, scale), dtype) | (dtype, Decimal(_, scale)) if dtype.is_primitive_numeric() => {
             if dtype.is_float() {
@@ -915,6 +928,10 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
         (Struct(fields), numeric) | (numeric, Struct(fields)) if numeric.is_primitive_numeric() => {
             get_struct_numeric_dtype(fields, numeric, Operator::TrueDivide)?
         },
+        #[cfg(feature = "dtype-struct")]
+        (Struct(_), _) | (_, Struct(_)) => polars_bail!(
+            InvalidOperation: "division of {} with {} is not allowed", left_dtype, right_dtype,
+        ),
         (l @ List(a), r @ List(b))
             if ![a, b]
                 .into_iter()
@@ -926,17 +943,32 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 "div", l, r,
             )
         },
-        (list_dtype @ List(_), other_dtype) | (other_dtype, list_dtype @ List(_)) => {
-            let dtype = get_truediv_dtype(list_dtype.leaf_dtype(), other_dtype.leaf_dtype())?;
+        (l, r)
+            if (l.is_list() && r.is_array())
+                || (l.is_array() && r.is_list())
+                || ((l.is_list() || l.is_array() || r.is_list() || r.is_array())
+                    && ![l.leaf_dtype(), r.leaf_dtype()]
+                        .into_iter()
+                        .all(|x| x.is_supported_list_arithmetic_input())) =>
+        {
+            polars_bail!(
+                InvalidOperation: "division of {} with {} is not allowed", l, r,
+            )
+        },
+        (list_dtype @ List(_), _) | (_, list_dtype @ List(_)) => {
+            let dtype = get_truediv_dtype(left_dtype.leaf_dtype(), right_dtype.leaf_dtype())?;
             list_dtype.cast_leaf(dtype)
         },
         #[cfg(feature = "dtype-array")]
-        (list_dtype @ Array(..), other_dtype) | (other_dtype, list_dtype @ Array(..)) => {
-            let dtype = get_truediv_dtype(list_dtype.leaf_dtype(), other_dtype.leaf_dtype())?;
+        (list_dtype @ Array(..), _) | (_, list_dtype @ Array(..)) => {
+            let dtype = get_truediv_dtype(left_dtype.leaf_dtype(), right_dtype.leaf_dtype())?;
             list_dtype.cast_leaf(dtype)
         },
         (Null, Null) => Float64,
-        (Null, dt) => get_truediv_dtype(dt, dt)?,
+        (Null, dt) | (dt, Null) if dt.is_temporal() => polars_bail!(
+            InvalidOperation: "division of {} with {} is not allowed", left_dtype, right_dtype,
+        ),
+        (Null, dt) | (dt, Null) => get_truediv_dtype(dt, dt)?,
         #[cfg(feature = "dtype-f16")]
         (Boolean, Float16) => Float16,
         (Boolean, Float32) => Float32,
@@ -958,6 +990,9 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
         (Float16, Float64) => Float64,
         #[cfg(feature = "dtype-f16")]
         (Float16, _) => Float16,
+        #[cfg(feature = "dtype-f16")]
+        (Unknown(UnknownKind::Float), Float16) => Float16,
+        (Unknown(UnknownKind::Float), Float32) => Float32,
         #[cfg(feature = "dtype-u8")]
         (Float32, UInt8 | Int8) => Float32,
         #[cfg(feature = "dtype-u16")]
