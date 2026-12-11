@@ -220,7 +220,7 @@ def test_update_statement_error() -> None:
 
     with pytest.raises(
         SQLInterfaceError,
-        match=r"'UPDATE large SET FQDN = .+ operation is currently unsupported",
+        match=r"UPDATE does not support a WITH clause",
     ):
         ctx.execute("""
             WITH u AS (

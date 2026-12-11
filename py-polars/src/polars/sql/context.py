@@ -784,6 +784,23 @@ class SQLContext(Generic[FrameType]):
                 tables[key] = wrap
         return _scan_catalog_table(wrap, version)
 
+    def _resolved_rows(
+        self,
+        query: str,
+        probes: _RefProbes,
+        target: tuple[list[str], pyiceberg.table.Table] | None,
+    ) -> LazyFrame:
+        """
+        The rows that `query`, a catalog `INSERT` or `CREATE TABLE ... AS`, writes.
+
+        Reads of `target`, the table that the statement writes, scan its load.
+        """
+        kind, action = self._ctxt.resolve(
+            query, self._catalog_scans(query, probes, target)
+        )
+        assert kind == "catalog"
+        return wrap_ldf(action["rows"])
+
     def _execute_catalog_statement(
         self, stmt: dict[str, Any], query: str, probes: _RefProbes
     ) -> LazyFrame:
@@ -828,13 +845,8 @@ class SQLContext(Generic[FrameType]):
                 response = _create_catalog_table(
                     catalog,
                     stmt,
-                    lambda query, table=None: wrap_ldf(
-                        self._execute_with_catalogs(
-                            query,
-                            None,
-                            probes,
-                            None if table is None else (full_name, table),
-                        )
+                    lambda _, table=None: self._resolved_rows(
+                        query, probes, None if table is None else (full_name, table)
                     ),
                     storage_options,
                 )
@@ -851,9 +863,7 @@ class SQLContext(Generic[FrameType]):
             response = _insert_catalog_table(
                 catalog,
                 stmt,
-                lambda query, target: wrap_ldf(
-                    self._execute_with_catalogs(query, None, probes, target)
-                ),
+                lambda _, target: self._resolved_rows(query, probes, target),
                 storage_options,
                 ref,
             )
