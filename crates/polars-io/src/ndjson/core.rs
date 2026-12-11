@@ -425,7 +425,7 @@ pub(crate) fn get_line_stats_json(bytes: &[u8], n_lines: usize) -> Option<(f32, 
     for offset in [0, (bytes_len as f32 * 0.75) as usize] {
         bytes_trunc = &bytes[offset..];
         let pos = next_line_position_naive_json(bytes_trunc)?;
-        if pos >= bytes_len {
+        if pos >= bytes_trunc.len() {
             return None;
         }
         bytes_trunc = &bytes_trunc[pos + 1..];
