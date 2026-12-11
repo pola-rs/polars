@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import re
+import sys
 import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -2224,3 +2226,41 @@ def test_struct_by_name_matches_fields_by_exact_name(data: st.DataObject) -> Non
     assert out.dtype == target
     assert out.name == "s"
     assert out.to_list() == [_expected_by_name(r, target) for r in rows]
+
+
+@pytest.mark.write_disk
+def test_scan_delta_refreshed_to_column_mapping_raises(tmp_path: Path) -> None:
+    write_deltalake(tmp_path, pa.table({"old_id": [111]}))
+    log = tmp_path / "_delta_log"
+    lines = (log / f"{0:020d}.json").read_text().splitlines()
+    metadata = next(r["metaData"] for r in map(json.loads, lines) if "metaData" in r)
+    schema = json.loads(metadata["schemaString"])
+    schema["fields"][0]["metadata"] = {
+        "delta.columnMapping.id": 1,
+        "delta.columnMapping.physicalName": "old_id",
+    }
+    metadata["schemaString"] = json.dumps(schema)
+    metadata["configuration"] = {
+        "delta.columnMapping.mode": "name",
+        "delta.columnMapping.maxColumnId": "1",
+    }
+    commit = [
+        {"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}},
+        {"metaData": metadata},
+    ]
+    (log / f"{1:020d}.json").write_text("".join(json.dumps(r) + "\n" for r in commit))
+
+    # Another thread refreshes the shared table while the scan is planned.
+    table = DeltaTable(tmp_path, version=0)
+    original_schema = table.schema
+
+    def refreshing_schema() -> Any:
+        result = original_schema()
+        if sys._getframe(1).f_code.co_name == "_deltalake_scan_input":
+            table.schema = original_schema  # type: ignore[method-assign]
+            table.load_as_version(1)
+        return result
+
+    table.schema = refreshing_schema  # type: ignore[method-assign]
+    with pytest.raises(DeltaProtocolError):
+        pl.scan_delta(table).collect()

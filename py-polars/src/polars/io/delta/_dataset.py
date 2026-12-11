@@ -198,6 +198,8 @@ def _deltalake_scan_input(
                 raise ComputeError(msg)
 
     protocol = table.protocol()
+    # A shared table may be refreshed after table() checked it.
+    _check_reader_protocol(protocol.min_reader_version, protocol.reader_features)
     reader_features = protocol.reader_features
     has_deletion_vectors = (
         reader_features is not None and "deletionVectors" in reader_features
