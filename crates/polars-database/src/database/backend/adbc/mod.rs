@@ -1158,7 +1158,7 @@ mod tests {
                 values.dtype().clone(),
             )
             .unwrap();
-            polars_core::prelude::MapChunked::try_from_storage(dtype, storage)
+            polars_core::prelude::MapChunked::try_from_storage(&dtype, storage)
                 .unwrap()
                 .into_series()
         };

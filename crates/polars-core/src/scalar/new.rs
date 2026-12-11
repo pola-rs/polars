@@ -50,7 +50,7 @@ impl Scalar {
 
         let dtype = crate::datatypes::MapDtype::try_from_named_entries(entries.dtype())?;
         let storage = entries.implode()?.into_series();
-        let map = MapChunked::try_from_storage(dtype, storage)?;
+        let map = MapChunked::try_from_storage(&dtype, storage)?;
         let value = map.get_any_value(0)?.into_static();
         Ok(Scalar::new(map.dtype().clone(), value))
     }

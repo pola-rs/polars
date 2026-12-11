@@ -402,10 +402,10 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             DataType::Map(map) => {
                 let (key, value) = map.into_parts();
-                Ok(DataType::try_new_map(
+                DataType::try_new_map(
                     key.materialize_unknown(allow_unknown)?,
                     value.materialize_unknown(allow_unknown)?,
-                )?)
+                )
             },
             _ => Ok(self),
         }
@@ -914,7 +914,11 @@ impl DataType {
 
     /// Set each (possibly nested) [`TimeUnit`] that has a counterpart at the same position in
     /// `other` to `pick(time_unit, other_time_unit)`.
-    fn merge_time_units(&mut self, other: &DataType, pick: fn(TimeUnit, TimeUnit) -> TimeUnit) {
+    pub(super) fn merge_time_units(
+        &mut self,
+        other: &DataType,
+        pick: fn(TimeUnit, TimeUnit) -> TimeUnit,
+    ) {
         use DataType::*;
         match (self, other) {
             #[cfg(feature = "dtype-datetime")]
@@ -936,12 +940,7 @@ impl DataType {
                 }
             },
             #[cfg(feature = "dtype-map")]
-            (Map(map), Map(other)) => {
-                let (mut key, mut value) = (map.key().clone(), map.value().clone());
-                key.merge_time_units(other.key(), pick);
-                value.merge_time_units(other.value(), pick);
-                *map = MapDtype::try_new(key, value).unwrap();
-            },
+            (Map(map), Map(other)) => map.merge_time_units(other, pick),
             _ => {},
         }
     }

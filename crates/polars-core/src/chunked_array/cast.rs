@@ -559,7 +559,7 @@ impl ChunkCast for ListChunked {
                     .into_series()
                 };
 
-                Ok(MapChunked::try_from_storage(map.clone(), storage)?.into_series())
+                Ok(MapChunked::try_from_storage(map, storage)?.into_series())
             },
             _ => {
                 polars_bail!(

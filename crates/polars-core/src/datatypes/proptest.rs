@@ -286,9 +286,7 @@ fn dtype_map_strategy(
     value: impl Strategy<Value = DataType>,
 ) -> impl Strategy<Value = DataType> {
     (key, value).prop_filter_map("invalid Map key or value dtype", |(key, value)| {
-        crate::datatypes::MapDtype::try_new(key, value)
-            .ok()
-            .map(DataType::Map)
+        DataType::try_new_map(key, value).ok()
     })
 }
 

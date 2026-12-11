@@ -250,7 +250,7 @@ impl Series {
                     })
                     .collect::<PolarsResult<Vec<AnyValue>>>()?;
                 let storage = any_values_to_list(&entries, &entries_dtype, strict)?.into_series();
-                MapChunked::try_from_storage(map.clone(), storage)?.into_series()
+                MapChunked::try_from_storage(map, storage)?.into_series()
             },
             #[cfg(feature = "dtype-extension")]
             DataType::Extension(typ, storage) => {

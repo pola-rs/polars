@@ -2582,25 +2582,26 @@ impl SQLExprVisitor<'_> {
         Ok(named(expr, name))
     }
 
-    /// Visit a map literal, e.g. `MAP {'k': 1, 'j': x}`, cast to `target` (a `Map` type)
-    /// if given. Keys cast strictly, as a key cannot be NULL; values per `cast_kind`.
+    /// Visit a map literal, e.g. `MAP {'k': 1, 'j': x}`, cast to `target` if given. Keys
+    /// cast strictly, as a key cannot be NULL; values per `cast_kind`.
     #[cfg(feature = "dtype-map")]
     fn visit_map_literal(
         &mut self,
         entries: &[MapEntry],
-        target: Option<(&DataType, &CastKind)>,
+        target: Option<(&MapDtype, &CastKind)>,
     ) -> PolarsResult<Expr> {
         if entries.is_empty() {
-            let Some((dtype, _)) = target else {
+            let Some((map, _)) = target else {
                 polars_bail!(
                     SQLInterface: "an empty map literal has no type; give it one with CAST(MAP {{}} AS MAP(<key type>, <value type>))"
                 )
             };
-            let entries =
-                Series::new_empty(PlSmallStr::EMPTY, &dtype.as_map().unwrap().entries_dtype());
-            return Ok(lit(Scalar::new(dtype.clone(), AnyValue::Map(entries))));
+            let entries = Series::new_empty(PlSmallStr::EMPTY, &map.entries_dtype());
+            return Ok(lit(Scalar::new(
+                DataType::Map(map.clone()),
+                AnyValue::Map(entries),
+            )));
         }
-        let target = target.map(|(dtype, cast_kind)| (dtype.as_map().unwrap(), cast_kind));
         let mut keys = Vec::with_capacity(entries.len());
         let mut values = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2609,16 +2610,20 @@ impl SQLExprVisitor<'_> {
                 !literal_value(&key).is_some_and(|(_, value)| value.is_null()),
                 SQLInterface: "map keys cannot be NULL"
             );
-            let value = match (target, strip_parentheses(&entry.value)) {
-                // a nested map literal takes its type from the target as well
-                (Some((map, cast_kind)), SQLExpr::Map(inner)) if map.value().is_map() => {
-                    self.visit_map_literal(&inner.entries, Some((map.value(), cast_kind)))?
+            let value = match target {
+                Some((map, cast_kind)) => {
+                    match (map.value().as_map(), strip_parentheses(&entry.value)) {
+                        // a nested map literal takes its type from the target as well
+                        (Some(inner_map), SQLExpr::Map(inner)) => {
+                            self.visit_map_literal(&inner.entries, Some((inner_map, cast_kind)))?
+                        },
+                        _ => {
+                            let value = self.visit_literal_entry(&entry.value)?;
+                            self.cast_entry(value, map.value(), cast_kind)?
+                        },
+                    }
                 },
-                (Some((map, cast_kind)), _) => {
-                    let value = self.visit_literal_entry(&entry.value)?;
-                    self.cast_entry(value, map.value(), cast_kind)?
-                },
-                (None, _) => self.visit_literal_entry(&entry.value)?,
+                None => self.visit_literal_entry(&entry.value)?,
             };
             keys.push(match target {
                 Some((map, _)) => self.cast_entry(key, map.key(), &CastKind::Cast)?,
@@ -2670,7 +2675,7 @@ impl SQLExprVisitor<'_> {
     fn visit_map_literal(
         &mut self,
         _entries: &[MapEntry],
-        _target: Option<(&DataType, &CastKind)>,
+        _target: Option<(&std::convert::Infallible, &CastKind)>,
     ) -> PolarsResult<Expr> {
         polars_bail!(SQLInterface: "MAP requires the `dtype-map` feature")
     }
@@ -2734,9 +2739,8 @@ impl SQLExprVisitor<'_> {
         // a map literal casts its entries, as Polars cannot cast map keys
         #[cfg(feature = "dtype-map")]
         if let SQLExpr::Map(map) = strip_parentheses(expr) {
-            let target = map_sql_dtype_to_polars(dtype)?;
-            if target.is_map() {
-                return self.visit_map_literal(&map.entries, Some((&target, cast_kind)));
+            if let Some(target) = map_sql_dtype_to_polars(dtype)?.as_map() {
+                return self.visit_map_literal(&map.entries, Some((target, cast_kind)));
             }
         }
         let expr = self.visit_expr(expr)?;

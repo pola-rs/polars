@@ -1,7 +1,7 @@
 use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 
-use super::{DataType, Field};
+use super::{DataType, Field, TimeUnit};
 use crate::prelude::{MAP_KEY_NAME, MAP_VALUE_NAME};
 
 /// The key and value dtypes of a `Map` dtype, which satisfy the Map key and value rules.
@@ -60,6 +60,17 @@ impl MapDtype {
 
     pub fn into_parts(self) -> (DataType, DataType) {
         (*self.key, *self.value)
+    }
+
+    /// [`DataType::merge_time_units`] on the key and the value; a time unit cannot break the
+    /// Map rules.
+    pub(super) fn merge_time_units(
+        &mut self,
+        other: &MapDtype,
+        pick: fn(TimeUnit, TimeUnit) -> TimeUnit,
+    ) {
+        self.key.merge_time_units(other.key(), pick);
+        self.value.merge_time_units(other.value(), pick);
     }
 
     /// The `Struct {key, value}` dtype of an entry.

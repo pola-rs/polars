@@ -53,7 +53,7 @@ unsafe fn try_from_physical_rec(series: &Series, dtype: &DataType) -> PolarsResu
         D::Map(map) => {
             let storage_dtype = map.storage_dtype();
             let storage = unsafe { try_from_physical_rec(series, &storage_dtype)? };
-            Ok(MapChunked::try_from_storage(map.clone(), storage)?.into_series())
+            Ok(MapChunked::try_from_storage(map, storage)?.into_series())
         },
         D::List(inner) => {
             let ca = series.list().unwrap();

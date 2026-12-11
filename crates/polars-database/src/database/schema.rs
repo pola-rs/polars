@@ -655,7 +655,7 @@ fn relabel_map_zones(s: &Series) -> PolarsResult<Option<Series>> {
             // maps inside the entries first: their keys can't be cast either
             let storage = nested(s.map()?.storage().clone())?
                 .cast_with_options(&normal.storage_dtype(), CastOptions::Strict)?;
-            let map = MapChunked::try_from_storage(normal, storage.with_name(s.name().clone()))?;
+            let map = MapChunked::try_from_storage(&normal, storage.with_name(s.name().clone()))?;
             Some(map.into_series())
         },
         DataType::List(inner) if inner.contains_map() => {
@@ -1352,7 +1352,7 @@ mod tests {
         let values = Series::new("v".into(), [1i32]);
         let entries = pack_map_entries(&keys, &values);
         let dtype = MapDtype::try_new(etc.clone(), DataType::Int32).unwrap();
-        let map = MapChunked::try_from_storage(dtype, entries.implode().unwrap().into_series())
+        let map = MapChunked::try_from_storage(&dtype, entries.implode().unwrap().into_series())
             .unwrap()
             .into_series()
             .with_name("m".into());
@@ -1382,13 +1382,13 @@ mod tests {
         let values = Series::new("v".into(), [1i32]);
         let inner_dtype = MapDtype::try_new(etc, DataType::Int32).unwrap();
         let inner = pack_map_entries(&keys, &values).implode().unwrap();
-        let inner = MapChunked::try_from_storage(inner_dtype.clone(), inner.into_series())
+        let inner = MapChunked::try_from_storage(&inner_dtype, inner.into_series())
             .unwrap()
             .into_series();
         let outer_keys = Series::new("k".into(), ["a"]);
         let entries = pack_map_entries(&outer_keys, &inner);
         let dtype = MapDtype::try_new(DataType::String, DataType::Map(inner_dtype)).unwrap();
-        let map = MapChunked::try_from_storage(dtype, entries.implode().unwrap().into_series())
+        let map = MapChunked::try_from_storage(&dtype, entries.implode().unwrap().into_series())
             .unwrap()
             .into_series();
         let planned = normalize_dtype(map.dtype());

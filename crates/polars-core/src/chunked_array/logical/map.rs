@@ -62,12 +62,12 @@ impl MapChunked {
     ///
     /// Rejects null entries or keys that a live row owns. Duplicate keys keep their first
     /// position and last value.
-    pub fn try_from_storage(dtype: MapDtype, storage: Series) -> PolarsResult<Self> {
+    pub fn try_from_storage(dtype: &MapDtype, storage: Series) -> PolarsResult<Self> {
         let storage_dtype = dtype.storage_dtype();
         polars_ensure!(
             storage.dtype() == &storage_dtype,
             InvalidOperation: "expected `{storage_dtype}` storage for `{}`, got `{}`",
-            DataType::Map(dtype),
+            DataType::Map(dtype.clone()),
             storage.dtype()
         );
         let dtype = map_dtype_of_storage(storage.dtype());
@@ -418,10 +418,10 @@ impl MapChunked {
 
         if cast_key {
             // Decimal rescaling can merge distinct keys even when schemas match.
-            Ok(Self::try_from_storage(dtype.clone(), storage)?.into_series())
+            Ok(Self::try_from_storage(&dtype, storage)?.into_series())
         } else {
             // SAFETY: keys and row assignments are preserved; cast values remain valid.
-            Ok(unsafe { Self::from_storage_unchecked(dtype.clone(), storage) }.into_series())
+            Ok(unsafe { Self::from_storage_unchecked(dtype, storage) }.into_series())
         }
     }
 }
@@ -1088,11 +1088,8 @@ mod test {
         let keys = str_keys(&[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")]);
         let values = i64_values(&[Some(1), Some(2), Some(3), Some(4), Some(5)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 2, 3, 5], None);
-        MapChunked::try_from_storage(
-            MapDtype::try_new(DataType::String, DataType::Int64).unwrap(),
-            storage,
-        )
-        .unwrap()
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        MapChunked::try_from_storage(&dtype, storage).unwrap()
     }
 
     fn str_values(s: &Series) -> Vec<Option<String>> {
@@ -1116,8 +1113,8 @@ mod test {
         let values = i64_values(&[Some(1)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 1], Some(&[false]));
 
-        let dtype = map_dtype(enum_dtype, DataType::Int64);
-        let map = MapChunked::try_from_storage(dtype.as_map().unwrap().clone(), storage).unwrap();
+        let dtype = MapDtype::try_new(enum_dtype, DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
         assert_eq!(map.keys().len(), 0);
         assert_no_live_null_entries_or_keys(&map);
         // Formatting resolves all reachable codes.
@@ -1151,14 +1148,8 @@ mod test {
             assert!(Arc::ptr_eq(mapping, &cats.mapping()));
         };
 
-        let map = MapChunked::try_from_storage(
-            map_dtype(other_key.clone(), DataType::Int64)
-                .as_map()
-                .unwrap()
-                .clone(),
-            storage,
-        )
-        .unwrap();
+        let dtype = MapDtype::try_new(other_key.clone(), DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
         assert_own_mapping(&map);
 
         // A value-only cast keeps the keys without re-validating them.
@@ -1201,16 +1192,10 @@ mod test {
         let keys = str_keys(&[None, Some("b"), Some("c")]);
         let values = i64_values(&[Some(1), Some(2), Some(3)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 1, 2, 3], None);
-        let dtype = map_dtype(DataType::String, DataType::Int64);
-        assert!(
-            MapChunked::try_from_storage(dtype.as_map().unwrap().clone(), storage.clone()).is_err()
-        );
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        assert!(MapChunked::try_from_storage(&dtype, storage.clone()).is_err());
 
-        let map = MapChunked::try_from_storage(
-            dtype.as_map().unwrap().clone(),
-            storage.slice((1usize, 2)),
-        )
-        .unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage.slice((1usize, 2))).unwrap();
         assert_eq!(map.len(), 2);
         assert_no_live_null_entries_or_keys(&map);
         assert_eq!(
@@ -1253,8 +1238,8 @@ mod test {
             &[0, 1, 2],
             Some(&[false, true]),
         );
-        let dtype = map_dtype(DataType::String, DataType::Int64);
-        let map = MapChunked::try_from_storage(dtype.as_map().unwrap().clone(), storage).unwrap();
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
 
         // The storage keeps `a` where it was; only the accessors hide it.
         assert_eq!(list_offsets(map.storage()), [0, 1, 2]);
@@ -1560,8 +1545,7 @@ mod test {
         let n = lens.iter().sum::<usize>() as i64;
         let ints = PrimitiveArray::<i64>::from_vec((0..n).collect());
         let entries = StructArray::new(
-            map_dtype(DataType::Int64, DataType::Int64)
-                .as_map()
+            MapDtype::try_new(DataType::Int64, DataType::Int64)
                 .unwrap()
                 .entries_dtype()
                 .to_arrow(CompatLevel::newest()),

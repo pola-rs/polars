@@ -129,7 +129,7 @@ fn from_json_decoded_rec(
                 },
                 None => storage,
             };
-            Ok(MapChunked::try_from_storage(map.clone(), storage)?.into_series())
+            Ok(MapChunked::try_from_storage(map, storage)?.into_series())
         },
         DataType::List(inner) => {
             let ca = series.list()?;
