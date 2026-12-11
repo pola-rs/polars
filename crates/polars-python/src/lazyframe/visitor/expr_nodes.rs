@@ -1929,7 +1929,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::ArgSort {
                     descending,
                     nulls_last,
-                } => ("arg_max", descending, nulls_last).into_py_any(py),
+                } => ("arg_sort", descending, nulls_last).into_py_any(py),
                 IRFunctionExpr::Product => ("product",).into_py_any(py),
                 IRFunctionExpr::Repeat => ("repeat",).into_py_any(py),
                 IRFunctionExpr::Rank { options, seed } => {

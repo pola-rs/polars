@@ -366,7 +366,7 @@ class Catalog:
         """
         table_info = self.get_table_info(catalog_name, namespace, table_name)
         storage_location, data_source_format = _extract_location_and_data_format(
-            table_info, "scan table"
+            table_info, "write table"
         )
 
         credential_provider, storage_options = self._init_credentials(  # type: ignore[assignment]
