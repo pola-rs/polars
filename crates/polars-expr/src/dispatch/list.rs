@@ -3,6 +3,8 @@ use std::sync::Arc;
 use polars_arrow::compute::utils::combine_validities_and;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::error::{PolarsContext, PolarsResult, polars_bail, polars_ensure, polars_err};
+#[cfg(feature = "list_sample")]
+use polars_core::prelude::Series;
 use polars_core::prelude::{
     ChunkCast, Column, DataType, IDX_DTYPE, Int64Chunked, IntoColumn, ListChunked, SortOptions,
 };
@@ -103,9 +105,9 @@ pub(super) fn sample_n(
     shuffle: Option<bool>,
     seed: Option<u64>,
 ) -> PolarsResult<Column> {
-    let list = s[0].list()?;
-    let n = &s[1];
-    list.lst_sample_n(n.as_materialized_series(), with_replacement, shuffle, seed)
+    let (list, n) = sample_args(s);
+    list.list()?
+        .lst_sample_n(&n, with_replacement, shuffle, seed)
         .map(|ok| ok.into_column())
 }
 
@@ -116,15 +118,33 @@ pub(super) fn sample_fraction(
     shuffle: Option<bool>,
     seed: Option<u64>,
 ) -> PolarsResult<Column> {
-    let list = s[0].list()?;
-    let fraction = &s[1];
-    list.lst_sample_fraction(
-        fraction.as_materialized_series(),
-        with_replacement,
-        shuffle,
-        seed,
-    )
-    .map(|ok| ok.into_column())
+    let (list, fraction) = sample_args(s);
+    list.list()?
+        .lst_sample_fraction(&fraction, with_replacement, shuffle, seed)
+        .map(|ok| ok.into_column())
+}
+
+/// The list and the argument of a sample, with a scalar list kept at length one so that the
+/// kernel samples it for every row instead of a copy of it.
+#[cfg(feature = "list_sample")]
+fn sample_args(s: &[Column]) -> (Series, Series) {
+    let (list, arg) = (&s[0], &s[1]);
+    let len = list.len();
+    if list.as_scalar_column().is_some() && len > 1 && (arg.len() == 1 || arg.len() == len) {
+        let arg = match arg.len() {
+            1 => arg.new_from_index(0, len),
+            _ => arg.clone(),
+        };
+        (
+            list.as_materialized_series_maintain_scalar(),
+            arg.take_materialized_series(),
+        )
+    } else {
+        (
+            list.as_materialized_series().clone(),
+            arg.as_materialized_series().clone(),
+        )
+    }
 }
 
 fn check_slice_arg_shape(slice_len: usize, ca_len: usize, name: &str) -> PolarsResult<()> {

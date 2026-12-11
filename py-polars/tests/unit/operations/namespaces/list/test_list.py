@@ -1179,6 +1179,100 @@ def test_list_sample_fraction_unequal_lengths_22018() -> None:
         )
 
 
+def test_list_sample_scalar_column_draws_per_row() -> None:
+    # A literal that `with_columns` broadcasts is stored as one repeated value.
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(list(range(1000))))
+    draws = pl.col("x").list.sample(n=1).list.first().n_unique()
+    assert df.select(draws).item() > 100
+    assert df.lazy().select(draws).collect().item() > 100
+
+    series = pl.Series("x", [list(range(1000))])
+    one_row = pl.LazyFrame([series])
+    crossed = one_row.join(pl.LazyFrame({"a": range(500)}), how="cross")
+    assert crossed.select(draws).collect().item() > 100
+
+
+def test_list_sample_seeded_scalar_column_evaluated_once() -> None:
+    values = list(range(1000))
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(values))
+    out = df.select(pl.col("x").list.sample(fraction=1.0, seed=7))
+    # Equal lists get the same draw, so the result is one list that is repeated.
+    assert out.estimated_size() == pl.Series([values]).estimated_size()
+    assert out.height == 500
+    assert out.n_unique() == 1
+
+
+def test_list_sample_scalar_column_row_arguments() -> None:
+    df = pl.DataFrame({"a": range(6)}).with_columns(
+        x=pl.lit([1, 2, 3, 4]), null=pl.lit(None, dtype=pl.List(pl.Int64))
+    )
+    n = pl.when(pl.col("a") != 5).then(pl.col("a") % 3)
+    out = df.select(
+        n=pl.col("x").list.sample(n=n).list.len(),
+        fraction=pl.col("x").list.sample(fraction=pl.col("a") % 3 / 2).list.len(),
+        null_list=pl.col("null").list.sample(n=1),
+        null_n=pl.col("x").list.sample(n=pl.lit(None, dtype=pl.UInt32)),
+    )
+    expected = pl.DataFrame(
+        {
+            "n": [0, 1, 2, 0, 1, None],
+            "fraction": [0, 2, 4, 0, 2, 4],
+            "null_list": [None] * 6,
+            "null_n": [None] * 6,
+        },
+        schema={
+            "n": pl.get_index_type(),
+            "fraction": pl.get_index_type(),
+            "null_list": pl.List(pl.Int64),
+            "null_n": pl.List(pl.Int64),
+        },
+    )
+    assert_frame_equal(out, expected)
+
+    with pytest.raises(pl.exceptions.ShapeError):
+        df.select(pl.col("x").list.sample(n=pl.Series([1, 2, 3])))
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (Decimal("1.23"), pl.Decimal(9, 2)),
+        ("a", pl.Enum(["a", "b"])),
+        ("a", pl.Categorical),
+    ],
+)
+def test_list_sample_single_list_keeps_logical_dtype(
+    value: Any, dtype: pl.DataType
+) -> None:
+    single = pl.lit([value], dtype=pl.List(dtype))
+    df = pl.DataFrame({"n": [1, 1, 1]}).with_columns(x=single)
+    out = df.select(
+        scalar_n=pl.col("x").list.sample(n=1),
+        scalar_fraction=pl.col("x").list.sample(fraction=1.0),
+        literal_n=single.list.sample(n=pl.col("n")),
+        literal_fraction=single.list.sample(fraction=pl.col("n").cast(pl.Float64)),
+    )
+    expected = pl.Series([[value]] * 3, dtype=pl.List(dtype))
+    for name in out.columns:
+        assert_series_equal(out[name], expected.alias(name))
+
+
+pl.register_extension_type("testing.list_sample", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("value", "storage"),
+    [("a", pl.String), (b"a", pl.Binary), (True, pl.Boolean)],
+)
+def test_list_sample_single_list_extension(value: Any, storage: pl.DataType) -> None:
+    dtype = pl.Extension("testing.list_sample", storage)
+    single = pl.Series("x", [value], dtype=storage).ext.to(dtype).implode()
+    expected = pl.concat([single] * 3)
+    assert_series_equal(single.list.sample(n=pl.Series([1, 1, 1])), expected)
+    fraction = pl.Series([1.0, 1.0, 1.0])
+    assert_series_equal(single.list.sample(fraction=fraction), expected)
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3
