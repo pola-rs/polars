@@ -18,10 +18,9 @@ import pytest
 pytest.importorskip("polars_iceberg")
 
 import polars_iceberg
-import pyiceberg
 
 import polars.io.iceberg._dataset as iceberg_dataset
-from polars._utils.various import parse_version
+from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
 from tests.unit.io.test_iceberg import *  # noqa: F403
 
 # These tests count the reads of PyIceberg's FileIO, which the plugin planner does not
@@ -108,9 +107,8 @@ else:
         "the plugin plans double partitions",
         raises=pytest.fail.Exception,
     )
-    if parse_version(pyiceberg.__version__) < (0, 13):
-        # The PyIceberg planner refuses this scan (PyIceberg < 0.13 reads double
-        # partition values as float32); the plugin plans it.
+    if _pyiceberg_rounds_doubles():
+        # The PyIceberg planner refuses this scan. The plugin plans it.
         test_scan_iceberg_equality_deletes_double_partition_filter = _xfail_copy(
             test_scan_iceberg_equality_deletes_double_partition_filter,  # noqa: F405
             "the plugin reads double partition values exactly",
