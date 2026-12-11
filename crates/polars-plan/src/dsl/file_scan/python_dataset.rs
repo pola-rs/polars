@@ -1,8 +1,8 @@
 use std::fmt::Debug;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use polars_core::error::PolarsResult;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 
@@ -19,7 +19,7 @@ pub struct PythonDatasetProviderVTable {
     pub schema: fn(
         dataset_object: &PythonObject,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
-    ) -> PolarsResult<SchemaRef>,
+    ) -> PolarsResult<Arc<Schema>>,
 
     pub has_tight_statistics: fn(dataset_object: &PythonObject) -> PolarsResult<bool>,
 
@@ -62,7 +62,7 @@ impl PythonDatasetProvider {
     pub fn schema(
         &self,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
-    ) -> PolarsResult<SchemaRef> {
+    ) -> PolarsResult<Arc<Schema>> {
         (dataset_provider_vtable().unwrap().schema)(
             &self.dataset_object,
             py_scan_resolve_threadpool,

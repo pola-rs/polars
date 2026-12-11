@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::PlHashMap;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_ooc::{LeastRecentSpillContext, SpillFrame};
 use polars_plan::dsl::SinkTypeIR;
 use polars_plan::plans::{AExpr, IR};
@@ -134,7 +134,7 @@ enum RecursiveState {
 pub struct RecursiveNode {
     state: RecursiveState,
     step: Arc<RecursiveStep>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
 }
 

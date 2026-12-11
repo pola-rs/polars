@@ -4,7 +4,7 @@ use std::sync::Arc;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::{PolarsError, PolarsResult};
 use polars_plan::dsl::ColumnsUdf;
 use polars_utils::pl_str::PlSmallStr;
@@ -70,7 +70,7 @@ impl RollingFixedWindowNode {
         func: Arc<dyn ColumnsUdf>,
         window: RollingFixedWindow,
         output_name: PlSmallStr,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     ) -> Self {
         Self {
             func,

@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use polars_core::prelude::{DataType, SchemaRef};
+use polars_core::prelude::{DataType, Schema};
 use polars_core::scalar::Scalar;
 use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Serialize};
@@ -204,7 +204,7 @@ pub struct DatabaseScanOptions {
     pub fetch: FetchOptions,
     pub pushdown: bool,
     /// Applied on top of the discovered schema. A full `schema=` lives in the scan args.
-    pub schema_overrides: Option<SchemaRef>,
+    pub schema_overrides: Option<Arc<Schema>>,
 }
 
 impl DatabaseScanOptions {
@@ -271,7 +271,7 @@ pub fn hash_dtype<H: Hasher>(dtype: &DataType, h: &mut H) {
         },
         DataType::Struct(fields) => {
             fields.len().hash(h);
-            for f in fields {
+            for f in fields.iter_field_refs() {
                 f.name().hash(h);
                 hash_dtype(f.dtype(), h);
             }
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn dtype_hash_covers_parameters() {
-        let struct_of = DataType::Struct;
+        let struct_of = |fields| DataType::new_struct(fields);
         let int = |name: &str| Field::new(name.into(), DataType::Int64);
         let pairs = [
             (DataType::Decimal(10, 2), DataType::Decimal(10, 4)),
