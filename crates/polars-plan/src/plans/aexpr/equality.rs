@@ -134,6 +134,7 @@ impl IRAggExpr {
             A::Sum { input: _, null_on_empty: l_null_on_empty } => matches!(other, A::Sum { input: _, null_on_empty: r_null_on_empty } if l_null_on_empty == r_null_on_empty),
             A::Std(_, l_ddof) => matches!(other, A::Std(_, r_ddof) if l_ddof == r_ddof),
             A::Var(_, l_ddof) => matches!(other, A::Var(_, r_ddof) if l_ddof == r_ddof),
+            A::Implode { input: _, maintain_order: l_maintain_order } => matches!(other, A::Implode { input: _, maintain_order: r_maintain_order } if l_maintain_order == r_maintain_order),
 
             // Discriminant check done above.
             A::Median(_) |
@@ -142,8 +143,7 @@ impl IRAggExpr {
             A::FirstNonNull(_) |
             A::Last(_) |
             A::LastNonNull(_) |
-            A::Mean(_) |
-            A::Implode { .. } => true,
+            A::Mean(_) => true,
         };
 
         is_equal
