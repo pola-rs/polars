@@ -2,7 +2,7 @@
 //!
 //! **Frozen once released**: any change requires a new module and ID (see the crate docs).
 //!
-//! Modelled on [`iceberg_v1`](crate::iceberg_v1), whose conventions apply unless stated here. The
+//! Modelled on `iceberg_v1` (feature `iceberg`), whose conventions apply unless stated here. The
 //! host (Polars) calls [`Plugin::plan`] from a blocking thread without holding the GIL. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
@@ -296,7 +296,10 @@ pub struct Request {
     /// Version to read; the latest if neither this nor `timestamp_ms` is set.
     pub version: Option<i64>,
     /// Read the latest version committed at or before this time (milliseconds since the Unix
-    /// epoch, by the commit files' modification times: Kernel's `latest_version_as_of`). Not
+    /// epoch, by the commit files' modification times: Kernel's `latest_version_as_of`). Kernel
+    /// monotonizes them: a commit time not after its predecessor's counts as 1 ms after it, so
+    /// commits with tied times resolve to an earlier version than a plain lookup (deltalake's)
+    /// can give. Not
     /// together with `version` (`INVALID_ARGUMENT`). A time before the first commit, and a table
     /// whose commit times are in-commit timestamps, are `INVALID_OPERATION`: the host's other
     /// route resolves them.
