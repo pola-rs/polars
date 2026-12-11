@@ -107,6 +107,24 @@ const _: () = {
     assert!(std::mem::size_of::<FileScanIR>() <= 80);
 };
 
+/// The largest of `sizes`, the footer read sizes of IPC scans. `None` stands for the default
+/// size, and is returned if the default is the largest.
+#[cfg(feature = "ipc")]
+fn largest_footer_read_size(
+    sizes: impl Iterator<Item = Option<std::num::NonZeroUsize>>,
+) -> Option<std::num::NonZeroUsize> {
+    let default = polars_io::configs::cloud_footer_read_size();
+    let mut largest: Option<std::num::NonZeroUsize> = None;
+    let mut any_default = false;
+    for size in sizes {
+        match size {
+            Some(size) => largest = largest.max(Some(size)),
+            None => any_default = true,
+        }
+    }
+    largest.filter(|size| !any_default || size.get() > default)
+}
+
 /// Footer metadata retained per scan source.
 ///
 /// Source indices refer to the scan's source list; a source not covered by
@@ -352,6 +370,9 @@ pub enum FileScanIR {
         ///
         /// Has no effect on a source that is already in memory or memory-mapped. `None` uses
         /// `POLARS_CLOUD_FOOTER_READ_SIZE`, which defaults to 256 KiB.
+        ///
+        /// Scans that are read as one take the largest size of them: a first request that is
+        /// too large costs bytes, one that is too small costs a second request per file.
         #[cfg_attr(feature = "serde", serde(default))]
         footer_read_size: Option<std::num::NonZeroUsize>,
     },
@@ -486,7 +507,24 @@ impl FileScanIR {
                     bytes_per_source: bytes.map(Buffer::from),
                 }
             },
-            // Csv and NDJson have no per-source state, Ipc `metadata` belongs to source 0.
+            #[cfg(feature = "ipc")]
+            Self::Ipc {
+                options, metadata, ..
+            } => Self::Ipc {
+                options: options.clone(),
+                // `metadata` belongs to source 0.
+                metadata: metadata.clone(),
+                footer_read_size: largest_footer_read_size(parts.iter().map(|(scan_type, _)| {
+                    let Self::Ipc {
+                        footer_read_size, ..
+                    } = scan_type
+                    else {
+                        unreachable!()
+                    };
+                    *footer_read_size
+                })),
+            },
+            // Csv and NDJson have no per-source state.
             _ => first.clone(),
         }
     }
@@ -1528,5 +1566,33 @@ impl CastColumnsPolicy {
         }
 
         mismatch_err("")
+    }
+}
+
+#[cfg(all(test, feature = "ipc"))]
+mod footer_read_size_tests {
+    use std::num::NonZeroUsize;
+
+    use super::largest_footer_read_size;
+
+    #[test]
+    fn largest_footer_read_size_of_scans() {
+        let size = |bytes| Some(NonZeroUsize::new(bytes).unwrap());
+        let default = polars_io::configs::cloud_footer_read_size();
+
+        assert_eq!(
+            largest_footer_read_size([size(4096), size(64), size(8192)].into_iter()),
+            size(8192)
+        );
+        // The default is larger than the set sizes, so it stays in use.
+        assert_eq!(
+            largest_footer_read_size([size(4096), None].into_iter()),
+            None
+        );
+        assert_eq!(
+            largest_footer_read_size([None, size(default + 1)].into_iter()),
+            size(default + 1)
+        );
+        assert_eq!(largest_footer_read_size([None, None].into_iter()), None);
     }
 }
