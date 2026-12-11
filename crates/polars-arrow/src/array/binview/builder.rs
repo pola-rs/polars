@@ -218,17 +218,24 @@ impl<V: ViewType + ?Sized> BinaryViewArrayGenericBuilder<V> {
         idx
     }
 
-    /// Resolves [`ShareStrategy::IfNotLarger`] for appending `views` of `other`.
+    /// Resolves [`ShareStrategy::IfNotLarger`] for appending the values of `other` at `idxs`
+    /// `repeats` times, where an index that is out of bounds is a null.
     fn share_if_not_larger(
         other: &BinaryViewArrayGeneric<V>,
-        views: impl IntoIterator<Item = View>,
+        idxs: impl IntoIterator<Item = usize>,
+        repeats: usize,
     ) -> ShareStrategy {
-        let copied_bytes = views
+        let views = other.views().as_slice();
+        let validity = other.validity();
+        // A copy has no bytes for a null, whatever its view refers to.
+        let copied_bytes = idxs
             .into_iter()
+            .filter(|idx| validity.is_none_or(|validity| validity.get(*idx) == Some(true)))
+            .filter_map(|idx| views.get(idx))
             .filter(|view| view.length > View::MAX_INLINE_SIZE)
             .map(|view| view.length as usize)
             .sum::<usize>();
-        if copied_bytes >= other.total_buffer_len() {
+        if repeats * copied_bytes >= other.total_buffer_len() {
             ShareStrategy::Always
         } else {
             ShareStrategy::Never
@@ -367,8 +374,7 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                     );
                 },
                 ShareStrategy::IfNotLarger => {
-                    let other_views = &other.views()[start..start + length];
-                    let share = Self::share_if_not_larger(other, other_views.iter().copied());
+                    let share = Self::share_if_not_larger(other, start..start + length, 1);
                     return self.subslice_extend(other, start, length, share);
                 },
             }
@@ -420,11 +426,7 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                     );
                 },
                 ShareStrategy::IfNotLarger => {
-                    let other_views = &other.views()[start..start + length];
-                    let repeated_views = other_views
-                        .iter()
-                        .flat_map(|view| std::iter::repeat_n(*view, repeats));
-                    let share = Self::share_if_not_larger(other, repeated_views);
+                    let share = Self::share_if_not_larger(other, start..start + length, repeats);
                     return self
                         .subslice_extend_each_repeated(other, start, length, repeats, share);
                 },
@@ -475,11 +477,8 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                     self.extend_views_dedup_ignore_validity(other_views, other.data_buffers());
                 },
                 ShareStrategy::IfNotLarger => {
-                    let other_view_slice = other.views().as_slice();
-                    let other_views = idxs
-                        .iter()
-                        .map(|idx| *other_view_slice.get_unchecked(*idx as usize));
-                    let share = Self::share_if_not_larger(other, other_views);
+                    let idxs_iter = idxs.iter().map(|idx| *idx as usize);
+                    let share = Self::share_if_not_larger(other, idxs_iter, 1);
                     return self.gather_extend(other, idxs, share);
                 },
             }
@@ -528,14 +527,8 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                     self.extend_views_dedup_ignore_validity(other_views, other.data_buffers());
                 },
                 ShareStrategy::IfNotLarger => {
-                    let other_view_slice = other.views().as_slice();
-                    let other_views = idxs.iter().map(|idx| {
-                        other_view_slice
-                            .get(*idx as usize)
-                            .copied()
-                            .unwrap_or_default()
-                    });
-                    let share = Self::share_if_not_larger(other, other_views);
+                    let idxs_iter = idxs.iter().map(|idx| *idx as usize);
+                    let share = Self::share_if_not_larger(other, idxs_iter, 1);
                     return self.opt_gather_extend(other, idxs, share);
                 },
             }
