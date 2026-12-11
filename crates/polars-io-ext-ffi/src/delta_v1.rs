@@ -44,11 +44,19 @@
 //! * `size: i64`: bytes. `num_records: i64`: nullable, from the add action's statistics.
 //! * `partition: struct{<partition column>: <value>}`: typed partition values; null if the
 //!   file has no value. Absent if the table has no partition columns.
-//! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: i64}`: per-file
+//! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: <count>}`: per-file
 //!   statistics of the table's indexed columns (`delta.dataSkippingNumIndexedCols`,
-//!   `delta.dataSkippingStatsColumns`) that are not partition columns, null if unknown. Boolean
-//!   columns have a null count but no min or max field (Kernel has none), binary columns the
-//!   same: a column may be missing from `min` and `max` where it is in `null_count`.
+//!   `delta.dataSkippingStatsColumns`) that are not partition columns, null if unknown. They
+//!   mirror the column schema recursively: a struct column's `<value>` and `<count>` are
+//!   structs of its indexed leaves, each leaf's `<count>` an `i64`. Boolean columns have a null
+//!   count but no min or max field (Kernel has none), binary columns the same: a column may be
+//!   missing from `min` and `max` where it is in `null_count`, and `min` and `max` may be empty
+//!   structs. All three columns are absent together when no column has statistics.
+//!
+//!   Values are the log's statistics as written, not adjusted. Delta writes timestamp
+//!   statistics at millisecond precision, so a file may hold values up to 1 ms above its `max`:
+//!   a host pruning on the `max` of a timestamp (struct fields included) must widen it by 1 ms
+//!   first.
 //! * `deletion_vector: struct{storage_type: utf8, path_or_inline_dv: utf8, offset: i32,
 //!   size_in_bytes: i32, cardinality: i64}`: present only if the table has the `deletionVectors`
 //!   reader feature (`header.reader_features`), else the column is omitted. Null if the file has
