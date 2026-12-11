@@ -127,7 +127,17 @@ impl Series {
                 macro_rules! binary {
                     () => {{ ChunkedArray::<BinaryType>::full_null(name, size).into_series() }};
                 }
-                match_dtype_to_logical_apply_macro!(dtype, primitive, string, binary, bool)
+                macro_rules! binary_offset {
+                    () => {{ BinaryOffsetChunked::full_null(name, size).into_series() }};
+                }
+                match_dtype_to_logical_apply_macro!(
+                    dtype,
+                    primitive,
+                    string,
+                    binary,
+                    binary_offset,
+                    bool
+                )
             },
         }
     }
