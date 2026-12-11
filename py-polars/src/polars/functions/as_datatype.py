@@ -10,7 +10,7 @@ from polars._utils.parse import (
 )
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_expr
-from polars.datatypes import Date, Struct, Time
+from polars.datatypes import Date, Struct, Time, parse_into_datatype_expr
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     import polars._plr as plr
@@ -20,8 +20,15 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from typing import Literal
 
+    import polars as pl
     from polars import Expr, Series
-    from polars._typing import Ambiguous, IntoExpr, SchemaDict, TimeUnit
+    from polars._typing import (
+        Ambiguous,
+        IntoExpr,
+        PolarsDataType,
+        SchemaDict,
+        TimeUnit,
+    )
 
 
 def datetime_(
@@ -784,6 +791,65 @@ def struct(
         return F.select(expr).to_series()
     else:
         return expr
+
+
+def union_value(
+    name: str,
+    value: IntoExpr,
+    dtype: PolarsDataType | pl.DataTypeExpr | None = None,
+) -> Expr:
+    """
+    Build a union in which every row holds `value` as the variant `name`.
+
+    .. warning::
+        This functionality is considered **unstable**. It may be changed at any
+        point without it being considered a breaking change.
+
+    .. engine-support:: in-memory, streaming
+
+    Parameters
+    ----------
+    name
+        The name of the variant.
+    value
+        The value of the variant. Strings are parsed as literals, not as column
+        names.
+    dtype
+        The :class:`Union` data type of the result, which must have the variant
+        `name`. By default, the result is a union whose only variant is `name`,
+        with the data type of `value`.
+
+    Notes
+    -----
+    With `dtype`, the value must have the variant's data type, or be null or a
+    literal such as `1`, which takes the variant's data type. Cast other values
+    first. Without it, a literal such as `1` takes its default data type, as in
+    :func:`lit`. A null value gives a null row.
+
+    To mix variants, for example with :func:`when`, pass the full `dtype` to each
+    constructor, or cast each one to it before combining them.
+
+    Examples
+    --------
+    >>> pl.select(pl.union_value("i", 1)).to_series().dtype
+    Union({'i': Int32})
+
+    Pass the data type of the result to mix variants:
+
+    >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    >>> df = pl.DataFrame({"x": [1, None, 3], "y": ["a", "b", "c"]})
+    >>> df.select(
+    ...     pl.when(pl.col("x").is_not_null())
+    ...     .then(pl.union_value("i", pl.col("x"), dtype))
+    ...     .otherwise(pl.union_value("s", pl.col("y"), dtype))
+    ... ).to_series().to_list()
+    [1, 'b', 3]
+    """
+    value_expr = parse_into_expression(value, str_as_lit=True)
+    dtype_expr = (
+        None if dtype is None else parse_into_datatype_expr(dtype)._pydatatype_expr
+    )
+    return wrap_expr(value_expr.union_value(name, dtype_expr))
 
 
 def concat_str(

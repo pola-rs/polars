@@ -45,6 +45,9 @@ impl AExpr {
             #[cfg(feature = "dtype-struct")]
             StructEval { .. } | StructField(_) => true,
 
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { .. } => true,
+
             #[cfg(feature = "dynamic_group_by")]
             Rolling { .. } => false,
 
@@ -208,6 +211,9 @@ pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>)
         AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
+        // The arms read their variant as `pl.element()`, which only this node binds.
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { .. } => return false,
         _ => {},
     }
 
@@ -231,6 +237,19 @@ where
 /// Recursive variant of `is_elementwise`
 pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, is_elementwise)
+}
+
+/// Whether the arms of a `union.match` read anything of the frame besides their variant.
+#[cfg(feature = "dtype-union")]
+pub fn union_arms_read_frame(arms: &[Node], expr_arena: &Arena<AExpr>) -> bool {
+    arms.iter().any(|arm| {
+        crate::utils::has_aexpr(*arm, expr_arena, |ae| match ae {
+            AExpr::Column(_) | AExpr::Len => true,
+            #[cfg(feature = "dtype-struct")]
+            AExpr::StructField(_) => true,
+            _ => false,
+        })
+    })
 }
 
 /// Whether `node` yields one scalar value that does not depend on any input frame: a scalar

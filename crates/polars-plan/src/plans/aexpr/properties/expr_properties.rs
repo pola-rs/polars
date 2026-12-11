@@ -236,6 +236,18 @@ impl ExprProperties {
                         true
                     })
             },
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                expr,
+                names: _,
+                arms,
+                default,
+            } => {
+                // The arms read their variant as `pl.element()`.
+                self.is_input_independent(*expr, expr_arena)
+                    && default.is_none_or(|d| self.is_input_independent(d, expr_arena))
+                    && !super::union_arms_read_frame(arms, expr_arena)
+            },
             AExpr::Slice {
                 input,
                 offset,

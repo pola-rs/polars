@@ -51,8 +51,7 @@ impl<W: Write> BatchedWriter<W> {
         &'a self,
         df: &'a DataFrame,
     ) -> impl Iterator<Item = PolarsResult<RowGroupIterColumns<'static, PolarsError>>> + 'a {
-        let rb_iter = df.try_iter_chunks(CompatLevel::newest(), false);
-        rb_iter.filter_map(move |batch| match batch {
+        record_batches(df).filter_map(move |batch| match batch {
             Ok(batch) if batch.is_empty() => None,
             Ok(batch) => Some(create_eager_serializer(
                 batch,
@@ -159,8 +158,7 @@ fn prepare_rg_iter<'a>(
         PolarsResult<RowGroupIterColumns<'static, PolarsError>>,
     ),
 > + 'a {
-    let rb_iter = df.try_iter_chunks(CompatLevel::newest(), false);
-    rb_iter.filter_map(move |batch| match batch {
+    record_batches(df).filter_map(move |batch| match batch {
         Ok(batch) if batch.is_empty() => None,
         Ok(batch) => {
             let num_rows = batch.len();
@@ -268,4 +266,39 @@ fn create_eager_serializer(
     let row_group = DynIter::new(columns.into_iter());
 
     Ok(row_group)
+}
+
+/// The record batches of `df`, whose chunks must be aligned, with unions stored as structs since
+/// Parquet has no union type. The file's Arrow schema keeps the unions, so they are restored on
+/// read.
+fn record_batches(df: &DataFrame) -> Box<dyn Iterator<Item = PolarsResult<RecordBatch>> + '_> {
+    #[cfg(feature = "dtype-union")]
+    if df.columns().iter().any(|c| c.dtype().contains_union()) {
+        // Converting a whole column can rechunk it, so convert one aligned chunk at a time.
+        let chunks: Vec<DataFrame> = df.clone().split_chunks().collect();
+        return Box::new(chunks.into_iter().flat_map(|chunk| {
+            match unions_to_structs(&chunk) {
+                Ok(chunk) => chunk
+                    .try_iter_chunks(CompatLevel::newest(), false)
+                    .collect::<Vec<_>>(),
+                Err(e) => vec![Err(e)],
+            }
+        }));
+    }
+    Box::new(df.try_iter_chunks(CompatLevel::newest(), false))
+}
+
+#[cfg(feature = "dtype-union")]
+fn unions_to_structs(df: &DataFrame) -> PolarsResult<DataFrame> {
+    let columns = df
+        .columns()
+        .iter()
+        .map(|c| {
+            let s = c.as_materialized_series();
+            Ok(s.unions_to_structs()?
+                .map_or_else(|| c.clone(), Column::from))
+        })
+        .collect::<PolarsResult<Vec<_>>>()?;
+    // SAFETY: the conversion keeps the length and name of every column.
+    Ok(unsafe { DataFrame::new_unchecked(df.height(), columns) })
 }

@@ -141,6 +141,12 @@ impl CategoricalToArrowConverter {
                 self.initialize(key);
                 self.initialize(value);
             },
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => {
+                for dtype in fields.iter_values() {
+                    self.initialize(dtype)
+                }
+            },
             #[cfg(feature = "dtype-extension")]
             Extension(_, inner) => self.initialize(inner),
             _ => assert!(!dtype.is_nested()),

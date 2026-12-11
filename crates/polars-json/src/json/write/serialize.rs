@@ -268,6 +268,97 @@ fn struct_serializer<'a>(
     materialize_serializer(f, iter, offset, take)
 }
 
+/// Writes each row as `{"<variant>": value}`, as DuckDB does, and a null row as `null`.
+fn union_serializer<'a>(
+    array: &'a UnionArray,
+    offset: usize,
+    take: usize,
+) -> Box<dyn JsonSerializer<Item = [u8]> + 'a + Send + Sync> {
+    // Serialize the values the rows written use; a row copies the bytes of its value. A null row
+    // points at a null value, written as `null`. A variant whose rows use most of the span of
+    // their values serializes that span in one pass, any other only the values in use.
+    let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
+    let n_variants = array.fields().len();
+    let (mut lo, mut hi, mut count) = (
+        vec![usize::MAX; n_variants],
+        vec![0; n_variants],
+        vec![0; n_variants],
+    );
+    for i in rows.clone() {
+        let (t, slot) = array.index(i);
+        lo[t] = lo[t].min(slot);
+        hi[t] = hi[t].max(slot + 1);
+        count[t] += 1;
+    }
+    let dense: Vec<bool> = (0..n_variants)
+        .map(|t| count[t] == 0 || hi[t] - lo[t] <= 2 * count[t])
+        .collect();
+    // For a dense variant the bytes of its span, else those of its rows' values in row order.
+    let mut children: Vec<(Vec<u8>, Vec<usize>)> = vec![(vec![], vec![0]); n_variants];
+    let push = |(bytes, ends): &mut (Vec<u8>, Vec<usize>), child: &dyn Array, start, len| {
+        let mut serializer = new_serializer(child, start, len);
+        while let Some(value) = serializer.next() {
+            bytes.extend_from_slice(value);
+            ends.push(bytes.len());
+        }
+    };
+    for t in (0..n_variants).filter(|&t| dense[t] && count[t] > 0) {
+        push(
+            &mut children[t],
+            array.fields()[t].as_ref(),
+            lo[t],
+            hi[t] - lo[t],
+        );
+    }
+    if dense.iter().any(|d| !d) {
+        for i in rows.clone() {
+            let (t, slot) = array.index(i);
+            if !dense[t] {
+                push(&mut children[t], array.fields()[t].as_ref(), slot, 1);
+            }
+        }
+    }
+    let mut seen = vec![0usize; n_variants];
+    let positions: Vec<usize> = rows
+        .clone()
+        .map(|i| {
+            let (t, slot) = array.index(i);
+            if dense[t] {
+                slot - lo[t]
+            } else {
+                seen[t] += 1;
+                seen[t] - 1
+            }
+        })
+        .collect();
+
+    let fields = UnionArray::get_fields(array.dtype());
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    // A NaN or infinite float is written as `null` but is a value, so its row keeps its variant.
+    let is_float: Vec<bool> = fields
+        .iter()
+        .map(|f| {
+            matches!(
+                f.dtype().to_storage(),
+                ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
+            )
+        })
+        .collect();
+    let start = rows.start;
+    let f = move |i: usize, buf: &mut Vec<u8>| {
+        let (t, slot) = array.index(i);
+        let pos = positions[i - start];
+        let (bytes, ends) = &children[t];
+        let value = &bytes[ends[pos]..ends[pos + 1]];
+        if value == b"null" && !(is_float[t] && array.fields()[t].is_valid(slot)) {
+            buf.extend_from_slice(value);
+        } else {
+            serialize_item(buf, std::iter::once((names[t], value)), true);
+        }
+    };
+    materialize_serializer(f, 0..array.len(), offset, take)
+}
+
 fn list_serializer<'a, O: Offset>(
     array: &'a ListArray<O>,
     offset: usize,
@@ -689,6 +780,9 @@ pub fn new_serializer<'a>(
             )
         },
         ArrowDataType::Null => null_serializer(array.len(), offset, take),
+        ArrowDataType::Union(_) => {
+            union_serializer(array.as_any().downcast_ref().unwrap(), offset, take)
+        },
         other => todo!("Writing {:?} to JSON", other),
     }
 }

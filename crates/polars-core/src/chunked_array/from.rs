@@ -57,10 +57,18 @@ where
         T: PolarsDataType<Array = <I as IntoIterator>::Item>,
         <I as IntoIterator>::Item: Array,
     {
-        let chunks = iter
+        let chunks: Vec<ArrayRef> = iter
             .into_iter()
             .map(|x| Box::new(x) as Box<dyn Array>)
             .collect();
+        // Callers build the chunks from `ca`'s own data, so they have its Arrow dtype.
+        debug_assert!(
+            ca.chunks()
+                .first()
+                .is_none_or(|template| chunks.iter().all(|c| c.dtype() == template.dtype())),
+            "a chunk's Arrow dtype differs from that of `{}`",
+            ca.dtype()
+        );
         unsafe {
             Self::from_chunks_and_dtype_unchecked(ca.name().clone(), chunks, ca.dtype().clone())
         }
@@ -124,6 +132,24 @@ where
             dtype @ DataType::Array(_, _) => from_chunks_list_dtype(&chunks, dtype)?,
             #[cfg(feature = "dtype-struct")]
             dtype @ DataType::Struct(_) => from_chunks_list_dtype(&chunks, dtype)?,
+            // The static dtype is a placeholder without variants.
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => {
+                let Some(first) = chunks.first() else {
+                    polars_bail!(ComputeError: "cannot infer the variants of a union from no chunks");
+                };
+                polars_ensure!(
+                    chunks.iter().all(|c| c.dtype() == first.dtype()),
+                    ComputeError: "the chunks of a union must have the same variants"
+                );
+                let dtype = DataType::from_arrow_dtype(first.dtype())?;
+                // Only Polars' own layout, e.g. `Utf8View` rather than `Utf8` for strings.
+                polars_ensure!(
+                    dtype.to_physical_arrow(CompatLevel::newest()) == *first.dtype(),
+                    ComputeError: "the chunks of a union must have Polars' physical layout"
+                );
+                dtype
+            },
             dt => dt,
         };
         Ok(unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) })
@@ -174,7 +200,7 @@ where
     pub fn full_null_like(ca: &Self, length: usize) -> Self {
         let chunks = std::iter::once(T::Array::full_null(
             length,
-            ca.dtype().to_arrow(CompatLevel::newest()),
+            ca.dtype().to_physical_arrow(CompatLevel::newest()),
         ));
         Self::from_chunk_iter_like(ca, chunks)
     }
