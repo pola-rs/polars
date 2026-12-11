@@ -605,6 +605,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 true,
                 false,
+                false,
             )))
         },
         Eval {
@@ -719,6 +720,8 @@ fn create_physical_expr_inner(
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
             let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
+            let is_nondeterministic =
+                is_inherently_nondeterministic_top_level(expr_arena.get(expression));
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
@@ -732,6 +735,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 is_fallible,
                 inputs_are_row_wise(&function),
+                is_nondeterministic,
             )))
         },
 
@@ -769,6 +773,7 @@ fn create_physical_expr_inner(
                 state.allow_threading,
                 schema.clone(),
                 output_field,
+                false,
                 false,
                 false,
                 false,

@@ -1179,6 +1179,19 @@ def test_list_sample_fraction_unequal_lengths_22018() -> None:
         )
 
 
+def test_list_sample_scalar_column_draws_per_row() -> None:
+    # A literal that `with_columns` broadcasts is stored as one repeated value.
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(list(range(1000))))
+    draws = pl.col("x").list.sample(n=1).list.first().n_unique()
+    assert df.select(draws).item() > 100
+    assert df.lazy().select(draws).collect().item() > 100
+
+    series = pl.Series("x", [list(range(1000))])
+    one_row = pl.LazyFrame([series])
+    crossed = one_row.join(pl.LazyFrame({"a": range(500)}), how="cross")
+    assert crossed.select(draws).collect().item() > 100
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3
