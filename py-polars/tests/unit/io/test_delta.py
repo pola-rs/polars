@@ -29,6 +29,7 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._dataset import (
     DeltaDataset,
+    _add_actions_in_file_uris_order,
     _source_sizes,
     _table_root,
 )
@@ -2289,3 +2290,15 @@ def test_scan_delta_add_actions_out_of_order(tmp_path: Path) -> None:
         else:
             # Statistics of the other file must not prune this one.
             assert q.collect().get_column("a").to_list() == [3]
+
+
+def test_add_actions_in_file_uris_order() -> None:
+    def check(paths: list[str], add_paths: list[str]) -> bool:
+        return _add_actions_in_file_uris_order(paths, pl.DataFrame({"path": add_paths}))
+
+    assert check(["s3://b/t/a%20b.parquet", "s3://b/t/c"], ["a%20b.parquet", "c"])
+    assert check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "c"])
+    assert check([], [])
+    assert not check(["/t/a", "/t/b"], ["b", "a"])
+    assert not check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "d"])
+    assert not check(["/t/a"], ["a", "b"])

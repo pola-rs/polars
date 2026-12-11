@@ -148,23 +148,25 @@ def _check_deltalake_reads_deletion_vectors() -> None:
 def _add_actions_in_file_uris_order(
     paths: list[str], add_actions: pl.DataFrame
 ) -> bool:
-    """Whether each add action's (percent-encoded) path ends the file's path."""
+    """Whether each file's path ends with its add action's path.
+
+    The add path is percent-encoded; file_uris() keeps that encoding for some stores
+    (S3) and decodes it for others (local), so either form matches.
+    """
     if len(paths) != add_actions.height:
         return False
     if not paths:
         return True
-    add_paths = add_actions["path"]
-    if not add_paths.str.contains("%", literal=True).any():
-        return bool(
-            pl.DataFrame({"path": paths, "add_path": add_paths})
-            .select(pl.col("path").str.ends_with(pl.col("add_path")).all())
-            .item()
-        )
+    unmatched = pl.DataFrame({"path": paths, "add_path": add_actions["path"]}).filter(
+        ~pl.col("path").str.ends_with(pl.col("add_path"))
+    )
+    if unmatched.is_empty():
+        return True
     from urllib.parse import unquote
 
     return all(
         path.endswith(unquote(add_path))
-        for path, add_path in zip(paths, add_paths, strict=True)
+        for path, add_path in unmatched.select("path", "add_path").iter_rows()
     )
 
 
