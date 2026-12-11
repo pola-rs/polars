@@ -199,7 +199,7 @@ def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
 
     dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert isinstance(dot, str)
-    assert "in-memory-map" not in dot
+    assert "sorted-group-by" in dot
 
     expected = pl.DataFrame({"k": [None, 1, 2, 3], "v": [0, 2, 5, 6]})
     assert_frame_equal(q.collect(), expected)
@@ -210,3 +210,11 @@ def test_streaming_unique_keep_last_maintain_order_object_key() -> None:
     lf = pl.LazyFrame([keys, pl.Series("v", [0, 1, 2])])
     result = lf.unique("k", keep="last", maintain_order=True).collect()
     assert result["v"].to_list() == [1, 2]
+
+
+def test_sorted_streaming_unique_keep_last_maintain_order_object_key() -> None:
+    # The keys of the first two rows are equal.
+    keys = pl.Series("k", [1, True, 2], dtype=pl.Object)
+    lf = pl.LazyFrame([keys, pl.Series("v", [0, 1, 2])]).set_sorted("k")
+    result = lf.unique("k", keep="last", maintain_order=True).collect()
+    assert [(type(k), v) for k, v in result.rows()] == [(bool, 1), (int, 2)]

@@ -1925,12 +1925,14 @@ fn lower_ir_inner(
                 return Ok(stream);
             }
 
-            // With sorted keys the group-by below already orders the groups by their last row.
+            // With sorted keys the group-by below already orders the groups by their last row. It
+            // takes the keys from their first row though, and equal objects can differ.
+            let has_objects = input_schema.iter_values().any(|dt| dt.contains_objects());
             if options.maintain_order
                 && options.keep_strategy == UniqueKeepStrategy::Last
-                && !are_keys_sorted
+                && (has_objects || !are_keys_sorted)
             {
-                if !input_schema.iter_values().any(|dt| dt.contains_objects()) {
+                if !has_objects {
                     let unique_last_node = phys_sm.insert(PhysNode::new(
                         input_schema.clone(),
                         PhysNodeKind::UniqueLast {
