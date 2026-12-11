@@ -420,11 +420,7 @@ class Selector(Expr):
                     msg = f"cannot parse input {input_type} into Polars selector{input_detail}"
                     raise TypeError(msg) from None
             else:
-                input_type = (
-                    dt if type(dt) is type else f"of type {type(dt).__name__!r}"
-                )
-                input_detail = "" if type(dt) is type else f" (given: {dt!r})"
-                msg = f"cannot parse input {input_type} into Polars selector{input_detail}"
+                msg = f"cannot parse input of type {type(dt).__name__!r} into Polars selector (given: {dt!r})"
                 raise TypeError(msg) from None
 
         dtype_selector = cls._from_pyselector(PySelector.by_dtype(concrete_dtypes))
