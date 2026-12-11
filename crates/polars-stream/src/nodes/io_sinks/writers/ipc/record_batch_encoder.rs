@@ -37,7 +37,7 @@ pub struct RecordBatchEncoder {
     // Unstable.
     pub write_statistics_flags: bool,
     /// Columns that get statistics in every record batch, by position.
-    pub statistics_columns: Arc<[bool]>,
+    pub footer_statistics_columns: Arc<[bool]>,
     pub bytes_bufferer_config: BytesBuffererConfig,
     pub finish_record_batch_write_wg: WaitGroup,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
@@ -53,7 +53,7 @@ impl RecordBatchEncoder {
             dictionary_id_offsets,
             write_options,
             write_statistics_flags,
-            statistics_columns,
+            footer_statistics_columns,
             bytes_bufferer_config,
             finish_record_batch_write_wg,
             task_metrics,
@@ -68,7 +68,7 @@ impl RecordBatchEncoder {
             let column_statistics = columns
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| statistics_columns[*i])
+                .filter(|(i, _)| footer_statistics_columns[*i])
                 .map(|(i, c)| Ok((i, PlIpcBatchStatistics::from_column(c)?)))
                 .collect::<PolarsResult<Vec<_>>>()?;
             let flags = write_statistics_flags.then(|| {

@@ -462,12 +462,12 @@ def test_scan_ipc_ignores_unusable_custom_metadata(custom_metadata: bytes) -> No
         assert pl.scan_ipc(buf).select(pl.len()).collect().item() == 3
 
 
-def test_scan_ipc_without_record_batch_statistics(
+def test_scan_ipc_no_footer_statistics_reads_all(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    # The sink names no statistics columns, so the footer has no statistics, even for a
-    # sorted column.
+    # `_record_batch_statistics` writes sorted flags. It does not write footer
+    # statistics (minimum and maximum), so no record batch is skipped with it on or off.
     df = pl.DataFrame({"a": range(8)})
     for record_batch_statistics in [True, False]:
         f = io.BytesIO()

@@ -35,27 +35,27 @@ pub struct IpcWriterStarter {
     pub bytes_bufferer_config: BytesBuffererConfig,
     /// Whether the footer stores the minimum, maximum and null count of every record batch, for
     /// each column of `schema`.
-    statistics_columns: Arc<[bool]>,
+    footer_statistics_columns: Arc<[bool]>,
 }
 
 impl IpcWriterStarter {
-    /// `statistics_columns` are the columns whose minimum, maximum and null count the footer
-    /// stores for every record batch. Fails if one is not in `schema`, or has a dtype that
-    /// [`PlIpcBatchStatistics::supports_dtype`] rejects.
+    /// `footer_statistics_columns` are the columns whose minimum, maximum and null count the
+    /// footer stores for every record batch. Fails if one is not in `schema`, or has a dtype
+    /// that [`PlIpcBatchStatistics::supports_dtype`] rejects.
     pub fn try_new(
         options: IpcWriterOptions,
         schema: Arc<Schema>,
         bytes_bufferer_config: BytesBuffererConfig,
-        statistics_columns: &[PlSmallStr],
+        footer_statistics_columns: &[PlSmallStr],
     ) -> PolarsResult<Self> {
         let mut mask = vec![false; schema.len()];
-        for name in statistics_columns {
+        for name in footer_statistics_columns {
             let Some((idx, _, dtype)) = schema.get_full(name) else {
-                polars_bail!(ColumnNotFound: "statistics column '{name}' is not in the schema");
+                polars_bail!(ColumnNotFound: "footer statistics column '{name}' is not in the schema");
             };
             polars_ensure!(
                 PlIpcBatchStatistics::supports_dtype(dtype),
-                InvalidOperation: "IPC record batch statistics are not supported for column '{name}' of type {dtype}"
+                InvalidOperation: "IPC footer statistics are not supported for column '{name}' of type {dtype}"
             );
             mask[idx] = true;
         }
@@ -67,7 +67,7 @@ impl IpcWriterStarter {
             options: Arc::new(options),
             schema,
             bytes_bufferer_config,
-            statistics_columns: mask.into(),
+            footer_statistics_columns: mask.into(),
         })
     }
 }
@@ -133,9 +133,9 @@ impl FileWriterStarter for IpcWriterStarter {
 
         // Note. Environment variable is unstable.
         let write_statistics_flags = self.options.record_batch_statistics;
-        let statistics_columns = Arc::clone(&self.statistics_columns);
+        let footer_statistics_columns = Arc::clone(&self.footer_statistics_columns);
         let write_custom_pl_metadata =
-            write_statistics_flags || statistics_columns.iter().any(|&named| named);
+            write_statistics_flags || footer_statistics_columns.iter().any(|&named| named);
         let bytes_bufferer_config = self.bytes_bufferer_config.clone();
 
         let finish_record_batch_write_wg = WaitGroup::default();
@@ -177,7 +177,7 @@ impl FileWriterStarter for IpcWriterStarter {
                     dictionary_id_offsets,
                     write_options: WriteOptions { compression },
                     write_statistics_flags,
-                    statistics_columns,
+                    footer_statistics_columns,
                     bytes_bufferer_config,
                     finish_record_batch_write_wg,
                     task_metrics: encoder_task_metrics.clone(),
@@ -222,19 +222,21 @@ mod tests {
     fn try_starter(
         schema: &Schema,
         record_batch_statistics: bool,
-        statistics_columns: &[&str],
+        footer_statistics_columns: &[&str],
     ) -> PolarsResult<IpcWriterStarter> {
         let options = IpcWriterOptions {
             record_batch_statistics,
             ..Default::default()
         };
-        let statistics_columns: Vec<PlSmallStr> =
-            statistics_columns.iter().map(|&c| c.into()).collect();
+        let footer_statistics_columns: Vec<PlSmallStr> = footer_statistics_columns
+            .iter()
+            .map(|&c| c.into())
+            .collect();
         IpcWriterStarter::try_new(
             options,
             Arc::new(schema.clone()),
             bytes_bufferer_config(),
-            &statistics_columns,
+            &footer_statistics_columns,
         )
     }
 
@@ -270,8 +272,9 @@ mod tests {
     }
 
     #[test]
-    fn ipc_writer_statistics_named_columns_only() {
-        // `s` has its sorted flag set, but only named columns get statistics.
+    fn ipc_writer_footer_statistics_named_columns_only() {
+        // `s` has its sorted flag set, which the `record_batch_statistics` option writes. Only
+        // the named column `c` gets footer statistics, with the option on or off.
         let morsel = |s: &[i64], c: &[i64]| {
             let mut s = Series::new("s".into(), s);
             s.set_sorted_flag(IsSorted::Ascending);

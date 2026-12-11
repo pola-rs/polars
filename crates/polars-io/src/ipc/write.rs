@@ -20,7 +20,9 @@ pub struct IpcWriterOptions {
     pub compat_level: CompatLevel,
     /// Number of rows per record batch
     pub record_batch_size: Option<usize>,
-    /// Write record batch StatisticsFlags as custom metadata into the record batch header.
+    /// Write the `StatisticsFlags` of each record batch (e.g. its sorted flags) into the record
+    /// batch header, and the cumulative row counts into the footer. This does not write footer
+    /// statistics: the minimum, maximum and null count of columns.
     #[cfg_attr(feature = "serde", serde(default))]
     pub record_batch_statistics: bool,
 }

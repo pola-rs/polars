@@ -13,7 +13,8 @@ pub static POLARS_IPC_METADATA_KEY: &str = "__POLARS_IPC_METADATA";
 pub struct PlIpcMetadata {
     /// Cumulative length including the current record batch.
     pub record_batch_cum_len: Vec<IdxSize>,
-    /// Statistics of the record batches, for the columns that have them.
+    /// The footer statistics: the minimum, maximum and null count per record batch, for the
+    /// columns that have them.
     #[cfg_attr(
         feature = "serde",
         serde(

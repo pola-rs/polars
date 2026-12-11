@@ -1,4 +1,5 @@
-//! Skipping IPC record batches by the minimum and maximum values in the file footer.
+//! IPC footer statistics: the minimum, maximum and null count per record batch, and skipping
+//! record batches by them.
 #![cfg(all(feature = "ipc", feature = "streaming"))]
 
 use std::fs::{File, OpenOptions};
@@ -163,7 +164,7 @@ fn a_between(low: i64, high: i64) -> Expr {
 }
 
 #[test]
-fn ipc_sink_sorted_column_no_statistics() {
+fn ipc_sink_flags_option_no_footer_statistics() {
     let _lock = lock();
     let dir = TestDir::new();
     let path = dir.path("0.ipc");
@@ -190,7 +191,8 @@ fn ipc_sink_sorted_column_no_statistics() {
         .collect_with_engine(Engine::Streaming)
         .unwrap();
 
-    // Only columns a writer names get statistics, not sorted ones.
+    // `record_batch_statistics` writes the sorted flag of `a` and the row counts. It does not
+    // write footer statistics.
     let md = footer_metadata(&path).unwrap();
     assert_eq!(md.record_batch_cum_len, [10, 20, 30, 40]);
     assert!(md.column_statistics.is_empty(), "{md:?}");
