@@ -1746,4 +1746,40 @@ mod test {
         };
         assert!(Arc::ptr_eq(mapping, &cats.mapping()));
     }
+
+    /// An empty Map row whose entries have a `Null` key takes its dtype from the typed rows.
+    #[test]
+    fn from_any_values_untyped_empty_map_row() {
+        let entries_dtype = DataType::new_struct([
+            Field::new(MAP_KEY_NAME, DataType::Null),
+            Field::new(MAP_VALUE_NAME, DataType::Int64),
+        ]);
+        let untyped = AnyValue::Map(Series::new_empty(PlSmallStr::EMPTY, &entries_dtype));
+        let keys = Series::new(MAP_KEY_NAME, &[1i64]);
+        let values = Series::new(MAP_VALUE_NAME, &[2i64]);
+        let typed = AnyValue::Map(pack_map_entries(&keys, &values));
+        let name = PlSmallStr::from_static("m");
+
+        for strict in [true, false] {
+            for rows in [
+                [untyped.clone(), typed.clone()],
+                [typed.clone(), untyped.clone()],
+            ] {
+                let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
+                assert_eq!(s.dtype(), &map_dtype(DataType::Int64, DataType::Int64));
+                assert_eq!(s.null_count(), 0);
+            }
+            // No row supplies a key dtype.
+            for rows in [
+                vec![untyped.clone()],
+                vec![AnyValue::Int64(5), untyped.clone()],
+            ] {
+                let err = Series::from_any_values(name.clone(), &rows, strict).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("cannot be used as a Map key dtype")
+                );
+            }
+        }
+    }
 }

@@ -71,7 +71,7 @@ impl Series {
         values: &[AnyValue],
         strict: bool,
     ) -> PolarsResult<Self> {
-        fn get_first_non_null_dtype(values: &[AnyValue]) -> DataType {
+        fn get_first_non_null_dtype(values: &[AnyValue]) -> PolarsResult<DataType> {
             let mut all_flat_null = true;
             let first_non_null = values.iter().find(|av| {
                 if !av.is_null() {
@@ -80,25 +80,25 @@ impl Series {
                 !av.is_nested_null()
             });
             match first_non_null {
-                Some(av) => av.dtype(),
+                Some(av) => av.try_dtype(),
                 None => {
                     if all_flat_null {
-                        DataType::Null
+                        Ok(DataType::Null)
                     } else {
                         // Second pass to check for the nested null value that
                         // toggled `all_flat_null` to false, e.g. a List(Null).
                         let first_nested_null = values.iter().find(|av| !av.is_null()).unwrap();
-                        first_nested_null.dtype()
+                        first_nested_null.try_dtype()
                     }
                 },
             }
         }
         let dtype = if strict {
-            match get_first_non_null_dtype(values) {
+            match get_first_non_null_dtype(values)? {
                 #[cfg(feature = "dtype-decimal")]
                 DataType::Decimal(mut prec, mut scale) => {
                     for v in values {
-                        if let DataType::Decimal(p, s) = v.dtype() {
+                        if let Ok(DataType::Decimal(p, s)) = v.try_dtype() {
                             prec = prec.max(p);
                             scale = scale.max(s);
                         }
@@ -115,8 +115,12 @@ impl Series {
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
                 mut dt if dt.is_nested() && dt.contains_time_units() => {
+                    // (an empty Map row without a key dtype has no time units to offer)
                     dt.merge_finest_time_units_from(
-                        values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
+                        values
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .filter_map(|v| v.try_dtype().ok()),
                     );
                     dt
                 },
@@ -1240,11 +1244,15 @@ fn any_values_to_object(values: &[AnyValue]) -> PolarsResult<Series> {
 }
 
 fn invalid_value_error(dtype: &DataType, value: &AnyValue) -> PolarsError {
+    let found = match value.try_dtype() {
+        Ok(found) => found,
+        Err(err) => return err,
+    };
     polars_err!(
         SchemaMismatch:
         "unexpected value while building Series of type {:?}; found value of type {:?}: {}",
         dtype,
-        value.dtype(),
+        found,
         value
     )
 }

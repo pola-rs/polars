@@ -298,6 +298,17 @@ impl AnyValue<'static> {
 }
 
 impl<'a> AnyValue<'a> {
+    /// [`Self::dtype`], raising for a `Map` whose entries cannot form a Map dtype.
+    pub fn try_dtype(&self) -> PolarsResult<DataType> {
+        match self {
+            #[cfg(feature = "dtype-map")]
+            AnyValue::Map(entries) => {
+                MapDtype::try_from_positional_entries(entries.dtype()).map(DataType::Map)
+            },
+            av => Ok(av.dtype()),
+        }
+    }
+
     /// Get the matching [`DataType`] for this [`AnyValue`]`.
     ///
     /// Note: For `Categorical` and `Enum` values, the exact mapping information
@@ -342,16 +353,9 @@ impl<'a> AnyValue<'a> {
             Enum(_, _) | EnumOwned(_, _) => unimplemented!("can not get dtype of Enum AnyValue"),
             List(s) => DataType::List(Box::new(s.dtype().clone())),
             #[cfg(feature = "dtype-map")]
-            Map(s) => {
-                let DataType::Struct(fields) = s.dtype() else {
-                    unimplemented!("Map AnyValue payload must be a Struct")
-                };
-                DataType::try_new_map(
-                    fields.field_at(0).unwrap().dtype().clone(),
-                    fields.field_at(1).unwrap().dtype().clone(),
-                )
-                .expect("Map AnyValue entries come from a valid Map")
-            },
+            Map(_) => self
+                .try_dtype()
+                .expect("Map AnyValue entries come from a valid Map"),
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),
             #[cfg(feature = "dtype-struct")]

@@ -1,4 +1,4 @@
-use polars_error::{PolarsResult, polars_ensure};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::{DataType, Field, TimeUnit};
@@ -25,14 +25,21 @@ impl MapDtype {
     ///
     /// Positional, should only be called by Arrow/Parquet readers.
     pub(crate) fn from_positional_entries(entries: &DataType) -> Option<Self> {
-        let DataType::Struct(fields) = entries else {
-            return None;
+        Self::try_from_positional_entries(entries).ok()
+    }
+
+    /// [`Self::from_positional_entries`], raising if `entries` cannot be Map entries.
+    pub(crate) fn try_from_positional_entries(entries: &DataType) -> PolarsResult<Self> {
+        let key_value = match entries {
+            DataType::Struct(fields) if fields.len() == 2 => {
+                fields.field_at(0).zip(fields.field_at(1))
+            },
+            _ => None,
         };
-        if fields.len() != 2 {
-            return None;
-        }
-        let (key, value) = (fields.field_at(0)?, fields.field_at(1)?);
-        Self::try_new(key.dtype().clone(), value.dtype().clone()).ok()
+        let Some((key, value)) = key_value else {
+            polars_bail!(InvalidOperation: "Map entries must be a Struct of two fields, got `{entries}`");
+        };
+        Self::try_new(key.dtype().clone(), value.dtype().clone())
     }
 
     /// The `Map` whose entries are `entries`, matching the `key` and `value` fields by name.
