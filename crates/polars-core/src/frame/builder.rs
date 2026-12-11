@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use polars_arrow::array::builder::ShareStrategy;
+use polars_error::constants::LENGTH_LIMIT_MSG;
 use polars_utils::IdxSize;
 
+use crate::chunked_array::ops::chunkops::CHECK_LENGTH;
 use crate::frame::DataFrame;
 use crate::frame::column::ScalarColumn;
 use crate::prelude::*;
@@ -13,6 +15,7 @@ pub struct DataFrameBuilder {
     schema: Arc<Schema>,
     builders: Vec<ColumnBuilder>,
     height: usize,
+    gather_idxs: Vec<IdxSize>,
 }
 
 struct ColumnBuilder {
@@ -20,6 +23,8 @@ struct ColumnBuilder {
     rows: Rows,
     /// The capacity `series` gets once it holds the rows.
     reserve: usize,
+    /// The last scalar that needed a series, and one row of it that shares no buffers with it.
+    unit: Option<(Scalar, Series)>,
 }
 
 /// Where the rows of a column are.
@@ -36,6 +41,7 @@ impl ColumnBuilder {
             series: SeriesBuilder::new(dtype.clone()),
             rows: Rows::Empty,
             reserve: 0,
+            unit: None,
         }
     }
 
@@ -60,22 +66,48 @@ impl ColumnBuilder {
         match std::mem::replace(&mut self.rows, Rows::Series) {
             Rows::Empty => self.series.reserve(self.reserve),
             Rows::Scalar(scalar) => {
+                let unit = self.unit_series(scalar.scalar());
                 self.series.reserve(self.reserve.max(scalar.len()));
-                self.series.subslice_extend_each_repeated(
-                    &scalar.as_single_value_series(),
-                    0,
-                    1,
-                    scalar.len(),
-                    share,
-                );
+                self.series
+                    .subslice_extend_each_repeated(&unit, 0, 1, scalar.len(), share);
             },
             Rows::Series => {},
         }
     }
 
+    /// One row of `scalar` that shares no buffers with it, kept for the next equal scalar.
+    fn unit_series(&mut self, scalar: &Scalar) -> Series {
+        // For objects `==` calls into Python.
+        let has_objects = scalar.dtype().contains_objects();
+        if let Some((last, unit)) = &self.unit
+            && !has_objects
+            && last == scalar
+        {
+            return unit.clone();
+        }
+        let mut unit = scalar.clone().into_series(PlSmallStr::EMPTY);
+        let mut last = scalar.clone();
+        // A nested value is a series, which can be a slice of a larger buffer.
+        if scalar.dtype().is_nested() && !has_objects {
+            let mut builder = SeriesBuilder::new(scalar.dtype().clone());
+            builder.subslice_extend(&unit, 0, 1, ShareStrategy::Never);
+            unit = builder.freeze(PlSmallStr::EMPTY);
+            last = ScalarColumn::from_single_value_series(unit.clone(), 1)
+                .scalar()
+                .clone();
+        }
+        self.unit = Some((last, unit.clone()));
+        unit
+    }
+
     /// Appends `length` rows of the scalar of `column` without materializing them and returns
     /// true, if every row so far equals it.
-    fn try_extend_scalar(&mut self, column: &ScalarColumn, length: usize) -> bool {
+    fn try_extend_scalar(
+        &mut self,
+        column: &ScalarColumn,
+        length: usize,
+        share: ShareStrategy,
+    ) -> bool {
         if length == 0 {
             return true;
         }
@@ -86,27 +118,26 @@ impl ColumnBuilder {
         }
         let scalar = column.scalar();
         match &mut self.rows {
+            Rows::Scalar(rows) => rows.try_append_scalar(scalar, length),
             Rows::Empty if scalar.dtype() == self.series.dtype() => {
-                let rows = ScalarColumn::new(PlSmallStr::EMPTY, scalar.clone(), length);
+                let rows = if matches!(share, ShareStrategy::Never) && scalar.dtype().is_nested() {
+                    ScalarColumn::from_single_value_series(self.unit_series(scalar), length)
+                } else {
+                    ScalarColumn::new(PlSmallStr::EMPTY, scalar.clone(), length)
+                };
                 self.rows = Rows::Scalar(rows);
                 true
             },
-            Rows::Scalar(rows) => rows.try_append_scalar(scalar, length),
             _ => false,
         }
     }
 
     /// Appends `length` rows of the scalar of `column`.
     fn extend_scalar(&mut self, column: &ScalarColumn, length: usize, share: ShareStrategy) {
-        if !self.try_extend_scalar(column, length) {
-            let scalar_as_series = column.scalar().clone().into_series(PlSmallStr::EMPTY);
-            self.series(share).subslice_extend_each_repeated(
-                &scalar_as_series,
-                0,
-                1,
-                length,
-                share,
-            );
+        if !self.try_extend_scalar(column, length, share) {
+            let unit = self.unit_series(column.scalar());
+            self.series(share)
+                .subslice_extend_each_repeated(&unit, 0, 1, length, share);
         }
     }
 
@@ -133,6 +164,7 @@ impl DataFrameBuilder {
             schema,
             builders,
             height: 0,
+            gather_idxs: Vec::new(),
         }
     }
 
@@ -142,7 +174,15 @@ impl DataFrameBuilder {
         }
     }
 
+    /// Panics for a height that a `Series` can't have.
+    fn check_height(&self) {
+        if self.height >= IdxSize::MAX as usize && CHECK_LENGTH.get() {
+            panic!("{}", LENGTH_LIMIT_MSG);
+        }
+    }
+
     pub fn freeze(self) -> DataFrame {
+        self.check_height();
         let columns = self
             .schema
             .iter_names()
@@ -160,6 +200,7 @@ impl DataFrameBuilder {
     }
 
     pub fn freeze_reset(&mut self) -> DataFrame {
+        self.check_height();
         let columns = self
             .schema
             .iter_names()
@@ -367,9 +408,20 @@ impl DataFrameBuilder {
                     let is_one_scalar = !matches!(builder.rows, Rows::Series)
                         && (sc.scalar().is_null()
                             || idxs.iter().all(|idx| (*idx as usize) < sc.len()));
-                    if !(is_one_scalar && builder.try_extend_scalar(sc, idxs.len())) {
-                        let s = sc.as_materialized_series();
-                        builder.series(share).opt_gather_extend(s, idxs, share);
+                    if is_one_scalar && builder.try_extend_scalar(sc, idxs.len(), share) {
+                        continue;
+                    }
+                    let unit = builder.unit_series(sc.scalar());
+                    let builder = builder.series(share);
+                    // Row 0 of the unit series is the scalar, and row 1 is out of its bounds.
+                    for idx_chunk in idxs.chunks(4096) {
+                        self.gather_idxs.clear();
+                        self.gather_idxs.extend(
+                            idx_chunk
+                                .iter()
+                                .map(|idx| ((*idx as usize) >= sc.len()) as IdxSize),
+                        );
+                        builder.opt_gather_extend(&unit, &self.gather_idxs, share);
                     }
                 },
             }
