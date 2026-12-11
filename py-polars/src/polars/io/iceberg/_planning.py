@@ -166,8 +166,7 @@ def plan_files(
     if not isinstance(scan, DataScan):
         return list(scan.plan_files())  # type: ignore[arg-type]
 
-    catalog = getattr(scan, "catalog", None)
-    if catalog is not None and catalog.supports_server_side_planning():
+    if _server_side_planning(scan):
         # The server assigns the deletes. PyIceberg refuses equality deletes there.
         try:
             return list(scan.plan_files())  # type: ignore[arg-type]
@@ -349,8 +348,7 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
 
     if not isinstance(scan, DataScan):
         return False
-    catalog = getattr(scan, "catalog", None)
-    if catalog is not None and catalog.supports_server_side_planning():
+    if _server_side_planning(scan):
         return False
     snapshot = scan.snapshot()
     if snapshot is None:
@@ -371,6 +369,17 @@ def applies_equality_deletes(scan: pyiceberg.table.TableScan) -> bool:
     return any(equality_delete_count(task) > 0 for task in plan_files(scan))
 
 
+def _server_side_planning(scan: Any) -> bool:
+    """Whether the catalog plans `scan` on the server."""
+    catalog = getattr(scan, "catalog", None)
+    if catalog is None:
+        return False
+    # As PyIceberg: after 0.12 it passes the table's config.
+    if hasattr(scan, "table_config"):
+        return bool(catalog.supports_server_side_planning(scan.table_config))
+    return bool(catalog.supports_server_side_planning())
+
+
 def refuse_double_partition_values(
     scan: pyiceberg.table.TableScan,
     scan_schema: pyiceberg.schema.Schema,
@@ -380,22 +389,16 @@ def refuse_double_partition_values(
     """
     Refuse equality deletes when filters or statistics use a double identity partition.
 
-    PyIceberg before 0.13 reads double partition values as float32: PyIceberg's pruning
+    PyIceberg 0.12 reads double partition values as float32: PyIceberg's pruning
     and Polars' file skipping compare these values.
     """
-    import pyiceberg
     from pyiceberg.table import DataScan
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType
 
-    from polars._utils.various import parse_version
+    from polars.io.iceberg import _maintenance
 
-    catalog = getattr(scan, "catalog", None)
-    if (
-        parse_version(pyiceberg.__version__) >= (0, 13)
-        or not isinstance(scan, DataScan)
-        or (catalog is not None and catalog.supports_server_side_planning())
-    ):
+    if not isinstance(scan, DataScan) or _server_side_planning(scan):
         return
     top_level = {f.name for f in scan_schema.fields}
     selected = [c for c in columns if c in top_level]
@@ -413,12 +416,19 @@ def refuse_double_partition_values(
         ),
         None,
     )
-    if column is not None and has_equality_deletes(
-        scan.table_metadata, scan.io, scan.snapshot_id, load_manifests
+    # The probe decodes a manifest, so it runs last.
+    if (
+        column is not None
+        and _maintenance._pyiceberg_rounds_doubles()
+        and has_equality_deletes(
+            scan.table_metadata, scan.io, scan.snapshot_id, load_manifests
+        )
     ):
         msg = (
-            "iceberg: equality deletes need pyiceberg >= 0.13 when a filter or "
-            f"statistics use the double identity partition column '{column}'"
+            "iceberg: equality deletes are not supported with this PyIceberg version "
+            "when a filter or statistics use the double identity partition column "
+            f"'{column}': it reads double partition values as float32. A PyIceberg "
+            "release with apache/iceberg-python#3808 fixes this"
         )
         raise NotImplementedError(msg)
 
