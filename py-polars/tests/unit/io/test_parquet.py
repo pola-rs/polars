@@ -7579,3 +7579,27 @@ def test_read_parquet_unrecognized_type_ignores_sorting_columns_28627() -> None:
     df = pl.read_parquet(f)
     assert not df["x"].flags["SORTED_ASC"]
     assert not df["y"].flags["SORTED_ASC"]
+
+
+@pytest.mark.parametrize("store_schema", [True, False])
+def test_read_null_without_arrow_schema(store_schema: bool) -> None:
+    table = pa.table(
+        {
+            "n": pa.nulls(2),
+            "l": pa.array([[None, None], None], type=pa.list_(pa.null())),
+            "s": pa.array([{"n": None}, None], type=pa.struct([("n", pa.null())])),
+        }
+    )
+    f = io.BytesIO()
+    pq.write_table(table, f, store_schema=store_schema)
+    expected = pl.DataFrame(
+        {"n": [None, None], "l": [[None, None], None], "s": [{"n": None}, None]},
+        schema={"n": pl.Null, "l": pl.List(pl.Null), "s": pl.Struct({"n": pl.Null})},
+    )
+
+    f.seek(0)
+    assert pl.read_parquet_schema(f) == expected.schema
+    f.seek(0)
+    assert_frame_equal(pl.read_parquet(f), expected)
+    f.seek(0)
+    assert_frame_equal(pl.scan_parquet(f, schema=expected.schema).collect(), expected)
