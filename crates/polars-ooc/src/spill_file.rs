@@ -13,7 +13,7 @@ use crate::BYTES_SPILLED_TO_DISK;
 ///   <pid>/                     <- process directory (one per OS process)
 ///     spill-<ctx>-<uuid>.ipc   <- individual spill file (unique per spill)
 /// ```
-static SPILL_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+pub(crate) static SPILL_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     let spill_dir = polars_config::config().ooc_spill_dir();
     let process_dir = spill_dir.join(std::process::id().to_string());
     create_dir_owner_only(&process_dir).unwrap_or_else(|e| {
