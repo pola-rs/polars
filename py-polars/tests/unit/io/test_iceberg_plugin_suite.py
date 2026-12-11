@@ -51,6 +51,13 @@ for _name in _XFAIL_METADATA_FILE_CACHE:
         globals()[_name], "plugin planner does not read through the PyIceberg FileIO"
     )
 
+# The plugin plans the files itself, not with PyIceberg's `plan_files`.
+test_scan_iceberg_native_reads_use_planning_file_io = _xfail_copy(
+    test_scan_iceberg_native_reads_use_planning_file_io,  # noqa: F405
+    "the plugin planner does not plan with PyIceberg",
+    raises=AssertionError,
+)
+
 # The plugin cannot read a removed metadata file: the scan falls back to the PyIceberg
 # planner, which the suite does not allow.
 test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
