@@ -12,6 +12,7 @@ from polars.exceptions import (
     SQLInterfaceError,
     SQLSyntaxError,
 )
+from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -392,6 +393,55 @@ def test_unaliased_scalar_subquery_in_select_list() -> None:
     res = pl.sql("SELECT (SELECT MAX(value) FROM df) FROM df", eager=True)
     assert res.height == 3
     assert res.to_series().to_list() == [3000, 3000, 3000]
+
+
+def test_scalar_subquery_with_limit() -> None:
+    df = pl.DataFrame({"x": range(10)})
+    small = pl.DataFrame({"y": [1, 5, 3]})
+    query = "SELECT x, (SELECT MAX(y) FROM small) AS m FROM df"
+
+    for suffix, rows in [("LIMIT 4", range(4)), ("LIMIT 2 OFFSET 3", range(3, 5))]:
+        expected = pl.DataFrame({"x": rows, "m": [5] * len(rows)})
+        out = pl.sql(f"{query} {suffix}", eager=True)
+        assert_frame_equal(out, expected)
+
+
+def test_scalar_subquery_with_head() -> None:
+    df = pl.DataFrame({"x": range(10)})
+    small = pl.DataFrame({"y": [1, 5, 3]})
+    lf = pl.sql("SELECT x, (SELECT MAX(y) FROM small) AS m FROM df", eager=False)
+    expected = pl.DataFrame({"x": range(4), "m": [5] * 4})
+    assert_frame_equal(lf.head(4).collect(), expected)
+    assert_frame_equal(lf.slice(1, 2).collect(), expected.slice(1, 2))
+
+
+def test_scalar_subquery_with_head_bounds_rows_read() -> None:
+    rows_read = 0
+
+    def source(
+        with_columns: Any, predicate: Any, n_rows: int | None, batch_size: Any
+    ) -> Any:
+        nonlocal rows_read
+        stop = 10_000 if n_rows is None else min(10_000, n_rows)
+        for start in range(0, stop, 1_000):
+            end = min(start + 1_000, stop)
+            rows_read += end - start
+            yield pl.DataFrame({"a": range(start, end)})
+
+    big = register_io_source(source, schema={"a": pl.Int64})
+    ctx = pl.SQLContext(big=big)
+    lf = ctx.execute("SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)").head(4)
+    # The slice stays above the broadcasting concat, and the large input only reads
+    # what it needs.
+    assert_frame_equal(lf.collect(engine="in-memory"), pl.DataFrame({"a": range(4)}))
+    assert rows_read == 4
+
+    # A head of one row still bounds the input, to two rows: one row could turn a
+    # height-two input into a unit-length one.
+    rows_read = 0
+    lf = ctx.execute("SELECT a FROM (SELECT a, (SELECT 1) AS c FROM big)").head(1)
+    assert_frame_equal(lf.collect(engine="in-memory"), pl.DataFrame({"a": [0]}))
+    assert 1 <= rows_read <= 2
 
 
 def test_derived_table_without_alias() -> None:
