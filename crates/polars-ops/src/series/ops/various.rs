@@ -138,6 +138,12 @@ fn is_sorted_impl(s: &Series, options: SortOptions) -> PolarsResult<bool> {
         return Ok(true);
     }
 
+    let s_len = s.len();
+    if null_count == s_len {
+        // All nulls are equal.
+        return Ok(true);
+    }
+
     let s = s.to_storage();
 
     if let Some(encoded) = row_encode_nested(s, options.descending, options.nulls_last)? {
@@ -149,11 +155,6 @@ fn is_sorted_impl(s: &Series, options: SortOptions) -> PolarsResult<bool> {
         return is_sorted_impl(&encoded, options);
     }
 
-    let s_len = s.len();
-    if null_count == s_len {
-        // All nulls are equal.
-        return Ok(true);
-    }
     // Check if nulls are in the right location.
     if null_count > 0 {
         if options.nulls_last {
