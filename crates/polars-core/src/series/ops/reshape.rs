@@ -62,14 +62,19 @@ impl Series {
     /// Wrap each element of this Series in a single-element list.
     /// A Series `[1, 2, 3]` becomes `[[1], [2], [3]]`.
     pub fn to_unit_list(&self) -> ListChunked {
-        let mut ca = ListChunked::from_chunk_iter(
-            self.name().clone(),
-            self.chunks()
-                .iter()
-                .map(|arr| array_to_unit_list(arr.clone())),
-        );
+        let chunks = self
+            .chunks()
+            .iter()
+            .map(|arr| array_to_unit_list(arr.clone()).boxed())
+            .collect();
         // SAFETY: each list wraps an unchanged, valid element of `self`.
-        unsafe { ca.set_inner_dtype(self.dtype().clone()) };
+        let mut ca = unsafe {
+            ListChunked::from_chunks_and_dtype(
+                self.name().clone(),
+                chunks,
+                DataType::List(Box::new(self.dtype().clone())),
+            )
+        };
         ca.set_fast_explode();
         ca
     }
@@ -82,22 +87,26 @@ impl Series {
         let values = s.array_ref(0);
 
         let offsets = vec![0i64, values.len() as i64];
-        let inner_type = s.dtype();
-
-        let dtype = ListArray::<i64>::default_datatype(values.dtype().clone());
+        let arrow_dtype = ListArray::<i64>::default_datatype(values.dtype().clone());
 
         // SAFETY: offsets are correct.
         let arr = unsafe {
             ListArray::new(
-                dtype,
+                arrow_dtype,
                 Offsets::new_unchecked(offsets).into(),
                 values.clone(),
                 None,
             )
         };
 
-        let mut ca = ListChunked::with_chunk(s.name().clone(), arr);
-        unsafe { ca.to_logical(inner_type.clone()) };
+        // SAFETY: the values are the chunk of a series of `s.dtype()`.
+        let mut ca = unsafe {
+            ListChunked::from_chunks_and_dtype(
+                s.name().clone(),
+                vec![arr.boxed()],
+                DataType::List(Box::new(s.dtype().clone())),
+            )
+        };
         ca.set_fast_explode();
         Ok(ca)
     }
@@ -331,6 +340,32 @@ mod test {
         let out = s.implode()?;
         assert!(expected.into_series().equals(&out.into_series()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_implode_binary_offset() -> PolarsResult<()> {
+        let s = BinaryChunked::from_slice("a".into(), &[b"x".as_slice(), b"yz".as_slice()])
+            .into_series()
+            .cast(&DataType::BinaryOffset)?;
+        let list = s.implode()?;
+        assert_eq!(
+            list.dtype(),
+            &DataType::List(Box::new(DataType::BinaryOffset))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_unit_list_binary_offset() -> PolarsResult<()> {
+        let s = BinaryChunked::from_slice("a".into(), &[b"x".as_slice(), b"yz".as_slice()])
+            .into_series()
+            .cast(&DataType::BinaryOffset)?;
+        let list = s.to_unit_list();
+        assert_eq!(
+            list.dtype(),
+            &DataType::List(Box::new(DataType::BinaryOffset))
+        );
         Ok(())
     }
 

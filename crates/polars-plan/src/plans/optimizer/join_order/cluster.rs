@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use polars_core::prelude::{PlIndexMap, PlIndexSet};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -35,7 +35,7 @@ type Renames = PlIndexMap<PlSmallStr, PlSmallStr>;
 
 pub(super) struct Leaf {
     pub(super) node: Node,
-    pub(super) schema: SchemaRef,
+    pub(super) schema: Arc<Schema>,
     pub(super) stats: NodeStats,
 }
 
@@ -84,7 +84,7 @@ pub(super) struct Cluster {
     pub(super) classes_by_leaf: Vec<Vec<usize>>,
     /// Schema of the cluster root before reordering. The rebuilt plan is projected
     /// back to it.
-    pub(super) output_schema: SchemaRef,
+    pub(super) output_schema: Arc<Schema>,
     /// Reads of [`output_schema`](Self::output_schema)'s columns under the names the
     /// leaves carry, aliased back. Empty unless a leaf was renamed.
     pub(super) restore: Vec<ExprIR>,
@@ -409,7 +409,7 @@ fn disambiguated(leaf: usize, name: &PlSmallStr) -> PlSmallStr {
 /// Per leaf, the renames pulling its share of a name held by several leaves apart.
 ///
 /// A leaf holding no shared name gets an empty map, which is a no-op to apply.
-fn collision_renames(schemas: &[SchemaRef]) -> Vec<Renames> {
+fn collision_renames(schemas: &[Arc<Schema>]) -> Vec<Renames> {
     let mut holders: PlIndexMap<&PlSmallStr, usize> = PlIndexMap::default();
     for schema in schemas {
         for name in schema.iter_names() {
@@ -773,11 +773,11 @@ fn compose_renames(
 /// `None` if it cannot, which leaves the cluster alone.
 fn rename_leaf(
     node: Node,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     renames: &Renames,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
-) -> Option<(Node, SchemaRef)> {
+) -> Option<(Node, Arc<Schema>)> {
     if !schema.iter_names().any(|name| renames.contains_key(name)) {
         return Some((node, schema));
     }
@@ -894,7 +894,10 @@ fn same_settings(a: &JoinOptionsIR, b: &JoinOptionsIR) -> bool {
 /// names are the exception: they are folded into one column rather than suffixed.
 ///
 /// [`collision_renames`] pulls the holders apart so that this holds.
-fn column_names_are_unambiguous(schemas: &[SchemaRef], coalesced: &PlIndexSet<PlSmallStr>) -> bool {
+fn column_names_are_unambiguous(
+    schemas: &[Arc<Schema>],
+    coalesced: &PlIndexSet<PlSmallStr>,
+) -> bool {
     let total: usize = schemas.iter().map(|s| s.len()).sum();
     let mut seen = PlIndexSet::with_capacity_and_hasher(total, Default::default());
     schemas
@@ -912,7 +915,7 @@ fn column_names_are_unambiguous(schemas: &[SchemaRef], coalesced: &PlIndexSet<Pl
 /// Every holder of a name must belong to the same equality class; otherwise
 /// reordering could fold away a column that the original joins kept.
 fn coalesce_keys(
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
     edges: &[Edge],
     expr_arena: &Arena<AExpr>,
 ) -> Option<PlIndexSet<PlSmallStr>> {
@@ -942,7 +945,7 @@ fn coalesce_keys(
 /// between its input columns.
 fn key_equivalence_classes(
     edges: &mut Vec<Edge>,
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
     expr_arena: &mut Arena<AExpr>,
 ) -> Vec<Vec<ColumnKey>> {
     let mut columns: PlIndexMap<Origin, usize> = PlIndexMap::default();
@@ -996,7 +999,7 @@ fn folds_into_one_column(
     name: &PlSmallStr,
     holders: &[usize],
     edges: &[&Edge],
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
 ) -> bool {
     let mut parent: Vec<usize> = (0..schemas.len()).collect();
     for edge in edges {

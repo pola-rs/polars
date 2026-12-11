@@ -9,6 +9,7 @@ use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
+use crate::disk_space::{disk_budget_bytes, has_free_space_for};
 use crate::spill_context::ParameterFreeSpillContext;
 use crate::spill_file::SpillFile;
 use crate::{
@@ -45,9 +46,9 @@ impl Spillable for DataFrame {
             .spawn(async move {
                 let size = buf.len() as u64;
                 let spill_file = SpillFile::new(&context_id, "ipc", size);
-                if BYTES_SPILLED_TO_DISK.fetch_add(size).saturating_add(size)
-                    > polars_config::config().ooc_disk_budget_bytes()
-                {
+                let over_budget = BYTES_SPILLED_TO_DISK.fetch_add(size).saturating_add(size)
+                    > disk_budget_bytes();
+                if over_budget || !has_free_space_for(size) {
                     spill_file.creation_aborted();
                     polars_error::abort::polars_abort_ooc_out_of_disk();
                 }

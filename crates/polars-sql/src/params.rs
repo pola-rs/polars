@@ -116,7 +116,7 @@ fn sql_literal(value: &AnyValue) -> Option<SQLExpr> {
             SQLExpr::Dictionary(
                 values
                     .iter()
-                    .zip(fields)
+                    .zip(fields.iter_field_refs())
                     .map(|(v, field)| {
                         Some(DictionaryField {
                             key: Ident::with_quote('\'', field.name.as_str()),

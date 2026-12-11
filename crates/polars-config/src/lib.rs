@@ -92,7 +92,11 @@ const OOC_MEMORY_GRANT_FRACTION: &str = "POLARS_OOC_MEMORY_GRANT_FRACTION";
 const DEFAULT_OOC_MEMORY_GRANT_FRACTION: f64 = 0.75;
 
 const OOC_DISK_BUDGET_MB: &str = "POLARS_OOC_DISK_BUDGET_MB";
-const DEFAULT_OOC_DISK_BUDGET_MB: u64 = 64 * 1000; // 64 GB
+/// Sentinel meaning "env var not set", the budget is then derived from the free disk space.
+const OOC_DISK_BUDGET_AUTO: u64 = u64::MAX;
+
+const OOC_MIN_FREE_DISK_MB: &str = "POLARS_OOC_MIN_FREE_DISK_MB";
+const DEFAULT_OOC_MIN_FREE_DISK_MB: u64 = 1000; // 1 GB
 
 const OOC_SPILL_MIN_BYTES: &str = "POLARS_OOC_SPILL_MIN_BYTES";
 const DEFAULT_OOC_SPILL_MIN_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -233,6 +237,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     OOC_MEMORY_PREFETCH_FRACTION,
     OOC_MEMORY_GRANT_FRACTION,
     OOC_DISK_BUDGET_MB,
+    OOC_MIN_FREE_DISK_MB,
     OOC_SPILL_MIN_BYTES,
     OOC_MAX_PARALLEL_SPILL_TASKS,
     OOC_MAX_PARALLEL_PREFETCH_TASKS,
@@ -286,6 +291,7 @@ pub struct Config {
     ooc_memory_prefetch_fraction: AtomicU64,
     ooc_memory_grant_fraction: AtomicU64,
     ooc_disk_budget_bytes: AtomicU64,
+    ooc_min_free_disk_bytes: AtomicU64,
     ooc_spill_min_bytes: AtomicU64,
     ooc_max_parallel_spill_tasks: AtomicU64,
     ooc_max_parallel_prefetch_tasks: AtomicU64,
@@ -352,8 +358,9 @@ impl Config {
                 DEFAULT_OOC_MEMORY_PREFETCH_FRACTION.to_bits(),
             ),
             ooc_memory_grant_fraction: AtomicU64::new(DEFAULT_OOC_MEMORY_GRANT_FRACTION.to_bits()),
-            ooc_disk_budget_bytes: AtomicU64::new(
-                DEFAULT_OOC_DISK_BUDGET_MB.saturating_mul(1_000_000),
+            ooc_disk_budget_bytes: AtomicU64::new(OOC_DISK_BUDGET_AUTO),
+            ooc_min_free_disk_bytes: AtomicU64::new(
+                DEFAULT_OOC_MIN_FREE_DISK_MB.saturating_mul(1_000_000),
             ),
             ooc_spill_min_bytes: AtomicU64::new(DEFAULT_OOC_SPILL_MIN_BYTES),
             ooc_max_parallel_spill_tasks: AtomicU64::new(DEFAULT_OOC_MAX_PARALLEL_SPILL_TASKS),
@@ -592,7 +599,12 @@ impl Config {
             ),
             OOC_DISK_BUDGET_MB => self.ooc_disk_budget_bytes.store(
                 val.and_then(|x| parse::parse_u64(var, x))
-                    .unwrap_or(DEFAULT_OOC_DISK_BUDGET_MB)
+                    .map_or(OOC_DISK_BUDGET_AUTO, |mb| mb.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            ),
+            OOC_MIN_FREE_DISK_MB => self.ooc_min_free_disk_bytes.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OOC_MIN_FREE_DISK_MB)
                     .saturating_mul(1_000_000),
                 Ordering::Relaxed,
             ),
@@ -886,9 +898,19 @@ impl Config {
         self.ooc_memory_grant_budget_bytes.load(Ordering::Relaxed)
     }
 
+    /// `POLARS_OOC_DISK_BUDGET_MB`, or `None` if it is not set.
     #[inline(always)]
-    pub fn ooc_disk_budget_bytes(&self) -> u64 {
-        self.ooc_disk_budget_bytes.load(Ordering::Relaxed)
+    pub fn ooc_disk_budget_bytes(&self) -> Option<u64> {
+        match self.ooc_disk_budget_bytes.load(Ordering::Relaxed) {
+            OOC_DISK_BUDGET_AUTO => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    /// The least disk space spilling leaves free in the spill directory.
+    #[inline(always)]
+    pub fn ooc_min_free_disk_bytes(&self) -> u64 {
+        self.ooc_min_free_disk_bytes.load(Ordering::Relaxed)
     }
 
     #[inline(always)]

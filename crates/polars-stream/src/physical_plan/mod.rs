@@ -10,7 +10,7 @@ use polars_core::frame::DataFrame;
 ))]
 use polars_core::prelude::DataType;
 use polars_core::prelude::{IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
 use polars_expr::hash_keys::KeyRange;
@@ -25,7 +25,7 @@ use polars_plan::dsl::StrptimeOptions;
 use polars_plan::dsl::deletion::DeletionFilesList;
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnsUdf, ExtraColumnsPolicy, FileSinkOptions, MissingColumnsPolicy,
-    PartitionedSinkOptionsIR, PredicateFileSkip, ScanSources, TableStatistics,
+    PartitionedSinkOptionsIR, PredicateFileSkip, ScanSources, SourceMetadata, TableStatistics,
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
@@ -445,11 +445,11 @@ pub enum PhysNodeKind {
         /// Columns to project from the file.
         file_projection_builder: ProjectionBuilder,
         /// Final output schema of morsels being sent out of MultiScan, as seen by the predicate.
-        output_schema: SchemaRef,
+        output_schema: Arc<Schema>,
         /// If set, the schema of the morsels actually sent out of MultiScan: `output_schema`
         /// without the columns that are only read to evaluate `predicate`. Set by
         /// `fuse_drops`.
-        output_schema_after_predicate: Option<SchemaRef>,
+        output_schema_after_predicate: Option<Arc<Schema>>,
 
         row_index: Option<RowIndex>,
         pre_slice: Option<Slice>,
@@ -458,6 +458,8 @@ pub enum PhysNodeKind {
 
         hive_parts: Option<HivePartitionsDf>,
         include_file_paths: Option<PlSmallStr>,
+        file_row_position: Option<PlSmallStr>,
+        source_metadata: Box<SourceMetadata>,
         cast_columns_policy: CastColumnsPolicy,
         extra_columns_policy: ExtraColumnsPolicy,
         missing_columns_policy: MissingColumnsPolicy,
@@ -467,7 +469,7 @@ pub enum PhysNodeKind {
         table_statistics: Option<TableStatistics>,
 
         /// Schema of columns contained in the file. Does not contain external columns (e.g. hive / row_index).
-        file_schema: SchemaRef,
+        file_schema: Arc<Schema>,
         disable_morsel_split: bool,
         /// If false, rows within a file may be emitted in any order.
         maintain_order: bool,
@@ -539,7 +541,7 @@ pub enum PhysNodeKind {
         /// The output schema before a following drop of columns was fused into this join, if
         /// one was. With a fused predicate, the columns dropped are still gathered to evaluate it
         /// but are not output.
-        pre_drop_schema: Option<SchemaRef>,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     MergeJoin {
@@ -553,7 +555,7 @@ pub enum PhysNodeKind {
         nulls_last: bool,
         keys_row_encoded: bool,
         args: JoinArgs,
-        pre_drop_schema: Option<SchemaRef>,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     SemiAntiJoin {
@@ -571,7 +573,7 @@ pub enum PhysNodeKind {
         key_ranges: Vec<KeyRange>,
         /// The output schema before a following drop of columns was fused into this join, if
         /// one was.
-        pre_drop_schema: Option<SchemaRef>,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     CrossJoin {
@@ -579,7 +581,7 @@ pub enum PhysNodeKind {
         input_right: PhysStream,
         args: JoinArgs,
         /// The predicate and the joined schema before the filter's projection.
-        fused_predicate: Option<(ExprIR, SchemaRef)>,
+        fused_predicate: Option<(ExprIR, Arc<Schema>)>,
     },
 
     AsOfJoin {
@@ -592,7 +594,7 @@ pub enum PhysNodeKind {
         by_descending: Option<Vec<bool>>,
         by_nulls_last: Option<Vec<bool>>,
         args: JoinArgs,
-        pre_drop_schema: Option<SchemaRef>,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     #[cfg(feature = "iejoin")]
@@ -606,7 +608,7 @@ pub enum PhysNodeKind {
         descending: bool,
         args: JoinArgs,
         options: polars_defs::join::IEJoinOptions,
-        pre_drop_schema: Option<SchemaRef>,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     /// Generic fallback for (as-of-yet) unsupported streaming joins.
@@ -630,7 +632,7 @@ pub enum PhysNodeKind {
     /// Frames held by a recursive query, which stay spillable while they are read.
     SpillFrameSource {
         frames: Arc<[polars_ooc::SpillFrame]>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
 
     /// Recursive query: collects the anchor and the caches the step reads, then runs the step
@@ -1117,6 +1119,10 @@ fn fuse_drops(
             let len_before_drop = projection.as_ref().map_or(len_before_drop, |(_, len)| *len);
             *projection = Some((Vec::from_iter(columns.keys().cloned()), len_before_drop));
 
+            let input_schema = input_node.output_schema_mut(0);
+            *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
+        } else if let PhysNodeKind::InMemorySource { df, .. } = input_node.kind_mut() {
+            *df = Arc::new(df.select(columns.keys().cloned()).unwrap());
             let input_schema = input_node.output_schema_mut(0);
             *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
         } else if let PhysNodeKind::MultiScan {

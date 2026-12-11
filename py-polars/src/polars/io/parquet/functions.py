@@ -552,6 +552,8 @@ def scan_parquet(
     _row_count: tuple[int, int] | None = None,
     _source_sizes: Sequence[int] | None = None,
     _resolve_heavy_sources: int | None = None,
+    _file_row_position: str | None = None,
+    _file_ids: tuple[str, Sequence[int]] | None = None,
 ) -> LazyFrame:
     """
     Lazily read from a local or cloud-hosted parquet file (or files).
@@ -765,6 +767,8 @@ def scan_parquet(
             extra_columns=extra_columns,
             missing_columns=missing_columns,
             include_file_paths=include_file_paths,
+            file_row_position=_file_row_position,
+            file_ids=_file_ids,
             glob=glob,
             expand_paths=_expand_paths,
             hidden_file_prefix=(

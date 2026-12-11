@@ -11535,10 +11535,12 @@ def _add_position_deletes(
     path_bounds: bool = True,
     deletion_vectors: bool = False,
     stale_deletion_vectors: dict[str, list[int]] | None = None,
+    referenced_data_file: bool = False,
     row_bounds: dict[int, tuple[bytes, bytes]] | None = None,
     summary: dict[str, str] | None = None,
     equality_ids: list[int] | None = None,
     branch: str = "main",
+    file_format: Any = None,
 ) -> Any:
     """
     Commit a snapshot to `branch` adding one position delete file per data file.
@@ -11558,6 +11560,9 @@ def _add_position_deletes(
     `referenced_data_file` set and no `file_path` bounds, as Iceberg Java writes them.
     `stale_deletion_vectors` adds another deletion vector of the data file before it,
     in the same Puffin file, which the delete file entry does not reference.
+    With `referenced_data_file`, Parquet delete files of one data file set
+    `referenced_data_file` (in a format version 3 manifest). `file_format` only labels
+    the Parquet delete files.
 
     PyIceberg cannot write merge-on-read deletes, so the delete files, the delete
     manifest and the manifest list are written with its low-level writers.
@@ -11589,7 +11594,7 @@ def _add_position_deletes(
         @property
         def version(self) -> Any:
             # Format version 3 data files hold `referenced_data_file`.
-            return 3 if deletion_vectors else 2
+            return 3 if deletion_vectors or referenced_data_file else 2
 
         def new_writer(self) -> Any:
             return AvroOutputFile[ManifestEntry](
@@ -11710,7 +11715,14 @@ def _add_position_deletes(
             ),
             local_path,
         )
+        assert not (referenced_data_file and single_delete_file)
         data_file = DataFile.from_args(
+            _table_format_version=3 if referenced_data_file else 2,
+            **(
+                {"referenced_data_file": next(iter(group))}
+                if referenced_data_file
+                else {}
+            ),
             content=(
                 DataFileContent.POSITION_DELETES
                 if equality_ids is None
@@ -11718,7 +11730,7 @@ def _add_position_deletes(
             ),
             equality_ids=equality_ids,
             file_path=path,
-            file_format=FileFormat.PARQUET,
+            file_format=FileFormat.PARQUET if file_format is None else file_format,
             partition=Record() if partition is None else partition,
             record_count=len(rows),
             file_size_in_bytes=Path(local_path).stat().st_size,
@@ -11918,14 +11930,23 @@ def _add_equality_deletes(
     file_format: Any = None,
     without_sequence_number: bool = False,
     data_file_format: Any = None,
+    record_count: int | None = None,
+    data_record_count: int | None = None,
+    data_partition: Any = None,
+    data_without_sequence_number: bool = False,
+    data_spec_id: int | None = None,
 ) -> Any:
     """
     Commit a snapshot adding an equality delete file holding `rows`.
 
     Without `partition`, the delete is global. `data` adds a data file in the same
-    snapshot (same sequence number); `position_deletes` maps "data" (that file) or a
-    data file path to deleted positions. `file_format` and `data_file_format` only label
-    the files. PyIceberg cannot write delete files, so this uses its low-level writers.
+    snapshot (same sequence number), in `data_partition` (default: `partition`) of
+    spec `data_spec_id` (default: the delete's), or as an existing entry without
+    sequence number with `data_without_sequence_number`. `position_deletes` maps
+    "data" (that file) or a data file path to deleted positions.
+    `file_format` and `data_file_format` only label the files, `record_count` and
+    `data_record_count` replace their record counts. PyIceberg cannot write delete
+    files, so this uses its low-level writers.
     """
     import uuid
 
@@ -11970,6 +11991,12 @@ def _add_equality_deletes(
                 return entry
             return super().prepare_entry(entry)
 
+    class DataManifestWriter(ManifestWriterV2):  # type: ignore[misc]
+        def prepare_entry(self, entry: ManifestEntry) -> ManifestEntry:
+            if data_without_sequence_number:
+                return entry
+            return super().prepare_entry(entry)
+
     spec = tbl.specs()[tbl.spec().spec_id if spec_id is None else spec_id]
     partition = Record() if partition is None else partition
     parent = tbl.current_snapshot()
@@ -11984,10 +12011,12 @@ def _add_equality_deletes(
         pq.write_table(t.cast(schema), local)
         return path, Path(local).stat().st_size
 
-    def manifest(writer_cls: Any, files: list[Any], existing: bool = False) -> Any:
+    def manifest(
+        writer_cls: Any, files: list[Any], existing: bool = False, of_spec: Any = None
+    ) -> Any:
         path = f"{tbl.location()}/metadata/{uuid.uuid4()}-m.avro"
         with writer_cls(
-            spec=spec,
+            spec=spec if of_spec is None else of_spec,
             schema=tbl.schema(),
             output_file=tbl.io.new_output(path),
             snapshot_id=snapshot_id,
@@ -12031,7 +12060,7 @@ def _add_equality_deletes(
         file_path=path,
         file_format=FileFormat.PARQUET if file_format is None else file_format,
         partition=partition,
-        record_count=rows.num_rows,
+        record_count=rows.num_rows if record_count is None else record_count,
         file_size_in_bytes=size,
         **metrics,
     )
@@ -12049,12 +12078,22 @@ def _add_equality_deletes(
             file_format=FileFormat.PARQUET
             if data_file_format is None
             else data_file_format,
-            partition=partition,
-            record_count=data.num_rows,
+            partition=partition if data_partition is None else data_partition,
+            record_count=data.num_rows
+            if data_record_count is None
+            else data_record_count,
             file_size_in_bytes=data_size,
         )
-        data_file.spec_id = spec.spec_id
-        new_manifests.append(manifest(ManifestWriterV2, [data_file]))
+        data_spec = spec if data_spec_id is None else tbl.specs()[data_spec_id]
+        data_file.spec_id = data_spec.spec_id
+        new_manifests.append(
+            manifest(
+                DataManifestWriter,
+                [data_file],
+                existing=data_without_sequence_number,
+                of_spec=data_spec,
+            )
+        )
 
         position_files = []
         for target, positions in (position_deletes or {}).items():
@@ -12080,16 +12119,18 @@ def _add_equality_deletes(
         format_version=2,
         output_file=tbl.io.new_output(list_path),
         snapshot_id=snapshot_id,
-        parent_snapshot_id=parent.snapshot_id,
+        parent_snapshot_id=None if parent is None else parent.snapshot_id,
         sequence_number=sequence_number,
         avro_compression="deflate",
     ) as list_writer:
-        list_writer.add_manifests([*new_manifests, *parent.manifests(tbl.io)])
+        list_writer.add_manifests(
+            [*new_manifests, *([] if parent is None else parent.manifests(tbl.io))]
+        )
 
     snapshot = Snapshot.model_validate(
         {
             "snapshot-id": snapshot_id,
-            "parent-snapshot-id": parent.snapshot_id,
+            "parent-snapshot-id": None if parent is None else parent.snapshot_id,
             "sequence-number": sequence_number,
             "manifest-list": list_path,
             "summary": Summary(
@@ -12159,6 +12200,395 @@ def _keys(*values: int | None) -> Any:
     import pyarrow as pa
 
     return pa.table({"k": pa.array(values, pa.int64())})
+
+
+# Tables with equality deletes, with their live rows: `name -> builder(tmp_path)`. Also
+# planned by both planners and checked against the manifests in
+# `test_iceberg_plugin.py`.
+EQUALITY_FIXTURES: dict[str, Callable[[Path], tuple[Any, list[tuple[Any, ...]]]]] = {}
+
+
+def _equality_fixture(f: Any) -> Any:
+    EQUALITY_FIXTURES[f.__name__.removeprefix("_eq_")] = f
+    return f
+
+
+@_equality_fixture
+def _eq_basic(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, None], "v": ["a", "b", "c", "n"]}))
+    tbl = _add_equality_deletes(tbl, _keys(2, None), [1])
+    tbl = _add_equality_deletes(
+        tbl, _keys(3), [1], data=pa.table({"k": [3], "v": ["d"]})
+    )
+    tbl.append(pa.table({"k": [4], "v": ["e"]}))
+    return tbl, [(1, "a"), (3, "d"), (4, "e")]
+
+
+@_equality_fixture
+def _eq_scopes(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+    )
+    tbl.append(pa.table({"k": [1, 2], "p": ["a", "a"]}))
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(pa.table({"k": [1, 2, 3, 1, 2, 3], "p": ["a"] * 3 + ["b"] * 3}))
+    # Partition `a` of spec 1, every partition (spec 0), and partition `b` on (k, p).
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], spec_id=1, partition=Record("a"))
+    tbl = _add_equality_deletes(tbl, _keys(2), [1], spec_id=0)
+    tbl = _add_equality_deletes(
+        tbl,
+        pa.table({"k": pa.array([3], pa.int64()), "p": ["b"]}),
+        [2, 1],
+        spec_id=1,
+        partition=Record("b"),
+    )
+    return tbl, [(1, "a"), (3, "a"), (1, "b")]
+
+
+@_equality_fixture
+def _eq_two_specs(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "p", StringType()),
+            NestedField(3, "q", StringType()),
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+    )
+    rows = {"p": ["a", "a"], "q": ["a", "a"]}
+    tbl.append(pa.table({"k": [1, 2], **rows}))
+    with tbl.update_spec() as update:
+        update.remove_field("p")
+        update.add_identity("q")
+    tbl.append(pa.table({"k": [3, 4], **rows}))
+    # Partition `a` of spec 1, not of spec 0: equal tuples of two specs.
+    tbl = _add_equality_deletes(tbl, _keys(1, 3), [1], spec_id=1, partition=Record("a"))
+    return tbl, [(1, "a", "a"), (2, "a", "a"), (4, "a", "a")]
+
+
+@_equality_fixture
+def _eq_dropped_key(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64())}))
+    with tbl.update_schema() as update:
+        update.add_column("k", IntegerType())
+    tbl.append(
+        pa.table(
+            {
+                "id": pa.array([3, 4, 5], pa.int64()),
+                "k": pa.array([10, 20, 30], pa.int32()),
+            }
+        )
+    )
+    # The key reads as null in the first file.
+    tbl = _add_equality_deletes(
+        tbl, pa.table({"k": pa.array([20, None], pa.int32())}), [2]
+    )
+    with tbl.update_schema() as update:
+        update.update_column("k", LongType())
+    tbl = _add_equality_deletes(tbl, pa.table({"k": pa.array([30], pa.int64())}), [2])
+    with tbl.update_schema() as update:
+        update.rename_column("k", "kk")
+    with tbl.update_schema() as update:
+        update.delete_column("kk")
+    # A new column takes the dropped key's name.
+    with tbl.update_schema() as update:
+        update.add_column("kk", StringType())
+    tbl.append(pa.table({"id": pa.array([6], pa.int64()), "kk": ["x"]}))
+    return tbl, [(3, None), (6, "x")]
+
+
+@_equality_fixture
+def _eq_position_and_vector(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", "c", "d"]}))
+    path = next(iter(tbl.scan().plan_files())).file.file_path
+    tbl = _add_position_deletes(tbl, {path: [0]}, deletion_vectors=True)
+    tbl = _add_equality_deletes(tbl, _keys(3), [1])
+    # An upsert: the equality delete removes the old row, the position delete `new 1`.
+    tbl = _add_equality_deletes(
+        tbl,
+        _keys(4),
+        [1],
+        data=pa.table({"k": [4, 4], "v": ["new 1", "new 2"]}),
+        position_deletes={"data": [0]},
+    )
+    return tbl, [(2, "b"), (4, "new 2")]
+
+
+@_equality_fixture
+def _eq_void_spec(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "p", StringType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+        properties={"format-version": "1"},
+    )
+    tbl.append(pa.table({"k": [1, 1, 2], "p": ["a", "b", "a"]}))
+    # A v1 table keeps a removed partition field as `void`.
+    with tbl.update_spec() as update:
+        update.remove_field("p")
+    with tbl.transaction() as tx:
+        tx.upgrade_table_version(format_version=2)
+    tbl.refresh()
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record(None))
+    return tbl, [(2, "a")]
+
+
+@_equality_fixture
+def _eq_zero_records(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.manifest import FileFormat
+
+    tbl = _equality_table(tmp_path)
+    # Neither planner plans a data file without records, nor checks an equality delete
+    # without records (here also without sequence number).
+    tbl = _add_equality_deletes(
+        tbl,
+        _keys(),
+        [1],
+        data=pa.table({"k": pa.array([], pa.int64()), "v": pa.array([], pa.string())}),
+        without_sequence_number=True,
+    )
+    # Applies only to the file without records, so its format is not refused.
+    tbl = _add_equality_deletes(tbl, _keys(1), [1], file_format=FileFormat.AVRO)
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    return tbl, [(1, "a"), (2, "b")]
+
+
+@_equality_fixture
+def _eq_unknown_counts(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    # Some writers record -1 for an unknown count.
+    tbl = _add_equality_deletes(
+        tbl,
+        _keys(2),
+        [1],
+        record_count=-1,
+        data=pa.table({"k": [4, 5], "v": ["d", "e"]}),
+        data_record_count=-1,
+    )
+    tbl = _add_equality_deletes(tbl, _keys(5), [1])
+    return tbl, [(1, "a"), (3, "c"), (4, "d")]
+
+
+@_equality_fixture
+def _eq_rewritten_manifests(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+
+    from polars.io.iceberg._maintenance import rewrite_manifests
+
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    tbl.append(pa.table({"k": [3, 4], "v": ["c", "d"]}))
+    tbl = _add_equality_deletes(tbl, _keys(1, 3), [1])
+    # The rewritten entries keep sequence numbers 1 and 2 in a manifest of sequence 4.
+    assert rewrite_manifests(tbl)[0] == 2
+    tbl.refresh()
+    tbl = _add_equality_deletes(tbl, _keys(2), [1])
+    return tbl, [(4, "d")]
+
+
+@_equality_fixture
+def _eq_transforms(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "v", StringType()),
+            NestedField(3, "n", IntegerType()),
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(3, 1000, BucketTransform(4), "n_bucket")
+        ),
+    )
+    bucket = BucketTransform(4).transform(IntegerType())
+    rows = [(1, "a1", 1), (2, "b1", 2), (3, "a2", 3), (4, "b2", 4)]
+    tbl.append(
+        pa.table(
+            {
+                "k": [r[0] for r in rows],
+                "v": [r[1] for r in rows],
+                "n": pa.array([r[2] for r in rows], pa.int32()),
+            }
+        )
+    )
+    tbl = _add_equality_deletes(
+        tbl, _keys(1, 2, 3, 4), [1], partition=Record(bucket(1))
+    )
+    with tbl.update_spec() as update:
+        update.add_field("v", TruncateTransform(1), "v_trunc")
+    tbl.append(
+        pa.table({"k": [5, 6], "v": ["a3", "b3"], "n": pa.array([5, 5], pa.int32())})
+    )
+    tbl = _add_equality_deletes(tbl, _keys(5, 6), [1], partition=Record(bucket(5), "a"))
+    live = [r for r in rows if bucket(r[2]) != bucket(1)]
+    return tbl, [*live, (6, "b3", 5)]
+
+
+@_equality_fixture
+def _eq_decimal_partition(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "d", DecimalType(9, 2))
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "d")),
+    )
+    tbl.append(
+        pa.table(
+            {"k": [1, 2], "d": pa.array([D("1.00"), D("2.00")], pa.decimal128(9, 2))}
+        )
+    )
+    # Partition values of the wider type take more bytes.
+    with tbl.update_schema() as update:
+        update.update_column("d", DecimalType(10, 2))
+    tbl = _add_equality_deletes(tbl, _keys(1, 2), [1], partition=Record(D("1.00")))
+    return tbl, [(2, D("2.00"))]
+
+
+@_equality_fixture
+def _eq_key_types(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    from pyiceberg.typedef import Record
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()), NestedField(2, "v", StringType())
+        ),
+    )
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    md_path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    md = json.loads(md_path.read_text())
+    md["schemas"][-1]["fields"] += [
+        {"id": 3, "name": "u", "required": False, "type": "uuid", "initial-default": "00000000-0000-0000-0000-000000000001"},
+        {"id": 4, "name": "f", "required": False, "type": "fixed[2]", "initial-default": "4142"},
+        {"id": 5, "name": "t", "required": False, "type": "time", "initial-default": "11:30:00"},
+        {"id": 6, "name": "d", "required": False, "type": "decimal(9, 2)", "initial-default": "1.50"},
+        {"id": 7, "name": "ts", "required": False, "type": "timestamp", "initial-default": "2025-01-01T00:00:00"},
+    ]  # fmt: skip
+    md["last-column-id"] = 7
+    # Spec 1: identity(d). Files of spec 0 take the initial-default of `d`.
+    md["partition-specs"].append(
+        {
+            "spec-id": 1,
+            "fields": [
+                {"source-id": 6, "field-id": 1000, "name": "d", "transform": "identity"}
+            ],
+        }
+    )
+    md["default-spec-id"] = 1
+    md["last-partition-id"] = 1000
+    md_path.write_text(json.dumps(md))
+    tbl = catalog.load_table(tbl.name())
+
+    u = uuid.UUID(int=1).bytes
+    defaults = (u, b"AB", time(11, 30), D("1.50"), datetime(2025, 1, 1))
+
+    def key(k: int, d: D | None) -> Any:
+        return pa.table(
+            {
+                "k": pa.array([k], pa.int64()),
+                "u": pa.array([u], pa.binary(16)),
+                "f": pa.array([b"AB"], pa.binary(2)),
+                "t": pa.array([time(11, 30)], pa.time64("us")),
+                "d": pa.array([d], pa.decimal128(9, 2)),
+                "ts": pa.array([datetime(2025, 1, 1)], pa.timestamp("us")),
+            }
+        )
+
+    ids = [1, 3, 4, 5, 6, 7]
+    # Every key but `k` takes its initial-default in the first file.
+    tbl = _add_equality_deletes(tbl, key(1, D("1.50")), ids, spec_id=0)
+    # Files of partitions d = 2.50 and d = null, without the columns `u` to `ts`.
+    no_keys = {"k": pa.array([5, 6], pa.int64()), "v": ["e", "f"]}
+    tbl = _add_equality_deletes(
+        tbl,
+        key(99, D("2.50")),
+        ids,
+        partition=Record(D("2.50")),
+        data=pa.table(no_keys),
+    )
+    no_keys = {"k": pa.array([7, 8], pa.int64()), "v": ["g", "h"]}
+    tbl = _add_equality_deletes(
+        tbl, key(99, None), ids, partition=Record(None), data=pa.table(no_keys)
+    )
+    tbl = _add_equality_deletes(
+        tbl, key(5, D("2.50")), ids, partition=Record(D("2.50"))
+    )
+    # A null partition value is not replaced by the initial-default.
+    tbl = _add_equality_deletes(tbl, key(7, D("1.50")), ids, spec_id=0)
+    tbl = _add_equality_deletes(tbl, key(8, None), ids, partition=Record(None))
+    u_, f, t, d, ts = defaults
+    return tbl, [
+        (2, "b", u_, f, t, d, ts),
+        (6, "f", u_, f, t, D("2.50"), ts),
+        (7, "g", u_, f, t, None, ts),
+    ]
+
+
+@_equality_fixture
+def _eq_name_mapping(tmp_path: Path) -> tuple[Any, list[tuple[Any, ...]]]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tbl = _equality_table(tmp_path)
+    # A file without field IDs, read with the table's name mapping.
+    path = tmp_path / "plain.parquet"
+    pq.write_table(pa.table({"k": pa.array([1, 2], pa.int64()), "v": ["a", "b"]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    tbl = _add_equality_deletes(tbl, _keys(1), [1])
+    return tbl, [(2, "b")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("name", sorted(EQUALITY_FIXTURES))
+def test_scan_iceberg_equality_deletes_fixtures(tmp_path: Path, name: str) -> None:
+    tbl, expect = EQUALITY_FIXTURES[name](tmp_path)
+
+    q = pl.scan_iceberg(tbl)
+    out = q.collect()
+    assert sorted(out.rows(), key=repr) == sorted(expect, key=repr)
+    assert q.select(pl.len()).collect().item() == len(expect)
+    # Slices and row indices follow the order of a full read.
+    assert_frame_equal(q.head(2).collect(), out.head(2))
+    assert_frame_equal(q.tail(2).collect(), out.tail(2))
+    assert_frame_equal(q.with_row_index().collect(), out.with_row_index())
 
 
 @pytest.mark.write_disk

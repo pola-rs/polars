@@ -15,7 +15,7 @@ pub(crate) struct PythonScanExec {
 
 impl PythonScanExec {
     /// Get the output schema. E.g. the schema the plugins produce, not consume.
-    fn get_schema(&self) -> &SchemaRef {
+    fn get_schema(&self) -> &Arc<Schema> {
         self.options
             .output_schema
             .as_ref()

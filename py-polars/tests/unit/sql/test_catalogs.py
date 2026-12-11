@@ -8011,8 +8011,11 @@ def test_catalog_time_travel_in_statements(
 def test_catalog_time_travel_branch_schema(
     lake: CountingCatalog, plmonkeypatch: PlMonkeyPatch, mode: str
 ) -> None:
+    # A plugin with only `iceberg.v1` reads a snapshot with its own schema only.
+    v1_plugin = False
     if mode in ("default", "plugin"):
-        pytest.importorskip("polars_iceberg")
+        plugin = pytest.importorskip("polars_iceberg")
+        v1_plugin = "polars.io_plugin.iceberg.v2" not in plugin._polars_io_plugin_ids
     plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER", raising=False)
     if mode in ("pyiceberg", "plugin"):
         plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", mode)
@@ -8053,9 +8056,8 @@ def test_catalog_time_travel_branch_schema(
     # A branch reads with the table's schema, as `main` does.
     query = "SELECT * FROM t FOR VERSION AS OF '{}' WHERE key > 1 ORDER BY key"
     branches = {"b1": ([2], ["b"]), "main": ([2, 3], ["b", "c"])}
-    if mode == "plugin":
-        # The plugin reads a snapshot with its own schema: only `main`'s is current.
-        with pytest.raises(NotImplementedError, match="another schema than its head"):
+    if mode == "plugin" and v1_plugin:
+        with pytest.raises(NotImplementedError, match="another schema than its own"):
             ctx.execute(query.format("b1"), eager=True)
         del branches["b1"]
     for branch, (keys, values) in branches.items():
@@ -8068,7 +8070,7 @@ def test_catalog_time_travel_branch_schema(
         assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), new)
         aggregates = f"SELECT max(key), count(note) FROM t FOR VERSION AS OF '{branch}'"
         assert ctx.execute(aggregates, eager=True).row(0) == (keys[-1], 0)
-    if mode == "plugin":
+    if mode == "plugin" and v1_plugin:
         return
 
     # A MERGE reading its own table on a branch reads it the same way.
