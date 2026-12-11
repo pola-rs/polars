@@ -297,9 +297,9 @@ pub struct Request {
     pub version: Option<i64>,
     /// Read the latest version committed at or before this time (milliseconds since the Unix
     /// epoch, by the commit files' modification times: Kernel's `latest_version_as_of`). Kernel
-    /// monotonizes them: a commit time not after its predecessor's counts as 1 ms after it, so
-    /// commits with tied times resolve to an earlier version than a plain lookup (deltalake's)
-    /// can give. Not
+    /// monotonizes them: a commit time not after its predecessor's adjusted time counts as 1 ms
+    /// after that, so a time equal to tied commits' time resolves to the earliest of them
+    /// (deltalake before 1.7 searches the raw times and may return a later tied version). Not
     /// together with `version` (`INVALID_ARGUMENT`). A time before the first commit, and a table
     /// whose commit times are in-commit timestamps, are `INVALID_OPERATION`: the host's other
     /// route resolves them.
