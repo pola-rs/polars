@@ -93,8 +93,12 @@ impl PlIpcBatchStatistics {
         )
     }
 
-    /// The minimum, maximum and null count of `column`. Free for a column with its sorted flag
-    /// set.
+    /// The minimum, maximum and null count of `column`.
+    ///
+    /// For an integer or temporal column with its sorted flag set, the minimum and maximum are
+    /// the first and last non-null value, read without a pass over the values. The flag is
+    /// trusted: if the column is not sorted, the statistics are wrong, and a reader that skips
+    /// record batches by them drops rows.
     pub fn from_column(column: &Column) -> PolarsResult<Self> {
         Ok(Self {
             min: PlIpcValue::from_any_value(column.min_reduce()?.value().clone()),

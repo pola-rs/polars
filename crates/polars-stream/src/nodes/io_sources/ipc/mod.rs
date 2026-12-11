@@ -391,8 +391,8 @@ impl FileReader for IpcFileReader {
             );
         }
 
-        // Record batches to skip by the statistics in the footer. Their rows would be filtered out,
-        // and the row counts in the footer keep the row index and the slice correct.
+        // Record batches to skip by the statistics in the footer. A mask exists only if the footer
+        // has row counts, so the row index and the slice still count the rows of skipped batches.
         let skip_mask = match (
             predicate
                 .as_ref()

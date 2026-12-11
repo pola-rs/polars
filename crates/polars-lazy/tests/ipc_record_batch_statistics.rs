@@ -605,3 +605,209 @@ fn ipc_filter_temporal_columns_skip() {
         ))));
     check_skips(&dir, "t.ipc", &df, &["d", "t"], t_range, |i| i == 2);
 }
+
+#[test]
+fn ipc_filter_batch_edge_values() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let df = frame();
+    // Record batch 1 holds 10 to 19, record batch 2 holds 20 to 29.
+    let a = || col("a");
+    check_skips(
+        &dir,
+        "ge_max.ipc",
+        &df,
+        &["a"],
+        a().gt_eq(lit(19i64)),
+        |i| i >= 1,
+    );
+    check_skips(&dir, "gt_max.ipc", &df, &["a"], a().gt(lit(19i64)), |i| {
+        i >= 2
+    });
+    check_skips(
+        &dir,
+        "le_min.ipc",
+        &df,
+        &["a"],
+        a().lt_eq(lit(10i64)),
+        |i| i <= 1,
+    );
+    check_skips(&dir, "lt_min.ipc", &df, &["a"], a().lt(lit(10i64)), |i| {
+        i == 0
+    });
+    check_skips(&dir, "eq_min.ipc", &df, &["a"], a().eq(lit(20i64)), |i| {
+        i == 2
+    });
+    check_skips(&dir, "eq_max.ipc", &df, &["a"], a().eq(lit(29i64)), |i| {
+        i == 2
+    });
+}
+
+#[test]
+fn ipc_filter_row_index_batch_edges() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let path = dir.path("0.ipc");
+    write_ipc(&frame(), &path, &["a"]);
+    zero_record_batches(&path, |i| i == 2);
+    let indexed = frame().with_row_index("idx".into(), Some(100)).unwrap();
+
+    // Record batch 2 holds the row indices 120 to 129.
+    for (idx, row) in [(120, 20i64), (129, 29)] {
+        let got = collect(
+            scan_ipc(&[&path], Default::default())
+                .with_row_index("idx", Some(100))
+                .filter(col("idx").eq(lit(idx))),
+        )
+        .unwrap();
+        assert_eq!(got, indexed.slice((row, 1usize)), "idx == {idx}");
+    }
+}
+
+#[test]
+fn ipc_filter_row_index_second_file() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let paths = [dir.path("0.ipc"), dir.path("1.ipc")];
+    write_ipc(&frame(), &paths[0], &["a"]);
+    write_ipc(&frame(), &paths[1], &["a"]);
+    // The row indices 45 to 47 are in record batch 0 of the second file.
+    zero_record_batches(&paths[0], |_| false);
+    zero_record_batches(&paths[1], |i| i == 0);
+
+    let got = collect(
+        scan_ipc(&[&paths[0], &paths[1]], Default::default())
+            .with_row_index("idx", None)
+            .filter(col("idx").gt_eq(lit(45)).and(col("idx").lt_eq(lit(47)))),
+    )
+    .unwrap();
+    let want = frame()
+        .slice((5i64, 3usize))
+        .with_row_index("idx".into(), Some(45))
+        .unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn ipc_filter_row_index_with_slice() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let path = dir.path("0.ipc");
+    write_ipc(&frame(), &path, &["a"]);
+    zero_record_batches(&path, |i| i == 3);
+
+    // The slice keeps rows 15 to 34, of which the filter keeps those in record batch 3.
+    let got = collect(
+        scan_ipc(&[&path], Default::default())
+            .with_row_index("idx", None)
+            .slice((15i64, 20usize))
+            .filter(col("idx").gt_eq(lit(31)).and(col("idx").lt_eq(lit(33)))),
+    )
+    .unwrap();
+    let want = frame()
+        .with_row_index("idx".into(), None)
+        .unwrap()
+        .slice((31i64, 3usize));
+    assert_eq!(got, want);
+}
+
+#[test]
+fn ipc_filter_unsigned_cast_column_skips() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let paths = [dir.path("0.ipc"), dir.path("1.ipc")];
+    write_ipc(&frame(), &paths[0], &["a"]);
+    // The second file stores `a` as UInt32, which the scan casts to the Int64 of the first.
+    let mut unsigned = frame();
+    unsigned
+        .apply("a", |a| a.cast(&DataType::UInt32).unwrap())
+        .unwrap();
+    write_ipc(&unsigned, &paths[1], &["a"]);
+    zero_record_batches(&paths[1], |i| i == 1);
+
+    let args = UnifiedScanArgs {
+        cast_columns_policy: CastColumnsPolicy {
+            integer_upcast: true,
+            ..CastColumnsPolicy::ERROR_ON_MISMATCH
+        },
+        ..Default::default()
+    };
+    let got = collect(scan_ipc(&[&paths[0], &paths[1]], args).filter(a_between(12, 17))).unwrap();
+
+    let mut want = frame().slice((12i64, 6usize));
+    want.vstack_mut(&frame().slice((12i64, 6usize))).unwrap();
+    assert_eq!(got, want);
+}
+
+#[cfg(feature = "dtype-datetime")]
+#[test]
+fn ipc_filter_statistics_cast_error_reads_batch() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let paths = [dir.path("0.ipc"), dir.path("1.ipc")];
+    // 40 timestamps of 0 to 38 and then `last`, in `unit`.
+    let file = |unit: TimeUnit, last: i64| {
+        let mut values: Vec<i64> = (0..40).collect();
+        values[39] = last;
+        let t = Series::new("t".into(), values)
+            .cast(&DataType::Datetime(unit, None))
+            .unwrap();
+        DataFrame::new_infer_height(vec![t.into()]).unwrap()
+    };
+    write_ipc(&file(TimeUnit::Nanoseconds, 39), &paths[0], &["t"]);
+    // The last value of the second file does not fit nanoseconds, so the scan cannot cast the
+    // maximum of its record batch 3.
+    write_ipc(
+        &file(TimeUnit::Milliseconds, i64::MAX / 1000),
+        &paths[1],
+        &["t"],
+    );
+
+    let args = UnifiedScanArgs {
+        cast_columns_policy: CastColumnsPolicy {
+            datetime_milliseconds_upcast: true,
+            ..CastColumnsPolicy::ERROR_ON_MISMATCH
+        },
+        ..Default::default()
+    };
+    // The slice ends in record batch 0 of the second file, so its record batch 3 is not read.
+    let lf = scan_ipc(&[&paths[0], &paths[1]], args).slice((0i64, 45usize));
+    assert_eq!(collect(lf.clone()).unwrap().height(), 45);
+    let got = collect(lf.filter(col("t").is_not_null())).unwrap();
+    assert_eq!(got.height(), 45);
+}
+
+/// Collects `lf` with local files read through the byte source of cloud files. It fetches
+/// record batches that are close together in one request.
+fn collect_as_cloud(lf: LazyFrame) -> PolarsResult<DataFrame> {
+    // SAFETY: The lock that every test holds keeps the others from running meanwhile.
+    unsafe { std::env::set_var("POLARS_FORCE_ASYNC", "1") };
+    polars_config::config().reload_env_var("POLARS_FORCE_ASYNC");
+    let out = collect(lf);
+    unsafe { std::env::remove_var("POLARS_FORCE_ASYNC") };
+    polars_config::config().reload_env_var("POLARS_FORCE_ASYNC");
+    out
+}
+
+#[test]
+fn ipc_filter_cloud_byte_source_skips() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let path = dir.path("0.ipc");
+    write_ipc(&frame(), &path, &["a"]);
+    zero_record_batches(&path, |i| i == 0 || i == 3);
+
+    // One record batch read.
+    let lf = scan_ipc(&[&path], Default::default()).filter(col("a").lt(lit(5i64)));
+    assert_eq!(collect_as_cloud(lf).unwrap(), frame().slice((0i64, 5usize)));
+
+    // Two record batches read, with the skipped ones between them.
+    let filter = col("a").lt(lit(5i64)).or(col("a").gt_eq(lit(35i64)));
+    let got = collect_as_cloud(scan_ipc(&[&path], Default::default()).filter(filter)).unwrap();
+    let mut want = frame().slice((0i64, 5usize));
+    want.vstack_mut(&frame().slice((35i64, 5usize))).unwrap();
+    assert_eq!(got, want);
+
+    // Record batches 1 and 2 cannot be read, so the reads above skipped them.
+    assert!(collect_as_cloud(scan_ipc(&[&path], Default::default())).is_err());
+}
