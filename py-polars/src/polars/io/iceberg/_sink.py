@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import importlib.util
 import sys
@@ -125,6 +126,10 @@ class _ReplaceFiles:
     spec_id: int
     # The table property that sets the isolation level: of a delete or an update.
     isolation: Literal["delete", "update"] = "update"
+    # Merge-on-read: position delete files to add, and the data files they apply to,
+    # which stay. Then `data_files` is empty.
+    delete_files: list[DataFile] = dataclasses.field(default_factory=list)
+    referenced_paths: list[str] = dataclasses.field(default_factory=list)
 
 
 class _HandBack:
@@ -143,6 +148,39 @@ class _HandBack:
     def __getstate__(self) -> tuple[()]:
         msg = "a sink that hands back its files cannot be serialized"
         raise TypeError(msg)
+
+
+class _PositionDeletes(_HandBack):
+    """In place of `replace_files`: the sink writes position delete files.
+
+    One file per value of the `key` column, which is not written. The other columns
+    are the delete file's `file_path` and `pos`. The files are handed back.
+    """
+
+    def __init__(self, key: str) -> None:
+        super().__init__()
+        self.key = key
+        # the directory the files are written in, once resolved
+        self.location: str | None = None
+
+
+def _check_delete_location(location: str) -> None:
+    """Raise if delete files can't be written under `location`, or removed by name.
+
+    FileIOs drop a query or fragment and fsspec expands globs: removing the files could
+    hit others. Polars takes an unknown scheme as part of a local path.
+    """
+    from polars._plr import _has_writable_scheme
+
+    if any(c in location for c in "?#*["):
+        msg = (
+            f"cannot write delete files under '{location}':"
+            " it has one of the characters ?#*["
+        )
+        raise ValueError(msg)
+    if "://" in location and not _has_writable_scheme(location):
+        msg = f"cannot write delete files under '{location}': unsupported scheme"
+        raise NotImplementedError(msg)
 
 
 class _ReplaceTable:
@@ -725,8 +763,38 @@ def _check_replace_base(
         raise ValidationException(msg)
     # a delete committed meanwhile would not apply to the newer file
     if _added_conflicting_deletes(table, replace, branch):
-        msg = "another writer deleted rows of the rewritten files"
+        if replace.referenced_paths:
+            # NOTE: stricter than some other engines, which allow this.
+            msg = "another writer deleted rows of the files this commit deletes from"
+        else:
+            msg = "another writer deleted rows of the rewritten files"
         raise ValidationException(msg)
+    if missing := _missing_referenced_files(table, replace, branch):
+        msg = (
+            "another writer removed data files this commit deletes from: "
+            f"{', '.join(missing)}"
+        )
+        raise ValidationException(msg)
+
+
+def _missing_referenced_files(
+    table: pyiceberg.table.Table, replace: _ReplaceFiles, branch: str
+) -> list[str]:
+    """`replace`'s referenced data files that are not live at `branch`'s head."""
+    from pyiceberg.manifest import ManifestContent
+
+    head = table.metadata.snapshot_by_name(branch)
+    if not replace.referenced_paths or head is None:
+        return sorted(replace.referenced_paths)
+    if head.snapshot_id == replace.snapshot_id:
+        return []
+    live = {
+        entry.data_file.file_path
+        for manifest in head.manifests(table.io)
+        if manifest.content == ManifestContent.DATA
+        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
+    }
+    return sorted(path for path in replace.referenced_paths if path not in live)
 
 
 def _added_conflicting_deletes(
@@ -743,6 +811,7 @@ def _added_conflicting_deletes(
     from polars.io.iceberg._dataset import _referenced_data_file
 
     replaced = {data_file.file_path for data_file in replace.data_files}
+    replaced.update(replace.referenced_paths)
     metadata = table.metadata
     base_snapshot_id = replace.snapshot_id
     for snapshot in ancestors_of(metadata.snapshot_by_name(branch), metadata):
@@ -831,6 +900,79 @@ def _check_overwrite_version(table: pyiceberg.table.Table) -> None:
             f"yet: table '{'.'.join(table.name())}'"
         )
         raise NotImplementedError(msg)
+
+
+# FileIO properties that choose how to authenticate, without an object store equivalent
+_FILE_IO_AUTH_PROPERTIES = frozenset(
+    [
+        "s3.anonymous",
+        "s3.role-arn",
+        "s3.role-session-name",
+        "s3.profile-name",
+        "client.role-arn",
+        "client.role-session-name",
+        "client.profile-name",
+        "adls.anon",
+        "adls.connection-string",
+        "adls.credential",
+    ]
+)
+
+
+def _file_io_user_properties(storage_options: dict[str, Any]) -> dict[str, Any]:
+    """The user's storage options as FileIO properties: object store keys translated."""
+    from polars.io.iceberg._dataset import ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP
+
+    to_iceberg = {v: k for k, v in ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.items()}
+    # Empty values are unset, as for the write.
+    return {
+        to_iceberg.get(k.lower(), k) if "." not in k else k: v
+        for k, v in storage_options.items()
+        if v not in ("", None)
+    }
+
+
+def _file_io_properties(
+    properties: dict[str, Any], user: dict[str, Any]
+) -> dict[str, Any]:
+    """A table's FileIO `properties`, without its credentials if `user` has any.
+
+    The user's credentials replace the catalog's as a whole, as for scans: vended keys
+    with another session token are refused.
+    """
+    from polars.io.iceberg._dataset import ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP
+    from polars.io.iceberg._plugin import (
+        _CATALOG_CREDENTIAL_KEYS,
+        _S3_CLIENT_PROPERTIES,
+        _is_credential_key,
+    )
+
+    def object_store_key(key: str) -> str:
+        key = _S3_CLIENT_PROPERTIES.get(key, key)
+        return ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.get(key, key)
+
+    # Only FileIO properties count: the FileIO cannot use other credentials.
+    if not any(
+        "." in k
+        and (
+            k in _FILE_IO_AUTH_PROPERTIES
+            or k.startswith("adls.sas-token")
+            or _is_credential_key(object_store_key(k))
+        )
+        for k in user
+    ):
+        return properties
+    # Dotted keys only: catalog properties such as `token` are kept.
+    return {
+        k: v
+        for k, v in properties.items()
+        if "." not in k
+        or not (
+            object_store_key(k) in _CATALOG_CREDENTIAL_KEYS
+            or k in _FILE_IO_AUTH_PROPERTIES
+            or k.startswith("adls.sas-token")
+        )
+    }
 
 
 def _remove_files(io: FileIO, paths: list[str]) -> None:
@@ -1673,6 +1815,8 @@ class IcebergSinkState:
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
     replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None
+    # Set once `commit()` knows its commit landed (or was already committed).
+    committed: bool = False
 
     @staticmethod
     def new(
@@ -2010,6 +2154,9 @@ class IcebergSinkState:
         table_metadata = table.metadata
         table_properties = table_metadata.properties
 
+        if isinstance(self.replace_files, _PositionDeletes):
+            return self._attach_position_deletes(plf, table, write_dir)
+
         if self.schema_mode == "overwrite" and table.spec().fields:
             msg = "schema_mode='overwrite' is not supported for partitioned Iceberg tables"
             raise NotImplementedError(msg)
@@ -2150,6 +2297,104 @@ class IcebergSinkState:
             lazy=True,
         )._ldf
 
+    def _attach_position_deletes(
+        self, plf: PyLazyFrame, table: pyiceberg.table.Table, write_dir: str
+    ) -> PyLazyFrame:
+        """Sink position delete files, one per value of the key column."""
+        import pyarrow as pa
+        from pyiceberg.table import TableProperties
+
+        import polars as pl
+        from polars.io.iceberg._credentials import renewing_credential_provider
+        from polars.io.iceberg._plugin import _data_location
+        from polars.io.iceberg._row_delta import _FILE_PATH_FIELD_ID, _POS_FIELD_ID
+
+        assert isinstance(self.replace_files, _PositionDeletes)
+        properties = table.metadata.properties
+        if location_provider_impl := properties.get(
+            TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL
+        ):
+            msg = (
+                "position delete files for Iceberg table with custom location provider"
+                f" '{location_provider_impl}'"
+            )
+            raise NotImplementedError(msg)
+        # As in Iceberg Java: the delete codec first, then the data codec.
+        codec = (
+            properties.get("write.delete.parquet.compression-codec")
+            or properties.get("write.parquet.compression-codec")
+            or "zstd"
+        ).lower()
+        codec = {"lz4_raw": "lz4", "none": "uncompressed"}.get(codec, codec)
+        if codec not in ("zstd", "gzip", "snappy", "lz4", "brotli", "uncompressed"):
+            msg = f"unsupported Parquet compression codec '{codec}'"
+            raise ValueError(msg)
+        level = properties.get(
+            "write.delete.parquet.compression-level",
+            properties.get("write.parquet.compression-level"),
+        )
+        try:
+            compression_level = None if level is None else int(level)
+        except ValueError:
+            msg = f"invalid Parquet compression level '{level}'"
+            raise ValueError(msg) from None
+        # Check again: the table may have been refreshed since.
+        base = _normalize_windows_iceberg_file_uri(
+            self.sink_base_path(object_storage_enabled=False, write_dir=write_dir)
+        )
+        _check_delete_location(base)
+        self.replace_files.location = base
+        self.partition_spec_id = table.spec().spec_id
+        self.table_uuid = str(table.metadata.table_uuid)
+        self.schema_id = table.metadata.current_schema_id
+        _check_branch(table.metadata, self.branch)
+        arrow_schema = pa.schema(
+            [
+                pa.field(
+                    "file_path",
+                    pa.large_string(),
+                    nullable=False,
+                    metadata={"PARQUET:field_id": str(_FILE_PATH_FIELD_ID)},
+                ),
+                pa.field(
+                    "pos",
+                    pa.int64(),
+                    nullable=False,
+                    metadata={"PARQUET:field_id": str(_POS_FIELD_ID)},
+                ),
+            ]
+        )
+        storage_options, credential_provider = renewing_credential_provider(
+            table,
+            self._get_converted_storage_options(),
+            self.iceberg_storage_properties,
+            _data_location(table),
+            catalog_name=(
+                self.catalog_name if self.py_catalog_class_module is None else None
+            ),
+        )
+        return (
+            wrap_ldf(plf)
+            .sink_parquet(  # type: ignore[call-overload]
+                pl.PartitionBy(
+                    base,
+                    file_path_provider=PlIcebergPathProviderConfig(),
+                    key=self.replace_files.key,
+                    include_key=False,
+                    approximate_bytes_per_file=None,
+                ),
+                arrow_schema=arrow_schema,
+                compression=codec,
+                compression_level=compression_level,
+                row_group_size=self.row_group_size,
+                maintain_order=True,
+                storage_options=storage_options,
+                credential_provider=credential_provider,
+                lazy=True,
+            )
+            ._ldf
+        )
+
     def committed_snapshot_id(self) -> int | None:
         """The id of the newest snapshot this sink committed, after `commit()`.
 
@@ -2188,6 +2433,7 @@ class IcebergSinkState:
         except CommitStateUnknownException:
             self._keep_written_files()
             raise
+        self.committed = True
         self._keep_written_files()
 
         self.commit_result_df.set(
@@ -2259,6 +2505,23 @@ class IcebergSinkState:
 
         # the table loaded for the commit can be another than the one written for
         self._check_base(table.metadata)
+
+        if isinstance(self.replace_files, _ReplaceFiles) and (
+            self.replace_files.delete_files
+        ):
+            from polars.io.iceberg._row_delta import commit_row_delta
+
+            commit_row_delta(
+                table,
+                self.replace_files,
+                snapshot_properties,
+                self.branch,
+                self.sink_uuid_str,
+                check=self._check_base,
+                on_landed=self._landed,
+                verbose=verbose,
+            )
+            return
 
         if self.mode == "overwrite" and self.replace_files is None:
             self._commit_overwrite(
@@ -2578,6 +2841,10 @@ class IcebergSinkState:
         assert hand_back.files is not None
         return hand_back.files, hand_back.sort_order_id
 
+    def _landed(self) -> None:
+        """Mark the commit landed, so its written files are never removed."""
+        self.committed = True
+
     def _check_base(self, metadata: TableMetadata) -> None:
         """Raise if the table is not the one the files were written for."""
         from pyiceberg.exceptions import ValidationException
@@ -2747,7 +3014,10 @@ class IcebergSinkState:
         from pyiceberg.table import TableProperties
         from pyiceberg.utils.properties import property_as_bool
 
-        object_storage_enabled = property_as_bool(
+        # delete files are always written in a directory of their own
+        object_storage_enabled = not isinstance(
+            self.replace_files, _PositionDeletes
+        ) and property_as_bool(
             self.table().metadata.properties,
             TableProperties.OBJECT_STORE_ENABLED,
             TableProperties.OBJECT_STORE_ENABLED_DEFAULT,
@@ -2766,29 +3036,47 @@ class IcebergSinkState:
         Returns the directory where data files may remain: files outside a directory
         of the sink's own, or that a landed commit references, are left in place.
         """
-        from pyiceberg.exceptions import NoSuchTableError
-
         location, own = self.written_files_dir()
-        if not own:
-            return location
-        from polars.io.iceberg._credentials import refresh_file_io
-
-        table = self.table()
-        try:
-            current = table.catalog.load_table(table.name())
-            if _landed(current, table, self.sink_uuid_str):
-                return location
-            # The files are deleted with the FileIO, as for the commit.
-            refresh_file_io(table, current)
-        except NoSuchTableError:
-            pass
-        except Exception:
+        if not own or self._may_have_landed():
             return location
         try:
             _delete_dir(self.storage_file_io(), location)
         except Exception:
             return location
         return None
+
+    def remove_unless_landed(self, paths: list[str]) -> bool:
+        """Delete files of a commit that did not land, best effort.
+
+        Returns False and keeps them when the commit landed or that is not known. A
+        table no longer found by its name may have been renamed after the commit.
+        """
+        if self.committed or self._may_have_landed(missing_table=True):
+            return False
+        _remove_files(self.storage_file_io(), paths)
+        return True
+
+    def _may_have_landed(self, *, missing_table: bool = False) -> bool:
+        """Whether the commit landed, or that is not known.
+
+        A table not found counts as `missing_table`. Otherwise the table's FileIO is
+        renewed, to delete files with it.
+        """
+        from pyiceberg.exceptions import NoSuchTableError
+
+        from polars.io.iceberg._credentials import refresh_file_io
+
+        table = self.table()
+        try:
+            current = table.catalog.load_table(table.name())
+            if _landed(current, table, self.sink_uuid_str):
+                return True
+            refresh_file_io(table, current)
+        except NoSuchTableError:
+            return missing_table
+        except Exception:
+            return True
+        return False
 
     def storage_file_io(self) -> FileIO:
         """The table's FileIO, with the storage options the data was written with."""
@@ -2797,13 +3085,11 @@ class IcebergSinkState:
         table = self.table()
         if not self.iceberg_storage_properties:
             return table.io
-        # Empty values are unset, as for the write.
-        user = {
-            k: v
-            for k, v in self.iceberg_storage_properties.items()
-            if v not in ("", None)
-        }
-        return load_file_io({**table.io.properties, **user}, location=table.location())
+        user = _file_io_user_properties(self.iceberg_storage_properties)
+        return load_file_io(
+            {**_file_io_properties(table.io.properties, user), **user},
+            location=table.location(),
+        )
 
     def sink_base_path(
         self, *, object_storage_enabled: bool, write_dir: str | None = None

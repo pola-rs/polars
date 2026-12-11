@@ -1,4 +1,4 @@
-"""Copy-on-write deletes of Iceberg rows (`DELETE`, `delete_iceberg`, overwrites)."""
+"""Deletes of Iceberg rows (`DELETE`, `delete_iceberg`, overwrites)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,14 @@ if TYPE_CHECKING:
     from pyiceberg.table import FileScanTask
 
     from polars._typing import PolarsDataType, StorageOptionsDict
+    from polars.dataframe import DataFrame
     from polars.expr import Expr
-    from polars.io.iceberg._sink import _ReplaceFiles
+    from polars.io.iceberg._sink import (
+        IcebergSinkState,
+        _IcebergSinkedFile,
+        _PositionDeletes,
+        _ReplaceFiles,
+    )
     from polars.lazyframe import LazyFrame
 
 
@@ -150,13 +156,15 @@ def _delete_rows(
     *,
     refused: str,
     unknown: str,
+    merge_on_read: bool = False,
 ) -> None:
     """
     Delete the rows of `table` matching `delete_filter` (`predicate`) in one commit.
 
     Data files whose rows all match are dropped. If a file matches only partly, the
     candidate files are read and those with a match replaced by files with the other
-    rows (copy-on-write, as `UPDATE`). On failure, the note `refused` if nothing was
+    rows (copy-on-write, as `UPDATE`). With `merge_on_read`, every file with a match
+    gets a position delete file instead. On failure, the note `refused` if nothing was
     committed, else `unknown`.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
@@ -166,6 +174,12 @@ def _delete_rows(
     from polars.io.iceberg.functions import _scan_iceberg_files
 
     if _delete_whole_files(base, delete_filter, refused=refused, unknown=unknown):
+        return
+    # deleting every row still removes every file
+    if merge_on_read and delete_filter != AlwaysTrue():
+        _delete_positions(
+            base, delete_filter, predicate, storage_options, refused, unknown
+        )
         return
 
     partial: list[FileScanTask] = []
@@ -207,6 +221,215 @@ def _delete_rows(
     except Exception as error:
         error.add_note(refused)
         raise
+
+
+def _delete_positions(
+    base: _WriteBase,
+    delete_filter: pyiceberg.expressions.BooleanExpression,
+    predicate: Expr,
+    storage_options: StorageOptionsDict | None,
+    refused: str,
+    unknown: str,
+) -> None:
+    """
+    Delete the rows matching `predicate` by position delete files, in one commit.
+
+    Each data file with a matching live row gets one delete file. The data files stay.
+    """
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    import polars as pl
+    from polars.io.iceberg._plugin import _data_location
+    from polars.io.iceberg._row_delta import check_specs
+    from polars.io.iceberg._sink import (
+        IcebergSinkState,
+        _check_delete_location,
+        _PositionDeletes,
+        _ReplaceFiles,
+    )
+    from polars.io.iceberg.functions import _scan_iceberg_files
+
+    table = base.table
+    replace = _ReplaceFiles(
+        data_files=[],
+        conflict_filter=delete_filter,
+        snapshot_id=base.snapshot_id,
+        schema_id=table.metadata.current_schema_id,
+        spec_id=table.metadata.default_spec_id,
+        isolation="delete",
+    )
+    state = None
+    try:
+        file_id, pos = _position_columns(table, predicate)
+        tasks = _candidate_tasks(base, delete_filter)
+        _check_index_width(tasks)
+        # live rows, with their physical positions
+        matches = (
+            _scan_iceberg_files(table, tasks, storage_options, positions=(file_id, pos))
+            .filter(predicate.fill_null(False))
+            .select(file_id, pl.col(pos).cast(pl.Int64).alias("pos"))
+            .sort(file_id, "pos")
+            .collect()
+        )
+        if matches.is_empty():
+            return
+        runs = matches.group_by(file_id, maintain_order=True).agg(
+            pl.len(), first=pl.col("pos").first(), last=pl.col("pos").last()
+        )
+        referenced = {key: tasks[key].file for key in runs[file_id]}
+        check_specs(
+            table, {f.spec_id for f in referenced.values()}, "merge-on-read DELETE"
+        )
+        replace.referenced_paths = [f.file_path for f in referenced.values()]
+        # Fails fast. The sink checks the location it resolves again.
+        _check_delete_location(_data_location(table))
+        state = IcebergSinkState.new(
+            table,
+            mode="append",
+            storage_options=storage_options,
+            replace_files=replace,
+            branch=base.branch,
+        )
+        # The native sink writes one delete file per data file, in its own directory.
+        written = _PositionDeletes(key=file_id)
+        sink = IcebergSinkState.new(
+            table, storage_options=storage_options, replace_files=written
+        )
+        lf = matches.lazy().select(
+            file_id,
+            file_path=pl.col(file_id).replace_strict(
+                list(referenced),
+                [f.file_path for f in referenced.values()],
+                return_dtype=pl.String,
+            ),
+            pos="pos",
+        )
+        try:
+            sink.attach_sink(lf).collect()
+            assert written.files is not None
+            replace.delete_files.extend(
+                _position_delete_files(written.files, file_id, runs, referenced)
+            )
+        except BaseException as error:
+            # Nothing is committed. Remove the files the sink wrote.
+            replace.delete_files.clear()
+            if (remaining := _remove_written(sink, written)) is not None:
+                error.add_note(f"delete files may remain under '{remaining}'")
+            raise
+        state.commit([])
+    except CommitStateUnknownException as error:
+        error.add_note(unknown)
+        raise
+    except Exception as error:
+        paths = [f.file_path for f in replace.delete_files]
+        if state is None or not paths or state.remove_unless_landed(paths):
+            error.add_note(refused)
+        else:
+            error.add_note(
+                "the delete may have been committed, so its delete files are kept"
+            )
+        raise
+
+
+def _remove_written(sink: IcebergSinkState, written: _PositionDeletes) -> str | None:
+    """Remove the uncommitted delete files `sink` wrote, best effort.
+
+    Returns where files may remain.
+    """
+    from polars.io.iceberg._sink import _delete_dir
+
+    if written.files is not None:
+        paths = [f[0] for f in written.files]
+        if sink.remove_unless_landed(paths):
+            return None
+        return written.location or paths[0]
+    if written.location is None:
+        return sink.remove_written_files()
+    try:
+        _delete_dir(sink.storage_file_io(), written.location)
+    except Exception:
+        return written.location
+    return None
+
+
+def _position_delete_files(
+    files: list[_IcebergSinkedFile],
+    file_id: str,
+    runs: DataFrame,
+    referenced: dict[int, DataFile],
+) -> list[DataFile]:
+    """The entries of the delete files the sink wrote, checked against `runs`.
+
+    `runs` has the count and the first and last position per file id. A data file's
+    positions may be split over files (the sink can close and reopen one): each gets
+    the bounds of all of them.
+    """
+    from polars.io.iceberg._row_delta import position_delete_file
+
+    runs_by_key = {row[0]: row[1:] for row in runs.iter_rows()}
+    counts = dict.fromkeys(runs_by_key, 0)
+    out = []
+    for path, rows, size, _, keys in files:
+        assert keys is not None
+        key = keys[file_id].item()
+        _, first, last = runs_by_key[key]
+        counts[key] += rows
+        out.append(position_delete_file(referenced[key], path, rows, first, last, size))
+    if counts != {key: run[0] for key, run in runs_by_key.items()}:
+        msg = "the delete files do not have the matched positions"
+        raise RuntimeError(msg)
+    return out
+
+
+def _position_columns(table: pyiceberg.table.Table, predicate: Expr) -> tuple[str, str]:
+    """Names for the (file id, position) columns of the scan `predicate` filters.
+
+    Raises if they would change which columns `predicate` refers to.
+    """
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    import polars as pl
+    from polars.exceptions import InvalidOperationError
+    from polars.meta.index_type import get_index_type
+
+    schema = pl.Schema(schema_to_pyarrow(table.schema()))
+    file_id, pos = "__polars_delete_file", "__polars_delete_pos"
+    while file_id in schema or pos in schema:
+        file_id, pos = f"_{file_id}", f"_{pos}"
+
+    def expanded(schema: pl.Schema) -> str | None:
+        # The plan without its source, which would list every column.
+        try:
+            lf = pl.LazyFrame(schema=schema).filter(predicate.fill_null(False))
+            return lf.explain(optimized=False).rpartition("\nFROM\n")[0]
+        except pl.exceptions.PolarsError:
+            return None
+
+    extended = pl.Schema({**schema, file_id: pl.UInt32, pos: get_index_type()})
+    if expanded(schema) != expanded(extended):
+        msg = (
+            "a merge-on-read DELETE needs a predicate that selects columns by name, "
+            f"not by position or data type: {predicate}"
+        )
+        raise InvalidOperationError(msg)
+    return file_id, pos
+
+
+def _check_index_width(tasks: list[FileScanTask]) -> None:
+    """Raise if a file has too many rows for this runtime's row positions."""
+    from polars.datatypes import UInt32
+    from polars.meta.index_type import get_index_type
+
+    if get_index_type() != UInt32:
+        return
+    for task in tasks:
+        # the Parquet reader needs fewer rows than the maximum index
+        if task.file.record_count >= 2**32 - 1:
+            msg = (
+                f"data file '{task.file.file_path}' has {task.file.record_count} rows: "
+                "deleting from it needs the 64-bit runtime, `polars[rt64]`"
+            )
+            raise NotImplementedError(msg)
 
 
 def _matching_files(

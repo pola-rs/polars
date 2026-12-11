@@ -308,8 +308,13 @@ def _scan_iceberg_files(
     table: pyiceberg.table.Table,
     tasks: list[pyiceberg.table.FileScanTask],
     storage_options: StorageOptionsDict | None,
+    *,
+    positions: tuple[str, str] | None = None,
 ) -> LazyFrame:
     """Scan every row of exactly the files of `tasks`, planned on `table`.
+
+    With `positions` = (file id, position) names, each row also gets the index of its
+    task in `tasks` (UInt32) and its physical position in its file, before deletes.
 
     Raises a `ComputeError` when collected if the native reader can't read them.
     """
@@ -329,7 +334,9 @@ def _scan_iceberg_files(
         use_metadata_statistics=False,
         fast_deletion_count=False,
         use_pyiceberg_filter=False,
-        file_tasks=tasks,
+        # A copy: the ids index this list.
+        file_tasks=list(tasks),
+        file_positions=positions,
     )
     return wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
 
@@ -346,6 +353,10 @@ def delete_iceberg(
     Data files whose rows all match are dropped. The other rows of data files that
     match only partly are written to new files, which replace them in the same
     snapshot (copy-on-write). Rows removed by earlier delete files stay deleted.
+
+    With the table property `write.delete.mode` set to `merge-on-read` on an Iceberg
+    v2 table, the matching rows of each such data file are instead written to a
+    position delete file, and the data files stay.
 
     .. warning::
         This functionality is currently considered **unstable**. It may be
@@ -375,6 +386,7 @@ def delete_iceberg(
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows, _WriteBase
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._utils import predicate_to_pyiceberg_delete_filter
 
     issue_unstable_warning("`delete_iceberg` is considered unstable.")
@@ -391,6 +403,7 @@ def delete_iceberg(
             f"yet: table '{name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "delete")
     delete_filter = predicate_to_pyiceberg_delete_filter(predicate, table)
     if delete_filter == AlwaysFalse():
         return
@@ -404,6 +417,7 @@ def delete_iceberg(
             f"rows of Iceberg table '{name}' may have been deleted (commit state "
             "unknown)"
         ),
+        merge_on_read=by_position,
     )
 
 
