@@ -9,6 +9,8 @@ import polars as pl
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import SearchSortedSide
 
 
@@ -246,3 +248,32 @@ def test_search_sorted_extension(storage: pl.DataType, values: list[Any]) -> Non
     q = pl.LazyFrame({"a": s, "b": [0, 1, 2, 3]}).set_sorted("a")
     out = q.group_by("a", maintain_order=True).agg(pl.col.b.last()).collect()
     assert_frame_equal(out, pl.DataFrame({"a": s.gather([1, 3]), "b": [1, 3]}))
+
+
+@pytest.mark.parametrize(
+    ("wrap", "row"),
+    [
+        (pl.List, lambda v: [v]),
+        (lambda dt: pl.Array(dt, 1), lambda v: [v]),
+        (lambda dt: pl.Struct({"x": dt}), lambda v: {"x": v}),
+        (lambda dt: pl.List(pl.List(dt)), lambda v: [[v]]),
+        (lambda dt: pl.List(pl.Struct({"x": dt})), lambda v: [{"x": v}]),
+    ],
+    ids=["list", "array", "struct", "list_list", "list_struct"],
+)
+@pytest.mark.parametrize("descending", [False, True])
+def test_search_sorted_nested_categorical_31552(
+    wrap: Callable[[pl.DataType], pl.DataType],
+    row: Callable[[str], Any],
+    descending: bool,
+) -> None:
+    cat = pl.Categorical(pl.Categories.random())
+    # Assign the physical codes in reverse string order.
+    codes = pl.Series(["c", "b", "a"], dtype=cat)
+    assert codes.to_physical().to_list() == [0, 1, 2]
+
+    values = sorted(["a", "b", "b", "c"], reverse=descending)
+    s = pl.Series([row(v) for v in values], dtype=wrap(cat))
+    assert s.is_sorted(descending=descending)
+    out = s.search_sorted(s.reverse(), descending=descending)
+    assert out.to_list() == [3, 1, 1, 0]

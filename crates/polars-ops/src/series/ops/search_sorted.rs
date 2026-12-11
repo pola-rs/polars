@@ -28,6 +28,8 @@ pub fn search_sorted(
         );
     }
 
+    let logical = s;
+    let logical_search_values = search_values;
     let s = s.to_physical_repr();
     let search_values = search_values.to_physical_repr();
     let phys_dtype = s.dtype();
@@ -97,14 +99,14 @@ pub fn search_sorted(
         dt if dt.is_nested() => {
             let ca = _get_rows_encoded_ca(
                 "".into(),
-                &[s.as_ref().clone().into_column()],
+                &[logical.clone().into_column()],
                 &[descending],
                 &[false],
                 true,
             )?;
             let search_values = _get_rows_encoded_ca(
                 "".into(),
-                &[search_values.as_ref().clone().into_column()],
+                &[logical_search_values.clone().into_column()],
                 &[descending],
                 &[false],
                 true,
