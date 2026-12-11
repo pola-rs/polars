@@ -15,12 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Verbatim arrow-rs 57.0 port (see module docs in `mod.rs`). Polars wires only
-// the read-side primitives into the file-metadata decoder; the write-side
-// primitives + `ThriftReadInputProtocol` + `ReadThrift` macros stay byte-identical
-// to arrow-rs for future re-ports but are unused in this build. Allow the
-// resulting dead-code / private-interfaces lints at the module boundary so the
-// source body itself remains an unmodified copy of arrow-rs.
+// Ported from arrow-rs 57.0 (see `mod.rs`). Only the read side is wired into
+// the footer decoder; the write side, `ThriftReadInputProtocol` and `ReadThrift`
+// macros are kept for re-ports but unused, hence the allow below. Re-ports must
+// keep the Polars read-side fixes: fastparquet's bare `0x00` empty list,
+// one-byte bool elements, set/map skipping, and the varint/size limits.
 #![allow(dead_code, private_interfaces)]
 
 //! Structs used for encoding and decoding Parquet Thrift objects.
@@ -63,6 +62,8 @@ pub(crate) enum ThriftProtocolError {
     IO(Error),
     InvalidFieldType(u8),
     InvalidElementType(u8),
+    InvalidCollectionSize(u64),
+    InvalidVarint,
     FieldDeltaOverflow { field_delta: u8, last_field_id: i16 },
     InvalidBoolean(u8),
     Utf8Error,
@@ -80,7 +81,13 @@ impl From<ThriftProtocolError> for ParquetError {
                 general_err!("Unexpected struct field type {}", value)
             },
             ThriftProtocolError::InvalidElementType(value) => {
-                general_err!("Unexpected list/set element type {}", value)
+                general_err!("Unexpected list/set/map element type {}", value)
+            },
+            ThriftProtocolError::InvalidCollectionSize(value) => {
+                general_err!("Collection size {} exceeds i32::MAX", value)
+            },
+            ThriftProtocolError::InvalidVarint => {
+                general_err!("Invalid varint (longer than 10 bytes or wider than 64 bits)")
             },
             ThriftProtocolError::FieldDeltaOverflow {
                 field_delta,
@@ -190,25 +197,26 @@ impl TryFrom<u8> for FieldType {
     }
 }
 
-impl TryFrom<ElementType> for FieldType {
-    type Error = ThriftProtocolError;
-    fn try_from(value: ElementType) -> std::result::Result<Self, Self::Error> {
+/// The type to skip a collection element as (a bool element is one byte).
+impl From<ElementType> for FieldType {
+    fn from(value: ElementType) -> Self {
         match value {
-            ElementType::Bool => Ok(Self::BooleanTrue),
-            ElementType::Byte => Ok(Self::Byte),
-            ElementType::I16 => Ok(Self::I16),
-            ElementType::I32 => Ok(Self::I32),
-            ElementType::I64 => Ok(Self::I64),
-            ElementType::Double => Ok(Self::Double),
-            ElementType::Binary => Ok(Self::Binary),
-            ElementType::List => Ok(Self::List),
-            ElementType::Struct => Ok(Self::Struct),
-            _ => Err(ThriftProtocolError::InvalidFieldType(value as u8)),
+            ElementType::Bool => Self::Byte,
+            ElementType::Byte => Self::Byte,
+            ElementType::I16 => Self::I16,
+            ElementType::I32 => Self::I32,
+            ElementType::I64 => Self::I64,
+            ElementType::Double => Self::Double,
+            ElementType::Binary => Self::Binary,
+            ElementType::List => Self::List,
+            ElementType::Set => Self::Set,
+            ElementType::Map => Self::Map,
+            ElementType::Struct => Self::Struct,
         }
     }
 }
 
-// Thrift compact protocol types for list elements
+// Thrift compact protocol collection element types
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ElementType {
     Bool = 2,
@@ -264,14 +272,14 @@ pub(crate) struct FieldIdentifier {
     pub(crate) bool_val: Option<bool>,
 }
 
-/// Struct used to describe a [thrift list].
+/// Struct used to describe a [thrift list] or set.
 ///
 /// [thrift list]: https://github.com/apache/thrift/blob/master/doc/specs/thrift-compact-protocol.md#list-and-set
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ListIdentifier {
     /// The type for each element in the list.
     pub(crate) element_type: ElementType,
-    /// Number of elements contained in the list.
+    /// Number of elements in the list; `read_list_begin` ensures it's non-negative.
     pub(crate) size: i32,
 }
 
@@ -319,7 +327,11 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
         let mut shift = 7;
         loop {
             let byte = self.read_byte()?;
-            in_progress |= ((byte & 0x7F) as u64).wrapping_shl(shift);
+            // the 10th byte holds only bit 63 and must end the varint
+            if shift == 63 && byte > 1 {
+                return Err(ThriftProtocolError::InvalidVarint);
+            }
+            in_progress |= ((byte & 0x7F) as u64) << shift;
             if byte & 0x80 == 0 {
                 return Ok(in_progress);
             }
@@ -333,7 +345,13 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
         Ok((val >> 1) as i64 ^ -((val & 1) as i64))
     }
 
-    /// Read the [`ListIdentifier`] for a Thrift encoded list.
+    /// Read a list, set or map size, which must fit an `i32`.
+    fn read_collection_size(&mut self) -> ThriftProtocolResult<i32> {
+        let size = self.read_vlq()?;
+        i32::try_from(size).map_err(|_| ThriftProtocolError::InvalidCollectionSize(size))
+    }
+
+    /// Read the [`ListIdentifier`] for a Thrift encoded list or set.
     fn read_list_begin(&mut self) -> ThriftProtocolResult<ListIdentifier> {
         let header = self.read_byte()?;
         let possible_element_count = (header & 0xF0) >> 4;
@@ -347,11 +365,11 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
             n => ElementType::try_from(n)?,
         };
 
+        // a count nibble of 15 means the count follows as a varint
         let element_count = if possible_element_count != 15 {
-            // high bits set high if count and type encoded separately
             possible_element_count as i32
         } else {
-            self.read_vlq()? as _
+            self.read_collection_size()?
         };
 
         Ok(ListIdentifier {
@@ -496,7 +514,7 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
     /// `ColumnMetaData.encodings` which is a `list<i32>`).
     fn skip_list_of_varint(&mut self) -> ThriftProtocolResult<()> {
         let list = self.read_list_begin()?;
-        for _ in 0..list.size.max(0) {
+        for _ in 0..list.size {
             self.skip_vlq()?;
         }
         Ok(())
@@ -507,14 +525,13 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
     /// skipping `ColumnMetaData.path_in_schema` which is a `list<binary>`).
     fn skip_list_of_binary(&mut self) -> ThriftProtocolResult<()> {
         let list = self.read_list_begin()?;
-        for _ in 0..list.size.max(0) {
+        for _ in 0..list.size {
             self.skip_binary()?;
         }
         Ok(())
     }
 
-    /// Skip a field with type `field_type` recursively until the default
-    /// maximum skip depth (currently 64) is reached.
+    /// Skip a value of type `field_type`, nested at most 64 levels deep.
     fn skip(&mut self, field_type: FieldType) -> ThriftProtocolResult<()> {
         const DEFAULT_SKIP_DEPTH: i8 = 64;
         self.skip_till_depth(field_type, DEFAULT_SKIP_DEPTH)
@@ -532,7 +549,7 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
         }
     }
 
-    /// Skip a field with type `field_type` recursively up to `depth` levels.
+    /// Skip a value of type `field_type`, nested at most `depth` levels deep.
     fn skip_till_depth(&mut self, field_type: FieldType, depth: i8) -> ThriftProtocolResult<()> {
         if depth == 0 {
             return Err(ThriftProtocolError::SkipDepth(field_type));
@@ -559,16 +576,28 @@ pub(crate) trait ThriftCompactInputProtocol<'a> {
                 }
                 Ok(())
             },
-            FieldType::List => {
+            FieldType::List | FieldType::Set => {
                 let list_ident = self.read_list_begin()?;
                 for _ in 0..list_ident.size {
-                    let element_type = FieldType::try_from(list_ident.element_type)?;
-                    self.skip_till_depth(element_type, depth - 1)?;
+                    self.skip_till_depth(list_ident.element_type.into(), depth - 1)?;
                 }
                 Ok(())
             },
-            // no list or map types in parquet format
-            _ => Err(ThriftProtocolError::SkipUnsupportedType(field_type)),
+            FieldType::Map => {
+                // the key/value types byte is omitted for an empty map
+                let size = self.read_collection_size()?;
+                if size > 0 {
+                    let types = self.read_byte()?;
+                    let key_type = ElementType::try_from(types >> 4)?.into();
+                    let value_type = ElementType::try_from(types & 0x0f)?.into();
+                    for _ in 0..size {
+                        self.skip_till_depth(key_type, depth - 1)?;
+                        self.skip_till_depth(value_type, depth - 1)?;
+                    }
+                }
+                Ok(())
+            },
+            FieldType::Stop => Err(ThriftProtocolError::SkipUnsupportedType(field_type)),
         }
     }
 }
