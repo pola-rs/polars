@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FractionSpec","IntervalSpec"],"fn":["cast_breaks","order_statistics_physical","quantiles_without_nan"],"struct":["Breaks","Fractions"]};
