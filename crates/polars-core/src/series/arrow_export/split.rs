@@ -118,7 +118,7 @@ mod tests {
     use crate::prelude::*;
 
     fn map_dtype() -> DataType {
-        DataType::Map(MapDtype::try_new(DataType::Boolean, DataType::Null).unwrap())
+        DataType::new_map(DataType::Boolean, DataType::Null)
     }
 
     /// A `Map(Boolean, Null)` chunk with `lens` entries per row; its zeroed keys are allocated
@@ -386,7 +386,7 @@ mod tests {
 
     /// A scalar column repeating one map with `keys`, held in two chunks, over `height` rows.
     fn scalar_map_column(keys: Vec<i32>, height: usize) -> Column {
-        let dtype = DataType::Map(MapDtype::try_new(DataType::Int32, DataType::Null).unwrap());
+        let dtype = DataType::new_map(DataType::Int32, DataType::Null);
         let entries_dtype = dtype.as_map().unwrap().entries_dtype();
         let entries = |keys: &[i32]| {
             let n = keys.len();

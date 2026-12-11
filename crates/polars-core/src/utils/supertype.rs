@@ -457,7 +457,7 @@ pub fn get_supertype_with_options(
                 }
                 let key = get_supertype(key_left, key_right)?;
                 let value = get_supertype(value_left, value_right)?;
-                Some(Map(MapDtype::try_new(key, value).ok()?))
+                Some(DataType::try_new_map(key, value).ok()?)
             }
             (List(inner), other) | (other, List(inner)) if options.allow_implode_list() => {
                 let st = get_supertype(inner, other)?;

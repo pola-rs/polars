@@ -2634,10 +2634,7 @@ impl SQLExprVisitor<'_> {
             let keys = series_of_literals("key", keys)?;
             let values = series_of_literals("value", values)?;
             ensure_unique_keys(&keys)?;
-            let dtype = DataType::Map(MapDtype::try_new(
-                keys.dtype().clone(),
-                values.dtype().clone(),
-            )?);
+            let dtype = DataType::try_new_map(keys.dtype().clone(), values.dtype().clone())?;
             let entries =
                 StructChunked::from_series(PlSmallStr::EMPTY, keys.len(), [keys, values].iter())?;
             return Ok(lit(Scalar::new(

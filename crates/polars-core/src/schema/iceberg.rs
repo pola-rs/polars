@@ -98,10 +98,7 @@ impl IcebergColumnType {
                 })
             },
             Map(key, value) => feature_gated!("dtype-map", {
-                DataType::Map(crate::datatypes::MapDtype::try_new(
-                    key.type_.to_polars_dtype()?,
-                    value.type_.to_polars_dtype()?,
-                )?)
+                DataType::try_new_map(key.type_.to_polars_dtype()?, value.type_.to_polars_dtype()?)?
             }),
             Struct(fields) => feature_gated!("dtype-struct", {
                 DataType::try_new_struct(

@@ -557,7 +557,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                 let value = ob.getattr(intern!(py, "value"))?;
                 let key = key.extract::<Wrap<DataType>>()?;
                 let value = value.extract::<Wrap<DataType>>()?;
-                DataType::Map(MapDtype::try_new(key.0, value.0).map_err(PyPolarsErr::from)?)
+                DataType::try_new_map(key.0, value.0).map_err(PyPolarsErr::from)?
             },
             "Struct" => {
                 let fields = ob.getattr(intern!(py, "fields"))?;

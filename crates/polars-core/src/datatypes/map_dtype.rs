@@ -115,7 +115,7 @@ mod test {
 
     #[test]
     fn deserialize_rejects_invalid_map_dtype() {
-        let valid = DataType::Map(MapDtype::try_new(DataType::String, DataType::Int64).unwrap());
+        let valid = DataType::new_map(DataType::String, DataType::Int64);
         let json = serde_json::to_string(&valid).unwrap();
         assert_eq!(serde_json::from_str::<DataType>(&json).unwrap(), valid);
 

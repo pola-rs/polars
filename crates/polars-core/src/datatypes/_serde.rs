@@ -206,9 +206,7 @@ impl TryFrom<SerializableDataType> for DataType {
             #[cfg(feature = "dtype-struct")]
             Struct(flds) => DataType::try_new_struct(flds)?,
             #[cfg(feature = "dtype-map")]
-            Map(key, value) => {
-                Self::Map(MapDtype::try_new((*key).try_into()?, (*value).try_into()?)?)
-            },
+            Map(key, value) => DataType::try_new_map((*key).try_into()?, (*value).try_into()?)?,
             #[cfg(feature = "dtype-categorical")]
             Categorical {
                 name,

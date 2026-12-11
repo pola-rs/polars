@@ -32,9 +32,9 @@ pub fn normalize_dtype(dtype: &DataType) -> DataType {
         // `numeric(p, s)[]`: the element too
         DataType::List(inner) => DataType::List(Box::new(normalize_dtype(inner))),
         DataType::Array(inner, width) => DataType::Array(Box::new(normalize_dtype(inner)), *width),
-        DataType::Map(map) => DataType::Map(
-            MapDtype::try_new(normalize_dtype(map.key()), normalize_dtype(map.value())).unwrap(),
-        ),
+        DataType::Map(map) => {
+            DataType::new_map(normalize_dtype(map.key()), normalize_dtype(map.value()))
+        },
         DataType::Struct(fields) => {
             DataType::Struct(fields.map_values(|f| normalize_dtype(f.dtype())).into())
         },
@@ -1273,8 +1273,7 @@ mod tests {
         ));
         assert!(cast_to_user_schema(&list, &schema, Some(&schema), false, &converted).is_err());
         // a map's values
-        let map =
-            |value: DataType| DataType::Map(MapDtype::try_new(DataType::String, value).unwrap());
+        let map = |value: DataType| DataType::new_map(DataType::String, value);
         assert!(numeric_to_temporal(
             &map(DataType::Int64),
             &map(DataType::Datetime(TimeUnit::Microseconds, None))
@@ -1371,10 +1370,7 @@ mod tests {
         };
         assert_eq!(
             fields.field_at(0).unwrap().dtype(),
-            &DataType::Map(
-                MapDtype::try_new(DataType::Datetime(tu, Some(TimeZone::UTC)), DataType::Int32)
-                    .unwrap()
-            )
+            &DataType::new_map(DataType::Datetime(tu, Some(TimeZone::UTC)), DataType::Int32)
         );
     }
 

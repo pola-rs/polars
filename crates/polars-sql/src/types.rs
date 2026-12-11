@@ -111,12 +111,10 @@ pub(crate) fn map_sql_dtype_to_polars(dtype: &SQLDataType) -> PolarsResult<DataT
             DataType::try_new_struct(fields)?
         },
         #[cfg(feature = "dtype-map")]
-        SQLDataType::Map(key, value, _) => {
-            DataType::Map(polars_core::datatypes::MapDtype::try_new(
-                map_sql_dtype_to_polars(key)?,
-                map_sql_dtype_to_polars(value)?,
-            )?)
-        },
+        SQLDataType::Map(key, value, _) => DataType::try_new_map(
+            map_sql_dtype_to_polars(key)?,
+            map_sql_dtype_to_polars(value)?,
+        )?,
         #[cfg(not(feature = "dtype-map"))]
         SQLDataType::Map(..) => {
             polars_bail!(SQLInterface: "MAP requires the `dtype-map` feature")

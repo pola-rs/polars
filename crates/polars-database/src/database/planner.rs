@@ -1856,9 +1856,7 @@ fn in_utc(dtype: &DataType) -> DataType {
         DataType::Datetime(tu, Some(_)) => DataType::Datetime(*tu, Some(TimeZone::UTC)),
         DataType::List(inner) => DataType::List(Box::new(in_utc(inner))),
         DataType::Array(inner, width) => DataType::Array(Box::new(in_utc(inner)), *width),
-        DataType::Map(map) => {
-            DataType::Map(MapDtype::try_new(in_utc(map.key()), in_utc(map.value())).unwrap())
-        },
+        DataType::Map(map) => DataType::new_map(in_utc(map.key()), in_utc(map.value())),
         DataType::Struct(fields) => {
             DataType::Struct(fields.map_values(|f| in_utc(f.dtype())).into())
         },

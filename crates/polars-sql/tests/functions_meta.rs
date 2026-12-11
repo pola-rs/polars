@@ -179,7 +179,7 @@ fn test_describe_type_names_cast_back() {
     cases.push((DataType::Decimal(12, 2), "DECIMAL(12,2)"));
     #[cfg(feature = "dtype-map")]
     cases.push((
-        DataType::Map(MapDtype::try_new(DataType::String, DataType::Int32).unwrap()),
+        DataType::new_map(DataType::String, DataType::Int32),
         "MAP(VARCHAR, INTEGER)",
     ));
     #[cfg(feature = "dtype-categorical")]

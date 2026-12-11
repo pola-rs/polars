@@ -328,6 +328,18 @@ impl DataType {
             .map(|fields| Self::Struct(Arc::new(fields)))
     }
 
+    /// A map from `key` to `value`, panicking if either dtype is not allowed in a Map.
+    #[cfg(feature = "dtype-map")]
+    pub fn new_map(key: DataType, value: DataType) -> Self {
+        Self::try_new_map(key, value).unwrap()
+    }
+
+    /// A map from `key` to `value`, raising if either dtype is not allowed in a Map.
+    #[cfg(feature = "dtype-map")]
+    pub fn try_new_map(key: DataType, value: DataType) -> PolarsResult<Self> {
+        MapDtype::try_new(key, value).map(Self::Map)
+    }
+
     /// Struct representation of the arrow `month_day_nano_interval` type.
     #[cfg(feature = "dtype-struct")]
     pub fn _month_days_ns_struct_type() -> Self {
@@ -390,10 +402,10 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             DataType::Map(map) => {
                 let (key, value) = map.into_parts();
-                Ok(DataType::Map(MapDtype::try_new(
+                Ok(DataType::try_new_map(
                     key.materialize_unknown(allow_unknown)?,
                     value.materialize_unknown(allow_unknown)?,
-                )?))
+                )?)
             },
             _ => Ok(self),
         }
@@ -505,7 +517,7 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             Map(map) => {
                 let (key, value) = map.into_parts();
-                Map(MapDtype::try_new(key.map_leaves(f), value.map_leaves(f)).unwrap())
+                DataType::new_map(key.map_leaves(f), value.map_leaves(f))
             },
             #[cfg(feature = "dtype-extension")]
             Extension(ext, storage) => Extension(ext, Box::new(storage.map_leaves(f))),
@@ -1731,10 +1743,7 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
         #[cfg(feature = "dtype-map")]
         (Map(l), Map(r)) => {
             polars_ensure!(l.key() == r.key(), ComputeError: "cannot combine maps with different key types ({} != {})", l.key(), r.key());
-            Map(MapDtype::try_new(
-                l.key().clone(),
-                merge_dtypes(l.value(), r.value())?,
-            )?)
+            DataType::try_new_map(l.key().clone(), merge_dtypes(l.value(), r.value())?)?
         },
         #[cfg(feature = "dtype-array")]
         (Array(inner_l, width_l), Array(inner_r, width_r)) => {
@@ -1949,7 +1958,7 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
                     let (mut key, mut value) = map.into_parts();
                     self.visit_ref_mut(&mut key)?;
                     self.visit_ref_mut(&mut value)?;
-                    Cow::Owned(DataType::Map(MapDtype::try_new(key, value)?))
+                    Cow::Owned(DataType::try_new_map(key, value)?)
                 },
                 Cow::Borrowed(DataType::Map(map)) => {
                     let new_key = self.visit_rec(Cow::Borrowed(map.key()))?;
@@ -1960,10 +1969,10 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
                     {
                         dtype
                     } else {
-                        Cow::Owned(DataType::Map(MapDtype::try_new(
+                        Cow::Owned(DataType::try_new_map(
                             new_key.into_owned(),
                             new_value.into_owned(),
-                        )?))
+                        )?)
                     }
                 },
                 _ => unreachable!(),

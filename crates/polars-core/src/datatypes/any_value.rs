@@ -346,13 +346,11 @@ impl<'a> AnyValue<'a> {
                 let DataType::Struct(fields) = s.dtype() else {
                     unimplemented!("Map AnyValue payload must be a Struct")
                 };
-                DataType::Map(
-                    MapDtype::try_new(
-                        fields.field_at(0).unwrap().dtype().clone(),
-                        fields.field_at(1).unwrap().dtype().clone(),
-                    )
-                    .expect("Map AnyValue entries come from a valid Map"),
+                DataType::try_new_map(
+                    fields.field_at(0).unwrap().dtype().clone(),
+                    fields.field_at(1).unwrap().dtype().clone(),
                 )
+                .expect("Map AnyValue entries come from a valid Map")
             },
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),

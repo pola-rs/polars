@@ -1031,7 +1031,7 @@ mod test {
     use crate::scalar::Scalar;
 
     fn map_dtype(key: DataType, value: DataType) -> DataType {
-        DataType::Map(MapDtype::try_new(key, value).unwrap())
+        DataType::new_map(key, value)
     }
 
     fn str_keys(keys: &[Option<&str>]) -> Series {
