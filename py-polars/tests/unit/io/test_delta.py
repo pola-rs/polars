@@ -2273,10 +2273,12 @@ def test_scan_delta_table_refreshed_between_reads(tmp_path: Path) -> None:
         root = tmp_path / str(partitioned)
         options = {"partition_by": ["p"]} if partitioned else {}
         # Version 0 holds one file with a=1; version 1 replaces it by one with a=3.
-        for a, mode in [(1, "append"), (3, "overwrite")]:
-            pl.DataFrame({"a": [a], "p": [a]}).write_delta(
-                root, mode=mode, delta_write_options=options
-            )
+        pl.DataFrame({"a": [1], "p": [1]}).write_delta(
+            root, mode="append", delta_write_options=options
+        )
+        pl.DataFrame({"a": [3], "p": [3]}).write_delta(
+            root, mode="overwrite", delta_write_options=options
+        )
         table = DeltaTable(root, version=0)
         get_add_actions = table.get_add_actions
 
