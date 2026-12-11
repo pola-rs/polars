@@ -41,7 +41,8 @@
 //! `files` columns:
 //! * `path: utf8view`: absolute path, in the exact form to give to a Parquet scan: a URL for a
 //!   cloud table (`s3://...`), a plain filesystem path for a local one (not a `file://` URL).
-//! * `size: i64`: bytes. `num_records: i64`: nullable, from the add action's statistics.
+//! * `size: i64`: bytes. `num_records: i64`: nullable, from the add action's statistics: the
+//!   rows in the data file, deletion-vector rows included.
 //! * `partition: struct{<partition column>: <value>}`: typed partition values; null if the
 //!   file has no value. Absent if the table has no partition columns.
 //! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: <count>}`: per-file
@@ -58,7 +59,11 @@
 //!   Values are the log's statistics as written, not adjusted. Delta writes timestamp
 //!   statistics at millisecond precision, so a file may hold values up to 1 ms above its `max`:
 //!   a host pruning on the `max` of a timestamp (struct fields included) must widen it by 1 ms
-//!   first.
+//!   first. The log's `tightBounds` flag is not returned, so a host must read every file's
+//!   statistics as possibly wide (Delta protocol, "Per-file Statistics"): `min` and `max` bound
+//!   the valid values without being attained, and a `null_count` tells something only when it
+//!   is 0 (no valid row null) or equals `num_records` (every valid row null). They are not exact
+//!   answers for aggregates.
 //! * `deletion_vector: struct{storage_type: utf8, path_or_inline_dv: utf8, offset: i32,
 //!   size_in_bytes: i32, cardinality: i64}`: present only if the table has the `deletionVectors`
 //!   reader feature (`header.reader_features`), else the column is omitted. Null if the file has
