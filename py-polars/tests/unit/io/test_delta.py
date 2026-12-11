@@ -29,7 +29,6 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._dataset import (
     DeltaDataset,
-    _add_actions_in_file_uris_order,
     _source_sizes,
     _table_root,
 )
@@ -1722,7 +1721,8 @@ def test_scan_delta_source_sizes_match_the_file_list(
 def test_delta_table_root_normalisation() -> None:
     # Match local file URIs and Polars' lakefs-to-s3 rewrite.
     assert _table_root("file:///private/var/t") == "/private/var/t/"
-    assert _table_root("file:///C:/Users/t") == "C:/Users/t/"
+    drive = "C:/Users/t/" if sys.platform == "win32" else "/C:/Users/t/"
+    assert _table_root("file:///C:/Users/t") == drive
     assert _table_root("s3://bucket/t/") == "s3://bucket/t/"
     assert _table_root("lakefs://repo/main/t") == "s3://repo/main/t/"
 
@@ -2268,7 +2268,7 @@ def test_scan_delta_refreshed_to_column_mapping_raises(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-def test_scan_delta_add_actions_out_of_order(tmp_path: Path) -> None:
+def test_scan_delta_table_refreshed_between_reads(tmp_path: Path) -> None:
     for partitioned in [False, True]:
         root = tmp_path / str(partitioned)
         options = {"partition_by": ["p"]} if partitioned else {}
@@ -2279,51 +2279,33 @@ def test_scan_delta_add_actions_out_of_order(tmp_path: Path) -> None:
         table = DeltaTable(root)
         get_add_actions = table.get_add_actions
 
-        def reversed_add_actions(*args: Any, **kwargs: Any) -> Any:
-            return pl.DataFrame(get_add_actions(*args, **kwargs)).reverse()  # noqa: B023
+        def refreshed_add_actions(*args: Any, **kwargs: Any) -> Any:
+            # Another thread refreshes the shared table after file_uris() was read.
+            result = get_add_actions(*args, **kwargs)  # noqa: B023
+            table.load_as_version(0)  # noqa: B023
+            return result
 
-        table.get_add_actions = reversed_add_actions  # type: ignore[method-assign]
+        table.get_add_actions = refreshed_add_actions  # type: ignore[method-assign]
         q = pl.scan_delta(table).filter(pl.col("a") == 3)
         if partitioned:
-            with pytest.raises(ComputeError, match="not in file_uris"):
+            with pytest.raises(ComputeError, match="changed while"):
                 q.collect()
         else:
-            # Statistics of the other file must not prune this one.
+            # Statistics of another snapshot must not prune files of this one.
             assert q.collect().get_column("a").to_list() == [3]
 
 
-def test_add_actions_in_file_uris_order() -> None:
-    def check(paths: list[str], add_paths: list[str], root: str) -> bool:
-        return _add_actions_in_file_uris_order(
-            paths, pl.DataFrame({"path": add_paths}), root
-        )
-
-    s3 = "s3://b/t/"
-    # Remote: compared fully decoded, as the object store encodes its own way.
-    assert check([s3 + "a%20b.parquet", s3 + "c"], ["a%20b.parquet", "c"], s3)
-    assert check([s3 + "x=y%20z.parquet"], ["x%3Dy%20z.parquet"], s3)
-    assert check(["s3://b/my%20t/c"], ["c"], "s3://b/my%20t/")
-    # A key holding `%20` is the URI `a%20b` too: left as is, not encoded.
-    assert check([s3 + "p=100%25/f", s3 + "a%20b"], ["p=100%2525/f", "a%2520b"], s3)
-    # Local: the encoded root, then the add path decoded once.
-    assert check(["/t/a b.parquet", "/t/c"], ["a b.parquet", "c"], "/t/")
-    assert check(["/t/a%20b.parquet"], ["a%2520b.parquet"], "/t/")
-    assert check(["/t/my%20t/a b"], ["a%20b"], "/t/my%20t/")
-    assert check([], [], "/t/")
-    assert not check(["/t/a", "/t/b"], ["b", "a"], "/t/")
-    assert not check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "d"], "/t/")
-    assert not check(["/t/a"], ["a", "b"], "/t/")
-    # `a b` and `a%20b` are two files with one S3 URI: only the first matches it.
-    uri = s3 + "a%20b.parquet"
-    assert not check([uri, uri], ["a%20b.parquet", "a%2520b.parquet"], s3)
-    # Complete paths, not suffixes.
-    swapped = ["/tmp/t/a.parquet", "/tmp/t/t/a.parquet"]
-    assert not check(swapped, ["t/a.parquet", "a.parquet"], "/tmp/t/")
-    assert not check(["/other/a"], ["a"], "/t/")
-    # An absolute add path (shallow clone) is the whole URI.
-    assert check(["s3://c/x/a%20b"], ["s3://c/x/a%20b"], s3)
-    assert not check([s3 + "a"], ["s3://c/x/a"], s3)
-    assert check(["/o/a"], ["file:///o/a"], "/t/")
+@pytest.mark.write_disk
+def test_scan_delta_duplicate_file_uris_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for a in [1, 2]:
+        pl.DataFrame({"a": [a]}).write_delta(tmp_path, mode="append")
+    table = DeltaTable(tmp_path)
+    uris = table.file_uris()
+    table.file_uris = lambda *_, **__: [uris[0], uris[0]]  # type: ignore[method-assign]
+    with pytest.raises(ComputeError, match="same path"):
+        pl.scan_delta(table).collect()
 
 
 @pytest.mark.write_disk
