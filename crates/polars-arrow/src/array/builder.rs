@@ -19,7 +19,7 @@ pub enum ShareStrategy {
     Never,
     Always,
     /// Shares the buffers of an input array, unless a copy of the appended values is smaller
-    /// than those buffers.
+    /// than those buffers as the array sees them, which can be slices of larger allocations.
     IfNotLarger,
 }
 
