@@ -2293,12 +2293,34 @@ def test_scan_delta_add_actions_out_of_order(tmp_path: Path) -> None:
 
 
 def test_add_actions_in_file_uris_order() -> None:
-    def check(paths: list[str], add_paths: list[str]) -> bool:
-        return _add_actions_in_file_uris_order(paths, pl.DataFrame({"path": add_paths}))
+    def check(paths: list[str], add_paths: list[str], root: str) -> bool:
+        return _add_actions_in_file_uris_order(
+            paths, pl.DataFrame({"path": add_paths}), root
+        )
 
-    assert check(["s3://b/t/a%20b.parquet", "s3://b/t/c"], ["a%20b.parquet", "c"])
-    assert check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "c"])
-    assert check([], [])
-    assert not check(["/t/a", "/t/b"], ["b", "a"])
-    assert not check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "d"])
-    assert not check(["/t/a"], ["a", "b"])
+    s3 = "s3://b/t/"
+    # Remote: compared fully decoded, as the object store encodes its own way.
+    assert check([s3 + "a%20b.parquet", s3 + "c"], ["a%20b.parquet", "c"], s3)
+    assert check([s3 + "x=y%20z.parquet"], ["x%3Dy%20z.parquet"], s3)
+    assert check(["s3://b/my%20t/c"], ["c"], "s3://b/my%20t/")
+    # A key holding `%20` is the URI `a%20b` too: left as is, not encoded.
+    assert check([s3 + "p=100%25/f", s3 + "a%20b"], ["p=100%2525/f", "a%2520b"], s3)
+    # Local: the encoded root, then the add path decoded once.
+    assert check(["/t/a b.parquet", "/t/c"], ["a b.parquet", "c"], "/t/")
+    assert check(["/t/a%20b.parquet"], ["a%2520b.parquet"], "/t/")
+    assert check(["/t/my%20t/a b"], ["a%20b"], "/t/my%20t/")
+    assert check([], [], "/t/")
+    assert not check(["/t/a", "/t/b"], ["b", "a"], "/t/")
+    assert not check(["/t/a b.parquet", "/t/c"], ["a%20b.parquet", "d"], "/t/")
+    assert not check(["/t/a"], ["a", "b"], "/t/")
+    # `a b` and `a%20b` are two files with one S3 URI: only the first matches it.
+    uri = s3 + "a%20b.parquet"
+    assert not check([uri, uri], ["a%20b.parquet", "a%2520b.parquet"], s3)
+    # Complete paths, not suffixes.
+    swapped = ["/tmp/t/a.parquet", "/tmp/t/t/a.parquet"]
+    assert not check(swapped, ["t/a.parquet", "a.parquet"], "/tmp/t/")
+    assert not check(["/other/a"], ["a"], "/t/")
+    # An absolute add path (shallow clone) is the whole URI.
+    assert check(["s3://c/x/a%20b"], ["s3://c/x/a%20b"], s3)
+    assert not check([s3 + "a"], ["s3://c/x/a"], s3)
+    assert check(["/o/a"], ["file:///o/a"], "/t/")

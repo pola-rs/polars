@@ -146,26 +146,58 @@ def _check_deltalake_reads_deletion_vectors() -> None:
 
 
 def _add_actions_in_file_uris_order(
-    paths: list[str], add_actions: pl.DataFrame
+    paths: list[str], add_actions: pl.DataFrame, root: str
 ) -> bool:
-    """Whether each file's path ends with its add action's path.
+    """
+    Whether each file's path is the table root plus its add action's path.
 
-    The add path is percent-encoded; file_uris() keeps that encoding for some stores
-    (S3) and decodes it for others (local), so either form matches.
+    `root` is `_table_root(table.table_uri)`. The add path is percent-encoded and
+    file_uris() renders it per store: local tables append it decoded once to the (still
+    encoded) root; remote ones append the decoded key, which the object store encodes
+    further for some characters (a space becomes `%20`, `%` stays). So a remote file
+    matches with the key as is or decoded again, which makes the keys `a b` and `a%20b`
+    one URI: such duplicates are rejected. Complete paths are compared, not suffixes.
     """
     if len(paths) != add_actions.height:
         return False
     if not paths:
         return True
+    # Fast path: a plain add path (nothing to decode, not a URI) joins the root as is.
     unmatched = pl.DataFrame({"path": paths, "add_path": add_actions["path"]}).filter(
-        ~pl.col("path").str.ends_with(pl.col("add_path"))
+        ~(
+            ~pl.col("add_path").str.contains("%|://")
+            & (pl.col("path") == pl.lit(root) + pl.col("add_path"))
+        ).fill_null(False)
     )
     if unmatched.is_empty():
         return True
+
     from urllib.parse import unquote
 
+    local = "://" not in root
+
+    def matches(path: str, add_path: str | None) -> bool:
+        if add_path is None:
+            return False
+        if "://" in add_path:
+            # An absolute location (a shallow clone): the whole URI, decoded.
+            add_path = add_path.replace("lakefs://", "s3://", 1)
+            return unquote(path).removeprefix("file://") == unquote(
+                add_path
+            ).removeprefix("file://")
+        if not path.startswith(root):
+            return False
+        key = unquote(add_path)
+        if local:
+            return path[len(root) :] == key
+        relative = path[len(root) :]
+        return relative == key or unquote(relative) == key
+
+    # Two files with one URI cannot both be right.
+    if not local and len(set(paths)) != len(paths):
+        return False
     return all(
-        path.endswith(unquote(add_path))
+        matches(path, add_path)
         for path, add_path in unmatched.select("path", "add_path").iter_rows()
     )
 
@@ -212,7 +244,9 @@ def _deltalake_scan_input(
     add_actions = None
     if load_statistics or partition_columns:
         add_actions = pl.DataFrame(table.get_add_actions())
-        if not _add_actions_in_file_uris_order(paths, add_actions):
+        if not _add_actions_in_file_uris_order(
+            paths, add_actions, _table_root(table.table_uri)
+        ):
             if partition_columns:
                 msg = "delta add actions are not in file_uris() order"
                 raise ComputeError(msg)
