@@ -275,5 +275,5 @@ def test_search_sorted_nested_categorical_31552(
     values = sorted(["a", "b", "b", "c"], reverse=descending)
     s = pl.Series([row(v) for v in values], dtype=wrap(cat))
     assert s.is_sorted(descending=descending)
-    out = s.search_sorted(s.reverse(), descending=descending)
+    out = s.search_sorted(s.reverse(), side="left", descending=descending)
     assert out.to_list() == [3, 1, 1, 0]
