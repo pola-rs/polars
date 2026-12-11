@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use futures::StreamExt;
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use polars_core::config;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
@@ -49,8 +49,7 @@ pub(super) fn expand_datasets(
     prune_hive_filters: bool,
     apply_scan_predicate_to_scan_ir: ApplyScanPredicateFn,
 ) -> PolarsResult<()> {
-    // Polled locally by block_in_place_on; the continuations do not need Send.
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
     let mut hive_filter_nodes = Vec::new();
 
@@ -282,11 +281,11 @@ fn expand_concurrently(
     scans: Vec<(Node, Option<Arc<[PlSmallStr]>>)>,
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
-    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()>,
+    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()> + Send,
 ) -> PolarsResult<()> {
     let py_scan_resolve_threadpool =
         Arc::new(PyScanResolveThreadPool::new_scan_resolve_thread_pool());
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
 
     for (node, columns) in scans {
@@ -490,7 +489,7 @@ fn spawn_expansion(
     ir: IR,
     args: DatasetScanArgs,
     py_scan_resolve_threadpool: Arc<PyScanResolveThreadPool>,
-) -> LocalBoxFuture<'static, (Node, PolarsResult<IR>)> {
+) -> BoxFuture<'static, (Node, PolarsResult<IR>)> {
     assert!(matches!(ir, IR::Scan { .. }));
 
     let handle = AbortOnDropHandle(ASYNC.spawn_blocking(move || {

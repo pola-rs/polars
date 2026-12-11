@@ -17,6 +17,7 @@ hwlocality-sys = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 slotmap = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "time"] }
 
