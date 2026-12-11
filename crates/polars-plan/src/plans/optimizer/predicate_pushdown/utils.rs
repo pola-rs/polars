@@ -178,23 +178,18 @@ where
     local_predicates
 }
 
-/// * `col(A).alias(B).alias(C) => (C, A)`
-/// * `col(A)                   => (A, A)`
-/// * `col(A).sum().alias(B)    => None`
-fn get_maybe_aliased_projection_to_input_name_map(
-    e: &ExprIR,
-    expr_arena: &Arena<AExpr>,
-) -> Option<(PlSmallStr, PlSmallStr)> {
-    let ae = expr_arena.get(e.node());
-    match e.get_alias() {
-        Some(alias) => match ae {
-            AExpr::Column(c_name) => Some((alias.clone(), c_name.clone())),
-            _ => None,
-        },
-        _ => match ae {
-            AExpr::Column(c_name) => Some((c_name.clone(), c_name.clone())),
-            _ => None,
-        },
+/// The input column whose values this expression passes through unchanged.
+fn unchanged_column(mut node: Node, expr_arena: &Arena<AExpr>) -> Option<&PlSmallStr> {
+    loop {
+        match expr_arena.get(node) {
+            AExpr::Column(name) => return Some(name),
+            AExpr::Function {
+                input,
+                function: IRFunctionExpr::SetSortedFlag(_),
+                ..
+            } => node = input[0].node(),
+            _ => return None,
+        }
     }
 }
 
@@ -227,9 +222,7 @@ pub(crate) fn push_past(
             let tmp_key = temporary_unique_key(&acc);
             acc.insert(tmp_key.clone(), filter.clone());
             let (eligibility, _) = pushdown_eligibility(
-                &[],
-                false,
-                &[(&tmp_key, filter.clone())],
+                PushdownBoundary::Filter(&tmp_key, filter),
                 &acc,
                 expr_arena,
                 scratch,
@@ -246,9 +239,7 @@ pub(crate) fn push_past(
             let mut acc = PlIndexMap::default();
             acc.insert(key.clone(), predicate.clone());
             let (eligibility, projection_map) = pushdown_eligibility(
-                expr,
-                true,
-                &[],
+                PushdownBoundary::Projection(expr),
                 &acc,
                 expr_arena,
                 scratch,
@@ -272,7 +263,7 @@ pub(crate) fn push_past(
 /// How the output columns of a projection come from its input.
 #[derive(Default)]
 pub struct ProjectionMap {
-    /// Output name to input name of the plain columns that get another name.
+    /// Output name to input name for columns renamed without changing their values.
     pub renames: PlIndexMap<PlSmallStr, PlSmallStr>,
     /// Output name to its expression of one input column that a predicate may use instead: an
     /// order-keeping expression or a Binary to String cast of a column of a Parquet scan.
@@ -365,7 +356,7 @@ fn substitutable_cast_input<'a>(
 /// substitutions of an input column that the predicates reference once.
 fn remove_repeated_cast_substitutions(
     substitutions: &mut PlIndexMap<PlSmallStr, Node>,
-    modified_projection_columns: &mut PlIndexSet<PlSmallStr>,
+    blocked_outputs: &mut PlIndexSet<PlSmallStr>,
     acc_predicates: &PlIndexMap<PlSmallStr, ExprIR>,
     expr_arena: &Arena<AExpr>,
     input_schema: &Schema,
@@ -397,7 +388,7 @@ fn remove_repeated_cast_substitutions(
             Some(1) => {},
             Some(_) => {
                 substitutions.swap_remove(name);
-                modified_projection_columns.insert(name.clone());
+                blocked_outputs.insert(name.clone());
             },
             None => {
                 substitutions.swap_remove(name);
@@ -425,17 +416,58 @@ impl PushdownEligibility {
     }
 }
 
-#[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
-pub fn pushdown_eligibility(
-    projection_nodes: &[ExprIR],
-    // Whether `projection_nodes` give the output columns, so that a predicate on an
-    // order-keeping one, or a Binary to String cast on a Parquet scan, may be rewritten to its
-    // expression.
-    is_projection: bool,
-    // Predicates that need to be checked (key, expr_ir)
-    new_predicates: &[(&PlSmallStr, ExprIR)],
-    // Note: These predicates have already passed checks.
+/// A group key whose equal values are indistinguishable to a row-wise predicate.
+/// In particular, grouping merges signed floating-point zeros, but division distinguishes them.
+fn has_canonical_group_values(dtype: &DataType) -> bool {
+    dtype.is_integer()
+        || dtype.is_bool()
+        || dtype.is_decimal()
+        || dtype.is_temporal()
+        || dtype.is_string()
+        || dtype.is_binary()
+        || dtype.is_categorical()
+        || dtype.is_enum()
+}
+
+/// Direct float equality, like grouping, equates signed zeros and all NaNs.
+fn compares_column_to_float(node: Node, arena: &Arena<AExpr>) -> bool {
+    let AExpr::BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    } = arena.get(node)
+    else {
+        return false;
+    };
+    let literal = |node| match arena.get(node) {
+        AExpr::Literal(LiteralValue::Scalar(s)) => s.dtype().is_float() && !s.is_null(),
+        AExpr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_))) => true,
+        _ => false,
+    };
+    (arena.get(*left).is_col() && literal(*right)) || (arena.get(*right).is_col() && literal(*left))
+}
+
+/// Aggregations return one value per group. Length-preserving functions such as
+/// cumulative sum return one per group member. Both see only that group's inputs.
+fn group_local_window_body(node: Node, arena: &Arena<AExpr>) -> bool {
+    arena.iter(node).all(|(_, ae)| match ae {
+        AExpr::Len | AExpr::Agg(_) => true,
+        AExpr::Function { options, .. } => {
+            options.is_length_preserving() || options.returns_scalar()
+        },
+        _ => ae.is_elementwise_top_level(),
+    })
+}
+
+/// All these expressions can prevent movement. Only projections define output columns.
+pub(super) enum PushdownBoundary<'a> {
+    Projection(&'a [ExprIR]),
+    Sort(&'a [ExprIR]),
+    Filter(&'a PlSmallStr, &'a ExprIR),
+}
+
+pub(super) fn pushdown_eligibility(
+    boundary: PushdownBoundary<'_>,
     acc_predicates: &PlIndexMap<PlSmallStr, ExprIR>,
     expr_arena: &mut Arena<AExpr>,
     scratch: &mut UnitVec<Node>,
@@ -452,20 +484,20 @@ pub fn pushdown_eligibility(
         _ => false,
     };
 
-    let mut alias_to_col_map =
-        optimizer::init_hashmap::<PlSmallStr, PlSmallStr>(Some(projection_nodes.len()));
-    let mut col_to_alias_map = alias_to_col_map.clone();
-    let mut substitutions = PlIndexMap::new();
+    let (expressions, new_predicate) = match boundary {
+        PushdownBoundary::Projection(exprs) | PushdownBoundary::Sort(exprs) => (exprs, None),
+        PushdownBoundary::Filter(key, predicate) => {
+            (std::slice::from_ref(predicate), Some((key, predicate)))
+        },
+    };
+    let mut projection_map = ProjectionMap::default();
+    let substitutions = &mut projection_map.substitutions;
     let mut input_schema = None;
 
-    let mut modified_projection_columns =
-        PlIndexSet::<PlSmallStr>::with_capacity(projection_nodes.len());
+    let mut blocked_outputs = PlIndexSet::<PlSmallStr>::new();
     let mut has_window = false;
     let mut common_window_inputs = PlIndexSet::<PlSmallStr>::new();
 
-    // Important: Names inserted into any data structure by this function are
-    // all non-aliased.
-    // This function returns false if pushdown cannot be performed.
     let process_projection_or_predicate = |ae_nodes_stack: &mut UnitVec<Node>,
                                            has_window: &mut bool,
                                            common_window_inputs: &mut PlIndexSet<PlSmallStr>|
@@ -481,13 +513,25 @@ pub fn pushdown_eligibility(
             match ae {
                 #[cfg(feature = "dynamic_group_by")]
                 AExpr::Rolling { .. } => return ExprPushdownGroup::Barrier,
+                // Exploded groups aren't mapped back to their original rows.
                 AExpr::Over {
-                    function: _,
+                    mapping: WindowMapping::Explode,
+                    ..
+                } => return ExprPushdownGroup::Barrier,
+                AExpr::Over {
+                    function,
                     partition_by,
-                    order_by: _,
-                    mapping: _,
-                    may_reorder: _,
+                    order_by,
+                    ..
                 } => {
+                    // Dropping a group can hide a window shape or evaluation error.
+                    if maintain_errors || !group_local_window_body(*function, expr_arena) {
+                        return ExprPushdownGroup::Barrier;
+                    }
+                    // Both partition and ordering expressions see the full input.
+                    if let Some((order, _)) = order_by {
+                        ae_nodes_stack.push(*order);
+                    }
                     partition_by_names.clear();
                     partition_by_names.reserve(partition_by.len());
 
@@ -537,27 +581,26 @@ pub fn pushdown_eligibility(
         expr_pushdown_eligibility
     };
 
-    for e in projection_nodes.iter() {
-        if let Some((alias, column_name)) =
-            get_maybe_aliased_projection_to_input_name_map(e, expr_arena)
-        {
-            if alias != column_name {
-                alias_to_col_map.insert(alias.clone(), column_name.clone());
-                col_to_alias_map.insert(column_name, alias);
+    for e in expressions {
+        if matches!(boundary, PushdownBoundary::Projection(_)) {
+            let output = e.output_name();
+            if let Some(column) = unchanged_column(e.node(), expr_arena) {
+                if output != column {
+                    projection_map
+                        .renames
+                        .insert(output.clone(), column.clone());
+                }
+                continue;
             }
-            continue;
-        }
 
-        let can_substitute = is_projection && {
-            let input_schema = input_schema.get_or_insert_with(|| input_ir.schema(ir_arena));
-            (is_parquet_scan
-                && substitutable_cast_input(e.node(), expr_arena, input_schema).is_some())
-                || order_keeping_column(e.node(), expr_arena, input_schema).is_some()
-        };
-        if can_substitute {
-            substitutions.insert(e.output_name().clone(), e.node());
-        } else if !does_not_modify_rec(e.node(), expr_arena) {
-            modified_projection_columns.insert(e.output_name().clone());
+            let schema = input_schema.get_or_insert_with(|| input_ir.schema(ir_arena));
+            if (is_parquet_scan && substitutable_cast_input(e.node(), expr_arena, schema).is_some())
+                || order_keeping_column(e.node(), expr_arena, schema).is_some()
+            {
+                substitutions.insert(output.clone(), e.node());
+            } else {
+                blocked_outputs.insert(output.clone());
+            }
         }
 
         debug_assert!(ae_nodes_stack.is_empty());
@@ -576,91 +619,52 @@ pub fn pushdown_eligibility(
 
     if is_parquet_scan && let Some(input_schema) = &input_schema {
         remove_repeated_cast_substitutions(
-            &mut substitutions,
-            &mut modified_projection_columns,
+            substitutions,
+            &mut blocked_outputs,
             acc_predicates,
             expr_arena,
             input_schema,
         );
     }
 
-    if has_window {
-        modified_projection_columns.extend(substitutions.drain(..).map(|(name, _)| name));
-    }
-
-    if has_window && !col_to_alias_map.is_empty() {
-        // Rename to aliased names.
-        let mut new = PlIndexSet::<PlSmallStr>::with_capacity(2 * common_window_inputs.len());
-
-        for key in common_window_inputs.into_iter() {
-            if let Some(aliased) = col_to_alias_map.get(&key) {
-                new.insert(aliased.clone());
-            }
-            // Ensure predicate does not refer to a different column that
-            // got aliased to the same name as the window column. E.g.:
-            // .with_columns(col(A).alias(C), sum=sum().over(C))
-            // .filter(col(C) == ..)
-            if !alias_to_col_map.contains_key(&key) {
-                new.insert(key);
-            }
-        }
-
-        if new.is_empty() {
+    let window_schema = if has_window {
+        if expressions
+            .iter()
+            .any(|e| is_inherently_nondeterministic(e.node(), expr_arena))
+        {
             return Ok((PushdownEligibility::NoPushdown, ProjectionMap::default()));
         }
-
-        common_window_inputs = new;
-    }
-
-    for (_, e) in new_predicates.iter() {
-        debug_assert!(ae_nodes_stack.is_empty());
-        ae_nodes_stack.push(e.node());
-
-        let pd_group = process_projection_or_predicate(
-            ae_nodes_stack,
-            &mut has_window,
-            &mut common_window_inputs,
-        );
-
-        if pd_group.blocks_pushdown(maintain_errors) {
-            return Ok((PushdownEligibility::NoPushdown, ProjectionMap::default()));
-        }
-    }
-
-    // Should have returned early.
-    debug_assert!(!common_window_inputs.is_empty() || !has_window);
-
-    // Note: has_window is constant.
-    let can_use_column = |col: &str| {
-        if has_window {
-            common_window_inputs.contains(col) && !modified_projection_columns.contains(col)
-        } else {
-            !modified_projection_columns.contains(col)
-        }
+        blocked_outputs.extend(substitutions.drain(..).map(|(name, _)| name));
+        Some(input_schema.get_or_insert_with(|| input_ir.schema(ir_arena)))
+    } else {
+        None
     };
 
-    // For an allocation-free dyn iterator
-    let mut check_predicates_all: Option<_> = None;
-    let mut check_predicates_only_new: Option<_> = None;
+    // Window partitions are in input names. Resolve each output exactly once, even
+    // when several outputs share an input or two columns exchange names.
+    let can_use_column = |output: &PlSmallStr, float_equality: bool| {
+        if blocked_outputs.contains(output) {
+            return false;
+        }
+        let Some(schema) = &window_schema else {
+            return true;
+        };
+        let input = projection_map.renames.get(output).unwrap_or(output);
+        common_window_inputs.contains(input)
+            && schema.get(input).is_some_and(|dtype| {
+                has_canonical_group_values(dtype) || (float_equality && dtype.is_float())
+            })
+    };
 
-    // We only need to check the new predicates if no columns were renamed and there are no window
-    // aggregations.
-    if !has_window
-        && modified_projection_columns.is_empty()
-        && !(
-            // If there is only a single predicate, it may be fallible
-            acc_predicates.len() == 1 && ir_removes_rows(input_ir)
-        )
-    {
-        check_predicates_only_new = Some(new_predicates.iter().map(|(key, expr)| (*key, expr)))
-    } else {
-        check_predicates_all = Some(acc_predicates.iter())
-    }
-
-    let to_check_iter: &mut dyn Iterator<Item = (&PlSmallStr, &ExprIR)> = check_predicates_all
-        .as_mut()
-        .map(|x| x as _)
-        .unwrap_or_else(|| check_predicates_only_new.as_mut().map(|x| x as _).unwrap());
+    // Previously accepted predicates need checking again for blocked columns, windows
+    // and a lone fallible predicate crossing an operator that removes rows.
+    let check_all = has_window
+        || !blocked_outputs.is_empty()
+        || (acc_predicates.len() == 1 && ir_removes_rows(input_ir));
+    let mut all = acc_predicates.iter();
+    let mut new = new_predicate.into_iter();
+    let to_check_iter: &mut dyn Iterator<Item = (&PlSmallStr, &ExprIR)> =
+        if check_all { &mut all } else { &mut new };
 
     let mut allow_single_fallible = !ir_removes_rows(input_ir);
     ae_nodes_stack.clear();
@@ -668,7 +672,11 @@ pub fn pushdown_eligibility(
     let to_local = to_check_iter
         .filter_map(|(key, e)| {
             debug_assert!(ae_nodes_stack.is_empty());
-
+            if has_window && is_inherently_nondeterministic(e.node(), expr_arena) {
+                allow_single_fallible = false;
+                return Some(key.clone());
+            }
+            let float_equality = has_window && compares_column_to_float(e.node(), expr_arena);
             ae_nodes_stack.push(e.node());
 
             let mut uses_blocked_name = false;
@@ -678,7 +686,7 @@ pub fn pushdown_eligibility(
                 let ae = expr_arena.get(node);
 
                 if let AExpr::Column(name) = ae {
-                    uses_blocked_name |= !can_use_column(name);
+                    uses_blocked_name |= !can_use_column(name, float_equality);
                 } else {
                     pd_group.update_with_expr(ae_nodes_stack, ae, expr_arena);
                 };
@@ -709,10 +717,6 @@ pub fn pushdown_eligibility(
         })
         .collect::<Vec<_>>();
 
-    let projection_map = ProjectionMap {
-        renames: alias_to_col_map,
-        substitutions,
-    };
     Ok(match to_local.len() {
         0 => (PushdownEligibility::Full, projection_map),
         len if len == acc_predicates.len() => {

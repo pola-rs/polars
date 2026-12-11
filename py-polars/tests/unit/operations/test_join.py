@@ -5064,6 +5064,13 @@ def test_join_key_downgrade_follows_pushdown_through_projections() -> None:
     check(q, downgraded=True)
     assert 'FILTER col("reason").is_not_null()' in q.explain()
 
+    # The lookup key replaces a left-side column with a renamed right-side column.
+    q = joined.with_columns(pl.col("reason").alias("amount")).join(
+        lookup, left_on="amount", right_on="reason"
+    )
+    check(q, downgraded=True)
+    assert 'FILTER col("reason").is_not_null()' in q.explain()
+
 
 def test_join_key_downgrade_ignores_the_unreachable_join_side() -> None:
     sales = pl.LazyFrame(

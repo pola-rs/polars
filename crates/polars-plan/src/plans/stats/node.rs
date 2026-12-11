@@ -475,6 +475,11 @@ pub(crate) fn node_stats_with_cache(
             }
             Some(acc)
         },
+        // A hint only states a fact about the data; rows and columns are untouched.
+        IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => node_stats_with_cache(*input, ir_arena, expr_arena, cache),
         IR::MapFunction {
             input,
             function: FunctionIR::RowIndex { name, .. },

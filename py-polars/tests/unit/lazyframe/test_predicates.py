@@ -22,6 +22,187 @@ if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
 
 
+def test_predicate_pushdown_follows_alias_of_sorted_expr() -> None:
+    q = (
+        pl.LazyFrame({"a": [1, 2], "b": [0, 0]})
+        .with_columns(pl.col("a").set_sorted().alias("b"))
+        .filter(pl.col("b") == 2)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame({"a": [2], "b": [2]}))
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    "sort_key",
+    [
+        pl.col("a").alias("b"),
+        pl.col("a").set_sorted().alias("b"),
+        pl.col("a").alias("b").set_sorted(),
+    ],
+)
+def test_sort_key_alias_leaves_filter_columns_unchanged(
+    sort_key: pl.Expr, engine: EngineType
+) -> None:
+    sorted_lf = pl.LazyFrame({"a": [1, 2], "b": [2, 0]}).sort(sort_key, descending=True)
+    q = sorted_lf.filter(pl.col("b") == 2)
+    assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [1], "b": [2]}))
+    assert 'FILTER col("b") == 2' in q.explain().split("SORT BY", 1)[1]
+
+    # A slice makes the order matter: filtering before the sort would keep a row.
+    q = sorted_lf.head(1).filter(pl.col("b") == 2)
+    assert q.collect(engine=engine).is_empty()
+
+
+def test_sort_key_alias_does_not_rename_window_partition() -> None:
+    lf = pl.LazyFrame({"a": [1, 1, 2], "b": [1, 2, 1], "v": [1, 12, 10]})
+    q = lf.sort(pl.col("b").alias("a"), pl.col("v").sum().over("a")).filter(
+        pl.col("b") == 1
+    )
+    # Within b == 1 the sums over a are 13 and 10. Filtering first would remove
+    # the second row from the first sum and reverse the order.
+    plan = q.explain()
+    assert plan.index("FILTER") < plan.index("SORT BY")
+    assert_frame_equal(
+        q.collect(), q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    )
+
+
+def test_filter_stays_above_fallible_sort_key(plmonkeypatch: PlMonkeyPatch) -> None:
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    q = (
+        pl.LazyFrame({"a": ["bad", "2"], "b": [0, 2]})
+        .sort(pl.col("a").cast(pl.Int64).alias("b"))
+        .filter(pl.col("b") == 2)
+    )
+    plan = q.explain()
+    assert plan.index("FILTER") < plan.index("SORT BY")
+    with pytest.raises(InvalidOperationError, match="conversion"):
+        q.collect()
+
+
+@pytest.mark.parametrize("select", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_projection_swaps_filter_columns_once(*, select: bool, wrapped: bool) -> None:
+    lf = pl.LazyFrame({"a": [1, 2], "b": [4, 3]})
+    a, b = pl.col("a"), pl.col("b")
+    if wrapped:
+        a, b = a.set_sorted(), b.set_sorted(descending=True)
+    project = lf.select if select else lf.with_columns
+    q = project(a.alias("b"), b.alias("a")).filter(pl.col("a") - pl.col("b") > 1)
+    out = q.collect()
+    assert_frame_equal(
+        out, q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    )
+    assert out["a"].to_list() == [4]
+
+
+@pytest.mark.parametrize("aliases", [("x", "y"), ("y", "x")])
+def test_window_partition_aliases_share_pushdown(
+    aliases: tuple[str, str],
+) -> None:
+    lf = pl.LazyFrame({"a": [1, 1, 2], "v": [1, 3, 5]})
+    q = lf.with_columns(
+        *(pl.col("a").set_sorted().alias(name) for name in aliases),
+        pl.col("v").sum().over("a").alias("s"),
+    ).filter(pl.col("x") == 1, pl.col("v") > 1)
+    plan = q.explain()
+    above, below = plan.split("WITH_COLUMNS", 1)
+    assert 'FILTER col("a") == 1' in below
+    assert 'FILTER col("v") > 1' in above
+    out = q.collect()
+    assert_frame_equal(
+        out, q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    )
+    assert out["s"].to_list() == [4]
+
+
+def test_filter_on_partition_moves_below_grouped_cumulative_sum() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 1], "v": [3, 8, 1]})
+    q = lf.with_columns(pl.col("v").cum_sum().over("a").alias("z")).filter(
+        pl.col("a") == 1
+    )
+    plan = q.explain()
+    assert plan.index("FILTER") > plan.index("WITH_COLUMNS")
+    assert q.collect()["z"].to_list() == [3, 4]
+
+
+@pytest.mark.parametrize(
+    ("window", "expected"),
+    [
+        (pl.col("v").over("a", mapping_strategy="explode"), [3, 8]),
+        (pl.col("v").first().over("a", order_by=pl.col("d").cum_sum()), [1, 1]),
+    ],
+)
+def test_filter_stays_above_window_requiring_all_input_rows(
+    window: pl.Expr, expected: list[int]
+) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 1], "v": [3, 8, 1], "d": [1, -100, 1]})
+    q = lf.with_columns(
+        pl.col("a").alias("x"), pl.col("a").alias("y"), window.alias("z")
+    ).filter(pl.col("x") == 1)
+    plan = q.explain()
+    assert plan.index("FILTER") < plan.index("WITH_COLUMNS")
+    out = q.collect(engine="in-memory")
+    assert_frame_equal(
+        out,
+        q.collect(
+            engine="in-memory", optimizations=pl.QueryOptFlags(predicate_pushdown=False)
+        ),
+    )
+    assert out["z"].to_list() == expected
+
+
+@pytest.mark.parametrize("value", [-0.0, float("nan")])
+def test_direct_float_equality_moves_below_window(value: float) -> None:
+    lf = pl.LazyFrame({"f": [-0.0, 0.0, float("nan"), float("nan")], "v": [1, 2, 4, 8]})
+    q = lf.with_columns(
+        pl.col("f").alias("x"), pl.col("v").sum().over("f").alias("s")
+    ).filter(pl.col("x") == value)
+    plan = q.explain()
+    assert plan.index("FILTER") > plan.index("WITH_COLUMNS")
+    assert_frame_equal(
+        q.collect(), q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    )
+
+
+def test_signed_zero_filter_keeps_entire_window_partition() -> None:
+    lf = pl.LazyFrame({"f": [-0.0, 0.0, -0.0], "v": [1, 10, 2]})
+    q = lf.with_columns(
+        pl.col("f").alias("x"),
+        pl.col("f").alias("y"),
+        pl.col("v").sum().over("f").alias("s"),
+    ).filter(1.0 / pl.col("x") > 0)
+    assert q.collect()["s"].to_list() == [13]
+
+
+def test_filter_keeps_window_errors(plmonkeypatch: PlMonkeyPatch) -> None:
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    lf = pl.LazyFrame({"a": [1, 2, 1], "v": ["3", "bad", "1"]})
+    q = lf.with_columns(
+        pl.col("a").alias("x"),
+        pl.col("a").alias("y"),
+        pl.col("v").cast(pl.Int64).first().over("a").alias("z"),
+    ).filter(pl.col("x") == 1)
+    with pytest.raises(InvalidOperationError, match="conversion"):
+        q.collect()
+
+
+def test_cast_substitution_uses_input_before_sibling_rename(tmp_path: Path) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"a": [b"a", b"b"], "b": [b"b", b"a"]}).write_parquet(path)
+    q = (
+        pl.scan_parquet(path)
+        .with_columns(
+            pl.col("a").set_sorted().alias("b"), pl.col("b").cast(pl.String).alias("c")
+        )
+        .filter(pl.col("c").str.starts_with("b"))
+    )
+    assert 'SELECTION: col("b").cast(String)' in q.explain()
+    assert_frame_equal(
+        q.collect(), q.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    )
+
+
 def test_predicate_4906() -> None:
     one_day = timedelta(days=1)
 

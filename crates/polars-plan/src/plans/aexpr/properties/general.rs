@@ -73,30 +73,9 @@ impl AExpr {
             _ => self.is_elementwise_top_level(),
         }
     }
-
-    pub(crate) fn does_not_modify_top_level(&self) -> bool {
-        match self {
-            AExpr::Column(_) => true,
-            AExpr::Function { function, .. } => {
-                matches!(function, IRFunctionExpr::SetSortedFlag(_))
-            },
-            _ => false,
-        }
-    }
 }
 
 // Traversal utilities
-fn property_and_traverse<F>(stack: &mut UnitVec<Node>, ae: &AExpr, property: F) -> bool
-where
-    F: Fn(&AExpr) -> bool,
-{
-    if !property(ae) {
-        return false;
-    }
-    ae.inputs_rev(stack);
-    true
-}
-
 fn property_rec<F>(node: Node, expr_arena: &Arena<AExpr>, property: F) -> bool
 where
     F: Fn(&mut UnitVec<Node>, &AExpr, &Arena<AExpr>) -> bool,
@@ -117,16 +96,6 @@ where
     }
 
     true
-}
-
-/// Checks if the top-level expression node does not modify. If this is the case, then `stack` will
-/// be extended further with any nested expression nodes.
-fn does_not_modify(stack: &mut UnitVec<Node>, ae: &AExpr, _expr_arena: &Arena<AExpr>) -> bool {
-    property_and_traverse(stack, ae, |ae| ae.does_not_modify_top_level())
-}
-
-pub fn does_not_modify_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    property_rec(node, expr_arena, does_not_modify)
 }
 
 pub fn is_prop<P: Fn(&AExpr) -> bool>(
