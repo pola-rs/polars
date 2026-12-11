@@ -77,10 +77,11 @@ impl ColumnBuilder {
 
     /// One row of `scalar` that shares no buffers with it, kept for the next equal scalar.
     fn unit_series(&mut self, scalar: &Scalar) -> Series {
-        // For objects `==` calls into Python.
-        let has_objects = scalar.dtype().contains_objects();
+        // For objects `==` calls into Python, so a kept one would never be reused.
+        if scalar.dtype().contains_objects() {
+            return scalar.clone().into_series(PlSmallStr::EMPTY);
+        }
         if let Some((last, unit)) = &self.unit
-            && !has_objects
             && last == scalar
         {
             return unit.clone();
@@ -88,7 +89,7 @@ impl ColumnBuilder {
         let mut unit = scalar.clone().into_series(PlSmallStr::EMPTY);
         let mut last = scalar.clone();
         // A nested value is a series, which can be a slice of a larger buffer.
-        if scalar.dtype().is_nested() && !has_objects {
+        if scalar.dtype().is_nested() {
             let mut builder = SeriesBuilder::new(scalar.dtype().clone());
             builder.subslice_extend(&unit, 0, 1, ShareStrategy::Never);
             unit = builder.freeze(PlSmallStr::EMPTY);
@@ -108,9 +109,6 @@ impl ColumnBuilder {
         length: usize,
         share: ShareStrategy,
     ) -> bool {
-        if length == 0 {
-            return true;
-        }
         // An expression that draws random values is evaluated once for a scalar column, and a
         // column of one row is a scalar whatever it holds, so it must not grow into a longer one.
         if column.len() <= 1 {
@@ -242,6 +240,10 @@ impl DataFrameBuilder {
         length: usize,
         share: ShareStrategy,
     ) {
+        let num_rows = length.min(other.height().saturating_sub(start));
+        if num_rows == 0 {
+            return;
+        }
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -264,7 +266,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += length.min(other.height().saturating_sub(start));
+        self.height += num_rows;
     }
 
     /// Extends this builder with the contents of the given dataframe subslice, repeating it `repeats` times.
@@ -277,6 +279,10 @@ impl DataFrameBuilder {
         repeats: usize,
         share: ShareStrategy,
     ) {
+        let num_rows = length.min(other.height().saturating_sub(start)) * repeats;
+        if num_rows == 0 {
+            return;
+        }
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -300,7 +306,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += length.min(other.height().saturating_sub(start)) * repeats;
+        self.height += num_rows;
     }
 
     /// Extends this builder with the contents of the given dataframe subslice.
@@ -314,6 +320,10 @@ impl DataFrameBuilder {
         repeats: usize,
         share: ShareStrategy,
     ) {
+        let num_rows = length.min(other.height().saturating_sub(start)) * repeats;
+        if num_rows == 0 {
+            return;
+        }
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -341,7 +351,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += length.min(other.height().saturating_sub(start)) * repeats;
+        self.height += num_rows;
     }
 
     /// Extends this builder with the contents of the given dataframe at the given
@@ -357,6 +367,9 @@ impl DataFrameBuilder {
         idxs: &[IdxSize],
         share: ShareStrategy,
     ) {
+        if idxs.is_empty() {
+            return;
+        }
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -385,6 +398,9 @@ impl DataFrameBuilder {
     /// May panic if other does not match the schema of this builder, or if the
     /// other dataframe is not rechunked.
     pub fn opt_gather_extend(&mut self, other: &DataFrame, idxs: &[IdxSize], share: ShareStrategy) {
+        if idxs.is_empty() {
+            return;
+        }
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
