@@ -282,6 +282,26 @@ def new_iceberg_table(
     ), catalog
 
 
+def edited_iceberg_table(
+    tbl: pyiceberg.table.Table,
+    catalog: SqlCatalog,
+    edit: Callable[[dict[str, Any]], None],
+) -> pyiceberg.table.Table:
+    """`tbl` with its metadata JSON changed by `edit`, as another engine may write it.
+
+    PyIceberg after 0.12 refuses to create or commit some of these tables.
+    """
+    path = Path(tbl.metadata_location.removeprefix("file://"))
+    metadata = json.loads(path.read_text())
+    edit(metadata)
+    edited = path.with_name(f"00001-{uuid.uuid4()}.metadata.json")
+    edited.write_text(json.dumps(metadata))
+    namespace, name = tbl.name()
+    return catalog.register_table(
+        (namespace, f"{name}_edited"), format_file_uri_iceberg(edited)
+    )
+
+
 def nested_field_by_path(
     field_path: list[str], field_ids: Iterator[int]
 ) -> NestedField:
@@ -2481,10 +2501,19 @@ def test_sink_iceberg_sort_order_unknown_transform_rejected(tmp_path: Path) -> N
     from pyiceberg.exceptions import ValidationError
     from pyiceberg.transforms import UnknownTransform
 
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "id", LongType())),
-        sort_order=SortOrder(SortField(1, UnknownTransform("future"))),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    order = SortOrder(SortField(1, UnknownTransform("future")), order_id=1)
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "sort-orders": [order.model_dump(mode="json", by_alias=True)],
+                "default-sort-order-id": 1,
+            }
+        ),
     )
     with pytest.raises(ValidationError, match="Invalid source field"):
         pl.LazyFrame({"id": [1]}).sink_iceberg(tbl, mode="append")
@@ -3089,6 +3118,7 @@ def test_sink_iceberg_partitioned_allows_bounds_metrics_override(
 def test_sink_iceberg_partitioned_nested_source_name_collision(
     tmp_path: Path, nested_metrics_mode: str | None
 ) -> None:
+    from pyiceberg.conversions import from_bytes
     from pyiceberg.table import TableProperties
 
     tbl, _ = new_iceberg_table(
@@ -3132,14 +3162,13 @@ def test_sink_iceberg_partitioned_nested_source_name_collision(
         top_level_source_id in (data_file.lower_bounds or {})
         for data_file in data_files
     )
-    assert all(
-        nested_source_id not in (data_file.lower_bounds or {})
-        for data_file in data_files
-    )
-    assert all(
-        nested_source_id not in (data_file.upper_bounds or {})
-        for data_file in data_files
-    )
+    # PyIceberg after 0.12 keeps bounds of nested columns. These are `b.a`'s, not `a`'s.
+    for data_file in data_files:
+        for bounds in (data_file.lower_bounds or {}, data_file.upper_bounds or {}):
+            if nested_source_id in bounds:
+                assert nested_metrics_mode is None
+                value = from_bytes(LongType(), bounds[nested_source_id])
+                assert value == data_file.partition[0]
     if nested_metrics_mode == "none":
         assert all(
             nested_source_id not in (data_file.value_counts or {})
@@ -3253,10 +3282,19 @@ def test_sink_iceberg_partitioned_unsupported_transform(
     transform: Any,
     values: list[Any],
 ) -> None:
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "a", iceberg_type)),
-        partition_spec=PartitionSpec(PartitionField(1, 1000, transform, "part")),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", iceberg_type))
+    )
+    spec = PartitionSpec(PartitionField(1, 1000, transform, "part"))
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "partition-specs": [spec.model_dump(mode="json", by_alias=True)],
+                "last-partition-id": 1000,
+            }
+        ),
     )
 
     with pytest.raises(NotImplementedError, match="partition transform"):
@@ -6867,14 +6905,6 @@ def test_scan_iceberg_nested_column_cast_deletion_rename(tmp_path: Path) -> None
 
 
 @pytest.mark.write_disk
-@pytest.mark.xfail(
-    reason="""\
-[Upstream Issue]
-PyIceberg writes NULL as empty lists into the Parquet file.
-* Issue on Polars repo - https://github.com/pola-rs/polars/issues/23715
-* Issue on PyIceberg repo - https://github.com/apache/iceberg-python/issues/2246
-"""
-)
 def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
     catalog = SqlCatalog(
         "default",
@@ -7011,6 +7041,13 @@ def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
 
     tbl.append(arrow_tbl)
 
+    path = next(iter(tbl.scan().plan_files())).file.file_path
+    written = pq.read_table(path.removeprefix("file://"))["column_1"].to_pylist()
+    if written[4] == []:
+        pytest.xfail(
+            "PyIceberg 0.12 writes NULL as empty lists: "
+            "apache/iceberg-python#2246, pola-rs/polars#23715"
+        )
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="pyiceberg").collect(), df)
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="native").collect(), df)
 
@@ -7234,17 +7271,13 @@ def test_fill_missing_fields_with_identity_partition_values(
         ),
     )
 
-    if not exclude_uuid:
-        # Note: If this starts working one day we can include it in tests.
-        with pytest.raises(
-            pa.ArrowNotImplementedError,
-            match=r"Keys of type extension<arrow\.uuid>",
-        ):
-            tbl.append(arrow_tbl)
-
+    try:
+        tbl.append(arrow_tbl)
+    except pa.ArrowNotImplementedError as e:
+        # PyIceberg 0.12 cannot partition by a UUID column.
+        if exclude_uuid or "Keys of type extension<arrow.uuid>" not in str(e):
+            raise
         return
-
-    tbl.append(arrow_tbl)
 
     expect = table_data.polars_df
 
@@ -7363,8 +7396,14 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
         schema=pl.Schema(iceberg_schema.as_arrow()),
     ).write_iceberg(tbl, mode="append")
 
+    # The value each partition spec's file was written with. PyIceberg after 0.12
+    # lists the files in another order.
+    written = {0: 300, 1: 301, 2: None}
+    filled = []
     for i, data_file in enumerate(tbl.scan().plan_files()):
         p = data_file.file.file_path.removeprefix("file://")
+        value = written[data_file.file.spec_id]
+        filled.append(None if value is None else {"struct_2": {"field_1": value}})
 
         pq.write_table(
             pa.Table.from_pydict(
@@ -7380,11 +7419,7 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
             pl.Series("height_provider", [0, 1, 2], dtype=pl.Int32),
             pl.Series(
                 "struct_1",
-                [
-                    None,
-                    {"struct_2": {"field_1": 301}},
-                    {"struct_2": {"field_1": 300}},
-                ],
+                filled,
                 dtype=pl.Struct({"struct_2": pl.Struct({"field_1": pl.Int64})}),
             ),
         ]
@@ -9321,6 +9356,116 @@ def test_iceberg_caching_file_io_copy_pickle(tmp_path: Path) -> None:
         input_file = copied.new_input(format_file_uri_iceberg(manifest))
         with input_file.open(False) as f:
             assert f.read() == b"data"
+
+
+def _pyiceberg_read_cached(location: str) -> bytes:
+    return b""
+
+
+def test_iceberg_caching_file_io_forwards_private() -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    from polars.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
+
+    # PyIceberg reads private FileIO attributes.
+    inner = PyArrowFileIO()
+    inner._polars_test_attr = 1  # type: ignore[attr-defined]
+    # PyIceberg's own cache, as with `io.manifest.cache-enabled`.
+    inner._read_cached = _pyiceberg_read_cached  # type: ignore[attr-defined]
+    file_io = CachingFileIO(inner, IcebergMetadataFileCache(1024))
+    for wrapper in (file_io, copy.copy(file_io)):
+        assert wrapper._polars_test_attr == 1  # type: ignore[attr-defined]
+        assert wrapper._read_cached is None
+    # Used when this cache is bypassed.
+    bypassed = CachingFileIO(inner, IcebergMetadataFileCache(0))
+    assert bypassed._read_cached is _pyiceberg_read_cached
+
+    copied = pickle.loads(pickle.dumps(CachingFileIO(PyArrowFileIO(), file_io.cache)))
+    assert isinstance(copied, CachingFileIO)
+    assert copied._read_cached is None
+    # The wrapper's own fields are never forwarded.
+    bare = CachingFileIO.__new__(CachingFileIO)
+    with pytest.raises(AttributeError):
+        bare._inner
+
+
+def test_iceberg_server_side_planning_table_config() -> None:
+    from types import SimpleNamespace
+
+    from polars.io.iceberg._planning import _server_side_planning
+
+    class Catalog:
+        def supports_server_side_planning(self) -> bool:
+            return True
+
+    class TableConfigCatalog:
+        # As PyIceberg after 0.12.
+        def supports_server_side_planning(
+            self, table_config: dict[str, str] | None = None
+        ) -> bool:
+            return (table_config or {}).get("scan-planning-mode") == "server"
+
+    class ForwardingCatalog(TableConfigCatalog):
+        def supports_server_side_planning(self, *args: Any, **kwargs: Any) -> bool:
+            return super().supports_server_side_planning(*args, **kwargs)
+
+    assert not _server_side_planning(SimpleNamespace(catalog=None))
+    assert _server_side_planning(SimpleNamespace(catalog=Catalog()))
+    server = {"scan-planning-mode": "server"}
+    for catalog in (TableConfigCatalog(), ForwardingCatalog()):
+        for config, expected in (({}, False), (server, True)):
+            scan = SimpleNamespace(catalog=catalog, table_config=config)
+            assert _server_side_planning(scan) is expected
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("filtered", [False, True])
+def test_scan_iceberg_native_reads_use_planning_file_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    import polars.io.iceberg._credentials
+    import polars.io.iceberg._dataset as dataset
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    pl.DataFrame({"a": [1, 2]}).write_iceberg(tbl, mode="append")
+
+    real_plan_files = dataset.plan_files
+    real_native_storage_options = dataset._native_storage_options
+    plan_properties = {**tbl.io.properties, "polars-test-plan-credential": "1"}
+
+    # As server-side planning that returns credentials.
+    def plan_files(scan: Any, load_manifests: Any = None) -> Any:
+        tasks = real_plan_files(scan, load_manifests)
+        scan.io = PyArrowFileIO(plan_properties)
+        return tasks
+
+    seen: list[Any] = []
+
+    def native_storage_options(*args: Any) -> Any:
+        seen.append(args[3])
+        return real_native_storage_options(*args)
+
+    def renewing_credential_provider(*args: Any, **kwargs: Any) -> Any:
+        msg = "plan credentials renewed from the table"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(dataset, "plan_files", plan_files)
+    monkeypatch.setattr(dataset, "_native_storage_options", native_storage_options)
+    monkeypatch.setattr(
+        polars.io.iceberg._credentials,
+        "renewing_credential_provider",
+        renewing_credential_provider,
+    )
+
+    lf = pl.scan_iceberg(tbl, reader_override="native")
+    if filtered:
+        lf = lf.filter(pl.col("a") > 1)
+    assert lf.collect().sort("a")["a"].to_list() == ([2] if filtered else [1, 2])
+    assert seen == [plan_properties]
 
 
 def test_iceberg_metadata_file_cache_wraps_once() -> None:
@@ -11812,6 +11957,65 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
 
 
+def _puffin(blobs: list[tuple[str, bytes, str]]) -> tuple[bytes, list[int]]:
+    """A Puffin file of `(type, payload, referenced data file)` blobs, and offsets."""
+    offsets = [4]
+    for _, payload, _ in blobs[:-1]:
+        offsets.append(offsets[-1] + len(payload))
+    footer = json.dumps(
+        {
+            "blobs": [
+                {
+                    "type": kind,
+                    "fields": [2147483545],
+                    "snapshot-id": -1,
+                    "sequence-number": -1,
+                    "offset": offset,
+                    "length": len(payload),
+                    "properties": {"referenced-data-file": path},
+                }
+                for (kind, payload, path), offset in zip(blobs, offsets, strict=True)
+            ]
+        }
+    ).encode()
+    puffin = b"".join(
+        [
+            b"PFA1",
+            *(payload for _, payload, _ in blobs),
+            b"PFA1",
+            footer,
+            len(footer).to_bytes(4, "little"),
+            bytes(4),
+            b"PFA1",
+        ]
+    )
+    return puffin, offsets
+
+
+def test_load_puffin_deletion_file() -> None:
+    from polars.io.iceberg._utils import load_puffin_deletion_file
+
+    dv = "deletion-vector-v1"
+    # Another blob type between two vectors.
+    puffin, offsets = _puffin(
+        [
+            (dv, _deletion_vector_blob([0, 5]), "a.parquet"),
+            ("apache-datasketches-theta-v1", b"sketch", "a.parquet"),
+            (dv, _deletion_vector_blob([1, 2, 7]), "a.parquet"),
+            (dv, _deletion_vector_blob([]), "b.parquet"),
+        ]
+    )
+    out = load_puffin_deletion_file(puffin)
+
+    assert [(o, p) for o, p, _ in out] == [
+        (offsets[0], "a.parquet"),
+        (offsets[2], "a.parquet"),
+        (offsets[3], "b.parquet"),
+    ]
+    assert [s.to_list() for _, _, s in out] == [[0, 5], [1, 2, 7], []]
+    assert all(s.dtype == pl.UInt64 for _, _, s in out)
+
+
 def test_iceberg_native_storage_options(monkeypatch: pytest.MonkeyPatch) -> None:
     import polars.io.iceberg._plugin as plugin
 
@@ -13023,10 +13227,12 @@ def test_scan_iceberg_equality_deletes_double_partition_filter(tmp_path: Path) -
     reader = pl.scan_iceberg(tbl, reader_override="pyiceberg").filter(
         pl.col("p") == 0.1
     )
-    if parse_version(pyiceberg.__version__) < (0, 13):
+    from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
+
+    if _pyiceberg_rounds_doubles():
         # PyIceberg reads the double partition value 0.1 as float32.
         for q in (native, reader):
-            with pytest.raises(NotImplementedError, match=r"pyiceberg >= 0\.13"):
+            with pytest.raises(NotImplementedError, match="reads double partition"):
                 q.collect()
     else:
         assert native.collect().rows() == [(2, 0.1)]

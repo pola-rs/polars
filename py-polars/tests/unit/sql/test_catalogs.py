@@ -2797,6 +2797,29 @@ def test_drop_catalog_schema_filled_meanwhile(
     assert lake.table_exists(("tpch", "lineitem"))
 
 
+def fake_listing_outside_drop(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, fake: Callable[..., Any]
+) -> None:
+    """Have Polars' own `list_namespaces` calls go to `fake`, as a REST catalog's."""
+    # PyIceberg after 0.12 lists child namespaces in the SQL catalog's own drop.
+    list_namespaces, drop_namespace = lake.list_namespaces, lake.drop_namespace
+    dropping = False
+
+    def listing(*args: Any, **kwargs: Any) -> Any:
+        return (list_namespaces if dropping else fake)(*args, **kwargs)
+
+    def drop(*args: Any, **kwargs: Any) -> Any:
+        nonlocal dropping
+        dropping = True
+        try:
+            return drop_namespace(*args, **kwargs)
+        finally:
+            dropping = False
+
+    monkeypatch.setattr(lake, "list_namespaces", listing)
+    monkeypatch.setattr(lake, "drop_namespace", drop)
+
+
 @pytest.mark.write_disk
 def test_drop_catalog_schema_listing_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
@@ -2807,7 +2830,7 @@ def test_drop_catalog_schema_listing_fails(
 
     # a failed listing of child namespaces is left to the drop
     lake.create_namespace(("empty",))
-    monkeypatch.setattr(lake, "list_namespaces", fail)
+    fake_listing_outside_drop(lake, monkeypatch, fail)
     ctx = lake_ctx(lake)
     ctx.execute("DROP SCHEMA empty")
     assert not lake.namespace_exists(("empty",))
@@ -2852,7 +2875,7 @@ def test_drop_catalog_schema_listing_says_missing(
 
     # PyIceberg's REST client lists children of `x y` as `x%20y`, which is missing
     lake.create_namespace(("x y",))
-    monkeypatch.setattr(lake, "list_namespaces", missing)
+    fake_listing_outside_drop(lake, monkeypatch, missing)
     ctx = lake_ctx(lake)
     ctx.execute('DROP SCHEMA "x y"')
     assert not lake.namespace_exists(("x y",))
@@ -3919,7 +3942,13 @@ def test_alter_catalog_table_partitioning_nested(lake: CountingCatalog) -> None:
     ctx.execute("INSERT INTO n SELECT * FROM src")
     assert file_spec_ids(lake, "n") == {spec_of(lake, "n")[0]}
     # the struct is NOT NULL: a condition on its field can delete
-    ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    try:
+        ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    except ValueError as error:
+        field_id = lake.load_table(("tpch", "n")).schema().find_field("s.f").field_id
+        if f"might be nested or missing: {field_id}" not in str(error):
+            raise
+        pytest.xfail("PyIceberg bug apache/iceberg-python#4706")
     assert table_rows(lake, "tpch", "n") == [(2, {"f": "a", "g": 1})]
 
 
@@ -4994,14 +5023,26 @@ def test_catalog_commit_keeps_ref_retention_31165(
     pl.DataFrame({"k": [1, 2, 3], "v": ["a", "b", "c"]}).write_iceberg(table, "append")
 
     def retain(days: int, snapshots: int) -> None:
+        from pyiceberg.table.refs import SnapshotRefType
+        from pyiceberg.table.update import AssertRefSnapshotId, SetSnapshotRefUpdate
+
+        # PyIceberg after 0.12 refuses `create_branch` on an existing ref.
         table = lake.load_table(("tpch", "lineitem"))
-        table.manage_snapshots().create_branch(
-            table.metadata.current_snapshot_id,
-            "main",
-            max_ref_age_ms=2 * days * DAY_MS,
-            max_snapshot_age_ms=days * DAY_MS,
-            min_snapshots_to_keep=snapshots,
-        ).commit()
+        snapshot_id = table.metadata.current_snapshot_id
+        lake.commit_table(
+            table,
+            (AssertRefSnapshotId(snapshot_id=snapshot_id, ref="main"),),  # type: ignore[call-arg]
+            (
+                SetSnapshotRefUpdate(  # type: ignore[call-arg]
+                    ref_name="main",
+                    type=SnapshotRefType.BRANCH,
+                    snapshot_id=snapshot_id,
+                    max_ref_age_ms=2 * days * DAY_MS,
+                    max_snapshot_age_ms=days * DAY_MS,
+                    min_snapshots_to_keep=snapshots,
+                ),
+            ),
+        )
 
     retain(1, 5)
     ctx = lake_ctx(lake)
@@ -5101,6 +5142,7 @@ def test_truncate_catalog_table_without_record_count(
                 partition=file.partition,
                 record_count=-1,
                 file_size_in_bytes=file.file_size_in_bytes,
+                spec_id=file.spec_id,
             )
         )
     assert len(table_rows(lake, "tpch", "legacy")) == 2 * (1 + with_counted_file)
@@ -5424,6 +5466,8 @@ RETRY = {"commit.retry.min-wait-ms": "0", "commit.retry.max-wait-ms": "0"}
         # it lands while the retry refreshes the table
         (RETRY, "conflict, lands later", {2: "lands"}, "ok", True),
         (RETRY, "conflict, lands later", {2: "lands, fails"}, "ok", True),
+        # as PyIceberg after 0.12 raises a failed refresh
+        (RETRY, "conflict, lands later", {2: "lands, unknown"}, "ok", True),
         (
             RETRY,
             "conflict, lands later",
@@ -5493,6 +5537,9 @@ def test_delete_catalog_table_commit_outcome(
             if "fails" in action:
                 msg = "unreachable"
                 raise OSError(msg)
+            if "unknown" in action:
+                msg = "could not refresh"
+                raise CommitStateUnknownException(msg)
         return load(identifier)
 
     monkeypatch.setattr(lake, "commit_table", commit_table)
@@ -9663,6 +9710,7 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     from pyiceberg.table.update import (
         RemovePartitionStatisticsUpdate,
         SetPartitionStatisticsUpdate,
+        update_table_metadata,
     )
 
     import polars.io.iceberg._maintenance as maintenance
@@ -9693,7 +9741,16 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     monkeypatch.setattr(maintenance, "_commit_expiry", remove_stats_first)
     ctx.execute(f"CALL lake.system.expire_snapshots('lineitem', {LATER})")
 
-    assert len(calls) == 2
+    # PyIceberg after 0.12 removes statistics that are gone without an error.
+    try:
+        update_table_metadata(
+            lake.load_table(("tpch", "lineitem")).metadata,
+            (RemovePartitionStatisticsUpdate(snapshot_id=first),),  # type: ignore[call-arg]
+        )
+        retried = False
+    except ValueError:
+        retried = True
+    assert len(calls) == (2 if retried else 1)
     assert len(snapshot_ids(lake, "tpch", "lineitem")) == 1
 
 
@@ -10552,12 +10609,18 @@ def test_call_rewrite_manifests_fails_before_commit(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_manifests_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -11043,12 +11106,18 @@ def test_call_rewrite_data_files_commit_fails(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_data_files_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -11332,7 +11401,13 @@ def field_id_table(nested: bool) -> Any:
             "SchemaError",
             "cannot read",
         ),
-        ("mk", {"decimal_keys": True}, "SchemaError", "cannot read"),
+        # PyIceberg after 0.12 checks the schema first, by name mapping.
+        (
+            "mk",
+            {"decimal_keys": True},
+            "SchemaError",
+            "cannot read|columns of .* do not fit",
+        ),
         ("lineitem", {"field_ids": False}, "InvalidOperationError", "field ids"),
         ("lineitem", {"field_ids": True}, "InvalidOperationError", "field ids"),
         ("l", {"legacy_list": True}, "SchemaError", "does not name"),

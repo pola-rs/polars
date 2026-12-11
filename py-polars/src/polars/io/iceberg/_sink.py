@@ -324,8 +324,9 @@ class _SinkCatalog:
         """The table as it is now, if a commit that failed after its request landed.
 
         For `error` raised after a commit request but not by it (eg: the refresh for a
-        retry). Re-raises `error` if no request was sent or it is the request's own,
-        and raises `CommitStateUnknownException` if the commit may still land.
+        retry, which PyIceberg after 0.12 raises as `CommitStateUnknownException`).
+        Re-raises `error` if no request was sent or it is the request's own, and raises
+        `CommitStateUnknownException` if the commit may still land.
         """
         from pyiceberg.exceptions import CommitStateUnknownException
 
@@ -335,7 +336,11 @@ class _SinkCatalog:
             current = self._catalog.load_table(table.name())
         except Exception:
             current = None
-        if current is None or not _already_committed(current.metadata, self._sink_uuid):
+        if (
+            current is None
+            or current.metadata.table_uuid != table.metadata.table_uuid
+            or not _already_committed(current.metadata, self._sink_uuid)
+        ):
             msg = "a failed Iceberg commit may still land"
             raise CommitStateUnknownException(msg) from error
         return current
@@ -2215,7 +2220,6 @@ class IcebergSinkState:
     ) -> None:
         from pyiceberg.exceptions import (
             CommitFailedException,
-            CommitStateUnknownException,
             ValidationException,
         )
         from pyiceberg.table import StagedTable, Table
@@ -2327,8 +2331,6 @@ class IcebergSinkState:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
             _copy_table_state(e.table, table)
             return
-        except CommitStateUnknownException:
-            raise
         except ValidationException:
             # refreshed by a retry: a rerun with the caller's table writes for it
             _copy_table_state(wrapped, table)
@@ -2514,7 +2516,7 @@ class IcebergSinkState:
                     )
                     if verbose:
                         eprint("IcebergSinkState[commit]: begin transaction commit")
-            except (_AlreadyCommitted, CommitStateUnknownException):
+            except _AlreadyCommitted:
                 raise
             except ValidationException:
                 _copy_table_state(wrapped, table)
@@ -2626,7 +2628,6 @@ class IcebergSinkState:
         """Replace the table, with the sinked files as its data, in one commit."""
         from pyiceberg.exceptions import (
             CommitFailedException,
-            CommitStateUnknownException,
             ValidationException,
         )
         from pyiceberg.table import Table
@@ -2657,7 +2658,7 @@ class IcebergSinkState:
         except _AlreadyCommitted as e:
             _copy_table_state(e.table, table)
             return
-        except (CommitStateUnknownException, ValidationException):
+        except ValidationException:
             raise
         except CommitFailedException as e:
             raise_replace_refused(table, e)

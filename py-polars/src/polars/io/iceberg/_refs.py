@@ -111,17 +111,31 @@ def change_ref(
         return
 
     manage = table.manage_snapshots()
-    if kind == "tag":
-        manage.create_tag(snapshot_id, ref_name, max_ref_age_ms=max_ref_age_ms)
-    else:
-        max_snapshot_age_ms, min_snapshots_to_keep = branch_retention
-        manage.create_branch(
-            snapshot_id,
-            ref_name,
-            max_ref_age_ms=max_ref_age_ms,
-            max_snapshot_age_ms=max_snapshot_age_ms,
-            min_snapshots_to_keep=min_snapshots_to_keep,
-        )
+
+    def create() -> None:
+        if kind == "tag":
+            manage.create_tag(snapshot_id, ref_name, max_ref_age_ms=max_ref_age_ms)
+        else:
+            max_snapshot_age_ms, min_snapshots_to_keep = branch_retention
+            manage.create_branch(
+                snapshot_id,
+                ref_name,
+                max_ref_age_ms=max_ref_age_ms,
+                max_snapshot_age_ms=max_snapshot_age_ms,
+                min_snapshots_to_keep=min_snapshots_to_keep,
+            )
+
+    try:
+        create()
+    except ValueError:
+        if existing is None:
+            raise
+        # PyIceberg after 0.12 creates only new refs. Both steps land in one commit.
+        if kind == "tag":
+            manage.remove_tag(ref_name)
+        else:
+            manage.remove_branch(ref_name)
+        create()
     _commit(manage, note)
 
 
