@@ -2165,6 +2165,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                             position: Some(IcebergPositionDeletes::DeletionVector {
                                 path: path.0,
                                 content_offset,
+                                data_file_path: None,
                             }),
                             equality: None,
                         },
