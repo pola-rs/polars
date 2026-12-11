@@ -111,7 +111,7 @@ fn footer_statistics(
     let Some(column) = pl_metadata
         .column_statistics
         .iter()
-        .find(|c| c.name == *mapped.source_name)
+        .find(|c| c.name() == mapped.source_name)
     else {
         return Ok(None);
     };

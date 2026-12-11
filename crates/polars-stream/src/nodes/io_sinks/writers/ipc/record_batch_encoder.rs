@@ -69,7 +69,7 @@ impl RecordBatchEncoder {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| footer_statistics_columns[*i])
-                .map(|(i, c)| Ok((i, PlIpcBatchStatistics::from_column(c)?)))
+                .map(|(_, c)| PlIpcBatchStatistics::from_column(c))
                 .collect::<PolarsResult<Vec<_>>>()?;
             let flags = write_statistics_flags.then(|| {
                 columns

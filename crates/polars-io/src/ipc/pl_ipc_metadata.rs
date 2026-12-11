@@ -2,6 +2,7 @@ use polars_core::prelude::{
     AnyValue, BooleanChunked, Column, DataType, IdxCa, Int64Chunked, IntoColumn, IntoSeries,
     NewChunkedArray, Series, UInt64Chunked,
 };
+use polars_core::series::IsSorted;
 use polars_error::PolarsResult;
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
@@ -26,19 +27,57 @@ pub struct PlIpcMetadata {
     pub column_statistics: Vec<PlIpcColumnStatistics>,
 }
 
-/// The statistics of one column. Each list has one entry per record batch.
+/// The statistics of one column. Each list has one entry per record batch, so the three lists
+/// have the same length.
 ///
 /// A record batch whose statistics are unknown has a null in all three lists. A record batch
 /// whose values are all null has a null minimum and maximum, and its length as null count.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "RawColumnStatistics")
+)]
 pub struct PlIpcColumnStatistics {
-    pub name: PlSmallStr,
+    name: PlSmallStr,
     /// The smallest non-null value, as its physical value, e.g. days since the epoch for a Date.
-    pub min: Vec<Option<PlIpcValue>>,
+    min: Vec<Option<PlIpcValue>>,
     /// The largest non-null value, as its physical value.
-    pub max: Vec<Option<PlIpcValue>>,
-    pub null_count: Vec<Option<IdxSize>>,
+    max: Vec<Option<PlIpcValue>>,
+    null_count: Vec<Option<IdxSize>>,
+}
+
+/// The statistics of one column as stored, before the lengths of the lists are checked.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct RawColumnStatistics {
+    name: PlSmallStr,
+    min: Vec<Option<PlIpcValue>>,
+    max: Vec<Option<PlIpcValue>>,
+    null_count: Vec<Option<IdxSize>>,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RawColumnStatistics> for PlIpcColumnStatistics {
+    type Error = &'static str;
+
+    fn try_from(raw: RawColumnStatistics) -> Result<Self, Self::Error> {
+        let RawColumnStatistics {
+            name,
+            min,
+            max,
+            null_count,
+        } = raw;
+        if min.len() != null_count.len() || max.len() != null_count.len() {
+            return Err("the statistics lists of a column differ in length");
+        }
+        Ok(Self {
+            name,
+            min,
+            max,
+            null_count,
+        })
+    }
 }
 
 /// A physical value, written as a plain JSON boolean or integer. The dtype is the one of the
@@ -96,11 +135,12 @@ impl PlIpcBatchStatistics {
 
     /// The minimum, maximum and null count of `column`.
     ///
-    /// For an integer or temporal column with its sorted flag set, the minimum and maximum are
-    /// the first and last non-null value, read without a pass over the values. The flag is
-    /// trusted: if the column is not sorted, the statistics are wrong, and a reader that skips
-    /// record batches by them drops rows.
+    /// The minimum and maximum are computed from the values, also for a column with its sorted
+    /// flag set. A wrong flag would otherwise store wrong statistics in the file, and readers
+    /// that skip record batches by them would drop rows.
     pub fn from_column(column: &Column) -> PolarsResult<Self> {
+        let mut column = column.clone();
+        column.set_sorted_flag(IsSorted::Not);
         Ok(Self {
             min: PlIpcValue::from_any_value(column.min_reduce()?.value().clone()),
             max: PlIpcValue::from_any_value(column.max_reduce()?.value().clone()),
@@ -129,11 +169,33 @@ impl PlIpcValue {
 }
 
 impl PlIpcColumnStatistics {
+    /// The statistics of column `name`, for no record batches yet.
     pub fn new(name: PlSmallStr) -> Self {
         Self {
             name,
-            ..Default::default()
+            min: Vec::new(),
+            max: Vec::new(),
+            null_count: Vec::new(),
         }
+    }
+
+    pub fn name(&self) -> &PlSmallStr {
+        &self.name
+    }
+
+    /// The smallest non-null value of each record batch.
+    pub fn min(&self) -> &[Option<PlIpcValue>] {
+        &self.min
+    }
+
+    /// The largest non-null value of each record batch.
+    pub fn max(&self) -> &[Option<PlIpcValue>] {
+        &self.max
+    }
+
+    /// The null count of each record batch.
+    pub fn null_count(&self) -> &[Option<IdxSize>] {
+        &self.null_count
     }
 
     /// Appends the statistics of the next record batch, `None` if they are unknown.
@@ -143,19 +205,18 @@ impl PlIpcColumnStatistics {
         self.null_count.push(statistics.map(|s| s.null_count));
     }
 
-    /// The number of record batches, if the three lists agree on it.
-    pub fn num_record_batches(&self) -> Option<usize> {
-        let n = self.null_count.len();
-        (self.min.len() == n && self.max.len() == n).then_some(n)
+    /// The number of record batches that have an entry.
+    pub fn num_record_batches(&self) -> usize {
+        self.null_count.len()
     }
 
     /// The minimum, maximum and null count, the first two as columns of `dtype`, the dtype of
     /// the column in the file.
     ///
-    /// `None` if the writer does not store statistics for `dtype`, the lists differ in length,
-    /// or a value does not fit `dtype`.
+    /// `None` if the writer does not store statistics for `dtype`, or a value does not fit
+    /// `dtype`.
     pub fn to_columns(&self, dtype: &DataType) -> Option<[Column; 3]> {
-        if !PlIpcBatchStatistics::supports_dtype(dtype) || self.num_record_batches().is_none() {
+        if !PlIpcBatchStatistics::supports_dtype(dtype) {
             return None;
         }
         let min = values_to_column(&self.min, dtype)?;
@@ -231,7 +292,7 @@ impl PlIpcMetadata {
                 // Older writers also counted dictionary batches, ignore such metadata.
                 .filter(|md| md.record_batch_cum_len.len() == num_record_batches)?;
             md.column_statistics
-                .retain(|c| c.num_record_batches() == Some(num_record_batches));
+                .retain(|c| c.num_record_batches() == num_record_batches);
             Some(md)
         }
         #[cfg(not(feature = "serde"))]
@@ -328,7 +389,7 @@ mod tests {
             max: PlIpcValue::from_any_value(AnyValue::UInt64(u64::MAX)),
             null_count: 0,
         }));
-        assert_eq!(c.min, [Some(PlIpcValue::Int(7))]);
+        assert_eq!(c.min(), [Some(PlIpcValue::Int(7))]);
         let md = PlIpcMetadata {
             record_batch_cum_len: vec![2],
             column_statistics: vec![c],
@@ -408,19 +469,21 @@ mod tests {
 
     #[test]
     fn pl_ipc_metadata_bad_statistics_dropped() {
-        // `b` has one record batch too few, `c` a string value, and `d` no lists.
+        // `b` has one record batch too few, `c` a string value, `d` no lists, and `e` lists
+        // that differ in length.
         let raw = r#"{"record_batch_cum_len":[2,4],"column_statistics":[
             {"name":"a","min":[0,2],"max":[1,3],"null_count":[0,0]},
             {"name":"b","min":[0],"max":[1],"null_count":[0]},
             {"name":"c","min":["x",2],"max":[1,3],"null_count":[0,0]},
-            {"name":"d"}
+            {"name":"d"},
+            {"name":"e","min":[0],"max":[1,3],"null_count":[0,0]}
         ]}"#;
         let md = PlIpcMetadata::from_json(raw, 2).unwrap();
         assert_eq!(md.record_batch_cum_len, [2, 4]);
         let names: Vec<&str> = md
             .column_statistics
             .iter()
-            .map(|c| c.name.as_str())
+            .map(|c| c.name().as_str())
             .collect();
         assert_eq!(names, ["a"]);
 

@@ -80,8 +80,9 @@ pub enum IpcBatchType {
 pub struct IpcBatch {
     pub batch_type: IpcBatchType,
     pub num_rows: IdxSize,
-    /// The statistics of a record batch, with the index of their column in the schema.
-    pub column_statistics: Vec<(usize, PlIpcBatchStatistics)>,
+    /// The statistics of a record batch, one entry per column that gets footer statistics, in
+    /// schema order.
+    pub column_statistics: Vec<PlIpcBatchStatistics>,
     pub continuation_bytes: Vec<u8>,
     pub message_bytes: <Vec<Buffer<u8>> as IntoIterator>::IntoIter,
     pub message_num_bytes: usize,
@@ -161,6 +162,7 @@ impl FileWriterStarter for IpcWriterStarter {
                         schema: file_schema,
                         ipc_fields,
                         write_custom_pl_metadata,
+                        footer_statistics_columns: Arc::clone(&footer_statistics_columns),
                     }
                     .run(),
                 ),
@@ -294,11 +296,11 @@ mod tests {
             let [c] = &md.column_statistics[..] else {
                 panic!("expected statistics of `c` only: {md:?}");
             };
-            assert_eq!(c.name, "c");
+            assert_eq!(c.name(), "c");
             let int = |v| Some(PlIpcValue::Int(v));
-            assert_eq!(c.min, [int(1), int(7)]);
-            assert_eq!(c.max, [int(3), int(9)]);
-            assert_eq!(c.null_count, [Some(0), Some(0)]);
+            assert_eq!(c.min(), [int(1), int(7)]);
+            assert_eq!(c.max(), [int(3), int(9)]);
+            assert_eq!(c.null_count(), [Some(0), Some(0)]);
         }
     }
 
@@ -320,9 +322,9 @@ mod tests {
 
         let md = footer_metadata(&path);
         let c = &md.column_statistics[0];
-        assert_eq!(c.min, [None, Some(PlIpcValue::Int(2))]);
-        assert_eq!(c.max, [None, Some(PlIpcValue::Int(4))]);
-        assert_eq!(c.null_count, [Some(2), Some(1)]);
+        assert_eq!(c.min(), [None, Some(PlIpcValue::Int(2))]);
+        assert_eq!(c.max(), [None, Some(PlIpcValue::Int(4))]);
+        assert_eq!(c.null_count(), [Some(2), Some(1)]);
     }
 
     #[cfg(all(feature = "dtype-date", feature = "dtype-datetime"))]
@@ -357,12 +359,12 @@ mod tests {
         // The footer holds the physical values: days and milliseconds since the epoch.
         let int = |v| Some(PlIpcValue::Int(v));
         assert_eq!(
-            (&d.min, &d.max),
-            (&vec![int(0), int(3)], &vec![int(2), int(4)])
+            (d.min(), d.max()),
+            (&[int(0), int(3)][..], &[int(2), int(4)][..])
         );
         assert_eq!(
-            (&t.min, &t.max),
-            (&vec![int(10), int(40)], &vec![int(30), int(50)])
+            (t.min(), t.max()),
+            (&[int(10), int(40)][..], &[int(30), int(50)][..])
         );
 
         // The reader gets the dtype, time unit and time zone back from the file schema.

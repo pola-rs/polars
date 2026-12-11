@@ -17,7 +17,7 @@ use polars_core::utils::polars_arrow;
 use polars_error::{PolarsResult, to_compute_err};
 use polars_io::ipc::IpcWriterOptions;
 use polars_io::ipc::pl_ipc_metadata::{
-    POLARS_IPC_METADATA_KEY, PlIpcBatchStatistics, PlIpcColumnStatistics, PlIpcMetadata,
+    POLARS_IPC_METADATA_KEY, PlIpcColumnStatistics, PlIpcMetadata,
 };
 use polars_io::schema_to_arrow_checked;
 use polars_io::utils::bytes_bufferer::{BytesBufferer, BytesBuffererConfig};
@@ -36,6 +36,8 @@ pub struct IOWriter {
     pub schema: Arc<Schema>,
     pub ipc_fields: Vec<IpcField>,
     pub write_custom_pl_metadata: bool,
+    /// Whether the footer stores statistics, for each column of `schema`.
+    pub footer_statistics_columns: Arc<[bool]>,
 }
 
 impl IOWriter {
@@ -47,6 +49,7 @@ impl IOWriter {
             schema,
             ipc_fields,
             write_custom_pl_metadata,
+            footer_statistics_columns,
         } = self;
 
         let (mut target, sync_on_close, finish) = file.await?;
@@ -55,9 +58,15 @@ impl IOWriter {
             writable: target.as_writable(),
         };
 
-        let mut custom_pl_metadata = write_custom_pl_metadata.then_some(PlIpcMetadata::default());
-        // The position in `column_statistics` of each column of the schema that has statistics.
-        let mut statistics_positions: Vec<Option<usize>> = vec![None; schema.len()];
+        let mut custom_pl_metadata = write_custom_pl_metadata.then(|| PlIpcMetadata {
+            record_batch_cum_len: Vec::new(),
+            column_statistics: schema
+                .iter_names()
+                .zip(footer_statistics_columns.iter())
+                .filter(|(_, named)| **named)
+                .map(|(name, _)| PlIpcColumnStatistics::new(name.clone()))
+                .collect(),
+        });
 
         let mut record_blocks = vec![];
         let mut dictionary_blocks = vec![];
@@ -111,12 +120,13 @@ impl IOWriter {
                     record_blocks.push(ipc_block);
 
                     if let Some(md) = custom_pl_metadata.as_mut() {
-                        push_column_statistics(
-                            md,
-                            &mut statistics_positions,
-                            &schema,
-                            column_statistics,
-                        );
+                        // The encoder sends the statistics of every such column, in schema order.
+                        assert_eq!(md.column_statistics.len(), column_statistics.len());
+                        for (column, statistics) in
+                            md.column_statistics.iter_mut().zip(column_statistics)
+                        {
+                            column.push(Some(statistics));
+                        }
                         if let Some(end_offset) = num_rows.checked_add(md.num_rows().unwrap_or(0)) {
                             md.record_batch_cum_len.push(end_offset);
                         } else {
@@ -172,39 +182,6 @@ impl IOWriter {
         target.close(sync_on_close).await?;
 
         Ok(num_bytes_written)
-    }
-}
-
-/// Adds the statistics of the next record batch to `md`, and unknown statistics for the columns
-/// that have statistics in other record batches only.
-///
-/// `positions` holds the position in `md.column_statistics` of each column of `schema`, and gains
-/// the columns that get statistics for the first time.
-fn push_column_statistics(
-    md: &mut PlIpcMetadata,
-    positions: &mut [Option<usize>],
-    schema: &Schema,
-    batch_statistics: Vec<(usize, PlIpcBatchStatistics)>,
-) {
-    let num_batches = md.record_batch_cum_len.len();
-
-    for (column_idx, statistics) in batch_statistics {
-        let position = *positions[column_idx].get_or_insert_with(|| {
-            let name = schema.get_at_index(column_idx).unwrap().0.clone();
-            let mut column = PlIpcColumnStatistics::new(name);
-            for _ in 0..num_batches {
-                column.push(None);
-            }
-            md.column_statistics.push(column);
-            md.column_statistics.len() - 1
-        });
-        md.column_statistics[position].push(Some(statistics));
-    }
-
-    for column in md.column_statistics.iter_mut() {
-        if column.null_count.len() == num_batches {
-            column.push(None);
-        }
     }
 }
 

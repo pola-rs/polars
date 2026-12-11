@@ -383,14 +383,15 @@ fn ipc_filter_missing_column_skips() {
 /// A footer with statistics `min = max = 1` for one record batch of a Float64 column `a`.
 fn float_statistics_metadata() -> PlIpcMetadata {
     let one = Some(PlIpcValue::Int(1));
+    let mut a = PlIpcColumnStatistics::new("a".into());
+    a.push(Some(PlIpcBatchStatistics {
+        min: one,
+        max: one,
+        null_count: 0,
+    }));
     PlIpcMetadata {
         record_batch_cum_len: vec![2],
-        column_statistics: vec![PlIpcColumnStatistics {
-            name: "a".into(),
-            min: vec![one],
-            max: vec![one],
-            null_count: vec![Some(0)],
-        }],
+        column_statistics: vec![a],
     }
 }
 
@@ -812,4 +813,42 @@ fn ipc_filter_cloud_byte_source_skips() {
 
     // Record batches 1 and 2 cannot be read, so the reads above skipped them.
     assert!(collect_as_cloud(scan_ipc(&[&path], Default::default())).is_err());
+}
+
+#[test]
+fn ipc_filter_footer_statistics_off_reads_all() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let path = dir.path("0.ipc");
+    write_ipc(&frame(), &path, &["a"]);
+    let scan = |use_footer_statistics: bool| {
+        let sources = ScanSources::Paths(vec![PlRefPath::new(path.to_str().unwrap())].into());
+        let options = IpcScanOptions {
+            use_footer_statistics,
+            ..Default::default()
+        };
+        LazyFrame::scan_ipc_sources(sources, options, Default::default())
+            .unwrap()
+            .filter(a_between(12, 17))
+    };
+    assert_eq!(
+        collect(scan(false)).unwrap(),
+        frame().slice((12i64, 6usize))
+    );
+
+    // Only record batch 1 can be read. With the statistics off, the scan reads the others too.
+    zero_record_batches(&path, |i| i == 1);
+    assert_eq!(collect(scan(true)).unwrap(), frame().slice((12i64, 6usize)));
+    assert!(collect(scan(false)).is_err());
+}
+
+#[test]
+fn ipc_sink_stale_sorted_flag_statistics_from_values() {
+    let _lock = lock();
+    // `a` is 39 down to 0, wrongly flagged as ascending.
+    let mut a = Series::new("a".into(), (0..40i64).rev().collect::<Vec<_>>());
+    a.set_sorted_flag(IsSorted::Ascending);
+    let statistics = PlIpcBatchStatistics::from_column(&a.slice((0i64, 10usize)).into()).unwrap();
+    assert_eq!(statistics.min, Some(PlIpcValue::Int(30)));
+    assert_eq!(statistics.max, Some(PlIpcValue::Int(39)));
 }
