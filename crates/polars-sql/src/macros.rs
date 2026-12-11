@@ -112,6 +112,13 @@ impl Macros {
                 MacroBody::Expr(expr) => unparenthesize_positions(expr.as_mut()),
                 MacroBody::Table(query) => unparenthesize_positions(query.as_mut()),
             }
+            for default in overload
+                .params
+                .iter_mut()
+                .filter_map(|p| p.default.as_mut())
+            {
+                unparenthesize_positions(default);
+            }
         }
         let mut map = self.map(table).write().unwrap();
         let key = name.value.to_lowercase();
@@ -1077,8 +1084,28 @@ impl<'a> ParamReplacer<'a> {
 /// `(2)`, as `2`: a position, as in PostgreSQL. Done when parsing, so that the number a macro
 /// call returns, which is parenthesized, and a parameter in parentheses stay values.
 pub(crate) fn unparenthesize_positions<T: VisitMut>(node: &mut T) {
-    struct Positions;
-    impl VisitorMut for Positions {
+    visit_key_items(node, unparenthesize_number);
+}
+
+/// Writes each number in parentheses left in a whole ORDER BY, GROUP BY or DISTINCT ON item, the
+/// value of a macro call or parameter, as `+(2)`, so that SQL printed from `node` and parsed
+/// again reads it as a value, not a position.
+pub(crate) fn mark_key_values<T: VisitMut>(node: &mut T) {
+    visit_key_items(node, |expr| {
+        if matches!(expr, SQLExpr::Nested(_)) && is_signed_number(strip_nested(expr)) {
+            let value = std::mem::replace(expr, SQLExpr::value(SQLValue::Null));
+            *expr = SQLExpr::UnaryOp {
+                op: SQLUnaryOperator::Plus,
+                expr: Box::new(value),
+            };
+        }
+    });
+}
+
+/// Applies `f` to each whole ORDER BY, GROUP BY and DISTINCT ON item in `node`.
+fn visit_key_items<T: VisitMut>(node: &mut T, f: fn(&mut SQLExpr)) {
+    struct KeyItems(fn(&mut SQLExpr));
+    impl VisitorMut for KeyItems {
         type Break = ();
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
@@ -1087,24 +1114,22 @@ pub(crate) fn unparenthesize_positions<T: VisitMut>(node: &mut T) {
                 ..
             }) = &mut query.order_by
             {
-                items
-                    .iter_mut()
-                    .for_each(|item| unparenthesize_number(&mut item.expr));
+                items.iter_mut().for_each(|item| (self.0)(&mut item.expr));
             }
             ControlFlow::Continue(())
         }
 
         fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
             if let GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
-                exprs.iter_mut().for_each(unparenthesize_number);
+                exprs.iter_mut().for_each(self.0);
             }
             if let Some(Distinct::On(exprs)) = &mut select.distinct {
-                exprs.iter_mut().for_each(unparenthesize_number);
+                exprs.iter_mut().for_each(self.0);
             }
             ControlFlow::Continue(())
         }
     }
-    let _ = dyn_visit::visit_mut(node, &mut Positions);
+    let _ = dyn_visit::visit_mut(node, &mut KeyItems(f));
 }
 
 fn unparenthesize_number(expr: &mut SQLExpr) {

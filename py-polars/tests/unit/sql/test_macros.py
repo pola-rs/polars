@@ -247,6 +247,9 @@ def test_macro_arguments(ctx: pl.SQLContext[pl.DataFrame]) -> None:
     body = "SELECT x FROM (VALUES (1, 20), (2, 10)) t(x, y) ORDER BY (1), y LIMIT 1"
     ctx.execute(f"CREATE MACRO first_row() AS ({body})")
     assert rows(ctx, "SELECT first_row()") == [(1,)]
+    default = "SELECT * FROM (VALUES (2), (1)) ORDER BY (1) LIMIT 1"
+    ctx.execute(f"CREATE MACRO first_default(k := ({default})) AS k")
+    assert rows(ctx, "SELECT first_default()") == [(1,)]
     ctx.execute("""
         CREATE MACRO pick_by(k) AS (
             SELECT x FROM (VALUES (1, 20), (2, 10)) t(x, y) ORDER BY k, y LIMIT 1

@@ -72,7 +72,8 @@ use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
 use crate::macros::{
-    MacroStatement, Macros, check_macro, is_callable_name, unparenthesize_positions,
+    MacroStatement, Macros, check_macro, is_callable_name, mark_key_values,
+    unparenthesize_positions,
 };
 use crate::params::{QueryParams, bind_params, check_no_params};
 use crate::positional_join::{has_positional_join, is_positional_join};
@@ -12111,6 +12112,9 @@ fn catalog_query_sql(query: &Query) -> PolarsResult<String> {
         !has_positional_join(query),
         SQLInterface: "POSITIONAL JOIN is not supported in a query that writes a catalog table"
     );
+    // The SQL is parsed again, after its macros are expanded.
+    let mut query = query.clone();
+    mark_key_values(&mut query);
     Ok(query.to_string())
 }
 
