@@ -343,8 +343,15 @@ pub enum FileScanIR {
         options: IpcScanOptions,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
-        /// Bytes to read from the end of a file in the first request for its footer. A larger
-        /// footer takes a second request. `None` uses `POLARS_CLOUD_FOOTER_READ_SIZE`.
+        /// Size in bytes of the first request for a file's footer, read from the end of the file.
+        /// Applies to every file of the scan.
+        ///
+        /// A footer larger than this takes a second request. If the size covers the whole file,
+        /// that one request also serves the record batches, and no further request is made.
+        /// Values below 10, the size of the footer length plus the magic bytes, are raised to 10.
+        ///
+        /// Has no effect on a source that is already in memory or memory-mapped. `None` uses
+        /// `POLARS_CLOUD_FOOTER_READ_SIZE`, which defaults to 256 KiB.
         #[cfg_attr(feature = "serde", serde(default))]
         footer_read_size: Option<std::num::NonZeroUsize>,
     },
