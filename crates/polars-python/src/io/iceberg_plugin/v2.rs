@@ -21,10 +21,12 @@ use polars_plan::dsl::deletion::{
     IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityGroup, IcebergEqualityRefs,
     IcebergFileDeletes, IcebergPositionDeletes,
 };
+use polars_plan::dsl::{FileLineage, RowLineage};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
+use super::LineageColumns;
 use super::convert::{
     Files, ResolvedScan, build_scan, import_arrow_schema, import_struct_series,
     import_struct_stream, parse_field_id, position_deletes, resolved_scan,
@@ -32,11 +34,16 @@ use super::convert::{
 use super::host::call_plugin;
 use super::metadata_cache::ScopedMetadataCache;
 
+/// Reserved Iceberg field IDs of the row lineage metadata columns.
+const ROW_ID_FIELD_ID: &str = "2147483540";
+const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID: &str = "2147483539";
+
 /// Plan the scan with the plugin. Blocks; must be called without the GIL.
 pub(super) fn scan(
     plugin: &Plugin,
     plugin_name: &str,
     request: &Request,
+    row_lineage: Option<LineageColumns>,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
     cast_columns_policy: CastColumnsPolicy,
@@ -50,7 +57,7 @@ pub(super) fn scan(
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
-    let scan = import_output(output, name_mapping.as_ref())?;
+    let scan = import_output(output, name_mapping.as_ref(), row_lineage)?;
     build_scan(scan, cloud_options, cast_columns_policy, name_mapping)
 }
 
@@ -82,6 +89,7 @@ pub(super) fn files_for_testing(
 fn import_output(
     output: Output,
     name_mapping: Option<&PlHashMap<u32, Vec<PlSmallStr>>>,
+    row_lineage: Option<LineageColumns>,
 ) -> PolarsResult<ResolvedScan> {
     let Output {
         header,
@@ -206,7 +214,43 @@ fn import_output(
         equality_groups: Buffer::from(groups),
     };
     deletes.validate(Some(n))?;
-    resolved_scan(header, schema, &files, table_values, deletes)
+    let mut scan = resolved_scan(header, schema, &files, table_values, deletes)?;
+    // Lineage can be enabled for a query that reads neither column.
+    if let Some(columns) = row_lineage.filter(|c| c.row_id || c.last_updated_sequence_number) {
+        let sources = if n == 0 {
+            Buffer::default()
+        } else {
+            let first_row_ids = files.required("first_row_id")?.i64()?;
+            let sequence_numbers = files.required("data_sequence_number")?.i64()?;
+            (0..n)
+                .map(|i| FileLineage::new(first_row_ids.get(i), sequence_numbers.get(i)))
+                .collect()
+        };
+        let row_id = columns.row_id.then(|| PlSmallStr::from_static("_row_id"));
+        let last_updated_sequence_number = columns
+            .last_updated_sequence_number
+            .then(|| PlSmallStr::from_static("_last_updated_sequence_number"));
+        for (name, field_id) in [
+            (&row_id, ROW_ID_FIELD_ID),
+            (
+                &last_updated_sequence_number,
+                LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID,
+            ),
+        ] {
+            if let Some(name) = name {
+                let field = ArrowField::new(name.clone(), ArrowDataType::Int64, true)
+                    .with_metadata([("PARQUET:field_id".into(), field_id.into())].into());
+                scan.arrow_schema.with_column(name.clone(), field);
+                scan.schema.with_column(name.clone(), DataType::Int64);
+            }
+        }
+        scan.row_lineage = Some(RowLineage {
+            row_id,
+            last_updated_sequence_number,
+            sources,
+        });
+    }
+    Ok(scan)
 }
 
 /// The types of the `files` columns, checked before any value is read.

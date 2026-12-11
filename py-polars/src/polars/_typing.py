@@ -8,6 +8,7 @@ from typing import (
     Any,
     Literal,
     Protocol,
+    TypedDict,
     TypeVar,
     Union,
 )
@@ -241,6 +242,23 @@ ColumnMapping: TypeAlias = (
         dict[int, list[str]] | None,
     ]
 )
+
+
+class RowLineage(TypedDict):
+    """Lineage columns of a scan and, per source, (first row ID, sequence number)."""
+
+    row_id: str | None
+    last_updated_sequence_number: str | None
+    sources: list[tuple[int | None, int | None]]
+
+
+class RowLineageColumns(TypedDict):
+    """Lineage columns an Iceberg plugin scan reads."""
+
+    row_id: bool
+    last_updated_sequence_number: bool
+
+
 DefaultFieldValues: TypeAlias = tuple[
     Literal["iceberg"],
     # (identity-partition values, initial defaults[, identity-partition presence])

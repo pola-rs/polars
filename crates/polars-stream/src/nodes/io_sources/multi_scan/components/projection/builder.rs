@@ -448,6 +448,68 @@ impl ProjectionBuilder {
         ))
     }
 
+    /// Projects the same columns, except `names`.
+    pub fn without_columns(&self, names: &[PlSmallStr]) -> Self {
+        let keep = |name: &PlSmallStr| !names.contains(name);
+        let schema = |schema: &Arc<Schema>| -> Arc<Schema> {
+            Arc::new(
+                (schema.iter())
+                    .filter(|(name, _)| keep(name))
+                    .map(|(name, dtype)| (name.clone(), dtype.clone()))
+                    .collect(),
+            )
+        };
+        match self {
+            Self::Plain(projected_schema) => Self::Plain(schema(projected_schema)),
+            Self::Iceberg {
+                projected_schema,
+                projected_iceberg_schema,
+                table_has_name_mapping,
+                default_values,
+                field_selections,
+            } => Self::Iceberg {
+                projected_schema: schema(projected_schema),
+                projected_iceberg_schema: Arc::new(
+                    (projected_iceberg_schema.iter())
+                        .filter(|(_, column)| keep(&column.name))
+                        .map(|(id, column)| (*id, column.clone()))
+                        .collect(),
+                ),
+                table_has_name_mapping: *table_has_name_mapping,
+                default_values: default_values.clone(),
+                // Indexed like `projected_schema`.
+                field_selections: field_selections.as_ref().map(|s| {
+                    (projected_schema.iter_names().zip(s.iter()))
+                        .filter(|(name, _)| keep(name))
+                        .map(|(_, selection)| selection.clone())
+                        .collect()
+                }),
+            },
+        }
+    }
+
+    pub fn projects_column(&self, name: &str) -> bool {
+        self.projected_schema().contains(name)
+    }
+
+    /// Whether the file holds the projected column `name`.
+    pub fn file_holds_column(
+        &self,
+        name: &str,
+        file_schema: &Schema,
+        file_iceberg_schema: Option<&IcebergSchema>,
+    ) -> bool {
+        match self {
+            Self::Plain(_) => file_schema.contains(name),
+            Self::Iceberg {
+                projected_iceberg_schema,
+                ..
+            } => (projected_iceberg_schema.iter())
+                .find(|(_, column)| column.name == name)
+                .is_some_and(|(id, _)| file_iceberg_schema.is_some_and(|s| s.contains_key(id))),
+        }
+    }
+
     pub fn num_projections(&self) -> usize {
         self.projected_schema().len()
     }

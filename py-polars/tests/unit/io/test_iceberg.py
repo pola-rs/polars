@@ -13206,3 +13206,490 @@ def test_scan_iceberg_equality_deletes_join_runtime_filter(
     expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
     assert_frame_equal(query(q).collect(engine="streaming"), expect)
     assert_frame_equal(query(q.head(10**9)).collect(), expect)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.avro.file import AvroFile, AvroOutputFile
+    from pyiceberg.manifest import MANIFEST_LIST_FILE_SCHEMAS, ManifestFile
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    tbl.append(pa.table({"id": [10, 20, 30]}))
+    available = _lineage_plugin(monkeypatch)
+    with pytest.raises(ValueError, match="requires an Iceberg v3"):
+        pl.scan_iceberg(tbl, row_lineage=True).collect()
+
+    # A v2 data file without stored lineage, in a manifest with a first row ID.
+    md_path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(md_path.read_text())
+    metadata["format-version"] = 3
+    metadata["next-row-id"] = 103
+    snapshot = metadata["snapshots"][-1]
+    snapshot.update({"first-row-id": 100, "added-rows": 3})
+    list_path = str(tmp_path / "v3-list.avro")
+    list_schema = MANIFEST_LIST_FILE_SCHEMAS[3]
+    first_id_idx = next(
+        i for i, f in enumerate(list_schema.fields) if f.field_id == 520
+    )
+    with (
+        AvroFile[ManifestFile](
+            tbl.io.new_input(snapshot["manifest-list"]),
+            list_schema,
+            read_types={-1: ManifestFile},
+        ) as reader,
+        AvroOutputFile[ManifestFile](
+            tbl.io.new_output(list_path),
+            list_schema,
+            "manifest_file",
+            record_schema=list_schema,
+            metadata={
+                "format-version": "3",
+                "snapshot-id": str(snapshot["snapshot-id"]),
+                "sequence-number": "1",
+            },
+        ) as writer,
+    ):
+        for manifest in reader:
+            manifest[first_id_idx] = 100
+            writer.write_block([manifest])
+    snapshot["manifest-list"] = list_path
+    location = tmp_path / "v3.metadata.json"
+    location.write_text(json.dumps(metadata))
+    if not available:
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            pl.scan_iceberg(str(location), row_lineage=True).collect()
+        return
+    q = pl.scan_iceberg(str(location), row_lineage=True)
+    expect = pl.DataFrame(
+        {
+            "id": [10, 20, 30],
+            "_row_id": [100, 101, 102],
+            "_last_updated_sequence_number": [1, 1, 1],
+        }
+    )
+    assert_frame_equal(q.collect(), expect)
+    assert q.filter(pl.col("_row_id") == 101).select("id").collect().item() == 20
+    assert q.select(
+        "_last_updated_sequence_number"
+    ).collect().to_series().to_list() == [1, 1, 1]
+    assert pl.scan_iceberg(str(location)).collect_schema().names() == ["id"]
+
+
+def _lineage_table(
+    tmp_path: Path,
+    files: dict[str, list[int]],
+    manifests: dict[str, tuple[int, list[tuple[str, str, int | None, int | None]]]],
+    snapshots: list[tuple[str, list[tuple[str, int | None]]]],
+    partitions: dict[str, int] | None = None,
+) -> str:
+    """Write a v3 table with one Int64 column `v`, and return its metadata path.
+
+    `manifests`: name -> (adding snapshot, entries of (status, data file, data
+    sequence number, stored first row ID)). `snapshots`: (operation, manifests of
+    its list with their first row ID), with IDs and sequence numbers 1, 2, ...
+    `partitions`: manifest name -> value of the identity partition column `p` of its
+    entries. Given, the table has a second Int64 column `p`, not in the files.
+    """
+    from pyiceberg.avro.file import AvroOutputFile
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+    from pyiceberg.manifest import (
+        MANIFEST_ENTRY_SCHEMAS,
+        MANIFEST_LIST_FILE_SCHEMAS,
+        DataFile,
+        DataFileContent,
+        FileFormat,
+        ManifestContent,
+        ManifestEntry,
+        ManifestEntryStatus,
+        ManifestFile,
+        data_file_with_partition,
+        manifest_entry_schema_with_data_file,
+    )
+    from pyiceberg.table.metadata import new_table_metadata
+    from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+    from pyiceberg.typedef import Record
+
+    file_io = PyArrowFileIO()
+    schema = IcebergSchema(NestedField(1, "v", LongType()))
+    spec = PartitionSpec()
+    entry_schema = MANIFEST_ENTRY_SCHEMAS[3]
+    if partitions is not None:
+        schema = IcebergSchema(*schema.fields, NestedField(2, "p", LongType()))
+        spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+        entry_schema = manifest_entry_schema_with_data_file(
+            3, data_file_with_partition(spec.partition_type(schema), 3)
+        )
+
+    def write(path: str, schema: Any, name: str, records: list[Any]) -> None:
+        with AvroOutputFile[Any](file_io.new_output(path), schema, name) as writer:
+            writer.write_block(records)
+
+    field = pa.field("v", pa.int64(), metadata={"PARQUET:field_id": "1"})
+    paths = {name: str(tmp_path / f"{name}.parquet") for name in files}
+    for name, values in files.items():
+        data = pa.table([pa.array(values, pa.int64())], schema=pa.schema([field]))
+        pq.write_table(data, paths[name])
+    written = {}
+    for name, (added_by, entries) in manifests.items():
+        path = str(tmp_path / f"{name}.avro")
+        records = [
+            ManifestEntry.from_args(
+                _table_format_version=3,
+                status=ManifestEntryStatus[status],
+                snapshot_id=seq or added_by,
+                sequence_number=seq,
+                file_sequence_number=seq,
+                data_file=DataFile.from_args(
+                    _table_format_version=3,
+                    content=DataFileContent.DATA,
+                    file_path=paths[file],
+                    file_format=FileFormat.PARQUET,
+                    partition=Record()
+                    if partitions is None
+                    else Record(partitions[name]),
+                    record_count=len(files[file]),
+                    file_size_in_bytes=Path(paths[file]).stat().st_size,
+                    first_row_id=first_row_id,
+                ),
+            )
+            for status, file, seq, first_row_id in entries
+        ]
+        write(path, entry_schema, "manifest_entry", records)
+        counts = {
+            s: [len(files[e[1]]) for e in entries if e[0] == s]
+            for s in ("ADDED", "EXISTING", "DELETED")
+        }
+        written[name] = {
+            "manifest_path": path,
+            "manifest_length": Path(path).stat().st_size,
+            "partition_spec_id": 0,
+            "content": ManifestContent.DATA,
+            "sequence_number": added_by,
+            "min_sequence_number": added_by,
+            "added_snapshot_id": added_by,
+            "added_files_count": len(counts["ADDED"]),
+            "existing_files_count": len(counts["EXISTING"]),
+            "deleted_files_count": len(counts["DELETED"]),
+            "added_rows_count": sum(counts["ADDED"]),
+            "existing_rows_count": sum(counts["EXISTING"]),
+            "deleted_rows_count": sum(counts["DELETED"]),
+        }
+    snapshot_list = []
+    for i, (operation, listed) in enumerate(snapshots, 1):
+        path = str(tmp_path / f"list-{i}.avro")
+        write(
+            path,
+            MANIFEST_LIST_FILE_SCHEMAS[3],
+            "manifest_file",
+            [
+                ManifestFile.from_args(
+                    _table_format_version=3, **written[m], first_row_id=first_row_id
+                )
+                for m, first_row_id in listed
+            ],
+        )
+        ids = [r for _, r in listed if r is not None]
+        snapshot_list.append(
+            Snapshot.model_validate(
+                {
+                    "snapshot-id": i,
+                    "parent-snapshot-id": i - 1 if i > 1 else None,
+                    "sequence-number": i,
+                    "timestamp-ms": i,
+                    "manifest-list": path,
+                    "summary": Summary(operation=Operation(operation)),
+                    "first-row-id": min(ids) if ids else None,
+                    "schema-id": 0,
+                }
+            )
+        )
+    metadata = new_table_metadata(
+        schema,
+        spec,
+        SortOrder(),
+        str(tmp_path),
+        {"format-version": "3"},
+    ).model_copy(
+        update={
+            "snapshots": snapshot_list,
+            "current_snapshot_id": len(snapshot_list),
+            "last_sequence_number": len(snapshot_list),
+            "next_row_id": 1000,
+        }
+    )
+    location = tmp_path / "lineage.metadata.json"
+    # `model_dump_json` refuses v3.
+    dump = metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
+    location.write_text(json.dumps(dump))
+    return str(location)
+
+
+def _lineage_plugin(monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Require the plugin planner. False if the plugin cannot plan row lineage."""
+    plugin = pytest.importorskip("polars_iceberg")
+    monkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    return "polars.io_plugin.iceberg.v2" in plugin._polars_io_plugin_ids
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DELETED does not use up IDs, a stored first row ID is kept, and the EXISTING
+    # entry of file "c" has no data sequence number.
+    location = _lineage_table(
+        tmp_path,
+        {"a": [1, 2, 3], "b": [4, 5], "c": [6], "d": [7, 8]},
+        {
+            "m": (
+                1,
+                [
+                    ("DELETED", "a", 1, None),
+                    ("ADDED", "b", 1, None),
+                    ("EXISTING", "c", None, None),
+                    ("EXISTING", "d", 1, 500),
+                ],
+            )
+        },
+        [("append", [("m", 100)])],
+    )
+    available = _lineage_plugin(monkeypatch)
+    q = pl.scan_iceberg(location, row_lineage=True)
+    if not available:
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            q.collect()
+        return
+    assert q.select("v", "_row_id").collect().sort("v").rows() == [
+        (4, 100),
+        (5, 101),
+        (6, 102),
+        (7, 500),
+        (8, 501),
+    ]
+    # Only a query that reads the version needs the sequence number.
+    other = pl.LazyFrame({"_row_id": [102]})
+    assert q.select("_row_id").join(other, on="_row_id").collect().rows() == [(102,)]
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=r"c\.parquet"):
+        q.select("_last_updated_sequence_number").collect()
+    ctx = pl.SQLContext()
+    ctx.register("t", q)
+    assert ctx.execute("SELECT v FROM t WHERE _row_id = 501").collect().rows() == [(8,)]
+    # explain() lists the lineage columns the scan outputs.
+    plan = q.select("_row_id").join(other, on="_row_id").explain()
+    assert [x.strip() for x in plan.splitlines() if "LINEAGE" in x] == [
+        "ROW_LINEAGE: _row_id"
+    ]
+    plan = q.filter(pl.col("_last_updated_sequence_number") == 1).select("v").explain()
+    assert "ROW_LINEAGE: _last_updated_sequence_number" in plan
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_upgrade_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lists 1 and 2 model pre-upgrade lists without first row IDs. List 3 assigns
+    # them, list 4 keeps them.
+    location = _lineage_table(
+        tmp_path,
+        {"a": [10, 11], "b": [20, 21], "c": [30], "d": [40]},
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m3": (3, [("ADDED", "c", 3, None)]),
+            "m4": (4, [("ADDED", "d", 4, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("append", [("m3", 0), ("m2", 1), ("m1", 3)]),
+            ("append", [("m4", 5), ("m3", 0), ("m2", 1), ("m1", 3)]),
+        ],
+    )
+
+    def rows(**kwargs: Any) -> list[tuple[int, int | None, int | None]]:
+        q = pl.scan_iceberg(location, row_lineage=True, **kwargs)
+        return q.collect().sort("v").rows()
+
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            rows()
+        return
+    b, c, d = [(20, 1, 2), (21, 2, 2)], [(30, 0, 3)], [(40, 5, 4)]
+    assert rows() == [(10, 3, 1), (11, 4, 1), *b, *c, *d]
+    assert rows(snapshot_id=2) == [(v, None, None) for v in (10, 11, 20, 21)]
+    assert rows(from_snapshot_id_exclusive=1) == [*b, *c, *d]
+    span = {"from_snapshot_id_exclusive": 1, "to_snapshot_id_inclusive": 3}
+    assert rows(**span) == [*b, *c]
+    span["to_snapshot_id_inclusive"] = 2
+    assert rows(**span) == [(20, None, None), (21, None, None)]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_range_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"a": [10], "b": [20], "c": [30]}
+
+    def rows(location: str, **kwargs: Any) -> list[Any]:
+        q = pl.scan_iceberg(location, row_lineage=True, **kwargs)
+        return q.collect().sort("v").rows()
+
+    # The first list after the upgrade belongs to a delete, which an incremental
+    # range does not read. A later append carries the manifest of "b".
+    (tmp_path / "delete").mkdir()
+    delete = _lineage_table(
+        tmp_path / "delete",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m4": (4, [("ADDED", "c", 4, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("delete", [("m2", 1), ("m1", 0)]),
+            ("append", [("m4", 2), ("m2", 1), ("m1", 0)]),
+        ],
+    )
+    # The first list after the upgrade merges the manifest of "b" into "m3".
+    (tmp_path / "merge").mkdir()
+    merge = _lineage_table(
+        tmp_path / "merge",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m3": (3, [("EXISTING", "b", 2, None), ("ADDED", "c", 3, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("append", [("m3", 0), ("m1", 2)]),
+        ],
+    )
+    # "m4" holds an ADDED entry of "a" from snapshot 1, outside the range.
+    (tmp_path / "entry").mkdir()
+    entry = _lineage_table(
+        tmp_path / "entry",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "a", 2, None)]),
+            "m3": (3, [("DELETED", "a", 2, None)]),
+            "m4": (4, [("ADDED", "a", 1, None)]),
+        },
+        [
+            ("append", [("m1", 90)]),
+            ("append", [("m2", 100)]),
+            ("delete", [("m3", 101)]),
+            ("append", [("m4", 101)]),
+        ],
+    )
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            rows(delete)
+        return
+    span = {"from_snapshot_id_exclusive": 1, "to_snapshot_id_inclusive": 3}
+    assert rows(delete, **span) == [(20, None, None)]
+    assert rows(delete, from_snapshot_id_exclusive=1) == [(20, 1, 2), (30, 2, 4)]
+    assert rows(merge, **span) == [(20, None, None), (30, 1, 3)]
+    assert rows(merge) == [(10, 2, 1), (20, 0, 2), (30, 1, 3)]
+    assert rows(entry, from_snapshot_id_exclusive=1) == [(10, 100, 2)]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_readded_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # File "x" is appended in partition 1, removed, and appended again in partition 2.
+    location = _lineage_table(
+        tmp_path,
+        {"x": [42]},
+        {
+            "m1": (1, [("ADDED", "x", 1, None)]),
+            "m2": (2, [("DELETED", "x", 1, None)]),
+            "m3": (3, [("ADDED", "x", 3, None)]),
+        },
+        [
+            ("append", [("m1", 100)]),
+            ("delete", [("m2", 101)]),
+            ("append", [("m3", 101)]),
+        ],
+        partitions={"m1": 1, "m2": 1, "m3": 2},
+    )
+    q = pl.scan_iceberg(location, row_lineage=True, to_snapshot_id_inclusive=3)
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            q.collect()
+        return
+    pruned = q.filter(pl.col("p") == 1)
+    assert q.collect().sort("p").rows() == [(42, 1, 100, 1), (42, 2, 101, 3)]
+    assert pruned.collect().rows() == [(42, 1, 100, 1)]
+    other = pl.LazyFrame({"v": [42]})
+    assert q.select("v").join(other, on="v").collect().rows() == [(42,), (42,)]
+    assert pruned.select("v").collect().rows() == [(42,)]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("key_id", "stored_type"),
+    [(2147483540, pa.int64()), (2147483539, pa.int64()), (1, pa.string())],
+    ids=["row_id_key", "sequence_number_key", "string_row_id"],
+)
+@pytest.mark.parametrize("lineage_column", ["_row_id", "_last_updated_sequence_number"])
+def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key_id: int,
+    stored_type: Any,
+    lineage_column: str,
+) -> None:
+    if not _lineage_plugin(monkeypatch):
+        pytest.skip("requires plugin contract iceberg.v2")
+    # The data file also stores `k` under a lineage field ID. A delete keyed on that ID
+    # is malformed, and only a historical schema holding the ID makes the planner
+    # accept it. Key 1 is an ordinary key, with a String field under `_row_id`'s ID.
+    field_id = key_id if key_id > 1 else 2147483540
+    field = pa.field(
+        "legacy", stored_type, metadata={"PARQUET:field_id": str(field_id)}
+    )
+    write_table = pq.write_table
+
+    def write(table: pa.Table, path: str, *args: Any, **kwargs: Any) -> None:
+        if not Path(path).name.startswith("eq-delete"):
+            table = table.append_column(field, table["k"].cast(stored_type))
+        elif key_id > 1:
+            table = pa.Table.from_arrays([table["k"]], schema=pa.schema([field]))
+        write_table(table, path, *args, **kwargs)
+
+    tbl = _equality_table(tmp_path)
+    data = pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]})
+    with patch.object(pq, "write_table", write):
+        tbl = _add_equality_deletes(tbl, _keys(99), [key_id], data=data)
+        tbl = _add_equality_deletes(tbl, _keys(2), [key_id])
+    path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(path.read_text())
+    # v3 without first row IDs: the lineage columns are null.
+    metadata.update({"format-version": 3, "next-row-id": 0})
+    if key_id > 1:
+        historical = copy.deepcopy(metadata["schemas"][0])
+        historical["schema-id"] = 1
+        historical["fields"].append(
+            {"id": key_id, "name": "dropped", "required": False, "type": "long"}
+        )
+        metadata["schemas"].append(historical)
+        metadata["last-column-id"] = key_id
+    location = tmp_path / "v3.metadata.json"
+    location.write_text(json.dumps(metadata))
+
+    q = pl.scan_iceberg(str(location), row_lineage=True, use_metadata_statistics=False)
+    expect = [(1, "a", None, None), (3, "c", None, None)]
+    assert q.collect().rows() == expect
+    assert q.select("k").collect().rows() == [(1,), (3,)]
+    assert q.select(lineage_column).collect().rows() == [(None,), (None,)]
+    assert q.head(99).collect().rows() == expect

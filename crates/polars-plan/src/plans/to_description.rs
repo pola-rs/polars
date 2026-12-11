@@ -325,12 +325,13 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
                 ..
             } = unified_scan_args.as_ref();
 
+            let unread: Vec<_> = unified_scan_args.unread_derived_columns().collect();
             let file_columns: Option<Vec<String>> =
                 file_info.iter_reader_schema_names().map(|iter| {
                     iter.filter(|&name| {
                         !(row_index.as_ref().is_some_and(|ri| name == &ri.name)
                             || include_file_paths.as_ref().is_some_and(|x| name == x)
-                            || unified_scan_args.derived_columns().any(|(x, _)| name == x))
+                            || unread.contains(&name))
                     })
                     .map(ToString::to_string)
                     .collect()
