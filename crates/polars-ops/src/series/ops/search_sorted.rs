@@ -19,6 +19,9 @@ pub fn search_sorted(
         search_values.dtype()
     );
 
+    let s = s.to_storage();
+    let search_values = search_values.to_storage();
+
     if s.dtype().is_categorical() {
         return search_sorted(
             &s.cast(&DataType::String).unwrap(),

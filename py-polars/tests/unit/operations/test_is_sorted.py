@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import math
 from datetime import date
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import hypothesis.strategies as st
 import numpy as np
@@ -11,6 +13,9 @@ from hypothesis import given
 import polars as pl
 from polars.testing import assert_series_equal
 from polars.testing.parametric.strategies import dataframes, series
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def is_sorted_any(s: pl.Series) -> bool:
@@ -594,6 +599,38 @@ def test_is_sorted_nested_streaming_across_chunks(
             pl.col("a").is_sorted(descending=descending)
         )
         assert q.collect(engine="streaming").item() is expected
+
+
+pl.register_extension_type("testing.is_sorted", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("wrap", "row"),
+    [
+        (lambda dt: pl.Extension("testing.is_sorted", dt), lambda v: v),
+        (lambda dt: pl.Extension("testing.is_sorted", pl.List(dt)), lambda v: [v]),
+        (
+            lambda dt: pl.Extension("testing.is_sorted", pl.Struct({"x": dt})),
+            lambda v: {"x": v},
+        ),
+        (lambda dt: pl.List(pl.Extension("testing.is_sorted", dt)), lambda v: [v]),
+    ],
+    ids=["ext", "ext_list", "ext_struct", "list_ext"],
+)
+def test_is_sorted_extension_categorical(
+    wrap: Callable[[pl.DataType], pl.DataType], row: Callable[[str], Any]
+) -> None:
+    cat = pl.Categorical(pl.Categories.random())
+    # Assign the physical codes in reverse string order.
+    codes = pl.Series(["c", "b", "a"], dtype=cat)
+    assert codes.to_physical().to_list() == [0, 1, 2]
+
+    s = pl.Series([row(v) for v in ["a", "b", "b", "c"]], dtype=wrap(cat))
+    for values, descending in [(s, False), (s.reverse(), True)]:
+        assert values.is_sorted(descending=descending)
+        assert not values.is_sorted(descending=not descending)
+        q = pl.LazyFrame({"a": values}).select(pl.col("a").is_sorted(descending=None))
+        assert q.collect().item()
 
 
 @pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])

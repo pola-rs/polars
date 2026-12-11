@@ -138,6 +138,8 @@ fn is_sorted_impl(s: &Series, options: SortOptions) -> PolarsResult<bool> {
         return Ok(true);
     }
 
+    let s = s.to_storage();
+
     if let Some(encoded) = row_encode_nested(s, options.descending, options.nulls_last)? {
         let options = SortOptions {
             descending: false,
@@ -384,6 +386,7 @@ fn infer_nulls_last(s: &Series) -> Option<bool> {
 }
 
 fn infer_descending(s: &Series, nulls_last: bool) -> PolarsResult<Option<bool>> {
+    let s = s.to_storage();
     let null_count = s.null_count();
     let non_null_len = s.len() - null_count;
     if non_null_len < 2 {

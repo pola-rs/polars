@@ -258,11 +258,29 @@ def test_search_sorted_extension(storage: pl.DataType, values: list[Any]) -> Non
         (lambda dt: pl.Struct({"x": dt}), lambda v: {"x": v}),
         (lambda dt: pl.List(pl.List(dt)), lambda v: [[v]]),
         (lambda dt: pl.List(pl.Struct({"x": dt})), lambda v: [{"x": v}]),
+        (lambda dt: pl.Extension("testing.search_sorted", dt), lambda v: v),
+        (
+            lambda dt: pl.Extension("testing.search_sorted", pl.List(dt)),
+            lambda v: [v],
+        ),
+        (
+            lambda dt: pl.List(pl.Extension("testing.search_sorted", dt)),
+            lambda v: [v],
+        ),
     ],
-    ids=["list", "array", "struct", "list_list", "list_struct"],
+    ids=[
+        "list",
+        "array",
+        "struct",
+        "list_list",
+        "list_struct",
+        "ext",
+        "ext_list",
+        "list_ext",
+    ],
 )
 @pytest.mark.parametrize("descending", [False, True])
-def test_search_sorted_nested_categorical_31552(
+def test_search_sorted_wrapped_categorical_31552(
     wrap: Callable[[pl.DataType], pl.DataType],
     row: Callable[[str], Any],
     descending: bool,
