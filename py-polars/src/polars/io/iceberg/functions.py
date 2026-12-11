@@ -404,7 +404,7 @@ def delete_iceberg(
             f"yet: table '{name}'"
         )
         raise NotImplementedError(msg)
-    mor = merge_on_read(table, "delete")
+    by_position = merge_on_read(table, "delete")
     delete_filter = predicate_to_pyiceberg_delete_filter(predicate, table)
     if delete_filter == AlwaysFalse():
         return
@@ -418,7 +418,7 @@ def delete_iceberg(
             f"rows of Iceberg table '{name}' may have been deleted (commit state "
             "unknown)"
         ),
-        merge_on_read=mor,
+        merge_on_read=by_position,
     )
 
 

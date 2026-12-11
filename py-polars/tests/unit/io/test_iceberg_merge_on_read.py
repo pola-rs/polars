@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import io
 import struct
 from typing import TYPE_CHECKING, Any
@@ -48,24 +47,9 @@ FILE_PATH_ID = 2147483546
 POS_ID = 2147483545
 
 
-# Tests that pass with any PyIceberg. The others need the tested release.
-ANY_PYICEBERG = {
-    "test_merge_on_read_delete_mode",
-    "test_merge_on_read_delete_untested_pyiceberg",
-    "test_file_io_properties_credentials",
-}
-
-
 @pytest.fixture(autouse=True)
-def _pyiceberg_planner(
-    plmonkeypatch: PlMonkeyPatch, request: pytest.FixtureRequest
-) -> None:
+def _pyiceberg_planner(plmonkeypatch: PlMonkeyPatch) -> None:
     plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
-    if (
-        not importlib.metadata.version("pyiceberg").startswith("0.12.")
-        and request.function.__name__ not in ANY_PYICEBERG
-    ):
-        pytest.skip("merge-on-read deletes are written with PyIceberg 0.12")
 
 
 def set_properties(table: pyiceberg.table.Table, properties: dict[str, str]) -> None:
@@ -110,6 +94,18 @@ def orphans(tmp_path: Path, table: pyiceberg.table.Table) -> set[str]:
         for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)
     }
     on_disk = {str(p) for p in tmp_path.rglob("*.parquet")}
+    return on_disk - referenced
+
+
+def metadata_orphans(tmp_path: Path, table: pyiceberg.table.Table) -> set[str]:
+    """Manifests and manifest lists on disk that no snapshot of `table` references."""
+    table = table.catalog.load_table(table.name())
+    referenced = set()
+    for snapshot in table.snapshots():
+        referenced.add(snapshot.manifest_list)
+        referenced.update(m.manifest_path for m in snapshot.manifests(table.io))
+    referenced = {path.removeprefix("file://") for path in referenced}
+    on_disk = {str(p) for p in tmp_path.rglob("*.avro")}
     return on_disk - referenced
 
 
@@ -177,6 +173,15 @@ def test_merge_on_read_delete(tmp_path: Path) -> None:
     path = data_file.file_path.encode()
     assert delete_file.lower_bounds[FILE_PATH_ID] == path
     assert delete_file.upper_bounds[FILE_PATH_ID] == path
+
+    # the manifest says it holds delete files, as some readers check
+    (manifest,) = [
+        m for m in snapshot.manifests(table.io) if m.content == ManifestContent.DELETES
+    ]
+    with table.io.new_input(manifest.manifest_path).open() as f:
+        header = f.read(4096)
+    assert b"content\x0edeletes" in header
+    assert not metadata_orphans(tmp_path, table)
 
     # read by field id by other engines: reserved ids, required, sorted
     with table.io.new_input(delete_file.file_path).open() as f:
@@ -291,9 +296,6 @@ def test_merge_on_read_delete_files_and_specs(tmp_path: Path) -> None:
 def test_merge_on_read_delete_mode(
     tmp_path: Path, properties: dict[str, str], expected: str
 ) -> None:
-    tested = importlib.metadata.version("pyiceberg").startswith("0.12.")
-    if expected == "delete" and not tested:
-        pytest.skip("merge-on-read deletes are written with PyIceberg 0.12")
     table, _ = new_iceberg_table(tmp_path, schema=SCHEMA, properties=properties)
     table.append(DATA.to_arrow().cast(schema_to_pyarrow(SCHEMA)))
     snapshot_id = table.metadata.current_snapshot_id
@@ -308,30 +310,6 @@ def test_merge_on_read_delete_mode(
     assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
     assert summary(table)["operation"] == expected
     assert bool(delete_entries(table)) == (expected == "delete")
-
-
-@pytest.mark.parametrize("missing", [False, True])
-def test_merge_on_read_delete_untested_pyiceberg(
-    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, missing: bool
-) -> None:
-    import pyiceberg
-
-    import polars.io.iceberg._row_delta as row_delta
-
-    table = merge_on_read(new_table(tmp_path))
-    snapshot_id = table.metadata.current_snapshot_id
-    if missing:
-        plmonkeypatch.setattr(row_delta, "_missing_pyiceberg_names", lambda: ("x",))
-    else:
-        plmonkeypatch.setattr(pyiceberg, "__version__", "0.13.0")
-
-    with pytest.raises(
-        NotImplementedError, match=r"'write\.delete\.mode' to 'copy-on-write'"
-    ):
-        pl.delete_iceberg(table, pl.col("id") == 1)
-
-    table.refresh()
-    assert table.metadata.current_snapshot_id == snapshot_id
 
 
 def test_merge_on_read_delete_whole_files(tmp_path: Path) -> None:
@@ -431,13 +409,35 @@ def test_merge_on_read_delete_conflicts(tmp_path: Path) -> None:
     assert_frame_equal(read(table), DATA.remove(pl.col("id") == 0))
     assert not orphans(root, table)
 
-    # from another file it commits
-    table, _ = two_file_table(subdir(tmp_path, "other"))
+    # from another file it commits, on a retry onto the newer snapshot
+    root = subdir(tmp_path, "other")
+    table, _ = two_file_table(root)
     other = stale(table)
     pl.delete_iceberg(table, pl.col("id") == 0)
+    first = table.current_snapshot()
     pl.delete_iceberg(other, pl.col("id") == 4)
     table.refresh()
     assert_frame_equal(read(table), DATA.remove(pl.col("id").is_in([0, 4])))
+    snapshot = table.current_snapshot()
+    assert first is not None
+    assert snapshot is not None
+    assert snapshot.parent_snapshot_id == first.snapshot_id
+    assert first.sequence_number is not None
+    assert snapshot.sequence_number == first.sequence_number + 1
+    assert summary(table)["total-position-deletes"] == "2"
+    assert other.metadata_location == table.metadata_location
+    # the retried delete manifest gets the sequence number of the snapshot that landed
+    newest = [e for e in delete_entries(table) if e.snapshot_id == snapshot.snapshot_id]
+    assert [e.sequence_number for e in newest] == [snapshot.sequence_number]
+    (manifest,) = [
+        m
+        for m in snapshot.manifests(table.io)
+        if m.content == ManifestContent.DELETES
+        and m.added_snapshot_id == snapshot.snapshot_id
+    ]
+    assert manifest.sequence_number == snapshot.sequence_number
+    # the refused attempt's manifest list is gone
+    assert not metadata_orphans(root, table)
 
     # a concurrent rewrite of the file is refused
     root = subdir(tmp_path, "rewrite")
@@ -470,6 +470,22 @@ def test_merge_on_read_delete_concurrent_append(tmp_path: Path, isolation: str) 
         table.refresh()
         # the appended row was not seen by the delete
         assert read(table)["id"].to_list() == [0, 1, 2, 3, 4, 5]
+
+
+def test_merge_on_read_delete_serializable_with_equality_deletes(
+    tmp_path: Path,
+) -> None:
+    # an equality delete from before the read does not stop the conflict check
+    table, _ = two_file_table(tmp_path)
+    _add_equality_deletes(table, pa.table({"id": pa.array([5], pa.int64())}), [1])
+    other = stale(table)
+    # a row the delete does not match
+    table.append(DATA[0:1].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+
+    pl.delete_iceberg(other, pl.col("id") == 1)
+
+    table.refresh()
+    assert read(table)["id"].to_list() == [0, 0, 2, 3, 4]
 
 
 @pytest.mark.parametrize(
@@ -706,6 +722,96 @@ def test_merge_on_read_delete_lost_response(
     assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
     assert len(delete_entries(table)) == 1
     assert not orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_retries_used_up(tmp_path: Path) -> None:
+    table, _ = two_file_table(tmp_path)
+    set_properties(table, {"commit.retry.num-retries": "0"})
+    other = stale(table)
+    pl.delete_iceberg(table, pl.col("id") == 0)
+
+    with pytest.raises(CommitFailedException):
+        pl.delete_iceberg(other, pl.col("id") == 4)
+
+    # refused: none of its files stay
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_concurrent_new_branch(tmp_path: Path) -> None:
+    table, _ = two_file_table(tmp_path)
+    other = stale(table)
+    # a commit that moves no ref the delete read, but takes its sequence number
+    table.append(DATA[0:1].to_arrow().cast(schema_to_pyarrow(SCHEMA)), branch="b")
+
+    pl.delete_iceberg(other, pl.col("id") == 1)
+
+    table.refresh()
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    assert not metadata_orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_fails_after_landing(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    import polars.io.iceberg._row_delta as row_delta
+
+    table = merge_on_read(new_table(tmp_path))
+
+    def fails(*args: Any, **kwargs: Any) -> None:
+        msg = "after landing"
+        raise RuntimeError(msg)
+
+    plmonkeypatch.setattr(row_delta, "_install", fails)
+
+    with pytest.raises(RuntimeError, match="after landing"):
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    # the commit landed: its files stay and the table reads
+    table = table.catalog.load_table(table.name())
+    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+def test_merge_on_read_delete_old_metadata_removed(tmp_path: Path) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    set_properties(
+        table,
+        {
+            "write.metadata.delete-after-commit.enabled": "true",
+            "write.metadata.previous-versions-max": "1",
+        },
+    )
+
+    pl.delete_iceberg(table, pl.col("id") == 1)
+
+    table.refresh()
+    on_disk = {str(p) for p in tmp_path.rglob("*.metadata.json")}
+    logged = {
+        log.metadata_file.removeprefix("file://") for log in table.metadata.metadata_log
+    }
+    assert on_disk == logged | {table.metadata_location.removeprefix("file://")}
+
+
+def test_merge_on_read_delete_catalog_unknown_state(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    table = merge_on_read(new_table(tmp_path))
+    catalog_class = type(table.catalog)
+
+    def unknown(self: Any, *args: Any, **kwargs: Any) -> Any:
+        msg = "gateway timeout"
+        raise CommitStateUnknownException(msg)
+
+    plmonkeypatch.setattr(catalog_class, "commit_table", unknown)
+
+    with pytest.raises(CommitStateUnknownException):
+        pl.delete_iceberg(table, pl.col("id") == 1)
+
+    # the commit may have landed: its delete file, manifest and manifest list stay
+    assert len(orphans(tmp_path, table)) == 1
+    assert len(metadata_orphans(tmp_path, table)) == 2
 
 
 def test_merge_on_read_delete_unknown_commit_state(

@@ -2102,7 +2102,7 @@ def _delete_catalog_table(
             f"yet: catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
-    mor = merge_on_read(table, "delete")
+    by_position = merge_on_read(table, "delete")
     response = (
         f"DELETE FROM {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
     )
@@ -2122,7 +2122,7 @@ def _delete_catalog_table(
             storage_options,
             refused=refused,
             unknown=unknown,
-            merge_on_read=mor,
+            merge_on_read=by_position,
         )
     return response
 

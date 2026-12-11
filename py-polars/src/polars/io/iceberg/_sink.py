@@ -859,12 +859,6 @@ def _stage_replace(
     """Stage a snapshot on `branch` replacing the files of `replace` by `data_files`."""
     from pyiceberg.table.snapshots import Operation
 
-    if replace.delete_files:
-        from polars.io.iceberg._row_delta import stage_row_delta
-
-        assert not data_files
-        stage_row_delta(tx, replace, snapshot_properties, branch)
-        return
     update = tx.update_snapshot(snapshot_properties=snapshot_properties, branch=branch)
     with update.overwrite() as ow:
         _set_isolation_operation(
@@ -2512,6 +2506,23 @@ class IcebergSinkState:
         # the table loaded for the commit can be another than the one written for
         self._check_base(table.metadata)
 
+        if isinstance(self.replace_files, _ReplaceFiles) and (
+            self.replace_files.delete_files
+        ):
+            from polars.io.iceberg._row_delta import commit_row_delta
+
+            commit_row_delta(
+                table,
+                self.replace_files,
+                snapshot_properties,
+                self.branch,
+                self.sink_uuid_str,
+                check=self._check_base,
+                on_landed=self._landed,
+                verbose=verbose,
+            )
+            return
+
         if self.mode == "overwrite" and self.replace_files is None:
             self._commit_overwrite(
                 table, sinked_files, snapshot_properties, verbose=verbose
@@ -2829,6 +2840,10 @@ class IcebergSinkState:
             raise
         assert hand_back.files is not None
         return hand_back.files, hand_back.sort_order_id
+
+    def _landed(self) -> None:
+        """Mark the commit landed, so its written files are never removed."""
+        self.committed = True
 
     def _check_base(self, metadata: TableMetadata) -> None:
         """Raise if the table is not the one the files were written for."""
