@@ -16,7 +16,9 @@ use polars_core::schema::Schema;
 use polars_core::utils::polars_arrow;
 use polars_error::{PolarsResult, to_compute_err};
 use polars_io::ipc::IpcWriterOptions;
-use polars_io::ipc::pl_ipc_metadata::{POLARS_IPC_METADATA_KEY, PlIpcMetadata};
+use polars_io::ipc::pl_ipc_metadata::{
+    POLARS_IPC_METADATA_KEY, PlIpcColumnStatistics, PlIpcMetadata,
+};
 use polars_io::schema_to_arrow_checked;
 use polars_io::utils::bytes_bufferer::{BytesBufferer, BytesBuffererConfig};
 
@@ -34,6 +36,8 @@ pub struct IOWriter {
     pub schema: Arc<Schema>,
     pub ipc_fields: Vec<IpcField>,
     pub write_custom_pl_metadata: bool,
+    /// Whether the footer stores statistics, for each column of `schema`.
+    pub footer_statistics_columns: Arc<[bool]>,
 }
 
 impl IOWriter {
@@ -45,6 +49,7 @@ impl IOWriter {
             schema,
             ipc_fields,
             write_custom_pl_metadata,
+            footer_statistics_columns,
         } = self;
 
         let (mut target, sync_on_close, finish) = file.await?;
@@ -53,7 +58,15 @@ impl IOWriter {
             writable: target.as_writable(),
         };
 
-        let mut custom_pl_metadata = write_custom_pl_metadata.then_some(PlIpcMetadata::default());
+        let mut custom_pl_metadata = write_custom_pl_metadata.then(|| PlIpcMetadata {
+            record_batch_cum_len: Vec::new(),
+            column_statistics: schema
+                .iter_names()
+                .zip(footer_statistics_columns.iter())
+                .filter(|(_, named)| **named)
+                .map(|(name, _)| PlIpcColumnStatistics::new(name.clone()))
+                .collect(),
+        });
 
         let mut record_blocks = vec![];
         let mut dictionary_blocks = vec![];
@@ -65,8 +78,8 @@ impl IOWriter {
 
         let mut current_byte_offset: usize = ARROW_MAGIC_V2_PADDED.len();
 
-        let schema = schema_to_arrow_checked(&schema, options.compat_level, "ipc")?;
-        let serialized_ipc_schema = Box::new(serialize_schema(&schema, &ipc_fields, None));
+        let arrow_schema = schema_to_arrow_checked(&schema, options.compat_level, "ipc")?;
+        let serialized_ipc_schema = Box::new(serialize_schema(&arrow_schema, &ipc_fields, None));
 
         let mut schema_bytes = BytesBufferer::new(schema_bytes_bufferer_config());
 
@@ -85,6 +98,7 @@ impl IOWriter {
             let IpcBatch {
                 batch_type,
                 num_rows,
+                column_statistics,
                 continuation_bytes,
                 message_bytes,
                 message_num_bytes,
@@ -106,6 +120,13 @@ impl IOWriter {
                     record_blocks.push(ipc_block);
 
                     if let Some(md) = custom_pl_metadata.as_mut() {
+                        // The encoder sends the statistics of every such column, in schema order.
+                        assert_eq!(md.column_statistics.len(), column_statistics.len());
+                        for (column, statistics) in
+                            md.column_statistics.iter_mut().zip(column_statistics)
+                        {
+                            column.push(Some(statistics));
+                        }
                         if let Some(end_offset) = num_rows.checked_add(md.num_rows().unwrap_or(0)) {
                             md.record_batch_cum_len.push(end_offset);
                         } else {

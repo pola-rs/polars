@@ -16,6 +16,7 @@ use polars_core::series::arrow_export::ToArrowConverter;
 use polars_core::utils::polars_arrow;
 use polars_core::utils::polars_arrow::io::ipc::write::{WriteOptions, schema};
 use polars_error::PolarsResult;
+use polars_io::ipc::pl_ipc_metadata::PlIpcBatchStatistics;
 use polars_io::utils::bytes_bufferer::{BytesBufferer, BytesBuffererConfig};
 use polars_utils::IdxSize;
 
@@ -35,6 +36,8 @@ pub struct RecordBatchEncoder {
     pub write_options: WriteOptions,
     // Unstable.
     pub write_statistics_flags: bool,
+    /// Columns that get statistics in every record batch, by position.
+    pub footer_statistics_columns: Arc<[bool]>,
     pub bytes_bufferer_config: BytesBuffererConfig,
     pub finish_record_batch_write_wg: WaitGroup,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
@@ -50,6 +53,7 @@ impl RecordBatchEncoder {
             dictionary_id_offsets,
             write_options,
             write_statistics_flags,
+            footer_statistics_columns,
             bytes_bufferer_config,
             finish_record_batch_write_wg,
             task_metrics,
@@ -61,6 +65,12 @@ impl RecordBatchEncoder {
             let (df, permit) = morsel.into_inner();
             let height = df.height();
             let columns = df.into_columns();
+            let column_statistics = columns
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| footer_statistics_columns[*i])
+                .map(|(_, c)| PlIpcBatchStatistics::from_column(c))
+                .collect::<PolarsResult<Vec<_>>>()?;
             let flags = write_statistics_flags.then(|| {
                 columns
                     .iter()
@@ -132,6 +142,7 @@ impl RecordBatchEncoder {
                     Ok(IpcBatch {
                         batch_type: IpcBatchType::Record,
                         num_rows: height as IdxSize,
+                        column_statistics,
                         continuation_bytes,
                         message_bytes: ipc_message.into_iter(),
                         message_num_bytes,
@@ -202,6 +213,7 @@ impl RecordBatchEncoder {
                             Ok(IpcBatch {
                                 batch_type: IpcBatchType::Dictionary,
                                 num_rows: categorical_values_array.len() as IdxSize,
+                                column_statistics: Vec::new(),
                                 continuation_bytes,
                                 message_bytes: ipc_message.into_iter(),
                                 message_num_bytes,

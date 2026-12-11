@@ -57,7 +57,9 @@ impl FileReaderBuilder for IpcReaderBuilder {
     fn reader_capabilities(&self) -> PolarsResult<ReaderCapabilities> {
         use ReaderCapabilities as RC;
 
-        Ok(RC::ROW_INDEX | RC::PRE_SLICE | RC::UNORDERED_FILES)
+        // Partial: the reader only skips whole record batches by the footer statistics. It does
+        // not filter rows within the record batches it reads.
+        Ok(RC::ROW_INDEX | RC::PRE_SLICE | RC::PARTIAL_FILTER | RC::UNORDERED_FILES)
     }
 
     fn set_execution_state(&self, execution_state: &crate::execute::StreamingExecutionState) {

@@ -462,6 +462,30 @@ def test_scan_ipc_ignores_unusable_custom_metadata(custom_metadata: bytes) -> No
         assert pl.scan_ipc(buf).select(pl.len()).collect().item() == 3
 
 
+def test_scan_ipc_no_footer_statistics_reads_all(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # `_record_batch_statistics` writes sorted flags. It does not write footer
+    # statistics (minimum and maximum), so no record batch is skipped with it on or off.
+    df = pl.DataFrame({"a": range(8)})
+    for record_batch_statistics in [True, False]:
+        f = io.BytesIO()
+        df.lazy().sink_ipc(
+            f,
+            record_batch_size=2,
+            _record_batch_statistics=record_batch_statistics,
+        )
+
+        plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+        capfd.readouterr()
+        out = pl.scan_ipc(f.getvalue()).filter(pl.col("a") > 4).collect()
+        assert "reading 4 / 4 record batches" in capfd.readouterr().err
+        plmonkeypatch.setenv("POLARS_VERBOSE", "0")
+
+        assert_frame_equal(out, df.filter(pl.col("a") > 4))
+
+
 def test_scan_ipc_slicing_and_count_with_custom_metadata(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],

@@ -44,7 +44,7 @@ use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSel
 use crate::nodes::io_sources::multi_scan::components::column_selector::builder::ColumnSelectorBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
-    FileReader, FileReaderCallbacks, Projection, calc_row_position_after_slice,
+    FileReader, FileReaderCallbacks, calc_row_position_after_slice,
 };
 use crate::nodes::io_sources::shared::morsels::split_to_morsels;
 use crate::nodes::io_sources::shared::pipeline_budget::PipelineBudget;
@@ -54,6 +54,7 @@ pub mod builder;
 mod metadata;
 mod record_batch_data_fetch;
 mod record_batch_decode;
+mod statistics;
 
 const ROW_COUNT_OVERFLOW_ERR: PolarsError = PolarsError::ComputeError(ErrString::new_static(
     "\
@@ -202,6 +203,11 @@ impl FileReader for IpcFileReader {
         Ok(())
     }
 
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
+        let file_schema = &self.init_data.as_ref().unwrap().file_metadata.schema;
+        Ok(ReadDtypes::new(file_schema, self.field_selection.as_deref())?.file_schema(file_schema))
+    }
+
     fn begin_read(
         &mut self,
         args: BeginReadArgs,
@@ -217,10 +223,10 @@ impl FileReader for IpcFileReader {
         } = self.init_data.clone().unwrap();
 
         let BeginReadArgs {
-            projection: Projection::Plain(projected_schema),
+            projection,
             row_index,
             pre_slice: pre_slice_arg,
-            predicate: None,
+            predicate,
             drop_columns_after_predicate: _,
             cast_columns_policy,
             extra_columns_policy: _,
@@ -236,38 +242,19 @@ impl FileReader for IpcFileReader {
                     mut n_rows_in_file_tx,
                     mut row_position_on_end_tx,
                 },
-        } = args
-        else {
-            panic!("unsupported args: {:?}", args)
-        };
+        } = args;
 
         debug_assert!(!matches!(pre_slice_arg, Some(Slice::Negative { .. })));
 
-        // The struct columns of which only some fields are read, with the dtypes to read them as.
-        let pruned_dtypes: Option<Arc<[Option<ArrowDataType>]>> =
-            self.field_selection.as_deref().and_then(|field_selection| {
-                resolve_pruned_dtypes(&file_metadata.schema, field_selection)
-            });
+        // With a predicate, the projection can cast columns or name columns missing from the file.
+        // The file columns are read as they are, and the multi-scan casts and inserts afterwards.
+        let projected_schema = projection
+            .get_plain_pre_projection()
+            .projected_schema()
+            .clone();
 
-        let full_dtypes = file_metadata
-            .schema
-            .iter_values()
-            .map(DataType::from_arrow_field)
-            .collect::<PolarsResult<Vec<_>>>()?;
-        // The dtypes of the file as read: the pruned struct columns with only the fields read.
-        let read_dtypes = match pruned_dtypes.as_deref() {
-            None => full_dtypes.clone(),
-            Some(pruned) => file_metadata
-                .schema
-                .iter_values()
-                .zip(pruned)
-                .zip(&full_dtypes)
-                .map(|((field, pruned), full)| match pruned {
-                    Some(dtype) => DataType::from_arrow_field(&field.with_dtype(dtype.clone())),
-                    None => Ok(full.clone()),
-                })
-                .collect::<PolarsResult<Vec<_>>>()?,
-        };
+        let read_dtypes = ReadDtypes::new(&file_metadata.schema, self.field_selection.as_deref())?;
+        let pruned_dtypes = read_dtypes.pruned.clone();
 
         // Check the cast policies on the pruned columns as if they were read whole, so that e.g. a
         // struct field missing from the file raises as it does without the pruning. Read whole,
@@ -292,7 +279,7 @@ impl FileReader for IpcFileReader {
                 })
                 .attach_transforms(
                     ColumnSelector::Position(0),
-                    &full_dtypes[idx],
+                    &read_dtypes.full[idx],
                     scan_dtype,
                     name,
                 ) {
@@ -302,45 +289,9 @@ impl FileReader for IpcFileReader {
             }
         }
 
-        // Columns that the above does not prune (e.g. dictionary-encoded structs, maps) are read
-        // whole and narrowed after decoding, to the dtypes here.
-        let narrowed_dtypes: Option<Arc<Schema>> = self
-            .field_selection
-            .as_deref()
-            .map(|field_selection| {
-                field_selection
-                    .0
-                    .iter()
-                    .filter_map(|(name, selection)| {
-                        let idx = file_metadata.schema.index_of(name)?;
-                        let dtype = selection.prune_dtype(&full_dtypes[idx]);
-                        (dtype != read_dtypes[idx]).then(|| (name.clone(), dtype))
-                    })
-                    .collect::<Schema>()
-            })
-            .filter(|schema| !schema.is_empty())
-            .map(Arc::new);
-
-        let file_schema_pl = std::cell::LazyCell::new(|| {
-            Arc::new(
-                file_metadata
-                    .schema
-                    .iter_names()
-                    .enumerate()
-                    .map(|(idx, name)| {
-                        let dtype = narrowed_dtypes
-                            .as_deref()
-                            .and_then(|narrowed| narrowed.get(name).cloned())
-                            .unwrap_or_else(|| read_dtypes[idx].clone());
-                        (name.clone(), dtype)
-                    })
-                    .collect::<Schema>(),
-            )
-        });
-
         // Handle callbacks that are ready now.
         if let Some(file_schema_tx) = file_schema_tx {
-            _ = file_schema_tx.send(file_schema_pl.clone());
+            _ = file_schema_tx.send(read_dtypes.file_schema(&file_metadata.schema));
         }
 
         // Avoid materializing projection info if we are projecting all the columns of this file.
@@ -404,7 +355,7 @@ impl FileReader for IpcFileReader {
                 .iter()
                 .map(|(n, f)| {
                     let dtype = match file_metadata.schema.index_of(n) {
-                        Some(idx) => read_dtypes[idx].clone(),
+                        Some(idx) => read_dtypes.decoded_dtype(idx).clone(),
                         None => DataType::from_arrow_field(f)?,
                     };
                     Ok((n.clone(), dtype))
@@ -440,6 +391,36 @@ impl FileReader for IpcFileReader {
             );
         }
 
+        // Record batches to skip by the statistics in the footer. A mask exists only if the footer
+        // has row counts, so the row index and the slice still count the rows of skipped batches.
+        let skip_mask = match (
+            predicate
+                .as_ref()
+                .filter(|_| self.config.use_footer_statistics)
+                .map(|p| &p.scan_io_predicate)
+                .and_then(|p| Some((p.skip_batch_predicate.as_deref()?, &p.live_columns))),
+            file_pl_metadata.as_deref(),
+        ) {
+            (Some((sbp, live_columns)), Some(pl_metadata)) => statistics::record_batch_skip_mask(
+                sbp,
+                live_columns,
+                pl_metadata,
+                &file_metadata.schema,
+                &projection,
+                row_index.as_ref(),
+            )?,
+            _ => None,
+        };
+
+        if verbose && predicate.is_some() {
+            let num_batches = file_metadata.blocks.len();
+            eprintln!(
+                "[IpcFileReader]: Predicate pushdown: reading {} / {} record batches",
+                skip_mask.as_ref().map_or(num_batches, |m| m.unset_bits()),
+                num_batches,
+            );
+        }
+
         // Record batch lengths are needed before fetching: from the footer or an explicit metadata pass.
         let need_row_offsets_up_front = pre_slice_arg.is_some()
             || n_rows_in_file_tx.is_some()
@@ -453,8 +434,8 @@ impl FileReader for IpcFileReader {
             file_metadata: file_metadata.clone(),
             pl_schema,
             projection_info,
-            pruned_dtypes: pruned_dtypes.clone(),
-            narrowed_dtypes,
+            pruned_dtypes,
+            narrowed_dtypes: read_dtypes.narrowed.clone(),
             dictionaries: dictionaries.clone(),
             row_index,
             read_statistics_flags,
@@ -570,6 +551,7 @@ impl FileReader for IpcFileReader {
 
                 subset_projection_idxs: projection_indices,
                 pre_slice: pre_slice_arg,
+                skip_mask,
 
                 prefetch_send,
                 base_rb_metadata_fetch_count,
@@ -798,6 +780,91 @@ impl FileReader for IpcFileReader {
                 handle.await.unwrap()
             }),
         ))
+    }
+}
+
+/// The dtypes the columns of a file are read as, given the struct fields selected.
+struct ReadDtypes {
+    /// The struct columns of which only some fields are read, with the dtypes to read them as.
+    pruned: Option<Arc<[Option<ArrowDataType>]>>,
+    /// The dtype of each column of the file, read whole.
+    full: Vec<DataType>,
+    /// The dtype each column of the file is decoded as: a pruned struct column with only the
+    /// fields read.
+    decoded: Vec<DataType>,
+    /// Columns that `pruned` does not prune (e.g. dictionary-encoded structs, maps) are read
+    /// whole and narrowed after decoding, to the dtypes here.
+    narrowed: Option<Arc<Schema>>,
+}
+
+impl ReadDtypes {
+    /// `file_schema` is the schema of the file. `field_selection` holds the struct fields read of
+    /// the columns not read whole.
+    fn new(
+        file_schema: &ArrowSchema,
+        field_selection: Option<&ScanFieldSelection>,
+    ) -> PolarsResult<Self> {
+        let pruned = field_selection
+            .and_then(|field_selection| resolve_pruned_dtypes(file_schema, field_selection));
+        let full = file_schema
+            .iter_values()
+            .map(DataType::from_arrow_field)
+            .collect::<PolarsResult<Vec<_>>>()?;
+        let decoded = match pruned.as_deref() {
+            None => full.clone(),
+            Some(pruned) => file_schema
+                .iter_values()
+                .zip(pruned)
+                .zip(&full)
+                .map(|((field, pruned), full)| match pruned {
+                    Some(dtype) => DataType::from_arrow_field(&field.with_dtype(dtype.clone())),
+                    None => Ok(full.clone()),
+                })
+                .collect::<PolarsResult<Vec<_>>>()?,
+        };
+        let narrowed = field_selection
+            .map(|field_selection| {
+                field_selection
+                    .0
+                    .iter()
+                    .filter_map(|(name, selection)| {
+                        let idx = file_schema.index_of(name)?;
+                        let dtype = selection.prune_dtype(&full[idx]);
+                        (dtype != decoded[idx]).then(|| (name.clone(), dtype))
+                    })
+                    .collect::<Schema>()
+            })
+            .filter(|schema| !schema.is_empty())
+            .map(Arc::new);
+        Ok(Self {
+            pruned,
+            full,
+            decoded,
+            narrowed,
+        })
+    }
+
+    /// The dtype the column at `idx` of the file is decoded as.
+    fn decoded_dtype(&self, idx: usize) -> &DataType {
+        &self.decoded[idx]
+    }
+
+    /// The schema of the file as read, with the pruned and narrowed dtypes.
+    fn file_schema(&self, file_schema: &ArrowSchema) -> Arc<Schema> {
+        Arc::new(
+            file_schema
+                .iter_names()
+                .enumerate()
+                .map(|(idx, name)| {
+                    let dtype = self
+                        .narrowed
+                        .as_deref()
+                        .and_then(|narrowed| narrowed.get(name).cloned())
+                        .unwrap_or_else(|| self.decoded[idx].clone());
+                    (name.clone(), dtype)
+                })
+                .collect(),
+        )
     }
 }
 
