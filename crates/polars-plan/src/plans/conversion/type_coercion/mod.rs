@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -191,7 +192,7 @@ impl OptimizationRule for TypeCoercionRule {
                                 );
                             },
 
-                            Err(_) => {},
+                            Ok(true) | Err(_) => {},
                         }
                     }
                 }
@@ -1752,8 +1753,10 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             if to_fields.len() != from_fields.len() {
                 false
             } else {
-                return to_fields.iter().zip(from_fields.iter()).try_for_each(
-                    |(to_field, from_field)| {
+                return to_fields
+                    .iter_field_refs()
+                    .zip(from_fields.iter_field_refs())
+                    .try_for_each(|(to_field, from_field)| {
                         polars_ensure!(
                             to_field.name == from_field.name,
                             InvalidOperation:
@@ -1761,9 +1764,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
                             from,
                             to
                         );
-                        can_cast_to_lossless(&to_field.dtype, &from_field.dtype)
-                    },
-                );
+                        can_cast_to_lossless(to_field.dtype, from_field.dtype)
+                    });
             }
         },
         _ => false,
