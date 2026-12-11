@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 import polars as pl
 from polars._plr import PyLazyFrame
 from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ArgumentRemovedError
+from polars.exceptions import ArgumentRemovedError, ComputeError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
@@ -2264,3 +2264,28 @@ def test_scan_delta_refreshed_to_column_mapping_raises(tmp_path: Path) -> None:
     table.schema = refreshing_schema  # type: ignore[method-assign]
     with pytest.raises(DeltaProtocolError):
         pl.scan_delta(table).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_add_actions_out_of_order(tmp_path: Path) -> None:
+    for partitioned in [False, True]:
+        root = tmp_path / str(partitioned)
+        options = {"partition_by": ["p"]} if partitioned else {}
+        for a in [1, 3]:
+            pl.DataFrame({"a": [a], "p": [a]}).write_delta(
+                root, mode="append", delta_write_options=options
+            )
+        table = DeltaTable(root)
+        get_add_actions = table.get_add_actions
+
+        def reversed_add_actions(*args: Any, **kwargs: Any) -> Any:
+            return pl.DataFrame(get_add_actions(*args, **kwargs)).reverse()  # noqa: B023
+
+        table.get_add_actions = reversed_add_actions  # type: ignore[method-assign]
+        q = pl.scan_delta(table).filter(pl.col("a") == 3)
+        if partitioned:
+            with pytest.raises(ComputeError, match="not in file_uris"):
+                q.collect()
+        else:
+            # Statistics of the other file must not prune this one.
+            assert q.collect().get_column("a").to_list() == [3]

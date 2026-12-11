@@ -145,6 +145,29 @@ def _check_deltalake_reads_deletion_vectors() -> None:
         raise ImportError(msg)
 
 
+def _add_actions_in_file_uris_order(
+    paths: list[str], add_actions: pl.DataFrame
+) -> bool:
+    """Whether each add action's (percent-encoded) path ends the file's path."""
+    if len(paths) != add_actions.height:
+        return False
+    if not paths:
+        return True
+    add_paths = add_actions["path"]
+    if not add_paths.str.contains("%", literal=True).any():
+        return bool(
+            pl.DataFrame({"path": paths, "add_path": add_paths})
+            .select(pl.col("path").str.ends_with(pl.col("add_path")).all())
+            .item()
+        )
+    from urllib.parse import unquote
+
+    return all(
+        path.endswith(unquote(add_path))
+        for path, add_path in zip(paths, add_paths, strict=True)
+    )
+
+
 def _deltalake_scan_input(
     table: DeltaTable, *, table_uri: str, load_statistics: bool, verbose: bool
 ) -> _DeltaScanInput:
@@ -187,15 +210,17 @@ def _deltalake_scan_input(
     add_actions = None
     if load_statistics or partition_columns:
         add_actions = pl.DataFrame(table.get_add_actions())
-        if partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
+        if not _add_actions_in_file_uris_order(paths, add_actions):
+            if partition_columns:
                 msg = "delta add actions are not in file_uris() order"
                 raise ComputeError(msg)
+            # Statistics of another file would prune this one: use none.
+            if verbose:
+                eprint(
+                    "DeltaDataset: to_dataset_scan(): "
+                    "add actions are not in file_uris() order, skipping statistics"
+                )
+            add_actions = None
 
     protocol = table.protocol()
     reader_features = protocol.reader_features
