@@ -2273,3 +2273,18 @@ def test_join_null_scalar_column_with_unmatched_rows(
         assert_frame_equal(
             out.collect(), expected, check_row_order=maintain_order != "none"
         )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "`list.sample` draws once for a scalar column until #31590. Once this passes, "
+        "remove the one-row guard in `ColumnBuilder::try_extend_scalar`."
+    ),
+)
+def test_join_scalar_column_draws_per_row() -> None:
+    left = pl.LazyFrame({"a": range(32)}).with_columns(x=pl.lit(list(range(1000))))
+    right = pl.LazyFrame({"b": range(32)})
+    out = left.join(right, how="cross").collect()
+    draws = pl.col("x").list.sample(n=1).list.first().n_unique()
+    assert out.select(draws).item() > 100
