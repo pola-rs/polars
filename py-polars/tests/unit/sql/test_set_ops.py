@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 import pytest
 
@@ -606,6 +607,30 @@ def test_except_intersect_struct_fields_by_name(op: str) -> None:
     assert res["s"].to_list() == ([] if op == "EXCEPT" else [{"a": 1, "b": 2}])
     res = df.sql(f"SELECT a AS s FROM self {op} SELECT ab AS s FROM self")
     assert res["s"].to_list() == ([{"a": 1, "b": None}] if op == "EXCEPT" else [])
+
+
+@pytest.mark.parametrize("nesting", ["struct", "list", "map"])
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_except_intersect_nested_struct_fields_by_name(op: str, nesting: str) -> None:
+    # One side misses a field and has another dtype for the field they share.
+    def nest(dtype: pl.DataType, value: Any) -> tuple[pl.DataType, Any]:
+        if nesting == "list":
+            return pl.List(dtype), [value]
+        if nesting == "map":
+            return pl.Map(pl.String, dtype), {"k": value}
+        return dtype, value
+
+    narrow_dtype, narrow_value = nest(pl.Struct({"x": pl.Int64}), {"x": 1})
+    wide_dtype, wide_value = nest(
+        pl.Struct({"x": pl.Float64, "y": pl.String}), {"x": 1.0, "y": None}
+    )
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"m": [narrow_value]}, schema={"m": narrow_dtype}),
+        b=pl.DataFrame({"m": [wide_value]}, schema={"m": wide_dtype}),
+    )
+    res = ctx.execute(f"SELECT m FROM a {op} SELECT m FROM b", eager=True)
+    assert res.schema == {"m": wide_dtype}
+    assert res["m"].to_list() == ([] if op == "EXCEPT" else [wide_value])
 
 
 @pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
