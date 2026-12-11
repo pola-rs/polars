@@ -298,15 +298,37 @@ impl AnyValue<'static> {
 }
 
 impl<'a> AnyValue<'a> {
-    /// [`Self::dtype`], raising for a `Map` whose entries cannot form a Map dtype.
+    /// [`Self::dtype`], raising if the value does not hold its dtype.
     pub fn try_dtype(&self) -> PolarsResult<DataType> {
         match self {
+            #[cfg(feature = "dtype-categorical")]
+            AnyValue::Categorical(..)
+            | AnyValue::CategoricalOwned(..)
+            | AnyValue::Enum(..)
+            | AnyValue::EnumOwned(..) => {
+                polars_bail!(InvalidOperation: "cannot get the dtype of a Categorical or Enum AnyValue")
+            },
             #[cfg(feature = "dtype-map")]
             AnyValue::Map(entries) => {
-                MapDtype::try_from_positional_entries(entries.dtype()).map(DataType::Map)
+                MapDtype::try_from_named_entries(entries.dtype()).map(DataType::Map)
             },
             av => Ok(av.dtype()),
         }
+    }
+
+    /// The value dtype of an empty `Map` row whose entries have a `Null` key, which takes its
+    /// key dtype from the other rows.
+    pub(crate) fn untyped_map_value_dtype(&self) -> Option<&DataType> {
+        #[cfg(feature = "dtype-map")]
+        if let AnyValue::Map(entries) = self
+            && entries.is_empty()
+            && let DataType::Struct(fields) = entries.dtype()
+            && crate::chunked_array::logical::ensure_map_entries_dtype(entries.dtype()).is_ok()
+            && fields.get(&MAP_KEY_NAME) == Some(&DataType::Null)
+        {
+            return fields.get(&MAP_VALUE_NAME);
+        }
+        None
     }
 
     /// Get the matching [`DataType`] for this [`AnyValue`]`.
@@ -422,11 +444,15 @@ impl<'a> AnyValue<'a> {
 
     #[inline]
     pub fn try_extract<T: NumCast + IsFloat>(&self) -> PolarsResult<T> {
-        self.extract().ok_or_else(|| {
-            polars_err!(
+        self.extract().ok_or_else(|| match self.try_dtype() {
+            Ok(dtype) => polars_err!(
                 ComputeError: "could not extract number from any-value of dtype: '{:?}'",
-                self.dtype(),
-            )
+                dtype,
+            ),
+            Err(_) => polars_err!(
+                ComputeError: "could not extract number from any-value {:?}",
+                self,
+            ),
         })
     }
 
@@ -709,7 +735,7 @@ impl<'a> AnyValue<'a> {
             },
 
             // to self
-            (av, dtype) if av.dtype() == *dtype => self.clone(),
+            (av, dtype) if av.try_dtype().is_ok_and(|from| from == *dtype) => self.clone(),
 
             _ => return None,
         };

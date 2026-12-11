@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use crate::utils::dtypes_to_supertype;
+use crate::utils::{dtypes_to_supertype, try_get_supertype};
 
 /// Determine the supertype of a collection of [`AnyValue`].
 ///
@@ -11,6 +11,53 @@ where
     Ok(any_values_to_supertype_and_n_dtypes(values)?.0)
 }
 
+/// The dtypes of a collection of [`AnyValue`]s, in first-seen order: the order can influence
+/// how the Struct fields of their supertype are constructed.
+#[derive(Clone, Default)]
+pub(crate) struct AnyValueDtypes {
+    dtypes: PlIndexSet<DataType>,
+    /// Value dtypes of the empty `Map` rows whose entries have a `Null` key.
+    untyped_map_values: PlIndexSet<DataType>,
+}
+
+impl AnyValueDtypes {
+    pub(crate) fn insert(&mut self, av: &AnyValue) -> PolarsResult<()> {
+        match av.untyped_map_value_dtype() {
+            Some(value) => self.untyped_map_values.insert(value.clone()),
+            None => self.dtypes.insert(av.try_dtype()?),
+        };
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.dtypes.len() + self.untyped_map_values.len()
+    }
+
+    /// The supertype, with the finest time unit(s) so that mixed-unit values can be
+    /// represented without loss.
+    pub(crate) fn supertype(&self) -> PolarsResult<DataType> {
+        let mut supertype = dtypes_to_supertype(&self.dtypes)?;
+        supertype.merge_finest_time_units_from(&self.dtypes);
+
+        #[cfg(feature = "dtype-map")]
+        if !self.untyped_map_values.is_empty() {
+            let Some(map) = supertype.as_map() else {
+                // No value supplies a key dtype.
+                return DataType::try_new_map(DataType::Null, supertype);
+            };
+            let mut value = self
+                .untyped_map_values
+                .iter()
+                .try_fold(map.value().clone(), |value, other| {
+                    try_get_supertype(&value, other)
+                })?;
+            value.merge_finest_time_units_from(&self.untyped_map_values);
+            return DataType::try_new_map(map.key().clone(), value);
+        }
+        Ok(supertype)
+    }
+}
+
 /// Determine the supertype and the number of unique data types of a collection of [`AnyValue`].
 ///
 /// [`AnyValue`]: crate::datatypes::AnyValue
@@ -18,48 +65,9 @@ pub fn any_values_to_supertype_and_n_dtypes<'a, I>(values: I) -> PolarsResult<(D
 where
     I: IntoIterator<Item = &'a AnyValue<'a>>,
 {
-    let (dtypes, untyped_map) = any_values_to_dtype_set(values)?;
-    let supertype = values_dtypes_to_supertype(&dtypes)?;
-    if let Some(err) = untyped_map
-        && !supertype.is_map()
-    {
-        return Err(err);
-    }
-    let n_dtypes = dtypes.len();
-    Ok((supertype, n_dtypes))
-}
-
-/// Determine the supertype of the data types of a collection of values, using the
-/// finest time unit(s) so that mixed-unit values can be represented without loss.
-pub(crate) fn values_dtypes_to_supertype(dtypes: &PlIndexSet<DataType>) -> PolarsResult<DataType> {
-    let mut supertype = dtypes_to_supertype(dtypes)?;
-    supertype.merge_finest_time_units_from(dtypes);
-    Ok(supertype)
-}
-
-/// Extract the ordered set of data types from a collection of AnyValues
-///
-/// Retaining the order is important if the set is used to determine a supertype,
-/// as this can influence how Struct fields are constructed.
-///
-/// An empty `Map` row whose entries have no Map dtype takes its dtype from the other values:
-/// it adds nothing to the set, and its error is returned next to it.
-fn any_values_to_dtype_set<'a, I>(
-    values: I,
-) -> PolarsResult<(PlIndexSet<DataType>, Option<PolarsError>)>
-where
-    I: IntoIterator<Item = &'a AnyValue<'a>>,
-{
-    let mut dtypes = PlIndexSet::new();
-    let mut untyped_map = None;
+    let mut dtypes = AnyValueDtypes::default();
     for av in values {
-        match av.try_dtype() {
-            Ok(dtype) => {
-                dtypes.insert(dtype);
-            },
-            Err(err) if av.is_nested_null() => untyped_map = Some(err),
-            Err(err) => return Err(err),
-        }
+        dtypes.insert(av)?;
     }
-    Ok((dtypes, untyped_map))
+    Ok((dtypes.supertype()?, dtypes.len()))
 }

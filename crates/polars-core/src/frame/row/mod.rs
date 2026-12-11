@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::runtime::RAYON;
-use crate::utils::{dtypes_to_schema, try_get_supertype, values_dtypes_to_supertype};
+use crate::utils::{AnyValueDtypes, dtypes_to_schema, try_get_supertype};
 
 #[cfg(feature = "object")]
 pub(crate) struct AnyValueRows<'a> {
@@ -162,17 +162,14 @@ pub fn rows_to_supertypes(
 
     let max_infer = infer_schema_length.unwrap_or(rows.len());
 
-    let mut dtypes: Vec<PlIndexSet<DataType>> = vec![PlIndexSet::new(); rows[0].0.len()];
+    let mut dtypes = vec![AnyValueDtypes::default(); rows[0].0.len()];
     for row in rows.iter().take(max_infer) {
-        for (val, dtypes_set) in row.0.iter().zip(dtypes.iter_mut()) {
-            dtypes_set.insert(val.into());
+        for (val, dtypes) in row.0.iter().zip(dtypes.iter_mut()) {
+            dtypes.insert(val)?;
         }
     }
 
-    dtypes
-        .into_iter()
-        .map(|dtypes_set| values_dtypes_to_supertype(&dtypes_set))
-        .collect()
+    dtypes.iter().map(AnyValueDtypes::supertype).collect()
 }
 
 /// Infer schema from rows and set the first no null type as column data type.
@@ -183,7 +180,7 @@ pub fn rows_to_schema_first_non_null(
     polars_ensure!(!rows.is_empty(), NoData: "no rows, cannot infer schema");
 
     let max_infer = infer_schema_length.unwrap_or(rows.len());
-    let mut schema: Schema = (&rows[0]).into();
+    let mut schema = try_row_schema(&rows[0])?;
 
     // the first row that has no nulls will be used to infer the schema.
     // if there is a null, we check the next row and see if we can update the schema
@@ -211,8 +208,7 @@ pub fn rows_to_schema_first_non_null(
                 if let Some(val) = row.0.get(i)
                     && !val.is_nested_null()
                 {
-                    let dtype = val.into();
-                    schema.set_dtype_at_index(i, dtype).unwrap();
+                    schema.set_dtype_at_index(i, val.try_dtype()?).unwrap();
                 }
             }
         }
@@ -223,7 +219,11 @@ pub fn rows_to_schema_first_non_null(
     for (i, dtype) in schema.iter_values_mut().enumerate() {
         // (ragged rows are reported when the rows are converted)
         let values = rows.iter().take(max_infer).filter_map(|row| row.0.get(i));
-        dtype.merge_finest_time_units_from(values.filter(|v| !v.is_null()).map(|v| v.dtype()));
+        dtype.merge_finest_time_units_from(
+            values
+                .filter(|v| !v.is_null())
+                .filter_map(|v| v.try_dtype().ok()),
+        );
     }
     Ok(schema)
 }
@@ -234,15 +234,21 @@ impl<'a> From<&AnyValue<'a>> for Field {
     }
 }
 
+fn try_row_schema(row: &Row) -> PolarsResult<Schema> {
+    row.0
+        .iter()
+        .enumerate()
+        .map(|(i, av)| {
+            Ok(Field::new(
+                format_pl_smallstr!("column_{i}"),
+                av.try_dtype()?,
+            ))
+        })
+        .collect()
+}
+
 impl From<&Row<'_>> for Schema {
     fn from(row: &Row) -> Self {
-        row.0
-            .iter()
-            .enumerate()
-            .map(|(i, av)| {
-                let dtype = av.into();
-                Field::new(format_pl_smallstr!("column_{i}"), dtype)
-            })
-            .collect()
+        try_row_schema(row).unwrap()
     }
 }

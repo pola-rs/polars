@@ -1747,39 +1747,117 @@ mod test {
         assert!(Arc::ptr_eq(mapping, &cats.mapping()));
     }
 
-    /// An empty Map row whose entries have a `Null` key takes its dtype from the typed rows.
-    #[test]
-    fn from_any_values_untyped_empty_map_row() {
+    /// An empty Map row whose entries have a `Null` key, and the row `{1: 2}` of `Int32`s.
+    fn untyped_and_typed_row() -> (AnyValue<'static>, AnyValue<'static>) {
         let entries_dtype = DataType::new_struct([
             Field::new(MAP_KEY_NAME, DataType::Null),
             Field::new(MAP_VALUE_NAME, DataType::Int64),
         ]);
         let untyped = AnyValue::Map(Series::new_empty(PlSmallStr::EMPTY, &entries_dtype));
-        let keys = Series::new(MAP_KEY_NAME, &[1i64]);
-        let values = Series::new(MAP_VALUE_NAME, &[2i64]);
-        let typed = AnyValue::Map(pack_map_entries(&keys, &values));
+        let keys = Series::new(MAP_KEY_NAME, &[1i32]);
+        let values = Series::new(MAP_VALUE_NAME, &[2i32]);
+        (untyped, AnyValue::Map(pack_map_entries(&keys, &values)))
+    }
+
+    #[test]
+    fn untyped_empty_map_row_takes_its_key_dtype_from_a_typed_row() {
+        use crate::frame::row::{Row, rows_to_supertypes};
+
+        let (untyped, typed) = untyped_and_typed_row();
+        let name = PlSmallStr::from_static("m");
+        let first_typed = map_dtype(DataType::Int32, DataType::Int32);
+        let supertype = map_dtype(DataType::Int32, DataType::Int64);
+
+        for rows in [
+            [untyped.clone(), typed.clone()],
+            [typed.clone(), untyped.clone()],
+        ] {
+            for (strict, dtype) in [(true, &first_typed), (false, &supertype)] {
+                let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
+                assert_eq!(s.dtype(), dtype);
+                assert_eq!(s.null_count(), 0);
+            }
+            let rows = rows.map(|av| Row::new(vec![av]));
+            assert_eq!(
+                rows_to_supertypes(&rows, None).unwrap(),
+                std::slice::from_ref(&supertype)
+            );
+        }
+
+        // An empty row supplies the key dtype as well.
+        let typed_empty = AnyValue::Map(Series::new_empty(
+            PlSmallStr::EMPTY,
+            &first_typed.as_map().unwrap().entries_dtype(),
+        ));
+        for strict in [true, false] {
+            let rows = [untyped.clone(), typed_empty.clone()];
+            let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
+            assert!(s.dtype().is_map());
+        }
+    }
+
+    #[test]
+    fn untyped_empty_map_row_raises_without_a_typed_row() {
+        use crate::frame::row::Row;
+
+        let (untyped, _) = untyped_and_typed_row();
         let name = PlSmallStr::from_static("m");
 
         for strict in [true, false] {
             for rows in [
-                [untyped.clone(), typed.clone()],
-                [typed.clone(), untyped.clone()],
-            ] {
-                let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
-                assert_eq!(s.dtype(), &map_dtype(DataType::Int64, DataType::Int64));
-                assert_eq!(s.null_count(), 0);
-            }
-            // No row supplies a key dtype.
-            for rows in [
                 vec![untyped.clone()],
                 vec![AnyValue::Int64(5), untyped.clone()],
             ] {
-                let err = Series::from_any_values(name.clone(), &rows, strict).unwrap_err();
-                assert!(
-                    err.to_string()
-                        .contains("cannot be used as a Map key dtype")
-                );
+                assert!(Series::from_any_values(name.clone(), &rows, strict).is_err());
             }
         }
+        assert!(DataFrame::from_rows(&[Row::new(vec![untyped.clone()])]).is_err());
+        assert!(untyped.try_dtype().is_err());
+        assert!(untyped.try_strict_cast(&DataType::Boolean).is_err());
+        assert!(untyped.try_extract::<u64>().is_err());
+
+        let rows = [untyped];
+        let s = Series::from_any_values_and_dtype(name, &rows, &DataType::Boolean, false).unwrap();
+        assert_eq!(s.null_count(), 1);
+    }
+
+    #[test]
+    fn map_any_value_dtype_matches_its_entries_by_name() {
+        let empty = |fields: Vec<Field>| {
+            AnyValue::Map(Series::new_empty(
+                PlSmallStr::EMPTY,
+                &DataType::new_struct(fields),
+            ))
+        };
+        let swapped = empty(vec![
+            Field::new(MAP_VALUE_NAME, DataType::Float64),
+            Field::new(MAP_KEY_NAME, DataType::Int64),
+        ]);
+        assert_eq!(
+            swapped.try_dtype().unwrap(),
+            map_dtype(DataType::Int64, DataType::Float64)
+        );
+
+        let three_fields = empty(vec![
+            Field::new(MAP_KEY_NAME, DataType::Null),
+            Field::new(MAP_VALUE_NAME, DataType::Int64),
+            Field::new(PlSmallStr::from_static("c"), DataType::Int64),
+        ]);
+        assert!(three_fields.try_dtype().is_err());
+        let (_, typed) = untyped_and_typed_row();
+        let name = PlSmallStr::from_static("m");
+        assert!(Series::from_any_values(name, &[three_fields, typed], false).is_err());
+    }
+
+    #[cfg(feature = "dtype-categorical")]
+    #[test]
+    fn try_dtype_raises_for_a_categorical_any_value() {
+        use polars_dtype::categorical::{CategoricalPhysical, Categories};
+
+        let cats = Categories::random(PlSmallStr::EMPTY, CategoricalPhysical::U32);
+        let s = str_keys(&[Some("a")])
+            .cast(&DataType::from_categories(cats))
+            .unwrap();
+        assert!(s.get(0).unwrap().try_dtype().is_err());
     }
 }
