@@ -793,6 +793,21 @@ def test_config_instances() -> None:
         )
 
 
+
+def test_config_reenter_context() -> None:
+    # A Config created without `apply_on_context_enter` applies its options
+    # immediately; exiting restores the original state, and re-entering the
+    # same instance must reapply the options.
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True)
+    try:
+        for _ in range(2):
+            with config:
+                assert "i64" not in repr(df)
+            assert "i64" in repr(df)
+    finally:
+        pl.Config.restore_defaults()
+
 def test_config_scope() -> None:
     pl.Config.set_verbose(False)
     pl.Config.set_tbl_cols(8)
