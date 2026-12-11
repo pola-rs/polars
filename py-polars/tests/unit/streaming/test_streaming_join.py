@@ -2165,3 +2165,111 @@ def test_streaming_semi_anti_join_out_of_core_in_memory_only(
     )
     assert in_memory == num_partitions
     assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["inner", "inner_ordered", "left_build", "merge", "cross", "join_where"],
+)
+def test_join_keeps_scalar_column_unmaterialized(query: str) -> None:
+    n = 1000
+    value = list(range(1000))
+    left = pl.LazyFrame({"k": range(n)})
+    with_scalar = left.with_columns(l=pl.lit(value, dtype=pl.List(pl.Int64)))
+    # Every second key, twice.
+    right = pl.LazyFrame({"k": [k for k in range(0, n, 2) for _ in range(2)]})
+    few = right.head(30).select(j="k")
+
+    def join(left: pl.LazyFrame) -> pl.LazyFrame:
+        if query == "inner":
+            return left.join(right, on="k")
+        elif query == "inner_ordered":
+            return left.join(right, on="k", maintain_order="left")
+        elif query == "left_build":
+            return left.join(right, on="k", build_side="force_left")
+        elif query == "merge":
+            return left.set_sorted("k").join(right.set_sorted("k"), on="k")
+        elif query == "cross":
+            return left.head(30).join(few, how="cross")
+        else:
+            return left.head(30).join_where(few, pl.col("k") < pl.col("j"))
+
+    out = join(with_scalar).collect()
+    assert out.height >= 400
+    # Materialized, every row holds 8 KB.
+    assert out.estimated_size() < 100_000
+    assert_frame_equal(out.drop("l"), join(left).collect(), check_row_order=False)
+    assert out.get_column("l").n_unique() == 1
+    assert out.get_column("l").to_list()[0] == value
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize("maintain_order", ["none", "left", "right"])
+@pytest.mark.parametrize("build_side", ["force_left", "force_right"])
+def test_join_scalar_columns_of_different_values(
+    how: JoinStrategy,
+    maintain_order: MaintainOrderJoin,
+    build_side: JoinBuildSide,
+) -> None:
+    def part(start: int, v: pl.Expr) -> pl.LazyFrame:
+        return pl.LazyFrame({"k": range(start, start + 100)}).with_columns(v=v)
+
+    # The morsels of `v` are equal scalars, another scalar, values and null scalars.
+    scalars = pl.concat(
+        [
+            part(0, pl.lit(1, dtype=pl.Int64)),
+            part(100, pl.lit(1, dtype=pl.Int64)),
+            part(200, pl.lit(2, dtype=pl.Int64)),
+            part(300, pl.col("k") * 10),
+            part(400, pl.lit(None, dtype=pl.Int64)),
+            part(500, pl.lit(None, dtype=pl.Int64)),
+        ]
+    )
+    v = [1] * 200 + [2] * 100 + [k * 10 for k in range(300, 400)] + [None] * 200
+    values = pl.LazyFrame({"k": range(600), "v": v})
+    other = pl.LazyFrame({"k": [k for k in range(0, 900, 3) for _ in range(2)]})
+    other = other.with_columns(w=pl.col("k") + 1)
+
+    # The unmatched rows of the other side have no defined order.
+    is_ordered = (maintain_order, how) in {
+        ("left", "inner"),
+        ("left", "left"),
+        ("right", "inner"),
+        ("right", "right"),
+    }
+    for left, right in [(scalars, other), (other, scalars)]:
+        out = left.join(
+            right, on="k", how=how, maintain_order=maintain_order, build_side=build_side
+        ).collect()
+        expected_left, expected_right = (
+            values if lf is scalars else lf for lf in (left, right)
+        )
+        expected = expected_left.join(
+            expected_right,
+            on="k",
+            how=how,
+            maintain_order=maintain_order,
+            build_side=build_side,
+        ).collect()
+        assert_frame_equal(out, expected, check_row_order=is_ordered)
+
+
+@pytest.mark.parametrize("maintain_order", ["none", "left"])
+def test_join_null_scalar_column_with_unmatched_rows(
+    maintain_order: MaintainOrderJoin,
+) -> None:
+    left = pl.LazyFrame({"k": range(1000)})
+    right = pl.LazyFrame({"k": range(0, 1000, 2)})
+    for value in [None, 7]:
+        scalar = right.with_columns(v=pl.lit(value, dtype=pl.Int64))
+        out = left.join(scalar, on="k", how="left", maintain_order=maintain_order)
+        expected = pl.DataFrame(
+            {
+                "k": range(1000),
+                "v": [value if k % 2 == 0 else None for k in range(1000)],
+            },
+            schema_overrides={"v": pl.Int64},
+        )
+        assert_frame_equal(
+            out.collect(), expected, check_row_order=maintain_order != "none"
+        )
