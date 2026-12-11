@@ -12,6 +12,7 @@ import polars as pl
 from polars.exceptions import (
     ComputeError,
     InvalidOperationError,
+    SchemaError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
@@ -20,6 +21,8 @@ from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from polars._typing import EngineType
 
 
 # TODO: Do not rely on I/O for these tests
@@ -104,6 +107,8 @@ def test_string_concat_errors(invalid_concat: str) -> None:
         "LENGTH(NULL)",
         "TRIM(NULL)",
         "LTRIM(NULL, 'x')",
+        "LTRIM(' a', NULL)",
+        "RTRIM('a ', CAST(NULL AS VARCHAR))",
         "REVERSE(NULL)",
         "LEFT(NULL, 2)",
         "SUBSTR(NULL, 1, 2)",
@@ -1227,6 +1232,64 @@ def test_string_trim(foods_ipc_path: Path) -> None:
         ).collect()
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_string_ltrim_rtrim_null_chars_31468(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 2, 2],
+            "s": ["xxabxx", "  ab  ", None, "xxab"],
+            "chars": ["x", None, "x", None],
+        }
+    )
+    res = (
+        df.lazy()
+        .sql(
+            """
+            SELECT
+              LTRIM(s, chars) AS a,
+              RTRIM(s, chars) AS b,
+              LTRIM(s, NULL) AS c,
+              LTRIM('xxa', chars) AS d,
+              LTRIM(s) AS e,
+              RTRIM(s) AS f,
+              LTRIM(s, 'x') AS h
+            FROM self
+            """
+        )
+        .collect(engine=engine)
+    )
+    expected = pl.DataFrame(
+        {
+            "a": ["abxx", None, None, None],
+            "b": ["xxab", None, None, None],
+            "c": [None, None, None, None],
+            "d": ["a", None, "a", None],
+            "e": ["xxabxx", "ab  ", None, "xxab"],
+            "f": ["xxabxx", "  ab", None, "xxab"],
+            "h": ["abxx", "  ab  ", None, "ab"],
+        },
+        schema_overrides={"c": pl.String},
+    )
+    assert_frame_equal(res, expected)
+
+    res = (
+        df.lazy()
+        .sql("SELECT g, MAX(LTRIM(s, chars)) AS r FROM self GROUP BY g ORDER BY g")
+        .collect(engine=engine)
+    )
+    assert res.rows() == [(1, "abxx"), (2, None)]
+
+
+def test_string_ltrim_null_chars_non_string_input() -> None:
+    # Also with a NULL character set.
+    df = pl.DataFrame(
+        {"i": [1, 2], "chars": [None, None]}, schema_overrides={"chars": pl.String}
+    )
+    for func in ["LTRIM(42, NULL)", "RTRIM(i, NULL)", "LTRIM(i, chars)"]:
+        with pytest.raises(SchemaError, match="expected `String`"):
+            df.sql(f"SELECT {func} AS r FROM self")
+
+
 def test_string_repeat() -> None:
     df = pl.DataFrame({"s": ["ab", "c", "d", None], "n": [2, 0, -1, 1]})
     res = df.sql(
@@ -1267,3 +1330,23 @@ def test_string_repeat_null_and_empty(query: str, expected: list[str | None]) ->
 def test_string_repeat_invalid_count() -> None:
     with pytest.raises(InvalidOperationError, match="conversion"):
         pl.sql("SELECT REPEAT('x', 'bad')", eager=True)
+
+
+def test_ascii_unicode() -> None:
+    df = pl.DataFrame({"s": ["A", "é", "€uro", "", None]})
+    assert_sql_matches(
+        df,
+        query="SELECT s, ASCII(s) AS a, UNICODE(s) AS u, ASCII(NULL) AS n FROM self",
+        compare_with="duckdb",
+        expected={
+            "s": ["A", "é", "€uro", "", None],
+            "a": [65, 233, 8364, 0, None],
+            "u": [65, 233, 8364, -1, None],
+            "n": [None] * 5,
+        },
+        check_dtypes=True,
+        engines=["in-memory", "streaming"],
+    )
+    df = pl.DataFrame({"s": [None, None]})
+    res = df.sql("SELECT ASCII(s) AS a, UNICODE(s) AS u FROM self")
+    assert res.rows() == [(None, None), (None, None)]

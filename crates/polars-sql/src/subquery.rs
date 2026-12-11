@@ -34,7 +34,9 @@ use crate::context::{
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
-use crate::group_context::{has_marked_aggregate, strip_aggregate_marks};
+use crate::group_context::{
+    ValueOverNoRows, has_marked_aggregate, marked_over_no_rows, strip_aggregate_marks,
+};
 use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
@@ -533,10 +535,11 @@ impl SQLContext {
     // LazyFrame, its schema, and the set of relation names/aliases used to
     // classify qualified correlation columns. Also checks the SELECT and WHERE
     // for unqualified columns that are ambiguous between the joined relations.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn resolve_subquery_from(
         &mut self,
         select: &Select,
-    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, SchemaRef)>> {
+    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, Arc<Schema>)>> {
         let from = select.from.as_slice();
         let Some(inner_names) = from
             .iter()
@@ -868,7 +871,7 @@ impl SQLContext {
         inner_lf: LazyFrame,
         selection: Option<&'a SQLExpr>,
         inner_names: &[RelationName],
-        inner_schema: &SchemaRef,
+        inner_schema: &Arc<Schema>,
     ) -> PolarsResult<Option<InnerWhere<'a>>> {
         let unchanged = |inner_lf| InnerWhere {
             inner_lf,
@@ -1462,7 +1465,7 @@ impl SQLContext {
         // The relations a query declares and the schema of its FROM, if it is resolved.
         struct Scope {
             declared: Vec<RelationName>,
-            schema: Option<SchemaRef>,
+            schema: Option<Arc<Schema>>,
         }
 
         enum Binds {
@@ -1646,8 +1649,8 @@ impl SQLContext {
     // the outer frame on those columns directly. Otherwise: inner-join the outer
     // keys × inner on the correlation predicates (`join_where` handles inequality),
     // aggregate per key, then left-join back (see `non_equi_correlated_aggregate`).
-    // Either way, `COUNT` over no matches is 0, every other aggregate
-    // is NULL. Returns `None` when uncorrelated or not a supported shape.
+    // Either way, an outer row without matches gets each aggregate's value over
+    // no rows. Returns `None` when uncorrelated or not a supported shape.
     // When `join_tree` describes the outer frame and the subquery repeats a part
     // of it, the aggregate is taken over the outer frame itself instead.
     fn try_decorrelate_scalar_subquery(
@@ -1703,21 +1706,21 @@ impl SQLContext {
             return Ok(None);
         };
         let prefix = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}_", unique_column_name());
-        let has_aggregate = has_marked_aggregate(&proj_expr);
-        let proj_expr = strip_aggregate_marks(proj_expr);
+        let marked_proj = proj_expr;
+        let has_aggregate = has_marked_aggregate(&marked_proj);
+        let proj_expr = strip_aggregate_marks(marked_proj.clone());
         // The projection is either a scalar aggregate over the inner relation, or a
         // value per inner row. Without `LIMIT 1`, each outer row may match at most
         // one inner row. With it, the first row in the subquery's order is taken.
         let mut row_columns: Vec<Expr> = Vec::new();
-        let (agg_expr, single_row_check) =
-            if has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
+        let (marked_agg, single_row_check) =
+            if has_aggregate || has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
                 // An aggregate within a row-expanding function gives several rows.
                 if !is_scalar_over(&proj_expr, &inner_schema) {
                     return Ok(None);
                 }
-                (proj_expr, false)
-            } else if !has_aggregate
-                && !matches!(select.distinct, Some(Distinct::On(_)))
+                (marked_proj, false)
+            } else if !matches!(select.distinct, Some(Distinct::On(_)))
                 && !has_expr(&proj_expr, |e| matches!(e, Expr::SubPlan(_, _)))
             {
                 let value_name = format_pl_smallstr!("{prefix}val");
@@ -1753,6 +1756,7 @@ impl SQLContext {
             } else {
                 return Ok(None);
             };
+        let agg_expr = strip_aggregate_marks(marked_agg.clone());
 
         let Some((corr_preds, general, local_filters)) = ctx.split_correlation_conjuncts(
             selection,
@@ -1769,6 +1773,11 @@ impl SQLContext {
         if corr_preds.is_empty() && general.is_empty() {
             return Ok(None);
         }
+        // An outer row without inner rows needs each aggregate's value over no rows.
+        polars_ensure!(
+            !has_expr(&marked_agg, |e| marked_over_no_rows(e) == Some(ValueOverNoRows::Unknown)),
+            SQLInterface: "a correlated subquery does not support a user-defined aggregate, whose value over no rows is not known"
+        );
 
         let result_name = format_pl_smallstr!("{prefix}res");
         // Without a semi join to restrict the inner groups, a value per row is taken
@@ -1800,7 +1809,8 @@ impl SQLContext {
                 .all(|name| outer_schema.contains(&name))
             {
                 let outer = lf.cache();
-                let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, outer_schema);
+                let aggregate =
+                    ScalarAggregate::new(marked_agg, &result_name, &prefix, outer_schema);
                 let joined = equality_correlated_aggregate(
                     outer.clone(),
                     outer,
@@ -1836,7 +1846,7 @@ impl SQLContext {
             });
         inner_renamed.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
 
-        let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, &inner_schema)
+        let aggregate = ScalarAggregate::new(marked_agg, &result_name, &prefix, &inner_schema)
             .map_inputs(|e| {
                 e.map_expr(|e| match e {
                     Expr::Column(name) if inner_schema.contains(name.as_str()) => {
@@ -3274,16 +3284,20 @@ pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
     }
 }
 
-// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
-// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
-fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
-    let count = |e: &SQLExpr| match strip_nested(e) {
+/// The value of a literal row count, or `None` for another expression.
+pub(crate) fn literal_count(e: &SQLExpr) -> Option<u64> {
+    match strip_nested(e) {
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Number(n, _),
             ..
         }) => n.parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()),
         _ => None,
-    };
+    }
+}
+
+// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
+// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
+pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
     let range = match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => return Some(None),
         (
@@ -3294,11 +3308,13 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
             }),
             None,
         ) if limit_by.is_empty() => {
-            let offset = offset.as_ref().map_or(Some(0), |o| count(&o.value))?;
-            (offset, count(limit)?)
+            let offset = offset
+                .as_ref()
+                .map_or(Some(0), |o| literal_count(&o.value))?;
+            (offset, literal_count(limit)?)
         },
         (Some(LimitClause::OffsetCommaLimit { offset, limit }), None) => {
-            (count(offset)?, count(limit)?)
+            (literal_count(offset)?, literal_count(limit)?)
         },
         (
             limit_clause,
@@ -3314,10 +3330,10 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
                     limit: None,
                     offset: Some(offset),
                     limit_by,
-                }) if limit_by.is_empty() => count(&offset.value)?,
+                }) if limit_by.is_empty() => literal_count(&offset.value)?,
                 _ => return None,
             };
-            (offset, quantity.as_ref().map_or(Some(1), count)?)
+            (offset, quantity.as_ref().map_or(Some(1), literal_count)?)
         },
         _ => return None,
     };
@@ -3566,6 +3582,172 @@ pub(crate) fn visit_foreign_qualifiers(
     }
 
     let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
+}
+
+/// The query blocks of `query`, without those of its nested queries.
+fn block_selects(query: &Query) -> Vec<&Select> {
+    fn from_set_expr<'a>(body: &'a SetExpr, selects: &mut Vec<&'a Select>) {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                from_set_expr(left, selects);
+                from_set_expr(right, selects);
+            },
+            _ => {},
+        }
+    }
+    let mut selects = Vec::new();
+    from_set_expr(&query.body, &mut selects);
+    selects
+}
+
+/// The FROM items of `tbl`, the items of its nested joins included.
+fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+    for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+        factors.push(factor);
+        if let TableFactor::NestedJoin {
+            table_with_joins, ..
+        } = factor
+        {
+            table_factors(table_with_joins, factors);
+        }
+    }
+}
+
+/// The relations the query blocks of a nested query declare, without those of the queries
+/// nested in it, and their struct columns, found when first asked for.
+struct BlockScope {
+    names: Vec<RelationName>,
+    /// The query blocks without their projection and WHERE.
+    from_clauses: Vec<Select>,
+    /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
+    /// of a name, so the columns are not known.
+    has_ctes: bool,
+    struct_columns: Option<Option<PlHashSet<PlSmallStr>>>,
+}
+
+impl BlockScope {
+    fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
+        let from_clauses: Vec<Select> = block_selects(query)
+            .into_iter()
+            .filter(|select| !select.from.is_empty())
+            .map(from_only)
+            .collect();
+        let names = Self::factors(&from_clauses)
+            .into_iter()
+            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
+            .collect();
+        Self {
+            names,
+            from_clauses,
+            has_ctes,
+            struct_columns: None,
+        }
+    }
+
+    fn factors(from_clauses: &[Select]) -> Vec<&TableFactor> {
+        let mut factors = Vec::new();
+        for tbl in from_clauses.iter().flat_map(|select| &select.from) {
+            table_factors(tbl, &mut factors);
+        }
+        factors
+    }
+
+    /// Whether `name` may be a struct column of the relations, as one of them or after their
+    /// joins. It may be when one of them can't be planned on its own.
+    fn may_have_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
+        if self.has_ctes {
+            return true;
+        }
+        let from_clauses = &self.from_clauses;
+        let struct_columns = self.struct_columns.get_or_insert_with(|| {
+            let mut schemas = Vec::new();
+            for factor in Self::factors(from_clauses) {
+                let mut ctx = ctx.isolated();
+                let (_, mut frame) = ctx.get_table(factor).ok()?;
+                schemas.push(ctx.get_frame_schema(&mut frame).ok()?);
+            }
+            for from in from_clauses {
+                let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                schemas.push(schema);
+            }
+            Some(
+                schemas
+                    .iter()
+                    .flat_map(|schema| schema.iter())
+                    .filter(|(_, dtype)| matches!(dtype, DataType::Struct(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        });
+        // A column that joined relations both have is named `name:relation` after the join,
+        // the relation depending on the join order.
+        struct_columns.as_ref().is_none_or(|columns| {
+            columns.contains(name)
+                || self.names.iter().any(|relation| {
+                    name.strip_suffix(relation.key().as_str())
+                        .and_then(|name| name.strip_suffix(':'))
+                        .is_some_and(|name| columns.contains(name))
+                })
+        })
+    }
+}
+
+/// `select` without its projection and WHERE.
+pub(crate) fn from_only(select: &Select) -> Select {
+    let mut from = select.clone();
+    from.projection.clear();
+    from.selection = None;
+    from
+}
+
+/// The scopes of the nested queries a visitor is in, the innermost last. The first
+/// `unscoped` queries it enters are not nested.
+pub(crate) struct NestedScopes<'a> {
+    ctx: &'a SQLContext,
+    unscoped: usize,
+    depth: usize,
+    scopes: Vec<BlockScope>,
+}
+
+impl<'a> NestedScopes<'a> {
+    pub(crate) fn new(ctx: &'a SQLContext, unscoped: usize) -> Self {
+        Self {
+            ctx,
+            unscoped,
+            depth: 0,
+            scopes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn enter(&mut self, query: &Query) {
+        self.depth += 1;
+        if self.depth > self.unscoped {
+            let has_ctes = query.with.is_some() || self.scopes.last().is_some_and(|s| s.has_ctes);
+            let scope = BlockScope::new(query, has_ctes, self.ctx.catalog_spellings());
+            self.scopes.push(scope);
+        }
+    }
+
+    pub(crate) fn leave(&mut self) {
+        if self.depth > self.unscoped {
+            self.scopes.pop();
+        }
+        self.depth -= 1;
+    }
+
+    pub(crate) fn is_nested(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether the qualified name `parts` reads nothing of the nested queries: no relation
+    /// of theirs, nor a field of one of their struct columns.
+    pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
+        self.scopes.iter_mut().rev().all(|scope| {
+            match_qualifier(parts, scope.names.iter()).is_none()
+                && !scope.may_have_column(self.ctx, &parts[0].value)
+        })
+    }
 }
 
 /// The relations declared anywhere in `query`, its subqueries included.
@@ -4144,7 +4326,7 @@ fn correlated_join_predicates(
 ) -> Vec<Expr> {
     let mut joined_schema = outer_schema.clone();
     for (name, dtype) in inner_schema.iter() {
-        joined_schema.insert(prefixed_inner(prefix, name), dtype.clone());
+        joined_schema.with_column(prefixed_inner(prefix, name), dtype.clone());
     }
     predicates
         .into_iter()
@@ -4181,7 +4363,7 @@ struct TreeRelation {
     table: String,
     // The name that qualifies its columns: its alias, else its table name.
     name: String,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 // A conjunct with each column spelled `<relation index>.<column>`, so that one
@@ -4499,24 +4681,29 @@ struct ScalarAggregate {
 }
 
 impl ScalarAggregate {
-    // `schema` is the frame `agg` reads.
+    // `agg` is the projection with its aggregates marked; `schema` is the frame it reads.
     fn new(agg: Expr, result_name: &PlSmallStr, prefix: &str, schema: &Schema) -> Self {
+        let plain = strip_aggregate_marks(agg.clone());
         let whole = |fill: Vec<(PlSmallStr, Expr)>| Self {
-            aggs: vec![agg.clone().alias(result_name.clone())],
+            aggs: vec![plain.clone().alias(result_name.clone())],
             fill,
             combine: None,
         };
-        match agg_output_root(&agg) {
-            e if zero_over_no_rows(e) && widening_integer_casts(&agg, schema) => {
+        match unit_over_no_rows(agg_output_root(&agg)) {
+            Some(ValueOverNoRows::Zero) if widening_integer_casts(&plain, schema) => {
                 return whole(vec![(result_name.clone(), lit(0))]);
             },
             // A cast of NULL is NULL.
-            e @ Expr::Agg(_) if !zero_over_no_rows(e) => return whole(vec![]),
+            Some(ValueOverNoRows::Null) => return whole(vec![]),
             _ => {},
         }
 
-        let mut aggs = Vec::new();
-        let combine = split_aggregates(agg.clone(), prefix, &mut aggs);
+        let mut units = Vec::new();
+        let combine = split_aggregates(agg, prefix, &mut units);
+        let aggs: Vec<Expr> = units
+            .iter()
+            .map(|(name, unit, _)| unit.clone().alias(name.clone()))
+            .collect();
         let Ok(fields) = aggs
             .iter()
             .map(|e| e.to_field(schema))
@@ -4525,11 +4712,20 @@ impl ScalarAggregate {
             return whole(vec![]);
         };
         let agg_schema = Schema::from_iter(fields);
-        let fill: Vec<(PlSmallStr, Expr)> = aggs
+        let fill: Vec<(PlSmallStr, Expr)> = units
             .iter()
-            .zip(agg_schema.iter())
-            .filter(|(e, _)| zero_over_no_rows(agg_output_root(e)))
-            .map(|(_, (name, dtype))| (name.clone(), lit(0).cast(dtype.clone())))
+            .zip(agg_schema.iter_values())
+            .filter_map(|((name, unit, over_no_rows), dtype)| {
+                let value = match over_no_rows {
+                    ValueOverNoRows::Zero => lit(0).cast(dtype.clone()),
+                    // Reads no column (`TYPEOF` of an aggregate).
+                    ValueOverNoRows::Unchanged => unit.clone(),
+                    ValueOverNoRows::Null => return None,
+                    // Refused before lowering.
+                    ValueOverNoRows::Unknown => return None,
+                };
+                Some((name.clone(), value))
+            })
             .collect();
         if !is_elementwise_over(&combine, &agg_schema) {
             return whole(vec![]);
@@ -4575,26 +4771,33 @@ impl ScalarAggregate {
     }
 }
 
-// Whether an aggregate is 0 over no rows rather than NULL. A bare `sum` is: SQL
-// `SUM` puts its NULL over no rows around it.
-fn zero_over_no_rows(agg: &Expr) -> bool {
-    matches!(
-        agg,
-        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_))
-    )
+// The value over no rows of an aggregate, from its mark or else its lowered form.
+fn unit_over_no_rows(agg: &Expr) -> Option<ValueOverNoRows> {
+    marked_over_no_rows(agg).or(match agg {
+        // A bare `sum` is 0: SQL `SUM` puts its NULL over no rows around it.
+        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_)) => {
+            Some(ValueOverNoRows::Zero)
+        },
+        Expr::Agg(_) => Some(ValueOverNoRows::Null),
+        _ => None,
+    })
 }
 
-// Replace every aggregate in `expr` with a column named after it, pushing the
-// aliased aggregate onto `aggs`.
-fn split_aggregates(expr: Expr, prefix: &str, aggs: &mut Vec<Expr>) -> Expr {
-    match expr {
-        Expr::Len | Expr::Agg(_) => {
-            let name = format_pl_smallstr!("{prefix}agg{}", aggs.len());
-            aggs.push(expr.alias(name.clone()));
+// Replace every aggregate in `expr` with a column named after it, pushing the column
+// name, the unmarked aggregate and its value over no rows onto `units`.
+fn split_aggregates(
+    expr: Expr,
+    prefix: &str,
+    units: &mut Vec<(PlSmallStr, Expr, ValueOverNoRows)>,
+) -> Expr {
+    match unit_over_no_rows(&expr) {
+        Some(over_no_rows) => {
+            let name = format_pl_smallstr!("{prefix}agg{}", units.len());
+            units.push((name.clone(), strip_aggregate_marks(expr), over_no_rows));
             col(name)
         },
-        e => e
-            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, aggs)), &mut ())
+        None => expr
+            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, units)), &mut ())
             .unwrap(),
     }
 }

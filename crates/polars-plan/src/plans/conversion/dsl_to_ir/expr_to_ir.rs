@@ -46,7 +46,7 @@ fn to_aexpr_impl_materialized_lit(
 }
 
 pub struct ExprToIRContext<'a> {
-    pub(super) with_fields: Option<Schema>,
+    pub(super) with_fields: Option<Arc<Schema>>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
 
@@ -78,8 +78,7 @@ impl<'a> ExprToIRContext<'a> {
                 let DataType::Struct(fields) = &dtype else {
                     unreachable!()
                 };
-                let struct_schema = Schema::from_iter(fields.iter().cloned());
-                Some(struct_schema)
+                Some(fields.clone())
             },
             _ => None,
         };
@@ -215,7 +214,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 AExpr::Gather {
                     expr,
                     idx,
-                    returns_scalar: *returns_scalar,
+                    returns_scalar: *returns_scalar || is_scalar_ae(idx, ctx.arena),
                     null_on_oob: *null_on_oob,
                 },
                 output_name,
@@ -396,11 +395,8 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             fmt_str,
         } => {
             let input = to_expr_irs(input, ctx)?;
-            let output_name = if input.is_empty() {
-                fmt_str.as_ref().clone()
-            } else {
-                input[0].output_name().clone()
-            };
+            polars_ensure!(!input.is_empty(), ComputeError: "expression: '{}' didn't get any inputs", fmt_str);
+            let output_name = input[0].output_name().clone();
 
             let fields = input
                 .iter()
@@ -408,12 +404,12 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .collect::<PolarsResult<Vec<_>>>()?;
 
             let function = function.clone().materialize()?;
-            let out = function.get_field(ctx.schema, &fields)?;
-            let output_dtype = out.dtype();
-
-            assert!(
-                output_dtype.is_known(),
-                "output type of anonymous functions must be set"
+            let mut output_field = function.get_field(ctx.schema, &fields)?;
+            output_field.dtype = output_field.dtype.materialize_unknown(true)?;
+            polars_ensure!(
+                output_field.dtype().is_known(),
+                InvalidOperation: "could not resolve the output dtype '{:?}' of an anonymous function; set `return_dtype` to a known type",
+                output_field.dtype()
             );
 
             (
@@ -422,6 +418,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
+                    output_field: Arc::new(output_field),
                 },
                 output_name,
             )
@@ -507,7 +504,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let element_dtype = variant.element_dtype(&expr_dtype)?;
 
             let mut evaluation_schema = ctx.schema.clone();
-            evaluation_schema.insert(get_pl_element_name(), element_dtype.clone());
+            evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
             let mut evaluation_ctx = ExprToIRContext {
                 with_fields: ctx.with_fields.clone(),
                 schema: &evaluation_schema,
@@ -572,16 +569,16 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 polars_bail!(op = variant.to_name(), expr_dtype);
             };
 
-            let struct_schema = Schema::from_iter(fields.iter().cloned());
+            let struct_fields = fields.clone();
             let mut eval_schema = ctx.schema.clone();
-            eval_schema.insert(get_pl_structfields_name(), expr_dtype.clone());
+            eval_schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
 
             let mut eval_ir = Vec::with_capacity(evaluation.len());
 
             let mut field_names = PlIndexSet::new();
             for e in evaluation {
                 let mut eval_ctx = ExprToIRContext {
-                    with_fields: Some(struct_schema.clone()),
+                    with_fields: Some(struct_fields.clone()),
                     arena: ctx.arena,
                     schema: &eval_schema,
                     allow_unknown: ctx.allow_unknown,

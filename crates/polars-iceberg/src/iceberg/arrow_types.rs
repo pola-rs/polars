@@ -28,6 +28,11 @@ pub fn table_field(field: &NestedField) -> Field {
     )
 }
 
+/// An equality delete key field: named by its field ID, nullable, typed as in [`table_field`].
+pub fn key_field(id: i32, ty: &Type) -> Field {
+    with_id(Field::new(id.to_string().into(), table_dtype(ty), true), id)
+}
+
 fn with_id(field: Field, id: i32) -> Field {
     let mut metadata = Metadata::new();
     metadata.insert(FIELD_ID_KEY.into(), id.to_string().into());

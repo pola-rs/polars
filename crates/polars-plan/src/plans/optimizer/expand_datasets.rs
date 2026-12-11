@@ -25,7 +25,7 @@ use polars_utils::python_function::PythonObject;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonScanSource;
-use crate::dsl::{DslPlan, FileScanIR, UnifiedScanArgs};
+use crate::dsl::{DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
 use crate::plans::hive::HivePartitionsDf;
 #[cfg(feature = "python")]
 use crate::plans::iterator::ArenaLpIter;
@@ -572,7 +572,7 @@ fn prune_hive_filter(
     }
 }
 
-/// Await one dataset expansion, then read its heavy-source footers.
+/// Await one dataset expansion, then read the footers that planning needs.
 #[cfg(feature = "python")]
 async fn resolve_after_expansion(
     handle: AbortOnDropHandle<(Node, PolarsResult<IR>)>,
@@ -580,36 +580,34 @@ async fn resolve_after_expansion(
     let (key, ir) = handle.await.unwrap();
     let ir = async {
         let mut ir = ir?;
-        resolve_heavy_footers(&mut ir).await?;
+        resolve_planning_footers(&mut ir, polars_config::config().scan_chunk_statistics()).await?;
         PolarsResult::Ok(ir)
     }
     .await;
     (key, ir)
 }
 
-/// Resolve heavy-source footers for distributed row-group splitting.
+/// Resolve the footers that distributed planning needs, and add their column statistics
+/// to the scan's statistics. These are the heavy-source footers, to split the scan by row
+/// group, and with `statistics`, a sample of the other footers.
 ///
 /// Dataset expansion runs after the usual DSL-to-IR footer resolution.
 /// Enabled by [`UnifiedScanArgs::resolve_heavy_sources`].
 #[cfg(feature = "parquet")]
-async fn resolve_heavy_footers(scan_ir: &mut IR) -> PolarsResult<()> {
+async fn resolve_planning_footers(scan_ir: &mut IR, statistics: bool) -> PolarsResult<()> {
     use crate::dsl::MetadataPerSource;
-    use crate::plans::parquet_footers::resolve_for_splitting;
+    use crate::plans::conversion::planning_footers;
 
     let IR::Scan {
         sources,
         scan_type,
         unified_scan_args,
+        file_info,
         ..
     } = scan_ir
     else {
         return Ok(());
     };
-
-    let Some(n_parts) = unified_scan_args.resolve_heavy_sources else {
-        return Ok(());
-    };
-    let cloud_options = unified_scan_args.cloud_options.as_ref();
 
     let FileScanIR::Parquet {
         options,
@@ -622,25 +620,39 @@ async fn resolve_heavy_footers(scan_ir: &mut IR) -> PolarsResult<()> {
     if !matches!(metadata_per_source, MetadataPerSource::Unresolved) {
         return Ok(());
     }
-    let Some(bytes) = bytes_per_source.as_deref() else {
-        return Ok(());
-    };
 
-    *metadata_per_source = resolve_for_splitting(
+    let (metadata, columns) = planning_footers(
         sources,
-        bytes,
-        n_parts,
-        cloud_options,
+        bytes_per_source.as_deref(),
+        unified_scan_args,
+        &file_info.schema,
         options.decryption.as_ref(),
+        statistics,
     )
     .await;
+    *metadata_per_source = metadata;
+    file_info.stats = std::mem::take(&mut file_info.stats).with_footer_columns(columns);
 
     Ok(())
 }
 
 #[cfg(not(feature = "parquet"))]
-async fn resolve_heavy_footers(_scan_ir: &mut IR) -> PolarsResult<()> {
+async fn resolve_planning_footers(_scan_ir: &mut IR, _statistics: bool) -> PolarsResult<()> {
     Ok(())
+}
+
+/// Drops the computed columns not in `output_schema` and returns their names.
+fn drop_unprojected_computed_columns(
+    args: &mut UnifiedScanArgs,
+    output_schema: &polars_core::schema::Schema,
+) -> Vec<PlSmallStr> {
+    let file_row_position = args
+        .file_row_position
+        .take_if(|name| !output_schema.contains(name));
+    let file_ids = (args.source_metadata.file_ids)
+        .take_if(|f| !output_schema.contains(&f.name))
+        .map(|f| f.name);
+    file_row_position.into_iter().chain(file_ids).collect()
 }
 
 /// Rebuild the outer scan from a dataset expansion, leaving footers unresolved.
@@ -649,8 +661,6 @@ fn rebuild_scan_from_expanded(
     expanded_dsl: &DslPlan,
     row_index_in_live_filter: bool,
 ) -> PolarsResult<()> {
-    use crate::dsl::FileScanDsl;
-
     let IR::Scan {
         sources,
         scan_type,
@@ -660,7 +670,7 @@ fn rebuild_scan_from_expanded(
         hive_parts,
         predicate: _,
         predicate_file_skip_applied: _,
-        output_schema: _,
+        output_schema,
         maintain_order: _,
     } = scan_ir
     else {
@@ -697,6 +707,8 @@ fn rebuild_scan_from_expanded(
         missing_columns_policy,
         extra_columns_policy,
         include_file_paths: _include_file_paths @ None,
+        file_row_position,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions,
@@ -722,6 +734,18 @@ fn rebuild_scan_from_expanded(
     unified_scan_args.deletion_files = deletion_files.clone();
     unified_scan_args.table_statistics = table_statistics.clone();
     unified_scan_args.row_count = *row_count;
+    unified_scan_args.normalize_deletes(resolved_sources.len())?;
+    unified_scan_args.file_row_position = file_row_position.clone();
+    unified_scan_args.source_metadata = source_metadata.clone();
+    // Also the values of columns pruned below.
+    (unified_scan_args.source_metadata).validate(resolved_sources.len())?;
+    // After projection pushdown, keep only the computed columns it kept.
+    if let Some(output_schema) = output_schema.as_ref() {
+        for name in drop_unprojected_computed_columns(unified_scan_args, output_schema) {
+            // Not a file column either: a file column of that name is extra.
+            Arc::make_mut(&mut file_info.schema).shift_remove(&name);
+        }
+    }
 
     // Without statistics (e.g. `use_metadata_statistics=False`) no files are skipped.
     if row_index_in_live_filter
@@ -770,6 +794,9 @@ fn rebuild_scan_from_expanded(
     }
 
     *sources = resolved_sources.clone();
+    // The sampled row groups index the sources they were read from, e.g. by an earlier
+    // expansion for statistics only.
+    file_info.stats.drop_row_groups();
 
     **scan_type = match *resolved_scan_type.clone() {
         #[cfg(feature = "csv")]
@@ -833,13 +860,45 @@ fn rebuild_scan_from_expanded(
                 Either::Left(v) => {
                     use polars_core::schema::{Schema, SchemaExt as _};
 
-                    owned = Some(Schema::from_arrow_schema(v.as_ref()));
+                    owned = Some(Schema::from_arrow_schema(v.as_ref())?);
                     owned.as_ref().unwrap()
                 },
                 Either::Right(v) => v.as_ref(),
             },
             hive_options.try_parse_dates,
         )?;
+    }
+
+    if unified_scan_args.derived_columns().next().is_some() {
+        #[cfg(feature = "parquet")]
+        let is_parquet = matches!(**resolved_scan_type, FileScanDsl::Parquet { .. });
+        #[cfg(not(feature = "parquet"))]
+        let is_parquet = false;
+        // Hive columns, given or parsed from the paths, hold other values.
+        let hive_schema = hive_parts.as_ref().map(|h| h.schema().clone());
+        let hive_names: Vec<&str> = hive_schema
+            .iter()
+            .flat_map(|s| s.iter_names().map(|n| n.as_str()))
+            .collect();
+        unified_scan_args.resolve_derived_columns(
+            is_parquet,
+            sources.len(),
+            Arc::make_mut(&mut file_info.schema),
+            true,
+            &hive_names,
+        )?;
+        // The provider's request kept these names: the scan computes them.
+        let derived: Vec<PlSmallStr> = unified_scan_args
+            .derived_columns()
+            .map(|(name, _)| name.clone())
+            .collect();
+        if let Some(projection) = unified_scan_args.projection.as_mut() {
+            *projection = projection
+                .iter()
+                .filter(|n| !derived.contains(n))
+                .cloned()
+                .collect();
+        }
     }
     Ok(())
 }
@@ -1081,12 +1140,17 @@ mod tests {
 
     /// Three files whose middle one holds nearly all the bytes.
     fn write_sources(dir: &std::path::Path) -> (ScanSources, Buffer<u64>) {
+        write_files(dir, &[20, 4000, 20])
+    }
+
+    /// One file per entry of `rows`, holding `x` = 0..rows in row groups of 500 rows.
+    fn write_files(dir: &std::path::Path, rows: &[i64]) -> (ScanSources, Buffer<u64>) {
         use polars_io::prelude::ParquetWriter;
 
         let mut paths = Vec::new();
         let mut sizes = Vec::new();
 
-        for (i, n) in [20i64, 4000, 20].into_iter().enumerate() {
+        for (i, &n) in rows.iter().enumerate() {
             let path = dir.join(format!("{i}.parquet"));
             let mut df = df!("x" => (0..n).collect::<Vec<_>>()).unwrap();
             let file = std::fs::File::create(&path).unwrap();
@@ -1176,7 +1240,7 @@ mod tests {
             .block_on(async {
                 for ir in [&mut without, &mut with] {
                     rebuild_scan_from_expanded(ir, &expanded_dsl, false)?;
-                    resolve_heavy_footers(ir).await?;
+                    resolve_planning_footers(ir, false).await?;
                 }
                 PolarsResult::Ok(())
             })
@@ -1185,5 +1249,155 @@ mod tests {
         assert_eq!(retained(&without), []);
         // Partial metadata requires source 0; source 1 is heavy.
         assert_eq!(retained(&with), [(0, 1), (1, 8)]);
+    }
+
+    /// With statistics, the scan also reads a sample of the other footers. The three
+    /// sources fit the default footer budget, so it reads them all.
+    #[test]
+    fn planning_footers_sampled_with_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sources, sizes) = write_sources(dir.path());
+        let expanded_dsl = expanded_scan_dsl(sources, sizes);
+
+        let with = resolve_with(&expanded_dsl, true, |_| {});
+        assert_eq!(retained(&with), [(0, 1), (1, 8), (2, 1)]);
+        let x = scan_stats(&with).column("x").unwrap();
+        assert_eq!(x.int_range, Some((0, 3999)));
+        assert!(!x.int_range_partial);
+
+        let without = resolve_with(&expanded_dsl, false, |_| {});
+        assert_eq!(retained(&without), [(0, 1), (1, 8)]);
+        assert!(scan_stats(&without).column("x").is_none());
+    }
+
+    /// The outer scan once the footers of `expanded_dsl` are resolved to plan it over four
+    /// partitions, with `statistics` as given. `outer` first sets up the outer scan's file
+    /// info.
+    fn resolve_with(
+        expanded_dsl: &DslPlan,
+        statistics: bool,
+        outer: impl FnOnce(&mut FileInfo),
+    ) -> IR {
+        let mut ir = outer_scan_ir(NonZeroU32::new(4));
+        let IR::Scan { file_info, .. } = &mut ir else {
+            unreachable!()
+        };
+        outer(file_info);
+        ASYNC
+            .block_on(async {
+                rebuild_scan_from_expanded(&mut ir, expanded_dsl, false)?;
+                resolve_planning_footers(&mut ir, statistics).await
+            })
+            .unwrap();
+        ir
+    }
+
+    fn scan_stats(ir: &IR) -> &ScanStats {
+        let IR::Scan { file_info, .. } = ir else {
+            unreachable!()
+        };
+        &file_info.stats
+    }
+
+    /// Twenty files, the second of which is heavy, are more than the footer budget of
+    /// 16. The sample then misses some files, so the statistics are partial.
+    #[test]
+    fn planning_footers_partial_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = [20i64; 20];
+        rows[1] = 4000;
+        let (sources, sizes) = write_files(dir.path(), &rows);
+        let ir = resolve_with(&expanded_scan_dsl(sources, sizes), true, |_| {});
+
+        let retained = retained(&ir);
+        assert_eq!(retained.len(), 16);
+        assert!(retained.contains(&(1, 8)));
+        let x = scan_stats(&ir).column("x").unwrap();
+        assert!(x.int_range_partial);
+        assert_eq!(x.null_count, Card::Unknown);
+    }
+
+    /// Through a column mapping, the files' `x` is read as the table's `y`. The scan's
+    /// statistics of `y`, taken from table metadata, keep their null count and integer
+    /// range, and take the footers' byte width.
+    #[test]
+    fn planning_footers_mapped_into_metadata_stats() {
+        use polars_arrow::datatypes::{ArrowDataType, Field as ArrowField, Metadata};
+        use polars_core::schema::iceberg::IcebergSchema;
+
+        use crate::dsl::ColumnMapping;
+        use crate::plans::ScanColumnStats;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sources, sizes) = write_sources(dir.path());
+        let mut expanded_dsl = expanded_scan_dsl(sources, sizes);
+        let id = Metadata::from([("PARQUET:field_id".into(), "1".into())]);
+        let y = ArrowField::new("y".into(), ArrowDataType::Int64, true).with_metadata(id);
+        let mut table = IcebergSchema::try_from_arrow_fields_iter([&y]).unwrap();
+        table.apply_name_mapping(&[(1, vec!["x".into()])].into_iter().collect());
+        let DslPlan::Scan {
+            unified_scan_args, ..
+        } = &mut expanded_dsl
+        else {
+            unreachable!()
+        };
+        unified_scan_args.column_mapping = Some(ColumnMapping::Iceberg {
+            schema: Arc::new(table),
+            has_name_mapping: true,
+        });
+
+        let from_metadata = ScanColumnStats {
+            null_count: Card::Exact(7),
+            int_range: Some((0, 3999)),
+            ..Default::default()
+        };
+        let ir = resolve_with(&expanded_dsl, true, |file_info| {
+            file_info.schema =
+                Arc::new(Schema::from_iter([Field::new("y".into(), DataType::Int64)]));
+            file_info.stats = ScanStats::unknown()
+                .with_columns([("y".into(), from_metadata)].into_iter().collect());
+        });
+
+        let stats = scan_stats(&ir);
+        assert!(stats.column("x").is_none());
+        let y = stats.column("y").unwrap();
+        assert_eq!(y.null_count, Card::Exact(7));
+        assert_eq!(y.int_range, Some((0, 3999)));
+        assert!(y.avg_byte_width.is_some());
+    }
+
+    /// The outer scan holds row groups of `k` from an earlier expansion over other sources,
+    /// e.g. one for statistics only. The new sources lack `k`, so those row groups are
+    /// dropped rather than indexing the wrong sources.
+    #[test]
+    fn expansion_drops_stale_row_groups() {
+        use crate::plans::{RowGroupStats, ScanColumnStats, ValueWidth};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sources, sizes) = write_sources(dir.path());
+        let stale = RowGroupStats {
+            source: 7,
+            rows: 10_000,
+            null_count: Some(0),
+            distinct_count: None,
+            value_width: ValueWidth::Fixed(8),
+            uncompressed_size: 80_000,
+            dictionary_page_size: None,
+            dictionary_fallback: None,
+            unencoded_byte_array_size: None,
+            bounds: None,
+        };
+        let k = ScanColumnStats {
+            sampled_row_groups: Some([stale].into()),
+            ..Default::default()
+        };
+        let ir = resolve_with(&expanded_scan_dsl(sources, sizes), true, |file_info| {
+            file_info.stats =
+                ScanStats::unknown().with_columns([("k".into(), k)].into_iter().collect());
+        });
+
+        let stats = scan_stats(&ir);
+        assert!(stats.column("x").unwrap().sampled_row_groups.is_some());
+        assert!(stats.column("k").unwrap().sampled_row_groups.is_none());
     }
 }

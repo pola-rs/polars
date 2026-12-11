@@ -174,12 +174,11 @@ impl StringNameSpace {
             })
             .collect::<Vec<_>>();
 
-        let dtype = DataType::Struct(
+        let dtype = DataType::try_new_struct(
             names
                 .iter()
-                .map(|name| Field::new(name.clone(), DataType::String))
-                .collect(),
-        );
+                .map(|name| Field::new(name.clone(), DataType::String)),
+        )?;
 
         Ok(self.0.map_unary(StringFunction::ExtractGroups {
             dtype,
@@ -425,6 +424,12 @@ impl StringNameSpace {
     /// number above `0x10FFFF`, or a UTF-16 surrogate.
     pub fn from_code_point(self) -> Expr {
         self.0.map_unary(StringFunction::FromCodePoint)
+    }
+
+    /// The Unicode code point of the first character of each string, or null for an empty
+    /// string.
+    pub fn to_code_point(self) -> Expr {
+        self.0.map_unary(StringFunction::ToCodePoint)
     }
 
     /// Remove leading and trailing characters, or whitespace if matches is None.

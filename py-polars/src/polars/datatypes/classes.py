@@ -16,6 +16,7 @@ from polars._utils.expired import (
     raise_for_removed_attributes,
     removed_parameters,
 )
+from polars.exceptions import DuplicateError
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     import polars._plr as plr
@@ -835,13 +836,17 @@ class Categories:
         """Returns whether this refers to the global categories."""
         return self._categories.is_global()
 
+    def _cat_to_str(self, cat: int) -> str | None:
+        # category ids are u32; anything outside that range cannot be one
+        return self._categories.cat_to_str(cat) if 0 <= cat < 2**32 else None
+
     def __getitem__(self, key: str | int) -> str | int:
         if isinstance(key, str):
             if (cat := self._categories.get_cat(key)) is None:
                 raise KeyError(key)
             return cat
         elif isinstance(key, int):
-            if (s := self._categories.cat_to_str(key)) is None:
+            if (s := self._cat_to_str(key)) is None:
                 msg = f"category index out of range: {key}"
                 raise IndexError(msg)
             return s
@@ -853,7 +858,7 @@ class Categories:
         if isinstance(item, str):
             return self._categories.get_cat(item) is not None
         elif isinstance(item, int):
-            return self._categories.cat_to_str(item) is not None
+            return self._cat_to_str(item) is not None
         else:
             return False
 
@@ -1375,6 +1380,12 @@ class Struct(NestedType):
             self.fields = [Field(name, dtype) for name, dtype in fields.items()]
         else:
             self.fields = list(fields)
+            names = set()
+            for fld in self.fields:
+                if fld.name in names:
+                    msg = f"multiple fields with name '{fld.name}' found"
+                    raise DuplicateError(msg)
+                names.add(fld.name)
 
     def __eq__(self, other: PolarsDataType) -> bool:  # type: ignore[override]
         # The comparison allows comparing objects to classes, and specific

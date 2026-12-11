@@ -8,14 +8,15 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator, ColumnDef, ColumnOption, CreateTableOptions,
     DataType as SQLDataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
     FunctionArguments, HiveDistributionStyle, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, SetExpr, SqlOption, Statement, TableFactor, UnaryOperator, Value,
-    ValueWithSpan, Visitor, VisitorMut, With,
+    OrderBySort, Query, SetExpr, SqlOption, Statement, TableAlias, TableFactor, UnaryOperator,
+    Value, ValueWithSpan, Visitor, VisitorMut, With,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token};
 
 use crate::dyn_visit;
+use crate::show::ShowPattern;
 use crate::sql_expr::order_by_sort_options;
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
@@ -29,6 +30,21 @@ pub struct CatalogTable {
     pub catalog: String,
     /// The table's identifier in the catalog: namespace parts, then the table name.
     pub identifier: Vec<String>,
+    /// The ref the name means if no table has it (`t.branch_dev`).
+    pub ref_suffix: Option<CatalogRefSuffix>,
+    /// The branch a write names with `FOR VERSION AS OF`, if any.
+    pub branch: Option<String>,
+}
+
+/// A ref named by a table suffix: `<table>.branch_<name>` or `<table>.tag_<name>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CatalogRefSuffix {
+    /// Whether the suffix names a branch or a tag.
+    pub kind: CatalogRefKind,
+    /// The ref's name.
+    pub name: String,
+    /// The table's identifier, in the same catalog.
+    pub parent: Vec<String>,
 }
 
 /// A catalog table that a query reads, at a version or as it is now.
@@ -41,6 +57,8 @@ pub struct CatalogRead {
     /// The name to pass the scan of this read back under (see
     /// `SQLContext::execute_with_catalog_tables`): the full name, then the version if any.
     pub key: Vec<String>,
+    /// Whether only some spellings of the name may name a ref.
+    pub ref_spellings_differ: bool,
 }
 
 /// A namespace of an attached catalog.
@@ -67,12 +85,15 @@ pub enum CatalogStatement {
         /// `PURGE`: also delete the data files.
         purge: bool,
     },
-    /// `CREATE TABLE [IF NOT EXISTS] <name> (<column>, ...)`, or `... <name> AS <query>`.
+    /// `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] <name> (<column>, ...)`, or
+    /// `... <name> AS <query>`.
     CreateTable {
         /// The table name as the statement wrote it.
         name: String,
         /// The catalog table to create.
         table: CatalogTable,
+        /// `OR REPLACE`: an existing table is replaced.
+        or_replace: bool,
         /// `IF NOT EXISTS`.
         if_not_exists: bool,
         /// The columns; empty with a query.
@@ -107,6 +128,24 @@ pub enum CatalogStatement {
         namespace: CatalogNamespace,
         /// `IF EXISTS`.
         if_exists: bool,
+    },
+    /// `SHOW TABLES {IN|FROM} <schema> [LIKE|ILIKE '<pattern>']`: the tables of a namespace.
+    ShowTables {
+        /// The schema name as the statement wrote it.
+        name: String,
+        /// The catalog namespace to list.
+        namespace: CatalogNamespace,
+        /// The pattern the table names match.
+        pattern: Option<ShowPattern>,
+    },
+    /// `SHOW SCHEMAS [{IN|FROM} <catalog>[.<schema>]] [LIKE|ILIKE '<pattern>']`.
+    ShowSchemas {
+        /// The namespaces to list the children of: each catalog's root, or the one written.
+        parents: Vec<CatalogNamespace>,
+        /// The namespace that one-part table names resolve to, if any.
+        current: Option<CatalogNamespace>,
+        /// The pattern the namespace names match.
+        pattern: Option<ShowPattern>,
     },
     /// `INSERT INTO <name> [(<column>, ...)] <query>`, or `INSERT OVERWRITE ...`.
     Insert {
@@ -230,6 +269,22 @@ pub(crate) const CALL_PROCEDURES: &[(&str, &[&str])] = &[
             "stream_results",
             "snapshot_ids",
             "clean_expired_metadata",
+        ],
+    ),
+    (
+        "remove_orphan_files",
+        &[
+            "table",
+            "older_than",
+            "location",
+            "dry_run",
+            "max_concurrent_deletes",
+            "file_list_view",
+            "equal_schemes",
+            "equal_authorities",
+            "prefix_mismatch_mode",
+            "prefix_listing",
+            "stream_results",
         ],
     ),
     (
@@ -587,7 +642,7 @@ pub enum CatalogAlter {
 }
 
 /// The kind of a named Iceberg snapshot reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogRefKind {
     /// A tag: a name for one snapshot.
     Tag,
@@ -711,6 +766,20 @@ impl CatalogRegistry {
         self.default.as_deref()
     }
 
+    /// The attached catalogs' names, in the order they were attached.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.catalogs.iter().map(|c| c.name.as_str())
+    }
+
+    /// The default catalog's default namespace, which one-part table names resolve to.
+    pub(crate) fn current_namespace(&self) -> Option<CatalogNamespace> {
+        let catalog = &self.catalogs[self.position(self.default.as_deref()?)?];
+        Some(CatalogNamespace {
+            catalog: catalog.name.clone(),
+            namespace: catalog.default_namespace.clone()?,
+        })
+    }
+
     /// Make an attached catalog (exact name, else ignoring case) the default.
     pub(crate) fn set_default(&mut self, name: &str) -> PolarsResult<()> {
         let Some(name) = self.catalog_name(name).map(str::to_string) else {
@@ -770,6 +839,29 @@ impl CatalogRegistry {
         Some(CatalogTable {
             catalog: catalog.name.clone(),
             identifier,
+            ref_suffix: self.ref_suffix(parts, rest),
+            branch: None,
+        })
+    }
+
+    /// The ref `parts` name if no table has that name (`<table>.branch_<name>`).
+    fn ref_suffix(&self, parts: &[String], rest: &[String]) -> Option<CatalogRefSuffix> {
+        let [_, .., last] = rest else {
+            return None;
+        };
+        let (kind, name) = if let Some(name) = last.strip_prefix("branch_") {
+            (CatalogRefKind::Branch, name)
+        } else {
+            (CatalogRefKind::Tag, last.strip_prefix("tag_")?)
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let parent = self.resolve(&parts[..parts.len() - 1])?;
+        Some(CatalogRefSuffix {
+            kind,
+            name: name.to_string(),
+            parent: parent.identifier,
         })
     }
 
@@ -1043,6 +1135,7 @@ where
             name,
             args: None,
             version,
+            alias,
             ..
         } = factor
         else {
@@ -1072,6 +1165,11 @@ where
         // A versioned read is its own relation, known by the name and the version.
         let key = with_version(parts.clone(), spec.as_ref());
         if let Some(full) = (self.resolve)(&key) {
+            if let Err(err) =
+                refuse_at_name(name).and_then(|_| refuse_at_alias(name, alias.as_ref()))
+            {
+                return ControlFlow::Break(err);
+            }
             if let Err(err) = self.record(&key, &full) {
                 return ControlFlow::Break(err);
             }
@@ -1086,6 +1184,37 @@ where
         }
         ControlFlow::Continue(())
     }
+}
+
+/// An error for an unquoted `@` in a catalog table name (`t@dev`).
+pub(crate) fn refuse_at_name(name: &ObjectName) -> PolarsResult<()> {
+    let at = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident())
+        .find(|ident| ident.quote_style.is_none() && ident.value.contains('@'));
+    if let Some(ident) = at {
+        polars_bail!(
+            SQLInterface: "unquoted `@` in table name {}: for a branch, write <table> FOR VERSION AS OF '<branch>'; for a table of that name, quote it (\"{}\")",
+            name, ident.value
+        );
+    }
+    Ok(())
+}
+
+/// An error for an alias such as `@dev` without `AS` on a catalog table.
+pub(crate) fn refuse_at_alias(name: &ObjectName, alias: Option<&TableAlias>) -> PolarsResult<()> {
+    let Some(alias) = alias.filter(|alias| !alias.explicit && alias.name.quote_style.is_none())
+    else {
+        return Ok(());
+    };
+    if let Some(branch) = alias.name.value.strip_prefix('@') {
+        polars_bail!(
+            SQLInterface: "`{} {}` would name table '{}' with alias '{}': for branch '{}', write FOR VERSION AS OF '{}' (for the alias, AS \"{}\")",
+            name, alias.name, name, alias.name, branch, branch, alias.name
+        );
+    }
+    Ok(())
 }
 
 /// A table name whose parts all have `span`, so the name keeps the position it was written at.
@@ -1143,10 +1272,9 @@ pub(crate) fn create_table_columns(columns: &[ColumnDef]) -> PolarsResult<(Schem
             not_null = Some(is_not_null);
         }
         let dtype = map_sql_dtype_to_polars(&col.data_type)?;
-        polars_ensure!(
-            schema.insert(name.into(), dtype).is_none(),
-            Duplicate: "column '{}' is defined more than once", name
-        );
+        schema
+            .try_insert(name.into(), dtype)
+            .map_err(|_| polars_err!(Duplicate: "column '{}' is defined more than once", name))?;
         if not_null == Some(true) {
             required.push(name.to_string());
         }

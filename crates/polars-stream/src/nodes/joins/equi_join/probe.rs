@@ -16,7 +16,8 @@ use polars_utils::itertools::Itertools;
 use polars_utils::{IdxSize, format_pl_smallstr};
 use rayon::prelude::*;
 
-use super::{EquiJoinParams, JoinPartition, select_keys, select_payload};
+use super::flush::EquiFlushTable;
+use super::{EquiJoinParams, select_keys, select_payload};
 use crate::expression::StreamExpr;
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::{NullRows, rows_or_all, split};
@@ -25,7 +26,7 @@ use crate::hash_shuffle::writer::PartitionedWriter;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
-use crate::nodes::joins::tuning::BuildStats;
+use crate::nodes::joins::flush::{FlushInput, JoinPartition};
 
 /// Where one of the fused predicate's input columns is found at probe time.
 struct FusedColumn {
@@ -190,7 +191,7 @@ fn postprocess_join(df: DataFrame, params: &EquiJoinParams) -> DataFrame {
             .columns()
             .iter()
             .filter_map(|c| {
-                if let Some(key_idx) = params.left_key_schema.index_of(c.name()) {
+                if let Some(key_idx) = params.left_key_names.get_index_of(c.name()) {
                     let other = df
                         .column(&format_pl_smallstr!("__POLARS_COALESCE_KEYCOL_{key_idx}"))
                         .unwrap();
@@ -486,7 +487,7 @@ impl ProbeOutput {
 
 /// The partitions while the probe input is received, shared by the probe tasks.
 pub struct ProbePartitions {
-    pub partitions: Vec<JoinPartition>,
+    pub partitions: Vec<JoinPartition<ProbeTable>>,
     pub partitioner: HashPartitioner,
     // For unordered joins we relabel output morsels to speed up the linearizer.
     pub unordered_morsel_seq: AtomicU64,
@@ -499,7 +500,7 @@ pub struct ProbeState {
     pub writers: Vec<PartitionedWriter>,
     /// The build rows with a null key, if they are emitted.
     pub null_build_rows: Option<StoredPartition>,
-    pub stats: BuildStats,
+    pub flush_table: Option<EquiFlushTable>,
     pub grant: Option<MemoryGrant>,
     pub max_seq_sent: MorselSeq,
     pub sampled_probe_morsels: BufferedStream,
@@ -725,6 +726,18 @@ impl ProbePartitions {
 }
 
 impl ProbeState {
+    /// Hands the partitions, writers and grant over to the flush.
+    pub fn flush_input(&mut self) -> FlushInput<EquiFlushTable> {
+        FlushInput {
+            kind: self.flush_table.take().unwrap(),
+            partitions: core::mem::take(&mut self.partitions.partitions),
+            writers: core::mem::take(&mut self.writers),
+            null_build_rows: self.null_build_rows.take(),
+            grant: self.grant.take().unwrap(),
+            max_seq_sent: self.max_seq_sent,
+        }
+    }
+
     pub fn ordered_unmatched(&mut self, params: &EquiJoinParams) -> DataFrame {
         // TODO: parallelize this operator.
 

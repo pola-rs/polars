@@ -59,7 +59,7 @@ pub enum DslPlan {
     /// In memory DataFrame
     DataFrameScan {
         df: Arc<DataFrame>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// Polars' `select` operation, this can mean projection, but also full data access.
     Select {
@@ -75,7 +75,7 @@ pub enum DslPlan {
         aggs: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     /// Join operation
     Join {
@@ -102,7 +102,7 @@ pub enum DslPlan {
         /// The schema to match to.
         ///
         /// This is also always the output schema.
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
 
         per_column: Arc<[MatchToSchemaPerColumn]>,
 
@@ -110,7 +110,11 @@ pub enum DslPlan {
     },
     PipeWithSchema {
         input: Arc<[DslPlan]>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
+        /// Output of `callback`, so that converting this plan again does not need to convert the
+        /// inputs and call `callback` again.
+        #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+        cached_output: Arc<Mutex<Option<DslPlan>>>,
     },
     #[cfg(feature = "pivot")]
     Pivot {
@@ -183,7 +187,7 @@ pub enum DslPlan {
     /// The rows of the round before, inside the `step` of the `Recursive` with this `id`.
     WorkingTable {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// A SQL query that is resolved during DSL -> IR conversion.
     SQL {
@@ -207,7 +211,7 @@ pub enum DslPlan {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Arc<Mutex<Option<SchemaRef>>>,
+        resolver_schema: Arc<Mutex<Option<Arc<Schema>>>>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip, default))]
         resolved_cache: Arc<Mutex<PlIndexMap<ResolveDslArgs, ResolvedDsl>>>,
     },
@@ -233,7 +237,7 @@ impl Clone for DslPlan {
             Self::Gather { input, idxs, null_on_oob } => Self::Gather { input: input.clone(), idxs: idxs.clone(), null_on_oob: *null_on_oob },
             Self::HStack { input, exprs, options } => Self::HStack { input: input.clone(), exprs: exprs.clone(),  options: options.clone() },
             Self::MatchToSchema { input, match_schema, per_column, extra_columns } => Self::MatchToSchema { input: input.clone(), match_schema: match_schema.clone(), per_column: per_column.clone(), extra_columns: *extra_columns },
-            Self::PipeWithSchema { input, callback } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone() },
+            Self::PipeWithSchema { input, callback, cached_output } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone(), cached_output: cached_output.clone() },
             Self::Distinct { input, options } => Self::Distinct { input: input.clone(), options: options.clone() },
             Self::Sort {input,by_column, slice, sort_options } => Self::Sort { input: input.clone(), by_column: by_column.clone(), slice: slice.clone(), sort_options: sort_options.clone() },
             Self::Slice { input, slice } => Self::Slice { input: input.clone(), slice: *slice },

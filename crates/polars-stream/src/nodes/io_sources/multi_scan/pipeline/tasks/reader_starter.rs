@@ -10,29 +10,38 @@ use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config::verbose_print_sensitive;
 use polars_core::prelude::{AnyValue, DataType};
 use polars_core::scalar::Scalar;
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::IcebergSchema;
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
+use polars_io::RowIndex;
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
 use polars_plan::dsl::{MissingColumnsPolicy, ScanSource};
 use polars_utils::IdxSize;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::row_counter::RowCounter;
 use polars_utils::slice_enum::Slice;
 use tokio::sync::Semaphore;
 
 use crate::nodes::io_sources::multi_scan::components;
 use crate::nodes::io_sources::multi_scan::components::apply_extra_ops::ApplyExtraOps;
+use crate::nodes::io_sources::multi_scan::components::equality_keys::{
+    EqualityProbeInit, EqualityProbeRead,
+};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
+use crate::nodes::io_sources::multi_scan::components::physical_position::{
+    DerivedColumn, DerivedColumns, DerivedKind, PhysicalPosition, hidden_position_name,
+};
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::components::reader_operation_pushdown::ReaderOperationPushdown;
 use crate::nodes::io_sources::multi_scan::pipeline::models::{
     ExtraOperations, ReadBytesLimit, StartReaderArgsConstant, StartReaderArgsPerFile,
-    StartedReader, StartedReaderState, UnorderedFiles,
+    StartedReader, StartedReaderOutput, StartedReaderState, UnorderedFiles,
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_apply_extra_ops::PostApplyExtraOps;
 use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::ReaderCapabilities;
 use crate::nodes::io_sources::multi_scan::reader_interface::{
-    BeginReadArgs, FileReader, FileReaderCallbacks, Projection,
+    BeginReadArgs, FetchStrategy, FileReader, FileReaderCallbacks, Projection,
 };
 
 /// Starts readers, potentially multiple at the same time if it can.
@@ -59,6 +68,7 @@ pub struct InitializedReaderState {
     pub reader: Box<dyn FileReader>,
     pub n_rows_in_file: Option<RowCounter>,
     pub row_deletions: Option<RowDeletionsInit>,
+    pub equality_probe: Option<EqualityProbeInit>,
 }
 
 impl ReaderStarter {
@@ -123,6 +133,7 @@ impl ReaderStarter {
                 mut reader,
                 mut n_rows_in_file,
                 row_deletions,
+                equality_probe,
             }) = readers_init_iter.next().await.transpose()?
             else {
                 if verbose {
@@ -138,10 +149,21 @@ impl ReaderStarter {
             // Note: We `.await` here for the row deletions to be fully loaded.
             //       For this reason it's important that we already spawn background tasks to fully
             //       load them at the reader pre-initialization stage.
+            // An Iceberg mask that deletes nothing would only block pushdown into the reader.
+            // Delta masks may hold nulls, which `num_deleted_rows` does not count.
             let external_filter_mask = if let Some(row_deletions) = row_deletions {
-                Some(row_deletions.into_external_filter_mask().await?)
+                Some(row_deletions.into_external_filter_mask().await?).filter(|mask| {
+                    !matches!(mask, ExternalFilterMask::Iceberg { .. })
+                        || mask.num_deleted_rows(mask.len()) > 0
+                })
             } else {
                 None
+            };
+
+            // Awaited before any skip, so that errors from building the key maps still raise.
+            let equality_probe = match equality_probe {
+                Some(init) => Some(init.into_read().await?),
+                None => None,
             };
 
             // * This translates the `pre_slice` to physical offsets (i.e. apply before deleting rows).
@@ -223,6 +245,8 @@ impl ReaderStarter {
                     }
                 }
 
+                // Only deletes known before the read can skip it, so a single-pass file is read
+                // even if all its rows are deleted.
                 if n_rows_in_file.num_rows()? == 0 {
                     skip_read_reason = Some("0 rows")
                 } else if pre_slice_this_file.as_ref().is_some_and(|phys_slice| {
@@ -245,7 +269,10 @@ impl ReaderStarter {
                         skip read ({skip_read_reason}): \
                         n_rows_in_file: {n_rows_in_file:?}, \
                         pre_slice: {pre_slice_this_file:?}"
-                    )
+                    );
+                    if let Some(read) = &equality_probe {
+                        read.probe.log_counts();
+                    }
                 }
 
                 if started_reader_tx.is_closed() {
@@ -338,7 +365,7 @@ impl ReaderStarter {
                 (None, Some(slots)) => Some(slots.clone().acquire_owned().await.unwrap()),
                 (None, None) => None,
             };
-            let (read_bytes, max_concurrent_scans_this_file) = match reader.local_read_size() {
+            let read_bytes = match reader.local_read_size() {
                 Some(bytes) => {
                     let permit = read_bytes_limit.acquire(bytes).await;
                     if verbose {
@@ -348,13 +375,26 @@ impl ReaderStarter {
                             permit.num_permits()
                         )
                     }
-                    let max_files = read_bytes_limit.max_files(bytes);
-                    (Some(permit), max_concurrent_scans.min(max_files))
+                    Some(permit)
                 },
-                None => (None, max_concurrent_scans),
+                None => None,
             };
 
             reader.prepare_read()?;
+
+            // A bounded slice may stop early. One that reaches the known end reads the whole file.
+            let fetch_strategy = match pre_slice_this_file.as_ref().map(|x| x.slice) {
+                Some(slice @ Slice::Positive { .. })
+                    if n_rows_in_file.as_ref().is_none_or(|n| {
+                        slice
+                            .end_position()
+                            .is_some_and(|end| end < n.num_physical_rows())
+                    }) =>
+                {
+                    FetchStrategy::Progressive
+                },
+                _ => FetchStrategy::Eager,
+            };
 
             let start_args_this_file = StartReaderArgsPerFile {
                 scan_source,
@@ -364,7 +404,8 @@ impl ReaderStarter {
                 extra_ops_this_file,
                 callbacks,
                 external_filter_mask: external_filter_mask.clone(),
-                max_concurrent_scans: max_concurrent_scans_this_file,
+                equality_probe,
+                fetch_strategy,
             };
 
             let reader_start_task_handle = AbortOnDropHandle::new(executor::spawn(
@@ -445,11 +486,13 @@ async fn start_reader_impl(
     args_this_file: StartReaderArgsPerFile,
 ) -> PolarsResult<StartedReaderState> {
     let StartReaderArgsConstant {
+        file_row_position,
+        source_metadata,
         hive_parts,
         final_output_schema,
         output_schema_after_predicate,
         reader_capabilities,
-        file_projection_builder,
+        file_projection_builder: scan_projection_builder,
         cast_columns_policy,
         extra_columns_policy,
         missing_columns_policy,
@@ -459,7 +502,7 @@ async fn start_reader_impl(
         maintain_order,
         last_morsel_pipelines,
         verbose,
-        task_metrics,
+        task_metrics: _,
     } = constant_args;
 
     let StartReaderArgsPerFile {
@@ -470,29 +513,31 @@ async fn start_reader_impl(
         extra_ops_this_file,
         mut callbacks,
         external_filter_mask,
-        max_concurrent_scans,
+        equality_probe,
+        fetch_strategy,
     } = args_this_file;
 
-    let file_iceberg_schema: Option<IcebergSchema> = if let ProjectionBuilder::Iceberg {
-        projected_iceberg_schema,
-        table_has_name_mapping,
-        ..
-    } = &file_projection_builder
-    {
-        reader
-            .file_arrow_schema()
-            .await?
-            .map(|x| {
-                IcebergSchema::from_arrow_schema_with_name_mapping(
-                    x.as_ref(),
-                    projected_iceberg_schema,
-                    *table_has_name_mapping,
-                )
-            })
-            .transpose()?
-    } else {
-        None
+    // Extra columns are checked against the scan's projection without the hidden keys. Under a
+    // name mapping, a hidden key would map a file column to a table field.
+    let forbid_file_iceberg_schema = match (&equality_probe, &forbid_extra_columns) {
+        (Some(_), Some(_)) => {
+            resolve_file_iceberg_schema(reader.as_mut(), &scan_projection_builder).await?
+        },
+        _ => None,
     };
+
+    // A file with an equality probe also reads the key columns the scan does not project.
+    let (file_projection_builder, hidden_columns, mut equality_probe) = match equality_probe {
+        Some(EqualityProbeRead {
+            projection_builder,
+            hidden_columns,
+            probe,
+        }) => (projection_builder, Some(hidden_columns), Some(probe)),
+        None => (scan_projection_builder, None, None),
+    };
+
+    let file_iceberg_schema =
+        resolve_file_iceberg_schema(reader.as_mut(), &file_projection_builder).await?;
 
     let file_projection = file_projection_builder.build_projection(
         None,
@@ -501,7 +546,79 @@ async fn start_reader_impl(
         scan_source_idx,
     )?;
 
+    // The probe does not track the positions of deleted rows, which a slice or row index needs.
+    polars_ensure!(
+        equality_probe.is_none() || !extra_ops_this_file.has_row_index_or_slice(),
+        ComputeError: "iceberg equality deletes: key probe with a slice or row index"
+    );
+
     let mut extra_ops_post = extra_ops_this_file;
+
+    let mut derived = Vec::new();
+    if let Some(name) = file_row_position.filter(|name| final_output_schema.contains(name)) {
+        derived.push(DerivedColumn {
+            name,
+            kind: DerivedKind::Position,
+        });
+    }
+    if let Some(file_ids) = source_metadata
+        .file_ids
+        .filter(|f| final_output_schema.contains(&f.name))
+    {
+        derived.push(DerivedColumn {
+            kind: DerivedKind::FileId(file_ids.ids[scan_source_idx]),
+            name: file_ids.name,
+        });
+    }
+
+    // The position takes the reader's row-index slot if it has one, else post attaches it.
+    let mut physical_position = None;
+    let position = if derived.iter().any(|d| d.kind.needs_position()) {
+        let physical_schema = reader.file_schema().await?;
+        let name = hidden_position_name(|name| {
+            physical_schema.contains(name)
+                || final_output_schema.contains(name)
+                || equality_probe
+                    .as_ref()
+                    .is_some_and(|p| p.key_names().iter().any(|k| k.as_str() == name))
+        });
+        Some(
+            if reader_capabilities.contains(ReaderCapabilities::ROW_INDEX) {
+                physical_position = Some(RowIndex {
+                    name: name.clone(),
+                    offset: 0,
+                });
+                PhysicalPosition::Reader(name)
+            } else {
+                PhysicalPosition::Post(name)
+            },
+        )
+    } else {
+        None
+    };
+    let position_in_post = position.as_ref().is_some_and(|p| p.is_post());
+    let derived_columns = (!derived.is_empty()).then_some(DerivedColumns {
+        position,
+        columns: derived,
+    });
+
+    // Derived columns exist only in post.
+    let predicate_reads_derived = derived_columns.as_ref().is_some_and(|c| {
+        c.columns.iter().any(|d| {
+            extra_ops_post
+                .predicate
+                .as_ref()
+                .is_some_and(|p| p.scan_io_predicate.reads_column(&d.name))
+        })
+    });
+    // With a probe, the reader may only run an infallible predicate, as it sees deleted rows.
+    let fallible_with_probe = equality_probe.is_some()
+        && extra_ops_post
+            .predicate
+            .as_ref()
+            .is_some_and(|p| p.fallible);
+    // A reader filter would drop rows before post attaches the position.
+    let keep_predicate_in_post = predicate_reads_derived || position_in_post || fallible_with_probe;
 
     let (
         mut projection_to_reader,
@@ -512,18 +629,30 @@ async fn start_reader_impl(
         external_filter_mask,
     ) = ReaderOperationPushdown {
         file_projection: file_projection.clone(),
+        physical_position,
         reader_capabilities,
         external_filter_mask: external_filter_mask.clone(),
+        keep_predicate_in_post,
         extra_ops_post: &mut extra_ops_post,
     }
     .push_operations();
 
+    if let Some(probe) = &mut equality_probe {
+        probe.filter = match (predicate.is_some(), extra_ops_post.predicate.is_some()) {
+            (false, false) => None,
+            (true, false) => Some("reader"),
+            (true, true) => Some("reader and after probe"),
+            (false, true) if fallible_with_probe => Some("after probe (fallible)"),
+            (false, true) => Some("after probe"),
+        };
+    }
+
     // Columns that are only read to evaluate the predicate.
     //
     // * If the reader got the predicate and it is not evaluated in post, the reader (which
-    //   evaluates it, and has checked the predicate columns exist) need not emit them, and the
-    //   post-applied operations produce the narrowed schema directly. The reader can still
-    //   use the row index and file path to evaluate its predicate.
+    //   evaluates it, and has checked the predicate columns exist) need not emit them. The
+    //   post-applied operations produce the narrowed schema plus the key columns of the probe.
+    //   The reader can still use the row index and file path to evaluate its predicate.
     // * Otherwise the post-applied operations keep the wide schema (so that a post-applied
     //   predicate has its columns, and missing columns are still reported), and narrow it after.
     let mut final_output_schema = final_output_schema;
@@ -535,6 +664,10 @@ async fn start_reader_impl(
         && predicate.is_some()
         && let Some(narrow) = output_schema_after_predicate.as_ref()
     {
+        let narrow = narrow.clone();
+        // The probe runs after the reader and needs the key columns.
+        let probe_keys = equality_probe.as_ref().map_or(&[][..], |p| p.key_names());
+
         // The path name is still needed below for the predicate's external constants.
         drop_columns_after_predicate = final_output_schema
             .iter_names()
@@ -543,21 +676,64 @@ async fn start_reader_impl(
                 *idx != extra_ops_post.row_index_col_idx
                     && *idx != extra_ops_post.file_path_col_idx
                     && !narrow.contains(name)
+                    && !probe_keys.contains(name)
             })
             .map(|(_, name)| name.clone())
             .collect();
 
-        // A synthetic column may be absent from either schema.
-        let remap_idx = |idx: usize| {
-            final_output_schema
-                .get_at_index(idx)
-                .and_then(|(name, _)| narrow.index_of(name))
-                .unwrap_or(usize::MAX)
+        // Key columns outside `narrow` are appended, and dropped after the probe.
+        let is_key_outside =
+            |name: &PlSmallStr| !narrow.contains(name) && probe_keys.contains(name);
+        let post_schema = if final_output_schema.iter_names().any(is_key_outside) {
+            let post_schema: Schema = narrow
+                .iter()
+                .chain(
+                    final_output_schema
+                        .iter()
+                        .filter(|(name, _)| is_key_outside(name)),
+                )
+                .map(|(name, dtype)| (name.clone(), dtype.clone()))
+                .collect();
+            Arc::new(post_schema)
+        } else {
+            narrow.clone()
         };
-        extra_ops_post.row_index_col_idx = remap_idx(extra_ops_post.row_index_col_idx);
-        extra_ops_post.file_path_col_idx = remap_idx(extra_ops_post.file_path_col_idx);
 
-        final_output_schema = output_schema_after_predicate.take().unwrap();
+        // A synthetic column may be absent from either schema.
+        extra_ops_post.row_index_col_idx = remap_col_idx(
+            &final_output_schema,
+            &post_schema,
+            extra_ops_post.row_index_col_idx,
+        );
+        extra_ops_post.file_path_col_idx = remap_col_idx(
+            &final_output_schema,
+            &post_schema,
+            extra_ops_post.file_path_col_idx,
+        );
+
+        output_schema_after_predicate = (post_schema.len() > narrow.len()).then_some(narrow);
+        final_output_schema = post_schema;
+    }
+
+    // Key columns read for the probe only are dropped after the predicate.
+    if let Some(hidden) = hidden_columns.filter(|x| !x.is_empty()) {
+        let (wide, narrow) = with_hidden_columns(
+            &final_output_schema,
+            output_schema_after_predicate.as_ref(),
+            &hidden,
+        );
+        extra_ops_post.row_index_col_idx = remap_col_idx(
+            &final_output_schema,
+            &wide,
+            extra_ops_post.row_index_col_idx,
+        );
+        extra_ops_post.file_path_col_idx = remap_col_idx(
+            &final_output_schema,
+            &wide,
+            extra_ops_post.file_path_col_idx,
+        );
+        final_output_schema = wide;
+        output_schema_after_predicate = Some(narrow);
     }
 
     // Position of the first morsel sent by the reader.
@@ -581,9 +757,11 @@ async fn start_reader_impl(
             "[ReaderStarter]: \
             scan_source_idx: {scan_source_idx}: \
             pre_slice_to_reader: {:?}, \
+            fetch_strategy: {:?}, \
             external_filter_mask: {}, \
             file_iceberg_schema: {:?}",
             pre_slice,
+            fetch_strategy,
             ExternalFilterMask::log_display(external_filter_mask.as_ref()),
             file_iceberg_schema,
         )
@@ -703,6 +881,7 @@ async fn start_reader_impl(
 
     // Post-applied row index, slice and row deletions depend on the row position.
     let maintain_order = maintain_order
+        || position_in_post
         || extra_ops_post.row_index.is_some()
         || extra_ops_post.pre_slice.is_some()
         || external_filter_mask.is_some();
@@ -720,6 +899,7 @@ async fn start_reader_impl(
         disable_morsel_split,
         maintain_order,
         last_morsel_pipelines,
+        fetch_strategy,
         callbacks,
     };
 
@@ -731,7 +911,9 @@ async fn start_reader_impl(
         if let Ok(this_file_schema) = file_schema_rx.unwrap().recv().await {
             forbid_extra_columns.check_file_schema(
                 &this_file_schema,
-                file_iceberg_schema.as_ref(),
+                forbid_file_iceberg_schema
+                    .as_ref()
+                    .or(file_iceberg_schema.as_ref()),
                 scan_source.as_scan_source_ref().to_include_path_name(),
             )?;
         } else {
@@ -755,6 +937,7 @@ async fn start_reader_impl(
         }
 
         ApplyExtraOps::Uninitialized {
+            derived_columns,
             final_output_schema,
             projection: projection_to_post,
             cast_columns_policy,
@@ -765,9 +948,13 @@ async fn start_reader_impl(
             scan_source_idx,
             hive_parts,
             external_filter_mask,
+            equality_probe,
         }
         .initialize(first_morsel.df().await.schema())?
     } else {
+        if verbose && let Some(probe) = &equality_probe {
+            probe.log_counts();
+        }
         ApplyExtraOps::Noop
     };
 
@@ -783,41 +970,91 @@ async fn start_reader_impl(
         );
     }
 
-    let (bridge_recv_port, post_apply_pipeline_handle) = match ops_applier {
+    let output = match ops_applier {
         ApplyExtraOps::Initialized { .. } => {
             let ops_applier = Arc::new(ops_applier);
             let first_morsel = first_morsel.unwrap();
 
-            let (rx, handle) = PostApplyExtraOps {
+            StartedReaderOutput::PostWork(PostApplyExtraOps {
                 reader_output_port,
                 ops_applier,
                 first_morsel,
                 first_morsel_position,
-                num_pipelines,
-                max_concurrent_scans,
-                task_metrics,
-            }
-            .run();
-
-            (BridgeRecvPort::Linearized { rx }, Some(handle))
+            })
         },
 
-        ApplyExtraOps::Noop => (
-            BridgeRecvPort::Direct {
+        ApplyExtraOps::Columns(columns) => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
                 rx: reader_output_port,
                 first_morsel,
+                columns: Some(columns),
             },
-            None,
-        ),
+        },
+
+        ApplyExtraOps::Noop => StartedReaderOutput::Bridge {
+            bridge_recv_port: BridgeRecvPort::Direct {
+                rx: reader_output_port,
+                first_morsel,
+                columns: None,
+            },
+        },
 
         ApplyExtraOps::Uninitialized { .. } => unreachable!(),
     };
 
     let state = StartedReaderState {
-        bridge_recv_port,
-        post_apply_pipeline_handle,
+        output,
         reader_handle,
     };
 
     Ok(state)
+}
+
+/// The Iceberg schema of a data file. A file without field IDs takes them from the name mapping.
+async fn resolve_file_iceberg_schema(
+    reader: &mut dyn FileReader,
+    builder: &ProjectionBuilder,
+) -> PolarsResult<Option<IcebergSchema>> {
+    let ProjectionBuilder::Iceberg {
+        projected_iceberg_schema,
+        table_has_name_mapping,
+        ..
+    } = builder
+    else {
+        return Ok(None);
+    };
+    reader
+        .file_arrow_schema()
+        .await?
+        .map(|x| {
+            IcebergSchema::from_arrow_schema_with_name_mapping(
+                x.as_ref(),
+                projected_iceberg_schema,
+                *table_has_name_mapping,
+            )
+        })
+        .transpose()
+}
+
+/// The index in `to` of the column at `idx` in `from`, or `usize::MAX`.
+fn remap_col_idx(from: &Schema, to: &Schema, idx: usize) -> usize {
+    from.get_at_index(idx)
+        .and_then(|(name, _)| to.index_of(name))
+        .unwrap_or(usize::MAX)
+}
+
+/// Appends the `hidden` key columns to `wide`. The schema after the predicate leaves them out.
+fn with_hidden_columns(
+    wide: &Arc<Schema>,
+    narrow: Option<&Arc<Schema>>,
+    hidden: &Schema,
+) -> (Arc<Schema>, Arc<Schema>) {
+    let mut post_wide = wide.as_ref().clone();
+    post_wide.extend(
+        hidden
+            .iter()
+            .map(|(name, dtype)| (name.clone(), dtype.clone())),
+    );
+    debug_assert_eq!(post_wide.len(), wide.len() + hidden.len());
+    (Arc::new(post_wide), narrow.unwrap_or(wide).clone())
 }

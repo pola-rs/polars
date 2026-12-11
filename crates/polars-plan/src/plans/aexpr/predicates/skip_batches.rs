@@ -131,10 +131,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
             let DataType::Struct(fields) = dtype else {
                 return None;
             };
-            dtype = fields
-                .iter()
-                .find(|f| f.name() == field)
-                .map(|f| f.dtype())?;
+            dtype = fields.get(field)?;
         }
     }
     Some(dtype)
@@ -146,7 +143,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
 fn struct_leaf_targets(base: &StatTarget, dtype: &DataType, out: &mut Vec<StatTarget>) {
     match dtype {
         DataType::Struct(fields) => {
-            for f in fields {
+            for f in fields.iter_field_refs() {
                 let mut child = base.clone();
                 child.path.push(f.name().clone());
                 struct_leaf_targets(&child, f.dtype(), out);
@@ -304,6 +301,7 @@ fn no_needle_in_range(
             let function = IRFunctionExpr::SearchSorted {
                 side,
                 descending: false,
+                returns_scalar: false,
             };
             AExprBuilder::function(input, function, arena)
         };

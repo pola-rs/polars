@@ -235,7 +235,7 @@ where
     I: NativeType + num_traits::NumCast,
     O: NativeType + num_traits::NumCast,
 {
-    if is_integer(I::PRIMITIVE) && is_integer(O::PRIMITIVE) {
+    if is_integer(O::PRIMITIVE) {
         let all_fit = from.values().chunks(1024).all(|chunk| {
             chunk.iter().fold(true, |fit, x| {
                 fit & num_traits::cast::cast::<I, O>(*x).is_some()

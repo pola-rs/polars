@@ -5,11 +5,11 @@ use core::fmt;
 use std::sync::Arc;
 
 pub use functions::{create_scan_predicate, initialize_scan_predicate};
-use polars_arrow::bitmap::Bitmap;
+use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{PlHashSet, PlIndexMap, PlIndexSet};
-use polars_core::schema::SchemaRef;
+use polars_core::prelude::{Column, PlHashSet, PlIndexMap, PlIndexSet};
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_expr::prelude::{PhysicalExpr, phys_expr_to_io_expr};
 use polars_io::predicates::{
@@ -17,6 +17,7 @@ use polars_io::predicates::{
     ScanIOPredicate, SkipBatchPredicate, SpecializedColumnPredicate, StagedScanIOPredicate,
 };
 use polars_plan::plans::expr_ir::ExprIR;
+use polars_utils::calc_morsel_split::PartSizesIter;
 use polars_utils::pl_str::PlSmallStr;
 
 /// [`ScanPredicate::predicate`] split per column, see [`StagedScanIOPredicate`].
@@ -32,6 +33,8 @@ pub struct StagedScanPredicate {
 pub struct PhysicalColumnPredicate {
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
     pub specialized: Option<SpecializedColumnPredicate>,
+    /// Whether `predicate` can raise on some value, e.g. a strict cast.
+    pub fallible: bool,
     pub dynamic: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn DynamicPredicateSource>)>,
 }
 
@@ -47,6 +50,7 @@ impl StagedScanPredicate {
                             ColumnPredicate {
                                 predicate: p.predicate.clone().map(phys_expr_to_io_expr),
                                 specialized: p.specialized.clone(),
+                                fallible: p.fallible,
                                 dynamic: p
                                     .dynamic
                                     .iter()
@@ -112,14 +116,14 @@ impl fmt::Debug for ScanPredicate {
 /// Helper to implement [`SkipBatchPredicate`].
 struct SkipBatchPredicateHelper {
     skip_batch_predicate: Arc<dyn PhysicalExpr>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 impl ScanPredicate {
     /// Create a predicate to skip batches using statistics.
     pub(crate) fn to_dyn_skip_batch_predicate(
         &self,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     ) -> Option<Arc<dyn SkipBatchPredicate>> {
         let skip_batch_predicate = self.skip_batch_predicate.as_ref()?.clone();
         Some(Arc::new(SkipBatchPredicateHelper {
@@ -131,7 +135,7 @@ impl ScanPredicate {
     pub fn to_io(
         &self,
         skip_batch_predicate: Option<&Arc<dyn SkipBatchPredicate>>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     ) -> (ScanIOPredicate, Option<Buffer<ExprIR>>) {
         (
             ScanIOPredicate {
@@ -153,33 +157,57 @@ impl ScanPredicate {
 }
 
 impl SkipBatchPredicate for SkipBatchPredicateHelper {
-    fn schema(&self) -> &SchemaRef {
+    fn schema(&self) -> &Arc<Schema> {
         &self.schema
     }
 
     fn evaluate_with_stat_df(&self, df: &DataFrame) -> PolarsResult<Bitmap> {
-        if df.height() == 0 {
+        let height = df.height();
+        if height == 0 {
             return Ok(Bitmap::new());
         }
-        let array = self
-            .skip_batch_predicate
-            .evaluate(df, &Default::default())?;
-        let array = array.bool()?.rechunk();
-        let array = array.downcast_as_array();
 
-        let array = if let Some(validity) = array.validity() {
-            array.values() & validity
-        } else {
-            array.values().clone()
-        };
-
-        // @NOTE: Certain predicates like `1 == 1` will only output 1 value. We need to broadcast
-        // the result back to the dataframe length.
-        if array.len() == 1 && df.height() != 0 {
-            return Ok(Bitmap::new_with_value(array.get_bit(0), df.height()));
+        let evaluate = |df: &DataFrame| self.skip_batch_predicate.evaluate(df, &Default::default());
+        match evaluate(df) {
+            Ok(column) => return skip_batch_mask(column, height),
+            Err(_) if height == 1 => return Ok(Bitmap::new_zeroed(1)),
+            Err(_) => {},
         }
 
-        assert_eq!(array.len(), df.height());
-        Ok(array)
+        // A predicate may fail on statistics bounds, e.g. truncated strings. Read batches
+        // from failed slices and bound retry work even for long file lists.
+        const MAX_RETRY_SLICES: usize = 1_280;
+        let slice_heights =
+            PartSizesIter::new_from_total_size(height as u64, height.min(MAX_RETRY_SLICES));
+        let mut mask = BitmapBuilder::with_capacity(height);
+        let mut offset = 0;
+        for len in slice_heights {
+            let len = len as usize;
+            match evaluate(&df.slice((offset, len))) {
+                Ok(column) => mask.extend_from_bitmap(&skip_batch_mask(column, len)?),
+                Err(_) => mask.extend_constant(len, false),
+            }
+            offset += len;
+        }
+        Ok(mask.freeze())
     }
+}
+
+fn skip_batch_mask(column: Column, height: usize) -> PolarsResult<Bitmap> {
+    let array = column.bool()?.rechunk();
+    let array = array.downcast_as_array();
+
+    let mask = if let Some(validity) = array.validity() {
+        array.values() & validity
+    } else {
+        array.values().clone()
+    };
+
+    // Predicates like `1 == 1` return one value. Broadcast it to the statistics frame height.
+    if mask.len() == 1 {
+        return Ok(Bitmap::new_with_value(mask.get_bit(0), height));
+    }
+
+    assert_eq!(mask.len(), height);
+    Ok(mask)
 }

@@ -28,7 +28,7 @@ fn ok_checker(_i: usize, _state: &ExpressionConversionState) -> PolarsResult<()>
 pub fn create_physical_expressions_from_irs(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -37,7 +37,7 @@ pub fn create_physical_expressions_from_irs(
 pub(crate) fn create_physical_expressions_check_state<F>(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -59,7 +59,7 @@ where
 pub(crate) fn create_physical_expressions_from_nodes(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_from_nodes_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -68,7 +68,7 @@ pub(crate) fn create_physical_expressions_from_nodes(
 pub(crate) fn create_physical_expressions_from_nodes_check_state<F>(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -129,7 +129,7 @@ impl ExpressionConversionState {
 pub fn create_physical_expr(
     expr_ir: &ExprIR,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     let phys_expr = create_physical_expr_inner(expr_ir.node(), expr_arena, schema, state)?;
@@ -149,7 +149,7 @@ pub fn create_physical_expr(
 pub fn create_window_expr(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<WindowExpr> {
     let aexpr = expr_arena.get(expression);
@@ -253,7 +253,7 @@ pub fn create_window_expr(
 fn create_physical_expr_inner(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     use AExpr::*;
@@ -516,14 +516,20 @@ fn create_physical_expr_inner(
                     Vec::new()
                 }
             };
+            let arm_height = |arm: Node| {
+                if is_input_independent_scalar_rec(arm, expr_arena) {
+                    ArmHeight::Constant
+                } else if is_scalar_ae(arm, expr_arena) {
+                    ArmHeight::Scalar
+                } else {
+                    ArmHeight::Unknown
+                }
+            };
             let truthy_filter_columns = filter_columns(truthy);
             let falsy_filter_columns = filter_columns(falsy);
             // The condition guards against errors in the rows it doesn't select.
-            let always_filter = [truthy, falsy].into_iter().any(|arm| {
-                expr_arena
-                    .iter(arm)
-                    .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
-            });
+            let always_filter =
+                is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
 
             // The output dtype is the supertype of the arms, which normally is
             // resolved by the zip. As the ternary may return an arm as-is we
@@ -544,6 +550,9 @@ fn create_physical_expr_inner(
                 truthy_filter_columns,
                 falsy_filter_columns,
                 always_filter,
+                always_filter && is_elementwise_rec(expression, expr_arena),
+                arm_height(truthy),
+                arm_height(falsy),
                 output_dtype,
             )))
         },
@@ -576,16 +585,13 @@ fn create_physical_expr_inner(
             function,
             options,
             fmt_str: _,
+            output_field,
         } => {
             let is_scalar = is_scalar_ae(expression, expr_arena);
-            let output_field = expr_arena
-                .get(expression)
-                .to_field(&ToFieldContext::new(expr_arena, schema))?;
-
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
 
             let function = function.clone().materialize()?;
-            let function = function.into_inner().as_column_udf();
+            let function = function.into_inner().as_column_udf(output_field.dtype());
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
@@ -595,7 +601,7 @@ fn create_physical_expr_inner(
                 options,
                 state.allow_threading,
                 schema.clone(),
-                output_field,
+                Arc::unwrap_or_clone(output_field),
                 is_scalar,
                 true,
                 false,
@@ -613,9 +619,7 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            let evaluation_is_fallible = expr_arena
-                .iter(evaluation)
-                .any(|(_, ae)| ae.is_fallible_top_level(expr_arena));
+            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena);
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the
@@ -683,7 +687,7 @@ fn create_physical_expr_inner(
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
 
             let mut eval_schema = schema.as_ref().clone();
-            eval_schema.insert(get_pl_structfields_name(), input_field.dtype().clone());
+            eval_schema.with_column(get_pl_structfields_name(), input_field.dtype().clone());
             let eval_schema = Arc::new(eval_schema);
 
             let evaluation = evaluation

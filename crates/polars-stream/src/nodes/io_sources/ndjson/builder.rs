@@ -4,7 +4,7 @@ use std::sync::Arc;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 #[cfg(feature = "json")]
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
@@ -25,12 +25,14 @@ use crate::nodes::io_sources::shared::file_init::CLOUD_PRE_INIT_LIMIT;
 pub struct NDJsonReaderBuilder {
     pub options: Arc<NDJsonReadOptions>,
     /// The full file schema.
-    pub file_schema: SchemaRef,
+    pub file_schema: Arc<Schema>,
     /// Applies to keys at every level. Taken from the scan, since row-count reads pass defaults.
     pub extra_columns_policy: ExtraColumnsPolicy,
     pub prefetch_limit: RelaxedCell<usize>,
     pub prefetch_semaphore: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
+    /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
+    pub progressive_carry: Arc<std::sync::atomic::AtomicUsize>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
 }
@@ -140,6 +142,7 @@ impl FileReaderBuilder for NDJsonReaderBuilder {
                 prefetch_limit: self.prefetch_limit.load(),
                 prefetch_semaphore: Arc::clone(self.prefetch_semaphore.get().unwrap()),
                 shared_prefetch_wait_group_slot: Arc::clone(&self.shared_prefetch_wait_group_slot),
+                progressive_carry: Arc::clone(&self.progressive_carry),
                 prev_all_spawned: None,
                 current_all_spawned: None,
             },

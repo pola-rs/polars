@@ -296,7 +296,7 @@ impl Selector {
                 Arc::new(l.to_dtype_selector()?),
                 Arc::new(r.to_dtype_selector()?),
             )),
-            Self::Intersect(l, r) => Some(DS::ExclusiveOr(
+            Self::Intersect(l, r) => Some(DS::Intersect(
                 Arc::new(l.to_dtype_selector()?),
                 Arc::new(r.to_dtype_selector()?),
             )),

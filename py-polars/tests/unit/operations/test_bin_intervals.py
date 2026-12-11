@@ -92,6 +92,26 @@ def test_bin_intervals_numeric_breakpoints_promote_to_supertype(
     assert result.struct["left"].dtype == expected_bound
 
 
+@pytest.mark.parametrize(
+    ("values", "break_", "right_closed"),
+    [
+        # 2**53 + 1 rounds to nearest as 2**53, so it must round up instead.
+        ([2**53, 2**53 + 2], 2**53 + 1, False),
+        # 2**53 + 3 rounds to nearest as 2**53 + 4, so it must round down instead.
+        ([2**53 + 2, 2**53 + 4], 2**53 + 3, True),
+    ],
+)
+def test_bin_intervals_integer_breakpoints_beyond_float_precision_31193(
+    values: list[int], break_: int, right_closed: bool
+) -> None:
+    s = pl.Series("a", values, dtype=pl.Float64)
+    breaks = pl.Series([break_], dtype=pl.Int64)
+
+    result = s.bin_intervals(breaks, labels=False, right_closed=right_closed)
+
+    assert_series_equal(result, pl.Series("a", [0, 1], dtype=pl.UInt32))
+
+
 def test_bin_intervals_breakpoints_of_the_input_dtype_do_not_promote() -> None:
     s = pl.Series("a", [1, 2, 3], dtype=pl.Int8)
 

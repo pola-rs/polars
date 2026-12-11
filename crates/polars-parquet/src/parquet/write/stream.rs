@@ -93,9 +93,12 @@ impl<W: AsyncWrite + Unpin + Send> FileStreamer<W> {
     /// This is automatically called by [`Self::write`] if not called following [`Self::new`].
     ///
     /// # Errors
-    /// Returns an error if data has been written to the file.
+    /// Returns an error if data has been written to the file, or if the schema cannot be
+    /// written to the footer (e.g. an unrecognized logical type).
     async fn start(&mut self) -> ParquetResult<()> {
         if self.offset == 0 {
+            // fail before writing any data, rather than when writing the footer in `end`
+            self.schema.check_writable()?;
             self.offset = start_file(&mut self.writer).await? as u64;
             self.state = State::Started;
             Ok(())
@@ -172,7 +175,7 @@ impl<W: AsyncWrite + Unpin + Send> FileStreamer<W> {
 
         let metadata = polars_parquet_format::FileMetaData::new(
             self.options.version.into(),
-            self.schema.clone().into_thrift(),
+            self.schema.clone().into_thrift()?,
             num_rows,
             self.row_groups.clone(),
             key_value_metadata,

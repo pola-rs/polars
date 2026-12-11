@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import importlib
-import importlib.util
 from typing import TYPE_CHECKING, Literal
 
+from polars._dependencies import _check_for_pyiceberg
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
@@ -245,7 +244,7 @@ def scan_iceberg(
 
     table: pyiceberg.table.Table | None = None
 
-    if importlib.util.find_spec("pyiceberg.table") is not None:
+    if _check_for_pyiceberg(source):
         import pyiceberg.table
 
         if isinstance(source, pyiceberg.table.Table):
@@ -366,8 +365,7 @@ def delete_iceberg(
     Notes
     -----
     Not supported yet: Iceberg v3 tables, and rewriting a data file whose delete
-    files cannot be applied, such as equality deletes or position deletes that
-    cover several data files.
+    files cannot be applied, such as ORC or Avro delete files.
 
     Examples
     --------
@@ -376,7 +374,7 @@ def delete_iceberg(
     from pyiceberg.catalog import load_catalog
     from pyiceberg.expressions import AlwaysFalse
 
-    from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._delete import _delete_rows, _WriteBase
     from polars.io.iceberg._utils import predicate_to_pyiceberg_delete_filter
 
     issue_unstable_warning("`delete_iceberg` is considered unstable.")
@@ -397,7 +395,7 @@ def delete_iceberg(
     if delete_filter == AlwaysFalse():
         return
     _delete_rows(
-        table,
+        _WriteBase.of(table, "main"),
         delete_filter,
         predicate,
         storage_options,
@@ -433,6 +431,21 @@ def _catalog_table_wrap(
         serializer=IcebergScanTableSerializer(),
         iceberg_storage_properties=storage_options,
     )
+
+
+def _scan_loaded_table(
+    table: pyiceberg.table.Table,
+    storage_options: StorageOptionsDict | None,
+    version: TableVersion | None = None,
+) -> LazyFrame:
+    """Lazily scan a loaded table, as of `version`."""
+    wrap = IcebergTableWrap(
+        table_=NoPickleOption(table),
+        table_descriptor_=None,
+        serializer=IcebergScanTableSerializer(),
+        iceberg_storage_properties=storage_options,
+    )
+    return _scan_catalog_table(wrap, version)
 
 
 def _scan_catalog_table(

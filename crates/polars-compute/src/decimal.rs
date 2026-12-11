@@ -599,12 +599,13 @@ where
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
     // TODO: correctly rounded result. This rounds multiple times.
+    let r = (x * POW10_F64[s]).round_ties_even();
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if !(x.abs() < POW10_F64[p]) {
+    if !(r.abs() < POW10_F64[p]) {
         // Comparison will fail for NaN, making us return None.
         return None;
     }
-    unsafe { Some((x * POW10_F64[s]).round_ties_even().to_int_unchecked()) }
+    unsafe { Some(r.to_int_unchecked()) }
 }
 
 /// Converts between two Decimal128s, with a new precision and scale, returning
@@ -1280,8 +1281,8 @@ impl DecimalFmtBuffer {
 mod test {
     use std::sync::LazyLock;
 
+    use bigdecimal::num_bigint::BigInt;
     use bigdecimal::{BigDecimal, RoundingMode};
-    use num_bigint::BigInt;
     use num_traits::Signed;
     use polars_utils::aliases::PlHashSet;
     use rand::prelude::*;

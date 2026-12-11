@@ -33,7 +33,10 @@ use polars_lazy::prelude::*;
 use polars_parquet::write::StatisticsOptions;
 use polars_plan::dsl::ScanSources;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
-use polars_plan::dsl::deletion::IcebergDeletes;
+use polars_plan::dsl::deletion::{
+    IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityGroup, IcebergEqualityRefs,
+    IcebergFileDeletes, IcebergPositionDeleteFile, IcebergPositionDeletes,
+};
 use polars_plan::dsl::dsl_resolver::ResolvedDsl;
 use polars_plan::plans::RowEncodingOutputType;
 use polars_utils::compression::{BrotliLevel, GzipLevel, ZstdLevel};
@@ -206,12 +209,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<NullValues> {
 fn struct_dict<'a, 'py>(
     py: Python<'py>,
     vals: impl Iterator<Item = AnyValue<'a>>,
-    flds: &[Field],
+    flds: &Schema,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    flds.iter().zip(vals).try_for_each(|(fld, val)| {
-        dict.set_item(fld.name().as_str(), Wrap(val).into_pyobject(py)?)
-    })?;
+    flds.iter_names()
+        .zip(vals)
+        .try_for_each(|(name, val)| dict.set_item(name.as_str(), Wrap(val).into_pyobject(py)?))?;
     Ok(dict)
 }
 
@@ -353,7 +356,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
             DataType::Time => pl.getattr(intern!(py, "Time")).and_then(|x| x.call0()),
             DataType::Struct(fields) => {
                 let field_class = pl.getattr(intern!(py, "Field"))?;
-                let iter = fields.iter().map(|fld| {
+                let iter = fields.iter_field_refs().map(|fld| {
                     let name = fld.name().as_str();
                     let dtype = Wrap(fld.dtype().clone());
                     field_class.call1((name, &dtype)).unwrap()
@@ -456,7 +459,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     "Duration" => DataType::Duration(TimeUnit::Microseconds),
                     "List" => DataType::List(Box::new(DataType::Null)),
                     "Array" => DataType::Array(Box::new(DataType::Null), 0),
-                    "Struct" => DataType::Struct(vec![]),
+                    "Struct" => DataType::Struct(Default::default()),
                     #[cfg(feature = "dtype-map")]
                     "Map" => {
                         // `Map(Null, _)` is not a valid dtype, so there is no bare
@@ -565,7 +568,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                DataType::Struct(fields)
+                DataType::try_new_struct(fields).map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]
@@ -640,16 +643,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let items = ob.cast::<PyMapping>()?.items()?;
+        let fields = items
+            .iter()
+            .map(|item| {
+                let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
+                Ok(Field::new((&*key).into(), val.0))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(Wrap(
-            items
-                .iter()
-                .map(|item| {
-                    let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
-                    Ok(Field::new((&*key).into(), val.0))
-                })
-                .collect::<PyResult<Schema>>()?,
-        ))
+        let schema = Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?;
+        Ok(Wrap(schema))
     }
 }
 
@@ -2077,9 +2080,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
         let (deletion_file_type, ob): (PyBackedStr, Bound<'_, PyAny>) = ob.extract()?;
 
         Ok(Wrap(match &*deletion_file_type {
+            // `(position deletes, deletion vectors[, equality deletes])`.
             "iceberg" => {
-                let (position_deletes, deletion_vectors): (Bound<'_, PyDict>, Bound<'_, PyDict>) =
-                    ob.extract()?;
+                let parts = ob.cast::<PyTuple>()?;
+                if !(2..=3).contains(&parts.len()) {
+                    return Err(PyValueError::new_err(format!(
+                        "iceberg deletion files: expected 2 or 3 parts, got {}",
+                        parts.len()
+                    )));
+                }
+                let position_deletes = parts.get_item(0)?.cast_into::<PyDict>()?;
+                let deletion_vectors = parts.get_item(1)?.cast_into::<PyDict>()?;
 
                 let mut out = PlIndexMap::new();
 
@@ -2090,18 +2101,49 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                     let k: usize = k?.extract()?;
                     let v: Bound<'_, PyAny> = v?;
 
-                    let files = v
-                        .try_iter()?
-                        .map(|x| {
-                            x.and_then(|x| {
-                                let x: Wrap<PlRefPath> = x.extract()?;
-                                Ok(x.0)
-                            })
-                        })
-                        .collect::<PyResult<Buffer<PlRefPath>>>()?;
+                    // `(data_file_path, [(path, shared), ...])` or `[path, ...]`.
+                    let (data_file_path, files) = match v.cast::<PyTuple>() {
+                        Ok(t) => {
+                            let (data_file_path, files): (PyBackedStr, Bound<'_, PyAny>) =
+                                t.extract()?;
+                            let files = files
+                                .try_iter()?
+                                .map(|x| {
+                                    let (path, shared): (Wrap<PlRefPath>, bool) = x?.extract()?;
+                                    Ok(IcebergPositionDeleteFile {
+                                        path: path.0,
+                                        shared,
+                                    })
+                                })
+                                .collect::<PyResult<Buffer<IcebergPositionDeleteFile>>>()?;
+                            (Some(PlSmallStr::from_str(&data_file_path)), files)
+                        },
+                        Err(_) => {
+                            let files = v
+                                .try_iter()?
+                                .map(|x| {
+                                    let path: Wrap<PlRefPath> = x?.extract()?;
+                                    Ok(IcebergPositionDeleteFile {
+                                        path: path.0,
+                                        shared: false,
+                                    })
+                                })
+                                .collect::<PyResult<Buffer<IcebergPositionDeleteFile>>>()?;
+                            (None, files)
+                        },
+                    };
 
                     if !files.is_empty() {
-                        out.insert(k, IcebergDeletes::PositionDeletes(files));
+                        out.insert(
+                            k,
+                            IcebergFileDeletes {
+                                position: Some(IcebergPositionDeletes::PositionDeletes {
+                                    delete_files: files,
+                                    data_file_path,
+                                }),
+                                equality: None,
+                            },
+                        );
                     }
                 }
 
@@ -2119,14 +2161,74 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
 
                     out.insert(
                         k,
-                        IcebergDeletes::DeletionVector {
-                            path: path.0,
-                            content_offset,
+                        IcebergFileDeletes {
+                            position: Some(IcebergPositionDeletes::DeletionVector {
+                                path: path.0,
+                                content_offset,
+                                data_file_path: None,
+                            }),
+                            equality: None,
                         },
                     );
                 }
 
-                DeletionFilesList::Iceberg(Arc::new(out))
+                // `(groups, files)`. A group: key schema with field IDs, key name mapping, and
+                // `(delete file, data sequence number)` pairs.
+                let mut equality_groups = vec![];
+                if parts.len() > 2 && !parts.get_item(2)?.is_none() {
+                    type Group = (
+                        Wrap<ArrowSchema>,
+                        Option<std::collections::HashMap<u32, Vec<String>>>,
+                        Vec<(Wrap<PlRefPath>, i64)>,
+                    );
+                    // Source index -> (data sequence number, group indices).
+                    type Files = std::collections::HashMap<usize, (i64, Vec<u32>)>;
+                    let (groups, files): (Vec<Group>, Files) = parts.get_item(2)?.extract()?;
+
+                    for (schema, names, delete_files) in groups {
+                        let mut key_schema =
+                            IcebergSchema::from_arrow_schema(&schema.0).map_err(to_py_err)?;
+                        if let Some(names) = names {
+                            key_schema.apply_name_mapping(
+                                &names
+                                    .into_iter()
+                                    .map(|(id, n)| (id, n.into_iter().map(Into::into).collect()))
+                                    .collect(),
+                            );
+                        }
+                        key_schema.sort_keys();
+                        equality_groups.push(IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: delete_files
+                                .into_iter()
+                                .map(|(path, data_sequence_number)| IcebergEqualityDeleteFile {
+                                    path: path.0,
+                                    data_sequence_number,
+                                })
+                                .collect(),
+                        });
+                    }
+
+                    let mut files: Vec<_> = files.into_iter().collect();
+                    files.sort_unstable_by_key(|(k, _)| *k);
+                    for (k, (data_sequence_number, groups)) in files {
+                        out.entry(k)
+                            .or_insert(IcebergFileDeletes {
+                                position: None,
+                                equality: None,
+                            })
+                            .equality = Some(IcebergEqualityRefs {
+                            data_sequence_number,
+                            groups: Buffer::from(groups),
+                        });
+                    }
+                    out.sort_keys();
+                }
+
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source: out,
+                    equality_groups: Buffer::from(equality_groups),
+                }))
             },
 
             "delta-deletion-vector" => {

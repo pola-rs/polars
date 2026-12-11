@@ -43,6 +43,8 @@ pub(crate) use expr_expansion::needs_expansion;
 pub use expr_expansion::{expand_expression, is_regex_projection, prepare_projection};
 pub use expr_to_ir::{ExprToIRContext, to_expr_ir};
 use expr_to_ir::{to_expr_ir_materialized_lit, to_expr_irs};
+#[cfg(feature = "parquet")]
+pub(crate) use scans::planning_footers;
 use sinks::validate_sinks;
 use utils::DslConversionContext;
 
@@ -977,28 +979,39 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 },
             });
         },
-        DslPlan::PipeWithSchema { input, callback } => {
-            // Derive the schema from the input
-            let mut inputs = Vec::with_capacity(input.len());
-            let mut input_schemas = Vec::with_capacity(input.len());
+        DslPlan::PipeWithSchema {
+            input,
+            callback,
+            cached_output,
+        } => {
+            let cached = cached_output.lock().unwrap().clone();
+            let output = match cached {
+                Some(output) => output,
+                None => {
+                    // Derive the schema from the input
+                    let mut inputs = Vec::with_capacity(input.len());
+                    let mut input_schemas = Vec::with_capacity(input.len());
 
-            for plan in input.as_ref() {
-                let ir = to_alp_impl(plan.clone(), ctxt)?;
-                let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
+                    for plan in input.as_ref() {
+                        let ir = to_alp_impl(plan.clone(), ctxt)?;
+                        let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
 
-                let dsl = DslPlan::IR {
-                    dsl: Arc::new(plan.clone()),
-                    version: ctxt.lp_arena.version(),
-                    node: Some(ir),
-                    opt_flags: Some(*ctxt.opt_flags),
-                };
-                inputs.push(dsl);
-                input_schemas.push(schema);
-            }
+                        let dsl = DslPlan::IR {
+                            dsl: Arc::new(plan.clone()),
+                            version: ctxt.lp_arena.version(),
+                            node: Some(ir),
+                            opt_flags: Some(*ctxt.opt_flags),
+                        };
+                        inputs.push(dsl);
+                        input_schemas.push(schema);
+                    }
 
-            // Adjust the input and start conversion again
-            let input_adjusted = callback.call((inputs, input_schemas))?;
-            return to_alp_impl(input_adjusted, ctxt);
+                    let output = callback.call((inputs, input_schemas))?;
+                    *cached_output.lock().unwrap() = Some(output.clone());
+                    output
+                },
+            };
+            return to_alp_impl(output, ctxt);
         },
         #[cfg(feature = "pivot")]
         DslPlan::Pivot {
@@ -1037,7 +1050,12 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             polars_ensure!(!values.is_empty(), InvalidOperation: "`pivot` called without `values` columns.");
 
             let on_titles = if on_columns.width() == 1 {
-                on_columns.columns()[0].cast(&DataType::String)?
+                let on = &on_columns.columns()[0];
+                if on.dtype() == &DataType::Binary {
+                    on.strict_cast(&DataType::String)?
+                } else {
+                    on.cast(&DataType::String)?
+                }
             } else {
                 on_columns
                     .as_ref()
@@ -1054,7 +1072,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             for value in values.iter() {
                 out.clear();
                 let value_dtype = input_schema.try_get(value)?;
-                expr_schema.insert(get_pl_element_name(), value_dtype.clone());
+                expr_schema.with_column(get_pl_element_name(), value_dtype.clone());
                 expand_expression(
                     &agg,
                     &Default::default(),
@@ -1812,7 +1830,7 @@ fn resolve_with_columns(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let mut output_schema = (**input_schema).clone();
     let exprs = rewrite_projections(exprs, &PlIndexSet::new(), &input_schema, opt_flags)?;
@@ -1849,7 +1867,7 @@ fn resolve_group_by(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let input_schema = input_schema.as_ref();
     let mut keys = rewrite_projections(keys, &PlIndexSet::default(), input_schema, opt_flags)?;
@@ -1907,16 +1925,6 @@ fn resolve_group_by(
 
     let mut aggs_schema = expr_irs_to_schema(&aggs, input_schema, expr_arena)?;
 
-    // Make sure aggregation columns do not contain duplicates
-    if aggs_schema.len() < aggs.len() {
-        let mut names = PlIndexSet::with_capacity(aggs.len());
-        for agg in aggs.iter() {
-            let name = agg.output_name();
-            polars_ensure!(names.insert(name.clone()), duplicate = name)
-        }
-    }
-
-    assert!(aggs_schema.len() == aggs.len());
     for ((_name, dtype), expr) in aggs_schema.iter_mut().zip(aggs.iter_mut()) {
         if !expr.is_scalar(expr_arena) {
             polars_ensure!(
@@ -1964,8 +1972,8 @@ where
 }
 
 pub(crate) fn maybe_init_projection_excluding_hive(
-    reader_schema: &Either<ArrowSchemaRef, SchemaRef>,
-    hive_parts: Option<&SchemaRef>,
+    reader_schema: &Either<ArrowSchemaRef, Arc<Schema>>,
+    hive_parts: Option<&Arc<Schema>>,
 ) -> Option<Arc<[PlSmallStr]>> {
     // Update `with_columns` with a projection so that hive columns aren't loaded from the
     // file

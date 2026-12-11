@@ -92,7 +92,7 @@ const OOC_MEMORY_GRANT_FRACTION: &str = "POLARS_OOC_MEMORY_GRANT_FRACTION";
 const DEFAULT_OOC_MEMORY_GRANT_FRACTION: f64 = 0.75;
 
 const OOC_DISK_BUDGET_MB: &str = "POLARS_OOC_DISK_BUDGET_MB";
-const DEFAULT_OOC_DISK_BUDGET_MB: u64 = 64 * 1000; // 64 GB
+const DEFAULT_OOC_DISK_BUDGET_MB: u64 = 256 * 1000; // 256 GB
 
 const OOC_SPILL_MIN_BYTES: &str = "POLARS_OOC_SPILL_MIN_BYTES";
 const DEFAULT_OOC_SPILL_MIN_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -823,7 +823,9 @@ impl Config {
 
     /// Whether a parquet scan, besides its per-column totals, keeps the min, max, null count and
     /// sizes that each sampled row group records. Planners use these to estimate how a column's
-    /// values are distributed across the files, e.g. how many rows a filter keeps.
+    /// values are distributed across the files, e.g. how many rows a filter keeps. With this set,
+    /// a scan that reads the footers of its heavy sources, to split them by row group, also reads
+    /// a sample of the other footers.
     #[inline(always)]
     pub fn scan_chunk_statistics(&self) -> bool {
         self.scan_chunk_statistics.load(Ordering::Relaxed)
