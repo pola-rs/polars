@@ -667,8 +667,6 @@ def test_merge_sorted_binary_offset(ms_key: str) -> None:
     left = pl.DataFrame({"a": [1, 3, 5]}).with_columns(enc=row_encode)
     right = pl.DataFrame({"a": [2, 4, 6]}).with_columns(enc=row_encode)
 
-    out = left.merge_sorted(right, ms_key).with_columns(pl.col("enc").cast(pl.Binary))
-    expected = pl.DataFrame({"a": [1, 2, 3, 4, 5, 6]}).with_columns(
-        enc=row_encode.cast(pl.Binary)
-    )
+    out = left.merge_sorted(right, ms_key)
+    expected = pl.DataFrame({"a": [1, 2, 3, 4, 5, 6]}).with_columns(enc=row_encode)
     assert_frame_equal(out, expected)
