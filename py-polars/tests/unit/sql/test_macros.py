@@ -240,6 +240,13 @@ def test_macro_arguments(ctx: pl.SQLContext[pl.DataFrame]) -> None:
         "SELECT x, y FROM (VALUES (1, 20), (2, 10)) t(x, y) ORDER BY one(), y LIMIT 1"
     )
     assert rows(ctx, query) == [(2, 10)]
+    for name, body in (("neg", "-1"), ("one_p", "(1)")):
+        ctx.execute(f"CREATE MACRO {name}() AS {body}")
+        assert rows(ctx, query.replace("one()", f"{name}()")) == [(2, 10)]
+    # one written in a macro is
+    body = "SELECT x FROM (VALUES (1, 20), (2, 10)) t(x, y) ORDER BY (1), y LIMIT 1"
+    ctx.execute(f"CREATE MACRO first_row() AS ({body})")
+    assert rows(ctx, "SELECT first_row()") == [(1,)]
     ctx.execute("""
         CREATE MACRO pick_by(k) AS (
             SELECT x FROM (VALUES (1, 20), (2, 10)) t(x, y) ORDER BY k, y LIMIT 1

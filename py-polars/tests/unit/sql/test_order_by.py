@@ -279,6 +279,9 @@ def test_order_by_parenthesized_ordinal() -> None:
         "SELECT * FROM self ORDER BY ((2)) DESC",
     ):
         assert_sql_matches(df, query=query, compare_with=["duckdb", "sqlite"])
+    # a parameter is a value, as in PostgreSQL
+    res = df.sql("SELECT * FROM self ORDER BY ($1), b", params=[2])
+    assert res["b"].to_list() == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize(

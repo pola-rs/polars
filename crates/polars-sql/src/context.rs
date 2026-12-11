@@ -71,7 +71,9 @@ use crate::lateral::series_call;
 use crate::location::{
     complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
 };
-use crate::macros::{MacroStatement, Macros, check_macro, is_callable_name};
+use crate::macros::{
+    MacroStatement, Macros, check_macro, is_callable_name, unparenthesize_positions,
+};
 use crate::params::{QueryParams, bind_params, check_no_params};
 use crate::positional_join::{has_positional_join, is_positional_join};
 use crate::show::{
@@ -2496,10 +2498,6 @@ impl SQLContext {
                 SQLSyntax:
                 "{} requires a valid expression or positive ordinal; found {}", clause, v,
             )),
-            // A parenthesized ordinal is still an ordinal (as in PostgreSQL and DuckDB).
-            SQLExpr::Nested(inner) if is_ordinal_literal(inner) => {
-                self.expr_or_ordinal(inner, exprs, selected, schema, output_aliases, clause)
-            },
             _ => parse_sql_expr(e, self, schema),
         }
     }
@@ -9670,7 +9668,6 @@ fn is_ordinal_literal(e: &SQLExpr) -> bool {
                 ..
             })
         ),
-        SQLExpr::Nested(inner) => is_ordinal_literal(inner),
         _ => false,
     }
 }
@@ -12133,7 +12130,9 @@ fn parse_condition(condition: &str) -> PolarsResult<SQLExpr> {
 
 fn parse_sql(query: &str) -> PolarsResult<Vec<Statement>> {
     let (mut parser, taken) = sql_parser(query)?;
-    taken.attach(query, parser.parse_statements())
+    let mut statements = taken.attach(query, parser.parse_statements())?;
+    statements.iter_mut().for_each(unparenthesize_positions);
+    Ok(statements)
 }
 
 bitflags::bitflags! {
