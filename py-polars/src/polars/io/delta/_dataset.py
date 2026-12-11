@@ -198,8 +198,6 @@ def _deltalake_scan_input(
                 raise ComputeError(msg)
 
     protocol = table.protocol()
-    # A shared table may be refreshed after table() checked it.
-    _check_reader_protocol(protocol.min_reader_version, protocol.reader_features)
     reader_features = protocol.reader_features
     has_deletion_vectors = (
         reader_features is not None and "deletionVectors" in reader_features
@@ -245,6 +243,9 @@ def _scan_delta_files(
     verbose: bool,
 ) -> LazyFrame:
     """Build the `scan_parquet` of a file table, whichever planner produced it."""
+    # The protocol is read from the table in the same step as its files, so it is
+    # checked here: the table can be refreshed after `table()` checked it.
+    _check_reader_protocol(scan_input.min_reader_version, scan_input.reader_features)
     # The add actions where deltalake's route has them (as before the file table), else
     # the file table: the statistics and partition columns are the same.
     files = (
