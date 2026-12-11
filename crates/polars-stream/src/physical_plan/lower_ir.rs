@@ -1014,8 +1014,10 @@ fn lower_ir_inner(
                     FileScanIR::Ipc {
                         options,
                         metadata: first_metadata,
+                        footer_read_size,
                     } => Arc::new(crate::nodes::io_sources::ipc::builder::IpcReaderBuilder {
                         options: Arc::new(options.clone()),
+                        footer_read_size: *footer_read_size,
                         field_selection: unified_scan_args.field_selection.clone(),
                         scan_schema: unified_scan_args
                             .field_selection
