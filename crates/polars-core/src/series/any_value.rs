@@ -1140,8 +1140,30 @@ fn any_values_to_struct(
             _ => 0,
         })
         .collect();
+    let target_schema = fields;
     let (fields, field_positions) = field_resolver.finish();
 
+    if strict && let Some(target) = target_schema {
+        for av in values {
+            let av_fields: Option<&Schema> = match av {
+                AnyValue::StructOwned(payload) => Some(&payload.1),
+                AnyValue::Struct(_, _, av_fields) => Some(av_fields),
+                _ => None,
+            };
+            if let Some(av_fields) = av_fields
+                && let Some((extra_name, _)) = av_fields
+                    .iter()
+                    .find(|(name, _)| target.get(name.as_str()).is_none())
+            {
+                return Err(polars_err!(
+                    SchemaMismatch:
+                    "unexpected struct field `{}` for target schema {:?}",
+                    extra_name,
+                    target
+                ));
+            }
+        }
+    }
     // Values other than structs here (or lists/arrays of their fields)
     // are null (or invalid if `strict`).
     let n_fields = fields.len();
