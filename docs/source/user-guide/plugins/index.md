@@ -22,6 +22,8 @@ Here is a curated (non-exhaustive) list of community-implemented plugins.
   distance functions
 - [polars-ds](https://github.com/abstractqqq/polars_ds_extension) Polars extension aiming to
   simplify common numerical/string data analysis procedures
+- [polars-stats](https://github.com/FBruzzesi/polars-stats) `scipy.stats`-style probability
+  distributions as Polars expressions, with column-valued parameters
 
 ### Bioinformatics
 
