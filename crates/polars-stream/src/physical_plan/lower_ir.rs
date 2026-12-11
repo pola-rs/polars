@@ -1337,7 +1337,7 @@ fn lower_ir_inner(
             let input_schema = phys_input.output_schema(phys_sm);
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema)
+                .are_keys_sorted_any_ignoring_constants(input, &keys, expr_arena, input_schema)
                 .is_some();
 
             return build_group_by_stream_with_key_ranges(
@@ -1497,26 +1497,23 @@ fn lower_ir_inner(
                 expr_arena,
                 &input_right_schema,
             );
-            let join_keys_sorted_together =
-                Option::zip(left_on_sorted.as_ref(), right_on_sorted.as_ref())
-                    .is_some_and(|(ls, rs)| ls == rs);
-            let mut key_descending = left_on_sorted
-                .as_ref()
-                .and_then(|v| v.first())
-                .and_then(|s| s.descending);
-            let key_nulls_last = left_on_sorted
-                .as_ref()
-                .and_then(|v| v.first())
-                .and_then(|s| s.nulls_last);
+            // Row encoding needs a known direction and null position for every key.
             // Only the hash join evaluates the fused predicate of an outer join.
-            let use_streaming_merge_join = args.how.is_equi()
-                && join_keys_sorted_together
-                && key_descending.is_some()
-                && key_nulls_last.is_some()
-                && (fused_predicate.is_none() || args.how.is_inner());
+            let merge_join_order = left_on_sorted
+                .as_ref()
+                .zip(right_on_sorted.as_ref())
+                .filter(|(left, right)| {
+                    args.how.is_equi()
+                        && (fused_predicate.is_none() || args.how.is_inner())
+                        && left == right
+                        && left
+                            .iter()
+                            .all(|s| s.descending.is_some() && s.nulls_last.is_some())
+                })
+                .and_then(|(left, _)| left.first());
 
             #[cfg(feature = "asof_join")]
-            let (mut by_descending, mut by_nulls_last) = (Default::default(), Default::default());
+            let (mut by_descending, mut by_nulls_last) = (None, None);
             #[cfg(feature = "asof_join")]
             let use_streaming_asof_join = 'use_asof_join: {
                 if !args.how.is_asof() {
@@ -1537,17 +1534,16 @@ fn lower_ir_inner(
                 };
                 let left_by_sorted = by_sorted(left_by, input_left, &input_left_schema);
                 let right_by_sorted = by_sorted(right_by, input_right, &input_right_schema);
-                let use_streaming_asof_join = match (&left_by_sorted, &right_by_sorted) {
-                    (Some(lbs), Some(rbs)) => lbs == rbs,
-                    _ => break 'use_asof_join false,
+                let (Some(left), Some(right)) = (left_by_sorted, right_by_sorted) else {
+                    break 'use_asof_join false;
                 };
-                by_descending = left_by_sorted
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| s.descending.unwrap()).collect_vec());
-                by_nulls_last = left_by_sorted
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| s.nulls_last.unwrap()).collect_vec());
-                use_streaming_asof_join
+                if left != right {
+                    break 'use_asof_join false;
+                }
+                // Matching orders can still have unknown directions or null positions.
+                by_descending = left.iter().map(|s| s.descending).collect();
+                by_nulls_last = left.iter().map(|s| s.nulls_last).collect();
+                by_descending.is_some() && by_nulls_last.is_some()
             };
             #[cfg(not(feature = "asof_join"))]
             let use_streaming_asof_join = false;
@@ -1607,7 +1603,7 @@ fn lower_ir_inner(
                 trans_right_on.drain(right_on.len()..);
 
                 let mut key_is_row_encoded = false;
-                if use_streaming_merge_join || use_streaming_asof_join {
+                if merge_join_order.is_some() || use_streaming_asof_join {
                     let (tmp_left_key_col, tmp_right_key_col, right_is_row_encoded);
                     (
                         trans_input_left,
@@ -1644,12 +1640,8 @@ fn lower_ir_inner(
                     tmp_right_col_names.push(tmp_right_key_col);
                 }
 
-                let node = match () {
-                    _ if use_streaming_merge_join => {
-                        // A row-encoded key sorts ascending.
-                        if key_is_row_encoded {
-                            key_descending = Some(false);
-                        }
+                let node = match merge_join_order {
+                    Some(order) => {
                         // Only a multi-column key is read past its validity.
                         let is_multi_column_key = left_on_names.len() > 1;
                         phys_sm.insert(PhysNode::new(
@@ -1662,8 +1654,9 @@ fn lower_ir_inner(
                                 tmp_left_key_col: tmp_left_col_names.pop().unwrap(),
                                 tmp_right_key_col: tmp_right_col_names.pop().unwrap(),
                                 keys_row_encoded: is_multi_column_key,
-                                descending: key_descending.unwrap(),
-                                nulls_last: key_nulls_last.unwrap(),
+                                // A row-encoded key sorts ascending.
+                                descending: !key_is_row_encoded && order.is_desc(),
+                                nulls_last: order.is_nulls_last(),
                                 args: args.clone(),
                                 pre_drop_schema: None,
                             },
@@ -1875,12 +1868,25 @@ fn lower_ir_inner(
                 .map(|name| ExprIR::from_column_name(name.clone(), expr_arena))
                 .collect_vec();
 
-            // Sorted unique node, the fastest strategy.
+            // Parted unique node (equal keys are contiguous), the fastest strategy.
+            let are_keys_parted =
+                ctx.sortedness
+                    .are_keys_parted(input, &keys, expr_arena, input_schema.as_ref());
             let are_keys_sorted = ctx
                 .sortedness
-                .are_keys_sorted_any(input, &keys, expr_arena, input_schema.as_ref())
+                .are_keys_sorted_any_ignoring_constants(
+                    input,
+                    &keys,
+                    expr_arena,
+                    input_schema.as_ref(),
+                )
                 .is_some();
-            if are_keys_sorted
+            // The parted node encodes the keys as rows, which objects do not support.
+            let keys_have_objects = key_names
+                .iter()
+                .any(|name| input_schema.get(name).unwrap().contains_objects());
+            if are_keys_parted
+                && !keys_have_objects
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any
@@ -1888,7 +1894,7 @@ fn lower_ir_inner(
             {
                 let sorted_uniq_node = phys_sm.insert(PhysNode::new(
                     input_schema.clone(),
-                    PhysNodeKind::SortedUnique {
+                    PhysNodeKind::PartedUnique {
                         input: phys_input,
                         keys: key_name_set.into_iter().collect(),
                     },
