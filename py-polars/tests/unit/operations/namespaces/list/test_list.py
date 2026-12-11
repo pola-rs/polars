@@ -1257,6 +1257,22 @@ def test_list_sample_single_list_keeps_logical_dtype(
         assert_series_equal(out[name], expected.alias(name))
 
 
+pl.register_extension_type("testing.list_sample", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("value", "storage"),
+    [("a", pl.String), (b"a", pl.Binary), (True, pl.Boolean)],
+)
+def test_list_sample_single_list_extension(value: Any, storage: pl.DataType) -> None:
+    dtype = pl.Extension("testing.list_sample", storage)
+    single = pl.Series("x", [value], dtype=storage).ext.to(dtype).implode()
+    expected = pl.concat([single] * 3)
+    assert_series_equal(single.list.sample(n=pl.Series([1, 1, 1])), expected)
+    fraction = pl.Series([1.0, 1.0, 1.0])
+    assert_series_equal(single.list.sample(fraction=fraction), expected)
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3

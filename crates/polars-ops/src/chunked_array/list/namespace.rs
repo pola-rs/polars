@@ -430,18 +430,9 @@ pub trait ListNameSpaceImpl: AsList {
         );
 
         if ca.len() == 1 && n.len() > 1 {
-            // `get_as_series` would give the physical dtype.
-            let single_list = ca.series_iter().next().flatten();
-            let out = sample_n_broadcast_list(
-                single_list,
-                n,
-                with_replacement,
-                shuffle,
-                seed,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+            return sample_broadcast_list(ca, n, |list, n| {
+                list.sample_n(n as usize, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match n.len() {
@@ -503,18 +494,9 @@ pub trait ListNameSpaceImpl: AsList {
         );
 
         if ca.len() == 1 && fraction.len() > 1 {
-            // `get_as_series` would give the physical dtype.
-            let single_list = ca.series_iter().next().flatten();
-            let out = sample_frac_broadcast_list(
-                single_list,
-                fraction,
-                with_replacement,
-                shuffle,
-                seed,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+            return sample_broadcast_list(ca, fraction, |list, fraction| {
+                list.sample_frac(fraction, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match fraction.len() {
@@ -642,70 +624,27 @@ fn shift_broadcast_list(
     out
 }
 
+/// Samples the one list of `ca` for every value of `args`.
 #[cfg(feature = "list_sample")]
-fn sample_n_broadcast_list(
-    single_list: Option<Series>,
-    n: &IdxCa,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
+fn sample_broadcast_list<'a, T: PolarsDataType>(
+    ca: &ListChunked,
+    args: &'a ChunkedArray<T>,
+    sample: impl Fn(&Series, T::Physical<'a>) -> PolarsResult<Series>,
 ) -> PolarsResult<ListChunked> {
-    let Some(single_list) = single_list else {
+    let Some(single_list) = ca.get_as_series(0) else {
         return Ok(ListChunked::full_null_with_dtype(
-            name,
-            n.len(),
-            inner_dtype,
+            ca.name().clone(),
+            args.len(),
+            ca.inner_dtype(),
         ));
     };
 
-    let mut out: ListChunked = n
-        .iter()
-        .map(|opt_n| -> PolarsResult<Option<Series>> {
-            match opt_n {
-                Some(n_val) => single_list
-                    .sample_n(n_val as usize, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
+    // The samples have the physical dtype, so collect their arrays as the list's dtype.
+    args.iter()
+        .map(|opt_arg| {
+            opt_arg
+                .map(|arg| Ok(sample(&single_list, arg)?.rechunk().array_ref(0).clone()))
+                .transpose()
         })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
-    Ok(out)
-}
-
-#[cfg(feature = "list_sample")]
-fn sample_frac_broadcast_list(
-    single_list: Option<Series>,
-    fraction: &Float64Chunked,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
-) -> PolarsResult<ListChunked> {
-    let Some(single_list) = single_list else {
-        return Ok(ListChunked::full_null_with_dtype(
-            name,
-            fraction.len(),
-            inner_dtype,
-        ));
-    };
-
-    let mut out: ListChunked = fraction
-        .iter()
-        .map(|opt_fraction| -> PolarsResult<Option<Series>> {
-            match opt_fraction {
-                Some(frac_val) => single_list
-                    .sample_frac(frac_val, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
-        })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
-    Ok(out)
+        .try_collect_ca_with_dtype(ca.name().clone(), ca.dtype().clone())
 }
