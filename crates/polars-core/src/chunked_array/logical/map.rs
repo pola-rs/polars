@@ -21,8 +21,7 @@ use crate::prelude::*;
 ///
 /// Every `MapChunked` must satisfy:
 ///
-/// 1. The storage dtype is the [`DataType::map_storage_dtype`] of a Map dtype that passes
-///    [`DataType::ensure_valid_map_dtype`].
+/// 1. The storage dtype is the [`MapDtype::storage_dtype`] of the Map dtype.
 /// 2. Child arrays are valid over their entire extent, including outside the list offsets:
 ///    categorical codes in range for every non-null slot, no `Object`.
 /// 3. Entries and keys are non-null within the offset window of every non-null row of every
@@ -51,32 +50,33 @@ pub struct MapChunked {
 impl MapChunked {
     /// # Safety
     /// `storage` must satisfy the [`MapChunked`] storage safety contract for `dtype`.
-    pub unsafe fn from_storage_unchecked(dtype: DataType, storage: Series) -> Self {
-        debug_assert_eq!(dtype.map_storage_dtype().as_ref(), Some(storage.dtype()));
-        debug_assert!(
-            dtype.ensure_valid_map_dtype().is_ok(),
-            "invalid Map dtype: {dtype}"
-        );
-        Self { dtype, storage }
+    pub unsafe fn from_storage_unchecked(dtype: MapDtype, storage: Series) -> Self {
+        debug_assert_eq!(&dtype.storage_dtype(), storage.dtype());
+        Self {
+            dtype: DataType::Map(dtype),
+            storage,
+        }
     }
 
     /// Validate map storage and canonicalize duplicate keys.
     ///
     /// Rejects null entries or keys that a live row owns. Duplicate keys keep their first
     /// position and last value.
-    pub fn try_from_storage(dtype: DataType, storage: Series) -> PolarsResult<Self> {
-        dtype.ensure_valid_map_dtype()?;
-
-        let storage_dtype = dtype.map_storage_dtype().unwrap();
+    pub fn try_from_storage(dtype: &MapDtype, storage: Series) -> PolarsResult<Self> {
+        let storage_dtype = dtype.storage_dtype();
         polars_ensure!(
             storage.dtype() == &storage_dtype,
-            InvalidOperation: "expected `{storage_dtype}` storage for `{dtype}`, got `{}`",
+            InvalidOperation: "expected `{storage_dtype}` storage for `{}`, got `{}`",
+            DataType::Map(dtype.clone()),
             storage.dtype()
         );
         let dtype = map_dtype_of_storage(storage.dtype());
 
         let storage = canonicalize_map_storage(&storage)?.unwrap_or(storage);
-        Ok(Self { dtype, storage })
+        Ok(Self {
+            dtype: DataType::Map(dtype),
+            storage,
+        })
     }
 
     /// One row from its entries, trusting key uniqueness like an Arrow import; `None` if the
@@ -88,8 +88,8 @@ impl MapChunked {
     ) -> Option<Self> {
         // `Categorical`/`Enum` equality ignores the mapping, so `dtype` may not describe the
         // entries; the storage carries the dtype derived from the entries instead.
-        let own_dtype = entries.dtype().map_from_positional_entries_dtype()?;
-        if own_dtype.map_entries_dtype().as_ref() != Some(entries.dtype()) || &own_dtype != dtype {
+        let own_dtype = MapDtype::from_positional_entries(entries.dtype())?;
+        if &own_dtype.entries_dtype() != entries.dtype() || dtype.as_map() != Some(&own_dtype) {
             return None;
         }
         let storage = entries.implode().ok()?.with_name(name);
@@ -115,12 +115,16 @@ impl MapChunked {
         &self.dtype
     }
 
+    pub fn map_dtype(&self) -> &MapDtype {
+        self.dtype.as_map().unwrap()
+    }
+
     pub fn key_dtype(&self) -> &DataType {
-        self.dtype.as_map().unwrap().0
+        self.map_dtype().key()
     }
 
     pub fn value_dtype(&self) -> &DataType {
-        self.dtype.as_map().unwrap().1
+        self.map_dtype().value()
     }
 
     /// The raw `List(Struct {key, value})` storage, including entries that no live row owns.
@@ -289,11 +293,7 @@ impl MapChunked {
     /// Preserves row count, validity, live keys and entry order. Drops entries that no live
     /// row owns and may rebase offsets.
     pub fn with_values(&self, values: &Series) -> PolarsResult<Self> {
-        let dtype = DataType::Map(
-            Box::new(self.key_dtype().clone()),
-            Box::new(values.dtype().clone()),
-        );
-        dtype.ensure_valid_map_dtype()?;
+        let dtype = MapDtype::try_new(self.key_dtype().clone(), values.dtype().clone())?;
 
         let storage = try_apply_map_entries(&self.live_storage(), |keys, _| {
             polars_ensure!(
@@ -372,7 +372,7 @@ impl MapChunked {
         }
 
         match dtype {
-            DataType::Map(key, value) => self.cast_entries(key, value, options),
+            DataType::Map(map) => self.cast_entries(map, options),
             DataType::List(_) => self.live_storage().cast_with_options(dtype, options),
             _ => polars_bail!(InvalidOperation: "cannot cast `{}` to `{dtype}`", self.dtype),
         }
@@ -382,12 +382,8 @@ impl MapChunked {
     ///
     /// Drops entries that no live row owns and may rebase offsets. Key casts may merge
     /// duplicate keys.
-    fn cast_entries(
-        &self,
-        to_key: &DataType,
-        to_value: &DataType,
-        options: CastOptions,
-    ) -> PolarsResult<Series> {
+    fn cast_entries(&self, dtype: &MapDtype, options: CastOptions) -> PolarsResult<Series> {
+        let (to_key, to_value) = (dtype.key(), dtype.value());
         let cast_key = self
             .key_dtype()
             .matches_schema_type(to_key)
@@ -395,8 +391,6 @@ impl MapChunked {
                 polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
             })?;
 
-        let dtype = DataType::Map(Box::new(to_key.clone()), Box::new(to_value.clone()));
-        dtype.ensure_valid_map_dtype()?;
         let storage = try_apply_map_entries(&self.live_storage(), |key, value| {
             // `Series::cast_with_options` only short-circuits an identity cast for
             // primitives, so a nested key or value would be rebuilt for nothing.
@@ -414,7 +408,7 @@ impl MapChunked {
         })?
         .into_series();
 
-        let storage_dtype = dtype.map_storage_dtype().unwrap();
+        let storage_dtype = dtype.storage_dtype();
         polars_ensure!(
             storage.dtype() == &storage_dtype,
             ComputeError: "Map entry transform produced `{}` storage instead of `{storage_dtype}`",
@@ -424,7 +418,7 @@ impl MapChunked {
 
         if cast_key {
             // Decimal rescaling can merge distinct keys even when schemas match.
-            Ok(Self::try_from_storage(dtype, storage)?.into_series())
+            Ok(Self::try_from_storage(&dtype, storage)?.into_series())
         } else {
             // SAFETY: keys and row assignments are preserved; cast values remain valid.
             Ok(unsafe { Self::from_storage_unchecked(dtype, storage) }.into_series())
@@ -433,13 +427,11 @@ impl MapChunked {
 }
 
 /// The Map dtype of a checked `storage_dtype`, keeping its own categorical mapping, which dtype equality ignores.
-fn map_dtype_of_storage(storage_dtype: &DataType) -> DataType {
+fn map_dtype_of_storage(storage_dtype: &DataType) -> MapDtype {
     let DataType::List(entries) = storage_dtype else {
         unreachable!("map storage is a list")
     };
-    entries
-        .map_from_positional_entries_dtype()
-        .expect("map storage dtype checked")
+    MapDtype::from_positional_entries(entries).expect("map storage dtype checked")
 }
 
 /// Require named entry fields outside Arrow and Parquet, whose specifications define
@@ -1039,7 +1031,7 @@ mod test {
     use crate::scalar::Scalar;
 
     fn map_dtype(key: DataType, value: DataType) -> DataType {
-        DataType::Map(Box::new(key), Box::new(value))
+        DataType::new_map(key, value)
     }
 
     fn str_keys(keys: &[Option<&str>]) -> Series {
@@ -1096,7 +1088,8 @@ mod test {
         let keys = str_keys(&[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")]);
         let values = i64_values(&[Some(1), Some(2), Some(3), Some(4), Some(5)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 2, 3, 5], None);
-        MapChunked::try_from_storage(map_dtype(DataType::String, DataType::Int64), storage).unwrap()
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        MapChunked::try_from_storage(&dtype, storage).unwrap()
     }
 
     fn str_values(s: &Series) -> Vec<Option<String>> {
@@ -1120,8 +1113,8 @@ mod test {
         let values = i64_values(&[Some(1)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 1], Some(&[false]));
 
-        let dtype = map_dtype(enum_dtype, DataType::Int64);
-        let map = MapChunked::try_from_storage(dtype, storage).unwrap();
+        let dtype = MapDtype::try_new(enum_dtype, DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
         assert_eq!(map.keys().len(), 0);
         assert_no_live_null_entries_or_keys(&map);
         // Formatting resolves all reachable codes.
@@ -1155,9 +1148,8 @@ mod test {
             assert!(Arc::ptr_eq(mapping, &cats.mapping()));
         };
 
-        let map =
-            MapChunked::try_from_storage(map_dtype(other_key.clone(), DataType::Int64), storage)
-                .unwrap();
+        let dtype = MapDtype::try_new(other_key.clone(), DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
         assert_own_mapping(&map);
 
         // A value-only cast keeps the keys without re-validating them.
@@ -1200,10 +1192,10 @@ mod test {
         let keys = str_keys(&[None, Some("b"), Some("c")]);
         let values = i64_values(&[Some(1), Some(2), Some(3)]);
         let storage = storage(&pack_map_entries(&keys, &values), &[0, 1, 2, 3], None);
-        let dtype = map_dtype(DataType::String, DataType::Int64);
-        assert!(MapChunked::try_from_storage(dtype.clone(), storage.clone()).is_err());
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        assert!(MapChunked::try_from_storage(&dtype, storage.clone()).is_err());
 
-        let map = MapChunked::try_from_storage(dtype, storage.slice((1usize, 2))).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage.slice((1usize, 2))).unwrap();
         assert_eq!(map.len(), 2);
         assert_no_live_null_entries_or_keys(&map);
         assert_eq!(
@@ -1246,8 +1238,8 @@ mod test {
             &[0, 1, 2],
             Some(&[false, true]),
         );
-        let dtype = map_dtype(DataType::String, DataType::Int64);
-        let map = MapChunked::try_from_storage(dtype, storage).unwrap();
+        let dtype = MapDtype::try_new(DataType::String, DataType::Int64).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, storage).unwrap();
 
         // The storage keeps `a` where it was; only the accessors hide it.
         assert_eq!(list_offsets(map.storage()), [0, 1, 2]);
@@ -1553,9 +1545,9 @@ mod test {
         let n = lens.iter().sum::<usize>() as i64;
         let ints = PrimitiveArray::<i64>::from_vec((0..n).collect());
         let entries = StructArray::new(
-            map_dtype(DataType::Int64, DataType::Int64)
-                .map_entries_dtype()
+            MapDtype::try_new(DataType::Int64, DataType::Int64)
                 .unwrap()
+                .entries_dtype()
                 .to_arrow(CompatLevel::newest()),
             n as usize,
             vec![ints.clone().boxed(), ints.boxed()],
@@ -1753,5 +1745,92 @@ mod test {
             panic!("expected a Categorical key")
         };
         assert!(Arc::ptr_eq(mapping, &cats.mapping()));
+    }
+
+    /// An empty Map row whose entries have a `Null` key, and the row `{1: 2}` of `Int32`s.
+    fn untyped_and_typed_row() -> (AnyValue<'static>, AnyValue<'static>) {
+        let entries_dtype = DataType::new_struct([
+            Field::new(MAP_KEY_NAME, DataType::Null),
+            Field::new(MAP_VALUE_NAME, DataType::Int64),
+        ]);
+        let untyped = AnyValue::Map(Series::new_empty(PlSmallStr::EMPTY, &entries_dtype));
+        let keys = Series::new(MAP_KEY_NAME, &[1i32]);
+        let values = Series::new(MAP_VALUE_NAME, &[2i32]);
+        (untyped, AnyValue::Map(pack_map_entries(&keys, &values)))
+    }
+
+    #[test]
+    fn map_any_value_without_a_map_dtype_raises() {
+        use crate::frame::row::{Row, rows_to_supertypes};
+
+        let (untyped, typed) = untyped_and_typed_row();
+        let name = PlSmallStr::from_static("m");
+
+        assert!(untyped.try_dtype().is_err());
+        assert!(untyped.try_strict_cast(&DataType::Boolean).is_err());
+        assert!(untyped.try_extract::<u64>().is_err());
+
+        for strict in [true, false] {
+            let rows = [untyped.clone()];
+            assert!(Series::from_any_values(name.clone(), &rows, strict).is_err());
+        }
+        // Non-strict inference takes the supertype of every value.
+        let rows = [untyped.clone(), typed];
+        assert!(Series::from_any_values(name.clone(), &rows, false).is_err());
+
+        let rows = rows.map(|av| Row::new(vec![av]));
+        assert!(rows_to_supertypes(&rows, None).is_err());
+        assert!(DataFrame::from_rows(&rows).is_err());
+        let rows = [
+            Row::new(vec![AnyValue::Int64(42)]),
+            Row::new(vec![untyped.clone()]),
+        ];
+        assert!(DataFrame::from_rows(&rows).is_err());
+
+        let rows = [untyped];
+        let bool = DataType::Boolean;
+        assert!(Series::from_any_values_and_dtype(name.clone(), &rows, &bool, true).is_err());
+        let s = Series::from_any_values_and_dtype(name, &rows, &bool, false).unwrap();
+        assert_eq!(s.null_count(), 1);
+    }
+
+    #[test]
+    fn map_any_value_dtype_matches_its_entries_by_name() {
+        let empty = |fields: Vec<Field>| {
+            AnyValue::Map(Series::new_empty(
+                PlSmallStr::EMPTY,
+                &DataType::new_struct(fields),
+            ))
+        };
+        let swapped = empty(vec![
+            Field::new(MAP_VALUE_NAME, DataType::Float64),
+            Field::new(MAP_KEY_NAME, DataType::Int64),
+        ]);
+        assert_eq!(
+            swapped.try_dtype().unwrap(),
+            map_dtype(DataType::Int64, DataType::Float64)
+        );
+
+        let three_fields = empty(vec![
+            Field::new(MAP_KEY_NAME, DataType::Int32),
+            Field::new(MAP_VALUE_NAME, DataType::Int32),
+            Field::new(PlSmallStr::from_static("c"), DataType::Int64),
+        ]);
+        assert!(three_fields.try_dtype().is_err());
+        let name = PlSmallStr::from_static("m");
+        let rows = [three_fields];
+        assert!(Series::from_any_values_and_dtype(name, &rows, &DataType::Boolean, true).is_err());
+    }
+
+    #[cfg(feature = "dtype-categorical")]
+    #[test]
+    fn try_dtype_raises_for_a_categorical_any_value() {
+        use polars_dtype::categorical::{CategoricalPhysical, Categories};
+
+        let cats = Categories::random(PlSmallStr::EMPTY, CategoricalPhysical::U32);
+        let s = str_keys(&[Some("a")])
+            .cast(&DataType::from_categories(cats))
+            .unwrap();
+        assert!(s.get(0).unwrap().try_dtype().is_err());
     }
 }

@@ -878,7 +878,7 @@ fn holds_invalid_utf8(s: &polars_core::series::Series) -> PolarsResult<bool> {
         DataType::Array(inner, _) if has_string(inner) => {
             holds_invalid_utf8(&s.array()?.get_inner())?
         },
-        DataType::Map(key, value) if has_string(key) || has_string(value) => {
+        DataType::Map(map) if has_string(map.key()) || has_string(map.value()) => {
             let map = s.map()?;
             holds_invalid_utf8(&map.keys())? || holds_invalid_utf8(&map.values())?
         },
@@ -899,7 +899,7 @@ fn has_string(dtype: &polars_core::prelude::DataType) -> bool {
     match dtype {
         DataType::String | DataType::Struct(_) => true,
         DataType::List(inner) | DataType::Array(inner, _) => has_string(inner),
-        DataType::Map(key, value) => has_string(key) || has_string(value),
+        DataType::Map(map) => has_string(map.key()) || has_string(map.value()),
         _ => false,
     }
 }
@@ -1153,11 +1153,12 @@ mod tests {
         let map = |keys: &Series, values: &Series| {
             let entries = polars_core::prelude::pack_map_entries(keys, values);
             let storage = entries.implode().unwrap().into_series();
-            let dtype = DataType::Map(
-                Box::new(keys.dtype().clone()),
-                Box::new(values.dtype().clone()),
-            );
-            polars_core::prelude::MapChunked::try_from_storage(dtype, storage)
+            let dtype = polars_core::prelude::MapDtype::try_new(
+                keys.dtype().clone(),
+                values.dtype().clone(),
+            )
+            .unwrap();
+            polars_core::prelude::MapChunked::try_from_storage(&dtype, storage)
                 .unwrap()
                 .into_series()
         };

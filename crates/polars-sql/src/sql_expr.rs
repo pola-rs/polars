@@ -2582,24 +2582,26 @@ impl SQLExprVisitor<'_> {
         Ok(named(expr, name))
     }
 
-    /// Visit a map literal, e.g. `MAP {'k': 1, 'j': x}`, cast to `target` (a `Map` type)
-    /// if given. Keys cast strictly, as a key cannot be NULL; values per `cast_kind`.
+    /// Visit a map literal, e.g. `MAP {'k': 1, 'j': x}`, cast to `target` if given. Keys
+    /// cast strictly, as a key cannot be NULL; values per `cast_kind`.
     #[cfg(feature = "dtype-map")]
     fn visit_map_literal(
         &mut self,
         entries: &[MapEntry],
-        target: Option<(&DataType, &CastKind)>,
+        target: Option<(&MapDtype, &CastKind)>,
     ) -> PolarsResult<Expr> {
         if entries.is_empty() {
-            let Some((dtype, _)) = target else {
+            let Some((map, _)) = target else {
                 polars_bail!(
                     SQLInterface: "an empty map literal has no type; give it one with CAST(MAP {{}} AS MAP(<key type>, <value type>))"
                 )
             };
-            let entries = Series::new_empty(PlSmallStr::EMPTY, &dtype.map_entries_dtype().unwrap());
-            return Ok(lit(Scalar::new(dtype.clone(), AnyValue::Map(entries))));
+            let entries = Series::new_empty(PlSmallStr::EMPTY, &map.entries_dtype());
+            return Ok(lit(Scalar::new(
+                DataType::Map(map.clone()),
+                AnyValue::Map(entries),
+            )));
         }
-        let target = target.map(|(dtype, cast_kind)| (dtype.as_map().unwrap(), cast_kind));
         let mut keys = Vec::with_capacity(entries.len());
         let mut values = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -2608,21 +2610,23 @@ impl SQLExprVisitor<'_> {
                 !literal_value(&key).is_some_and(|(_, value)| value.is_null()),
                 SQLInterface: "map keys cannot be NULL"
             );
-            let value = match (target, strip_parentheses(&entry.value)) {
-                // a nested map literal takes its type from the target as well
-                (Some(((_, value_dtype), cast_kind)), SQLExpr::Map(inner))
-                    if value_dtype.is_map() =>
-                {
-                    self.visit_map_literal(&inner.entries, Some((value_dtype, cast_kind)))?
+            let value = match target {
+                Some((map, cast_kind)) => {
+                    match (map.value().as_map(), strip_parentheses(&entry.value)) {
+                        // a nested map literal takes its type from the target as well
+                        (Some(inner_map), SQLExpr::Map(inner)) => {
+                            self.visit_map_literal(&inner.entries, Some((inner_map, cast_kind)))?
+                        },
+                        _ => {
+                            let value = self.visit_literal_entry(&entry.value)?;
+                            self.cast_entry(value, map.value(), cast_kind)?
+                        },
+                    }
                 },
-                (Some(((_, value_dtype), cast_kind)), _) => {
-                    let value = self.visit_literal_entry(&entry.value)?;
-                    self.cast_entry(value, value_dtype, cast_kind)?
-                },
-                (None, _) => self.visit_literal_entry(&entry.value)?,
+                None => self.visit_literal_entry(&entry.value)?,
             };
             keys.push(match target {
-                Some(((key_dtype, _), _)) => self.cast_entry(key, key_dtype, &CastKind::Cast)?,
+                Some((map, _)) => self.cast_entry(key, map.key(), &CastKind::Cast)?,
                 None => self.materialized_key(key),
             });
             values.push(value);
@@ -2635,10 +2639,7 @@ impl SQLExprVisitor<'_> {
             let keys = series_of_literals("key", keys)?;
             let values = series_of_literals("value", values)?;
             ensure_unique_keys(&keys)?;
-            let dtype = DataType::Map(
-                Box::new(keys.dtype().clone()),
-                Box::new(values.dtype().clone()),
-            );
+            let dtype = DataType::try_new_map(keys.dtype().clone(), values.dtype().clone())?;
             let entries =
                 StructChunked::from_series(PlSmallStr::EMPTY, keys.len(), [keys, values].iter())?;
             return Ok(lit(Scalar::new(
@@ -2674,7 +2675,7 @@ impl SQLExprVisitor<'_> {
     fn visit_map_literal(
         &mut self,
         _entries: &[MapEntry],
-        _target: Option<(&DataType, &CastKind)>,
+        _target: Option<(&std::convert::Infallible, &CastKind)>,
     ) -> PolarsResult<Expr> {
         polars_bail!(SQLInterface: "MAP requires the `dtype-map` feature")
     }
@@ -2738,9 +2739,8 @@ impl SQLExprVisitor<'_> {
         // a map literal casts its entries, as Polars cannot cast map keys
         #[cfg(feature = "dtype-map")]
         if let SQLExpr::Map(map) = strip_parentheses(expr) {
-            let target = map_sql_dtype_to_polars(dtype)?;
-            if target.is_map() {
-                return self.visit_map_literal(&map.entries, Some((&target, cast_kind)));
+            if let Some(target) = map_sql_dtype_to_polars(dtype)?.as_map() {
+                return self.visit_map_literal(&map.entries, Some((target, cast_kind)));
             }
         }
         let expr = self.visit_expr(expr)?;
@@ -4238,19 +4238,21 @@ fn nested_cast_mismatch(target: &DataType, source: &DataType) -> Option<NestedCa
             })
         },
         #[cfg(feature = "dtype-map")]
-        (DataType::Map(key, value), DataType::Map(source_key, source_value)) => {
-            within("map key".into(), nested_cast_mismatch(key, source_key)).or_else(|| {
-                within(
-                    "map value".into(),
-                    nested_cast_mismatch(value, source_value),
-                )
-            })
-        },
+        (DataType::Map(target), DataType::Map(source)) => within(
+            "map key".into(),
+            nested_cast_mismatch(target.key(), source.key()),
+        )
+        .or_else(|| {
+            within(
+                "map value".into(),
+                nested_cast_mismatch(target.value(), source.value()),
+            )
+        }),
         // A map is stored as a list of `{key, value}` structs, which a list target can take.
         #[cfg(feature = "dtype-map")]
-        (DataType::List(target) | DataType::Array(target, _), DataType::Map(..)) => within(
+        (DataType::List(target) | DataType::Array(target, _), DataType::Map(source)) => within(
             "map entry".into(),
-            nested_cast_mismatch(target, &source.map_entries_dtype()?),
+            nested_cast_mismatch(target, &source.entries_dtype()),
         ),
         _ => nested_target_name(target).map(|target| NestedCastMismatch {
             source: source.clone(),

@@ -32,10 +32,9 @@ pub fn normalize_dtype(dtype: &DataType) -> DataType {
         // `numeric(p, s)[]`: the element too
         DataType::List(inner) => DataType::List(Box::new(normalize_dtype(inner))),
         DataType::Array(inner, width) => DataType::Array(Box::new(normalize_dtype(inner)), *width),
-        DataType::Map(key, value) => DataType::Map(
-            Box::new(normalize_dtype(key)),
-            Box::new(normalize_dtype(value)),
-        ),
+        DataType::Map(map) => {
+            DataType::new_map(normalize_dtype(map.key()), normalize_dtype(map.value()))
+        },
         DataType::Struct(fields) => {
             DataType::Struct(fields.map_values(|f| normalize_dtype(f.dtype())).into())
         },
@@ -56,7 +55,7 @@ fn has_utc_alias(dtype: &DataType) -> bool {
     match dtype {
         DataType::Datetime(_, Some(tz)) => is_utc_alias(tz.as_str()),
         DataType::List(inner) | DataType::Array(inner, _) => has_utc_alias(inner),
-        DataType::Map(key, value) => has_utc_alias(key) || has_utc_alias(value),
+        DataType::Map(map) => has_utc_alias(map.key()) || has_utc_alias(map.value()),
         DataType::Struct(fields) => fields.iter_field_refs().any(|f| has_utc_alias(f.dtype())),
         _ => false,
     }
@@ -524,25 +523,25 @@ fn any_leaf_pair(
         (DataType::List(a) | DataType::Array(a, _), DataType::List(b) | DataType::Array(b, _)) => {
             any_leaf_pair(a, b, f)
         },
-        (DataType::Map(ka, va), DataType::Map(kb, vb)) => {
-            any_leaf_pair(ka, kb, f) || any_leaf_pair(va, vb, f)
+        (DataType::Map(a), DataType::Map(b)) => {
+            any_leaf_pair(a.key(), b.key(), f) || any_leaf_pair(a.value(), b.value(), f)
         },
         // a map cast to its storage, a list of `key` / `value` structs, and back
-        (DataType::Map(k, v), DataType::List(entries)) => match entries.as_ref() {
+        (DataType::Map(map), DataType::List(entries)) => match entries.as_ref() {
             DataType::Struct(fields) => {
                 fields.iter_field_refs().any(|fb| match fb.name().as_str() {
-                    "key" => any_leaf_pair(k, fb.dtype(), f),
-                    "value" => any_leaf_pair(v, fb.dtype(), f),
+                    "key" => any_leaf_pair(map.key(), fb.dtype(), f),
+                    "value" => any_leaf_pair(map.value(), fb.dtype(), f),
                     _ => false,
                 })
             },
             _ => false,
         },
-        (DataType::List(entries), DataType::Map(k, v)) => match entries.as_ref() {
+        (DataType::List(entries), DataType::Map(map)) => match entries.as_ref() {
             DataType::Struct(fields) => {
                 fields.iter_field_refs().any(|fa| match fa.name().as_str() {
-                    "key" => any_leaf_pair(fa.dtype(), k, f),
-                    "value" => any_leaf_pair(fa.dtype(), v, f),
+                    "key" => any_leaf_pair(fa.dtype(), map.key(), f),
+                    "value" => any_leaf_pair(fa.dtype(), map.value(), f),
                     _ => false,
                 })
             },
@@ -564,7 +563,9 @@ fn any_leaf_pair(
 fn temporal_leaves_are(dtype: &DataType, ticks: &DataType) -> bool {
     match dtype {
         DataType::List(inner) | DataType::Array(inner, _) => temporal_leaves_are(inner, ticks),
-        DataType::Map(k, v) => temporal_leaves_are(k, ticks) && temporal_leaves_are(v, ticks),
+        DataType::Map(map) => {
+            temporal_leaves_are(map.key(), ticks) && temporal_leaves_are(map.value(), ticks)
+        },
         DataType::Struct(fields) => fields
             .iter_field_refs()
             .all(|f| temporal_leaves_are(f.dtype(), ticks)),
@@ -647,15 +648,14 @@ fn relabel_map_zones(s: &Series) -> PolarsResult<Option<Series>> {
     let nested =
         |inner: Series| -> PolarsResult<Series> { Ok(relabel_map_zones(&inner)?.unwrap_or(inner)) };
     Ok(match s.dtype() {
-        DataType::Map(_, _) => {
-            let normal = normalize_dtype(s.dtype());
-            let storage_dtype = normal.map_storage_dtype().ok_or_else(|| {
-                polars_err!(ComputeError: "can't take the storage dtype of the map type {normal}")
-            })?;
+        DataType::Map(_) => {
+            let DataType::Map(normal) = normalize_dtype(s.dtype()) else {
+                unreachable!("normalizing keeps a map a map")
+            };
             // maps inside the entries first: their keys can't be cast either
             let storage = nested(s.map()?.storage().clone())?
-                .cast_with_options(&storage_dtype, CastOptions::Strict)?;
-            let map = MapChunked::try_from_storage(normal, storage.with_name(s.name().clone()))?;
+                .cast_with_options(&normal.storage_dtype(), CastOptions::Strict)?;
+            let map = MapChunked::try_from_storage(&normal, storage.with_name(s.name().clone()))?;
             Some(map.into_series())
         },
         DataType::List(inner) if inner.contains_map() => {
@@ -772,10 +772,10 @@ fn check_numeric_exact(src: &Column, cast: &Column) -> PolarsResult<()> {
 fn check_exact_at(src: &Column, cast: &Column, root: &PlSmallStr) -> PolarsResult<()> {
     let path = |suffix: &str| -> PlSmallStr { format!("{}{suffix}", src.name()).into() };
     match (src.dtype(), cast.dtype()) {
-        (DataType::Map(_, _), DataType::Map(_, _) | DataType::List(_)) => {
+        (DataType::Map(_), DataType::Map(_) | DataType::List(_)) => {
             // a map is a list of `key` / `value` structs: its values are checked as such
             let storage = |c: &Column| -> PolarsResult<Column> {
-                if !matches!(c.dtype(), DataType::Map(_, _)) {
+                if !matches!(c.dtype(), DataType::Map(_)) {
                     return Ok(c.clone());
                 }
                 Ok(c.as_materialized_series()
@@ -800,12 +800,9 @@ fn check_exact_at(src: &Column, cast: &Column, root: &PlSmallStr) -> PolarsResul
             };
             return check_exact_at(&values(src)?, &values(cast)?, root);
         },
-        (DataType::List(_), DataType::Map(key, value)) => {
+        (DataType::List(_), DataType::Map(map)) => {
             // checked as the list of entries, before a repeated key collapses them
-            let entries = DataType::List(Box::new(DataType::new_struct(vec![
-                Field::new("key".into(), key.as_ref().clone()),
-                Field::new("value".into(), value.as_ref().clone()),
-            ])));
+            let entries = map.storage_dtype();
             return match src.cast(&entries) {
                 Ok(entries) => check_exact_at(src, &entries, root),
                 Err(_) => Ok(()),
@@ -1276,7 +1273,7 @@ mod tests {
         ));
         assert!(cast_to_user_schema(&list, &schema, Some(&schema), false, &converted).is_err());
         // a map's values
-        let map = |value: DataType| DataType::Map(Box::new(DataType::String), Box::new(value));
+        let map = |value: DataType| DataType::new_map(DataType::String, value);
         assert!(numeric_to_temporal(
             &map(DataType::Int64),
             &map(DataType::Datetime(TimeUnit::Microseconds, None))
@@ -1354,8 +1351,8 @@ mod tests {
         let keys = Series::new("k".into(), [1_000_000i64]).cast(&etc).unwrap();
         let values = Series::new("v".into(), [1i32]);
         let entries = pack_map_entries(&keys, &values);
-        let dtype = DataType::Map(Box::new(etc.clone()), Box::new(DataType::Int32));
-        let map = MapChunked::try_from_storage(dtype, entries.implode().unwrap().into_series())
+        let dtype = MapDtype::try_new(etc.clone(), DataType::Int32).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, entries.implode().unwrap().into_series())
             .unwrap()
             .into_series()
             .with_name("m".into());
@@ -1373,10 +1370,7 @@ mod tests {
         };
         assert_eq!(
             fields.field_at(0).unwrap().dtype(),
-            &DataType::Map(
-                Box::new(DataType::Datetime(tu, Some(TimeZone::UTC))),
-                Box::new(DataType::Int32)
-            )
+            &DataType::new_map(DataType::Datetime(tu, Some(TimeZone::UTC)), DataType::Int32)
         );
     }
 
@@ -1386,15 +1380,15 @@ mod tests {
         let etc = DataType::Datetime(tu, TimeZone::opt_try_new(Some("Etc/UTC")).unwrap());
         let keys = Series::new("k".into(), [1_000_000i64]).cast(&etc).unwrap();
         let values = Series::new("v".into(), [1i32]);
-        let inner_dtype = DataType::Map(Box::new(etc), Box::new(DataType::Int32));
+        let inner_dtype = MapDtype::try_new(etc, DataType::Int32).unwrap();
         let inner = pack_map_entries(&keys, &values).implode().unwrap();
-        let inner = MapChunked::try_from_storage(inner_dtype.clone(), inner.into_series())
+        let inner = MapChunked::try_from_storage(&inner_dtype, inner.into_series())
             .unwrap()
             .into_series();
         let outer_keys = Series::new("k".into(), ["a"]);
         let entries = pack_map_entries(&outer_keys, &inner);
-        let dtype = DataType::Map(Box::new(DataType::String), Box::new(inner_dtype));
-        let map = MapChunked::try_from_storage(dtype, entries.implode().unwrap().into_series())
+        let dtype = MapDtype::try_new(DataType::String, DataType::Map(inner_dtype)).unwrap();
+        let map = MapChunked::try_from_storage(&dtype, entries.implode().unwrap().into_series())
             .unwrap()
             .into_series();
         let planned = normalize_dtype(map.dtype());

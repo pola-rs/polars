@@ -118,7 +118,7 @@ mod tests {
     use crate::prelude::*;
 
     fn map_dtype() -> DataType {
-        DataType::Map(Box::new(DataType::Boolean), Box::new(DataType::Null))
+        DataType::new_map(DataType::Boolean, DataType::Null)
     }
 
     /// A `Map(Boolean, Null)` chunk with `lens` entries per row; its zeroed keys are allocated
@@ -127,8 +127,9 @@ mod tests {
         let n = lens.iter().sum::<i64>() as usize;
         let entries = StructArray::new(
             map_dtype()
-                .map_entries_dtype()
+                .as_map()
                 .unwrap()
+                .entries_dtype()
                 .to_physical()
                 .to_arrow(CompatLevel::newest()),
             n,
@@ -385,8 +386,8 @@ mod tests {
 
     /// A scalar column repeating one map with `keys`, held in two chunks, over `height` rows.
     fn scalar_map_column(keys: Vec<i32>, height: usize) -> Column {
-        let dtype = DataType::Map(Box::new(DataType::Int32), Box::new(DataType::Null));
-        let entries_dtype = dtype.map_entries_dtype().unwrap();
+        let map = MapDtype::try_new(DataType::Int32, DataType::Null).unwrap();
+        let entries_dtype = map.entries_dtype();
         let entries = |keys: &[i32]| {
             let n = keys.len();
             StructArray::new(
@@ -409,7 +410,7 @@ mod tests {
             )
         };
         assert_eq!(entries.n_chunks(), 2);
-        let value = Scalar::new(dtype, AnyValue::Map(entries));
+        let value = Scalar::new(DataType::Map(map), AnyValue::Map(entries));
         Column::Scalar(ScalarColumn::new("m".into(), value, height))
     }
 
