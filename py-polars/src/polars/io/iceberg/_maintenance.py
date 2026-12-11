@@ -183,8 +183,10 @@ def rewrite_manifests(
             producers[0].commit()
     except _AlreadyCommitted:
         return counts()
-    except CommitStateUnknownException:
-        raise
+    except CommitStateUnknownException as error:
+        if not _landed_despite(error, catalog, table, commit_uuid):
+            raise
+        return counts()
     except Exception as error:
         # not the last request's own refusal: did the rewrite commit?
         if catalog._snapshot_ids and error is not catalog._raised:
@@ -201,6 +203,20 @@ def rewrite_manifests(
             return 0, 0
         raise
     return counts()
+
+
+def _landed_despite(
+    error: Exception, catalog: Any, table: pyiceberg.table.Table, commit_uuid: str
+) -> bool:
+    """Whether a commit landed, for an unknown outcome not of its own request.
+
+    PyIceberg after 0.12 raises one when the refresh for a retry fails.
+    """
+    return (
+        bool(catalog._snapshot_ids)
+        and error is not catalog._raised
+        and _landed(table, commit_uuid)
+    )
 
 
 def _landed(table: pyiceberg.table.Table, commit_uuid: str) -> bool:
@@ -804,11 +820,13 @@ def rewrite_data_files(
     except _AlreadyCommitted:
         landed = True
     except CommitStateUnknownException as error:
-        location, _ = state.written_files_dir()
-        error.add_note(
-            f"the compaction may have landed; data files kept under '{location}'"
-        )
-        raise
+        if not _landed_despite(error, catalog, table, sink_uuid):
+            location, _ = state.written_files_dir()
+            error.add_note(
+                f"the compaction may have landed; data files kept under '{location}'"
+            )
+            raise
+        landed = True
     except Exception as error:
         if catalog._snapshot_ids and error is not catalog._raised:
             # failed after a commit request, not by it
@@ -903,10 +921,15 @@ def _as_compaction(producer: Any) -> None:
             return
         table = producer._transaction._table
         files = producer._deleted_data_files
+        # Its parameters differ between PyIceberg versions.
+        validate_deletes: Any = _validate_no_new_deletes_for_data_files
+        if hasattr(window, "base_id"):
+            # PyIceberg after 0.12 keeps only the id of the starting snapshot.
+            _validate_data_files_exist(table, window.head, files, window.base_id)
+            validate_deletes(table, window.head, files, window.base_id)
+            return
         _validate_data_files_exist(table, window.head, files, window.base)
-        _validate_no_new_deletes_for_data_files(
-            table, window.head, None, files, window.base
-        )
+        validate_deletes(table, window.head, None, files, window.base)
 
     # private in PyIceberg 0.12
     producer._summary = _summary
@@ -1354,20 +1377,23 @@ def _delete_expired_files(
     def delete(paths: list[str]) -> int:
         nonlocal failed
 
-        def one(path: str) -> bool:
+        def one(path: str) -> bool | None:
             # FileIOs drop a query or fragment, and fsspec expands globs: both widen
             # the delete.
             if any(c in path for c in "?#*["):
                 return False
             try:
                 io.delete(path)
+            except FileNotFoundError:
+                # Already gone, as after another writer removed it.
+                return None
             except Exception:
                 return False
             return True
 
-        done = sum(executor.map(one, paths))
-        failed += len(paths) - done
-        return done
+        results = list(executor.map(one, paths))
+        failed += results.count(False)
+        return results.count(True)
 
     def of(kind: DataFileContent) -> list[str]:
         return sorted(path for path, content in files.values() if content == kind)
