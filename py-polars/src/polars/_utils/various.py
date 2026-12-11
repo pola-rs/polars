@@ -206,9 +206,24 @@ def range_to_series(
     return range.alias(name)
 
 
-def range_to_slice(rng: range) -> slice:
-    """Return the given range as an equivalent slice."""
-    return slice(rng.start, rng.stop, rng.step)
+def range_to_slice(rng: range, size: int) -> slice | None:
+    """Return an equivalent slice, or None if positional indexing is needed."""
+    if not rng:
+        return slice(0, 0)
+
+    start, last, step = rng[0], rng[-1], rng.step
+    if min(start, last) < -size or max(start, last) >= size:
+        return None
+    if (start < 0) != (last < 0):
+        return None
+
+    if start < 0:
+        start += size
+        last += size
+    if start == last:
+        return slice(start, start + 1)
+    stop = last + step
+    return slice(start, None if step < 0 and stop < 0 else stop, step)
 
 
 def _in_notebook() -> bool:

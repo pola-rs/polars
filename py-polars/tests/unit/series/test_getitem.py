@@ -40,13 +40,39 @@ def test_series_getitem(
         (range(2), [1, 2]),
         (range(1, 4), [2, 3, 4]),
         (range(3, 0, -2), [4, 2]),
+        (range(3, -1, -1), [4, 3, 2, 1]),
+        (range(3, -2, -2), [4, 2, 4]),
+        (range(-2, 0), [3, 4]),
+        (range(-2, 2), [3, 4, 1, 2]),
+        (range(2, -3, -1), [3, 2, 1, 4, 3]),
+        (range(-4, 0), [1, 2, 3, 4]),
+        (range(-1, -5, -1), [4, 3, 2, 1]),
+        (range(0, 6, 3), [1, 4]),
+        (range(0, 10**100, 10**100), [1]),
+        (range(-1, -(10**100), -(10**100)), [4]),
+        (range(0), []),
+        (range(3, 0), []),
     ],
 )
 def test_series_getitem_range(rng: range, expected_values: list[int]) -> None:
     s = pl.Series([1, 2, 3, 4])
     result = s[rng]
-    expected = pl.Series(expected_values)
+    expected = pl.Series(expected_values, dtype=s.dtype)
     assert_series_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("rng", "error"),
+    [
+        (range(4, 6), pl.exceptions.OutOfBoundsError),
+        (range(5), pl.exceptions.OutOfBoundsError),
+        (range(-5, -4), pl.exceptions.InvalidOperationError),
+    ],
+)
+def test_series_getitem_range_out_of_bounds(rng: range, error: type[Exception]) -> None:
+    s = pl.Series([1, 2, 3, 4])
+    with pytest.raises(error):
+        s[rng]
 
 
 @pytest.mark.parametrize(
@@ -68,7 +94,8 @@ def test_series_getitem_boolean_mask(mask: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "input", [[], (), pl.Series(dtype=pl.Int64), np.array([], dtype=np.uint32)]
+    "input",
+    [[], (), range(0), pl.Series(dtype=pl.Int64), np.array([], dtype=np.uint32)],
 )
 def test_series_getitem_empty_inputs(input: Any) -> None:
     s = pl.Series("a", ["x", "y", "z"], dtype=pl.String)
