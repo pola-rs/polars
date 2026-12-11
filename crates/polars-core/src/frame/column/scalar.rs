@@ -214,28 +214,39 @@ impl ScalarColumn {
     ///
     /// Returns whether that was possible. `self` is left untouched when it was not.
     pub fn try_append(&mut self, other: &Self) -> bool {
-        // Unequal dtypes either need a cast or must raise.
-        if self.dtype() != other.dtype() {
-            return false;
-        }
-
-        // The value of a length-0 column is unspecified, so it takes on the other's.
-        if other.is_empty() {
-            return true;
-        }
-        if self.is_empty() {
+        // The value of a length-0 column is unspecified, so it takes on the other's, along with
+        // its materialized series.
+        if self.is_empty() && !other.is_empty() && self.dtype() == other.dtype() {
             let name = std::mem::take(&mut self.name);
             *self = other.clone();
             self.rename(name);
             return true;
         }
 
-        // For objects `==` calls into Python, and equal objects need not be the same value.
-        if self.dtype().contains_objects() || self.scalar.value() != other.scalar.value() {
+        self.try_append_scalar(&other.scalar, other.length)
+    }
+
+    /// Append `length` rows of `scalar` to `self`, keeping it unmaterialized.
+    ///
+    /// Returns whether that was possible. `self` is left untouched when it was not.
+    pub fn try_append_scalar(&mut self, scalar: &Scalar, length: usize) -> bool {
+        // Unequal dtypes either need a cast or must raise.
+        if self.dtype() != scalar.dtype() {
             return false;
         }
 
-        self.length += other.length;
+        if length == 0 {
+            return true;
+        }
+        // The value of a length-0 column is unspecified, so it takes on the appended one.
+        if self.is_empty() {
+            self.scalar = scalar.clone();
+        } else if self.dtype().contains_objects() || self.scalar.value() != scalar.value() {
+            // For objects `==` calls into Python, and equal objects need not be the same value.
+            return false;
+        }
+
+        self.length += length;
         self.materialized.take();
         true
     }
