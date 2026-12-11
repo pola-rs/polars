@@ -1192,6 +1192,16 @@ def test_list_sample_scalar_column_draws_per_row() -> None:
     assert crossed.select(draws).collect().item() > 100
 
 
+def test_list_sample_seeded_scalar_column_evaluated_once() -> None:
+    values = list(range(1000))
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(values))
+    out = df.select(pl.col("x").list.sample(fraction=1.0, seed=7))
+    # Equal lists get the same draw, so the result is one list that is repeated.
+    assert out.estimated_size() == pl.Series([values]).estimated_size()
+    assert out.height == 500
+    assert out.n_unique() == 1
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3

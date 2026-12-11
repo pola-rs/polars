@@ -26,8 +26,8 @@ pub struct ApplyExpr {
     is_fallible: bool,
     /// Per-group scalar inputs may be broadcast, see `inputs_are_row_wise` in the planner.
     row_wise_inputs: bool,
-    /// The function may give another value on each call, so it is evaluated for every row.
-    is_nondeterministic: bool,
+    /// Equal rows may get different results in one call, so constant inputs are not evaluated once.
+    varies_per_row: bool,
 
     /// Output field of the expression excluding potential aggregation.
     output_field: Field,
@@ -47,7 +47,7 @@ impl ApplyExpr {
         function_operates_on_scalar: bool,
         is_fallible: bool,
         row_wise_inputs: bool,
-        is_nondeterministic: bool,
+        varies_per_row: bool,
     ) -> Self {
         debug_assert!(
             !options.is_length_preserving()
@@ -68,7 +68,7 @@ impl ApplyExpr {
             output_field: non_aggregated_output_field,
             is_fallible,
             row_wise_inputs,
-            is_nondeterministic,
+            varies_per_row,
         }
     }
 
@@ -527,7 +527,7 @@ impl PhysicalExpr for ApplyExpr {
 
         // If the function is elementwise and all columns are scalar
         // we can only evaluate once and then broadcast.
-        let constant_len = if self.flags.is_elementwise() && !self.is_nondeterministic {
+        let constant_len = if self.flags.is_elementwise() && !self.varies_per_row {
             constant_broadcast_len(&inputs)
         } else {
             None

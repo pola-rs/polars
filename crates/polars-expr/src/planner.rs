@@ -720,8 +720,6 @@ fn create_physical_expr_inner(
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
             let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
-            let is_nondeterministic =
-                is_inherently_nondeterministic_top_level(expr_arena.get(expression));
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
@@ -735,7 +733,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 is_fallible,
                 inputs_are_row_wise(&function),
-                is_nondeterministic,
+                varies_per_row(&function),
             )))
         },
 
@@ -813,6 +811,20 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
         F::Boolean(IRBooleanFunction::IsClose { .. }) => true,
         #[cfg(feature = "concat_str")]
         F::StringExpr(IRStringFunction::ConcatHorizontal { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether the function can give equal rows different results within one call, which a result
+/// that only changes between calls (`DynamicPred`) doesn't.
+fn varies_per_row(function: &IRFunctionExpr) -> bool {
+    match function {
+        #[cfg(feature = "list_sample")]
+        IRFunctionExpr::ListExpr(IRListFunction::Sample { seed: None, .. }) => true,
+        #[cfg(feature = "ffi_plugin")]
+        IRFunctionExpr::FfiPlugin {
+            is_deterministic, ..
+        } => !is_deterministic,
         _ => false,
     }
 }
