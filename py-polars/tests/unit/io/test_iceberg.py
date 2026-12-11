@@ -282,6 +282,26 @@ def new_iceberg_table(
     ), catalog
 
 
+def edited_iceberg_table(
+    tbl: pyiceberg.table.Table,
+    catalog: SqlCatalog,
+    edit: Callable[[dict[str, Any]], None],
+) -> pyiceberg.table.Table:
+    """`tbl` with its metadata JSON changed by `edit`, as another engine may write it.
+
+    PyIceberg after 0.12 refuses to create or commit some of these tables.
+    """
+    path = Path(tbl.metadata_location.removeprefix("file://"))
+    metadata = json.loads(path.read_text())
+    edit(metadata)
+    edited = path.with_name(f"00001-{uuid.uuid4()}.metadata.json")
+    edited.write_text(json.dumps(metadata))
+    namespace, name = tbl.name()
+    return catalog.register_table(
+        (namespace, f"{name}_edited"), format_file_uri_iceberg(edited)
+    )
+
+
 def nested_field_by_path(
     field_path: list[str], field_ids: Iterator[int]
 ) -> NestedField:
@@ -2481,10 +2501,19 @@ def test_sink_iceberg_sort_order_unknown_transform_rejected(tmp_path: Path) -> N
     from pyiceberg.exceptions import ValidationError
     from pyiceberg.transforms import UnknownTransform
 
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "id", LongType())),
-        sort_order=SortOrder(SortField(1, UnknownTransform("future"))),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    order = SortOrder(SortField(1, UnknownTransform("future")), order_id=1)
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "sort-orders": [order.model_dump(mode="json", by_alias=True)],
+                "default-sort-order-id": 1,
+            }
+        ),
     )
     with pytest.raises(ValidationError, match="Invalid source field"):
         pl.LazyFrame({"id": [1]}).sink_iceberg(tbl, mode="append")
@@ -3089,6 +3118,7 @@ def test_sink_iceberg_partitioned_allows_bounds_metrics_override(
 def test_sink_iceberg_partitioned_nested_source_name_collision(
     tmp_path: Path, nested_metrics_mode: str | None
 ) -> None:
+    from pyiceberg.conversions import from_bytes
     from pyiceberg.table import TableProperties
 
     tbl, _ = new_iceberg_table(
@@ -3132,14 +3162,13 @@ def test_sink_iceberg_partitioned_nested_source_name_collision(
         top_level_source_id in (data_file.lower_bounds or {})
         for data_file in data_files
     )
-    assert all(
-        nested_source_id not in (data_file.lower_bounds or {})
-        for data_file in data_files
-    )
-    assert all(
-        nested_source_id not in (data_file.upper_bounds or {})
-        for data_file in data_files
-    )
+    # PyIceberg after 0.12 keeps bounds of nested columns. These are `b.a`'s, not `a`'s.
+    for data_file in data_files:
+        for bounds in (data_file.lower_bounds or {}, data_file.upper_bounds or {}):
+            if nested_source_id in bounds:
+                assert nested_metrics_mode is None
+                value = from_bytes(LongType(), bounds[nested_source_id])
+                assert value == data_file.partition[0]
     if nested_metrics_mode == "none":
         assert all(
             nested_source_id not in (data_file.value_counts or {})
@@ -3253,10 +3282,19 @@ def test_sink_iceberg_partitioned_unsupported_transform(
     transform: Any,
     values: list[Any],
 ) -> None:
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "a", iceberg_type)),
-        partition_spec=PartitionSpec(PartitionField(1, 1000, transform, "part")),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", iceberg_type))
+    )
+    spec = PartitionSpec(PartitionField(1, 1000, transform, "part"))
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "partition-specs": [spec.model_dump(mode="json", by_alias=True)],
+                "last-partition-id": 1000,
+            }
+        ),
     )
 
     with pytest.raises(NotImplementedError, match="partition transform"):
@@ -6867,14 +6905,6 @@ def test_scan_iceberg_nested_column_cast_deletion_rename(tmp_path: Path) -> None
 
 
 @pytest.mark.write_disk
-@pytest.mark.xfail(
-    reason="""\
-[Upstream Issue]
-PyIceberg writes NULL as empty lists into the Parquet file.
-* Issue on Polars repo - https://github.com/pola-rs/polars/issues/23715
-* Issue on PyIceberg repo - https://github.com/apache/iceberg-python/issues/2246
-"""
-)
 def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
     catalog = SqlCatalog(
         "default",
@@ -7011,6 +7041,13 @@ def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
 
     tbl.append(arrow_tbl)
 
+    path = next(iter(tbl.scan().plan_files())).file.file_path
+    written = pq.read_table(path.removeprefix("file://"))["column_1"].to_pylist()
+    if written[4] == []:
+        pytest.xfail(
+            "PyIceberg 0.12 writes NULL as empty lists: "
+            "apache/iceberg-python#2246, pola-rs/polars#23715"
+        )
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="pyiceberg").collect(), df)
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="native").collect(), df)
 
@@ -7234,17 +7271,13 @@ def test_fill_missing_fields_with_identity_partition_values(
         ),
     )
 
-    if not exclude_uuid:
-        # Note: If this starts working one day we can include it in tests.
-        with pytest.raises(
-            pa.ArrowNotImplementedError,
-            match=r"Keys of type extension<arrow\.uuid>",
-        ):
-            tbl.append(arrow_tbl)
-
+    try:
+        tbl.append(arrow_tbl)
+    except pa.ArrowNotImplementedError as e:
+        # PyIceberg 0.12 cannot partition by a UUID column.
+        if exclude_uuid or "Keys of type extension<arrow.uuid>" not in str(e):
+            raise
         return
-
-    tbl.append(arrow_tbl)
 
     expect = table_data.polars_df
 
@@ -7363,8 +7396,14 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
         schema=pl.Schema(iceberg_schema.as_arrow()),
     ).write_iceberg(tbl, mode="append")
 
+    # The value each partition spec's file was written with. PyIceberg after 0.12
+    # lists the files in another order.
+    written = {0: 300, 1: 301, 2: None}
+    filled = []
     for i, data_file in enumerate(tbl.scan().plan_files()):
         p = data_file.file.file_path.removeprefix("file://")
+        value = written[data_file.file.spec_id]
+        filled.append(None if value is None else {"struct_2": {"field_1": value}})
 
         pq.write_table(
             pa.Table.from_pydict(
@@ -7380,11 +7419,7 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
             pl.Series("height_provider", [0, 1, 2], dtype=pl.Int32),
             pl.Series(
                 "struct_1",
-                [
-                    None,
-                    {"struct_2": {"field_1": 301}},
-                    {"struct_2": {"field_1": 300}},
-                ],
+                filled,
                 dtype=pl.Struct({"struct_2": pl.Struct({"field_1": pl.Int64})}),
             ),
         ]
