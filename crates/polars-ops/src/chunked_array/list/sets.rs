@@ -312,6 +312,14 @@ fn binary(
     }
 }
 
+/// Validity of `arr`, with a single row repeated to `len` rows.
+fn broadcast_validity(arr: &ListArray<i64>, len: usize) -> Option<Bitmap> {
+    match arr.validity() {
+        Some(v) if arr.len() == 1 => (!v.get_bit(0)).then(|| Bitmap::new_zeroed(len)),
+        v => v.cloned(),
+    }
+}
+
 fn array_set_operation(
     a: &ListArray<i64>,
     b: &ListArray<i64>,
@@ -324,8 +332,18 @@ fn array_set_operation(
     let values_b = b.values();
     assert_eq!(values_a.dtype(), values_b.dtype());
 
+    // The kernels read the first row; an empty chunk (e.g. after a filter) has none.
+    if a.is_empty() || b.is_empty() {
+        let dtype = ListArray::<i64>::default_datatype(values_a.dtype().clone());
+        return Ok(ListArray::new_empty(dtype));
+    }
+
     let dtype = values_b.dtype();
-    let validity = combine_validities_and(a.validity(), b.validity());
+    let len = a.len().max(b.len());
+    let validity = combine_validities_and(
+        broadcast_validity(a, len).as_ref(),
+        broadcast_validity(b, len).as_ref(),
+    );
 
     match dtype {
         ArrowDataType::Utf8View => {
