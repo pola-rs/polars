@@ -1121,6 +1121,10 @@ fn fuse_drops(
 
             let input_schema = input_node.output_schema_mut(0);
             *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
+        } else if let PhysNodeKind::InMemorySource { df, .. } = input_node.kind_mut() {
+            *df = Arc::new(df.select(columns.keys().cloned()).unwrap());
+            let input_schema = input_node.output_schema_mut(0);
+            *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
         } else if let PhysNodeKind::MultiScan {
             predicate: Some(_),
             output_schema_after_predicate,
