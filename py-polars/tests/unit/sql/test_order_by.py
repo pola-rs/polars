@@ -259,6 +259,30 @@ def test_order_by_errors() -> None:
     ):
         df.sql("SELECT * FROM self ORDER BY -1")
 
+    with pytest.raises(
+        SQLInterfaceError,
+        match="ORDER BY ordinal value must refer to a valid column; found 0",
+    ):
+        df.sql("SELECT * FROM self ORDER BY 0")
+
+    with pytest.raises(
+        SQLSyntaxError,
+        match=r"ORDER BY ordinal value must be a positive integer; found 2\.5",
+    ):
+        df.sql("SELECT * FROM self ORDER BY 2.5")
+
+
+def test_order_by_parenthesized_ordinal() -> None:
+    df = pl.DataFrame({"a": ["w", "x", "y", "z"], "b": [3, 1, 4, 2]})
+    for query in (
+        "SELECT * FROM self ORDER BY (2)",
+        "SELECT * FROM self ORDER BY ((2)) DESC",
+    ):
+        assert_sql_matches(df, query=query, compare_with=["duckdb", "sqlite"])
+    # a parameter is a value, as in PostgreSQL
+    res = df.sql("SELECT * FROM self ORDER BY ($1), b", params=[2])
+    assert res["b"].to_list() == [1, 2, 3, 4]
+
 
 @pytest.mark.parametrize(
     "query",

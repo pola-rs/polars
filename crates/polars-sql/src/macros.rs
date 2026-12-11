@@ -9,10 +9,11 @@ use std::sync::{Arc, RwLock};
 use polars_core::prelude::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
-    CastKind, Expr as SQLExpr, Function as SQLFunction, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, OrderByExpr, Query, Select,
-    SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Value as SQLValue,
-    Visit, VisitMut, Visitor, VisitorMut,
+    CastKind, Distinct, Expr as SQLExpr, Function as SQLFunction, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByExpr,
+    OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor,
+    TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
@@ -105,6 +106,20 @@ impl Macros {
         or_replace: bool,
         overloads: Vec<MacroOverload>,
     ) -> PolarsResult<()> {
+        let mut overloads = overloads;
+        for overload in &mut overloads {
+            match &mut overload.body {
+                MacroBody::Expr(expr) => unparenthesize_positions(expr.as_mut()),
+                MacroBody::Table(query) => unparenthesize_positions(query.as_mut()),
+            }
+            for default in overload
+                .params
+                .iter_mut()
+                .filter_map(|p| p.default.as_mut())
+            {
+                unparenthesize_positions(default);
+            }
+        }
         let mut map = self.map(table).write().unwrap();
         let key = name.value.to_lowercase();
         polars_ensure!(
@@ -1062,6 +1077,79 @@ impl<'a> ParamReplacer<'a> {
         // The lambdas of the value are placed in the lambdas of the body around it.
         shift_lambda_elements(&mut value, self.call_depth, self.lambdas.depth);
         ControlFlow::Continue(Some(value))
+    }
+}
+
+/// Writes each number in parentheses that is a whole ORDER BY, GROUP BY or DISTINCT ON item,
+/// `(2)`, as `2`: a position, as in PostgreSQL. Done when parsing, so that the number a macro
+/// call returns, which is parenthesized, and a parameter in parentheses stay values.
+pub(crate) fn unparenthesize_positions<T: VisitMut>(node: &mut T) {
+    visit_key_items(node, unparenthesize_number);
+}
+
+/// Writes each number in parentheses left in a whole ORDER BY, GROUP BY or DISTINCT ON item, the
+/// value of a macro call or parameter, as `+(2)`, so that SQL printed from `node` and parsed
+/// again reads it as a value, not a position.
+pub(crate) fn mark_key_values<T: VisitMut>(node: &mut T) {
+    visit_key_items(node, |expr| {
+        if matches!(expr, SQLExpr::Nested(_)) && is_signed_number(strip_nested(expr)) {
+            let value = std::mem::replace(expr, SQLExpr::value(SQLValue::Null));
+            *expr = SQLExpr::UnaryOp {
+                op: SQLUnaryOperator::Plus,
+                expr: Box::new(value),
+            };
+        }
+    });
+}
+
+/// Applies `f` to each whole ORDER BY, GROUP BY and DISTINCT ON item in `node`.
+fn visit_key_items<T: VisitMut>(node: &mut T, f: fn(&mut SQLExpr)) {
+    struct KeyItems(fn(&mut SQLExpr));
+    impl VisitorMut for KeyItems {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            if let Some(OrderBy {
+                kind: OrderByKind::Expressions(items),
+                ..
+            }) = &mut query.order_by
+            {
+                items.iter_mut().for_each(|item| (self.0)(&mut item.expr));
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+            if let GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
+                exprs.iter_mut().for_each(self.0);
+            }
+            if let Some(Distinct::On(exprs)) = &mut select.distinct {
+                exprs.iter_mut().for_each(self.0);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = dyn_visit::visit_mut(node, &mut KeyItems(f));
+}
+
+fn unparenthesize_number(expr: &mut SQLExpr) {
+    if matches!(expr, SQLExpr::Nested(_)) && is_signed_number(strip_nested(expr)) {
+        *expr = strip_nested(expr).clone();
+    }
+}
+
+/// A number literal, possibly negated.
+fn is_signed_number(expr: &SQLExpr) -> bool {
+    match expr {
+        SQLExpr::Value(ValueWithSpan {
+            value: SQLValue::Number(..),
+            ..
+        }) => true,
+        SQLExpr::UnaryOp {
+            op: SQLUnaryOperator::Minus,
+            expr,
+        } => is_signed_number(strip_nested(expr)),
+        _ => false,
     }
 }
 

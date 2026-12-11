@@ -218,6 +218,23 @@ impl<V: ViewType + ?Sized> BinaryViewArrayGenericBuilder<V> {
         idx
     }
 
+    /// Resolves [`ShareStrategy::IfNotLarger`] for appending `views` of `other`.
+    fn share_if_not_larger(
+        other: &BinaryViewArrayGeneric<V>,
+        views: impl IntoIterator<Item = View>,
+    ) -> ShareStrategy {
+        let copied_bytes = views
+            .into_iter()
+            .filter(|view| view.length > View::MAX_INLINE_SIZE)
+            .map(|view| view.length as usize)
+            .sum::<usize>();
+        if copied_bytes >= other.total_buffer_len() {
+            ShareStrategy::Always
+        } else {
+            ShareStrategy::Never
+        }
+    }
+
     /// The views are first copied as they are, so that a gather can have many loads in flight,
     /// and then translated to buffers of this builder.
     unsafe fn extend_views_dedup_ignore_validity(
@@ -349,6 +366,11 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                         other.data_buffers(),
                     );
                 },
+                ShareStrategy::IfNotLarger => {
+                    let other_views = &other.views()[start..start + length];
+                    let share = Self::share_if_not_larger(other, other_views.iter().copied());
+                    return self.subslice_extend(other, start, length, share);
+                },
             }
         }
 
@@ -397,6 +419,15 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                         other.data_buffers(),
                     );
                 },
+                ShareStrategy::IfNotLarger => {
+                    let other_views = &other.views()[start..start + length];
+                    let repeated_views = other_views
+                        .iter()
+                        .flat_map(|view| std::iter::repeat_n(*view, repeats));
+                    let share = Self::share_if_not_larger(other, repeated_views);
+                    return self
+                        .subslice_extend_each_repeated(other, start, length, repeats, share);
+                },
             }
         }
 
@@ -443,6 +474,14 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                         .map(|idx| *other_view_slice.get_unchecked(*idx as usize));
                     self.extend_views_dedup_ignore_validity(other_views, other.data_buffers());
                 },
+                ShareStrategy::IfNotLarger => {
+                    let other_view_slice = other.views().as_slice();
+                    let other_views = idxs
+                        .iter()
+                        .map(|idx| *other_view_slice.get_unchecked(*idx as usize));
+                    let share = Self::share_if_not_larger(other, other_views);
+                    return self.gather_extend(other, idxs, share);
+                },
             }
         }
 
@@ -487,6 +526,17 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
                             .unwrap_or_default()
                     });
                     self.extend_views_dedup_ignore_validity(other_views, other.data_buffers());
+                },
+                ShareStrategy::IfNotLarger => {
+                    let other_view_slice = other.views().as_slice();
+                    let other_views = idxs.iter().map(|idx| {
+                        other_view_slice
+                            .get(*idx as usize)
+                            .copied()
+                            .unwrap_or_default()
+                    });
+                    let share = Self::share_if_not_larger(other, other_views);
+                    return self.opt_gather_extend(other, idxs, share);
                 },
             }
         }
