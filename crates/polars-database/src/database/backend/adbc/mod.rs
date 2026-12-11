@@ -121,7 +121,7 @@ impl AdbcBackend {
             secrets.retain(|s| !s.is_empty());
             secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
             secrets.dedup();
-            e.wrap_msg(|m| redact(m, &secrets))
+            e.redact_msg(|m| redact(m, &secrets))
         })
     }
 }
