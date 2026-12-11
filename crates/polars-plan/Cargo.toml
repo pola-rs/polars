@@ -232,7 +232,6 @@ find_many = []
 month_start = []
 month_end = []
 offset_by = []
-allow_unused = ["polars-io/allow_unused"]
 
 bigidx = ["polars-core/bigidx", "polars-utils/bigidx", "dtype-i128"]
 polars_cloud_client = ["serde"]
