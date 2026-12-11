@@ -148,3 +148,66 @@ impl ListBuilderTrait for ListBinaryChunkedBuilder {
         self.fast_explode
     }
 }
+
+pub struct ListBinaryOffsetChunkedBuilder {
+    builder: LargeListBinaryBuilder,
+    field: Field,
+    fast_explode: bool,
+}
+
+impl ListBinaryOffsetChunkedBuilder {
+    pub fn new(name: PlSmallStr, capacity: usize, values_capacity: usize) -> Self {
+        let values = MutableBinaryArray::with_capacities(capacity, values_capacity);
+        let builder = LargeListBinaryBuilder::new_with_capacity(values, capacity);
+        let field = Field::new(name, DataType::List(Box::new(DataType::BinaryOffset)));
+
+        ListBinaryOffsetChunkedBuilder {
+            builder,
+            field,
+            fast_explode: true,
+        }
+    }
+
+    pub(crate) fn append(&mut self, ca: &BinaryOffsetChunked) {
+        if ca.is_empty() {
+            self.fast_explode = false;
+        }
+        for arr in ca.downcast_iter() {
+            if arr.null_count() == 0 {
+                self.builder.mut_values().extend_values(arr.values_iter());
+            } else {
+                self.builder.mut_values().extend_trusted_len(arr.iter())
+            }
+        }
+        self.builder.try_push_valid().unwrap();
+    }
+}
+
+impl ListBuilderTrait for ListBinaryOffsetChunkedBuilder {
+    #[inline]
+    fn append_null(&mut self) {
+        self.fast_explode = false;
+        self.builder.push_null();
+    }
+
+    fn append_series(&mut self, s: &Series) -> PolarsResult<()> {
+        if s.is_empty() {
+            self.fast_explode = false;
+        }
+        let ca = s.binary_offset()?;
+        self.append(ca);
+        Ok(())
+    }
+
+    fn field(&self) -> &Field {
+        &self.field
+    }
+
+    fn inner_array(&mut self) -> ArrayRef {
+        self.builder.as_box()
+    }
+
+    fn fast_explode(&self) -> bool {
+        self.fast_explode
+    }
+}
