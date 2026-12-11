@@ -71,7 +71,9 @@ from pyiceberg.types import (
 )
 
 import polars as pl
+from polars._plr import PyLazyFrame
 from polars._utils.various import parse_version
+from polars._utils.wrap import wrap_ldf
 from polars.io._expand_paths import _expand_paths
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
@@ -214,6 +216,14 @@ def new_iceberg_scan_resolver(
         use_metadata_statistics=True,
         fast_deletion_count=False,
         use_pyiceberg_filter=True,
+    )
+
+
+def scan_resolved_heavy(tbl: pyiceberg.table.Table) -> pl.LazyFrame:
+    return wrap_ldf(
+        PyLazyFrame.new_from_dataset_object(
+            new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
+        )
     )
 
 
@@ -8943,9 +8953,6 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Pruning must preserve renamed columns, which Iceberg maps by field ID.
-    from polars._plr import PyLazyFrame
-    from polars._utils.wrap import wrap_ldf
-
     catalog = SqlCatalog(
         "default",
         uri="sqlite:///:memory:",
@@ -8971,13 +8978,11 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
 
     plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
 
-    lf = wrap_ldf(
-        PyLazyFrame.new_from_dataset_object(
-            new_iceberg_scan_resolver(tbl), resolve_heavy_sources=4
-        )
-    )
+    lf = scan_resolved_heavy(tbl).select("new")
 
-    assert lf.select("new").collect().to_series().to_list() == [1, 2, 3]
+    assert lf.collect().to_series().to_list() == [1, 2, 3]
+    # 1 of 2 columns kept.
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 1)]]
 
 
 def _count_opens(
@@ -11114,6 +11119,122 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
     lf = pl.scan_iceberg(tbl)
     assert_frame_equal(lf.collect(), expect)
     assert_frame_equal(lf.filter(pl.col("b") == 2).collect(), expect.tail(1))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "n_columns"),
+    [
+        (lambda lf: lf.filter(pl.col("a") > 4).select("b"), 2),  # swapped renames
+        (lambda lf: lf.select("c"), 0),  # added later
+        (lambda lf: lf.select(pl.len()), 0),  # all pruned
+    ],
+)
+def test_scan_iceberg_pruned_metadata_by_field_id(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    n_columns: int,
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "b", LongType()),
+            NestedField(3, "d", LongType()),
+        ),
+    )
+    pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6], "d": [7, 8, 9]}).write_iceberg(
+        tbl, mode="append"
+    )
+    # Swap a <-> b, then add c.
+    for old, new in [("a", "tmp"), ("b", "a"), ("tmp", "b")]:
+        with tbl.update_schema() as update:
+            update.rename_column(old, new)
+    with tbl.update_schema() as update:
+        update.add_column("c", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    q = query(scan_resolved_heavy(tbl))
+    expected = q.collect()
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    assert_frame_equal(q.collect(), expected)
+    assert q._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_pruned_metadata_without_field_ids(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Files without field IDs (e.g. `add_files`) are left unpruned.
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "b", LongType()),
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(
+        pa.table(
+            {"a": pa.array([1, 2], pa.int64()), "b": pa.array([3, 4], pa.int64())}
+        ),
+        path,
+    )
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "renamed")
+    tbl = catalog.load_table(tbl.name())
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    lf = scan_resolved_heavy(tbl).select("renamed")
+
+    assert_frame_equal(lf.collect(), pl.DataFrame({"renamed": [1, 2]}))
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("extra_columns", "n_columns"), [("raise", 2), ("ignore", 1)])
+def test_scan_parquet_pruned_metadata_mapped_extra_columns(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    extra_columns: Literal["raise", "ignore"],
+    n_columns: int,
+) -> None:
+    # extra_columns='raise' must still see `a`, which is not in the mapping.
+    def field(name: str, id: int) -> pa.Field:
+        return pa.field(name, pa.int64(), metadata={"PARQUET:field_id": str(id)})
+
+    path = tmp_path / "x.parquet"
+    pq.write_table(
+        pa.table(
+            {"a": [1], "b": [2]}, schema=pa.schema([field("a", 1), field("b", 2)])
+        ),
+        path,
+    )
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    lf = pl.scan_parquet(
+        path,
+        _column_mapping=(
+            "iceberg-column-mapping",
+            pa.schema([field("b", 2), field("c", 3)]),
+        ),
+        extra_columns=extra_columns,
+        missing_columns="insert",
+    ).select("b")
+
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, n_columns)]]
+    with (
+        pytest.raises(pl.exceptions.SchemaError, match="extra column")
+        if extra_columns == "raise"
+        else contextlib.nullcontext()
+    ):
+        assert_frame_equal(lf.collect(), pl.DataFrame({"b": [2]}))
 
 
 @pytest.mark.write_disk
