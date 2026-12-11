@@ -42,7 +42,7 @@ impl ExtraKeysCheck {
 pub(crate) struct CoreJsonReader<'a> {
     reader_bytes: Option<ReaderBytes<'a>>,
     n_rows: Option<usize>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     n_threads: Option<usize>,
     sample_size: usize,
     chunk_size: NonZeroUsize,
@@ -58,7 +58,7 @@ impl<'a> CoreJsonReader<'a> {
     pub(crate) fn new(
         reader_bytes: ReaderBytes<'a>,
         n_rows: Option<usize>,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         schema_overwrite: Option<&Schema>,
         n_threads: Option<usize>,
         sample_size: usize,
@@ -319,8 +319,8 @@ pub fn parse_ndjson(
 
     // Map columns are parsed in source order and decoded after deserialization.
     let has_map = schema.iter_values().any(|dt| dt.contains_map());
-    let guide_dtype = has_map
-        .then(|| DataType::Struct(schema.iter_fields().collect()).to_arrow(CompatLevel::newest()));
+    let guide_dtype =
+        has_map.then(|| DataType::Struct(schema.clone().into()).to_arrow(CompatLevel::newest()));
     let guide = guide_dtype.as_ref().map(TapeGuide::new);
     let decode_schema: Option<Schema> = has_map.then(|| {
         schema

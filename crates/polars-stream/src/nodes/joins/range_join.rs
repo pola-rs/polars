@@ -52,8 +52,8 @@ pub struct RangeJoinNode {
 struct RangeJoinParams {
     /// The schemas of the columns that are output: without the temporary key columns, which are
     /// never gathered.
-    point_schema: SchemaRef,
-    interval_schema: SchemaRef,
+    point_schema: Arc<Schema>,
+    interval_schema: Arc<Schema>,
     payloads: Option<(JoinPayload, JoinPayload)>,
     point_on: PlSmallStr,
     point_tmp_key_col: Option<PlSmallStr>,
@@ -83,9 +83,9 @@ impl RangeJoinParams {
 impl RangeJoinNode {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left_schema: SchemaRef,
-        right_schema: SchemaRef,
-        projected_output: Option<&SchemaRef>,
+        left_schema: Arc<Schema>,
+        right_schema: Arc<Schema>,
+        projected_output: Option<&Arc<Schema>>,
         left_on: Vec<PlSmallStr>,
         right_on: Vec<PlSmallStr>,
         tmp_left_key_cols: Vec<Option<PlSmallStr>>,
@@ -186,7 +186,7 @@ impl RangeJoinNode {
                 (point, interval)
             }
         });
-        let without_tmp = |schema: SchemaRef, tmp_cols: &[&Option<PlSmallStr>]| {
+        let without_tmp = |schema: Arc<Schema>, tmp_cols: &[&Option<PlSmallStr>]| {
             let mut schema = (*schema).clone();
             for col in tmp_cols.iter().copied().flatten() {
                 schema.shift_remove(col);

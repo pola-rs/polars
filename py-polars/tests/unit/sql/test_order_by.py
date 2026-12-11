@@ -6,6 +6,7 @@ import pytest
 
 import polars as pl
 from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.testing import assert_frame_equal
 from tests.unit.sql.asserts import assert_sql_matches
 
 
@@ -450,3 +451,277 @@ def test_order_by_aggregate_expression() -> None:
 def test_order_by_values(query: str, expected: list[int]) -> None:
     res = pl.SQLContext().execute(query, eager=True)
     assert res["column_0"].to_list() == expected
+
+
+@pytest.mark.parametrize(
+    "agg",
+    [
+        "QUANTILE_CONT(x, 0.5)",
+        "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x)",
+        "CORR(x, y)",
+        "COVAR_SAMP(x, y)",
+        "MAX_BY(s, x)",
+        "APPROX_COUNT_DISTINCT(x)",
+        "COALESCE(CORR(x, y), 0) * 2",
+    ],
+)
+@pytest.mark.parametrize(
+    ("select", "order_by", "offset"),
+    [
+        ("{agg} AS a", "1", 0),
+        ("COUNT(*) AS n, {agg} AS a", "n DESC", 0),
+        ("{agg} AS a", "x DESC", 0),
+        ("{agg} AS a", "1", 1),
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_order_by_ungrouped_aggregate_29118(
+    agg: str, select: str, order_by: str, offset: int, empty: bool
+) -> None:
+    df = pl.DataFrame(
+        {"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 1.0, 4.0, 3.0], "s": list("abcd")}
+    )
+    if empty:
+        df = df.clear()
+    query = f"SELECT {select.format(agg=agg)} FROM self"
+    expected = df.sql(query)
+    assert expected.height == 1
+    assert_frame_equal(
+        df.sql(f"{query} ORDER BY {order_by} OFFSET {offset}"), expected.slice(offset)
+    )
+
+
+def test_order_by_ungrouped_aggregate_in_scalar_subquery_29118() -> None:
+    frames = {"t": pl.DataFrame({"k": [1, 2, 3, 4], "x": [1.0, 2.0, 3.0, 4.0]})}
+    assert_sql_matches(
+        frames=frames,
+        query=(
+            "SELECT k FROM t "
+            "WHERE k > (SELECT QUANTILE_CONT(x, 0.5) FROM t ORDER BY 1) ORDER BY k"
+        ),
+        compare_with="duckdb",
+        expected={"k": [3, 4]},
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_first_of_scalar_subquery_is_one_row(empty: bool) -> None:
+    f = pl.DataFrame({"x": [1, 2, 3]})
+    frames = {"f": f.clear() if empty else f, "t2": pl.DataFrame({"k": [5, 7]})}
+    assert_sql_matches(
+        frames=frames,
+        query="SELECT FIRST((SELECT MAX(k) FROM t2)) AS a FROM f",
+        compare_with="duckdb",
+        expected={"a": [None if empty else 7]},
+    )
+
+
+@pytest.mark.parametrize("agg", ["QUANTILE_CONT(v, 0.5)", "MEDIAN(v)"])
+@pytest.mark.parametrize(
+    ("other", "select"),
+    [
+        ("v_right", "{agg} AS v, COUNT(*) AS n"),
+        ("__PL_INDEX", "{agg} AS v, COUNT(*) AS n"),
+        (None, "{agg} AS v, COUNT(*) AS v_right"),
+        (None, "{agg} AS __PL_INDEX, COUNT(*) AS n"),
+    ],
+)
+def test_order_by_ungrouped_aggregate_helper_name_collision(
+    agg: str, other: str | None, select: str
+) -> None:
+    df = pl.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]})
+    if other is not None:
+        df = df.with_columns(pl.lit(0).alias(other))
+    query = f"SELECT {select.format(agg=agg)} FROM self"
+    expected = df.sql(query)
+    assert expected.height == 1
+    assert_frame_equal(df.sql(f"{query} ORDER BY 1"), expected)
+
+
+def test_order_by_ungrouped_aggregate_default_helper_names() -> None:
+    # Without a collision the default helper names are kept.
+    df = pl.DataFrame({"v": [3, 1, 2], "w": [10, 30, 20]})
+    query = "SELECT UNNEST(ARRAY_AGG(w)) AS v FROM self"
+    assert df.sql(f"{query} ORDER BY v_right")["v"].to_list() == [30, 20, 10]
+    assert df.sql(f"{query} ORDER BY __PL_INDEX DESC")["v"].to_list() == [20, 30, 10]
+
+
+@pytest.fixture
+def frames_31452() -> dict[str, pl.DataFrame]:
+    return {
+        "t": pl.DataFrame(
+            {"a": [10, 20, 30, 40], "b": [1, 2, 3, 4], "c": [4, 3, 2, 1]}
+        ),
+        "u": pl.DataFrame({"b": [1, 2, 3, 4], "d": [7, 5, 9, 6]}),
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT t.a, -t.b AS b FROM t ORDER BY t.b DESC LIMIT 2",
+        "SELECT t.a AS x, t.c AS a FROM t ORDER BY t.a LIMIT 2",
+        "SELECT t.b AS c, t.c AS b FROM t ORDER BY t.b DESC LIMIT 2",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY -t.b, t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY CASE WHEN t.b > 2 THEN 0 ELSE 1 END, t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY t.b DESC)",
+        "SELECT t.a, -t.b AS b FROM t "
+        "ORDER BY (SELECT MAX(u.d) FROM u WHERE u.b = t.b) DESC, t.a",
+        "SELECT t.a, -t.b AS b FROM t "
+        "ORDER BY EXISTS (SELECT 1 FROM u WHERE u.b = t.b AND u.d > 6), t.a",
+        "SELECT t.a, -t.b AS b FROM t "
+        "ORDER BY t.b IN (SELECT u.b FROM u WHERE u.d > 6), t.a",
+        "SELECT x.a, -x.b AS b FROM t AS x ORDER BY x.b DESC LIMIT 2",
+        "SELECT b.a, -b.b AS b FROM t AS b ORDER BY b.b DESC LIMIT 2",
+        "SELECT t1.a, -t2.b AS b FROM t AS t1 JOIN t AS t2 ON t1.a = t2.a "
+        "ORDER BY t1.b DESC LIMIT 2",
+        "SELECT t.a, -u.d AS d FROM t JOIN u ON t.b = u.b ORDER BY u.d LIMIT 2",
+        "SELECT t.a, -t.b AS b FROM t GROUP BY t.a, t.b ORDER BY t.b + 0 DESC LIMIT 2",
+    ],
+)
+def test_order_by_qualified_column_shadowed_by_alias_31452(
+    frames_31452: dict[str, pl.DataFrame], query: str
+) -> None:
+    # A qualified name reads the input column, not a SELECT output of that name.
+    assert_sql_matches(
+        frames_31452,
+        query=query,
+        compare_with=["duckdb", "sqlite"],
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * REPLACE (-b AS b) FROM t ORDER BY t.b DESC LIMIT 2",
+        "SELECT * RENAME (a AS c, c AS a) FROM t ORDER BY t.a LIMIT 2",
+    ],
+)
+def test_order_by_qualified_column_select_modifiers_31452(
+    frames_31452: dict[str, pl.DataFrame], query: str
+) -> None:
+    assert_sql_matches(
+        frames_31452,
+        query=query,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT t.a, t.b AS s FROM t ORDER BY t.s.x DESC LIMIT 2", [10, 20]),
+        ("SELECT t.a, t.b AS s FROM t ORDER BY s.x DESC LIMIT 2", [10, 20]),
+    ],
+)
+def test_order_by_qualified_struct_field_31452(query: str, expected: list[int]) -> None:
+    t = pl.DataFrame(
+        {"a": [10, 20, 30], "b": [3, 2, 1], "s": [{"x": 9}, {"x": 8}, {"x": 7}]}
+    )
+    assert_sql_matches(
+        {"t": t},
+        query=query,
+        compare_with="duckdb",
+        expected={"a": expected, "s": [3, 2]},
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # bare names and ordinals still read the SELECT outputs
+        "SELECT t.a, -t.b AS b FROM t ORDER BY b, t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY 2 DESC",
+        "SELECT t.a AS b, t.b AS a FROM t ORDER BY a DESC, b",
+        "SELECT t.a, -t.b AS b FROM t GROUP BY t.a, t.b ORDER BY b DESC",
+        "SELECT SUM(t.a) AS c FROM t GROUP BY t.c ORDER BY t.c DESC",
+        # a relation qualifier that is also an output's name
+        "SELECT b.a, u.b FROM t AS b JOIN u ON b.b = u.b ORDER BY b.c + 0, b.a",
+        # a hidden output's name taken by another output
+        'SELECT -t.b AS b, t.a AS "__POLARS_OUTPUT_0" FROM t ORDER BY b',
+        # names only the SELECT list has
+        "SELECT t.a, -t.b AS x FROM t ORDER BY x + 0, t.a",
+        "SELECT t.a, -t.b AS x FROM t ORDER BY (SELECT MAX(u.d) FROM u WHERE u.b = -x)",
+        # an inner column wins over the outer output
+        "SELECT t.a, -t.b AS b FROM t ORDER BY (SELECT MAX(b) FROM u), t.a",
+    ],
+)
+def test_order_by_output_names_unchanged_31452(
+    frames_31452: dict[str, pl.DataFrame], query: str
+) -> None:
+    assert_sql_matches(
+        frames_31452,
+        query=query,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT *, a + b AS c FROM t ORDER BY a",
+        'SELECT t.a, u.b AS "b:u" FROM t JOIN u ON t.a = u.d ORDER BY u.b',
+    ],
+)
+def test_order_by_plan_without_shadowing_outputs_31452(query: str) -> None:
+    # Outputs that shadow no input column keep their names in the plan.
+    frames = {
+        "t": pl.LazyFrame({"a": [2, 1], "b": [3, 4]}),
+        "u": pl.LazyFrame({"b": [5, 6], "d": [1, 2]}),
+    }
+    plan = pl.SQLContext(frames).execute(query).explain(optimized=False)
+    assert "__POLARS_OUTPUT" not in plan
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # only the whole ORDER BY item (also in parentheses) reads the output
+        "SELECT t.a, -t.b AS b FROM t ORDER BY (b), t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY ((b)) DESC, t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY b + 0 DESC, t.a",
+        "SELECT t.a, -t.b AS b FROM t ORDER BY -b, t.a",
+        "SELECT t.a, -t.c AS c FROM t "
+        "ORDER BY (SELECT MAX(u.d) FROM u WHERE u.b = c) DESC, t.a",
+        "SELECT t.a, CAST(t.b AS VARCHAR) AS b FROM t ORDER BY b + 0 DESC",
+        "SELECT -t.b AS b FROM t GROUP BY t.b ORDER BY b + 0 DESC",
+    ],
+)
+def test_order_by_output_name_inside_expression_31452(
+    frames_31452: dict[str, pl.DataFrame], query: str
+) -> None:
+    assert_sql_matches(
+        frames_31452,
+        query=query,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT t.a, u.b FROM t JOIN u ON t.a = u.d ORDER BY -b",
+        "SELECT t.a, u.s FROM t JOIN u ON t.a = u.d ORDER BY s.x",
+        "SELECT t.a, u.b FROM t JOIN u ON t.a = u.d "
+        "WINDOW w AS (ORDER BY b) ORDER BY ROW_NUMBER() OVER w",
+        "SELECT t.a, -t.b AS b FROM t JOIN u ON t.a = u.d "
+        "GROUP BY t.a, t.b ORDER BY b + SUM(t.a)",
+        "SELECT t.a, -t.b AS b FROM t JOIN u ON t.a = u.d "
+        "GROUP BY t.a, t.b ORDER BY ROW_NUMBER() OVER (ORDER BY b)",
+        "SELECT t.a, u.b FROM t JOIN u ON t.a = u.d "
+        "WINDOW w AS (PARTITION BY t.a) ORDER BY ROW_NUMBER() OVER (w ORDER BY b)",
+    ],
+)
+def test_order_by_output_name_ambiguous_inside_expression_31452(query: str) -> None:
+    # Inside an expression the name reads an input column, which both inputs have.
+    frames = {
+        "t": pl.DataFrame({"a": [1, 2], "b": [3, 4], "s": [{"x": 1}, {"x": 2}]}),
+        "u": pl.DataFrame({"b": [5, 6], "d": [1, 2], "s": [{"x": 2}, {"x": 1}]}),
+    }
+    with pytest.raises(SQLInterfaceError, match="ambiguous"):
+        pl.SQLContext(frames).execute(query, eager=True)

@@ -31,6 +31,7 @@ use crate::nodes::io_sources::multi_scan::pipeline::models::{
 };
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::attach_reader_to_bridge::AttachReaderToBridge;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::bridge::spawn_bridge;
+use crate::nodes::io_sources::multi_scan::pipeline::tasks::post_queue::post_queue_capacity;
 use crate::nodes::io_sources::multi_scan::pipeline::tasks::reader_starter::{
     InitializedReaderState, ReaderStarter,
 };
@@ -236,6 +237,8 @@ async fn finish_initialize_multi_scan_pipeline(
                 && reader_capabilities.contains(ReaderCapabilities::NEGATIVE_PRE_SLICE)
                 && (config.row_index.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::ROW_INDEX))
+                // Post positions and a row index moved to post need a resolved slice start.
+                && !config.needs_physical_position()
                 && (config.deletion_files.is_none()
                     || reader_capabilities.contains(ReaderCapabilities::EXTERNAL_FILTER_MASK))
                 && (!config.file_reader_builder.may_be_compressed_file()
@@ -523,6 +526,7 @@ async fn finish_initialize_multi_scan_pipeline(
 
     let unordered_files = unordered_files.then(|| UnorderedFiles {
         reader_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
+        post_capacity: post_queue_capacity(num_pipelines, false),
         merge_capacity: num_pipelines,
     });
 
@@ -542,6 +546,8 @@ async fn finish_initialize_multi_scan_pipeline(
             skip_files_mask,
             extra_ops,
             constant_args: StartReaderArgsConstant {
+                file_row_position: config.file_row_position.clone(),
+                source_metadata: config.source_metadata.clone(),
                 hive_parts,
                 final_output_schema,
                 output_schema_after_predicate,
@@ -563,14 +569,16 @@ async fn finish_initialize_multi_scan_pipeline(
         .run(),
     ));
 
+    // High for every multi-scan: it keeps the post queue fed when its workers are busy.
     let attach_to_bridge_handle = AbortOnDropHandle::new(executor::spawn(
-        TaskPriority::Low,
+        TaskPriority::High,
         execution_state.task_metrics(),
         AttachReaderToBridge {
             started_reader_rx,
             reader_starter_handle,
             bridge_recv_port_tx,
             unordered_files,
+            num_pipelines,
             verbose,
             task_metrics: execution_state.task_metrics.clone(),
         }

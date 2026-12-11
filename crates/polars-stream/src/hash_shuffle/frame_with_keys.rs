@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures::future::join;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::Bitmap;
@@ -5,7 +7,7 @@ use polars_core::datatypes::BooleanChunked;
 use polars_core::frame::DataFrame;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::IntoColumn;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_expr::hash_keys::{HashKeys, HashKeysBuilder, SpilledHashKeys};
 use polars_ooc::{ParameterFreeSpillContext, SpillToken, Spillable};
 use polars_utils::IdxSize;
@@ -148,7 +150,7 @@ pub struct FrameWithKeysBuilder {
 
 impl FrameWithKeysBuilder {
     /// A builder for frames of `schema` with keys of the kind and key schema of `like`.
-    pub fn new(schema: SchemaRef, like: &HashKeys) -> Self {
+    pub fn new(schema: Arc<Schema>, like: &HashKeys) -> Self {
         Self {
             frame: DataFrameBuilder::new(schema),
             keys: HashKeysBuilder::new(like),

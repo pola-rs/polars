@@ -5,7 +5,7 @@ use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_core::config;
 use polars_core::runtime::ASYNC;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::ndjson::NDJsonWriterOptions;
 use polars_utils::index::NonZeroIdxSize;
@@ -24,7 +24,7 @@ mod morsel_serializer;
 
 pub struct NDJsonWriterStarter {
     pub options: NDJsonWriterOptions,
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     pub initialized_state: std::sync::Mutex<Option<InitializedState>>,
 }
 

@@ -334,7 +334,7 @@ mod tests {
         use polars_plan::dsl::SpecialEq;
         use polars_plan::dsl::python_dsl::{PythonOptionsDsl, PythonScanSource};
 
-        let schema: SchemaRef = Arc::new(Schema::default());
+        let schema: Arc<Schema> = Arc::new(Schema::default());
         let options = PythonOptionsDsl {
             scan_fn: None,
             schema_fn: Some(SpecialEq::new(Arc::new(Either::Right(schema)))),

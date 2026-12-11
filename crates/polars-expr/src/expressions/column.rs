@@ -10,11 +10,11 @@ use crate::expressions::{AggregationContext, PhysicalExpr};
 pub struct ColumnExpr {
     name: PlSmallStr,
     expr: Expr,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 impl ColumnExpr {
-    pub fn new(name: PlSmallStr, expr: Expr, schema: SchemaRef) -> Self {
+    pub fn new(name: PlSmallStr, expr: Expr, schema: Arc<Schema>) -> Self {
         Self { name, expr, schema }
     }
 }

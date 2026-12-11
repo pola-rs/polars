@@ -403,23 +403,20 @@ class IcebergScanResolver:
             raise ValueError(msg)
         return snapshot, tbl.schemas()[schema_id]
 
-    def _plugin_snapshot_id(
+    def _plugin_selection(
         self, tbl: pyiceberg.table.Table, schema_id: int, *, newer_schema: bool
-    ) -> int | None:
-        """The snapshot the plugin reads, with that snapshot's schema."""
+    ) -> tuple[int | None, int | None]:
+        """The snapshot ID and, if not the snapshot's, the schema ID to plan."""
         if not newer_schema:
-            return self.snapshot_id
+            return self.snapshot_id, None
         if (
             self.snapshot_id == tbl.metadata.current_snapshot_id
             and schema_id == tbl.metadata.current_schema_id
         ):
             # The table's current state.
-            return None
-        msg = (
-            "iceberg: unsupported: a branch read with another schema than its head "
-            "snapshot's (unset POLARS_ICEBERG_PLANNER to plan it with PyIceberg)"
-        )
-        raise NotImplementedError(msg)
+            return None, None
+        # A branch read with the table's schema (`iceberg.v2`).
+        return self.snapshot_id, schema_id
 
     #
     # PythonDatasetProvider interface functions
@@ -501,6 +498,8 @@ class IcebergScanResolver:
             # A branch is read with the table's schema, newer than its head's.
             newer_schema = schema_id != snapshot.schema_id
             snapshot_id_key = f"{snapshot.snapshot_id}"
+            if newer_schema:
+                snapshot_id_key += f":schema:{schema_id}"
         else:
             iceberg_schema = tbl.schema()
             schema_id = tbl.metadata.current_schema_id
@@ -621,12 +620,14 @@ class IcebergScanResolver:
                     "plan with the polars_iceberg plugin"
                 )
 
+            plugin_snapshot_id, plugin_schema_id = self._plugin_selection(
+                tbl, schema_id, newer_schema=newer_schema
+            )
             try:
                 lf = plugin_scan(
                     tbl,
-                    snapshot_id=self._plugin_snapshot_id(
-                        tbl, schema_id, newer_schema=newer_schema
-                    ),
+                    snapshot_id=plugin_snapshot_id,
+                    schema_id=plugin_schema_id,
                     from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
                     to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
                     projection=projection,
