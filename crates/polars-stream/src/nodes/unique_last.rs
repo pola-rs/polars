@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -12,6 +13,7 @@ use polars_expr::groups::{Grouper, new_hash_grouper};
 use polars_expr::hash_keys::{HashKeys, KeyEncoder};
 use polars_utils::IdxSize;
 use polars_utils::hashing::HashPartitioner;
+use polars_utils::slice_enum::Slice;
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::InMemorySourceNode;
@@ -38,6 +40,8 @@ pub struct UniqueLastSink {
     /// The rows whose keys are in the partitions, in the order they arrived.
     frames: Vec<DataFrame>,
     num_buffered_rows: usize,
+    /// The slice of the output to keep.
+    slice: Option<Slice>,
 }
 
 /// What the pipelines share while they receive.
@@ -137,10 +141,17 @@ impl LiveRows {
     }
 }
 
+/// The part of `num_rows` rows from `start` that is in `kept`, relative to `start`.
+fn kept_part(kept: &Range<usize>, start: usize, num_rows: usize) -> Range<usize> {
+    let end = start + num_rows;
+    kept.start.clamp(start, end) - start..kept.end.clamp(start, end) - start
+}
+
 impl UniqueLastNode {
     pub fn new(
         schema: Arc<Schema>,
         keys: &[PlSmallStr],
+        slice: Option<Slice>,
         num_pipelines: usize,
     ) -> PolarsResult<Self> {
         let key_encoder = KeyEncoder::new(Arc::new(schema.try_project(keys)?), true, &[]);
@@ -164,6 +175,7 @@ impl UniqueLastNode {
             partitions,
             frames: Vec::new(),
             num_buffered_rows: 0,
+            slice,
         })))
     }
 }
@@ -256,7 +268,7 @@ impl UniqueLastSink {
     }
 
     /// Drops the buffered rows that are not the last of their group, if there are enough of them
-    /// or if the input is done.
+    /// or if the input is done, in which case it also drops the rows outside of the slice.
     fn compact(
         &mut self,
         input_done: bool,
@@ -270,7 +282,12 @@ impl UniqueLastSink {
             // Copying the live rows is amortized by the superseded rows it frees.
             num_groups.max(self.intake.slack_rows)
         };
-        if num_superseded < min_superseded {
+        // The live rows to keep, by their position among the live rows.
+        let kept = &match self.slice {
+            Some(slice) if input_done => slice.resolve(num_groups),
+            _ => 0..num_groups,
+        };
+        if num_superseded < min_superseded && kept.len() == num_groups {
             return Ok(());
         }
 
@@ -316,7 +333,9 @@ impl UniqueLastSink {
         for_each_parallel(runs, task_metrics, &|((start, frames), out)| async move {
             let end = start + frames.iter().map(|frame| frame.height()).sum::<usize>();
             let mut builder = DataFrameBuilder::new(schema.clone());
-            builder.reserve(live.num_live_before(end) - live.num_live_before(start));
+            let mut num_live_before = live.num_live_before(start);
+            let num_live = live.num_live_before(end) - num_live_before;
+            builder.reserve(kept_part(kept, num_live_before, num_live).len());
             let mut offset = start;
             let mut idxs = Vec::new();
             for frame in frames {
@@ -325,15 +344,17 @@ impl UniqueLastSink {
                     TrueIdxIter::new(&live.bytes, offset, frame.height()).map(|idx| idx as IdxSize),
                 );
                 offset += frame.height();
+                let kept_idxs = &idxs[kept_part(kept, num_live_before, idxs.len())];
+                num_live_before += idxs.len();
                 // SAFETY: the indices are below the height of the frame.
-                unsafe { builder.gather_extend(&frame, &idxs, share) };
+                unsafe { builder.gather_extend(&frame, kept_idxs, share) };
             }
             *out = builder.freeze();
             Ok(())
         })?;
         self.frames
             .extend(frames.into_iter().filter(|frame| frame.height() > 0));
-        self.num_buffered_rows = num_groups;
+        self.num_buffered_rows = kept.len();
         Ok(())
     }
 

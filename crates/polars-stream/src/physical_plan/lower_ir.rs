@@ -1952,14 +1952,10 @@ fn lower_ir_inner(
                         PhysNodeKind::UniqueLast {
                             input: phys_input,
                             keys: key_names,
+                            slice: options.slice,
                         },
                     ));
-
-                    let mut stream = PhysStream::first(unique_last_node);
-                    if let Some(slice) = options.slice {
-                        stream = build_slice_stream(stream, slice, phys_sm);
-                    }
-                    return Ok(stream);
+                    return Ok(PhysStream::first(unique_last_node));
                 }
 
                 // The unique-last node doesn't support objects.

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from hypothesis import given
@@ -13,6 +13,8 @@ from polars.testing.parametric.strategies import column, dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import pyarrow as pa
 
     from polars._typing import UniqueKeepStrategy
     from tests.conftest import PlMonkeyPatch
@@ -189,6 +191,32 @@ def test_streaming_unique_keep_last_maintain_order_shares_strings() -> None:
             buffer_sizes[buffer.address] = buffer.size
     # A copy of the string per row would take 16 MiB.
     assert sum(buffer_sizes.values()) < 2**20
+
+
+@pytest.mark.parametrize(
+    ("offset", "length"),
+    [(0, 1), (-1, 1), (5, 2), (-5, 2), (3, None), (-3, None), (5000, 5)],
+)
+def test_streaming_unique_keep_last_maintain_order_slice(
+    offset: int, length: int | None
+) -> None:
+    n = 4096
+    i = pl.int_range(n + 1, eager=True)
+    lf = pl.LazyFrame({"k": i % n, "l": i.repeat_by(256)})
+    q = lf.unique("k", keep="last", maintain_order=True)
+    sliced = q.slice(offset, length)
+
+    dot = sliced.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    assert "unique-last" in dot
+    assert 'label="slice' not in dot
+
+    out = sliced.collect()
+    assert_frame_equal(out, q.collect().slice(offset, length))
+    # The node gathers only the rows of the slice.
+    for chunk in out["l"].get_chunks():
+        values = cast("pa.LargeListArray", chunk.to_arrow()).values
+        assert len(values) <= 256 * out.height
 
 
 def test_sorted_streaming_unique_keep_last_maintain_order() -> None:

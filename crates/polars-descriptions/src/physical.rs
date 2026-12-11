@@ -252,6 +252,7 @@ pub enum PhysicalPropsDescription {
     },
     UniqueLast {
         keys: Vec<String>,
+        slice: Option<(i64, Option<usize>)>,
     },
     IsFirstDistinct {
         keys: Vec<String>,

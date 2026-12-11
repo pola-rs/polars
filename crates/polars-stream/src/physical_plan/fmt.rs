@@ -611,11 +611,14 @@ fn visualize_plan_rec(
             }
             (out, &[*input][..])
         },
-        PhysNodeKind::UniqueLast { input, keys } => {
+        PhysNodeKind::UniqueLast { input, keys, slice } => {
             let mut out = String::new();
             let mut f = EscapeLabel(&mut out);
             writeln!(f, "unique-last").unwrap();
             write!(f, "key: {}", keys.join(", ")).unwrap();
+            if let Some(slice) = slice {
+                write!(f, "\nslice: {slice}").unwrap();
+            }
             (out, &[*input][..])
         },
         PhysNodeKind::PeakMinMax { input, is_peak_max } => (

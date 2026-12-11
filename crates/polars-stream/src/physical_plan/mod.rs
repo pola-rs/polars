@@ -409,6 +409,7 @@ pub enum PhysNodeKind {
     UniqueLast {
         input: PhysStream,
         keys: Vec<PlSmallStr>,
+        slice: Option<Slice>,
     },
     PeakMinMax {
         input: PhysStream,
