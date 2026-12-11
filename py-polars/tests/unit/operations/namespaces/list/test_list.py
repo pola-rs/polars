@@ -1202,6 +1202,37 @@ def test_list_sample_seeded_scalar_column_evaluated_once() -> None:
     assert out.n_unique() == 1
 
 
+def test_list_sample_scalar_column_row_arguments() -> None:
+    df = pl.DataFrame({"a": range(6)}).with_columns(
+        x=pl.lit([1, 2, 3, 4]), null=pl.lit(None, dtype=pl.List(pl.Int64))
+    )
+    n = pl.when(pl.col("a") != 5).then(pl.col("a") % 3)
+    out = df.select(
+        n=pl.col("x").list.sample(n=n).list.len(),
+        fraction=pl.col("x").list.sample(fraction=pl.col("a") % 3 / 2).list.len(),
+        null_list=pl.col("null").list.sample(n=1),
+        null_n=pl.col("x").list.sample(n=pl.lit(None, dtype=pl.UInt32)),
+    )
+    expected = pl.DataFrame(
+        {
+            "n": [0, 1, 2, 0, 1, None],
+            "fraction": [0, 2, 4, 0, 2, 4],
+            "null_list": [None] * 6,
+            "null_n": [None] * 6,
+        },
+        schema={
+            "n": pl.get_index_type(),
+            "fraction": pl.get_index_type(),
+            "null_list": pl.List(pl.Int64),
+            "null_n": pl.List(pl.Int64),
+        },
+    )
+    assert_frame_equal(out, expected)
+
+    with pytest.raises(pl.exceptions.ShapeError):
+        df.select(pl.col("x").list.sample(n=pl.Series([1, 2, 3])))
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3
