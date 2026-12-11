@@ -425,43 +425,18 @@ pub(super) fn mm3_hash(c: &Column) -> PolarsResult<Column> {
 
 #[cfg(feature = "arg_where")]
 pub(super) fn arg_where(s: &mut [Column]) -> PolarsResult<Column> {
-    use polars_core::utils::polars_arrow::bitmap::utils::SlicesIterator;
+    use polars_core::prelude::IdxCa;
+    use polars_core::series::IsSorted;
 
     let predicate = s[0].bool()?;
+    IdxSize::try_from(predicate.len())
+        .map_err(|_| polars_err!(bigidx, ctx = "arg_where", size = predicate.len()))?;
 
-    if predicate.is_empty() {
-        Ok(Column::full_null(predicate.name().clone(), 0, &IDX_DTYPE))
-    } else {
-        use polars_arrow::datatypes::IdxArr;
-        use polars_core::prelude::IdxCa;
-
-        let capacity = predicate.sum().unwrap();
-        let mut out = Vec::with_capacity(capacity as usize);
-        let mut total_offset = 0;
-
-        predicate.downcast_iter().for_each(|arr| {
-            let values = match arr.validity() {
-                Some(validity) if validity.unset_bits() > 0 => validity & arr.values(),
-                _ => arr.values().clone(),
-            };
-
-            for (offset, len) in SlicesIterator::new(&values) {
-                // law of small numbers optimization
-                if len == 1 {
-                    out.push((total_offset + offset) as IdxSize)
-                } else {
-                    let offset = (offset + total_offset) as IdxSize;
-                    let len = len as IdxSize;
-                    let iter = offset..offset + len;
-                    out.extend(iter)
-                }
-            }
-
-            total_offset += arr.len();
-        });
-        let ca = IdxCa::with_chunk(predicate.name().clone(), IdxArr::from_vec(out));
-        Ok(ca.into_column())
-    }
+    let chunks = (0..predicate.chunks().len()).filter_map(|i| predicate.downcast_get(i));
+    let out = polars_compute::boolean::arg_where(chunks);
+    let mut ca = IdxCa::from_vec(predicate.name().clone(), out);
+    ca.set_sorted_flag(IsSorted::Ascending);
+    Ok(ca.into_column())
 }
 
 #[cfg(feature = "index_of")]
