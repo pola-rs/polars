@@ -414,20 +414,16 @@ class Selector(Expr):
                     selectors += [list()]
                 else:
                     input_type = (
-                        input
-                        if type(input) is type
-                        else f"of type {type(input).__name__!r}"
+                        dt if type(dt) is type else f"of type {type(dt).__name__!r}"
                     )
-                    input_detail = "" if type(input) is type else f" (given: {input!r})"
+                    input_detail = "" if type(dt) is type else f" (given: {dt!r})"
                     msg = f"cannot parse input {input_type} into Polars selector{input_detail}"
                     raise TypeError(msg) from None
             else:
                 input_type = (
-                    input
-                    if type(input) is type
-                    else f"of type {type(input).__name__!r}"
+                    dt if type(dt) is type else f"of type {type(dt).__name__!r}"
                 )
-                input_detail = "" if type(input) is type else f" (given: {input!r})"
+                input_detail = "" if type(dt) is type else f" (given: {dt!r})"
                 msg = f"cannot parse input {input_type} into Polars selector{input_detail}"
                 raise TypeError(msg) from None
 
