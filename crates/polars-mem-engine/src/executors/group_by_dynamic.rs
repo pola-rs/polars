@@ -12,7 +12,7 @@ pub(crate) struct GroupByDynamicExec {
     pub(crate) aggs: Vec<Arc<dyn PhysicalExpr>>,
     #[cfg(feature = "dynamic_group_by")]
     pub(crate) options: DynamicGroupOptionsIR,
-    pub(crate) output_schema: SchemaRef,
+    pub(crate) output_schema: Arc<Schema>,
     pub(crate) slice: Option<Slice>,
     pub(crate) apply: Option<PlanCallback<DataFrame, DataFrame>>,
 }

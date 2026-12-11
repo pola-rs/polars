@@ -12,6 +12,7 @@ import polars as pl
 from polars.exceptions import (
     ComputeError,
     InvalidOperationError,
+    SchemaError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
@@ -20,6 +21,8 @@ from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from polars._typing import EngineType
 
 
 # TODO: Do not rely on I/O for these tests
@@ -104,6 +107,8 @@ def test_string_concat_errors(invalid_concat: str) -> None:
         "LENGTH(NULL)",
         "TRIM(NULL)",
         "LTRIM(NULL, 'x')",
+        "LTRIM(' a', NULL)",
+        "RTRIM('a ', CAST(NULL AS VARCHAR))",
         "REVERSE(NULL)",
         "LEFT(NULL, 2)",
         "SUBSTR(NULL, 1, 2)",
@@ -1225,6 +1230,64 @@ def test_string_trim(foods_ipc_path: Path) -> None:
         lf.sql(
             "SELECT DISTINCT TRIM('*^xxxx^*', '^*') as new_category FROM self"
         ).collect()
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_string_ltrim_rtrim_null_chars_31468(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 2, 2],
+            "s": ["xxabxx", "  ab  ", None, "xxab"],
+            "chars": ["x", None, "x", None],
+        }
+    )
+    res = (
+        df.lazy()
+        .sql(
+            """
+            SELECT
+              LTRIM(s, chars) AS a,
+              RTRIM(s, chars) AS b,
+              LTRIM(s, NULL) AS c,
+              LTRIM('xxa', chars) AS d,
+              LTRIM(s) AS e,
+              RTRIM(s) AS f,
+              LTRIM(s, 'x') AS h
+            FROM self
+            """
+        )
+        .collect(engine=engine)
+    )
+    expected = pl.DataFrame(
+        {
+            "a": ["abxx", None, None, None],
+            "b": ["xxab", None, None, None],
+            "c": [None, None, None, None],
+            "d": ["a", None, "a", None],
+            "e": ["xxabxx", "ab  ", None, "xxab"],
+            "f": ["xxabxx", "  ab", None, "xxab"],
+            "h": ["abxx", "  ab  ", None, "ab"],
+        },
+        schema_overrides={"c": pl.String},
+    )
+    assert_frame_equal(res, expected)
+
+    res = (
+        df.lazy()
+        .sql("SELECT g, MAX(LTRIM(s, chars)) AS r FROM self GROUP BY g ORDER BY g")
+        .collect(engine=engine)
+    )
+    assert res.rows() == [(1, "abxx"), (2, None)]
+
+
+def test_string_ltrim_null_chars_non_string_input() -> None:
+    # Also with a NULL character set.
+    df = pl.DataFrame(
+        {"i": [1, 2], "chars": [None, None]}, schema_overrides={"chars": pl.String}
+    )
+    for func in ["LTRIM(42, NULL)", "RTRIM(i, NULL)", "LTRIM(i, chars)"]:
+        with pytest.raises(SchemaError, match="expected `String`"):
+            df.sql(f"SELECT {func} AS r FROM self")
 
 
 def test_string_repeat() -> None:

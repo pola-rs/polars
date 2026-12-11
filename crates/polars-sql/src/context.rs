@@ -445,7 +445,7 @@ struct JoinBase {
 /// State of the query block being executed that its `GROUP BY` binds.
 #[derive(Clone, Default)]
 pub(crate) struct GroupScope {
-    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARK`): in the
+    /// Whether the aggregate calls being parsed are marked (see `AGGREGATE_MARKS`): in the
     /// clauses that run in the group context of the block. Marked calls cannot be nested.
     pub(crate) mark_aggregates: bool,
     /// Whether the inputs of a window function are being parsed. Aggregates there are
@@ -1077,7 +1077,7 @@ impl SQLContext {
     }
 
     /// The schema and relation name of a `MERGE`'s target, resolved as a table read.
-    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(SchemaRef, RelationName)> {
+    fn merge_target(&mut self, target: &TableFactor) -> PolarsResult<(Arc<Schema>, RelationName)> {
         self.check_target_is_no_file(target, "MERGE")?;
         let twj = TableWithJoins {
             relation: target.clone(),
@@ -2048,7 +2048,7 @@ impl SQLContext {
         self.process_limit_offset(lf, &query.limit_clause, &query.fetch)
     }
 
-    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<SchemaRef> {
+    pub(crate) fn get_frame_schema(&mut self, frame: &mut LazyFrame) -> PolarsResult<Arc<Schema>> {
         frame.schema_with_arenas(&mut self.lp_arena, &mut self.expr_arena)
     }
 
@@ -5159,6 +5159,7 @@ impl SQLContext {
 
         // Get `FROM` table/data
         let mut implicit_join_filter: Option<SQLExpr> = None;
+        let mut from_order: Option<Vec<PlSmallStr>> = None;
         let mut lf = if select_stmt.from.is_empty() {
             self.active_relations.clear();
             DataFrame::new(1, vec![])?.lazy()
@@ -5170,8 +5171,10 @@ impl SQLContext {
             self.active_relations = declared_relations(from, &self.catalog_spellings);
             let mut lf = self.execute_from_statement(first)?;
             if from.len() > 1 {
-                implicit_join_filter =
+                let (filter, order) =
                     self.process_implicit_joins(&mut lf, from, &select_stmt.selection)?;
+                implicit_join_filter = filter;
+                from_order = Some(order);
             }
             lf
         };
@@ -5197,6 +5200,23 @@ impl SQLContext {
             &mut bindings,
             Some(select_stmt),
         )?;
+
+        // Restore FROM order after WHERE, so its semi joins still push below the joins.
+        if let Some(from_order) = from_order {
+            let placed: PlIndexSet<PlSmallStr> = from_order
+                .into_iter()
+                .filter(|name| schema.contains(name))
+                .collect();
+            let order: Vec<PlSmallStr> = placed
+                .iter()
+                .chain(schema.iter_names().filter(|name| !placed.contains(*name)))
+                .cloned()
+                .collect();
+            if !order.iter().eq(schema.iter_names()) {
+                lf = lf.select(order.into_iter().map(col).collect::<Vec<_>>());
+                schema = self.get_frame_schema(&mut lf)?;
+            }
+        }
 
         // HAVING is parsed further below but lowered here, against the pre-aggregation
         // frame.
@@ -5560,6 +5580,7 @@ impl SQLContext {
             // 'order by', clause then we can project the final column *expressions* directly.
             let mut final_cols = Vec::with_capacity(projections.len());
             let mut final_names = Vec::with_capacity(projections.len());
+            let mut output_names = Vec::with_capacity(projections.len());
             for p in &projections {
                 let name = p.to_field(schema.deref())?.name;
                 final_cols.push(if have_order_by {
@@ -5567,7 +5588,8 @@ impl SQLContext {
                 } else {
                     p.clone()
                 });
-                final_names.push(col(name));
+                final_names.push(col(name.clone()));
+                output_names.push(name);
             }
 
             // Without FROM the frame has one row, or none when WHERE removes it.
@@ -5594,22 +5616,22 @@ impl SQLContext {
                     // For these cases we truncate / extend the sorting columns with NULLs to match
                     // the output height. We do this by projecting independently and then joining
                     // back the original frame on the row index.
-                    const NAME: PlSmallStr = PlSmallStr::from_static("__PL_INDEX");
+                    let (index, suffix) = order_by_join_helper_names(&schema, &output_names);
                     // The row index pairs the two sides, so both must read one
                     // materialisation of the frame.
                     let cached = lf.cache();
                     lf = cached
                         .clone()
                         .select(projections)
-                        .with_row_index(NAME, None)
+                        .with_row_index(index.clone(), None)
                         .join(
-                            cached.with_row_index(NAME, None),
-                            [col(NAME)],
-                            [col(NAME)],
+                            cached.with_row_index(index.clone(), None),
+                            [col(index.clone())],
+                            [col(index)],
                             JoinArgs {
                                 how: JoinType::Left,
                                 validation: Default::default(),
-                                suffix: None,
+                                suffix: Some(suffix),
                                 slice: None,
                                 nulls_equal: false,
                                 coalesce: Default::default(),
@@ -5733,7 +5755,7 @@ impl SQLContext {
         &mut self,
         projection: &[SelectItem],
         flavor: SelectFlavor,
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<Vec<(Expr, bool)>> {
         if projection.is_empty() && flavor == SelectFlavor::FromFirstNoSelect {
             // eg: bare "FROM tbl" is equivalent to "SELECT * FROM tbl".
@@ -5780,7 +5802,7 @@ impl SQLContext {
     fn projection_items(
         &mut self,
         projection: &[SelectItem],
-        schema: &SchemaRef,
+        schema: &Arc<Schema>,
     ) -> PolarsResult<(Vec<ProjectionItem>, bool)> {
         let mut items: Vec<ProjectionItem> = Vec::with_capacity(projection.len());
         let mut has_qualified_wildcard = false;
@@ -5896,7 +5918,7 @@ impl SQLContext {
     fn filter_on_where(
         &mut self,
         mut lf: LazyFrame,
-        schema: &mut SchemaRef,
+        schema: &mut Arc<Schema>,
         where_expr: Option<&SQLExpr>,
         bindings: &mut SubqueryBindings,
         select_stmt: Option<&Select>,
@@ -5984,7 +6006,7 @@ impl SQLContext {
         mut lf: LazyFrame,
         expr: Option<&SQLExpr>,
         filter_mode: FilterMode,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
     ) -> PolarsResult<LazyFrame> {
         if let Some(expr) = expr {
             self.reject_aggregate_in_where(expr)?;
@@ -6367,7 +6389,7 @@ impl SQLContext {
                 } else {
                     name.clone()
                 };
-                joined_schema.insert(name, dtype.clone());
+                joined_schema.with_column(name, dtype.clone());
             }
         }
 
@@ -7221,13 +7243,14 @@ impl SQLContext {
     /// Extracts join predicates from the WHERE clause, joining each additional table with
     /// either an INNER JOIN (cross-table predicates found) or a CROSS JOIN (no predicates).
     /// Tables are joined in the order they become connectable rather than source order.
-    /// Returns the residual WHERE conditions not consumed as join predicates.
+    /// Returns the residual WHERE conditions not consumed as join predicates, and the
+    /// columns of the joined frame in FROM order.
     fn process_implicit_joins(
         &mut self,
         lf: &mut LazyFrame,
         from: &[TableWithJoins],
         where_clause: &Option<SQLExpr>,
-    ) -> PolarsResult<Option<SQLExpr>> {
+    ) -> PolarsResult<(Option<SQLExpr>, Vec<PlSmallStr>)> {
         let first = from.first().unwrap();
         let mut remaining_where = where_clause.clone();
         let mut joined_table_names: Vec<String> = kept_factors(first)
@@ -7265,12 +7288,19 @@ impl SQLContext {
             pending.push((tbl_expr, right, r_name, index));
         }
 
+        let mut item_columns: Vec<(usize, Vec<PlSmallStr>)> = Vec::with_capacity(pending.len() + 1);
+        item_columns.push((
+            0,
+            self.get_frame_schema(lf)?.iter_names().cloned().collect(),
+        ));
+
         // Each round takes the first pending relation with a join predicate against the
         // tables joined so far; relations with no predicate yet are deferred. Genuinely
         // disconnected relations fall through to a cross join, in source order. A LATERAL
         // join waits for the relations before it.
         while !pending.is_empty() {
             let mut left_schema = self.get_frame_schema(lf)?;
+            let columns_before = left_schema.clone();
             // Relations each pending entry brings into scope.
             let pending_relations: Vec<Vec<String>> = pending
                 .iter()
@@ -7399,6 +7429,14 @@ impl SQLContext {
             remaining_where = residual;
 
             let joined_schema = self.get_frame_schema(lf)?;
+            item_columns.push((
+                index,
+                joined_schema
+                    .iter_names()
+                    .filter(|name| !columns_before.contains(name))
+                    .cloned()
+                    .collect(),
+            ));
             self.record_joined_aliases(
                 &r_name,
                 &pending_relations[next],
@@ -7412,7 +7450,13 @@ impl SQLContext {
                     .filter_map(get_table_name),
             );
         }
-        Ok(remaining_where)
+
+        item_columns.sort_by_key(|(index, _)| *index);
+        let from_order = item_columns
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        Ok((remaining_where, from_order))
     }
 
     /// Resolve `Expr::SubPlan` nodes in `exprs` into columns of `lf`, returning the updated
@@ -8856,7 +8900,7 @@ impl SQLContext {
     }
 }
 
-fn expand_exprs(expr: Expr, schema: &SchemaRef) -> Vec<Expr> {
+fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
     match expr {
         Expr::Selector(s) => s
             .into_columns(schema, &Default::default())
@@ -9769,7 +9813,7 @@ fn process_join_predicate(
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;
     for (name, dtype) in tbl_right.schema.iter().filter(|(name, _)| conflicts(name)) {
-        joined_schema.insert(
+        joined_schema.with_column(
             PlSmallStr::from_string(format!("{name}{suffix}")),
             dtype.clone(),
         );
@@ -11522,9 +11566,9 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
                 && source
-                    .iter()
-                    .zip(target)
-                    .all(|(s, t)| s.name == t.name && assignable(&s.dtype, &t.dtype, false))
+                    .iter_field_refs()
+                    .zip(target.iter_field_refs())
+                    .all(|(s, t)| s.name == t.name && assignable(s.dtype, t.dtype, false))
         },
         _ => false,
     }
@@ -11695,6 +11739,8 @@ impl ExprSqlProjectionHeightBehavior {
             use Expr::*;
             has_column |= matches!(e, Column(_) | Selector(_));
             has_independent |= match e {
+                // One row, whatever the lowering (e.g. `QUANTILE_CONT` is a function).
+                e if is_marked_aggregate(e) => true,
                 // @TODO: This is broken now with functions.
                 AnonymousFunction { options, .. } => {
                     options.returns_scalar() || !options.is_length_preserving()
@@ -11711,6 +11757,36 @@ impl ExprSqlProjectionHeightBehavior {
             Self::MaintainsColumn
         } else {
             Self::InheritsContext
+        }
+    }
+}
+
+/// Row-index name and join suffix for the ORDER BY join of an ungrouped SELECT: the defaults,
+/// or fresh names if those collide with a frame column or an output name.
+fn order_by_join_helper_names(
+    frame_schema: &Schema,
+    output_names: &[PlSmallStr],
+) -> (PlSmallStr, PlSmallStr) {
+    const INDEX: &str = "__PL_INDEX";
+    const SUFFIX: &str = "_right";
+    let taken = |name: &str| frame_schema.contains(name) || output_names.iter().any(|n| n == name);
+    let collides = |index: &str, suffix: &str| {
+        taken(index)
+            || output_names
+                .iter()
+                .any(|n| frame_schema.contains(n) && taken(&format!("{n}{suffix}")))
+    };
+    if !collides(INDEX, SUFFIX) {
+        return (
+            PlSmallStr::from_static(INDEX),
+            PlSmallStr::from_static(SUFFIX),
+        );
+    }
+    loop {
+        let index = unique_column_name();
+        let suffix = format_pl_smallstr!("_{}", unique_column_name());
+        if !collides(&index, &suffix) {
+            return (index, suffix);
         }
     }
 }
@@ -11737,5 +11813,33 @@ fn is_column(e: &SQLExpr) -> bool {
         SQLExpr::Identifier(_) => true,
         SQLExpr::Nested(e) => is_column(e),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_by_join_helper_names_skip_taken_names() {
+        // The frame takes the defaults and the next generated names.
+        let next: u64 = unique_column_name()
+            .rsplit('_')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut names: Vec<PlSmallStr> = vec!["v".into(), "v_right".into(), "__PL_INDEX".into()];
+        for i in next..next + 200 {
+            names.push(format_pl_smallstr!("_POLARS_TMP_SQL_{i}"));
+            names.push(format_pl_smallstr!("v__POLARS_TMP_SQL_{i}"));
+        }
+        let schema = Schema::from_iter(names.into_iter().map(|n| Field::new(n, DataType::Int32)));
+        let output_names = [PlSmallStr::from_static("v")];
+
+        let (index, suffix) = order_by_join_helper_names(&schema, &output_names);
+        assert!(!schema.contains(&index) && index != "v");
+        let suffixed = format!("v{suffix}");
+        assert!(!schema.contains(&suffixed) && suffixed != "v");
     }
 }

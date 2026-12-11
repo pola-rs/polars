@@ -55,7 +55,7 @@ impl GroupTableBuilder {
     pub fn new(
         index: usize,
         grouper: &dyn Grouper,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         estimated_keys: usize,
     ) -> Self {
         let mut grouper = grouper.new_empty();

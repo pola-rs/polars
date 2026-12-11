@@ -226,7 +226,7 @@ fn match_null_keys_impl(
 #[derive(Debug)]
 struct MergeJoinSideProjection {
     indices: Vec<usize>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     gather_nulls: bool,
 }
 

@@ -34,7 +34,7 @@ impl Clone for CsvSerializer {
 }
 
 impl CsvSerializer {
-    pub fn new(schema: SchemaRef, options: Arc<SerializeOptions>) -> PolarsResult<Self> {
+    pub fn new(schema: Arc<Schema>, options: Arc<SerializeOptions>) -> PolarsResult<Self> {
         for dtype in schema.iter_values() {
             let nested = match dtype {
                 DataType::List(_) => true,

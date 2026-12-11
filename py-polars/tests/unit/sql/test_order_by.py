@@ -6,6 +6,7 @@ import pytest
 
 import polars as pl
 from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.testing import assert_frame_equal
 from tests.unit.sql.asserts import assert_sql_matches
 
 
@@ -450,3 +451,96 @@ def test_order_by_aggregate_expression() -> None:
 def test_order_by_values(query: str, expected: list[int]) -> None:
     res = pl.SQLContext().execute(query, eager=True)
     assert res["column_0"].to_list() == expected
+
+
+@pytest.mark.parametrize(
+    "agg",
+    [
+        "QUANTILE_CONT(x, 0.5)",
+        "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY x)",
+        "CORR(x, y)",
+        "COVAR_SAMP(x, y)",
+        "MAX_BY(s, x)",
+        "APPROX_COUNT_DISTINCT(x)",
+        "COALESCE(CORR(x, y), 0) * 2",
+    ],
+)
+@pytest.mark.parametrize(
+    ("select", "order_by", "offset"),
+    [
+        ("{agg} AS a", "1", 0),
+        ("COUNT(*) AS n, {agg} AS a", "n DESC", 0),
+        ("{agg} AS a", "x DESC", 0),
+        ("{agg} AS a", "1", 1),
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_order_by_ungrouped_aggregate_29118(
+    agg: str, select: str, order_by: str, offset: int, empty: bool
+) -> None:
+    df = pl.DataFrame(
+        {"x": [1.0, 2.0, 3.0, 4.0], "y": [2.0, 1.0, 4.0, 3.0], "s": list("abcd")}
+    )
+    if empty:
+        df = df.clear()
+    query = f"SELECT {select.format(agg=agg)} FROM self"
+    expected = df.sql(query)
+    assert expected.height == 1
+    assert_frame_equal(
+        df.sql(f"{query} ORDER BY {order_by} OFFSET {offset}"), expected.slice(offset)
+    )
+
+
+def test_order_by_ungrouped_aggregate_in_scalar_subquery_29118() -> None:
+    frames = {"t": pl.DataFrame({"k": [1, 2, 3, 4], "x": [1.0, 2.0, 3.0, 4.0]})}
+    assert_sql_matches(
+        frames=frames,
+        query=(
+            "SELECT k FROM t "
+            "WHERE k > (SELECT QUANTILE_CONT(x, 0.5) FROM t ORDER BY 1) ORDER BY k"
+        ),
+        compare_with="duckdb",
+        expected={"k": [3, 4]},
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_first_of_scalar_subquery_is_one_row(empty: bool) -> None:
+    f = pl.DataFrame({"x": [1, 2, 3]})
+    frames = {"f": f.clear() if empty else f, "t2": pl.DataFrame({"k": [5, 7]})}
+    assert_sql_matches(
+        frames=frames,
+        query="SELECT FIRST((SELECT MAX(k) FROM t2)) AS a FROM f",
+        compare_with="duckdb",
+        expected={"a": [None if empty else 7]},
+    )
+
+
+@pytest.mark.parametrize("agg", ["QUANTILE_CONT(v, 0.5)", "MEDIAN(v)"])
+@pytest.mark.parametrize(
+    ("other", "select"),
+    [
+        ("v_right", "{agg} AS v, COUNT(*) AS n"),
+        ("__PL_INDEX", "{agg} AS v, COUNT(*) AS n"),
+        (None, "{agg} AS v, COUNT(*) AS v_right"),
+        (None, "{agg} AS __PL_INDEX, COUNT(*) AS n"),
+    ],
+)
+def test_order_by_ungrouped_aggregate_helper_name_collision(
+    agg: str, other: str | None, select: str
+) -> None:
+    df = pl.DataFrame({"v": [1.0, 2.0, 3.0, 4.0]})
+    if other is not None:
+        df = df.with_columns(pl.lit(0).alias(other))
+    query = f"SELECT {select.format(agg=agg)} FROM self"
+    expected = df.sql(query)
+    assert expected.height == 1
+    assert_frame_equal(df.sql(f"{query} ORDER BY 1"), expected)
+
+
+def test_order_by_ungrouped_aggregate_default_helper_names() -> None:
+    # Without a collision the default helper names are kept.
+    df = pl.DataFrame({"v": [3, 1, 2], "w": [10, 30, 20]})
+    query = "SELECT UNNEST(ARRAY_AGG(w)) AS v FROM self"
+    assert df.sql(f"{query} ORDER BY v_right")["v"].to_list() == [30, 20, 10]
+    assert df.sql(f"{query} ORDER BY __PL_INDEX DESC")["v"].to_list() == [20, 30, 10]

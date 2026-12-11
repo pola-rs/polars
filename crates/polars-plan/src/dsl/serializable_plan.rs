@@ -59,7 +59,7 @@ pub(crate) enum SerializableDslPlanNode {
     },
     DataFrameScan {
         df: DataFrameKey,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     Select {
         expr: Vec<Expr>,
@@ -73,7 +73,7 @@ pub(crate) enum SerializableDslPlanNode {
         predicates: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     Join {
         input_left: DslPlanKey,
@@ -93,13 +93,13 @@ pub(crate) enum SerializableDslPlanNode {
     },
     MatchToSchema {
         input: DslPlanKey,
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     },
     PipeWithSchema {
         input: Vec<DslPlanKey>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     },
     #[cfg(feature = "pivot")]
     Pivot {
@@ -161,7 +161,7 @@ pub(crate) enum SerializableDslPlanNode {
     },
     WorkingTable {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     #[allow(clippy::upper_case_acronyms)]
     SQL {
@@ -175,7 +175,7 @@ pub(crate) enum SerializableDslPlanNode {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Option<SchemaRef>,
+        resolver_schema: Option<Arc<Schema>>,
     },
 }
 

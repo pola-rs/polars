@@ -39,7 +39,9 @@ use sqlparser::tokenizer::Span;
 
 use crate::context::{is_correlated_result_col, is_using_left_key};
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
-use crate::group_context::{has_marked_aggregate, is_marked_aggregate, mark_aggregate};
+use crate::group_context::{
+    ValueOverNoRows, has_marked_aggregate, is_marked_aggregate, mark_aggregate,
+};
 use crate::grouping_sets::MAX_GROUPING_ARGS;
 use crate::lambda::{is_lambda_arg, lambda_arg, lambda_element_name};
 use crate::literal_folding::fold_scalar;
@@ -47,8 +49,8 @@ use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
     null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, read_year_first, resolve_expr_dtype, sql_binary, sql_position,
-    substring_offset, temporal_string_as,
+    parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype, sql_binary,
+    sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::types::sql_type_name;
@@ -1737,11 +1739,21 @@ impl PolarsSQLFunctions {
         ctx: &SQLContext,
         call: &Expr,
     ) -> PolarsResult<bool> {
+        Ok(Self::aggregate_call_over_no_rows(function, ctx, call)?.is_some())
+    }
+
+    /// The value over no rows of `call`, if it is an aggregate call (see [`Self::is_aggregate_call`]).
+    pub(crate) fn aggregate_call_over_no_rows(
+        function: &SQLFunction,
+        ctx: &SQLContext,
+        call: &Expr,
+    ) -> PolarsResult<Option<ValueOverNoRows>> {
         Ok(match Self::try_from_sql(function, ctx)? {
             Self::Udf(_) => {
                 matches!(call, Expr::AnonymousFunction { options, .. } if options.returns_scalar())
+                    .then_some(ValueOverNoRows::Unknown)
             },
-            function => function.is_builtin_aggregate(),
+            function => function.value_over_no_rows(),
         })
     }
 
@@ -1756,20 +1768,26 @@ impl PolarsSQLFunctions {
 
     /// Whether this is a SQL aggregate function when called without OVER.
     pub(crate) fn is_builtin_aggregate(&self) -> bool {
+        self.value_over_no_rows().is_some()
+    }
+
+    /// The value over no rows of this SQL aggregate function; `None` if it is not one.
+    pub(crate) fn value_over_no_rows(&self) -> Option<ValueOverNoRows> {
         use PolarsSQLFunctions::*;
-        match self {
-            #[cfg(feature = "approx_quantile")]
-            ApproxQuantile => true,
+        Some(match self {
             #[cfg(feature = "approx_unique")]
-            ApproxCountDistinct => true,
-            ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | Count | CountIf
-            | CovarPop | CovarSamp | First | Last | Max | MaxBy | Median | Min | MinBy
-            | PercentileCont | PercentileDisc | QuantileCont | QuantileDisc | StdDev
-            | StringAgg | Sum | Total | Variance => true,
+            ApproxCountDistinct => ValueOverNoRows::Zero,
+            Count | CountIf | Total => ValueOverNoRows::Zero,
+            #[cfg(feature = "approx_quantile")]
+            ApproxQuantile => ValueOverNoRows::Null,
+            ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | CovarPop | CovarSamp
+            | First | Last | Max | MaxBy | Median | Min | MinBy | PercentileCont
+            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StringAgg | Sum
+            | Variance => ValueOverNoRows::Null,
             // Without OVER, FIRST_VALUE is FIRST.
-            FirstValue => true,
-            _ => false,
-        }
+            FirstValue => ValueOverNoRows::Null,
+            _ => return None,
+        })
     }
 }
 
@@ -1955,9 +1973,12 @@ impl SQLFunctionVisitor<'_> {
             If => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    3 => self.try_visit_ternary(|cond: Expr, expr1: Expr, expr2: Expr| {
-                        Ok(when(cond).then(expr1).otherwise(expr2))
-                    }),
+                    3 => {
+                        let mut exprs = self.parse_variadic_args()?;
+                        read_temporal_strings(&mut exprs[1..], |e| self.arg_dtype(e))?;
+                        let [cond, then, otherwise] = <[Expr; 3]>::try_from(exprs).unwrap();
+                        self.apply_window_spec(when(cond).then(then).otherwise(otherwise))
+                    },
                     _ => {
                         polars_bail!(SQLSyntax: "IF expects 3 arguments (found {})", args.len()
                         )
@@ -2184,7 +2205,17 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_unary(|e| strip(e, lit(LiteralValue::untyped_null()))),
-                    2 => self.visit_binary(strip),
+                    // A NULL character set gives NULL (`strip_chars` would strip whitespace).
+                    // Null the input, not the result, so the input type is still checked.
+                    2 => self.visit_binary(|e, chars: Expr| match chars {
+                        Expr::Literal(ref lv) if !lv.is_null() => strip(e, chars),
+                        _ => {
+                            let e = when(chars.clone().is_not_null())
+                                .then(e)
+                                .otherwise(lit(LiteralValue::untyped_null()));
+                            strip(e, chars)
+                        },
+                    }),
                     _ => {
                         polars_bail!(SQLSyntax: "{} expects 1-2 arguments (found {})", fname, args.len())
                     },
@@ -2554,9 +2585,13 @@ impl SQLFunctionVisitor<'_> {
             ArrayUnique => self.visit_unary(|e| e.list().eval(element().unique_stable())),
             ListTransform => self.visit_list_lambda(false),
             ListFilter => self.visit_list_lambda(true),
-            Explode => self.visit_unary(|e| {
-                e.explode(UNNEST_OPTIONS)
-            }),
+            Explode => {
+                polars_ensure!(
+                    self.ctx.lambda_depth == 0,
+                    SQLInterface: "UNNEST is not supported in a lambda"
+                );
+                self.visit_unary(|e| e.explode(UNNEST_OPTIONS))
+            },
             GenerateSeries => self.visit_series(true),
             Range => self.visit_series(false),
 
@@ -3320,9 +3355,8 @@ impl SQLFunctionVisitor<'_> {
         f(&expr_args).and_then(|e| self.apply_window_spec(e))
     }
 
-    /// [`Self::visit_variadic`] for a function whose arguments share one type: a string
-    /// literal is read as a value of the common temporal type of the other arguments, as
-    /// in `COALESCE(date_col, '2020-01-01')`.
+    /// [`Self::visit_variadic`] for a function whose arguments share one type, such as
+    /// `COALESCE(date_col, '2020-01-01')`: see [`read_temporal_strings`].
     fn visit_temporal_variadic(
         &mut self,
         f: impl Fn(&[Expr]) -> PolarsResult<Expr>,
@@ -3333,23 +3367,7 @@ impl SQLFunctionVisitor<'_> {
             SQLSyntax: "{} expects at least 1 argument (found 0)",
             self.func.name.to_string().to_uppercase()
         );
-        let is_string_literal =
-            |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
-        if expr_args.iter().any(is_string_literal) {
-            let mut dtypes = expr_args
-                .iter()
-                .filter(|e| !is_string_literal(e))
-                .filter_map(|e| self.ctx.expr_dtype(e, self.active_schema))
-                .filter(|dtype| dtype.is_temporal());
-            let dtype = dtypes.next().and_then(|first| {
-                dtypes.try_fold(first, |acc, dtype| try_get_supertype(&acc, &dtype).ok())
-            });
-            if let Some(dtype) = dtype {
-                for arg in &mut expr_args {
-                    *arg = temporal_string_as(arg, Some(&dtype));
-                }
-            }
-        }
+        read_temporal_strings(&mut expr_args, |e| self.arg_dtype(e))?;
         self.apply_window_spec(f(&expr_args)?)
     }
 
@@ -4059,7 +4077,9 @@ impl SQLFunctionVisitor<'_> {
         // when it is an aggregate, whose value need not be computed.
         let e = match e {
             Expr::Literal(_) => name,
-            e if is_marked_aggregate(&e) => mark_aggregate(name.first()),
+            e if is_marked_aggregate(&e) => {
+                mark_aggregate(name.first(), ValueOverNoRows::Unchanged)
+            },
             e => when(e.is_null()).then(name.clone()).otherwise(name),
         };
         self.apply_window_spec(e)
@@ -4369,12 +4389,25 @@ impl SQLFunctionVisitor<'_> {
         }
         let body = parse_sql_expr(body, self.ctx, Some(&schema));
         self.ctx.lambda_depth -= 1;
+        let (mut reads_element, mut reads_row) = (false, false);
         let body = body?.map_expr(|e| match e {
-            Expr::Column(name) if name == element_name => element(),
-            e => e,
+            Expr::Column(name) if name == element_name => {
+                reads_element = true;
+                element()
+            },
+            e => {
+                reads_row |= matches!(e, Expr::Column(_) | Expr::Selector(_));
+                e
+            },
         });
         let body = if filter {
             element().filter(body.cast(DataType::Boolean))
+        } else if reads_row && !reads_element {
+            // In `list.eval` a row column is one value per list. An always-true condition on
+            // the element repeats it for each element.
+            when(element().is_null().or(element().is_not_null()))
+                .then(body)
+                .otherwise(lit(LiteralValue::untyped_null()))
         } else {
             body
         };

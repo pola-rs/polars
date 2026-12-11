@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use polars_core::datatypes::Field;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "ir_serde")]
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,7 @@ impl FunctionArgMap {
     }
 
     /// Returns a collection of `Field`s representing the args. Renaming is applied.
-    pub fn arg_fields(&self, input_schemas: &[SchemaRef]) -> impl Iterator<Item = Field> {
+    pub fn arg_fields(&self, input_schemas: &[Arc<Schema>]) -> impl Iterator<Item = Field> {
         self.map.iter().map(|(input_idx, column_idx, arg_name)| {
             let (_, dtype) = input_schemas[*input_idx].get_at_index(*column_idx).unwrap();
             Field::new(arg_name.clone(), dtype.clone())
@@ -126,7 +126,7 @@ impl FunctionArgMap {
     /// Returns a collection of `ExprIR`s that select args from zipped inputs. Renaming is applied.
     pub fn arg_selectors(
         &self,
-        input_schemas: &[SchemaRef],
+        input_schemas: &[Arc<Schema>],
         expr_arena: &mut Arena<AExpr>,
     ) -> impl Iterator<Item = ExprIR> {
         self.map.iter().map(|(input, col, arg_name)| {

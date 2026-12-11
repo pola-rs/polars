@@ -221,3 +221,28 @@ def test_search_sorted_non_scalar_needle_per_group() -> None:
     )
     assert q.collect_schema() == expected.schema
     assert_frame_equal(q.collect(), expected)
+
+
+pl.register_extension_type("testing.search_sorted", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("storage", "values"),
+    [
+        (pl.String, ["a", "a", "b", "b"]),
+        (pl.Boolean, [False, False, True, True]),
+        (pl.Binary, [b"a", b"a", b"b", b"b"]),
+        (pl.Int8, [1, 1, 2, 2]),
+        (pl.List(pl.Int8), [[1], [1], [2], [2]]),
+    ],
+)
+def test_search_sorted_extension(storage: pl.DataType, values: list[Any]) -> None:
+    dtype = pl.Extension("testing.search_sorted", storage)
+    s = pl.Series("a", values, dtype=storage).ext.to(dtype)
+    assert s.search_sorted(s.tail(1)).to_list() == [2]
+    assert s.search_sorted(s.head(1), side="right").to_list() == [2]
+
+    # The streaming group-by on a sorted key searches the key column.
+    q = pl.LazyFrame({"a": s, "b": [0, 1, 2, 3]}).set_sorted("a")
+    out = q.group_by("a", maintain_order=True).agg(pl.col.b.last()).collect()
+    assert_frame_equal(out, pl.DataFrame({"a": s.gather([1, 3]), "b": [1, 3]}))

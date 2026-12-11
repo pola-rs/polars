@@ -217,11 +217,10 @@ impl MapChunked {
             unreachable!("map entries are a struct")
         };
         // Reversed fields are legal input to the `List(Struct) -> Map` cast.
-        let i = fields
-            .iter()
-            .position(|field| field.name() == name)
+        let (i, _, dtype) = fields
+            .get_full(name)
             .expect("map entries have canonical key and value fields");
-        (i, fields[i].dtype().clone())
+        (i, dtype.clone())
     }
 
     /// Flatten one entry field over live rows without filtering the other field.
@@ -450,14 +449,14 @@ pub(crate) fn ensure_map_entries_dtype(dtype: &DataType) -> PolarsResult<()> {
         polars_bail!(InvalidOperation: "Map entries must be `Struct {{key, value}}`, got `{dtype}`")
     };
     // Spell the names out because `Struct` display abbreviates them to `struct[n]`.
-    let mut names: Vec<&PlSmallStr> = fields.iter().map(|f| f.name()).collect();
+    let mut names: Vec<&PlSmallStr> = fields.iter_field_refs().map(|f| f.name()).collect();
     names.sort();
     polars_ensure!(
         names == [&MAP_KEY_NAME, &MAP_VALUE_NAME],
         InvalidOperation:
         "Map entries must be exactly two fields named `{}` and `{}`, got [{}]",
         MAP_KEY_NAME, MAP_VALUE_NAME,
-        fields.iter().map(|f| format!("`{}`", f.name())).collect::<Vec<_>>().join(", "),
+        fields.iter_field_refs().map(|f| format!("`{}`", f.name())).collect::<Vec<_>>().join(", "),
     );
     Ok(())
 }
@@ -876,7 +875,7 @@ pub(crate) fn canonicalize_map_storage(storage: &Series) -> PolarsResult<Option<
     let DataType::Struct(entry_fields) = entries_dtype.as_ref() else {
         unreachable!("map storage must be List(Struct {{key, value}})")
     };
-    let [key_field, _] = entry_fields.as_slice() else {
+    let (2, Some(key_field)) = (entry_fields.len(), entry_fields.field_at(0)) else {
         unreachable!("map entries must have two fields")
     };
     let list_ca = storage.list().unwrap();

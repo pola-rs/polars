@@ -87,8 +87,8 @@ pub trait Utf8JsonPathImpl: AsString {
             .take(number_of_rows.unwrap_or(ca.len()));
 
         polars_json::ndjson::infer_iter(values_iter)
-            .map(|d| DataType::from_arrow_dtype(&d))
             .map_err(|e| polars_err!(ComputeError: "error inferring JSON: {}", e))
+            .and_then(|d| DataType::from_arrow_dtype(&d))
     }
 
     /// Extracts a typed-JSON value for each row in the StringChunked
@@ -193,8 +193,8 @@ mod tests {
         );
         let ca = s.str().unwrap();
 
-        let inner_dtype = DataType::Struct(vec![Field::new("c".into(), DataType::Int64)]);
-        let expected_dtype = DataType::Struct(vec![
+        let inner_dtype = DataType::new_struct([Field::new("c".into(), DataType::Int64)]);
+        let expected_dtype = DataType::new_struct(vec![
             Field::new("a".into(), DataType::Int64),
             Field::new("b".into(), DataType::List(Box::new(inner_dtype))),
         ]);
