@@ -1,7 +1,3 @@
-#![cfg_attr(
-    feature = "allow_unused",
-    allow(unused, dead_code, irrefutable_let_patterns)
-)] // May be caused by some feature
 pub mod dispatch;
 mod expressions;
 pub mod groups;
