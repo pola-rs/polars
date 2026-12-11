@@ -396,6 +396,7 @@ impl FileReader for IpcFileReader {
         let skip_mask = match (
             predicate
                 .as_ref()
+                .filter(|_| self.config.use_footer_statistics)
                 .map(|p| &p.scan_io_predicate)
                 .and_then(|p| Some((p.skip_batch_predicate.as_deref()?, &p.live_columns))),
             file_pl_metadata.as_deref(),
