@@ -37,6 +37,32 @@ use crate::error::PyPolarsErr;
 use crate::lazyframe::visit::PyExprIR;
 use crate::series::PySeries;
 
+/// Converts a function expression's description to Python. Only implemented
+/// for tuples, so a missing trailing comma in `(x,)` fails to compile.
+trait TupleIntoPy<'py> {
+    fn tuple_into_py(self, py: Python<'py>) -> PyResult<Py<PyAny>>;
+}
+
+macro_rules! impl_tuple_into_py {
+    ($($T:ident),+) => {
+        impl<'py, $($T),+> TupleIntoPy<'py> for ($($T,)+)
+        where
+            Self: IntoPyObject<'py>,
+        {
+            fn tuple_into_py(self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+                self.into_py_any(py)
+            }
+        }
+    };
+}
+
+impl_tuple_into_py!(A);
+impl_tuple_into_py!(A, B);
+impl_tuple_into_py!(A, B, C);
+impl_tuple_into_py!(A, B, C, D);
+impl_tuple_into_py!(A, B, C, D, E);
+impl_tuple_into_py!(A, B, C, D, E, F);
+
 #[pyclass(frozen)]
 pub struct Alias {
     #[pyo3(get)]
@@ -1098,48 +1124,48 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
             input: input.iter().map(|n| n.node().0).collect(),
             function_data: match function {
                 IRFunctionExpr::ArrayExpr(f) => match f {
-                    IRArrayFunction::Length => (PyArrayFunction::Length,).into_py_any(py),
-                    IRArrayFunction::Min => (PyArrayFunction::Min,).into_py_any(py),
-                    IRArrayFunction::Max => (PyArrayFunction::Max,).into_py_any(py),
-                    IRArrayFunction::Sum => (PyArrayFunction::Sum,).into_py_any(py),
-                    IRArrayFunction::Dot => (PyArrayFunction::Dot,).into_py_any(py),
-                    IRArrayFunction::ToList => (PyArrayFunction::ToList,).into_py_any(py),
-                    IRArrayFunction::Std(ddof) => (PyArrayFunction::Std, *ddof).into_py_any(py),
-                    IRArrayFunction::Var(ddof) => (PyArrayFunction::Var, *ddof).into_py_any(py),
-                    IRArrayFunction::Mean => (PyArrayFunction::Mean,).into_py_any(py),
-                    IRArrayFunction::Median => (PyArrayFunction::Median,).into_py_any(py),
+                    IRArrayFunction::Length => (PyArrayFunction::Length,).tuple_into_py(py),
+                    IRArrayFunction::Min => (PyArrayFunction::Min,).tuple_into_py(py),
+                    IRArrayFunction::Max => (PyArrayFunction::Max,).tuple_into_py(py),
+                    IRArrayFunction::Sum => (PyArrayFunction::Sum,).tuple_into_py(py),
+                    IRArrayFunction::Dot => (PyArrayFunction::Dot,).tuple_into_py(py),
+                    IRArrayFunction::ToList => (PyArrayFunction::ToList,).tuple_into_py(py),
+                    IRArrayFunction::Std(ddof) => (PyArrayFunction::Std, *ddof).tuple_into_py(py),
+                    IRArrayFunction::Var(ddof) => (PyArrayFunction::Var, *ddof).tuple_into_py(py),
+                    IRArrayFunction::Mean => (PyArrayFunction::Mean,).tuple_into_py(py),
+                    IRArrayFunction::Median => (PyArrayFunction::Median,).tuple_into_py(py),
                     IRArrayFunction::Sort(options) => (
                         PyArrayFunction::Sort,
                         options.descending,
                         options.nulls_last,
                     )
-                        .into_py_any(py),
-                    IRArrayFunction::ArgMin => (PyArrayFunction::ArgMin,).into_py_any(py),
-                    IRArrayFunction::ArgMax => (PyArrayFunction::ArgMax,).into_py_any(py),
+                        .tuple_into_py(py),
+                    IRArrayFunction::ArgMin => (PyArrayFunction::ArgMin,).tuple_into_py(py),
+                    IRArrayFunction::ArgMax => (PyArrayFunction::ArgMax,).tuple_into_py(py),
                     IRArrayFunction::Get(null_on_oob) => {
-                        (PyArrayFunction::Get, *null_on_oob).into_py_any(py)
+                        (PyArrayFunction::Get, *null_on_oob).tuple_into_py(py)
                     },
                     IRArrayFunction::Join(ignore_nulls) => {
-                        (PyArrayFunction::Join, *ignore_nulls).into_py_any(py)
+                        (PyArrayFunction::Join, *ignore_nulls).tuple_into_py(py)
                     },
                     #[cfg(feature = "is_in")]
                     IRArrayFunction::Contains { nulls_equal, .. } => {
-                        (PyArrayFunction::Contains, *nulls_equal).into_py_any(py)
+                        (PyArrayFunction::Contains, *nulls_equal).tuple_into_py(py)
                     },
                     #[cfg(feature = "array_count")]
                     IRArrayFunction::CountMatches => {
-                        (PyArrayFunction::CountMatches,).into_py_any(py)
+                        (PyArrayFunction::CountMatches,).tuple_into_py(py)
                     },
-                    IRArrayFunction::Shift => (PyArrayFunction::Shift,).into_py_any(py),
+                    IRArrayFunction::Shift => (PyArrayFunction::Shift,).tuple_into_py(py),
                     IRArrayFunction::Explode(options) => (
                         PyArrayFunction::Explode,
                         options.empty_as_null,
                         options.keep_nulls,
                     )
-                        .into_py_any(py),
-                    IRArrayFunction::Concat => (PyArrayFunction::Concat,).into_py_any(py),
+                        .tuple_into_py(py),
+                    IRArrayFunction::Concat => (PyArrayFunction::Concat,).tuple_into_py(py),
                     IRArrayFunction::Slice(offset, length) => {
-                        (PyArrayFunction::Slice, *offset, *length).into_py_any(py)
+                        (PyArrayFunction::Slice, *offset, *length).tuple_into_py(py)
                     },
                     // Callable name generators are deprecated in favor of explicit field names and
                     // cannot be represented in the typed view.
@@ -1147,7 +1173,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         PyArrayFunction::ToStruct,
                         fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                 },
                 IRFunctionExpr::BinaryExpr(_) => {
                     return Err(PyNotImplementedError::new_err("binary expr"));
@@ -1162,27 +1188,27 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     return Err(PyNotImplementedError::new_err(format!("{f}")));
                 },
                 IRFunctionExpr::ListExpr(listfun) => match listfun {
-                    IRListFunction::Concat => (PyListFunction::Concat,).into_py_any(py),
+                    IRListFunction::Concat => (PyListFunction::Concat,).tuple_into_py(py),
                     #[cfg(feature = "is_in")]
                     IRListFunction::Contains { nulls_equal, .. } => {
-                        (PyListFunction::Contains, nulls_equal).into_py_any(py)
+                        (PyListFunction::Contains, nulls_equal).tuple_into_py(py)
                     },
                     #[cfg(feature = "list_drop_nulls")]
-                    IRListFunction::DropNulls => (PyListFunction::DropNulls,).into_py_any(py),
+                    IRListFunction::DropNulls => (PyListFunction::DropNulls,).tuple_into_py(py),
                     IRListFunction::Get(null_on_oob) => {
-                        (PyListFunction::Get, null_on_oob).into_py_any(py)
+                        (PyListFunction::Get, null_on_oob).tuple_into_py(py)
                     },
-                    IRListFunction::Length => (PyListFunction::Length,).into_py_any(py),
+                    IRListFunction::Length => (PyListFunction::Length,).tuple_into_py(py),
                     IRListFunction::Sort(options) => {
                         (PyListFunction::Sort, options.descending, options.nulls_last)
-                            .into_py_any(py)
+                            .tuple_into_py(py)
                     },
                     #[cfg(feature = "list_sets")]
                     IRListFunction::SetOperation(set_operation) => (
                         PyListFunction::SetOperation,
                         Into::<&str>::into(set_operation),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "list_sample")]
                     IRListFunction::Sample {
                         is_fraction,
@@ -1196,26 +1222,28 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         shuffle,
                         seed,
                     )
-                        .into_py_any(py),
-                    IRListFunction::Slice => (PyListFunction::Slice,).into_py_any(py),
-                    IRListFunction::Shift => (PyListFunction::Shift,).into_py_any(py),
+                        .tuple_into_py(py),
+                    IRListFunction::Slice => (PyListFunction::Slice,).tuple_into_py(py),
+                    IRListFunction::Shift => (PyListFunction::Shift,).tuple_into_py(py),
                     #[cfg(feature = "list_gather")]
                     IRListFunction::Gather(null_on_oob) => {
-                        (PyListFunction::Gather, null_on_oob).into_py_any(py)
+                        (PyListFunction::Gather, null_on_oob).tuple_into_py(py)
                     },
                     #[cfg(feature = "list_gather")]
-                    IRListFunction::GatherEvery => (PyListFunction::GatherEvery,).into_py_any(py),
+                    IRListFunction::GatherEvery => (PyListFunction::GatherEvery,).tuple_into_py(py),
                     #[cfg(feature = "list_count")]
-                    IRListFunction::CountMatches => (PyListFunction::CountMatches,).into_py_any(py),
-                    IRListFunction::Sum => (PyListFunction::Sum,).into_py_any(py),
-                    IRListFunction::Max => (PyListFunction::Max,).into_py_any(py),
-                    IRListFunction::Min => (PyListFunction::Min,).into_py_any(py),
-                    IRListFunction::Mean => (PyListFunction::Mean,).into_py_any(py),
-                    IRListFunction::Median => (PyListFunction::Median,).into_py_any(py),
-                    IRListFunction::Std(ddof) => (PyListFunction::Std, ddof).into_py_any(py),
-                    IRListFunction::Var(ddof) => (PyListFunction::Var, ddof).into_py_any(py),
-                    IRListFunction::ArgMin => (PyListFunction::ArgMin,).into_py_any(py),
-                    IRListFunction::ArgMax => (PyListFunction::ArgMax,).into_py_any(py),
+                    IRListFunction::CountMatches => {
+                        (PyListFunction::CountMatches,).tuple_into_py(py)
+                    },
+                    IRListFunction::Sum => (PyListFunction::Sum,).tuple_into_py(py),
+                    IRListFunction::Max => (PyListFunction::Max,).tuple_into_py(py),
+                    IRListFunction::Min => (PyListFunction::Min,).tuple_into_py(py),
+                    IRListFunction::Mean => (PyListFunction::Mean,).tuple_into_py(py),
+                    IRListFunction::Median => (PyListFunction::Median,).tuple_into_py(py),
+                    IRListFunction::Std(ddof) => (PyListFunction::Std, ddof).tuple_into_py(py),
+                    IRListFunction::Var(ddof) => (PyListFunction::Var, ddof).tuple_into_py(py),
+                    IRListFunction::ArgMin => (PyListFunction::ArgMin,).tuple_into_py(py),
+                    IRListFunction::ArgMax => (PyListFunction::ArgMax,).tuple_into_py(py),
                     IRListFunction::Diff { n, null_behavior } => (
                         PyListFunction::Diff,
                         n,
@@ -1224,19 +1252,19 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             NullBehavior::Ignore => "ignore",
                         },
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRListFunction::Join(ignore_nulls) => {
-                        (PyListFunction::Join, ignore_nulls).into_py_any(py)
+                        (PyListFunction::Join, ignore_nulls).tuple_into_py(py)
                     },
                     #[cfg(feature = "dtype-array")]
                     IRListFunction::ToArray(width) => {
-                        (PyListFunction::ToArray, width).into_py_any(py)
+                        (PyListFunction::ToArray, width).tuple_into_py(py)
                     },
                     IRListFunction::ToStruct(names) => (
                         PyListFunction::ToStruct,
                         names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRListFunction::ToMap => {
                         return Err(PyNotImplementedError::new_err(format!("{listfun}")));
                     },
@@ -1253,7 +1281,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         IRBitwiseFunction::Or => PyBitwiseFunction::Or,
                         IRBitwiseFunction::Xor => PyBitwiseFunction::Xor,
                     };
-                    (py_function,).into_py_any(py)
+                    (py_function,).tuple_into_py(py)
                 },
                 IRFunctionExpr::StringExpr(strfun) => match strfun {
                     IRStringFunction::Format {
@@ -1265,7 +1293,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         format.as_str(),
                         insertions.to_vec(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStringFunction::Format {
                         format,
                         insertions,
@@ -1276,7 +1304,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         insertions.to_vec(),
                         specs.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStringFunction::ConcatHorizontal {
                         delimiter,
                         ignore_nulls,
@@ -1285,7 +1313,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         delimiter.as_str(),
                         ignore_nulls,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStringFunction::ConcatVertical {
                         delimiter,
                         ignore_nulls,
@@ -1294,53 +1322,55 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         delimiter.as_str(),
                         ignore_nulls,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "regex")]
                     IRStringFunction::Contains { literal, strict } => {
-                        (PyStringFunction::Contains, literal, strict).into_py_any(py)
+                        (PyStringFunction::Contains, literal, strict).tuple_into_py(py)
                     },
                     IRStringFunction::CountMatches(literal) => {
-                        (PyStringFunction::CountMatches, literal).into_py_any(py)
+                        (PyStringFunction::CountMatches, literal).tuple_into_py(py)
                     },
-                    IRStringFunction::EndsWith => (PyStringFunction::EndsWith,).into_py_any(py),
+                    IRStringFunction::EndsWith => (PyStringFunction::EndsWith,).tuple_into_py(py),
                     IRStringFunction::Extract(group_index) => {
-                        (PyStringFunction::Extract, group_index).into_py_any(py)
+                        (PyStringFunction::Extract, group_index).tuple_into_py(py)
                     },
-                    IRStringFunction::ExtractAll => (PyStringFunction::ExtractAll,).into_py_any(py),
+                    IRStringFunction::ExtractAll => {
+                        (PyStringFunction::ExtractAll,).tuple_into_py(py)
+                    },
                     #[cfg(feature = "extract_groups")]
                     IRStringFunction::ExtractGroups { dtype, pat } => (
                         PyStringFunction::ExtractGroups,
                         &Wrap(dtype.clone()),
                         pat.as_str(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "regex")]
                     IRStringFunction::Find { literal, strict } => {
-                        (PyStringFunction::Find, literal, strict).into_py_any(py)
+                        (PyStringFunction::Find, literal, strict).tuple_into_py(py)
                     },
                     IRStringFunction::ToInteger { dtype: _, strict } => {
-                        (PyStringFunction::ToInteger, strict).into_py_any(py)
+                        (PyStringFunction::ToInteger, strict).tuple_into_py(py)
                     },
-                    IRStringFunction::LenBytes => (PyStringFunction::LenBytes,).into_py_any(py),
-                    IRStringFunction::LenChars => (PyStringFunction::LenChars,).into_py_any(py),
+                    IRStringFunction::LenBytes => (PyStringFunction::LenBytes,).tuple_into_py(py),
+                    IRStringFunction::LenChars => (PyStringFunction::LenChars,).tuple_into_py(py),
                     IRStringFunction::FromCodePoint => {
-                        (PyStringFunction::FromCodePoint,).into_py_any(py)
+                        (PyStringFunction::FromCodePoint,).tuple_into_py(py)
                     },
                     IRStringFunction::ToCodePoint => {
-                        (PyStringFunction::ToCodePoint,).into_py_any(py)
+                        (PyStringFunction::ToCodePoint,).tuple_into_py(py)
                     },
-                    IRStringFunction::Lowercase => (PyStringFunction::Lowercase,).into_py_any(py),
+                    IRStringFunction::Lowercase => (PyStringFunction::Lowercase,).tuple_into_py(py),
                     #[cfg(feature = "extract_jsonpath")]
                     IRStringFunction::JsonDecode(_) => {
-                        (PyStringFunction::JsonDecode, <Option<usize>>::None).into_py_any(py)
+                        (PyStringFunction::JsonDecode, <Option<usize>>::None).tuple_into_py(py)
                     },
                     #[cfg(feature = "extract_jsonpath")]
                     IRStringFunction::JsonPathMatch => {
-                        (PyStringFunction::JsonPathMatch,).into_py_any(py)
+                        (PyStringFunction::JsonPathMatch,).tuple_into_py(py)
                     },
                     #[cfg(feature = "regex")]
                     IRStringFunction::Replace { n, literal } => {
-                        (PyStringFunction::Replace, n, literal).into_py_any(py)
+                        (PyStringFunction::Replace, n, literal).tuple_into_py(py)
                     },
                     #[cfg(feature = "string_normalize")]
                     IRStringFunction::Normalize { form } => (
@@ -1352,47 +1382,51 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             UnicodeForm::NFKD => "nfkd",
                         },
                     )
-                        .into_py_any(py),
-                    IRStringFunction::Reverse => (PyStringFunction::Reverse,).into_py_any(py),
+                        .tuple_into_py(py),
+                    IRStringFunction::Reverse => (PyStringFunction::Reverse,).tuple_into_py(py),
                     IRStringFunction::PadStart { fill_char } => {
-                        (PyStringFunction::PadStart, fill_char).into_py_any(py)
+                        (PyStringFunction::PadStart, fill_char).tuple_into_py(py)
                     },
                     IRStringFunction::PadEnd { fill_char } => {
-                        (PyStringFunction::PadEnd, fill_char).into_py_any(py)
+                        (PyStringFunction::PadEnd, fill_char).tuple_into_py(py)
                     },
-                    IRStringFunction::Slice => (PyStringFunction::Slice,).into_py_any(py),
-                    IRStringFunction::Head => (PyStringFunction::Head,).into_py_any(py),
-                    IRStringFunction::Tail => (PyStringFunction::Tail,).into_py_any(py),
-                    IRStringFunction::HexEncode => (PyStringFunction::HexEncode,).into_py_any(py),
+                    IRStringFunction::Slice => (PyStringFunction::Slice,).tuple_into_py(py),
+                    IRStringFunction::Head => (PyStringFunction::Head,).tuple_into_py(py),
+                    IRStringFunction::Tail => (PyStringFunction::Tail,).tuple_into_py(py),
+                    IRStringFunction::HexEncode => (PyStringFunction::HexEncode,).tuple_into_py(py),
                     #[cfg(feature = "binary_encoding")]
                     IRStringFunction::HexDecode(strict) => {
-                        (PyStringFunction::HexDecode, strict).into_py_any(py)
+                        (PyStringFunction::HexDecode, strict).tuple_into_py(py)
                     },
                     IRStringFunction::Base64Encode => {
-                        (PyStringFunction::Base64Encode,).into_py_any(py)
+                        (PyStringFunction::Base64Encode,).tuple_into_py(py)
                     },
                     #[cfg(feature = "binary_encoding")]
                     IRStringFunction::Base64Decode(strict) => {
-                        (PyStringFunction::Base64Decode, strict).into_py_any(py)
+                        (PyStringFunction::Base64Decode, strict).tuple_into_py(py)
                     },
-                    IRStringFunction::StartsWith => (PyStringFunction::StartsWith,).into_py_any(py),
-                    IRStringFunction::StripChars => (PyStringFunction::StripChars,).into_py_any(py),
+                    IRStringFunction::StartsWith => {
+                        (PyStringFunction::StartsWith,).tuple_into_py(py)
+                    },
+                    IRStringFunction::StripChars => {
+                        (PyStringFunction::StripChars,).tuple_into_py(py)
+                    },
                     IRStringFunction::StripCharsStart => {
-                        (PyStringFunction::StripCharsStart,).into_py_any(py)
+                        (PyStringFunction::StripCharsStart,).tuple_into_py(py)
                     },
                     IRStringFunction::StripCharsEnd => {
-                        (PyStringFunction::StripCharsEnd,).into_py_any(py)
+                        (PyStringFunction::StripCharsEnd,).tuple_into_py(py)
                     },
                     IRStringFunction::StripPrefix => {
-                        (PyStringFunction::StripPrefix,).into_py_any(py)
+                        (PyStringFunction::StripPrefix,).tuple_into_py(py)
                     },
                     IRStringFunction::StripSuffix => {
-                        (PyStringFunction::StripSuffix,).into_py_any(py)
+                        (PyStringFunction::StripSuffix,).tuple_into_py(py)
                     },
                     IRStringFunction::SplitExact { n, inclusive } => {
-                        (PyStringFunction::SplitExact, n, inclusive).into_py_any(py)
+                        (PyStringFunction::SplitExact, n, inclusive).tuple_into_py(py)
                     },
-                    IRStringFunction::SplitN(n) => (PyStringFunction::SplitN, n).into_py_any(py),
+                    IRStringFunction::SplitN(n) => (PyStringFunction::SplitN, n).tuple_into_py(py),
                     IRStringFunction::Strptime(_, options) => (
                         PyStringFunction::Strptime,
                         options.format.as_ref().map(|s| s.as_str()),
@@ -1400,24 +1434,24 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         options.exact,
                         options.cache,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStringFunction::Split(inclusive) => {
-                        (PyStringFunction::Split, inclusive).into_py_any(py)
+                        (PyStringFunction::Split, inclusive).tuple_into_py(py)
                     },
                     IRStringFunction::SplitRegex { inclusive, strict } => {
-                        (PyStringFunction::SplitRegex, inclusive, strict).into_py_any(py)
+                        (PyStringFunction::SplitRegex, inclusive, strict).tuple_into_py(py)
                     },
                     IRStringFunction::ToDecimal { scale } => {
-                        (PyStringFunction::ToDecimal, scale).into_py_any(py)
+                        (PyStringFunction::ToDecimal, scale).tuple_into_py(py)
                     },
                     #[cfg(feature = "nightly")]
-                    IRStringFunction::Titlecase => (PyStringFunction::Titlecase,).into_py_any(py),
-                    IRStringFunction::Uppercase => (PyStringFunction::Uppercase,).into_py_any(py),
-                    IRStringFunction::ZFill => (PyStringFunction::ZFill,).into_py_any(py),
+                    IRStringFunction::Titlecase => (PyStringFunction::Titlecase,).tuple_into_py(py),
+                    IRStringFunction::Uppercase => (PyStringFunction::Uppercase,).tuple_into_py(py),
+                    IRStringFunction::ZFill => (PyStringFunction::ZFill,).tuple_into_py(py),
                     #[cfg(feature = "find_many")]
                     IRStringFunction::ContainsAny {
                         ascii_case_insensitive,
-                    } => (PyStringFunction::ContainsAny, ascii_case_insensitive).into_py_any(py),
+                    } => (PyStringFunction::ContainsAny, ascii_case_insensitive).tuple_into_py(py),
                     #[cfg(feature = "find_many")]
                     IRStringFunction::ReplaceMany {
                         ascii_case_insensitive,
@@ -1427,7 +1461,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         ascii_case_insensitive,
                         leftmost,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "find_many")]
                     IRStringFunction::ExtractMany {
                         ascii_case_insensitive,
@@ -1439,7 +1473,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         overlapping,
                         leftmost,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "find_many")]
                     IRStringFunction::FindMany {
                         ascii_case_insensitive,
@@ -1451,39 +1485,41 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         overlapping,
                         leftmost,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     #[cfg(feature = "regex")]
                     IRStringFunction::EscapeRegex => {
-                        (PyStringFunction::EscapeRegex,).into_py_any(py)
+                        (PyStringFunction::EscapeRegex,).tuple_into_py(py)
                     },
                 },
                 IRFunctionExpr::StructExpr(fun) => match fun {
                     IRStructFunction::FieldByName(name) => {
-                        (PyStructFunction::FieldByName, name.as_str()).into_py_any(py)
+                        (PyStructFunction::FieldByName, name.as_str()).tuple_into_py(py)
                     },
                     IRStructFunction::RenameFields(names) => (
                         PyStructFunction::RenameFields,
                         names.iter().map(|s| s.as_str()).collect_vec(),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStructFunction::DropFields(names, strict) => (
                         PyStructFunction::DropFields,
                         names.iter().map(|s| s.as_str()).collect_vec(),
                         strict,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRStructFunction::PrefixFields(prefix) => {
-                        (PyStructFunction::PrefixFields, prefix.as_str()).into_py_any(py)
+                        (PyStructFunction::PrefixFields, prefix.as_str()).tuple_into_py(py)
                     },
                     IRStructFunction::SuffixFields(prefix) => {
-                        (PyStructFunction::SuffixFields, prefix.as_str()).into_py_any(py)
+                        (PyStructFunction::SuffixFields, prefix.as_str()).tuple_into_py(py)
                     },
                     #[cfg(feature = "json")]
-                    IRStructFunction::JsonEncode => (PyStructFunction::JsonEncode,).into_py_any(py),
+                    IRStructFunction::JsonEncode => {
+                        (PyStructFunction::JsonEncode,).tuple_into_py(py)
+                    },
                     IRStructFunction::MapFieldNames(function) => match function {
                         PlanCallback::Python(lambda) => {
                             (PyStructFunction::MapFieldNames, lambda.0.clone_ref(py))
-                                .into_py_any(py)
+                                .tuple_into_py(py)
                         },
                         PlanCallback::Rust(_) => {
                             return Err(PyNotImplementedError::new_err(
@@ -1494,101 +1530,107 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 },
                 IRFunctionExpr::TemporalExpr(fun) => match fun {
                     IRTemporalFunction::Millennium => {
-                        (PyTemporalFunction::Millennium,).into_py_any(py)
+                        (PyTemporalFunction::Millennium,).tuple_into_py(py)
                     },
-                    IRTemporalFunction::Century => (PyTemporalFunction::Century,).into_py_any(py),
-                    IRTemporalFunction::Year => (PyTemporalFunction::Year,).into_py_any(py),
+                    IRTemporalFunction::Century => (PyTemporalFunction::Century,).tuple_into_py(py),
+                    IRTemporalFunction::Year => (PyTemporalFunction::Year,).tuple_into_py(py),
                     IRTemporalFunction::IsLeapYear => {
-                        (PyTemporalFunction::IsLeapYear,).into_py_any(py)
+                        (PyTemporalFunction::IsLeapYear,).tuple_into_py(py)
                     },
-                    IRTemporalFunction::IsoYear => (PyTemporalFunction::IsoYear,).into_py_any(py),
-                    IRTemporalFunction::Quarter => (PyTemporalFunction::Quarter,).into_py_any(py),
-                    IRTemporalFunction::Month => (PyTemporalFunction::Month,).into_py_any(py),
-                    IRTemporalFunction::Week => (PyTemporalFunction::Week,).into_py_any(py),
-                    IRTemporalFunction::WeekDay => (PyTemporalFunction::WeekDay,).into_py_any(py),
-                    IRTemporalFunction::Day => (PyTemporalFunction::Day,).into_py_any(py),
+                    IRTemporalFunction::IsoYear => (PyTemporalFunction::IsoYear,).tuple_into_py(py),
+                    IRTemporalFunction::Quarter => (PyTemporalFunction::Quarter,).tuple_into_py(py),
+                    IRTemporalFunction::Month => (PyTemporalFunction::Month,).tuple_into_py(py),
+                    IRTemporalFunction::Week => (PyTemporalFunction::Week,).tuple_into_py(py),
+                    IRTemporalFunction::WeekDay => (PyTemporalFunction::WeekDay,).tuple_into_py(py),
+                    IRTemporalFunction::Day => (PyTemporalFunction::Day,).tuple_into_py(py),
                     IRTemporalFunction::OrdinalDay => {
-                        (PyTemporalFunction::OrdinalDay,).into_py_any(py)
+                        (PyTemporalFunction::OrdinalDay,).tuple_into_py(py)
                     },
-                    IRTemporalFunction::Time => (PyTemporalFunction::Time,).into_py_any(py),
-                    IRTemporalFunction::Date => (PyTemporalFunction::Date,).into_py_any(py),
+                    IRTemporalFunction::Time => (PyTemporalFunction::Time,).tuple_into_py(py),
+                    IRTemporalFunction::Date => (PyTemporalFunction::Date,).tuple_into_py(py),
                     IRTemporalFunction::Duration(time_unit) => {
-                        (PyTemporalFunction::Duration, Wrap(*time_unit)).into_py_any(py)
+                        (PyTemporalFunction::Duration, Wrap(*time_unit)).tuple_into_py(py)
                     },
-                    IRTemporalFunction::Hour => (PyTemporalFunction::Hour,).into_py_any(py),
-                    IRTemporalFunction::Minute => (PyTemporalFunction::Minute,).into_py_any(py),
-                    IRTemporalFunction::Second => (PyTemporalFunction::Second,).into_py_any(py),
+                    IRTemporalFunction::Hour => (PyTemporalFunction::Hour,).tuple_into_py(py),
+                    IRTemporalFunction::Minute => (PyTemporalFunction::Minute,).tuple_into_py(py),
+                    IRTemporalFunction::Second => (PyTemporalFunction::Second,).tuple_into_py(py),
                     IRTemporalFunction::Millisecond => {
-                        (PyTemporalFunction::Millisecond,).into_py_any(py)
+                        (PyTemporalFunction::Millisecond,).tuple_into_py(py)
                     },
                     IRTemporalFunction::Microsecond => {
-                        (PyTemporalFunction::Microsecond,).into_py_any(py)
+                        (PyTemporalFunction::Microsecond,).tuple_into_py(py)
                     },
                     IRTemporalFunction::Nanosecond => {
-                        (PyTemporalFunction::Nanosecond,).into_py_any(py)
+                        (PyTemporalFunction::Nanosecond,).tuple_into_py(py)
                     },
                     IRTemporalFunction::DaysInMonth => {
-                        (PyTemporalFunction::DaysInMonth,).into_py_any(py)
+                        (PyTemporalFunction::DaysInMonth,).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalDays { fractional } => {
-                        (PyTemporalFunction::TotalDays, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalDays, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalHours { fractional } => {
-                        (PyTemporalFunction::TotalHours, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalHours, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalMinutes { fractional } => {
-                        (PyTemporalFunction::TotalMinutes, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalMinutes, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalSeconds { fractional } => {
-                        (PyTemporalFunction::TotalSeconds, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalSeconds, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalMilliseconds { fractional } => {
-                        (PyTemporalFunction::TotalMilliseconds, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalMilliseconds, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalMicroseconds { fractional } => {
-                        (PyTemporalFunction::TotalMicroseconds, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalMicroseconds, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::TotalNanoseconds { fractional } => {
-                        (PyTemporalFunction::TotalNanoseconds, fractional).into_py_any(py)
+                        (PyTemporalFunction::TotalNanoseconds, fractional).tuple_into_py(py)
                     },
                     IRTemporalFunction::ToString(format) => {
-                        (PyTemporalFunction::ToString, format).into_py_any(py)
+                        (PyTemporalFunction::ToString, format).tuple_into_py(py)
                     },
                     IRTemporalFunction::CastTimeUnit(time_unit) => {
-                        (PyTemporalFunction::CastTimeUnit, Wrap(*time_unit)).into_py_any(py)
+                        (PyTemporalFunction::CastTimeUnit, Wrap(*time_unit)).tuple_into_py(py)
                     },
                     #[cfg(feature = "timezones")]
                     IRTemporalFunction::ConvertTimeZone(time_zone) => {
-                        (PyTemporalFunction::ConvertTimeZone, time_zone.as_str()).into_py_any(py)
+                        (PyTemporalFunction::ConvertTimeZone, time_zone.as_str()).tuple_into_py(py)
                     },
                     IRTemporalFunction::TimeStamp(time_unit) => {
-                        (PyTemporalFunction::TimeStamp, Wrap(*time_unit)).into_py_any(py)
+                        (PyTemporalFunction::TimeStamp, Wrap(*time_unit)).tuple_into_py(py)
                     },
-                    IRTemporalFunction::Truncate => (PyTemporalFunction::Truncate,).into_py_any(py),
-                    IRTemporalFunction::OffsetBy => (PyTemporalFunction::OffsetBy,).into_py_any(py),
+                    IRTemporalFunction::Truncate => {
+                        (PyTemporalFunction::Truncate,).tuple_into_py(py)
+                    },
+                    IRTemporalFunction::OffsetBy => {
+                        (PyTemporalFunction::OffsetBy,).tuple_into_py(py)
+                    },
                     IRTemporalFunction::MonthStart => {
-                        (PyTemporalFunction::MonthStart,).into_py_any(py)
+                        (PyTemporalFunction::MonthStart,).tuple_into_py(py)
                     },
-                    IRTemporalFunction::MonthEnd => (PyTemporalFunction::MonthEnd,).into_py_any(py),
+                    IRTemporalFunction::MonthEnd => {
+                        (PyTemporalFunction::MonthEnd,).tuple_into_py(py)
+                    },
                     #[cfg(feature = "timezones")]
                     IRTemporalFunction::BaseUtcOffset => {
-                        (PyTemporalFunction::BaseUtcOffset,).into_py_any(py)
+                        (PyTemporalFunction::BaseUtcOffset,).tuple_into_py(py)
                     },
                     #[cfg(feature = "timezones")]
                     IRTemporalFunction::DSTOffset => {
-                        (PyTemporalFunction::DSTOffset,).into_py_any(py)
+                        (PyTemporalFunction::DSTOffset,).tuple_into_py(py)
                     },
-                    IRTemporalFunction::Round => (PyTemporalFunction::Round,).into_py_any(py),
-                    IRTemporalFunction::Replace => (PyTemporalFunction::Replace).into_py_any(py),
+                    IRTemporalFunction::Round => (PyTemporalFunction::Round,).tuple_into_py(py),
+                    IRTemporalFunction::Replace => (PyTemporalFunction::Replace,).tuple_into_py(py),
                     #[cfg(feature = "timezones")]
                     IRTemporalFunction::ReplaceTimeZone(time_zone, non_existent) => (
                         PyTemporalFunction::ReplaceTimeZone,
                         time_zone.as_ref().map(|s| s.as_str()),
                         Into::<&str>::into(non_existent),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRTemporalFunction::Combine(time_unit) => {
-                        (PyTemporalFunction::Combine, Wrap(*time_unit)).into_py_any(py)
+                        (PyTemporalFunction::Combine, Wrap(*time_unit)).tuple_into_py(py)
                     },
                     IRTemporalFunction::DatetimeFunction {
                         time_unit,
@@ -1598,83 +1640,85 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         Wrap(*time_unit),
                         time_zone.as_ref().map(|s| s.as_str()),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRTemporalFunction::DateDiff(unit) => {
-                        (PyTemporalFunction::DateDiff, Into::<&str>::into(unit)).into_py_any(py)
+                        (PyTemporalFunction::DateDiff, Into::<&str>::into(unit)).tuple_into_py(py)
                     },
                 },
                 IRFunctionExpr::Boolean(boolfun) => match boolfun {
                     IRBooleanFunction::Any { ignore_nulls } => {
-                        (PyBooleanFunction::Any, *ignore_nulls).into_py_any(py)
+                        (PyBooleanFunction::Any, *ignore_nulls).tuple_into_py(py)
                     },
                     IRBooleanFunction::All { ignore_nulls } => {
-                        (PyBooleanFunction::All, *ignore_nulls).into_py_any(py)
+                        (PyBooleanFunction::All, *ignore_nulls).tuple_into_py(py)
                     },
                     IRBooleanFunction::IsEmpty { ignore_nulls } => {
-                        (PyBooleanFunction::IsEmpty, *ignore_nulls).into_py_any(py)
+                        (PyBooleanFunction::IsEmpty, *ignore_nulls).tuple_into_py(py)
                     },
-                    IRBooleanFunction::HasNulls => (PyBooleanFunction::HasNulls,).into_py_any(py),
-                    IRBooleanFunction::IsNull => (PyBooleanFunction::IsNull,).into_py_any(py),
-                    IRBooleanFunction::IsNotNull => (PyBooleanFunction::IsNotNull,).into_py_any(py),
-                    IRBooleanFunction::IsFinite => (PyBooleanFunction::IsFinite,).into_py_any(py),
+                    IRBooleanFunction::HasNulls => (PyBooleanFunction::HasNulls,).tuple_into_py(py),
+                    IRBooleanFunction::IsNull => (PyBooleanFunction::IsNull,).tuple_into_py(py),
+                    IRBooleanFunction::IsNotNull => {
+                        (PyBooleanFunction::IsNotNull,).tuple_into_py(py)
+                    },
+                    IRBooleanFunction::IsFinite => (PyBooleanFunction::IsFinite,).tuple_into_py(py),
                     IRBooleanFunction::IsInfinite => {
-                        (PyBooleanFunction::IsInfinite,).into_py_any(py)
+                        (PyBooleanFunction::IsInfinite,).tuple_into_py(py)
                     },
-                    IRBooleanFunction::IsNan => (PyBooleanFunction::IsNan,).into_py_any(py),
-                    IRBooleanFunction::IsNotNan => (PyBooleanFunction::IsNotNan,).into_py_any(py),
+                    IRBooleanFunction::IsNan => (PyBooleanFunction::IsNan,).tuple_into_py(py),
+                    IRBooleanFunction::IsNotNan => (PyBooleanFunction::IsNotNan,).tuple_into_py(py),
                     IRBooleanFunction::IsFirstDistinct => {
-                        (PyBooleanFunction::IsFirstDistinct,).into_py_any(py)
+                        (PyBooleanFunction::IsFirstDistinct,).tuple_into_py(py)
                     },
                     IRBooleanFunction::IsLastDistinct => {
-                        (PyBooleanFunction::IsLastDistinct,).into_py_any(py)
+                        (PyBooleanFunction::IsLastDistinct,).tuple_into_py(py)
                     },
-                    IRBooleanFunction::IsUnique => (PyBooleanFunction::IsUnique,).into_py_any(py),
+                    IRBooleanFunction::IsUnique => (PyBooleanFunction::IsUnique,).tuple_into_py(py),
                     IRBooleanFunction::IsDuplicated => {
-                        (PyBooleanFunction::IsDuplicated,).into_py_any(py)
+                        (PyBooleanFunction::IsDuplicated,).tuple_into_py(py)
                     },
                     IRBooleanFunction::IsBetween { closed } => {
-                        (PyBooleanFunction::IsBetween, Into::<&str>::into(closed)).into_py_any(py)
+                        (PyBooleanFunction::IsBetween, Into::<&str>::into(closed)).tuple_into_py(py)
                     },
                     #[cfg(feature = "is_in")]
                     IRBooleanFunction::IsIn { nulls_equal, .. } => {
-                        (PyBooleanFunction::IsIn, nulls_equal).into_py_any(py)
+                        (PyBooleanFunction::IsIn, nulls_equal).tuple_into_py(py)
                     },
                     IRBooleanFunction::IsClose {
                         abs_tol,
                         rel_tol,
                         nans_equal,
                     } => (PyBooleanFunction::IsClose, abs_tol.0, rel_tol.0, nans_equal)
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRBooleanFunction::IsSorted {
                         descending,
                         nulls_last,
-                    } => (PyBooleanFunction::IsSorted, *descending, *nulls_last).into_py_any(py),
+                    } => (PyBooleanFunction::IsSorted, *descending, *nulls_last).tuple_into_py(py),
                     IRBooleanFunction::AllHorizontal => {
-                        (PyBooleanFunction::AllHorizontal,).into_py_any(py)
+                        (PyBooleanFunction::AllHorizontal,).tuple_into_py(py)
                     },
                     IRBooleanFunction::AnyHorizontal => {
-                        (PyBooleanFunction::AnyHorizontal,).into_py_any(py)
+                        (PyBooleanFunction::AnyHorizontal,).tuple_into_py(py)
                     },
-                    IRBooleanFunction::Not => (PyBooleanFunction::Not,).into_py_any(py),
+                    IRBooleanFunction::Not => (PyBooleanFunction::Not,).tuple_into_py(py),
                 },
-                IRFunctionExpr::Abs => ("abs",).into_py_any(py),
+                IRFunctionExpr::Abs => ("abs",).tuple_into_py(py),
                 #[cfg(feature = "hist")]
                 IRFunctionExpr::Hist {
                     bin_count,
                     include_category,
                     include_breakpoint,
-                } => ("hist", bin_count, include_category, include_breakpoint).into_py_any(py),
-                IRFunctionExpr::NullCount => ("null_count",).into_py_any(py),
+                } => ("hist", bin_count, include_category, include_breakpoint).tuple_into_py(py),
+                IRFunctionExpr::NullCount => ("null_count",).tuple_into_py(py),
                 IRFunctionExpr::Pow(f) => match f {
-                    IRPowFunction::Generic => ("pow",).into_py_any(py),
-                    IRPowFunction::Sqrt => ("sqrt",).into_py_any(py),
-                    IRPowFunction::Cbrt => ("cbrt",).into_py_any(py),
+                    IRPowFunction::Generic => ("pow",).tuple_into_py(py),
+                    IRPowFunction::Sqrt => ("sqrt",).tuple_into_py(py),
+                    IRPowFunction::Cbrt => ("cbrt",).tuple_into_py(py),
                 },
-                IRFunctionExpr::Hash(seed) => ("hash", seed).into_py_any(py),
-                IRFunctionExpr::Mm3Hash => ("mm3_hash",).into_py_any(py),
-                IRFunctionExpr::ArgWhere => ("argwhere",).into_py_any(py),
+                IRFunctionExpr::Hash(seed) => ("hash", seed).tuple_into_py(py),
+                IRFunctionExpr::Mm3Hash => ("mm3_hash",).tuple_into_py(py),
+                IRFunctionExpr::ArgWhere => ("argwhere",).tuple_into_py(py),
                 #[cfg(feature = "index_of")]
-                IRFunctionExpr::IndexOf => ("index_of",).into_py_any(py),
+                IRFunctionExpr::IndexOf => ("index_of",).tuple_into_py(py),
                 #[cfg(feature = "search_sorted")]
                 IRFunctionExpr::SearchSorted {
                     side,
@@ -1689,19 +1733,19 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     },
                     descending,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 IRFunctionExpr::Range(rangefun) => match rangefun {
                     IRRangeFunction::IntRange { step, dtype } => {
-                        (PyRangeFunction::IntRange, step, &Wrap(dtype.clone())).into_py_any(py)
+                        (PyRangeFunction::IntRange, step, &Wrap(dtype.clone())).tuple_into_py(py)
                     },
                     IRRangeFunction::IntRanges { dtype } => {
-                        (PyRangeFunction::IntRanges, &Wrap(dtype.clone())).into_py_any(py)
+                        (PyRangeFunction::IntRanges, &Wrap(dtype.clone())).tuple_into_py(py)
                     },
                     IRRangeFunction::LinearSpace { closed } => (
                         PyRangeFunction::LinearSpace,
                         closed_interval_into_py(closed),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::LinearSpaces {
                         closed,
                         array_width,
@@ -1710,7 +1754,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         closed_interval_into_py(closed),
                         array_width,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::DateRange {
                         interval,
                         closed,
@@ -1723,7 +1767,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         Wrap(*closed).into_py_any(py)?,
                         date_range_args_into_py(arg_type),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::DateRanges {
                         interval,
                         closed,
@@ -1736,7 +1780,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         Wrap(*closed).into_py_any(py)?,
                         date_range_args_into_py(arg_type),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::DatetimeRange {
                         interval,
                         closed,
@@ -1753,7 +1797,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         time_zone.as_ref().map(|s| s.as_str()),
                         date_range_args_into_py(arg_type),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::DatetimeRanges {
                         interval,
                         closed,
@@ -1770,19 +1814,19 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         time_zone.as_ref().map(|s| s.as_str()),
                         date_range_args_into_py(arg_type),
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::TimeRange { interval, closed } => (
                         PyRangeFunction::TimeRange,
                         Wrap(*interval).into_py_any(py)?,
                         Wrap(*closed).into_py_any(py)?,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                     IRRangeFunction::TimeRanges { interval, closed } => (
                         PyRangeFunction::TimeRanges,
                         Wrap(*interval).into_py_any(py)?,
                         Wrap(*closed).into_py_any(py)?,
                     )
-                        .into_py_any(py),
+                        .tuple_into_py(py),
                 },
                 #[cfg(feature = "trigonometry")]
                 IRFunctionExpr::Trigonometry(trigfun) => {
@@ -1805,13 +1849,13 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         IRTrigonometricFunction::Degrees => ("degrees",),
                         IRTrigonometricFunction::Radians => ("radians",),
                     }
-                    .into_py_any(py)
+                    .tuple_into_py(py)
                 },
                 #[cfg(feature = "trigonometry")]
-                IRFunctionExpr::Atan2 => ("atan2",).into_py_any(py),
+                IRFunctionExpr::Atan2 => ("atan2",).tuple_into_py(py),
                 #[cfg(feature = "sign")]
-                IRFunctionExpr::Sign => ("sign",).into_py_any(py),
-                IRFunctionExpr::FillNull => ("fill_null",).into_py_any(py),
+                IRFunctionExpr::Sign => ("sign",).tuple_into_py(py),
+                IRFunctionExpr::FillNull => ("fill_null",).tuple_into_py(py),
                 IRFunctionExpr::RollingExpr { function, options } => match function {
                     IRRollingFunction::CorrCov {
                         corr_cov_options,
@@ -1826,7 +1870,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             corr_cov_options.ddof,
                             is_corr,
                         )
-                            .into_py_any(py)
+                            .tuple_into_py(py)
                     },
                     IRRollingFunction::Map(_) => {
                         return Err(PyNotImplementedError::new_err("rolling map"));
@@ -1858,7 +1902,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             options.center,
                             fn_params,
                         )
-                            .into_py_any(py)
+                            .tuple_into_py(py)
                     },
                 },
                 IRFunctionExpr::RollingExprBy {
@@ -1885,12 +1929,12 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         Wrap(options.closed_window),
                         fn_params,
                     )
-                        .into_py_any(py)
+                        .tuple_into_py(py)
                 },
-                IRFunctionExpr::ShiftAndFill => ("shift_and_fill",).into_py_any(py),
-                IRFunctionExpr::Shift => ("shift",).into_py_any(py),
-                IRFunctionExpr::DropNans => ("drop_nans",).into_py_any(py),
-                IRFunctionExpr::DropNulls => ("drop_nulls",).into_py_any(py),
+                IRFunctionExpr::ShiftAndFill => ("shift_and_fill",).tuple_into_py(py),
+                IRFunctionExpr::Shift => ("shift",).tuple_into_py(py),
+                IRFunctionExpr::DropNans => ("drop_nans",).tuple_into_py(py),
+                IRFunctionExpr::DropNulls => ("drop_nulls",).tuple_into_py(py),
                 IRFunctionExpr::Quantile { method } => {
                     let method = match method {
                         QuantileMethod::Nearest => "nearest",
@@ -1900,38 +1944,38 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         QuantileMethod::Linear => "linear",
                         QuantileMethod::Equiprobable => "equiprobable",
                     };
-                    ("quantile", method).into_py_any(py)
+                    ("quantile", method).tuple_into_py(py)
                 },
                 IRFunctionExpr::Mode { maintain_order } => {
-                    ("mode", *maintain_order).into_py_any(py)
+                    ("mode", *maintain_order).tuple_into_py(py)
                 },
-                IRFunctionExpr::Skew(bias) => ("skew", bias).into_py_any(py),
+                IRFunctionExpr::Skew(bias) => ("skew", bias).tuple_into_py(py),
                 IRFunctionExpr::Kurtosis(fisher, bias) => {
-                    ("kurtosis", fisher, bias).into_py_any(py)
+                    ("kurtosis", fisher, bias).tuple_into_py(py)
                 },
                 IRFunctionExpr::Reshape(_) => {
                     return Err(PyNotImplementedError::new_err("reshape"));
                 },
                 #[cfg(feature = "repeat_by")]
-                IRFunctionExpr::RepeatBy => ("repeat_by",).into_py_any(py),
-                IRFunctionExpr::ArgUnique => ("arg_unique",).into_py_any(py),
-                IRFunctionExpr::ArgMin => ("arg_min",).into_py_any(py),
-                IRFunctionExpr::ArgMax => ("arg_max",).into_py_any(py),
+                IRFunctionExpr::RepeatBy => ("repeat_by",).tuple_into_py(py),
+                IRFunctionExpr::ArgUnique => ("arg_unique",).tuple_into_py(py),
+                IRFunctionExpr::ArgMin => ("arg_min",).tuple_into_py(py),
+                IRFunctionExpr::ArgMax => ("arg_max",).tuple_into_py(py),
                 IRFunctionExpr::MinBy {
                     order: MinMaxByOrder::SkipNulls,
-                } => ("min_by",).into_py_any(py),
+                } => ("min_by",).tuple_into_py(py),
                 IRFunctionExpr::MaxBy {
                     order: MinMaxByOrder::SkipNulls,
-                } => ("max_by",).into_py_any(py),
+                } => ("max_by",).tuple_into_py(py),
                 IRFunctionExpr::MinBy { .. } | IRFunctionExpr::MaxBy { .. } => {
                     return Err(PyNotImplementedError::new_err("total order min_by/max_by"));
                 },
                 IRFunctionExpr::ArgSort {
                     descending,
                     nulls_last,
-                } => ("arg_max", descending, nulls_last).into_py_any(py),
-                IRFunctionExpr::Product => ("product",).into_py_any(py),
-                IRFunctionExpr::Repeat => ("repeat",).into_py_any(py),
+                } => ("arg_max", descending, nulls_last).tuple_into_py(py),
+                IRFunctionExpr::Product => ("product",).tuple_into_py(py),
+                IRFunctionExpr::Repeat => ("repeat",).tuple_into_py(py),
                 IRFunctionExpr::Rank { options, seed } => {
                     let method = match options.method {
                         RankMethod::Average => "average",
@@ -1941,30 +1985,30 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         RankMethod::Ordinal => "ordinal",
                         RankMethod::Random => "random",
                     };
-                    ("rank", method, options.descending, seed.map(|s| s as i64)).into_py_any(py)
+                    ("rank", method, options.descending, seed.map(|s| s as i64)).tuple_into_py(py)
                 },
                 IRFunctionExpr::Clip { has_min, has_max } => {
-                    ("clip", has_min, has_max).into_py_any(py)
+                    ("clip", has_min, has_max).tuple_into_py(py)
                 },
-                IRFunctionExpr::AsList => ("as_list",).into_py_any(py),
-                IRFunctionExpr::AsStruct => ("as_struct",).into_py_any(py),
+                IRFunctionExpr::AsList => ("as_list",).tuple_into_py(py),
+                IRFunctionExpr::AsStruct => ("as_struct",).tuple_into_py(py),
                 #[cfg(feature = "top_k")]
-                IRFunctionExpr::TopK { descending } => ("top_k", descending).into_py_any(py),
-                IRFunctionExpr::CumCount { reverse } => ("cum_count", reverse).into_py_any(py),
-                IRFunctionExpr::CumSum { reverse } => ("cum_sum", reverse).into_py_any(py),
-                IRFunctionExpr::CumProd { reverse } => ("cum_prod", reverse).into_py_any(py),
-                IRFunctionExpr::CumMin { reverse } => ("cum_min", reverse).into_py_any(py),
-                IRFunctionExpr::CumMax { reverse } => ("cum_max", reverse).into_py_any(py),
-                IRFunctionExpr::Reverse => ("reverse",).into_py_any(py),
+                IRFunctionExpr::TopK { descending } => ("top_k", descending).tuple_into_py(py),
+                IRFunctionExpr::CumCount { reverse } => ("cum_count", reverse).tuple_into_py(py),
+                IRFunctionExpr::CumSum { reverse } => ("cum_sum", reverse).tuple_into_py(py),
+                IRFunctionExpr::CumProd { reverse } => ("cum_prod", reverse).tuple_into_py(py),
+                IRFunctionExpr::CumMin { reverse } => ("cum_min", reverse).tuple_into_py(py),
+                IRFunctionExpr::CumMax { reverse } => ("cum_max", reverse).tuple_into_py(py),
+                IRFunctionExpr::Reverse => ("reverse",).tuple_into_py(py),
                 IRFunctionExpr::ValueCounts {
                     sort,
                     parallel,
                     name,
                     normalize,
-                } => ("value_counts", sort, parallel, name.as_str(), normalize).into_py_any(py),
-                IRFunctionExpr::UniqueCounts => ("unique_counts",).into_py_any(py),
-                IRFunctionExpr::ApproxNUnique => ("approx_n_unique",).into_py_any(py),
-                IRFunctionExpr::Coalesce => ("coalesce",).into_py_any(py),
+                } => ("value_counts", sort, parallel, name.as_str(), normalize).tuple_into_py(py),
+                IRFunctionExpr::UniqueCounts => ("unique_counts",).tuple_into_py(py),
+                IRFunctionExpr::ApproxNUnique => ("approx_n_unique",).tuple_into_py(py),
+                IRFunctionExpr::Coalesce => ("coalesce",).tuple_into_py(py),
                 IRFunctionExpr::Diff(null_behaviour) => (
                     "diff",
                     match null_behaviour {
@@ -1972,9 +2016,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         NullBehavior::Ignore => "ignore",
                     },
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 #[cfg(feature = "pct_change")]
-                IRFunctionExpr::PctChange => ("pct_change",).into_py_any(py),
+                IRFunctionExpr::PctChange => ("pct_change",).tuple_into_py(py),
                 IRFunctionExpr::Interpolate(method) => (
                     "interpolate",
                     match method {
@@ -1982,52 +2026,52 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         InterpolationMethod::Nearest => "nearest",
                     },
                 )
-                    .into_py_any(py),
-                IRFunctionExpr::InterpolateBy => ("interpolate_by",).into_py_any(py),
+                    .tuple_into_py(py),
+                IRFunctionExpr::InterpolateBy => ("interpolate_by",).tuple_into_py(py),
                 IRFunctionExpr::Entropy { base, normalize } => {
-                    ("entropy", base, normalize).into_py_any(py)
+                    ("entropy", base, normalize).tuple_into_py(py)
                 },
-                IRFunctionExpr::XLogY { base } => ("x_log_y", base).into_py_any(py),
-                IRFunctionExpr::Log => ("log",).into_py_any(py),
-                IRFunctionExpr::Log1p => ("log1p",).into_py_any(py),
-                IRFunctionExpr::Exp => ("exp",).into_py_any(py),
-                IRFunctionExpr::Erf => ("erf",).into_py_any(py),
-                IRFunctionExpr::Erfc => ("erfc",).into_py_any(py),
+                IRFunctionExpr::XLogY { base } => ("x_log_y", base).tuple_into_py(py),
+                IRFunctionExpr::Log => ("log",).tuple_into_py(py),
+                IRFunctionExpr::Log1p => ("log1p",).tuple_into_py(py),
+                IRFunctionExpr::Exp => ("exp",).tuple_into_py(py),
+                IRFunctionExpr::Erf => ("erf",).tuple_into_py(py),
+                IRFunctionExpr::Erfc => ("erfc",).tuple_into_py(py),
                 IRFunctionExpr::Unique(maintain_order) => {
-                    ("unique", maintain_order).into_py_any(py)
+                    ("unique", maintain_order).tuple_into_py(py)
                 },
                 IRFunctionExpr::Round { decimals, mode } => {
-                    ("round", decimals, Into::<&str>::into(mode)).into_py_any(py)
+                    ("round", decimals, Into::<&str>::into(mode)).tuple_into_py(py)
                 },
-                IRFunctionExpr::DecimalArith { op, scale } => (op.name(), scale).into_py_any(py),
-                IRFunctionExpr::TruncArith(op) => (op.name(),).into_py_any(py),
-                IRFunctionExpr::RaiseError => ("raise_error",).into_py_any(py),
-                IRFunctionExpr::RoundSF { digits } => ("round_sig_figs", digits).into_py_any(py),
-                IRFunctionExpr::Truncate { decimals } => ("truncate", decimals).into_py_any(py),
-                IRFunctionExpr::Floor => ("floor",).into_py_any(py),
-                IRFunctionExpr::Ceil => ("ceil",).into_py_any(py),
+                IRFunctionExpr::DecimalArith { op, scale } => (op.name(), scale).tuple_into_py(py),
+                IRFunctionExpr::TruncArith(op) => (op.name(),).tuple_into_py(py),
+                IRFunctionExpr::RaiseError => ("raise_error",).tuple_into_py(py),
+                IRFunctionExpr::RoundSF { digits } => ("round_sig_figs", digits).tuple_into_py(py),
+                IRFunctionExpr::Truncate { decimals } => ("truncate", decimals).tuple_into_py(py),
+                IRFunctionExpr::Floor => ("floor",).tuple_into_py(py),
+                IRFunctionExpr::Ceil => ("ceil",).tuple_into_py(py),
                 IRFunctionExpr::Fused(op) => {
                     let op_name = match op {
                         FusedOperator::MultiplyAdd => "fma",
                         FusedOperator::SubMultiply => "fsm",
                         FusedOperator::MultiplySub => "fms",
                     };
-                    ("fused", op_name).into_py_any(py)
+                    ("fused", op_name).tuple_into_py(py)
                 },
-                IRFunctionExpr::ConcatExpr { rechunk } => ("concat", rechunk).into_py_any(py),
+                IRFunctionExpr::ConcatExpr { rechunk } => ("concat", rechunk).tuple_into_py(py),
                 IRFunctionExpr::Correlation { method } => match method {
-                    IRCorrelationMethod::Pearson => ("corr", "pearson").into_py_any(py),
+                    IRCorrelationMethod::Pearson => ("corr", "pearson").tuple_into_py(py),
                     IRCorrelationMethod::SpearmanRank(propagate_nans) => {
-                        ("corr", "spearman_rank", propagate_nans).into_py_any(py)
+                        ("corr", "spearman_rank", propagate_nans).tuple_into_py(py)
                     },
                     IRCorrelationMethod::Covariance(ddof) => {
-                        ("corr", "covariance", ddof).into_py_any(py)
+                        ("corr", "covariance", ddof).tuple_into_py(py)
                     },
                 },
                 #[cfg(feature = "peaks")]
-                IRFunctionExpr::PeakMin => ("peak_min",).into_py_any(py),
+                IRFunctionExpr::PeakMin => ("peak_min",).tuple_into_py(py),
                 #[cfg(feature = "peaks")]
-                IRFunctionExpr::PeakMax => ("peak_max",).into_py_any(py),
+                IRFunctionExpr::PeakMax => ("peak_max",).tuple_into_py(py),
                 #[cfg(feature = "cutqcut")]
                 IRFunctionExpr::Cut {
                     breaks,
@@ -2043,7 +2087,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     left_closed,
                     include_breaks,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 #[cfg(feature = "cutqcut")]
                 IRFunctionExpr::QCut {
                     probs,
@@ -2061,7 +2105,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     allow_duplicates,
                     include_breaks,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 #[cfg(feature = "cutqcut")]
                 IRFunctionExpr::Bin(options) => {
                     let labels = options
@@ -2078,7 +2122,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                                 include_intervals,
                                 right_closed,
                             )
-                                .into_py_any(py),
+                                .tuple_into_py(py),
                             IntervalSpec::Count(n_bins) => (
                                 "bin_intervals_uniform",
                                 n_bins.get(),
@@ -2086,7 +2130,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                                 include_intervals,
                                 right_closed,
                             )
-                                .into_py_any(py),
+                                .tuple_into_py(py),
                         },
                         IRBinMethod::Quantiles { spec, right_closed } => match spec {
                             FractionSpec::Explicit(probs) => (
@@ -2096,7 +2140,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                                 include_intervals,
                                 right_closed,
                             )
-                                .into_py_any(py),
+                                .tuple_into_py(py),
                             FractionSpec::Count(n_bins) => (
                                 "bin_quantiles_uniform",
                                 n_bins.get(),
@@ -2104,35 +2148,35 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                                 include_intervals,
                                 right_closed,
                             )
-                                .into_py_any(py),
+                                .tuple_into_py(py),
                         },
                         IRBinMethod::Ranks { spec } => match spec {
                             FractionSpec::Explicit(fractions) => {
                                 ("bin_ranks", fractions.to_vec(), labels, include_intervals)
-                                    .into_py_any(py)
+                                    .tuple_into_py(py)
                             },
                             FractionSpec::Count(n_bins) => {
                                 ("bin_ranks_uniform", n_bins.get(), labels, include_intervals)
-                                    .into_py_any(py)
+                                    .tuple_into_py(py)
                             },
                         },
                     }
                 },
                 #[cfg(feature = "rle")]
-                IRFunctionExpr::RLE => ("rle",).into_py_any(py),
+                IRFunctionExpr::RLE => ("rle",).tuple_into_py(py),
                 #[cfg(feature = "rle")]
-                IRFunctionExpr::RLEID => ("rle_id",).into_py_any(py),
-                IRFunctionExpr::ToPhysical => ("to_physical",).into_py_any(py),
+                IRFunctionExpr::RLEID => ("rle_id",).tuple_into_py(py),
+                IRFunctionExpr::ToPhysical => ("to_physical",).tuple_into_py(py),
                 IRFunctionExpr::Random { method, seed } => match method {
-                    IRRandomMethod::Shuffle => ("shuffle", seed).into_py_any(py),
+                    IRRandomMethod::Shuffle => ("shuffle", seed).tuple_into_py(py),
                     IRRandomMethod::Sample {
                         is_fraction,
                         with_replacement,
                         shuffle,
-                    } => ("sample", is_fraction, with_replacement, shuffle, seed).into_py_any(py),
+                    } => ("sample", is_fraction, with_replacement, shuffle, seed).tuple_into_py(py),
                 },
                 IRFunctionExpr::SetSortedFlag(sorted) => {
-                    ("set_sorted", sorted.descending, sorted.nulls_last).into_py_any(py)
+                    ("set_sorted", sorted.descending, sorted.nulls_last).tuple_into_py(py)
                 },
                 #[cfg(feature = "ffi_plugin")]
                 IRFunctionExpr::FfiPlugin {
@@ -2151,7 +2195,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     PyBytes::new(py, kwargs.as_ref()),
                     flags.is_elementwise(),
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 IRFunctionExpr::FoldHorizontal { .. } => {
                     Err(PyNotImplementedError::new_err("fold"))
                 },
@@ -2165,13 +2209,13 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     Err(PyNotImplementedError::new_err("cum_fold"))
                 },
                 IRFunctionExpr::SumHorizontal { ignore_nulls } => {
-                    ("sum_horizontal", ignore_nulls).into_py_any(py)
+                    ("sum_horizontal", ignore_nulls).tuple_into_py(py)
                 },
-                IRFunctionExpr::MaxHorizontal => ("max_horizontal",).into_py_any(py),
+                IRFunctionExpr::MaxHorizontal => ("max_horizontal",).tuple_into_py(py),
                 IRFunctionExpr::MeanHorizontal { ignore_nulls } => {
-                    ("mean_horizontal", ignore_nulls).into_py_any(py)
+                    ("mean_horizontal", ignore_nulls).tuple_into_py(py)
                 },
-                IRFunctionExpr::MinHorizontal => ("min_horizontal",).into_py_any(py),
+                IRFunctionExpr::MinHorizontal => ("min_horizontal",).tuple_into_py(py),
                 // Tuples consumed by external engines (e.g., cudf-polars):
                 // Mean/Std/Var: (EwmFunction, alpha, adjust, bias, min_samples, ignore_nulls)
                 // Sum: (EwmFunction, alpha, min_samples, ignore_nulls)
@@ -2183,14 +2227,14 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     options.min_samples,
                     options.ignore_nulls,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 IRFunctionExpr::EwmSum { options } => (
                     PyEwmFunction::Sum,
                     options.alpha,
                     options.min_samples,
                     options.ignore_nulls,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 IRFunctionExpr::EwmStd { options } => (
                     PyEwmFunction::Std,
                     options.alpha,
@@ -2199,7 +2243,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     options.min_samples,
                     options.ignore_nulls,
                 )
-                    .into_py_any(py),
+                    .tuple_into_py(py),
                 IRFunctionExpr::EwmVar { options } => (
                     PyEwmFunction::Var,
                     options.alpha,
@@ -2208,13 +2252,13 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     options.min_samples,
                     options.ignore_nulls,
                 )
-                    .into_py_any(py),
-                IRFunctionExpr::Replace => ("replace",).into_py_any(py),
+                    .tuple_into_py(py),
+                IRFunctionExpr::Replace => ("replace",).tuple_into_py(py),
                 IRFunctionExpr::ReplaceStrict { return_dtype: _ } => {
                     // Can ignore the return dtype because it is encoded in the schema.
-                    ("replace_strict",).into_py_any(py)
+                    ("replace_strict",).tuple_into_py(py)
                 },
-                IRFunctionExpr::Negate => ("negate",).into_py_any(py),
+                IRFunctionExpr::Negate => ("negate",).tuple_into_py(py),
                 IRFunctionExpr::FillNullWithStrategy(strategy) => {
                     let (strategy_str, py_limit): (&str, Py<PyAny>) = match strategy {
                         FillNullStrategy::Forward(limit) => {
@@ -2236,25 +2280,25 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         FillNullStrategy::One => ("one", py.None()),
                     };
 
-                    ("fill_null_with_strategy", strategy_str, py_limit).into_py_any(py)
+                    ("fill_null_with_strategy", strategy_str, py_limit).tuple_into_py(py)
                 },
                 IRFunctionExpr::GatherEvery { n, offset } => {
-                    ("gather_every", offset, n).into_py_any(py)
+                    ("gather_every", offset, n).tuple_into_py(py)
                 },
                 IRFunctionExpr::Reinterpret(dtype) => {
-                    ("reinterpret", &Wrap(dtype.clone())).into_py_any(py)
+                    ("reinterpret", &Wrap(dtype.clone())).tuple_into_py(py)
                 },
-                IRFunctionExpr::ExtendConstant => ("extend_constant",).into_py_any(py),
+                IRFunctionExpr::ExtendConstant => ("extend_constant",).tuple_into_py(py),
                 IRFunctionExpr::Business(_) => {
                     return Err(PyNotImplementedError::new_err("business"));
                 },
                 #[cfg(feature = "top_k")]
-                IRFunctionExpr::TopKBy { descending } => ("top_k_by", descending).into_py_any(py),
+                IRFunctionExpr::TopKBy { descending } => ("top_k_by", descending).tuple_into_py(py),
                 IRFunctionExpr::EwmMeanBy { half_life } => {
-                    (PyEwmFunction::MeanBy, Wrap(*half_life)).into_py_any(py)
+                    (PyEwmFunction::MeanBy, Wrap(*half_life)).tuple_into_py(py)
                 },
                 IRFunctionExpr::EwmSumBy { half_life } => {
-                    (PyEwmFunction::SumBy, Wrap(*half_life)).into_py_any(py)
+                    (PyEwmFunction::SumBy, Wrap(*half_life)).tuple_into_py(py)
                 },
                 IRFunctionExpr::RowEncode {
                     variant,
@@ -2275,7 +2319,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             encode_nulls,
                             propagate_nulls,
                         )
-                            .into_py_any(py),
+                            .tuple_into_py(py),
                         RowEncodingVariant::Ordered {
                             descending,
                             nulls_last,
@@ -2287,7 +2331,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                             encode_nulls,
                             propagate_nulls,
                         )
-                            .into_py_any(py),
+                            .tuple_into_py(py),
                     }
                 },
                 IRFunctionExpr::RowDecode { .. } => {
@@ -2302,10 +2346,10 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     return Err(PyNotImplementedError::new_err("approx_quantile_estimate"));
                 },
                 IRFunctionExpr::DynamicPred { pred, .. } => {
-                    ("dynamic_pred", pred.id().map(|u| u.as_u128())).into_py_any(py)
+                    ("dynamic_pred", pred.id().map(|u| u.as_u128())).tuple_into_py(py)
                 },
                 IRFunctionExpr::DynamicSkipBatch { pred } => {
-                    ("dynamic_skip_batch", pred.id().map(|u| u.as_u128())).into_py_any(py)
+                    ("dynamic_skip_batch", pred.id().map(|u| u.as_u128())).tuple_into_py(py)
                 },
             }?,
             options: py.None(),
