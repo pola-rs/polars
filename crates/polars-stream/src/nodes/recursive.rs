@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::PlHashMap;
 use polars_core::schema::Schema;
 use polars_ooc::{LeastRecentSpillContext, SpillFrame};
@@ -12,6 +11,7 @@ use polars_utils::unique_id::UniqueId;
 use super::compute_node_prelude::*;
 use super::in_memory_sink::InMemorySinkNode;
 use super::spill_frame_source::SpillFrameSourceNode;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::get_ideal_morsel_size;
 
 /// The values of the working tables and caches that recursive queries hold, by id.
@@ -135,7 +135,6 @@ pub struct RecursiveNode {
     state: RecursiveState,
     step: Arc<RecursiveStep>,
     schema: Arc<Schema>,
-    task_metrics: Option<Arc<TaskMetricAggregator>>,
 }
 
 impl RecursiveNode {
@@ -143,19 +142,18 @@ impl RecursiveNode {
         anchor_schema: Arc<Schema>,
         external_schemas: Vec<Arc<Schema>>,
         step: Arc<RecursiveStep>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self {
             state: RecursiveState::Sink {
-                anchor: InMemorySinkNode::new(anchor_schema.clone(), task_metrics.clone()),
+                anchor: InMemorySinkNode::new(anchor_schema.clone(), metrics),
                 externals: external_schemas
                     .into_iter()
-                    .map(|schema| InMemorySinkNode::new(schema, task_metrics.clone()))
+                    .map(|schema| InMemorySinkNode::new(schema, metrics))
                     .collect(),
             },
             step,
             schema: anchor_schema,
-            task_metrics,
         }
     }
 }
@@ -181,9 +179,9 @@ impl ComputeNode for RecursiveNode {
             && recv.iter().all(|r| *r == PortState::Done)
         {
             let results_ctx =
-                LeastRecentSpillContext::new("recursive-results".into(), self.task_metrics.clone());
+                state.spill_context("recursive-results".into(), LeastRecentSpillContext::new);
             let inputs_ctx =
-                LeastRecentSpillContext::new("recursive-inputs".into(), self.task_metrics.clone());
+                state.spill_context("recursive-inputs".into(), LeastRecentSpillContext::new);
             let anchor = anchor.take_spill_frames(&results_ctx);
             let externals = externals
                 .iter_mut()

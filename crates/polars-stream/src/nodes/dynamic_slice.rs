@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::AnyValue;
 use polars_core::schema::Schema;
 use polars_error::{polars_ensure, polars_err};
 use polars_utils::slice_enum::Slice;
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::nodes::negative_slice::NegativeSliceNode;
 use crate::nodes::streaming_slice::StreamingSliceNode;
@@ -17,6 +17,7 @@ pub enum DynamicSliceNode {
     GatheringParams {
         offset: InMemorySinkNode,
         length: InMemorySinkNode,
+        metrics: NodeMetricsRegistry,
     },
     Streaming(StreamingSliceNode),
     Negative(NegativeSliceNode),
@@ -26,13 +27,14 @@ impl DynamicSliceNode {
     pub fn new(
         offset_schema: Arc<Schema>,
         length_schema: Arc<Schema>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         assert!(offset_schema.len() == 1);
         assert!(length_schema.len() == 1);
         Self::GatheringParams {
-            offset: InMemorySinkNode::new(offset_schema, task_metrics.clone()),
-            length: InMemorySinkNode::new(length_schema, task_metrics),
+            offset: InMemorySinkNode::new(offset_schema, metrics),
+            length: InMemorySinkNode::new(length_schema, metrics),
+            metrics: metrics.clone(),
         }
     }
 }
@@ -51,7 +53,12 @@ impl ComputeNode for DynamicSliceNode {
         assert!(recv.len() == 3 && send.len() == 1);
 
         if recv[1] == PortState::Done && recv[2] == PortState::Done {
-            if let Self::GatheringParams { offset, length } = self {
+            if let Self::GatheringParams {
+                offset,
+                length,
+                metrics,
+            } = self
+            {
                 let offset = offset.get_output()?.unwrap();
                 let length = length.get_output()?.unwrap();
                 polars_ensure!(
@@ -81,7 +88,7 @@ impl ComputeNode for DynamicSliceNode {
                         *self = Self::Negative(NegativeSliceNode::new(
                             offset,
                             length.unwrap(),
-                            state.task_metrics.clone(),
+                            metrics,
                         ));
                     },
                     slice => *self = Self::Streaming(StreamingSliceNode::new(slice)),
@@ -90,7 +97,7 @@ impl ComputeNode for DynamicSliceNode {
         }
 
         match self {
-            Self::GatheringParams { offset, length } => {
+            Self::GatheringParams { offset, length, .. } => {
                 offset.update_state(&mut recv[1..2], &mut [], state)?;
                 length.update_state(&mut recv[2..3], &mut [], state)?;
                 recv[0] = PortState::Blocked;
@@ -128,7 +135,7 @@ impl ComputeNode for DynamicSliceNode {
     ) {
         assert!(recv_ports.len() == 3 && send_ports.len() == 1);
         match self {
-            Self::GatheringParams { offset, length } => {
+            Self::GatheringParams { offset, length, .. } => {
                 assert!(recv_ports[0].is_none());
                 assert!(send_ports[0].is_none());
                 if recv_ports[1].is_some() {

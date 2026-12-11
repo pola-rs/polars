@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
-use polars_async::executor::{TaskMetricAggregator, spawn};
+use polars_async::executor::spawn;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::{Column, Series};
 use polars_core::schema::Schema;
@@ -13,6 +13,7 @@ use polars_utils::slice_enum::Slice;
 use polars_utils::{IdxSize, format_pl_smallstr};
 
 use crate::expression::StreamExpr;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::in_memory_sink::InMemorySinkNode;
@@ -398,7 +399,7 @@ impl CrossJoinNode {
         right_input_schema: Arc<Schema>,
         args: &JoinArgs,
         fused_predicate: Option<CrossJoinPredicate>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let left_is_build = match args.maintain_order {
             MaintainOrderJoin::None => match args.build_side {
@@ -424,7 +425,7 @@ impl CrossJoinNode {
         } else {
             &right_input_schema
         };
-        let sink_node = InMemorySinkNode::new(build_input_schema.clone(), task_metrics);
+        let sink_node = InMemorySinkNode::new(build_input_schema.clone(), metrics);
         let right_rename = if fused_predicate.is_some() {
             Vec::new()
         } else {

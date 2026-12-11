@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
 use polars_core::schema::Schema;
 use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::pipe::PortReceiver;
@@ -154,12 +154,12 @@ impl ShiftNode {
         output_schema: Arc<Schema>,
         offset_schema: Arc<Schema>,
         with_fill: bool,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         assert!(offset_schema.len() == 1);
         Self::GatheringParams {
-            offset: InMemorySinkNode::new(offset_schema, task_metrics.clone()),
-            fill: with_fill.then(|| InMemorySinkNode::new(output_schema.clone(), task_metrics)),
+            offset: InMemorySinkNode::new(offset_schema, metrics),
+            fill: with_fill.then(|| InMemorySinkNode::new(output_schema.clone(), metrics)),
             output_schema,
         }
     }
@@ -223,10 +223,7 @@ impl ComputeNode for ShiftNode {
                     frames: VecDeque::new(),
                     fill: fill_frame,
                     seq: MorselSeq::default(),
-                    spill_ctx: MostRecentSpillContext::new(
-                        "shift".into(),
-                        state.task_metrics.clone(),
-                    ),
+                    spill_ctx: state.spill_context("shift".into(), MostRecentSpillContext::new),
                 })
             }
         }

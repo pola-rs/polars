@@ -2,7 +2,7 @@ use std::mem;
 use std::ops::BitAnd;
 
 use polars_arrow::array::builder::ShareStrategy;
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
@@ -12,6 +12,7 @@ use polars_ops::series::{SearchSortedSide, search_sorted};
 
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::nodes::joins::utils::JoinPayload;
@@ -93,7 +94,7 @@ impl RangeJoinNode {
         descending: bool,
         args: JoinArgs,
         options: IEJoinOptions,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let left_is_point = left_is_point(&left_on, &right_on, &args);
         let ops_n = if options.operator2.is_some() { 2 } else { 1 };
@@ -218,7 +219,7 @@ impl RangeJoinNode {
             args,
         };
         RangeJoinNode {
-            state: RangeJoinState::Build(InMemorySinkNode::new(input_point_schema, task_metrics)),
+            state: RangeJoinState::Build(InMemorySinkNode::new(input_point_schema, metrics)),
             params,
         }
     }

@@ -233,9 +233,9 @@ impl BuildState {
         } else {
             stats.key_table_bytes(table_rows)
         };
-        let spill_ctx = MostRecentSpillContext::new(
+        let spill_ctx = state.spill_context(
             "semi-anti-join-partition".into(),
-            state.task_metrics.clone(),
+            MostRecentSpillContext::new,
         );
         let plan = BuildPlan::new(table_bytes, table_rows, can_store, spill_ctx, tuning, state);
         let num_partitions = plan.num_partitions;

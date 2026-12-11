@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crossbeam_queue::ArrayQueue;
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::IntoColumn;
@@ -15,6 +15,7 @@ use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::slice_enum::Slice;
 use rayon::prelude::*;
 
+use crate::execute::StreamingExecutionState;
 use crate::expression::StreamExpr;
 use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::nodes::ExecutionState;
@@ -145,11 +146,11 @@ impl BufferedStream {
         name: PlSmallStr,
         morsels: Vec<Morsel>,
         start_offset: MorselSeq,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        state: &StreamingExecutionState,
     ) -> Self {
         // Relabel so we can insert into parallel streams later.
         let mut seq = start_offset;
-        let ctx = MostRecentSpillContext::new(name, task_metrics);
+        let ctx = state.spill_context(name, MostRecentSpillContext::new);
         let queue = ArrayQueue::new(morsels.len().max(1));
         for morsel in morsels {
             let sf = morsel.into_sf();

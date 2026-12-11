@@ -24,6 +24,7 @@ pub struct NodeMetricsDescription {
     pub total_time_ns: u64,
     pub done: bool,
     pub custom: Vec<CustomMetricDescription>,
+    pub spill: Vec<SpillMetricsDescription>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -40,6 +41,17 @@ pub struct QueryMetricsDescription {
 pub struct MetricsSnapshotDescription {
     pub query: QueryMetricsDescription,
     pub nodes: Vec<NodeMetricsDescription>,
+}
+
+/// The spill metrics of the spill contexts of one node that share a name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpillMetricsDescription {
+    pub name: String,
+    pub bytes_spilled: u64,
+    pub bytes_unspilled: u64,
+    pub spill_time_ns: u64,
+    pub unspill_time_ns: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
