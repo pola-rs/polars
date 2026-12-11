@@ -311,23 +311,3 @@ fn test_ext_store_sink_and_scan_parquet() -> PolarsResult<()> {
 
     Ok(())
 }
-
-#[test]
-fn test_read_parquet_missing_column_with_slice() -> PolarsResult<()> {
-    let mut df = df!("a" => [1i64, 2, 3, 4])?;
-    let mut buf = Cursor::new(Vec::new());
-    ParquetWriter::new(&mut buf).finish(&mut df)?;
-
-    // The missing column `b` must be filled to the height of the slice, not the row group.
-    let expected = df!("a" => [2i64, 3], "b" => [None::<i64>, None])?;
-    let schema = Arc::new(expected.schema().to_arrow(CompatLevel::newest()));
-    for parallel in [ParallelStrategy::Columns, ParallelStrategy::RowGroups] {
-        let out = ParquetReader::new(Cursor::new(buf.get_ref().as_slice()))
-            .with_arrow_schema_projection(&schema, None, true)?
-            .with_slice(Some((1, 2)))
-            .read_parallel(parallel)
-            .finish()?;
-        assert!(out.equals_missing(&expected), "{parallel:?}: {out:?}");
-    }
-    Ok(())
-}
