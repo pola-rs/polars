@@ -524,57 +524,22 @@ impl NativeType for i256 {
 
     #[inline]
     fn to_le_bytes(&self) -> Self::Bytes {
-        let mut bytes = [0u8; 32];
-        let (a, b) = self.0.into_words();
-        let a = a.to_le_bytes();
-        (0..16).for_each(|i| {
-            bytes[i] = a[i];
-        });
-
-        let b = b.to_le_bytes();
-        (0..16).for_each(|i| {
-            bytes[i + 16] = b[i];
-        });
-
-        bytes
+        self.0.to_le_bytes()
     }
 
     #[inline]
     fn to_be_bytes(&self) -> Self::Bytes {
-        let mut bytes = [0u8; 32];
-        let (a, b) = self.0.into_words();
-
-        let a = a.to_be_bytes();
-        (0..16).for_each(|i| {
-            bytes[i] = a[i];
-        });
-
-        let b = b.to_be_bytes();
-        (0..16).for_each(|i| {
-            bytes[i + 16] = b[i];
-        });
-
-        bytes
+        self.0.to_be_bytes()
     }
 
     #[inline]
     fn from_be_bytes(bytes: Self::Bytes) -> Self {
-        let (a, b) = bytes.split_at(16);
-        let a: [u8; 16] = a.try_into().unwrap();
-        let b: [u8; 16] = b.try_into().unwrap();
-        let a = i128::from_be_bytes(a);
-        let b = i128::from_be_bytes(b);
-        Self(ethnum::I256::from_words(a, b))
+        Self(ethnum::I256::from_be_bytes(bytes))
     }
 
     #[inline]
     fn from_le_bytes(bytes: Self::Bytes) -> Self {
-        let (b, a) = bytes.split_at(16);
-        let a: [u8; 16] = a.try_into().unwrap();
-        let b: [u8; 16] = b.try_into().unwrap();
-        let a = i128::from_le_bytes(a);
-        let b = i128::from_le_bytes(b);
-        Self(ethnum::I256::from_words(a, b))
+        Self(ethnum::I256::from_le_bytes(bytes))
     }
 }
 
