@@ -12,11 +12,6 @@ pub use crate::parquet::thrift_format::{
     PageHeader as ParquetPageHeader,
 };
 
-pub enum PageResult {
-    Single(Page),
-    Two { dict: DictPage, data: DataPage },
-}
-
 /// A [`CompressedDataPage`] is compressed, encoded representation of a Parquet data page.
 /// It holds actual data and thus cloning it is expensive.
 #[derive(Debug)]
