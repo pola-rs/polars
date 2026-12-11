@@ -342,20 +342,26 @@ def _native_storage_options(
     table: pyiceberg.table.Table,
     user_storage_options: Mapping[str, Any] | None,
     source: str | None = None,
+    properties: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """
     Object store options for Polars' own reads and writes of `table`'s files.
 
     As `_storage_options`, for files at the table's data path, or at `source`
-    (a file to read) if that is on another backend. With FileIO properties that
-    have no object store equivalent, the user's storage options alone.
+    (a file to read) if that is on another backend. `properties` replace the table's
+    FileIO properties if given. With FileIO properties that have no object store
+    equivalent, the user's storage options alone.
     """
     location = _data_location(table)
     # Files on another backend (e.g. added from elsewhere) take its properties.
     if source is not None and _backend(source) != _backend(location):
         location = source
     try:
-        return _storage_options(table.io.properties, location, user_storage_options)
+        return _storage_options(
+            table.io.properties if properties is None else properties,
+            location,
+            user_storage_options,
+        )
     except NotImplementedError as e:
         if verbose():
             eprint(f"{e}; using the user's storage options only")

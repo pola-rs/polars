@@ -538,35 +538,25 @@ def load_puffin_deletion_file(
     puffin_bytes: bytes,
 ) -> list[tuple[int, str, pl.Series]]:
     """The deletion vectors of a Puffin file: `(blob offset, data file, positions)`."""
-    import pyiceberg.table.puffin
-    from pyiceberg.table.deletion_vector import (
-        DeletionVector,
-        _extract_vector_payload,
-    )
+    from pyiceberg.table.deletion_vector import deletion_vectors_from_puffin_file
+    from pyiceberg.table.puffin import Footer, PuffinFile
 
     import polars as pl
 
-    puffin = pyiceberg.table.puffin.PuffinFile(puffin_bytes)
+    puffin = PuffinFile(puffin_bytes)
+    blobs = [b for b in puffin.footer.blobs if b.type == "deletion-vector-v1"]
+    # Decodes only the deletion vectors, in footer order.
+    puffin.footer = Footer(blobs=blobs, properties=puffin.footer.properties)
+    vectors = deletion_vectors_from_puffin_file(puffin)
 
-    out = []
-    for blob in puffin.footer.blobs:
-        if blob.type != "deletion-vector-v1":
-            continue
-        positions = DeletionVector(
+    return [
+        (
+            blob.offset,
             blob.properties["referenced-data-file"],
-            DeletionVector._deserialize_bitmap(
-                _extract_vector_payload(puffin.get_blob_payload(blob))
-            ),
-        ).to_vector()
-        out.append(
-            (
-                blob.offset,
-                blob.properties["referenced-data-file"],
-                pl.Series(positions, dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
-            )
+            pl.Series(vector.to_vector(), dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
         )
-
-    return out
+        for blob, vector in zip(blobs, vectors, strict=True)
+    ]
 
 
 def filter_for_pyiceberg_reader(

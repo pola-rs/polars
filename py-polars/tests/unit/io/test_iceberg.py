@@ -9323,6 +9323,116 @@ def test_iceberg_caching_file_io_copy_pickle(tmp_path: Path) -> None:
             assert f.read() == b"data"
 
 
+def _pyiceberg_read_cached(location: str) -> bytes:
+    return b""
+
+
+def test_iceberg_caching_file_io_forwards_private() -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    from polars.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
+
+    # PyIceberg reads private FileIO attributes.
+    inner = PyArrowFileIO()
+    inner._polars_test_attr = 1  # type: ignore[attr-defined]
+    # PyIceberg's own cache, as with `io.manifest.cache-enabled`.
+    inner._read_cached = _pyiceberg_read_cached  # type: ignore[attr-defined]
+    file_io = CachingFileIO(inner, IcebergMetadataFileCache(1024))
+    for wrapper in (file_io, copy.copy(file_io)):
+        assert wrapper._polars_test_attr == 1  # type: ignore[attr-defined]
+        assert wrapper._read_cached is None
+    # Used when this cache is bypassed.
+    bypassed = CachingFileIO(inner, IcebergMetadataFileCache(0))
+    assert bypassed._read_cached is _pyiceberg_read_cached
+
+    copied = pickle.loads(pickle.dumps(CachingFileIO(PyArrowFileIO(), file_io.cache)))
+    assert isinstance(copied, CachingFileIO)
+    assert copied._read_cached is None
+    # The wrapper's own fields are never forwarded.
+    bare = CachingFileIO.__new__(CachingFileIO)
+    with pytest.raises(AttributeError):
+        bare._inner
+
+
+def test_iceberg_server_side_planning_table_config() -> None:
+    from types import SimpleNamespace
+
+    from polars.io.iceberg._planning import _server_side_planning
+
+    class Catalog:
+        def supports_server_side_planning(self) -> bool:
+            return True
+
+    class TableConfigCatalog:
+        # As PyIceberg after 0.12.
+        def supports_server_side_planning(
+            self, table_config: dict[str, str] | None = None
+        ) -> bool:
+            return (table_config or {}).get("scan-planning-mode") == "server"
+
+    class ForwardingCatalog(TableConfigCatalog):
+        def supports_server_side_planning(self, *args: Any, **kwargs: Any) -> bool:
+            return super().supports_server_side_planning(*args, **kwargs)
+
+    assert not _server_side_planning(SimpleNamespace(catalog=None))
+    assert _server_side_planning(SimpleNamespace(catalog=Catalog()))
+    server = {"scan-planning-mode": "server"}
+    for catalog in (TableConfigCatalog(), ForwardingCatalog()):
+        for config, expected in (({}, False), (server, True)):
+            scan = SimpleNamespace(catalog=catalog, table_config=config)
+            assert _server_side_planning(scan) is expected
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("filtered", [False, True])
+def test_scan_iceberg_native_reads_use_planning_file_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    import polars.io.iceberg._credentials
+    import polars.io.iceberg._dataset as dataset
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    pl.DataFrame({"a": [1, 2]}).write_iceberg(tbl, mode="append")
+
+    real_plan_files = dataset.plan_files
+    real_native_storage_options = dataset._native_storage_options
+    plan_properties = {**tbl.io.properties, "polars-test-plan-credential": "1"}
+
+    # As server-side planning that returns credentials.
+    def plan_files(scan: Any, load_manifests: Any = None) -> Any:
+        tasks = real_plan_files(scan, load_manifests)
+        scan.io = PyArrowFileIO(plan_properties)
+        return tasks
+
+    seen: list[Any] = []
+
+    def native_storage_options(*args: Any) -> Any:
+        seen.append(args[3])
+        return real_native_storage_options(*args)
+
+    def renewing_credential_provider(*args: Any, **kwargs: Any) -> Any:
+        msg = "plan credentials renewed from the table"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(dataset, "plan_files", plan_files)
+    monkeypatch.setattr(dataset, "_native_storage_options", native_storage_options)
+    monkeypatch.setattr(
+        polars.io.iceberg._credentials,
+        "renewing_credential_provider",
+        renewing_credential_provider,
+    )
+
+    lf = pl.scan_iceberg(tbl, reader_override="native")
+    if filtered:
+        lf = lf.filter(pl.col("a") > 1)
+    assert lf.collect().sort("a")["a"].to_list() == ([2] if filtered else [1, 2])
+    assert seen == [plan_properties]
+
+
 def test_iceberg_metadata_file_cache_wraps_once() -> None:
     from types import SimpleNamespace
 
@@ -11812,6 +11922,65 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
 
 
+def _puffin(blobs: list[tuple[str, bytes, str]]) -> tuple[bytes, list[int]]:
+    """A Puffin file of `(type, payload, referenced data file)` blobs, and offsets."""
+    offsets = [4]
+    for _, payload, _ in blobs[:-1]:
+        offsets.append(offsets[-1] + len(payload))
+    footer = json.dumps(
+        {
+            "blobs": [
+                {
+                    "type": kind,
+                    "fields": [2147483545],
+                    "snapshot-id": -1,
+                    "sequence-number": -1,
+                    "offset": offset,
+                    "length": len(payload),
+                    "properties": {"referenced-data-file": path},
+                }
+                for (kind, payload, path), offset in zip(blobs, offsets, strict=True)
+            ]
+        }
+    ).encode()
+    puffin = b"".join(
+        [
+            b"PFA1",
+            *(payload for _, payload, _ in blobs),
+            b"PFA1",
+            footer,
+            len(footer).to_bytes(4, "little"),
+            bytes(4),
+            b"PFA1",
+        ]
+    )
+    return puffin, offsets
+
+
+def test_load_puffin_deletion_file() -> None:
+    from polars.io.iceberg._utils import load_puffin_deletion_file
+
+    dv = "deletion-vector-v1"
+    # Another blob type between two vectors.
+    puffin, offsets = _puffin(
+        [
+            (dv, _deletion_vector_blob([0, 5]), "a.parquet"),
+            ("apache-datasketches-theta-v1", b"sketch", "a.parquet"),
+            (dv, _deletion_vector_blob([1, 2, 7]), "a.parquet"),
+            (dv, _deletion_vector_blob([]), "b.parquet"),
+        ]
+    )
+    out = load_puffin_deletion_file(puffin)
+
+    assert [(o, p) for o, p, _ in out] == [
+        (offsets[0], "a.parquet"),
+        (offsets[2], "a.parquet"),
+        (offsets[3], "b.parquet"),
+    ]
+    assert [s.to_list() for _, _, s in out] == [[0, 5], [1, 2, 7], []]
+    assert all(s.dtype == pl.UInt64 for _, _, s in out)
+
+
 def test_iceberg_native_storage_options(monkeypatch: pytest.MonkeyPatch) -> None:
     import polars.io.iceberg._plugin as plugin
 
@@ -13023,10 +13192,12 @@ def test_scan_iceberg_equality_deletes_double_partition_filter(tmp_path: Path) -
     reader = pl.scan_iceberg(tbl, reader_override="pyiceberg").filter(
         pl.col("p") == 0.1
     )
-    if parse_version(pyiceberg.__version__) < (0, 13):
+    from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
+
+    if _pyiceberg_rounds_doubles():
         # PyIceberg reads the double partition value 0.1 as float32.
         for q in (native, reader):
-            with pytest.raises(NotImplementedError, match=r"pyiceberg >= 0\.13"):
+            with pytest.raises(NotImplementedError, match="reads double partition"):
                 q.collect()
     else:
         assert native.collect().rows() == [(2, 0.1)]

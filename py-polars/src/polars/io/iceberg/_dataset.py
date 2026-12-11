@@ -783,19 +783,17 @@ class IcebergScanResolver:
                 selected_fields=selected_fields,
             )
 
+            planned = scan
             if self.file_tasks is not None:
                 file_infos = self.file_tasks
             elif iceberg_table_filter is not None:
                 try:
-                    file_infos = plan_files(
-                        scan.filter(
-                            filter_with_nan_ordering(
-                                iceberg_table_filter, iceberg_schema
-                            )
-                        ),
-                        load_manifests,
+                    planned = scan.filter(
+                        filter_with_nan_ordering(iceberg_table_filter, iceberg_schema)
                     )
+                    file_infos = plan_files(planned, load_manifests)
                 except TypeError as e:
+                    planned = scan
                     # PyIceberg's residual evaluator compares null partition values
                     # (e.g. `x > 1` under an `Or`), and fails. The filter is only
                     # used for pruning, Polars applies the predicate itself.
@@ -807,6 +805,8 @@ class IcebergScanResolver:
                     file_infos = plan_files(scan, load_manifests)
             else:
                 file_infos = plan_files(scan, load_manifests)
+            # Server-side planning can swap in the plan's credentials.
+            data_io = planned.io
 
             # Equality delete groups: one per (equality field IDs, scope).
             groups, equality_files = group_equality_deletes(file_infos)
@@ -920,7 +920,7 @@ class IcebergScanResolver:
                                 ):
                                     puffin_deletion_vectors[deletion_file.file_path] = (
                                         _read_puffin_deletion_vector_counts(
-                                            tbl.io,
+                                            data_io,
                                             deletion_file.file_path,
                                             deletion_file.file_size_in_bytes,
                                         )
@@ -1056,15 +1056,21 @@ class IcebergScanResolver:
                 tbl,
                 self.table.iceberg_storage_properties,
                 sources[0] if sources else None,
+                data_io.properties,
             )
-            # For the data path, which is stable across scans, unlike a data file.
-            storage_options, credential_provider = renewing_credential_provider(
-                tbl,
-                storage_options,
-                self.table.iceberg_storage_properties,
-                _data_location(tbl),
-                catalog_name=self.table.catalog_name(),
-            )
+            credential_provider: CredentialProviderBuilder | Literal["auto"] = "auto"
+            if data_io.properties != tbl.io.properties:
+                # Reloading the table does not renew them.
+                storage_options = storage_options or {}
+            else:
+                # For the data path, which is stable across scans, unlike a data file.
+                storage_options, credential_provider = renewing_credential_provider(
+                    tbl,
+                    storage_options,
+                    self.table.iceberg_storage_properties,
+                    _data_location(tbl),
+                    catalog_name=self.table.catalog_name(),
+                )
 
             mapped_names = name_mapping_by_field_id(tbl)
             key_schemas = {
