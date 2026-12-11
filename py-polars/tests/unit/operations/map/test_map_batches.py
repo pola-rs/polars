@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import pickle
 import re
 from functools import reduce
@@ -263,3 +264,20 @@ def test_map_batches_output_dtype_errors() -> None:
     e = pl.map_batches([], lambda _: pl.Series([1]), return_dtype=pl.Int64)
     with pytest.raises(ComputeError, match="didn't get any inputs"):
         lf.select(e).collect_schema()
+
+
+def test_map_scalar_column_evaluated_per_row() -> None:
+    # A literal that `with_columns` broadcasts is stored as one repeated value.
+    df = pl.DataFrame({"a": range(100)}).with_columns(x=pl.lit(1))
+    counter = itertools.count()
+    exprs = [
+        pl.col("x").map_elements(lambda _: next(counter), return_dtype=pl.Int64),
+        pl.col("x").map_batches(
+            lambda s: pl.Series([next(counter) for _ in range(len(s))]),
+            return_dtype=pl.Int64,
+            is_elementwise=True,
+        ),
+    ]
+    for e in exprs:
+        assert df.select(e.n_unique()).item() == 100
+        assert df.lazy().select(e.n_unique()).collect().item() == 100

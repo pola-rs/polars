@@ -605,7 +605,8 @@ fn create_physical_expr_inner(
                 is_scalar,
                 true,
                 false,
-                false,
+                // A user function is opaque: it may give equal rows different results.
+                true,
             )))
         },
         Eval {
