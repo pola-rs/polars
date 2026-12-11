@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
+
+SET_OPS = [
+    "set_union",
+    "set_difference",
+    "set_intersection",
+    "set_symmetric_difference",
+]
 
 
 def test_list_set_oob() -> None:
@@ -252,10 +264,7 @@ def test_broadcast_sliced() -> None:
     assert_frame_equal(out, expected)
 
 
-@pytest.mark.parametrize(
-    "op",
-    ["set_union", "set_difference", "set_intersection", "set_symmetric_difference"],
-)
+@pytest.mark.parametrize("op", SET_OPS)
 def test_list_set_operation_broadcast_to_empty(op: str) -> None:
     empty = pl.Series("a", [], dtype=pl.List(pl.Int64))
     one = pl.Series("b", [[3]])
@@ -267,3 +276,99 @@ def test_list_set_operation_broadcast_to_empty(op: str) -> None:
         getattr(pl.col("xs").filter(pl.lit(False)).list, op)(pl.Series([[3]]))
     )
     assert out.to_dict(as_series=False) == {"g": [1, 2], "xs": [[], []]}
+
+
+def _one_row(kind: str, dtype: pl.DataType) -> pl.Series:
+    if kind == "null":
+        return pl.Series([None], dtype=dtype)
+    # A valid row that keeps a validity mask: `gather` keeps it, `slice` drops it.
+    return pl.Series([[2], None]).cast(dtype).gather([0])
+
+
+def _check_broadcast(
+    op: str, kind: str, other_has_null: bool, one_row_on_lhs: bool, dtype: pl.DataType
+) -> None:
+    other = pl.Series([[1, 2], None if other_has_null else [3], [2]]).cast(dtype)
+    one = _one_row(kind, dtype)
+    repeated = pl.Series([one[0]] * 3, dtype=dtype)
+
+    if one_row_on_lhs:
+        result = getattr(one.list, op)(other)
+        expected = getattr(repeated.list, op)(other)
+    else:
+        result = getattr(other.list, op)(one)
+        expected = getattr(other.list, op)(repeated)
+
+    assert_series_equal(result, expected, check_names=False)
+    if kind == "null":
+        assert result.null_count() == 3
+
+
+@pytest.mark.parametrize("op", SET_OPS)
+@pytest.mark.parametrize("kind", ["null", "valid_masked"])
+@pytest.mark.parametrize("other_has_null", [False, True])
+@pytest.mark.parametrize("one_row_on_lhs", [False, True])
+def test_list_set_operation_broadcast_validity_31513(
+    op: str, kind: str, other_has_null: bool, one_row_on_lhs: bool
+) -> None:
+    _check_broadcast(op, kind, other_has_null, one_row_on_lhs, pl.List(pl.Int64))
+
+
+@pytest.mark.parametrize("kind", ["null", "valid_masked"])
+@pytest.mark.parametrize("one_row_on_lhs", [False, True])
+def test_list_set_operation_broadcast_validity_string_31513(
+    kind: str, one_row_on_lhs: bool
+) -> None:
+    _check_broadcast("set_union", kind, True, one_row_on_lhs, pl.List(pl.String))
+
+
+def test_list_set_operation_broadcast_null_chunked_31513() -> None:
+    other = pl.concat([pl.Series([[1, 2]]), pl.Series([[3], [2]])], rechunk=False)
+    assert other.n_chunks() == 2
+    one = pl.Series([None], dtype=pl.List(pl.Int64))
+    assert other.list.set_union(one).to_list() == [None, None, None]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_list_set_operation_null_literal_31513(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"l": [[1], [2]]})
+    out = lf.select(
+        rhs=pl.col("l").list.set_union(None),
+        lhs=pl.lit(None, dtype=pl.List(pl.Int64)).list.set_union("l"),
+    ).collect(engine=engine)
+    assert out.to_dict(as_series=False) == {"rhs": [None, None], "lhs": [None, None]}
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_list_set_operation_null_first_in_group_31513(engine: EngineType) -> None:
+    lf = pl.LazyFrame(
+        {"k": ["a", "a", "b"], "l": [[1, 2], [3], [2]], "m": [None, [5], [6]]}
+    )
+    expr = pl.col("l").list.set_union(pl.col("m").first())
+
+    out = lf.group_by("k", maintain_order=True).agg(expr).collect(engine=engine)
+    assert out.to_dict(as_series=False) == {
+        "k": ["a", "b"],
+        "l": [[None, None], [[2, 6]]],
+    }
+
+    out = lf.select(expr.over("k")).collect(engine=engine)
+    assert out.to_dict(as_series=False) == {"l": [None, None, [2, 6]]}
+
+
+@pytest.mark.parametrize("op", SET_OPS)
+def test_list_set_operation_empty_chunk(op: str) -> None:
+    s = pl.concat([pl.Series([[1, 3]]), pl.Series([[2, 3]])], rechunk=False)
+    one = s.filter(pl.Series([False, True]))
+    assert [len(c) for c in one.get_chunks()] == [0, 1]
+    other = pl.Series([[3, 5]])
+
+    assert_series_equal(
+        getattr(one.list, op)(other), getattr(one.rechunk().list, op)(other)
+    )
+    assert_series_equal(
+        getattr(other.list, op)(one), getattr(other.list, op)(one.rechunk())
+    )
+    assert_series_equal(
+        getattr(one.list, op)(one), getattr(one.rechunk().list, op)(one.rechunk())
+    )

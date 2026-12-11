@@ -2426,8 +2426,12 @@ impl SQLContext {
         exprs: &[Expr],
         selected: Option<&[Expr]>,
         schema: Option<&Schema>,
+        output_aliases: &OutputAliases,
         clause: &str,
     ) -> PolarsResult<Expr> {
+        if let Some(name) = whole_item_alias(e, output_aliases) {
+            return Ok(col(name.clone()));
+        }
         match e {
             SQLExpr::UnaryOp {
                 op: SQLUnaryOperator::Minus,
@@ -2491,27 +2495,7 @@ impl SQLContext {
                 SQLSyntax:
                 "{} requires a valid expression or positive ordinal; found {}", clause, v,
             )),
-            _ => {
-                // Handle qualified cross-aliasing in ORDER BY clauses
-                // (eg: `SELECT a AS b, -b AS a ... ORDER BY self.a`)
-                let mut expr = parse_sql_expr(e, self, schema)?;
-                if is_qualified_column(e) {
-                    if let Some(schema) = schema {
-                        expr = expr.map_expr(|ex| match &ex {
-                            Expr::Column(name) => {
-                                let prefixed = format!("__POLARS_ORIG_{}", name.as_str());
-                                if schema.contains(prefixed.as_str()) {
-                                    col(prefixed)
-                                } else {
-                                    ex
-                                }
-                            },
-                            _ => ex,
-                        });
-                    }
-                }
-                Ok(expr)
-            },
+            _ => parse_sql_expr(e, self, schema),
         }
     }
 
@@ -2668,7 +2652,7 @@ impl SQLContext {
             SetExpr::Query(nested_query) => {
                 // The CTEs of a parenthesized query stay visible to the ORDER BY wrapping it.
                 let lf = self.execute_query(nested_query)?;
-                self.process_order_by(lf, &query.order_by, None)
+                self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
             },
             SetExpr::SetOperation {
                 op: SetOperator::Union,
@@ -2691,7 +2675,7 @@ impl SQLContext {
                 value_keyword: _,
             }) => {
                 let lf = self.process_values(rows.iter().map(|p| &p.content))?;
-                self.process_order_by(lf, &query.order_by, None)
+                self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
             },
 
             SetExpr::Table(tbl) => {
@@ -2822,7 +2806,7 @@ impl SQLContext {
             }?;
             joined_tbl.unique(None, UniqueKeepStrategy::Any)
         };
-        self.process_order_by(lf, &query.order_by, None)
+        self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
     }
 
     fn process_union(
@@ -2882,7 +2866,7 @@ impl SQLContext {
             },
         }?;
 
-        self.process_order_by(lf, &query.order_by, None)
+        self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
     }
 
     /// Process UNNEST as a lateral operation when it contains column references
@@ -4427,6 +4411,62 @@ impl SQLContext {
         }
     }
 
+    /// Inside an ORDER BY expression, the name of a hidden output reads the input column,
+    /// and with joins that may be one of several.
+    fn check_order_by_output_names(
+        &self,
+        order_by: &Option<OrderBy>,
+        output_aliases: &OutputAliases,
+    ) -> PolarsResult<()> {
+        if output_aliases.is_empty() {
+            return Ok(());
+        }
+        let Some(OrderBy {
+            kind: OrderByKind::Expressions(items),
+            ..
+        }) = order_by
+        else {
+            return Ok(());
+        };
+        for ob in items {
+            if whole_item_alias(&ob.expr, output_aliases).is_none() {
+                self.check_output_names_unambiguous(&ob.expr, output_aliases)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Raise if `expr`, outside its subqueries, reads the name of an output in
+    /// `output_aliases` as a column (`b`, the root of `b.x`, or in a window) that more than
+    /// one joined input has.
+    fn check_output_names_unambiguous(
+        &self,
+        expr: &SQLExpr,
+        output_aliases: &OutputAliases,
+    ) -> PolarsResult<()> {
+        let reads = column_reads_outside_subqueries(expr);
+        let mut columns = reads.columns;
+        // A window definition may not contain a window, so one level of definitions.
+        for window in &reads.windows {
+            let spec = self.resolve_window(window)?;
+            for e in spec
+                .partition_by
+                .iter()
+                .chain(spec.order_by.iter().map(|o| &o.expr))
+            {
+                columns.extend(column_reads_outside_subqueries(e).columns);
+            }
+        }
+        for idents in &columns {
+            let root = idents[0].value.as_str();
+            let is_column_root = idents.len() == 1 || self.resolve_qualifier(idents)?.is_none();
+            if is_column_root && output_aliases.contains_key(root) {
+                self.check_unqualified_column(root)?;
+            }
+        }
+        Ok(())
+    }
+
     fn named_window(&self, name: &Ident) -> PolarsResult<WindowSpec> {
         self.named_windows
             .get(&name.value)
@@ -5574,6 +5614,12 @@ impl SQLContext {
             )?;
 
             let have_order_by = query.order_by.is_some();
+            // Without FROM the frame has one row, or none when WHERE removes it.
+            let reads_frame = !select_stmt.from.is_empty() || select_stmt.selection.is_some();
+            let extends_frame = have_order_by
+                && reads_frame
+                && (projection_heights.contains(ExprSqlProjectionHeightBehavior::MaintainsColumn)
+                    || projection_heights == ExprSqlProjectionHeightBehavior::InheritsContext);
 
             // Note: if there is an 'order by' then we project everything (original cols
             // and new projections) and *then* select the final cols by name. If there's no
@@ -5581,27 +5627,39 @@ impl SQLContext {
             let mut final_cols = Vec::with_capacity(projections.len());
             let mut final_names = Vec::with_capacity(projections.len());
             let mut output_names = Vec::with_capacity(projections.len());
-            for p in &projections {
-                let name = p.to_field(schema.deref())?.name;
-                final_cols.push(if have_order_by {
-                    col(name.clone())
-                } else {
+            let mut output_aliases = OutputAliases::new();
+            let names = projections
+                .iter()
+                .map(|p| Ok(p.to_field(&schema)?.name))
+                .collect::<PolarsResult<Vec<_>>>()?;
+            let all_output_names: PlHashSet<&str> = names.iter().map(|n| n.as_str()).collect();
+            for (i, (p, name)) in projections
+                .iter_mut()
+                .zip(names.iter().cloned())
+                .enumerate()
+            {
+                final_cols.push(if !have_order_by {
                     p.clone()
+                } else if extends_frame && shadows_input_column(p, &name, &schema) {
+                    // ORDER BY reads both, so the output takes a hidden name.
+                    let hidden = hidden_output_name(i, |n| {
+                        schema.contains(n) || all_output_names.contains(n)
+                    });
+                    *p = p.clone().alias(hidden.clone());
+                    output_aliases.insert(name.clone(), hidden.clone());
+                    col(hidden).alias(name.clone())
+                } else {
+                    col(name.clone())
                 });
                 final_names.push(col(name.clone()));
                 output_names.push(name);
             }
 
-            // Without FROM the frame has one row, or none when WHERE removes it.
-            let reads_frame = !select_stmt.from.is_empty() || select_stmt.selection.is_some();
             // Establish the final projection
             if have_order_by {
                 if !reads_frame {
                     lf = lf.select(projections);
-                } else if projection_heights
-                    .contains(ExprSqlProjectionHeightBehavior::MaintainsColumn)
-                    || projection_heights == ExprSqlProjectionHeightBehavior::InheritsContext
-                {
+                } else if extends_frame {
                     // We can safely use `with_columns()` and avoid a join if:
                     // * There is already a projection that projects to the table height.
                     // * All projection heights inherit from context (e.g. all scalar literals that
@@ -5642,7 +5700,13 @@ impl SQLContext {
                 }
             }
             let n_selected = final_cols.len() - usize::from(qualify.is_some());
-            lf = self.process_order_by(lf, &query.order_by, Some(&final_cols[..n_selected]))?;
+            self.check_order_by_output_names(&query.order_by, &output_aliases)?;
+            lf = self.process_order_by(
+                lf,
+                &query.order_by,
+                Some(&final_cols[..n_selected]),
+                &output_aliases,
+            )?;
 
             // Note: If `have_order_by`, with_columns is already done above.
             if projection_heights == ExprSqlProjectionHeightBehavior::InheritsContext
@@ -5682,8 +5746,8 @@ impl SQLContext {
                 &schema,
                 &query.order_by,
             )?;
-            let (output_names, order_by);
-            (lf, output_names, order_by) = self.process_group_by(
+            let (output_names, output_aliases, order_by);
+            (lf, output_names, output_aliases, order_by) = self.process_group_by(
                 lf,
                 &group_by_keys,
                 projections,
@@ -5696,8 +5760,16 @@ impl SQLContext {
             )?;
             // The remaining clauses run on the aggregated frame.
             self.group_scope.mark_whole_frame_windows = false;
-            let visible_cols: Vec<_> = output_names.iter().cloned().map(col).collect();
-            lf = self.process_order_by(lf, &order_by, Some(&visible_cols))?;
+            let visible_cols: Vec<_> = output_names
+                .iter()
+                .map(|name| match output_aliases.get(name) {
+                    Some(hidden) => col(hidden.clone()).alias(name.clone()),
+                    None => col(name.clone()),
+                })
+                .collect();
+            // Before the rewrite of ORDER BY items with aggregates, which hides their names.
+            self.check_order_by_output_names(&query.order_by, &output_aliases)?;
+            lf = self.process_order_by(lf, &order_by, Some(&visible_cols), &output_aliases)?;
 
             // Drop any extra columns (eg: added to maintain ORDER BY access to original cols).
             let mut output_cols = visible_cols;
@@ -5735,7 +5807,7 @@ impl SQLContext {
                     .collect::<PolarsResult<Vec<_>>>()?;
 
                 // DISTINCT ON has to apply the ORDER BY before the operation.
-                lf = self.process_order_by(lf, &query.order_by, None)?;
+                lf = self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())?;
                 return Ok(lf.unique_stable(
                     Some(Selector::ByName {
                         names: cols.into(),
@@ -7888,6 +7960,7 @@ impl SQLContext {
         mut lf: LazyFrame,
         order_by: &Option<OrderBy>,
         selected: Option<&[Expr]>,
+        output_aliases: &OutputAliases,
     ) -> PolarsResult<LazyFrame> {
         if order_by.as_ref().is_none_or(|ob| match &ob.kind {
             OrderByKind::Expressions(exprs) => exprs.is_empty(),
@@ -7971,6 +8044,7 @@ impl SQLContext {
                         columns,
                         selected,
                         Some(&lowered_schema),
+                        output_aliases,
                         "ORDER BY",
                     )
                 })?)
@@ -8054,7 +8128,14 @@ impl SQLContext {
     ) -> PolarsResult<Expr> {
         let resolve = |ctx: &mut Self, e: &SQLExpr| {
             if allow_ordinal {
-                ctx.expr_or_ordinal(e, projections, None, Some(schema), "GROUP BY")
+                ctx.expr_or_ordinal(
+                    e,
+                    projections,
+                    None,
+                    Some(schema),
+                    &OutputAliases::new(),
+                    "GROUP BY",
+                )
             } else {
                 parse_sql_expr(e, ctx, Some(schema))
             }
@@ -8142,7 +8223,7 @@ impl SQLContext {
         order_by: &Option<OrderBy>,
         grouping: Option<&GroupingSets>,
         subquery_names: &PlHashSet<PlSmallStr>,
-    ) -> PolarsResult<(LazyFrame, Vec<PlSmallStr>, Option<OrderBy>)> {
+    ) -> PolarsResult<(LazyFrame, Vec<PlSmallStr>, OutputAliases, Option<OrderBy>)> {
         // Ordinary grouping stores each computed key in a hidden column. The other
         // expressions read that column, as the key's output name can be taken by
         // an input column or by another key.
@@ -8572,35 +8653,40 @@ impl SQLContext {
             })
             .collect::<Vec<_>>();
 
-        // Include original GROUP BY columns for ORDER BY access (if aliased).
+        // Keep the GROUP BY columns for ORDER BY access. An output that takes a key's name
+        // gets a hidden name, so ORDER BY can read both.
         let mut output_projection = final_projection;
         let mut output_names: Vec<PlSmallStr> = projection_schema.iter_names_cloned().collect();
-        let mut push_hidden = |expr: Expr, name: PlSmallStr| {
-            output_projection.push(expr);
-            output_names.push(name);
+        let mut output_aliases = OutputAliases::new();
+        let taken = |name: &str| {
+            projection_schema.contains(name)
+                || group_by_keys_schema.contains(name)
+                || extra_projections.iter().any(|(n, _)| n == name)
         };
+        let mut hidden_keys = Vec::new();
         for (name, _) in &extra_projections {
-            push_hidden(col(name.clone()), name.clone());
+            hidden_keys.push(name.clone());
         }
         for key_name in group_by_keys_schema.iter_names() {
             if !projection_schema.contains(key_name) {
-                // Original col name not in output - add for ORDER BY access
-                push_hidden(col(key_name.clone()), key_name.clone());
+                hidden_keys.push(key_name.clone());
             } else if group_by_keys.iter().any(|k| is_simple_col_ref(k, key_name)) {
-                // Original col name in output - check if cross-aliased
-                let is_cross_aliased = projection_schema
+                let shadowing = projection_schema
                     .iter_names()
                     .zip(projections.iter())
-                    .any(|(name, p)| name == key_name && !is_simple_col_ref(p, key_name));
-                if is_cross_aliased {
-                    // Add original name under a prefixed alias for subsequent ORDER BY resolution
-                    let internal_name = format_pl_smallstr!("__POLARS_ORIG_{}", key_name);
-                    push_hidden(
-                        col(key_name.clone()).alias(internal_name.clone()),
-                        internal_name,
-                    );
+                    .position(|(name, p)| name == key_name && !is_simple_col_ref(p, key_name));
+                if let Some(i) = shadowing {
+                    let hidden = hidden_output_name(i, taken);
+                    output_projection[i] = output_projection[i].clone().alias(hidden.clone());
+                    output_names[i] = hidden.clone();
+                    output_aliases.insert(key_name.clone(), hidden);
+                    hidden_keys.push(key_name.clone());
                 }
             }
+        }
+        for name in hidden_keys {
+            output_projection.push(col(name.clone()));
+            output_names.push(name);
         }
         // A literal-only projection (`SELECT 1 ... GROUP BY ()` or `SELECT 1 ... HAVING`)
         // must keep the height of the aggregated rows, so the columns are added before the
@@ -8615,6 +8701,7 @@ impl SQLContext {
         Ok((
             projected,
             projection_schema.iter_names_cloned().collect(),
+            output_aliases,
             order_by,
         ))
     }
@@ -9346,6 +9433,94 @@ pub(crate) fn relation_name(factor: &TableFactor) -> Option<RelationName> {
         | TableFactor::Unpivot { alias: a, .. } => alias(a),
         _ => None,
     }
+}
+
+/// SELECT outputs that ORDER BY reaches under another name: output name -> frame column.
+type OutputAliases = PlHashMap<PlSmallStr, PlSmallStr>;
+
+/// The frame column of the SELECT output that `e` names as a whole ORDER BY item, as in
+/// `ORDER BY b` or `ORDER BY (b)`.
+fn whole_item_alias<'a>(e: &SQLExpr, output_aliases: &'a OutputAliases) -> Option<&'a PlSmallStr> {
+    match e {
+        SQLExpr::Identifier(ident) => output_aliases.get(ident.value.as_str()),
+        SQLExpr::Nested(e) => whole_item_alias(e, output_aliases),
+        _ => None,
+    }
+}
+
+/// The column names (`b`, `t.b`, `b.x`) and named-window references that `expr` reads
+/// outside its subqueries.
+#[derive(Default)]
+struct ColumnReads {
+    columns: Vec<Vec<Ident>>,
+    windows: Vec<WindowType>,
+}
+
+fn column_reads_outside_subqueries(expr: &SQLExpr) -> ColumnReads {
+    #[derive(Default)]
+    struct Reads {
+        query_depth: usize,
+        reads: ColumnReads,
+    }
+    impl sqlparser::ast::Visitor for Reads {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+            if self.query_depth > 0 {
+                return ControlFlow::Continue(());
+            }
+            match expr {
+                SQLExpr::Identifier(ident) => self.reads.columns.push(vec![ident.clone()]),
+                SQLExpr::CompoundIdentifier(idents) => self.reads.columns.push(idents.clone()),
+                SQLExpr::Function(function) => match &function.over {
+                    Some(window @ WindowType::NamedWindow(_)) => {
+                        self.reads.windows.push(window.clone())
+                    },
+                    Some(window @ WindowType::WindowSpec(spec)) if spec.window_name.is_some() => {
+                        self.reads.windows.push(window.clone())
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut reads = Reads::default();
+    let _ = dyn_visit::visit(expr, &mut reads);
+    reads.reads
+}
+
+/// Whether output `expr`, named `name`, would replace a different column of the frame.
+fn shadows_input_column(expr: &Expr, name: &PlSmallStr, schema: &Schema) -> bool {
+    fn reads_only(expr: &Expr, name: &PlSmallStr) -> bool {
+        match expr {
+            Expr::Column(n) => n == name,
+            Expr::Alias(inner, _) => reads_only(inner, name),
+            _ => false,
+        }
+    }
+    schema.contains(name) && !reads_only(expr, name)
+}
+
+/// A name for the `i`-th SELECT output that is not `taken`. It depends only on the
+/// position, so equal subplans stay equal.
+fn hidden_output_name(i: usize, taken: impl Fn(&str) -> bool) -> PlSmallStr {
+    let mut name = format_pl_smallstr!("__POLARS_OUTPUT_{i}");
+    while taken(&name) {
+        name = format_pl_smallstr!("_{name}");
+    }
+    name
 }
 
 /// Check if an expression is a simple column reference (with optional alias) to the given name.
@@ -11788,31 +11963,6 @@ fn order_by_join_helper_names(
         if !collides(&index, &suffix) {
             return (index, suffix);
         }
-    }
-}
-
-/// Whether `e` is a qualified column, or struct fields of a column (`(t.s).a`, `(s).a`).
-fn is_qualified_column(e: &SQLExpr) -> bool {
-    match e {
-        SQLExpr::CompoundIdentifier(_) => true,
-        SQLExpr::Nested(e) => is_qualified_column(e),
-        SQLExpr::CompoundFieldAccess { root, access_chain } => {
-            access_chain.iter().all(|access| {
-                matches!(
-                    access,
-                    sqlparser::ast::AccessExpr::Dot(SQLExpr::Identifier(_))
-                )
-            }) && (is_qualified_column(root) || is_column(root))
-        },
-        _ => false,
-    }
-}
-
-fn is_column(e: &SQLExpr) -> bool {
-    match e {
-        SQLExpr::Identifier(_) => true,
-        SQLExpr::Nested(e) => is_column(e),
-        _ => false,
     }
 }
 
