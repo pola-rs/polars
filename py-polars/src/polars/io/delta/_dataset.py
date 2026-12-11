@@ -156,6 +156,10 @@ def _deltalake_scan_input(
     table: DeltaTable, *, table_uri: str, load_statistics: bool, verbose: bool
 ) -> _DeltaScanInput:
     """Pair deltalake's file list, sizes and add actions into one file table."""
+    # Everything below is read from one snapshot: the version is read first and checked
+    # last, and a shared table refreshed in between raises (the schema, partition
+    # columns or files may belong to another version).
+    version = table.version()
     partition_columns = set(table.metadata().partition_columns)
     schema = Schema(table.schema())
 
@@ -167,9 +171,7 @@ def _deltalake_scan_input(
     # file_uris(), the sizes and get_add_actions() are separate calls into delta-rs:
     # for one loaded snapshot they list the same active files in the same order (both
     # walk its materialized add batches), so a path and its add action pair by
-    # position. A refresh of a shared table between the calls changes the version:
-    # then nothing is paired.
-    version = table.version()
+    # position.
     paths = table.file_uris()
 
     if len(set(paths)) != len(paths):
@@ -197,13 +199,15 @@ def _deltalake_scan_input(
     if load_statistics or partition_columns:
         add_actions = pl.DataFrame(table.get_add_actions())
 
-    # Trusted only if the table stayed at one version across the reads.
-    paired = table.version() == version
-    if paired and add_actions is not None and add_actions.height != len(paths):
-        paired = False
+    protocol = table.protocol()
+    reader_features = protocol.reader_features
+    _check_reader_protocol(protocol.min_reader_version, reader_features)
 
-    if not paired:
-        source_sizes = None
+    if table.version() != version or (
+        add_actions is not None and add_actions.height != len(paths)
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
 
     if source_sizes is None and verbose:
         eprint(
@@ -211,22 +215,6 @@ def _deltalake_scan_input(
             "cannot pair add file sizes with file_uris(), skipping sizes"
         )
 
-    # Partition values come from the log, as paths need not be hive-style, so
-    # partitioned tables load the add actions even when statistics are not needed.
-    if not paired and add_actions is not None:
-        if partition_columns:
-            msg = "the delta table changed while its files were being listed"
-            raise ComputeError(msg)
-        # Statistics of another file would prune this one: use none.
-        if verbose:
-            eprint(
-                "DeltaDataset: to_dataset_scan(): "
-                "add actions do not match file_uris(), skipping statistics"
-            )
-        add_actions = None
-
-    protocol = table.protocol()
-    reader_features = protocol.reader_features
     has_deletion_vectors = (
         reader_features is not None and "deletionVectors" in reader_features
     )

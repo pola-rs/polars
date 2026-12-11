@@ -2272,27 +2272,45 @@ def test_scan_delta_table_refreshed_between_reads(tmp_path: Path) -> None:
     for partitioned in [False, True]:
         root = tmp_path / str(partitioned)
         options = {"partition_by": ["p"]} if partitioned else {}
-        for a in [1, 3]:
+        # Version 0 holds one file with a=1; version 1 replaces it by one with a=3.
+        for a, mode in [(1, "append"), (3, "overwrite")]:
             pl.DataFrame({"a": [a], "p": [a]}).write_delta(
-                root, mode="append", delta_write_options=options
+                root, mode=mode, delta_write_options=options
             )
-        table = DeltaTable(root)
+        table = DeltaTable(root, version=0)
         get_add_actions = table.get_add_actions
 
         def refreshed_add_actions(*args: Any, **kwargs: Any) -> Any:
             # Another thread refreshes the shared table after file_uris() was read.
-            result = get_add_actions(*args, **kwargs)  # noqa: B023
-            table.load_as_version(0)  # noqa: B023
-            return result
+            table.load_as_version(1)  # noqa: B023
+            return get_add_actions(*args, **kwargs)  # noqa: B023
 
         table.get_add_actions = refreshed_add_actions  # type: ignore[method-assign]
-        q = pl.scan_delta(table).filter(pl.col("a") == 3)
-        if partitioned:
-            with pytest.raises(ComputeError, match="changed while"):
-                q.collect()
-        else:
-            # Statistics of another snapshot must not prune files of this one.
-            assert q.collect().get_column("a").to_list() == [3]
+        # Pairing version 1's statistics with version 0's file would prune it.
+        with pytest.raises(ComputeError, match="changed while"):
+            pl.scan_delta(table).filter(pl.col("a") == 1).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_schema_refreshed_between_reads(tmp_path: Path) -> None:
+    pl.DataFrame({"a": [1], "b": [10]}).write_delta(tmp_path)
+    pl.DataFrame({"a": [2], "c": ["x"]}).write_delta(
+        tmp_path, mode="overwrite", delta_write_options={"schema_mode": "overwrite"}
+    )
+    table = DeltaTable(tmp_path, version=0)
+    original_schema = table.schema
+
+    def refreshing_schema() -> Any:
+        result = original_schema()
+        if sys._getframe(1).f_code.co_name == "_deltalake_scan_input":
+            table.schema = original_schema  # type: ignore[method-assign]
+            table.load_as_version(1)
+        return result
+
+    table.schema = refreshing_schema  # type: ignore[method-assign]
+    # The files of version 1 must not be read with the schema of version 0.
+    with pytest.raises(ComputeError, match="changed while"):
+        pl.scan_delta(table).collect()
 
 
 @pytest.mark.write_disk
