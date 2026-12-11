@@ -219,6 +219,20 @@ def test_streaming_unique_keep_last_maintain_order_slice(
         assert len(values) <= 256 * out.height
 
 
+def test_streaming_unique_keep_last_maintain_order_empty_slice() -> None:
+    lf = pl.LazyFrame({"k": [1, 2, 1], "v": [0, 1, 2]})
+    # The optimizer combines the slices into an empty one.
+    q = lf.unique("k", keep="last", maintain_order=True).head(1).slice(1, 1)
+
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert isinstance(dot, str)
+    assert "unique-last" in dot
+    # A slice node ends the query without reading the input.
+    assert 'label="slice' in dot
+
+    assert_frame_equal(q.collect(), lf.clear().collect())
+
+
 def test_sorted_streaming_unique_keep_last_maintain_order() -> None:
     lf = pl.LazyFrame(
         {"k": [None, 1, 1, 2, 2, 2, 3], "v": [0, 1, 2, 3, 4, 5, 6]}

@@ -1947,15 +1947,25 @@ fn lower_ir_inner(
                 && (has_objects || !are_keys_sorted)
             {
                 if !has_objects {
+                    // An empty slice is left to a slice node, which ends the query without
+                    // reading the input.
+                    let (slice, empty_slice) = match options.slice {
+                        Some(slice) if slice.is_empty() => (None, Some(slice)),
+                        slice => (slice, None),
+                    };
                     let unique_last_node = phys_sm.insert(PhysNode::new(
                         input_schema.clone(),
                         PhysNodeKind::UniqueLast {
                             input: phys_input,
                             keys: key_names,
-                            slice: options.slice,
+                            slice,
                         },
                     ));
-                    return Ok(PhysStream::first(unique_last_node));
+                    let mut stream = PhysStream::first(unique_last_node);
+                    if let Some(slice) = empty_slice {
+                        stream = build_slice_stream(stream, slice, phys_sm);
+                    }
+                    return Ok(stream);
                 }
 
                 // The unique-last node doesn't support objects.
