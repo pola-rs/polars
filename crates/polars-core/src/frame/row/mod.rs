@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::prelude::*;
 use crate::runtime::RAYON;
-use crate::utils::{AnyValueDtypes, dtypes_to_schema, try_get_supertype};
+use crate::utils::{dtypes_to_schema, try_get_supertype, values_dtypes_to_supertype};
 
 #[cfg(feature = "object")]
 pub(crate) struct AnyValueRows<'a> {
@@ -162,14 +162,17 @@ pub fn rows_to_supertypes(
 
     let max_infer = infer_schema_length.unwrap_or(rows.len());
 
-    let mut dtypes = vec![AnyValueDtypes::default(); rows[0].0.len()];
+    let mut dtypes: Vec<PlIndexSet<DataType>> = vec![PlIndexSet::new(); rows[0].0.len()];
     for row in rows.iter().take(max_infer) {
-        for (val, dtypes) in row.0.iter().zip(dtypes.iter_mut()) {
-            dtypes.insert(val)?;
+        for (val, dtypes_set) in row.0.iter().zip(dtypes.iter_mut()) {
+            dtypes_set.insert(val.try_dtype()?);
         }
     }
 
-    dtypes.iter().map(AnyValueDtypes::supertype).collect()
+    dtypes
+        .into_iter()
+        .map(|dtypes_set| values_dtypes_to_supertype(&dtypes_set))
+        .collect()
 }
 
 /// Infer schema from rows and set the first no null type as column data type.

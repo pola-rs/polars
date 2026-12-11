@@ -170,11 +170,15 @@ impl<'a> AnyValueBuffer<'a> {
             if let Some(target) = target {
                 return time_unit::time_unit_conversion_error(val.dtype(), &target, val);
             }
+            let dtype = match val.try_dtype() {
+                Ok(dtype) => dtype,
+                Err(err) => return err,
+            };
             polars_err!(
                 ComputeError: "could not append value: {} of type: {} to the builder; make sure that all rows \
                 have the same schema or consider increasing `infer_schema_length`\n\
                 \n\
-                it might also be that a value overflows the data-type's capacity", val, val.dtype()
+                it might also be that a value overflows the data-type's capacity", val, dtype
             )
         })
     }

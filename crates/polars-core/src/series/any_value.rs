@@ -86,14 +86,8 @@ impl Series {
                         Ok(DataType::Null)
                     } else {
                         // Second pass to check for the nested null value that
-                        // toggled `all_flat_null` to false, e.g. a List(Null). An empty
-                        // Map row without a key dtype leaves it to a later value.
-                        let mut nested_nulls = values.iter().filter(|av| !av.is_null());
-                        let first_nested_null = nested_nulls
-                            .clone()
-                            .find(|av| av.untyped_map_value_dtype().is_none())
-                            .or_else(|| nested_nulls.next())
-                            .unwrap();
+                        // toggled `all_flat_null` to false, e.g. a List(Null).
+                        let first_nested_null = values.iter().find(|av| !av.is_null()).unwrap();
                         first_nested_null.try_dtype()
                     }
                 },
@@ -121,7 +115,6 @@ impl Series {
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
                 mut dt if dt.is_nested() && dt.contains_time_units() => {
-                    // (an empty Map row without a key dtype has no time units to offer)
                     dt.merge_finest_time_units_from(
                         values
                             .iter()
@@ -1250,19 +1243,15 @@ fn any_values_to_object(values: &[AnyValue]) -> PolarsResult<Series> {
 }
 
 fn invalid_value_error(dtype: &DataType, value: &AnyValue) -> PolarsError {
-    match value.try_dtype() {
-        Ok(found) => polars_err!(
-            SchemaMismatch:
-            "unexpected value while building Series of type {:?}; found value of type {:?}: {}",
-            dtype,
-            found,
-            value
-        ),
-        Err(_) => polars_err!(
-            SchemaMismatch:
-            "unexpected value while building Series of type {:?}: {}",
-            dtype,
-            value
-        ),
-    }
+    let found = match value.try_dtype() {
+        Ok(found) => found,
+        Err(err) => return err,
+    };
+    polars_err!(
+        SchemaMismatch:
+        "unexpected value while building Series of type {:?}; found value of type {:?}: {}",
+        dtype,
+        found,
+        value
+    )
 }

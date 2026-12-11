@@ -1760,64 +1760,37 @@ mod test {
     }
 
     #[test]
-    fn untyped_empty_map_row_takes_its_key_dtype_from_a_typed_row() {
+    fn map_any_value_without_a_map_dtype_raises() {
         use crate::frame::row::{Row, rows_to_supertypes};
 
         let (untyped, typed) = untyped_and_typed_row();
         let name = PlSmallStr::from_static("m");
-        let first_typed = map_dtype(DataType::Int32, DataType::Int32);
-        let supertype = map_dtype(DataType::Int32, DataType::Int64);
 
-        for rows in [
-            [untyped.clone(), typed.clone()],
-            [typed.clone(), untyped.clone()],
-        ] {
-            for (strict, dtype) in [(true, &first_typed), (false, &supertype)] {
-                let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
-                assert_eq!(s.dtype(), dtype);
-                assert_eq!(s.null_count(), 0);
-            }
-            let rows = rows.map(|av| Row::new(vec![av]));
-            assert_eq!(
-                rows_to_supertypes(&rows, None).unwrap(),
-                std::slice::from_ref(&supertype)
-            );
-        }
-
-        // An empty row supplies the key dtype as well.
-        let typed_empty = AnyValue::Map(Series::new_empty(
-            PlSmallStr::EMPTY,
-            &first_typed.as_map().unwrap().entries_dtype(),
-        ));
-        for strict in [true, false] {
-            let rows = [untyped.clone(), typed_empty.clone()];
-            let s = Series::from_any_values(name.clone(), &rows, strict).unwrap();
-            assert!(s.dtype().is_map());
-        }
-    }
-
-    #[test]
-    fn untyped_empty_map_row_raises_without_a_typed_row() {
-        use crate::frame::row::Row;
-
-        let (untyped, _) = untyped_and_typed_row();
-        let name = PlSmallStr::from_static("m");
-
-        for strict in [true, false] {
-            for rows in [
-                vec![untyped.clone()],
-                vec![AnyValue::Int64(5), untyped.clone()],
-            ] {
-                assert!(Series::from_any_values(name.clone(), &rows, strict).is_err());
-            }
-        }
-        assert!(DataFrame::from_rows(&[Row::new(vec![untyped.clone()])]).is_err());
         assert!(untyped.try_dtype().is_err());
         assert!(untyped.try_strict_cast(&DataType::Boolean).is_err());
         assert!(untyped.try_extract::<u64>().is_err());
 
+        for strict in [true, false] {
+            let rows = [untyped.clone()];
+            assert!(Series::from_any_values(name.clone(), &rows, strict).is_err());
+        }
+        // Non-strict inference takes the supertype of every value.
+        let rows = [untyped.clone(), typed];
+        assert!(Series::from_any_values(name.clone(), &rows, false).is_err());
+
+        let rows = rows.map(|av| Row::new(vec![av]));
+        assert!(rows_to_supertypes(&rows, None).is_err());
+        assert!(DataFrame::from_rows(&rows).is_err());
+        let rows = [
+            Row::new(vec![AnyValue::Int64(42)]),
+            Row::new(vec![untyped.clone()]),
+        ];
+        assert!(DataFrame::from_rows(&rows).is_err());
+
         let rows = [untyped];
-        let s = Series::from_any_values_and_dtype(name, &rows, &DataType::Boolean, false).unwrap();
+        let bool = DataType::Boolean;
+        assert!(Series::from_any_values_and_dtype(name.clone(), &rows, &bool, true).is_err());
+        let s = Series::from_any_values_and_dtype(name, &rows, &bool, false).unwrap();
         assert_eq!(s.null_count(), 1);
     }
 
@@ -1839,14 +1812,14 @@ mod test {
         );
 
         let three_fields = empty(vec![
-            Field::new(MAP_KEY_NAME, DataType::Null),
-            Field::new(MAP_VALUE_NAME, DataType::Int64),
+            Field::new(MAP_KEY_NAME, DataType::Int32),
+            Field::new(MAP_VALUE_NAME, DataType::Int32),
             Field::new(PlSmallStr::from_static("c"), DataType::Int64),
         ]);
         assert!(three_fields.try_dtype().is_err());
-        let (_, typed) = untyped_and_typed_row();
         let name = PlSmallStr::from_static("m");
-        assert!(Series::from_any_values(name, &[three_fields, typed], false).is_err());
+        let rows = [three_fields];
+        assert!(Series::from_any_values_and_dtype(name, &rows, &DataType::Boolean, true).is_err());
     }
 
     #[cfg(feature = "dtype-categorical")]

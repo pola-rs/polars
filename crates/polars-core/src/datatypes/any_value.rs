@@ -316,21 +316,6 @@ impl<'a> AnyValue<'a> {
         }
     }
 
-    /// The value dtype of an empty `Map` row whose entries have a `Null` key, which takes its
-    /// key dtype from the other rows.
-    pub(crate) fn untyped_map_value_dtype(&self) -> Option<&DataType> {
-        #[cfg(feature = "dtype-map")]
-        if let AnyValue::Map(entries) = self
-            && entries.is_empty()
-            && let DataType::Struct(fields) = entries.dtype()
-            && crate::chunked_array::logical::ensure_map_entries_dtype(entries.dtype()).is_ok()
-            && fields.get(&MAP_KEY_NAME) == Some(&DataType::Null)
-        {
-            return fields.get(&MAP_VALUE_NAME);
-        }
-        None
-    }
-
     /// Get the matching [`DataType`] for this [`AnyValue`]`.
     ///
     /// Note: For `Categorical` and `Enum` values, the exact mapping information
