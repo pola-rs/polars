@@ -321,11 +321,12 @@ impl UniqueLastSink {
             offset += frame.height();
             runs.last_mut().unwrap().1.push(frame);
         }
-        // Only a copy frees the buffers of the superseded rows, which the output may share.
+        // Shared buffers keep superseded rows alive. The output may do that, but the buffered rows
+        // must not take more memory than their copy.
         let share = if input_done {
             ShareStrategy::Always
         } else {
-            ShareStrategy::Never
+            ShareStrategy::IfNotLarger
         };
         let mut frames = vec![DataFrame::empty(); runs.len()];
         let schema = &self.schema;

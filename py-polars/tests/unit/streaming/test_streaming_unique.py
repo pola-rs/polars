@@ -176,8 +176,8 @@ def test_streaming_unique_keep_last_maintain_order(subset: list[str] | None) -> 
 def test_streaming_unique_keep_last_maintain_order_shares_strings() -> None:
     n = 4096
     # All rows refer to one copy of the string.
-    s = pl.Series("s", ["x" * n]).new_from_index(0, n + 1)
-    lf = pl.LazyFrame({"k": [*range(n), 0], "s": s})
+    s = pl.Series("s", ["x" * n]).new_from_index(0, 2 * n)
+    lf = pl.LazyFrame({"k": [*range(n), *range(n)], "s": s})
     q = lf.unique("k", keep="last", maintain_order=True)
 
     dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
