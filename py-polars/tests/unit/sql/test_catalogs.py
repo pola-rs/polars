@@ -10837,6 +10837,72 @@ def test_call_rewrite_data_files_older_spec(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_replace_commit_reads_each_manifest_once(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    from pyiceberg.io import FileIO
+
+    import polars.io.iceberg._cache as cache
+    import polars.io.iceberg._sink as sink
+
+    commit_file_io = cache.commit_file_io
+    fetch, read = cache.CachedInputFile._fetch, cache.CachedInputFile._bytes
+    ios: list[Any] = []
+    fetched: list[tuple[Any, str]] = []
+    reads: list[tuple[Any, str]] = []
+
+    def spy(inner: Any) -> Any:
+        ios.append(commit_file_io(inner))
+        return ios[-1]
+
+    def counted_fetch(self: Any) -> bytes:
+        fetched.append((self._cache, Path(self.location).name))
+        return fetch(self)
+
+    def counted_read(self: Any) -> bytes:
+        reads.append((self._cache, Path(self.location).name))
+        return read(self)
+
+    monkeypatch.setattr(cache, "commit_file_io", spy)
+    monkeypatch.setattr(sink, "commit_file_io", spy)
+    monkeypatch.setattr(cache.CachedInputFile, "_fetch", counted_fetch)
+    monkeypatch.setattr(cache.CachedInputFile, "_bytes", counted_read)
+    # A scan cache too small for any file bounds no commit cache.
+    monkeypatch.setattr(
+        cache, "_global_metadata_file_cache", cache.IcebergMetadataFileCache(1)
+    )
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE p (k INT)")
+    for k in range(3):
+        ctx.execute(f"INSERT INTO p VALUES ({k})")
+    ctx.execute("UPDATE p SET k = 10 WHERE k = 0")
+    ctx.execute(rewrite_all("p"))
+    table = lake.load_table(("tpch", "p"))
+    capfd.readouterr()
+    monkeypatch.setenv("POLARS_VERBOSE", "1")
+    pl.LazyFrame({"k": [7]}, schema={"k": pl.Int32}).sink_iceberg(
+        table, mode="overwrite"
+    )
+    assert "Iceberg commit: metadata file cache: hits: " in capfd.readouterr().err
+    assert len(ios) == 3
+    for commit_io in ios:
+        commit_cache = commit_io.cache
+        names = [n for c, n in fetched if c is commit_cache]
+        read_names = [n for c, n in reads if c is commit_cache]
+        # Also for catalogs that check the table's FileIO.
+        assert isinstance(commit_io, FileIO)
+        # Released after the commit.
+        assert len(commit_cache) == 0
+        # From storage once, and manifests, not only lists, again from memory.
+        assert len(names) == len(set(names))
+        assert any(read_names.count(n) > 1 for n in names if not n.startswith("snap-"))
+    assert not isinstance(table.io, cache.CachingFileIO)
+    assert table_rows(lake, "tpch", "p") == [(7,)]
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     "statement",
     [

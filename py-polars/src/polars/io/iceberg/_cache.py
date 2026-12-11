@@ -10,6 +10,9 @@ that read from memory when the path was seen before.
 Scans planned by the ``polars_iceberg`` plugin read metadata files through
 Polars' storage instead; those reads are cached on the Rust side, in a cache of
 the same size owned by the process-wide cache here (see ``plugin_cache``).
+
+A commit reads through an unbounded cache of its own, dropped when the commit
+ends (see ``commit_file_io``).
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import io
 import itertools
 import os
 import re
+import sys
 import threading
 import weakref
 from collections import OrderedDict
@@ -26,6 +30,7 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from polars._dependencies import hashlib
+from polars._utils.logging import eprint, verbose
 from polars._utils.various import qualified_type_name
 
 if TYPE_CHECKING:
@@ -249,10 +254,15 @@ class CacheStats:
         """Summary for verbose output."""
         if self.bypass is not None:
             return f"bypassed: {self.bypass}"
+        size_hint = (
+            f" ({ENV_METADATA_FILE_CACHE_MB} sets the size in MiB)"
+            if self.too_large or self.evicted
+            else ""
+        )
         return (
             f"hits: {self.hits}, misses: {self.misses}, "
             f"too large: {self.too_large}, evicted: {self.evicted}, "
-            f"cached bytes: {cache.total_bytes}"
+            f"cached bytes: {cache.total_bytes}{size_hint}"
         )
 
 
@@ -302,6 +312,18 @@ class IcebergMetadataFileCache:
     def get(self, location: str) -> bytes | None:
         with self._lock:
             return self._get_locked(location)
+
+    def discard(self, location: str) -> None:
+        with self._lock:
+            if (data := self._entries.pop(location, None)) is not None:
+                self._total_bytes -= len(location) + len(data)
+
+    def close(self) -> None:
+        """Drop the entries, and store none from now on."""
+        with self._lock:
+            self.max_bytes = 0
+            self._entries.clear()
+            self._total_bytes = 0
 
     def put(self, location: str, data: bytes, stats: CacheStats | None = None) -> None:
         """Store `data`; `stats` counts data too large to store and the evictions."""
@@ -548,6 +570,84 @@ def describe_metadata_file_cache(file_io: FileIO) -> str:
     cache = get_metadata_file_cache()
     stats = CacheStats(bypass=_bypass_reason(cache, file_io, _file_io_scope(file_io)))
     return stats.describe(cache)
+
+
+class _CommitCachingFileIO(CachingFileIO):
+    """`CachingFileIO` of one commit, which keeps every manifest it reads."""
+
+    def __init__(self, inner: FileIO, cache: IcebergMetadataFileCache) -> None:
+        self._inner = inner
+        self._cache = cache
+        self.properties = inner.properties
+        # No other reader shares the cache, so no scope applies.
+        self.stats = CacheStats()
+        self._scope = "commit"
+
+    def new_input(self, location: str) -> InputFile:
+        # Nothing rewrites a manifest during a commit, also without a UUID.
+        if location.endswith(".avro"):
+            return CachedInputFile(  # type: ignore[return-value]
+                self._inner, location, self._cache, "commit", self.stats
+            )
+        return self._inner.new_input(location)
+
+    def new_output(self, location: str) -> Any:
+        return self._inner.new_output(location)
+
+    def delete(self, location: Any) -> None:
+        # The inner FileIO takes a path or its own file objects.
+        path = getattr(location, "location", location)
+        self._inner.delete(path)
+        self._cache.discard(f"commit:{path}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_unwrapped, (self._inner,))
+
+
+def _unwrapped(inner: FileIO) -> FileIO:
+    return inner
+
+
+def commit_file_io(inner: FileIO) -> FileIO:
+    """Wrap `inner` so a commit reads each manifest once.
+
+    PyIceberg reads them twice until apache/iceberg-python#4686.
+    """
+    from pyiceberg.io import FileIO
+
+    # A `FileIO`, for catalogs that check it.
+    class CommitFileIO(_CommitCachingFileIO, FileIO):  # type: ignore[misc]
+        pass
+
+    try:
+        enabled = get_metadata_file_cache().enabled
+    except ValueError:
+        # Scans report an invalid size, and the data files are written by now.
+        return inner
+    if not enabled:
+        return inner
+    try:
+        # Unbounded, as it lives for one commit.
+        return CommitFileIO(inner, IcebergMetadataFileCache(sys.maxsize))
+    except TypeError:
+        # A later `FileIO` with more abstract methods.
+        return inner
+
+
+def release_commit_file_io(file_io: FileIO) -> None:
+    """Drop what the commit `file_io` keeps, also while its producers live on."""
+    if isinstance(file_io, _CommitCachingFileIO):
+        summary = describe_metadata_file_cache(file_io)
+        file_io.cache.close()
+        if verbose():
+            eprint(f"Iceberg commit: metadata file cache: {summary}")
+
+
+def uncached_file_io(file_io: FileIO) -> FileIO:
+    """The FileIO that the commit `file_io` wraps, or `file_io` itself."""
+    if isinstance(file_io, _CommitCachingFileIO):
+        return file_io._inner
+    return file_io
 
 
 def _wrap_file_io(inner: FileIO) -> CachingFileIO:
