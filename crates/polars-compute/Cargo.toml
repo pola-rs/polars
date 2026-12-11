@@ -60,6 +60,7 @@ dtype-i128 = []
 dtype-u128 = []
 dtype-f16 = ["dep:half"]
 dsl-schema = ["dep:schemars"]
+serde = ["dep:serde", "polars-utils/serde"]
 
 [lints]
 workspace = true
