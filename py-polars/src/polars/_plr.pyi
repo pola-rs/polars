@@ -2548,7 +2548,18 @@ def _iceberg_plugin_scan(
     cast_options: Any,
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
+    schema_id: int | None = None,
 ) -> PyLazyFrame: ...
+
+# Testing only: the `files` rows of an `iceberg.v2` plan.
+def _iceberg_plugin_files_for_testing(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    row_filter: str | None,
+    filter_columns: pylist[str] | None,
+) -> PyDataFrame: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...

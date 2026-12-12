@@ -209,8 +209,15 @@ jobs:
           name: wheel-polars-iceberg-${{ matrix.job_config }}
           path: dist/*.whl
 
+  # Smoke test of the linux-x64 wheel with released Polars versions.
+  test-released-polars:
+    needs: [build-wheels]
+    uses: ./.github/workflows/test-polars-iceberg.yml
+    with:
+      wheel-artifact: wheel-polars-iceberg-linux-x64
+
   publish-to-pypi:
-    needs: [version, create-sdist, build-wheels]
+    needs: [version, create-sdist, build-wheels, test-released-polars]
     environment:
       name: release-polars-iceberg
       url: https://pypi.org/project/polars-iceberg

@@ -26,8 +26,6 @@ impl From<Field> for (PlSmallStr, DataType) {
     }
 }
 
-pub type FieldRef = Arc<Field>;
-
 impl Field {
     /// Creates a new `Field`.
     ///
@@ -156,36 +154,12 @@ impl DataType {
         Box::new(self)
     }
 
-    pub fn from_arrow_field(field: &ArrowField) -> DataType {
+    pub fn from_arrow_field(field: &ArrowField) -> PolarsResult<DataType> {
         Self::from_arrow(&field.dtype, field.metadata.as_deref())
     }
 
-    pub fn from_arrow_dtype(dt: &ArrowDataType) -> DataType {
+    pub fn from_arrow_dtype(dt: &ArrowDataType) -> PolarsResult<DataType> {
         Self::from_arrow(dt, None)
-    }
-
-    /// Checks that [`Self::from_arrow`] can convert `dt`'s time zones (nested ones
-    /// included), which it otherwise unwraps: an error instead of a panic for data
-    /// from outside (a plugin's schema), as `Series::try_from` gives.
-    pub fn check_arrow_time_zones(dt: &ArrowDataType) -> PolarsResult<()> {
-        match dt {
-            ArrowDataType::Timestamp(_, tz) => {
-                TimeZone::opt_try_new(tz.clone())?;
-            },
-            ArrowDataType::List(f)
-            | ArrowDataType::LargeList(f)
-            | ArrowDataType::FixedSizeList(f, _)
-            | ArrowDataType::Map(f, _) => Self::check_arrow_time_zones(&f.dtype)?,
-            ArrowDataType::Struct(fields) => {
-                for f in fields {
-                    Self::check_arrow_time_zones(&f.dtype)?;
-                }
-            },
-            ArrowDataType::Dictionary(_, value, _) => Self::check_arrow_time_zones(value)?,
-            ArrowDataType::Extension(ext) => Self::check_arrow_time_zones(&ext.inner)?,
-            _ => {},
-        }
-        Ok(())
     }
 
     /// The factor polars multiplies the values of an Arrow `dtype` by to store
@@ -206,8 +180,9 @@ impl DataType {
         }
     }
 
-    pub fn from_arrow(dt: &ArrowDataType, md: Option<&Metadata>) -> DataType {
-        match dt {
+    /// Errors if a struct has duplicate field names.
+    pub fn from_arrow(dt: &ArrowDataType, md: Option<&Metadata>) -> PolarsResult<DataType> {
+        Ok(match dt {
             ArrowDataType::Null => DataType::Null,
             ArrowDataType::UInt8 => DataType::UInt8,
             ArrowDataType::UInt16 => DataType::UInt16,
@@ -228,14 +203,14 @@ impl DataType {
             ArrowDataType::Float64 => DataType::Float64,
             #[cfg(feature = "dtype-array")]
             ArrowDataType::FixedSizeList(f, size) => {
-                DataType::Array(DataType::from_arrow_field(f).boxed(), *size)
+                DataType::Array(DataType::from_arrow_field(f)?.boxed(), *size)
             },
             ArrowDataType::LargeList(f) | ArrowDataType::List(f) => {
-                DataType::List(DataType::from_arrow_field(f).boxed())
+                DataType::List(DataType::from_arrow_field(f)?.boxed())
             },
             ArrowDataType::Date32 => DataType::Date,
             ArrowDataType::Timestamp(tu, tz) => {
-                DataType::Datetime(tu.into(), TimeZone::opt_try_new(tz.clone()).unwrap())
+                DataType::Datetime(tu.into(), TimeZone::opt_try_new(tz.clone())?)
             },
             ArrowDataType::Duration(tu) => DataType::Duration(tu.into()),
             ArrowDataType::Date64 => DataType::Datetime(TimeUnit::Milliseconds, None),
@@ -288,14 +263,17 @@ impl DataType {
                 ) {
                     DataType::from_categories(Categories::global())
                 } else {
-                    Self::from_arrow(value_type, None)
+                    Self::from_arrow(value_type, None)?
                 }
             },
 
             #[cfg(feature = "dtype-struct")]
-            ArrowDataType::Struct(fields) => {
-                DataType::Struct(fields.iter().map(|fld| fld.into()).collect())
-            },
+            ArrowDataType::Struct(fields) => DataType::try_new_struct(
+                fields
+                    .iter()
+                    .map(Field::try_from)
+                    .collect::<PolarsResult<Vec<_>>>()?,
+            )?,
             #[cfg(not(feature = "dtype-struct"))]
             ArrowDataType::Struct(_) => {
                 panic!("activate the 'dtype-struct' feature to handle struct data types")
@@ -313,7 +291,7 @@ impl DataType {
             #[cfg(feature = "dtype-extension")]
             ArrowDataType::Extension(ext) => {
                 use crate::prelude::extension::get_extension_type_or_storage;
-                let storage = DataType::from_arrow(&ext.inner, md);
+                let storage = DataType::from_arrow(&ext.inner, md)?;
                 match get_extension_type_or_storage(&ext.name, &storage, ext.metadata.as_deref()) {
                     Some(typ) => DataType::Extension(typ, Box::new(storage)),
                     None => storage,
@@ -339,63 +317,39 @@ impl DataType {
             ArrowDataType::LargeBinary | ArrowDataType::Binary => DataType::Binary,
             ArrowDataType::FixedSizeBinary(_) => DataType::Binary,
             ArrowDataType::Map(inner, _keys_sorted) => {
-                let entries = Self::from_arrow_field(inner);
+                // The entry names are ignored, so they may collide.
                 #[cfg(feature = "dtype-map")]
-                let map = entries.map_from_positional_entries_dtype();
-                #[cfg(not(feature = "dtype-map"))]
-                let map: Option<DataType> = None;
-                map.unwrap_or_else(|| DataType::List(entries.boxed()))
+                if let ArrowDataType::Struct(fields) = &inner.dtype
+                    && let [key, value] = fields.as_slice()
+                    && let Ok(map) = DataType::map_from_key_value(
+                        &Self::from_arrow_field(key)?,
+                        &Self::from_arrow_field(value)?,
+                    )
+                {
+                    return Ok(map);
+                }
+                DataType::List(Self::from_arrow_field(inner)?.boxed())
             },
             ArrowDataType::Interval(IntervalUnit::MonthDayNano) => {
-                check_allow_importing_interval_as_struct("month_day_nano_interval").unwrap();
+                check_allow_importing_interval_as_struct("month_day_nano_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())
             },
             ArrowDataType::Interval(IntervalUnit::MonthDayMillis) => {
-                check_allow_importing_interval_as_struct("month_day_millisecond_interval").unwrap();
+                check_allow_importing_interval_as_struct("month_day_millisecond_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())
             },
-            dt => panic!(
-                "Arrow datatype {dt:?} not supported by Polars. \
+            dt => polars_bail!(
+                ComputeError: "Arrow datatype {dt:?} not supported by Polars. \
                 You probably need to activate that data-type feature."
             ),
-        }
+        })
     }
 }
 
-impl From<&ArrowField> for Field {
-    fn from(f: &ArrowField) -> Self {
-        Field::new(f.name.clone(), DataType::from_arrow_field(f))
-    }
-}
+impl TryFrom<&ArrowField> for Field {
+    type Error = PolarsError;
 
-#[cfg(all(test, feature = "timezones", feature = "dtype-struct"))]
-mod tests {
-    use polars_arrow::datatypes::{ArrowDataType, Field as ArrowField, TimeUnit};
-
-    use super::*;
-
-    #[test]
-    fn test_check_arrow_time_zones() {
-        let ts = |tz: &str| ArrowDataType::Timestamp(TimeUnit::Microsecond, Some(tz.into()));
-        for ok in ["UTC", "Asia/Kathmandu", "Etc/GMT+8", "-08:00"] {
-            DataType::check_arrow_time_zones(&ts(ok)).unwrap();
-        }
-        // fixed offsets that have no IANA name: an error, not a panic (#447)
-        for bad in ["+05:30", "GMT+8", "Z", "not a zone"] {
-            let err = DataType::check_arrow_time_zones(&ts(bad)).unwrap_err();
-            assert!(
-                err.to_string().contains("unable to parse time zone"),
-                "{err}"
-            );
-        }
-        // nested ones too
-        let field = ArrowField::new("x".into(), ts("+05:30"), true);
-        let nested = [
-            ArrowDataType::LargeList(Box::new(field.clone())),
-            ArrowDataType::Struct(vec![field.clone()]),
-        ];
-        for dt in nested {
-            assert!(DataType::check_arrow_time_zones(&dt).is_err());
-        }
+    fn try_from(f: &ArrowField) -> PolarsResult<Self> {
+        Ok(Field::new(f.name.clone(), DataType::from_arrow_field(f)?))
     }
 }

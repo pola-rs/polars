@@ -304,7 +304,7 @@ impl<T: PolarsObject> ArrayBuilder for ObjectChunkedBuilder<T> {
             );
         });
         self.bitmask_builder
-            .gather_extend_from_opt_validity(other.validity(), idxs, other.len());
+            .gather_extend_from_opt_validity(other.validity(), idxs);
     }
 
     fn opt_gather_extend(&mut self, other: &dyn Array, idxs: &[IdxSize], _share: ShareStrategy) {

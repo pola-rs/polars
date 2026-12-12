@@ -659,3 +659,14 @@ def test_merge_sorted_maintain_order_trailing_nulls_across_morsels() -> None:
         "k", "side", nulls_last=True, maintain_order=True
     )
     assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("ms_key", ["a", "enc"])
+def test_merge_sorted_binary_offset(ms_key: str) -> None:
+    row_encode = pl.col("a")._row_encode()
+    left = pl.DataFrame({"a": [1, 3, 5]}).with_columns(enc=row_encode)
+    right = pl.DataFrame({"a": [2, 4, 6]}).with_columns(enc=row_encode)
+
+    out = left.merge_sorted(right, ms_key)
+    expected = pl.DataFrame({"a": [1, 2, 3, 4, 5, 6]}).with_columns(enc=row_encode)
+    assert_frame_equal(out, expected)

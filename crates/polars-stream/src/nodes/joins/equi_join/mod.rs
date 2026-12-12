@@ -41,7 +41,7 @@ struct EquiJoinParams {
     left_is_build: Option<bool>,
     preserve_order_build: bool,
     preserve_order_probe: bool,
-    left_key_schema: Arc<Schema>,
+    left_key_names: PlIndexSet<PlSmallStr>,
     left_key_selectors: Vec<StreamExpr>,
     right_key_selectors: Vec<StreamExpr>,
     left_payload_select: Vec<Option<PlSmallStr>>,
@@ -134,8 +134,8 @@ impl EquiJoinParams {
 fn compute_payload_selector(
     this: &Schema,
     other: &Schema,
-    this_key_schema: &Schema,
-    other_key_schema: &Schema,
+    this_key_names: &PlIndexSet<PlSmallStr>,
+    other_key_names: &PlIndexSet<PlSmallStr>,
     output_schema: &Schema,
     is_left: bool,
     args: &JoinArgs,
@@ -148,29 +148,28 @@ fn compute_payload_selector(
             'create_and_return_selector: {
                 let selector = if args.how == JoinType::Right {
                     if is_left {
-                        if should_coalesce && this_key_schema.contains(c) {
+                        if should_coalesce && this_key_names.contains(c) {
                             // Coalesced to RHS output key.
                             None
                         } else {
                             Some(c.clone())
                         }
-                    } else if !other.contains(c)
-                        || (should_coalesce && other_key_schema.contains(c))
+                    } else if !other.contains(c) || (should_coalesce && other_key_names.contains(c))
                     {
                         Some(c.clone())
                     } else {
                         break 'create_and_return_selector;
                     }
-                } else if should_coalesce && this_key_schema.contains(c) {
+                } else if should_coalesce && this_key_names.contains(c) {
                     if is_left {
                         Some(c.clone())
                     } else if args.how == JoinType::Full {
                         // We must keep the right-hand side keycols around for
                         // coalescing, whenever the paired left key is kept. Note that this
                         // bypasses the filter below because of the early return.
-                        let key_idx = this_key_schema.index_of(c).unwrap();
+                        let key_idx = this_key_names.get_index_of(c).unwrap();
                         if can_drop_coalesce_keys {
-                            let (left_key, _) = other_key_schema.get_at_index(key_idx).unwrap();
+                            let left_key = other_key_names.get_index(key_idx).unwrap();
                             if !output_schema.contains(left_key.as_str()) {
                                 return Ok(None);
                             }
@@ -573,8 +572,8 @@ impl EquiJoinNode {
     pub fn new(
         left_input_schema: Arc<Schema>,
         right_input_schema: Arc<Schema>,
-        left_key_schema: Arc<Schema>,
-        right_key_schema: Arc<Schema>,
+        left_key_names: PlIndexSet<PlSmallStr>,
+        right_key_names: PlIndexSet<PlSmallStr>,
         key_encoder: KeyEncoder,
         output_schema: Arc<Schema>,
         // The output schema before a fused drop: what the fused predicate is compiled against.
@@ -628,15 +627,15 @@ impl EquiJoinNode {
         // Only a fused predicate reads columns the output does not have.
         debug_assert!(candidate_schema.is_none() || fused_predicate.is_some());
         let payload_output_schema = candidate_schema.as_ref().unwrap_or(&output_schema);
-        // Key schemas deduplicate names. Their column indices correspond to the join key
-        // positions only when both sides have distinct keys.
-        let can_drop_coalesce_keys = left_key_schema.len() == left_key_selectors.len()
-            && right_key_schema.len() == right_key_selectors.len();
+        // Key names are deduplicated. Their indices correspond to the join key positions only
+        // when both sides have distinct keys.
+        let can_drop_coalesce_keys = left_key_names.len() == left_key_selectors.len()
+            && right_key_names.len() == right_key_selectors.len();
         let left_payload_select = compute_payload_selector(
             &left_input_schema,
             &right_input_schema,
-            &left_key_schema,
-            &right_key_schema,
+            &left_key_names,
+            &right_key_names,
             payload_output_schema,
             true,
             &args,
@@ -645,8 +644,8 @@ impl EquiJoinNode {
         let right_payload_select = compute_payload_selector(
             &right_input_schema,
             &left_input_schema,
-            &right_key_schema,
-            &left_key_schema,
+            &right_key_names,
+            &left_key_names,
             payload_output_schema,
             false,
             &args,
@@ -704,7 +703,7 @@ impl EquiJoinNode {
             left_is_build,
             preserve_order_build,
             preserve_order_probe,
-            left_key_schema,
+            left_key_names,
             left_key_selectors,
             right_key_selectors,
             left_payload_select,

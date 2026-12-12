@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use polars_core::prelude::{DataType, Field};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_bail, polars_err, to_compute_err};
 use polars_utils::error::TruncateErrorDetail;
 use polars_utils::format_pl_smallstr;
@@ -9,9 +11,10 @@ use super::models::{ColumnInfo, ColumnTypeJson, ColumnTypeJsonType, TableInfo};
 use crate::utils::decode_json_response;
 
 /// Returns `(schema, hive_schema)`
+#[allow(clippy::type_complexity)]
 pub fn table_info_to_schemas(
     table_info: &TableInfo,
-) -> PolarsResult<(Option<SchemaRef>, Option<SchemaRef>)> {
+) -> PolarsResult<(Option<Arc<Schema>>, Option<Arc<Schema>>)> {
     let Some(columns) = table_info.columns.as_deref() else {
         return Ok((None, None));
     };
@@ -39,9 +42,9 @@ pub fn table_info_to_schemas(
                 )
             }
 
-            hive_schema.extend([field]);
+            hive_schema.try_insert(field.name, field.dtype)?;
         } else {
-            schema.extend([field])
+            schema.try_insert(field.name, field.dtype)?;
         }
     }
 
@@ -124,7 +127,7 @@ pub fn parse_type_json(type_json: &ColumnTypeJson) -> PolarsResult<DataType> {
                     })
                     .collect::<PolarsResult<Vec<_>>>()?;
 
-                DataType::Struct(fields)
+                DataType::try_new_struct(fields)?
             },
 
             "map" => {
@@ -142,7 +145,7 @@ pub fn parse_type_json(type_json: &ColumnTypeJson) -> PolarsResult<DataType> {
                     )
                 })?;
 
-                DataType::List(Box::new(DataType::Struct(vec![
+                DataType::List(Box::new(DataType::new_struct(vec![
                     Field::new(
                         PlSmallStr::from_static("key"),
                         parse_type_json_type(key_type)?,
@@ -318,7 +321,7 @@ fn dtype_to_type_text(dtype: &DataType) -> PolarsResult<PlSmallStr> {
             // affect us as we parse using `type_json` rather than this field.
             let mut out = std::string::String::from("struct<");
 
-            for Field { name, dtype } in fields {
+            for (name, dtype) in fields.iter() {
                 out.push_str(name);
                 out.push(':');
                 out.push_str(&dtype_to_type_text(dtype)?);
@@ -468,7 +471,7 @@ fn dtype_to_type_json(dtype: &DataType) -> PolarsResult<ColumnTypeJsonType> {
                 fields: Some(
                     fields
                         .iter()
-                        .map(|Field { name, dtype }| field_to_type_json(name.clone(), dtype))
+                        .map(|(name, dtype)| field_to_type_json(name.clone(), dtype))
                         .collect::<PolarsResult<_>>()?,
                 ),
 
@@ -497,7 +500,7 @@ fn get_list_map_type(list_inner_dtype: &DataType) -> Option<(&DataType, &DataTyp
         return None;
     };
 
-    let [fld1, fld2] = fields.as_slice() else {
+    let (2, Some(fld1), Some(fld2)) = (fields.len(), fields.field_at(0), fields.field_at(1)) else {
         return None;
     };
 

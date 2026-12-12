@@ -2841,6 +2841,45 @@ def test_write_csv_float_type_decimal_comma(
         assert_frame_equal(df, out)
 
 
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+@pytest.mark.parametrize(
+    ("scientific", "precision", "expected"),
+    [
+        (True, None, b"1,5e0\n2,5e0\n6e1\n"),
+        (True, 2, b"1,50e0\n2,50e0\n6,00e1\n"),
+        (False, None, b"1,5\n2,5\n60\n"),
+        (False, 2, b"1,50\n2,50\n60,00\n"),
+    ],
+)
+def test_write_csv_float_decimal_comma_multiple_rows(
+    dtype: pl.DataType,
+    scientific: bool,
+    precision: int | None,
+    expected: bytes,
+) -> None:
+    df = pl.DataFrame({"a": [1.5, 2.5, 60.0]}, schema={"a": dtype})
+    out = df.write_csv(
+        separator=";",
+        float_scientific=scientific,
+        float_precision=precision,
+        decimal_comma=True,
+        include_header=False,
+    )
+    assert out.encode() == expected
+
+    buf = io.BytesIO()
+    df.write_csv(
+        buf,
+        separator=";",
+        float_scientific=scientific,
+        float_precision=precision,
+        decimal_comma=True,
+    )
+    buf.seek(0)
+    result = pl.read_csv(buf, separator=";", decimal_comma=True, schema=df.schema)
+    assert_frame_equal(result, df)
+
+
 @pytest.mark.parametrize(
     (
         "separator",
@@ -3218,6 +3257,17 @@ def test_read_csv_use_pyarrow_int_columns_27389(tmp_path: Path) -> None:
     expected = pl.DataFrame({"h1": [1, 2]})
     assert_frame_equal(
         pl.read_csv(path, columns=[0], use_pyarrow=True),
+        expected,
+    )
+
+    expected = pl.DataFrame(
+        {"idx": [0, 1], "a": [1, 2], "b": [2, 3]},
+        schema_overrides={"idx": pl.get_index_type()},
+    )
+    assert_frame_equal(
+        pl.read_csv(
+            path, new_columns=["a", "b"], row_index_name="idx", use_pyarrow=True
+        ),
         expected,
     )
 

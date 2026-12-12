@@ -849,66 +849,65 @@ impl ComputeNode for TopKNode {
     ) -> PolarsResult<()> {
         assert!(recv.len() == 2 && send.len() == 1);
 
-        // State transitions.
-        match &mut self.state {
-            // If the output doesn't want any more data, transition to being done.
-            _ if send[0] == PortState::Done => {
-                self.state = TopKState::Done;
-            },
-            // We've received k, transition to being a sink.
-            TopKState::WaitingForK(inner) if recv[1] == PortState::Done => {
-                let k_frame = inner.get_output()?.unwrap();
-                polars_ensure!(k_frame.height() == 1, ComputeError: "got more than one value for 'k' in top_k");
-                let k_item = k_frame.columns()[0].get(0)?;
-                let k = k_item.extract::<usize>().ok_or_else(
-                    || polars_err!(ComputeError: "invalid value of 'k' in top_k: {:?}", k_item),
-                )?;
+        // If the output doesn't want any more data, transition to being done.
+        if send[0] == PortState::Done {
+            self.state = TopKState::Done;
+        }
 
-                if k > 0 {
-                    let reducer = new_top_k_reducer(
-                        k,
-                        state.num_pipelines,
-                        &self.reverse,
-                        &self.nulls_last,
-                        &self.key_schema,
-                    );
-                    if let Some(dyn_pred) = &self.dyn_pred {
-                        dyn_pred.set(reducer.new_pred());
-                    }
-                    let reducers = (0..state.num_pipelines)
-                        .map(|_| reducer.new_empty())
-                        .collect();
-                    self.state = TopKState::Sink {
-                        key_selectors: core::mem::take(&mut self.key_selectors),
-                        reducers,
-                    };
-                } else {
-                    self.state = TopKState::Done;
+        // We've received k, transition to being a sink.
+        if let TopKState::WaitingForK(inner) = &mut self.state
+            && recv[1] == PortState::Done
+        {
+            let k_frame = inner.get_output()?.unwrap();
+            polars_ensure!(k_frame.height() == 1, ComputeError: "got more than one value for 'k' in top_k");
+            let k_item = k_frame.columns()[0].get(0)?;
+            let k = k_item.extract::<usize>().ok_or_else(
+                || polars_err!(ComputeError: "invalid value of 'k' in top_k: {:?}", k_item),
+            )?;
+
+            if k > 0 {
+                let reducer = new_top_k_reducer(
+                    k,
+                    state.num_pipelines,
+                    &self.reverse,
+                    &self.nulls_last,
+                    &self.key_schema,
+                );
+                if let Some(dyn_pred) = &self.dyn_pred {
+                    dyn_pred.set(reducer.new_pred());
                 }
-            },
-            // Input is done, transition to being a source.
-            TopKState::Sink { reducers, .. } if recv[0] == PortState::Done => {
-                let reducer = RAYON.install(|| {
-                    core::mem::take(reducers)
-                        .into_par_iter()
-                        .with_max_len(1)
-                        .reduce_with(|mut l, r| {
-                            l.combine(&*r);
-                            l
-                        })
-                        .unwrap()
-                });
-                if let Some(df) = reducer.finalize() {
-                    self.state = TopKState::Source(InMemorySourceNode::new(
-                        Arc::new(df),
-                        MorselSeq::default(),
-                    ));
-                } else {
-                    self.state = TopKState::Done;
-                }
-            },
-            // Nothing to change.
-            _ => {},
+                let reducers = (0..state.num_pipelines)
+                    .map(|_| reducer.new_empty())
+                    .collect();
+                self.state = TopKState::Sink {
+                    key_selectors: core::mem::take(&mut self.key_selectors),
+                    reducers,
+                };
+            } else {
+                self.state = TopKState::Done;
+            }
+        }
+
+        // Input is done, transition to being a source.
+        if let TopKState::Sink { reducers, .. } = &mut self.state
+            && recv[0] == PortState::Done
+        {
+            let reducer = RAYON.install(|| {
+                core::mem::take(reducers)
+                    .into_par_iter()
+                    .with_max_len(1)
+                    .reduce_with(|mut l, r| {
+                        l.combine(&*r);
+                        l
+                    })
+                    .unwrap()
+            });
+            if let Some(df) = reducer.finalize() {
+                self.state =
+                    TopKState::Source(InMemorySourceNode::new(Arc::new(df), MorselSeq::default()));
+            } else {
+                self.state = TopKState::Done;
+            }
         }
 
         // Communicate our state.

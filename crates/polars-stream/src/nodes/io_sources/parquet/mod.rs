@@ -6,7 +6,7 @@ use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::prelude::{ArrowSchema, DataType};
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaExt, SchemaRef};
+use polars_core::schema::{Schema, SchemaExt};
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::cloud::CloudOptions;
@@ -53,7 +53,7 @@ pub struct ParquetFileReader {
     /// Struct fields to read of the columns not read whole.
     field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`.
-    scan_schema: Option<SchemaRef>,
+    scan_schema: Option<Arc<Schema>>,
     /// Extra struct fields are ignored: read only the fields of the dtypes in `scan_schema`.
     prune_to_scan_schema: bool,
     /// Set by the builder if we have metadata left over from DSL conversion.
@@ -98,7 +98,7 @@ fn int96_options(
         DataType::Struct(fields) => (
             default.int96_coerce_to_timeunit,
             fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| (f.name().clone(), int96_options(f.dtype(), default)))
                 .collect(),
         ),
@@ -127,7 +127,7 @@ struct InitializedState {
     file_metadata: Arc<FileMetadata>,
     file_schema: Arc<ArrowSchema>,
     /// The file schema, with pruned struct columns narrowed to the fields read.
-    file_schema_pl: Option<SchemaRef>,
+    file_schema_pl: Arc<Schema>,
     /// Struct columns read for some of their fields.
     pruned_fields: Arc<PlHashMap<PlSmallStr, Arc<PrunedField>>>,
     byte_source: Arc<DynByteSource>,
@@ -220,10 +220,17 @@ impl FileReader for ParquetFileReader {
             None => PlHashMap::default(),
         };
 
+        let mut file_schema_pl = Schema::from_arrow_schema(file_schema.as_ref())?;
+        for (name, pruned) in pruned_fields.iter() {
+            if let Some(dtype) = file_schema_pl.get_mut(name) {
+                *dtype = pruned.dtype.clone();
+            }
+        }
+
         self.init_data = Some(InitializedState {
             file_metadata,
             file_schema,
-            file_schema_pl: None,
+            file_schema_pl: Arc::new(file_schema_pl),
             pruned_fields: Arc::new(pruned_fields),
             byte_source,
         });
@@ -483,7 +490,7 @@ impl FileReader for ParquetFileReader {
         ))
     }
 
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         Ok(self._file_schema().clone())
     }
 
@@ -508,25 +515,8 @@ impl FileReader for ParquetFileReader {
 }
 
 impl ParquetFileReader {
-    fn _file_schema(&mut self) -> &SchemaRef {
-        let InitializedState {
-            file_schema,
-            file_schema_pl,
-            pruned_fields,
-            ..
-        } = self.init_data.as_mut().unwrap();
-
-        if file_schema_pl.is_none() {
-            let mut schema = Schema::from_arrow_schema(file_schema.as_ref());
-            for (name, pruned) in pruned_fields.iter() {
-                if let Some(dtype) = schema.get_mut(name) {
-                    *dtype = pruned.dtype.clone();
-                }
-            }
-            *file_schema_pl = Some(Arc::new(schema))
-        }
-
-        file_schema_pl.as_ref().unwrap()
+    fn _file_schema(&mut self) -> &Arc<Schema> {
+        &self.init_data.as_ref().unwrap().file_schema_pl
     }
 
     fn _file_arrow_schema(&mut self) -> &ArrowSchemaRef {
