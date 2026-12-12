@@ -174,6 +174,21 @@ impl BasicDecompressor {
         self.reader.descriptor()
     }
 
+    /// The column's path in the schema, such as `s.a` for field `a` of struct `s`.
+    pub fn column_path(&self) -> String {
+        self.reader.column_path()
+    }
+
+    /// Names the column in an out-of-specification error.
+    pub fn in_column(&self, error: ParquetError) -> ParquetError {
+        match error {
+            ParquetError::OutOfSpec(message) => {
+                ParquetError::OutOfSpec(format!("column '{}': {message}", self.column_path()))
+            },
+            error => error,
+        }
+    }
+
     /// Returns its internal buffer, consuming itself.
     pub fn into_inner(self) -> Vec<u8> {
         self.buffer

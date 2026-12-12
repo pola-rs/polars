@@ -10,6 +10,7 @@ mod schema_descriptor;
 mod sort;
 
 pub use column_chunk_metadata::{ColumnChunkMetadata, RawBounds};
+pub(crate) use column_descriptor::ColumnDescriptorRef;
 pub use column_descriptor::{ColumnDescriptor, Descriptor};
 pub use column_order::ColumnOrder;
 pub(crate) use column_order::ColumnOrderTag;
