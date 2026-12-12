@@ -2,9 +2,10 @@
 use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{AnyValue, Column, DataType, IdxSize, PlSmallStr};
+use polars_core::prelude::{AnyValue, ArrayRef, Column, DataType, IdxSize, PlSmallStr};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
+use polars_core::utils::polars_arrow::array::{Array, BinaryViewArrayGeneric, View, ViewType};
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
@@ -24,6 +25,9 @@ use crate::nodes::io_sources::multi_scan::components::physical_position::{
 use crate::nodes::io_sources::multi_scan::components::projection::Projection;
 use crate::nodes::io_sources::multi_scan::components::row_deletions::ExternalFilterMask;
 use crate::nodes::io_sources::multi_scan::pipeline::models::ExtraOperations;
+
+/// Sparse is below this fraction: kept rows of a filter, or used bytes of a buffer.
+const SPARSE_FRACTION: f64 = 0.5;
 
 /// Apply extra operations onto morsels originating from a reader. This should be initialized
 /// per-reader (it contains e.g. file path).
@@ -480,11 +484,90 @@ impl ApplyExtraOps {
         }
 
         if let Some(mask) = mask {
+            let height_before = df.height();
             *df = df.filter_seq(mask.bool().expect("predicate not boolean"))?;
+
+            // The values a sparse filter keeps should not keep the dropped ones alive.
+            if (df.height() as f64) < SPARSE_FRACTION * height_before as f64 {
+                compact_sparse_view_columns(df);
+            }
         }
 
         Ok(())
     }
+}
+
+/// Copies out the String and Binary values of `df` that are sparse in their buffers.
+fn compact_sparse_view_columns(df: &mut DataFrame) {
+    // SAFETY: The columns keep their names, dtypes and lengths.
+    for column in unsafe { df.columns_mut_retain_schema() } {
+        let s = match column {
+            Column::Series(s) => s,
+            // A one-row scalar owns its value: drop the array it came from.
+            Column::Scalar(s)
+                if s.len() == 1 && matches!(s.dtype(), DataType::String | DataType::Binary) =>
+            {
+                s.map_scalar(|scalar| scalar);
+                continue;
+            },
+            _ => continue,
+        };
+        let compacted: Vec<Option<ArrayRef>> = match s.dtype() {
+            DataType::String => (s.str().unwrap().downcast_iter())
+                .map(|arr| compact_sparse_values(arr).map(|arr| arr.boxed()))
+                .collect(),
+            DataType::Binary => (s.binary().unwrap().downcast_iter())
+                .map(|arr| compact_sparse_values(arr).map(|arr| arr.boxed()))
+                .collect(),
+            _ => continue,
+        };
+        if compacted.iter().all(Option::is_none) {
+            continue;
+        }
+        // SAFETY: The values, lengths and nulls are unchanged.
+        let chunks = unsafe { s.chunks_mut() };
+        for (chunk, compacted) in chunks.iter_mut().zip(compacted) {
+            if let Some(compacted) = compacted {
+                *chunk = compacted;
+            }
+        }
+    }
+}
+
+/// Below this the copy is not worth it, as `gc` allocates at least one block.
+const GC_MIN_BUFFER_LEN: usize = 32 * 1024;
+
+/// Copies out the values of `arr` if they are sparse in its buffers, or returns `None`.
+fn compact_sparse_values<T: ViewType + ?Sized>(
+    arr: &BinaryViewArrayGeneric<T>,
+) -> Option<BinaryViewArrayGeneric<T>> {
+    if arr.total_buffer_len() < GC_MIN_BUFFER_LEN
+        || arr.total_bytes_len() as f64 >= SPARSE_FRACTION * arr.total_buffer_len() as f64
+    {
+        return None;
+    }
+    // Null rows' views may hold a value; clear them so they are not copied.
+    let views = match arr.validity() {
+        Some(validity) => arr
+            .views()
+            .iter()
+            .zip(validity.iter())
+            .map(|(v, is_valid)| if is_valid { *v } else { View::default() })
+            .collect::<Vec<_>>()
+            .into(),
+        None => arr.views().clone(),
+    };
+    // SAFETY: the views are the array's own or empty.
+    let arr = unsafe {
+        BinaryViewArrayGeneric::<T>::new_unchecked_unknown_md(
+            arr.dtype().clone(),
+            views,
+            arr.data_buffers().clone(),
+            arr.validity().cloned(),
+            Some(arr.total_buffer_len()),
+        )
+    };
+    Some(arr.gc())
 }
 
 /// Column-only post work: column picks, renames and constants.
