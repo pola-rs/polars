@@ -150,6 +150,22 @@ impl StringNameSpace {
         self.0.map_unary(StringFunction::Base64Decode(strict))
     }
 
+    /// Percent-encode the UTF-8 bytes of each string value.
+    ///
+    /// Non-ASCII bytes are always encoded. If `characters` is `None`, all ASCII characters
+    /// except the unreserved characters of RFC 3986 (`A-Z a-z 0-9 - . _ ~`) are encoded,
+    /// otherwise only the ASCII characters in `characters` are.
+    #[cfg(feature = "string_encoding")]
+    pub fn percent_encode(self, characters: Option<PlSmallStr>) -> Expr {
+        self.0.map_unary(StringFunction::PercentEncode(characters))
+    }
+
+    /// Decode `%XX` escapes in each string value into bytes.
+    #[cfg(feature = "binary_encoding")]
+    pub fn percent_decode(self, strict: bool) -> Expr {
+        self.0.map_unary(StringFunction::PercentDecode(strict))
+    }
+
     /// Extract a regex pattern from a string value. If `group_index` is out of bounds, null is returned.
     pub fn extract(self, pat: Expr, group_index: usize) -> Expr {
         self.0.map_binary(StringFunction::Extract(group_index), pat)

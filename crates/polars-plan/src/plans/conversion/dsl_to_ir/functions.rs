@@ -335,6 +335,10 @@ pub(super) fn convert_functions(
                 S::Base64Encode => IS::Base64Encode,
                 #[cfg(feature = "binary_encoding")]
                 S::Base64Decode(v) => IS::Base64Decode(v),
+                #[cfg(feature = "string_encoding")]
+                S::PercentEncode(v) => IS::PercentEncode(v),
+                #[cfg(feature = "binary_encoding")]
+                S::PercentDecode(v) => IS::PercentDecode(v),
                 S::StartsWith => IS::StartsWith,
                 S::StripChars => IS::StripChars,
                 S::StripCharsStart => IS::StripCharsStart,

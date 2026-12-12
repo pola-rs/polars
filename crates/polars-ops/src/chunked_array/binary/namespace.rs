@@ -38,6 +38,42 @@ pub(crate) fn binary_to_base64(ca: &BinaryChunked) -> StringChunked {
     ca.apply_into_string_amortized(|s, buf| general_purpose::STANDARD.encode_string(s, buf))
 }
 
+#[cfg(any(
+    feature = "binary_encoding",
+    all(feature = "strings", feature = "string_encoding")
+))]
+pub(crate) fn binary_to_percent(ca: &BinaryChunked, characters: Option<&str>) -> StringChunked {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    // Which ASCII bytes to escape. Non-ASCII bytes are always escaped.
+    let mut escape = [false; 128];
+    match characters {
+        Some(chars) => {
+            for b in chars.bytes().filter(u8::is_ascii) {
+                escape[b as usize] = true;
+            }
+        },
+        None => {
+            for (b, e) in escape.iter_mut().enumerate() {
+                let b = b as u8;
+                *e = !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'));
+            }
+        },
+    }
+
+    ca.apply_into_string_amortized(|s, buf| {
+        for &b in s {
+            if !b.is_ascii() || escape[b as usize] {
+                buf.push('%');
+                buf.push(HEX[(b >> 4) as usize] as char);
+                buf.push(HEX[(b & 0xF) as usize] as char);
+            } else {
+                buf.push(b as char);
+            }
+        }
+    })
+}
+
 /// Decode every value into a reused buffer. `decode` returns `false` on invalid input.
 #[cfg(feature = "binary_encoding")]
 fn decode_amortized(
@@ -226,6 +262,32 @@ pub trait BinaryNameSpaceImpl: AsBinary {
     #[cfg(feature = "binary_encoding")]
     fn base64_encode(&self) -> Series {
         binary_to_base64(self.as_binary()).into_series()
+    }
+
+    /// Decode `%XX` escapes. A `%` that is not followed by two hex digits is invalid.
+    #[cfg(feature = "binary_encoding")]
+    fn percent_decode(&self, strict: bool) -> PolarsResult<BinaryChunked> {
+        decode_amortized(self.as_binary(), strict, "percent", |s, buf| {
+            let mut i = 0;
+            while i < s.len() {
+                if s[i] == b'%' {
+                    let Some(&[hi, lo]) = s.get(i + 1..i + 3) else {
+                        return false;
+                    };
+                    let (Some(hi), Some(lo)) =
+                        ((hi as char).to_digit(16), (lo as char).to_digit(16))
+                    else {
+                        return false;
+                    };
+                    buf.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    buf.push(s[i]);
+                    i += 1;
+                }
+            }
+            true
+        })
     }
 
     #[cfg(feature = "binary_encoding")]

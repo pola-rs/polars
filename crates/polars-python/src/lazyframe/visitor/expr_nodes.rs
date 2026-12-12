@@ -196,6 +196,8 @@ pub enum PyStringFunction {
     FromCodePoint,
     ToCodePoint,
     FormatWithSpecs,
+    PercentEncode,
+    PercentDecode,
 }
 
 #[pymethods]
@@ -1374,6 +1376,15 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     #[cfg(feature = "binary_encoding")]
                     IRStringFunction::Base64Decode(strict) => {
                         (PyStringFunction::Base64Decode, strict).into_py_any(py)
+                    },
+                    IRStringFunction::PercentEncode(characters) => (
+                        PyStringFunction::PercentEncode,
+                        characters.as_ref().map(|c| c.as_str()),
+                    )
+                        .into_py_any(py),
+                    #[cfg(feature = "binary_encoding")]
+                    IRStringFunction::PercentDecode(strict) => {
+                        (PyStringFunction::PercentDecode, strict).into_py_any(py)
                     },
                     IRStringFunction::StartsWith => (PyStringFunction::StartsWith,).into_py_any(py),
                     IRStringFunction::StripChars => (PyStringFunction::StripChars,).into_py_any(py),

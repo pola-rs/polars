@@ -367,6 +367,18 @@ pub trait StringNameSpaceImpl: AsString {
         crate::chunked_array::binary::binary_to_base64(&self.as_string().as_binary())
     }
 
+    #[cfg(feature = "binary_encoding")]
+    fn percent_decode(&self, strict: bool) -> PolarsResult<BinaryChunked> {
+        let ca = self.as_string();
+        ca.as_binary().percent_decode(strict)
+    }
+
+    #[must_use]
+    #[cfg(feature = "string_encoding")]
+    fn percent_encode(&self, characters: Option<&str>) -> StringChunked {
+        crate::chunked_array::binary::binary_to_percent(&self.as_string().as_binary(), characters)
+    }
+
     #[cfg(feature = "string_to_integer")]
     // Parse a string number with base _radix_ into a decimal dtype
     fn to_integer(

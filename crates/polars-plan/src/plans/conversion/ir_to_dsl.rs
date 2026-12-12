@@ -590,6 +590,10 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                 IB::Base64Encode => B::Base64Encode,
                 #[cfg(feature = "binary_encoding")]
                 IB::Base64Decode(v) => B::Base64Decode(v),
+                #[cfg(feature = "string_encoding")]
+                IB::PercentEncode(v) => B::PercentEncode(v),
+                #[cfg(feature = "binary_encoding")]
+                IB::PercentDecode(v) => B::PercentDecode(v),
                 IB::StartsWith => B::StartsWith,
                 IB::StripChars => B::StripChars,
                 IB::StripCharsStart => B::StripCharsStart,
