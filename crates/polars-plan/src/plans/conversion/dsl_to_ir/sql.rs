@@ -329,7 +329,7 @@ fn decimal_arith(
                 );
                 (DecimalArithOp::Mul, scale)
             },
-            SqlBinaryOp::Div => (DecimalArithOp::Div, s1.max((s1 + 6).min(12))),
+            SqlBinaryOp::Div => (DecimalArithOp::Div, s1.max(16).min(max_prec)),
             _ => unreachable!(),
         };
         Ok(Some(IRFunctionExpr::DecimalArith { op, scale }))

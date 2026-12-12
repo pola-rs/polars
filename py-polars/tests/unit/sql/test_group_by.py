@@ -132,7 +132,7 @@ def test_group_by_all() -> None:
             "sum_bc_over_2": [D("120.000000"), D("85.500000"), D("36.000000")],
             "grp": ["xx", "yy", "zz"],
         },
-        schema_overrides={"sum_bc_over_2": pl.Decimal(38, 6)},
+        schema_overrides={"sum_bc_over_2": pl.Decimal(38, 16)},
     )
     assert_frame_equal(expected, res.sort(by="grp"))
 

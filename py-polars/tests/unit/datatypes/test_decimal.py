@@ -1249,7 +1249,7 @@ def test_decimal_mixed_scale_ops_no_lossy_cast() -> None:
     # SQL `*` keeps the scale sum, `/` adds 6 digits to the dividend scale.
     sql_expected = expected.with_columns(
         mul=pl.lit(D("33299.99667"), pl.Decimal(38, 5)),
-        div=pl.lit(D("300300.27027027"), pl.Decimal(38, 8)),
+        div=pl.lit(D("300300.2702702702702703"), pl.Decimal(38, 16)),
     )
     assert_frame_equal(sql, sql_expected)
 
