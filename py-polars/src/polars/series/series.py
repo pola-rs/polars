@@ -197,6 +197,35 @@ _REMOVED_MIN_PERIODS = RenamedParameter(
 )
 
 
+def _raise_if_lossy_strict(
+    source: Series, result: Series, dtype: PolarsDataType, *, strict: bool
+) -> None:
+    """Reject a cast result that silently lost information under ``strict=True``.
+
+    ``Series.cast`` treats a lossy numeric conversion (eg: ``float`` -> ``int``
+    truncation) as valid regardless of ``strict``, but the ``Series`` constructor
+    documents ``strict=True`` as raising when a value does not match the target
+    dtype. The list path enforces that via ``sequence_to_pyseries``; this restores
+    the same guarantee for inputs that go through ``cast``.
+    """
+    if not strict or source.dtype == dtype:
+        return
+    lossy = result.len() != source.len()
+    if not lossy and source.len() > 0:
+        src = source.fill_nan(None)
+        if src.null_count() == 0:
+            lossy = (
+                result.null_count() > 0
+                or not (src == result.cast(source.dtype, strict=False)).all()
+            )
+    if lossy:
+        msg = (
+            f"cannot cast Series of dtype {source.dtype} to {dtype} without data loss; "
+            "pass `strict=False` to allow lossy values"
+        )
+        raise TypeError(msg)
+
+
 @expr_dispatch
 class Series(metaclass=_Meta):
     """
@@ -354,6 +383,10 @@ class Series(metaclass=_Meta):
                     return
 
             if dtype is not None:
+                if strict:
+                    _raise_if_lossy_strict(
+                        self, self.cast(dtype, strict=strict), dtype, strict=True
+                    )
                 self._s = self.cast(dtype, strict=strict)._s
 
         elif _check_for_torch(values) and isinstance(values, torch.Tensor):
@@ -377,6 +410,10 @@ class Series(metaclass=_Meta):
             self._s = iterable_to_pyseries(name, values, dtype=dtype, strict=strict)
 
         elif isinstance(values, Series):
+            if strict and dtype is not None:
+                _raise_if_lossy_strict(
+                    values, values.cast(dtype, strict=strict), dtype, strict=True
+                )
             self._s = series_to_pyseries(
                 original_name, values, dtype=dtype, strict=strict
             )
