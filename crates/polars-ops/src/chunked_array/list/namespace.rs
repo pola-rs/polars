@@ -312,7 +312,7 @@ pub trait ListNameSpaceImpl: AsList {
     fn lst_get(&self, idx: i64, null_on_oob: bool) -> PolarsResult<Series> {
         let ca = self.as_list();
         if !null_on_oob && ca.downcast_iter().any(|arr| index_is_oob(arr, idx)) {
-            polars_bail!(ComputeError: "get index is out of bounds");
+            polars_bail!(OutOfBounds: "get index is out of bounds");
         }
 
         let chunks = ca

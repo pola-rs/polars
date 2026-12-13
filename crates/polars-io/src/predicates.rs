@@ -337,7 +337,7 @@ pub struct ColumnStatistics {
 }
 
 pub trait SkipBatchPredicate: Send + Sync {
-    fn schema(&self) -> &SchemaRef;
+    fn schema(&self) -> &Arc<Schema>;
 
     fn can_skip_batch(
         &self,
@@ -391,12 +391,9 @@ pub trait SkipBatchPredicate: Send + Sync {
 fn null_count_dtype(dtype: &DataType) -> DataType {
     match dtype {
         #[cfg(feature = "dtype-struct")]
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), null_count_dtype(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.map_values(|f| null_count_dtype(f.dtype())).into())
+        },
         _ => IDX_DTYPE,
     }
 }
@@ -450,7 +447,7 @@ pub struct PhysicalExprWithConstCols<T> {
 }
 
 impl SkipBatchPredicate for PhysicalExprWithConstCols<Arc<dyn SkipBatchPredicate>> {
-    fn schema(&self) -> &SchemaRef {
+    fn schema(&self) -> &Arc<Schema> {
         self.child.schema()
     }
 

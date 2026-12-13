@@ -174,7 +174,7 @@ impl<R: MmapBytesReader> CsvReader<R> {
 /// Splits datatypes that cannot be natively read into a `fields_to_cast` for
 /// post-read casting.
 pub fn prepare_csv_schema(
-    schema: &mut SchemaRef,
+    schema: &mut Arc<Schema>,
     fields_to_cast: &mut Vec<Field>,
 ) -> PolarsResult<()> {
     // This branch we check if there are dtypes we cannot parse.

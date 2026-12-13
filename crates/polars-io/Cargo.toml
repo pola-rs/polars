@@ -65,7 +65,7 @@ zmij = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-fs4 = { version = "1.1", features = ["sync"], optional = true }
+fs4 = { workspace = true, features = ["sync"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

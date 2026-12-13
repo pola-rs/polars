@@ -122,8 +122,8 @@ def _new_pyiceberg_scan(
 # PyIceberg on Windows uses `file://C:/` rather than `file:///C:/`.
 def _normalize_windows_iceberg_file_uri(path: str) -> str:
     # `file://C:/x` has the drive letter as its authority. Other authorities (UNC hosts,
-    # `localhost`) are kept.
-    if re.match(r"file://[A-Za-z]:", path):
+    # `localhost`, `h:8020`) are kept.
+    if re.match(r"file://[A-Za-z]:[/\\]", path):
         return f"file:///{path.removeprefix('file://')}"
 
     return path

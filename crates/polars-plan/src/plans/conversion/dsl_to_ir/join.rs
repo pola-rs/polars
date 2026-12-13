@@ -338,8 +338,16 @@ pub fn resolve_join(
                 lnode.set_node(casted_l);
                 rnode.set_node(casted_r);
 
-                as_with_columns_r.push(rnode);
-                as_with_columns_l.push(lnode);
+                // A key column repeated across pairs is cast once.
+                let is_new = |exprs: &[ExprIR], e: &ExprIR| {
+                    exprs.iter().all(|x| x.output_name() != e.output_name())
+                };
+                if is_new(&as_with_columns_r, &rnode) {
+                    as_with_columns_r.push(rnode);
+                }
+                if is_new(&as_with_columns_l, &lnode) {
+                    as_with_columns_l.push(lnode);
+                }
             } else {
                 lnode.set_node(casted_l);
                 rnode.set_node(casted_r);

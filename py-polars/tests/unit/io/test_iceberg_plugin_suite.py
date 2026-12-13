@@ -17,7 +17,11 @@ import pytest
 
 pytest.importorskip("polars_iceberg")
 
+import polars_iceberg
+import pyiceberg
+
 import polars.io.iceberg._dataset as iceberg_dataset
+from polars._utils.various import parse_version
 from tests.unit.io.test_iceberg import *  # noqa: F403
 
 # These tests count the reads of PyIceberg's FileIO, which the plugin planner does not
@@ -56,19 +60,71 @@ test_scan_iceberg_metadata_file_removed_after_load = _xfail_copy(
     raises=FileNotFoundError,
 )
 
-# The plugin refuses equality deletes; the refusal test fails on its message instead.
-for _name in [
-    n
-    for n in list(globals())
-    if n.startswith("test_scan_iceberg_equality_")
-    or n == "test_dml_iceberg_equality_deletes_concurrent_delete"
-]:
-    globals()[_name] = _xfail_copy(
-        globals()[_name],
-        "the plugin refuses equality deletes",
-        raises=(AssertionError, NotImplementedError)
-        if _name == "test_scan_iceberg_equality_deletes_refused"
-        else NotImplementedError,
+
+def _xfail_cases(
+    f: Any,
+    reason: str,
+    cases: dict[str, type[BaseException] | tuple[type[BaseException], ...]],
+    expect: dict[str, Any] | None = None,
+) -> Any:
+    # Strict xfail of the cases in `cases`. `expect` overrides the `expect` argument.
+    @functools.wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        case = kwargs.get("case", "")
+        if expect is not None and case in expect:
+            kwargs["expect"] = expect[case]
+        if (raises := cases.get(case)) is None:
+            return f(*args, **kwargs)
+        try:
+            f(*args, **kwargs)
+        except raises:
+            pytest.xfail(reason)
+        pytest.fail(f"[XPASS(strict)] {reason}")
+
+    return wrapper
+
+
+if "polars.io_plugin.iceberg.v2" not in polars_iceberg._polars_io_plugin_ids:
+    # A plugin without `iceberg.v2` refuses equality deletes; the refusal test fails
+    # on its message instead.
+    for _name in [
+        n
+        for n in list(globals())
+        if n.startswith("test_scan_iceberg_equality_")
+        or n == "test_dml_iceberg_equality_deletes_concurrent_delete"
+    ]:
+        globals()[_name] = _xfail_copy(
+            globals()[_name],
+            "the plugin refuses equality deletes",
+            raises=(AssertionError, NotImplementedError)
+            if _name == "test_scan_iceberg_equality_deletes_refused"
+            else NotImplementedError,
+        )
+else:
+    # The plugin plans equality deletes of double partitions, which the PyIceberg
+    # planner refuses (`pytest.raises` fails with `Failed`).
+    test_scan_iceberg_equality_deletes_float_partitions = _xfail_copy(
+        test_scan_iceberg_equality_deletes_float_partitions,  # noqa: F405
+        "the plugin plans double partitions",
+        raises=pytest.fail.Exception,
+    )
+    if parse_version(pyiceberg.__version__) < (0, 13):
+        # The PyIceberg planner refuses this scan (PyIceberg < 0.13 reads double
+        # partition values as float32); the plugin plans it.
+        test_scan_iceberg_equality_deletes_double_partition_filter = _xfail_copy(
+            test_scan_iceberg_equality_deletes_double_partition_filter,  # noqa: F405
+            "the plugin reads double partition values exactly",
+            raises=pytest.fail.Exception,
+        )
+    test_scan_iceberg_equality_deletes_refused = _xfail_cases(
+        test_scan_iceberg_equality_deletes_refused,  # noqa: F405
+        "the plugin plans double partitions, and refuses an ORC data file itself",
+        {
+            # The plugin refuses the ORC file, the suite forbids the fallback.
+            "reader_fallback": AssertionError,
+        },
+        # The plugin plans the double partitions: the deletes apply.
+        expect={"nested_float_partition": [], "nan_partition": [(0, 1.0)]},
     )
 
 _in_engine_call = threading.local()

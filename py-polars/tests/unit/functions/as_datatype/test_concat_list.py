@@ -437,3 +437,15 @@ def test_concat_list_object_raises(expr: pl.Expr, engine: EngineType) -> None:
     lf = pl.LazyFrame({"o": pl.Series([object(), object()], dtype=pl.Object)})
     with pytest.raises(InvalidOperationError, match="not supported for dtype `object`"):
         lf.select(expr).collect(engine=engine)
+
+
+def test_concat_list_binary_offset() -> None:
+    df = pl.DataFrame({"a": [1, 2]})
+    enc = pl.col("a")._row_encode()
+    bin = enc.cast(pl.Binary)
+
+    out = df.select(pl.concat_list(enc, enc).cast(pl.List(pl.Binary)))
+    assert_frame_equal(out, df.select(pl.concat_list(bin, bin)))
+
+    out = df.select(pl.concat_list(enc.first(), enc.first()).cast(pl.List(pl.Binary)))
+    assert_frame_equal(out, df.select(pl.concat_list(bin.first(), bin.first())))

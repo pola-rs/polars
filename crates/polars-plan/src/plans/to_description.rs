@@ -329,7 +329,8 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
                 file_info.iter_reader_schema_names().map(|iter| {
                     iter.filter(|&name| {
                         !(row_index.as_ref().is_some_and(|ri| name == &ri.name)
-                            || include_file_paths.as_ref().is_some_and(|x| name == x))
+                            || include_file_paths.as_ref().is_some_and(|x| name == x)
+                            || unified_scan_args.derived_columns().any(|(x, _)| name == x))
                     })
                     .map(ToString::to_string)
                     .collect()

@@ -12,8 +12,8 @@ description = "FFI contracts between Polars and its separately downloaded I/O pl
 
 [features]
 default = []
-# Contract `polars.io_plugin.iceberg.v1` (`iceberg_v1`). Features only control what is compiled;
-# they never change a plugin ID or layout.
+# Contracts `polars.io_plugin.iceberg.v1` and `.v2` (`iceberg_v1`, `iceberg_v2`). Features only
+# control what is compiled; they never change a plugin ID or layout.
 iceberg = []
 # Contract `polars.io_plugin.file_reader.v1` (`file_reader_v1`).
 file_reader = []

@@ -201,8 +201,8 @@ fn same_shape(a: &DataType, b: &DataType) -> bool {
         #[cfg(feature = "dtype-struct")]
         (DataType::Struct(a), DataType::Struct(b)) => {
             a.len() == b.len()
-                && a.iter()
-                    .zip(b)
+                && a.iter_field_refs()
+                    .zip(b.iter_field_refs())
                     .all(|(a, b)| a.name() == b.name() && same_shape(a.dtype(), b.dtype()))
         },
         _ => !a.is_nested() && !b.is_nested(),

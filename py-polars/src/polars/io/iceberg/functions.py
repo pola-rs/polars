@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import importlib
-import importlib.util
 from typing import TYPE_CHECKING, Literal
 
+from polars._dependencies import _check_for_pyiceberg
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
@@ -245,7 +244,7 @@ def scan_iceberg(
 
     table: pyiceberg.table.Table | None = None
 
-    if importlib.util.find_spec("pyiceberg.table") is not None:
+    if _check_for_pyiceberg(source):
         import pyiceberg.table
 
         if isinstance(source, pyiceberg.table.Table):
