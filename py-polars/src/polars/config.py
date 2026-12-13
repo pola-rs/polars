@@ -247,6 +247,8 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
     # `save()` cannot represent runtime-only options, so they are snapshotted
     # separately.
     _original_runtime_state: dict[str, Any] | None = None
+    _apply_on_context_enter: bool = False
+    _restore_defaults_on_enter: bool = False
 
     def __init__(
         self,
@@ -331,23 +333,27 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
         # save original state _before_ any changes are made
         self._original_state = self.save()
         self._original_runtime_state = _snapshot_runtime_vars()
+        self._apply_on_context_enter = apply_on_context_enter
+        self._restore_defaults_on_enter = restore_defaults
         if restore_defaults:
             self.restore_defaults()
 
-        if apply_on_context_enter:
-            # defer setting options; apply only on entering a new context
-            self._context_options = options
-        else:
+        self._context_options = options
+        if not apply_on_context_enter:
             # apply the given options immediately
             self._set_config_params(**options)
-            self._context_options = None
 
     def __enter__(self) -> Self:
         """Support setting Config options that are reset on scope exit."""
-        self._original_state = self._original_state or self.save()
-        if self._original_runtime_state is None:
+        reentering = not self._original_state
+        if reentering:
+            self._original_state = self.save()
             self._original_runtime_state = _snapshot_runtime_vars()
-        if self._context_options:
+            if self._restore_defaults_on_enter:
+                self.restore_defaults()
+        elif self._original_runtime_state is None:
+            self._original_runtime_state = _snapshot_runtime_vars()
+        if self._context_options and (reentering or self._apply_on_context_enter):
             self._set_config_params(**self._context_options)
         return self
 

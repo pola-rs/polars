@@ -1046,3 +1046,31 @@ def test_auto_structify_env_var_removed_28776(plmonkeypatch: PlMonkeyPatch) -> N
     result = df.select(pl.all())
 
     assert result.schema == pl.Schema({"v": pl.Int64, "v2": pl.Int64})
+
+
+def test_config_reenter_context_manager_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True)
+
+    with config:
+        first = str(df)
+    assert "i64" not in first
+    assert "i64" in str(df)
+
+    with config:
+        second = str(df)
+    assert second == first
+    assert "i64" in str(df)
+
+    # Also verify restore_defaults=True on re-entry
+    pl.Config.set_tbl_rows(3)
+    restore_cfg = pl.Config(restore_defaults=True, tbl_hide_column_data_types=True)
+    with restore_cfg:
+        assert os.environ.get("POLARS_FMT_MAX_ROWS") is None
+        assert "i64" not in str(df)
+    assert os.environ.get("POLARS_FMT_MAX_ROWS") == "3"
+
+    with restore_cfg:
+        assert os.environ.get("POLARS_FMT_MAX_ROWS") is None
+        assert "i64" not in str(df)
+    assert os.environ.get("POLARS_FMT_MAX_ROWS") == "3"
