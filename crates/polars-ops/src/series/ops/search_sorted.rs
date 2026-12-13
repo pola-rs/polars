@@ -19,6 +19,9 @@ pub fn search_sorted(
         search_values.dtype()
     );
 
+    let s = s.to_storage();
+    let search_values = search_values.to_storage();
+
     if s.dtype().is_categorical() {
         return search_sorted(
             &s.cast(&DataType::String).unwrap(),
@@ -26,6 +29,25 @@ pub fn search_sorted(
             side,
             descending,
         );
+    }
+
+    if original_dtype.is_nested() {
+        let ca = _get_rows_encoded_ca(
+            "".into(),
+            &[s.clone().into_column()],
+            &[descending],
+            &[false],
+            true,
+        )?;
+        let search_values = _get_rows_encoded_ca(
+            "".into(),
+            &[search_values.clone().into_column()],
+            &[descending],
+            &[false],
+            true,
+        )?;
+        let idx = binary_search_ca(&ca, search_values.iter(), side, false);
+        return Ok(IdxCa::new_vec(s.name().clone(), idx));
     }
 
     let s = s.to_physical_repr();
@@ -92,24 +114,6 @@ pub fn search_sorted(
                 let search_values: &ChunkedArray<$T> = search_values.as_ref().as_ref().as_ref();
                 search_sorted_numeric(ca, search_values, side, descending)
             });
-            Ok(IdxCa::new_vec(s.name().clone(), idx))
-        },
-        dt if dt.is_nested() => {
-            let ca = _get_rows_encoded_ca(
-                "".into(),
-                &[s.as_ref().clone().into_column()],
-                &[descending],
-                &[false],
-                true,
-            )?;
-            let search_values = _get_rows_encoded_ca(
-                "".into(),
-                &[search_values.as_ref().clone().into_column()],
-                &[descending],
-                &[false],
-                true,
-            )?;
-            let idx = binary_search_ca(&ca, search_values.iter(), side, false);
             Ok(IdxCa::new_vec(s.name().clone(), idx))
         },
         _ => polars_bail!(opq = search_sorted, original_dtype),

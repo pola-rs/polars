@@ -78,6 +78,11 @@ fn merge_series(lhs: &Series, rhs: &Series, merge_indicator: &[bool]) -> PolarsR
             let rhs = rhs.binary().unwrap();
             merge_ca(lhs, rhs, merge_indicator).into_series()
         },
+        BinaryOffset => {
+            let lhs = lhs.binary_offset().unwrap();
+            let rhs = rhs.binary_offset().unwrap();
+            merge_ca(lhs, rhs, merge_indicator).into_series()
+        },
         #[cfg(feature = "dtype-extension")]
         Extension(typ, _) => {
             let lhs = lhs.ext().unwrap();
