@@ -1233,6 +1233,37 @@ def test_list_sample_scalar_column_row_arguments() -> None:
         df.select(pl.col("x").list.sample(n=pl.Series([1, 2, 3])))
 
 
+def test_list_sample_scalar_arguments() -> None:
+    # `pl.repeat` gives a constant of the frame's height.
+    df = pl.DataFrame({"a": [[1, 2, 3], [4, 5, 6, 7], None]})
+    n = pl.repeat(2, pl.len())
+    fraction = pl.repeat(0.5, pl.len())
+    null = pl.repeat(None, pl.len(), dtype=pl.UInt32)
+    out = df.select(
+        n=pl.col("a").list.sample(n=n).list.len(),
+        fraction=pl.col("a").list.sample(fraction=fraction).list.len(),
+        lit_n=pl.lit([1, 2, 3]).list.sample(n=n).list.len(),
+        lit_fraction=pl.lit([1, 2, 3, 4]).list.sample(fraction=fraction).list.len(),
+        null_n=pl.col("a").list.sample(n=null).list.len(),
+        lit_null_n=pl.lit([1, 2, 3]).list.sample(n=null).list.len(),
+    )
+    expected = pl.DataFrame(
+        {
+            "n": [2, 2, None],
+            "fraction": [1, 2, None],
+            "lit_n": [2, 2, 2],
+            "lit_fraction": [2, 2, 2],
+            "null_n": [None, None, None],
+            "lit_null_n": [None, None, None],
+        },
+        schema_overrides=dict.fromkeys(
+            ["n", "fraction", "lit_n", "lit_fraction", "null_n", "lit_null_n"],
+            pl.get_index_type(),
+        ),
+    )
+    assert_frame_equal(out, expected)
+
+
 @pytest.mark.parametrize(
     ("value", "dtype"),
     [

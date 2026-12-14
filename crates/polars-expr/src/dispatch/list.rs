@@ -127,23 +127,18 @@ pub(super) fn sample_fraction(
 /// The list and the argument of a sample, with a scalar list kept at length one so that the
 /// kernel samples it for every row instead of a copy of it.
 #[cfg(feature = "list_sample")]
-fn sample_args(s: &[Column]) -> (Series, Series) {
+fn sample_args(s: &[Column]) -> (Series, Column) {
     let (list, arg) = (&s[0], &s[1]);
     let len = list.len();
     if list.as_scalar_column().is_some() && len > 1 && (arg.len() == 1 || arg.len() == len) {
+        // The argument carries the height as a scalar column.
         let arg = match arg.len() {
             1 => arg.new_from_index(0, len),
             _ => arg.clone(),
         };
-        (
-            list.as_materialized_series_maintain_scalar(),
-            arg.take_materialized_series(),
-        )
+        (list.as_materialized_series_maintain_scalar(), arg)
     } else {
-        (
-            list.as_materialized_series().clone(),
-            arg.as_materialized_series().clone(),
-        )
+        (list.as_materialized_series().clone(), arg.clone())
     }
 }
 

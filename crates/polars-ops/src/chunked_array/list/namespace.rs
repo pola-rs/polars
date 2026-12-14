@@ -414,25 +414,29 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_n(
         &self,
-        n: &Series,
+        n: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let n_s = n.strict_cast(&IDX_DTYPE)?;
+        // A scalar `n` stays one value for all `len` rows.
+        let len = n.len();
+        let n_s = n
+            .as_materialized_series_maintain_scalar()
+            .strict_cast(&IDX_DTYPE)?;
         let n = n_s.idx()?;
 
         polars_ensure!(
-            ca.len() == n.len() || ca.len() == 1 || n.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(n)",
             ca.len(),
-            n.len()
+            len
         );
 
-        if ca.len() == 1 && n.len() > 1 {
-            return sample_broadcast_list(ca, n, |list, n| {
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, n, len, |list, n| {
                 list.sample_n(n as usize, with_replacement, shuffle, seed)
             });
         }
@@ -469,14 +473,18 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_fraction(
         &self,
-        fraction: &Series,
+        fraction: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let fraction_s = fraction.cast(&DataType::Float64)?;
+        // A scalar `fraction` stays one value for all `len` rows.
+        let len = fraction.len();
+        let fraction_s = fraction
+            .as_materialized_series_maintain_scalar()
+            .cast(&DataType::Float64)?;
         let fraction = fraction_s.f64()?;
 
         if !with_replacement {
@@ -489,14 +497,14 @@ pub trait ListNameSpaceImpl: AsList {
         }
 
         polars_ensure!(
-            ca.len() == fraction.len() || ca.len() == 1 || fraction.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(fraction)",
             ca.len(),
-            fraction.len()
+            len
         );
 
-        if ca.len() == 1 && fraction.len() > 1 {
-            return sample_broadcast_list(ca, fraction, |list, fraction| {
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, fraction, len, |list, fraction| {
                 list.sample_frac(fraction, with_replacement, shuffle, seed)
             });
         }
@@ -626,29 +634,32 @@ fn shift_broadcast_list(
     out
 }
 
-/// Samples the one list of `ca` for every value of `args`.
+/// Samples the one list of `ca` for `len` rows, with one value of `args` for all rows or one
+/// for each.
 #[cfg(feature = "list_sample")]
 fn sample_broadcast_list<'a, T: PolarsDataType>(
     ca: &ListChunked,
     args: &'a ChunkedArray<T>,
+    len: usize,
     sample: impl Fn(&Series, T::Physical<'a>) -> PolarsResult<Series>,
-) -> PolarsResult<ListChunked> {
+) -> PolarsResult<ListChunked>
+where
+    T::Physical<'a>: Copy,
+{
+    debug_assert!(args.len() == 1 || args.len() == len);
     let Some(single_list) = ca.get_as_series(0) else {
         return Ok(ListChunked::full_null_with_dtype(
             ca.name().clone(),
-            args.len(),
+            len,
             ca.inner_dtype(),
         ));
     };
 
-    let mut builder = get_list_builder(
-        single_list.dtype(),
-        args.len(),
-        args.len(),
-        ca.name().clone(),
-    );
-    for opt_arg in args.iter() {
-        match opt_arg {
+    let mut builder = get_list_builder(single_list.dtype(), len, len, ca.name().clone());
+    let constant = (args.len() == 1).then(|| args.get(0));
+    let mut args = args.iter();
+    for _ in 0..len {
+        match constant.unwrap_or_else(|| args.next().unwrap()) {
             Some(arg) => builder.append_series(&sample(&single_list, arg)?)?,
             None => builder.append_null(),
         }
