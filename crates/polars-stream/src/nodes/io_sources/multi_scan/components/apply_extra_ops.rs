@@ -53,6 +53,8 @@ pub enum ApplyExtraOps {
         external_filter_mask: Option<ExternalFilterMask>,
         /// Iceberg equality deletes. Its key columns must be in `final_output_schema`.
         equality_probe: Option<EqualityProbe>,
+        /// See `FileReader::disjoint_view_ranges`.
+        disjoint_view_ranges: bool,
     },
 
     /// Note: These fields are ordered according to the order in which they are applied.
@@ -71,6 +73,8 @@ pub enum ApplyExtraOps {
         /// Indices of the columns to keep, applied after evaluating the predicate and before it
         /// filters the rows (so that columns only needed by the predicate are not gathered).
         output_projection_after_predicate: Option<Vec<usize>>,
+        /// Copy out the strings a sparse predicate keeps.
+        compact_sparse_filter: bool,
     },
 
     /// Only column picks, renames and constants. These cannot fail, so the bridge applies them.
@@ -121,6 +125,7 @@ impl ApplyExtraOps {
                 hive_parts,
                 external_filter_mask,
                 equality_probe,
+                disjoint_view_ranges,
             } => {
                 // Negative slice should have been resolved earlier.
                 if let Some(Slice::Negative { .. }) = pre_slice {
@@ -315,6 +320,7 @@ impl ApplyExtraOps {
                     column_selectors,
                     predicate: predicate.map(|x| x.scan_io_predicate),
                     output_projection_after_predicate,
+                    compact_sparse_filter: disjoint_view_ranges,
                 };
 
                 // Return a `Noop` if our initialized state does not have any operations. Downstream
@@ -329,6 +335,7 @@ impl ApplyExtraOps {
                         column_selectors: None,
                         predicate: None,
                         output_projection_after_predicate: None,
+                        compact_sparse_filter: _,
                     } => Self::Noop,
 
                     Initialized {
@@ -340,6 +347,7 @@ impl ApplyExtraOps {
                         predicate: None,
                         column_selectors: Some(ref column_selectors),
                         ref output_projection_after_predicate,
+                        compact_sparse_filter: _,
                     } => match InlineColumns::new(
                         column_selectors,
                         output_projection_after_predicate.as_deref(),
@@ -376,6 +384,7 @@ impl ApplyExtraOps {
             column_selectors,
             predicate,
             output_projection_after_predicate,
+            compact_sparse_filter,
         } = ({
             use ApplyExtraOps::*;
 
@@ -488,7 +497,9 @@ impl ApplyExtraOps {
             *df = df.filter_seq(mask.bool().expect("predicate not boolean"))?;
 
             // The values a sparse filter keeps should not keep the dropped ones alive.
-            if (df.height() as f64) < SPARSE_FRACTION * height_before as f64 {
+            if *compact_sparse_filter
+                && (df.height() as f64) < SPARSE_FRACTION * height_before as f64
+            {
                 compact_sparse_view_columns(df);
             }
         }

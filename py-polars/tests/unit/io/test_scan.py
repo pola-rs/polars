@@ -1822,7 +1822,7 @@ def _data_buffer_size(s: pl.Series) -> int:
     )
 
 
-@pytest.mark.parametrize("scan_fn", ["scan_ndjson", "scan_ipc", "scan_lines"])
+@pytest.mark.parametrize("scan_fn", ["scan_csv", "scan_ndjson", "scan_lines"])
 @pytest.mark.write_disk
 def test_scan_sparse_filter_copies_kept_strings(scan_fn: str, tmp_path: Path) -> None:
     # One long value per two short ones. 1 in 100 long ones ends in "!", the short ones
@@ -1839,8 +1839,6 @@ def test_scan_sparse_filter_copies_kept_strings(scan_fn: str, tmp_path: Path) ->
         path.write_text("\n".join(values) + "\n")
         lf = pl.scan_lines(path, name="a")
     else:
-        if scan_fn == "scan_ipc":
-            df = df.with_columns(b=pl.col("a").cast(pl.Binary))
         getattr(df, scan_fn.replace("scan", "write"))(path)
         lf = getattr(pl, scan_fn)(path)
 
@@ -1863,3 +1861,28 @@ def test_scan_sparse_filter_copies_kept_strings(scan_fn: str, tmp_path: Path) ->
     out = lf.filter(dense).collect()
     assert_frame_equal(out, df.filter(dense))
     assert _data_buffer_size(out["a"]) > total_size // 2
+
+
+@pytest.mark.write_disk
+def test_scan_ipc_sparse_filter_keeps_shared_views(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Repeated views into a buffer shared by morsels are not copied per morsel.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    long, filler = "x" * 32_768, "y" * 1_000_000
+    df = pl.DataFrame({"a": [filler, long]}).select(
+        pl.col("a").gather([0] + [1] * 999), i=pl.int_range(1000)
+    )
+    path = tmp_path / "data.ipc"
+    df.write_ipc(path)
+
+    q = pl.scan_ipc(path).filter(pl.col("i") % 10 == 1).with_columns(pl.col("i") + 1)
+    out = q.collect(engine="streaming")
+    assert out.height == 100
+    newest = pl.CompatLevel.newest()
+    buffers = {
+        buffer.address: buffer.size
+        for chunk in out["a"].get_chunks()
+        for buffer in chunk.to_arrow(compat_level=newest).buffers()[2:]
+    }
+    assert sum(buffers.values()) < len(filler) + 2 * len(long)
