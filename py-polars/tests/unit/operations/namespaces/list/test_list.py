@@ -935,6 +935,22 @@ def test_list_arithmetic() -> None:
     assert_series_equal(s.list.min(), pl.Series("a", [1, 1]))
 
 
+def test_list_min_max_categorical_lexical() -> None:
+    s = pl.Series(
+        "a",
+        [["pear", "apple"], ["zebra", None, "banana"], [], None],
+        dtype=pl.List(pl.Categorical),
+    )
+    assert_series_equal(
+        s.list.min(),
+        pl.Series("a", ["apple", "banana", None, None], dtype=pl.Categorical),
+    )
+    assert_series_equal(
+        s.list.max(),
+        pl.Series("a", ["pear", "zebra", None, None], dtype=pl.Categorical),
+    )
+
+
 def test_list_ordering() -> None:
     s = pl.Series("a", [[2, 1], [1, 3, 2]])
     assert_series_equal(s.list.sort(), pl.Series("a", [[1, 2], [1, 2, 3]]))

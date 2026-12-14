@@ -11,6 +11,7 @@ use super::*;
 use crate::chunked_array::array::count::array_count_matches;
 use crate::chunked_array::array::count::count_boolean_bits;
 use crate::chunked_array::array::sum_mean::sum_with_nulls;
+use crate::chunked_array::list::ListNameSpaceImpl;
 use crate::prelude::array::get::array_get;
 use crate::prelude::array::join::array_join;
 use crate::prelude::array::sum_mean::sum_array_numerical;
@@ -25,17 +26,27 @@ pub fn has_inner_nulls(ca: &ArrayChunked) -> bool {
     false
 }
 
-fn get_agg(ca: &ArrayChunked, agg_type: AggType) -> Series {
-    min_max::array_dispatch(ca, agg_type)
+fn get_agg(ca: &ArrayChunked, agg_type: AggType) -> PolarsResult<Series> {
+    let inner_dtype = ca.inner_dtype();
+    if !inner_dtype.is_primitive_numeric() {
+        let list = ca.cast(&DataType::List(Box::new(inner_dtype.clone())))?;
+        let list = list.list()?;
+        return match agg_type {
+            AggType::Min => list.lst_min(),
+            AggType::Max => list.lst_max(),
+        };
+    }
+
+    Ok(min_max::array_dispatch(ca, agg_type))
 }
 
 pub trait ArrayNameSpace: AsArray {
-    fn array_max(&self) -> Series {
+    fn array_max(&self) -> PolarsResult<Series> {
         let ca = self.as_array();
         get_agg(ca, AggType::Max)
     }
 
-    fn array_min(&self) -> Series {
+    fn array_min(&self) -> PolarsResult<Series> {
         let ca = self.as_array();
         get_agg(ca, AggType::Min)
     }

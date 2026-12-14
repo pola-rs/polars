@@ -30,6 +30,28 @@ def test_arr_min_max() -> None:
     assert s_with_null.arr.min().to_list() == [2, None, 3]
 
 
+@pytest.mark.parametrize(
+    ("inner", "expected_min", "expected_max"),
+    [
+        (pl.String, ["apple", "zebra", None], ["pear", "zebra", None]),
+        (pl.Categorical, ["apple", "zebra", None], ["pear", "zebra", None]),
+        (
+            pl.Enum(["zebra", "pear", "apple"]),
+            ["pear", "zebra", None],
+            ["apple", "zebra", None],
+        ),
+    ],
+)
+def test_arr_min_max_non_numeric(
+    inner: pl.DataType, expected_min: list[str | None], expected_max: list[str | None]
+) -> None:
+    s = pl.Series(
+        "a", [["pear", "apple"], ["zebra", None], None], dtype=pl.Array(inner, 2)
+    )
+    assert_series_equal(s.arr.min(), pl.Series("a", expected_min, dtype=inner))
+    assert_series_equal(s.arr.max(), pl.Series("a", expected_max, dtype=inner))
+
+
 def test_arr_mean_median_var_std() -> None:
     s = pl.Series("a", [[1, 2], [4, 3]], dtype=pl.Array(pl.Int64, 2))
     assert s.arr.mean().to_list() == [1.5, 3.5]
