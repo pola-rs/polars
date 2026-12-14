@@ -1,10 +1,5 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(ambiguous_glob_reexports)]
-#![cfg_attr(
-    feature = "allow_unused",
-    allow(unused, dead_code, irrefutable_let_patterns)
-)] // May be caused by some feature
-// combinations
 extern crate core;
 
 #[macro_use]

@@ -173,7 +173,6 @@ nightly = []
 python = ["pyo3", "polars-error/python", "polars-utils/python"]
 # Host side of the generic I/O plugin contracts (`file_reader.v1`, `lazyframe_resolver.v1`).
 io_plugin_ffi = ["dep:polars-io-ext-ffi", "dtype-struct"]
-allow_unused = []
 
 [package.metadata.docs.rs]
 all-features = true
