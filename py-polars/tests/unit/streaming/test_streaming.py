@@ -636,3 +636,28 @@ print("OK", end="")
         timeout=30,
     )
     assert out == b"OK"
+
+
+@pytest.mark.may_fail_cloud  # reason: non-pure map_batches
+def test_streaming_explode_splits_morsels(plmonkeypatch: PlMonkeyPatch) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "10")
+    batch_heights: list[int] = []
+
+    def record_height(batch: pl.DataFrame) -> pl.DataFrame:
+        batch_heights.append(batch.height)
+        return batch
+
+    lists = [list(range(i % 7)) for i in range(100)] + [[], list(range(25)), []]
+    lf = pl.LazyFrame({"i": range(len(lists)), "x": lists})
+    q = lf.explode("x").map_batches(record_height, streamable=True)
+    out = q.collect(engine="streaming")
+
+    expected = pl.DataFrame(
+        [(i, v) for i, xs in enumerate(lists) for v in xs],
+        schema=["i", "x"],
+        orient="row",
+    )
+    assert_frame_equal(out, expected)
+    # Only the last row explodes to more than the ideal morsel size on its own.
+    assert sorted(batch_heights)[-2] <= 10
+    assert max(batch_heights) == 25
