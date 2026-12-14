@@ -3392,6 +3392,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "crc32fast",
  "crossbeam-queue",
  "fast-float2",
  "fastrand",

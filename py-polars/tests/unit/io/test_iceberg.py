@@ -11802,11 +11802,11 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
 
     from pyroaring import BitMap  # type: ignore[import-not-found]
 
+    bitmap = BitMap(positions)
+    bitmap.run_optimize()
     # One 32-bit Roaring bitmap, of key 0 (the upper 32 bits of the positions).
     vector: bytes = (
-        (1).to_bytes(8, "little")
-        + (0).to_bytes(4, "little")
-        + BitMap(positions).serialize()
+        (1).to_bytes(8, "little") + (0).to_bytes(4, "little") + bitmap.serialize()
     )
     body = b"\xd1\xd3\x39\x64" + vector
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
