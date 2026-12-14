@@ -286,9 +286,8 @@ where
             b_iter.next();
         }
     }
-    out.extend(a_iter.map(|_| A_INDICATOR));
-    out.extend(b_iter.map(|_| B_INDICATOR));
-    assert_eq!(out.len(), a_len + b_len);
+    assert!(a_iter.peek().is_some() != b_iter.peek().is_some());
+    out.resize(cap, a_iter.peek().is_some());
     out
 }
 
