@@ -342,14 +342,24 @@ pub(super) async fn expand_paths_hf(
         };
 
         let sort_start_idx = out_paths.len();
+        // A bucket lists by string prefix: `dir` also lists `dir-other/` and `dir_1.parquet`.
+        let dir_prefix = (expansion.is_none() && !prefix.is_empty())
+            .then(|| format!("{}/", prefix.trim_end_matches('/')));
         let mut listed_any = false;
 
         while let Some(bytes) = gp.next().await {
             let bytes = bytes?;
             let response: Vec<HFAPIResponse> = decode_json_response(bytes.as_ref())?;
-            listed_any |= !response.is_empty();
 
             for entry in response {
+                if dir_prefix
+                    .as_deref()
+                    .is_some_and(|dir| !entry.path.starts_with(dir))
+                {
+                    continue;
+                }
+                listed_any = true;
+
                 // Only include files with size > 0
                 if entry.is_file() && entry.size > 0 {
                     // If we have a glob pattern, filter by it; otherwise include all files
@@ -367,7 +377,7 @@ pub(super) async fn expand_paths_hf(
         }
 
         // A bucket lists a missing path as empty, where a repository returns an error.
-        if may_be_file && !listed_any {
+        if dir_prefix.is_some() && !listed_any {
             polars_bail!(ComputeError: "Hugging Face path not found: {}", path.as_str());
         }
 
