@@ -6239,6 +6239,11 @@ def test_sink_iceberg_commit_renews_file_io(
     credentials.refresh_file_io(tbl)
     assert tbl.io is file_io
 
+    # Unless the caller cannot renew them underway.
+    credentials.refresh_file_io(tbl, force=True)
+    assert tbl.io is not file_io
+    file_io = tbl.io
+
     # A catalog that cannot be reached leaves it as it is.
     clock.now = now + 3600
     load_table = catalog.load_table
@@ -6265,6 +6270,56 @@ def test_sink_iceberg_commit_renews_file_io(
     )
     pl.LazyFrame({"a": [1]}).sink_iceberg(tbl, mode="append")
     assert [t is tbl for t in refreshed] == [True]
+
+
+@pytest.mark.write_disk
+def test_renewing_file_io(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    import polars.io.iceberg._credentials as credentials
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _vended_table(
+        tmp_path, _gcs_vended_properties("t1", now + 3600), "gs"
+    )
+    loaded = tbl.io
+    file_io = credentials.renewing_file_io(tbl)
+
+    def token() -> str:
+        return str(file_io.renewed().properties["gcs.oauth2.token"])
+
+    # The table's own FileIO, while its credentials are valid.
+    assert file_io.renewed() is loaded
+
+    # Renewed on use, before they expire.
+    catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
+    clock.now = now + 3600 - 30
+    assert token() == "t2"
+    assert file_io.properties["gcs.oauth2.token"] == "t2"
+    assert file_io.renewed() is tbl.io
+
+    # A catalog that cannot be reached is asked again after a while, not at every use.
+    clock.now = now + 7200 - 30
+    loads: list[Any] = []
+    load_table = catalog.load_table
+
+    def unreachable(identifier: Any) -> Any:
+        loads.append(identifier)
+        raise ConnectionError
+
+    plmonkeypatch.setattr(catalog, "load_table", unreachable)
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 1
+    clock.now += 10
+    assert token() == "t2"
+    assert len(loads) == 2
+
+    # A step that cannot renew them underway starts with new ones.
+    plmonkeypatch.setattr(catalog, "load_table", load_table)
+    clock.now = now
+    catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
+    assert token() == "t2"
+    assert file_io.renewed(force=True).properties["gcs.oauth2.token"] == "t3"
 
 
 @pytest.mark.write_disk
