@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use polars_buffer::Buffer;
 use polars_core::prelude::PlHashMap;
 use polars_core::runtime::ASYNC;
-use polars_core::series::IsSorted;
 use polars_core::utils::polars_arrow::bitmap::Bitmap;
 use polars_error::{PolarsResult, polars_ensure};
 use polars_io::cloud::concurrency::in_issue_order;
 use polars_io::predicates::ScanIOPredicate;
-use polars_io::prelude::{FileMetadata, create_sorting_map};
+use polars_io::prelude::FileMetadata;
 use polars_io::utils::byte_source::{ByteSource, DynByteSource};
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::read::RowGroupMetadata;
@@ -27,7 +26,6 @@ pub(super) struct RowGroupData {
     pub(super) row_offset: usize,
     pub(super) slice: Option<(usize, usize)>,
     pub(super) row_group_metadata: RowGroupMetadata,
-    pub(super) sorting_map: Vec<(usize, IsSorted)>,
 }
 
 pub(super) struct RowGroupDataFetcher {
@@ -200,7 +198,6 @@ impl RowGroupDataFetcher {
             row_offset: current_row_offset,
             slice,
         } = self.row_groups.pop_front()?;
-        let sorting_map = create_sorting_map(&self.metadata.row_groups[idx]);
 
         let metadata = self.metadata.clone();
         let current_byte_source = self.byte_source.clone();
@@ -300,7 +297,6 @@ impl RowGroupDataFetcher {
                 slice,
                 // @TODO: Remove clone
                 row_group_metadata: row_group_metadata.clone(),
-                sorting_map,
             })
         }));
 
