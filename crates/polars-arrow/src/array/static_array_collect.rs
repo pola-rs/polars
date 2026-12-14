@@ -778,7 +778,8 @@ fn try_collect_list<T: AsArray, E>(
     validity.extend_constant(1, true);
 
     // The values stay in `held` until a second non-empty child arrives, so that a single
-    // non-empty child is not copied.
+    // non-empty child is not copied. Only the child itself counts: the nested values of two
+    // non-empty children are copied even if all of them are in one child.
     let mut held = Some(first);
     let mut builder: Option<Box<dyn ArrayBuilder>> = None;
     while let Some(item) = iter.next() {

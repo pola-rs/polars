@@ -1799,7 +1799,7 @@ def test_list_apply_children_edge_cases(rows: list[list[int] | None]) -> None:
     [
         (pl.Int64, [1, 2, 3]),
         (pl.Boolean, [True, False, True]),
-        (pl.String, ["a", "a string longer than twelve bytes"]),
+        (pl.List(pl.Int64), [[1, 2], [], [3]]),
     ],
 )
 def test_list_apply_single_non_empty_child_is_not_copied(
@@ -1809,10 +1809,15 @@ def test_list_apply_single_non_empty_child_is_not_copied(
     out = s.list.shift(0)
     assert_series_equal(out, s)
 
-    def values_address(s: pl.Series) -> int:
-        return int(s.to_arrow().values.buffers()[1].address)  # type: ignore[attr-defined]
+    def leaf_values(s: pl.Series) -> Any:
+        arr: Any = s.to_arrow(compat_level=pl.CompatLevel.newest())
+        while arr.type.num_fields == 1:
+            arr = arr.values
+        return arr
 
-    assert values_address(out) == values_address(s)
+    # Both arrays stay alive, so that an address cannot be reused.
+    src, dst = leaf_values(s), leaf_values(out)
+    assert src.buffers()[1].address == dst.buffers()[1].address
 
 
 def test_list_sample_error_in_later_row() -> None:
