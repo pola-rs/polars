@@ -169,6 +169,15 @@ impl EncodeNullability {
         }
     }
 
+    /// Nullability to encode the leaf `array` of a nested column with.
+    ///
+    /// The leaf carries the validity of all its ancestors (see [`to_leaves`]), so even a
+    /// required leaf has unset bits for the slots below a null ancestor, e.g. the values of a
+    /// null list row. Like nulls, these slots have no value in the page and must be skipped.
+    fn for_nested_leaf(is_optional: bool, array: &dyn Array) -> Self {
+        Self::new(is_optional || array.has_nulls())
+    }
+
     fn is_optional(self) -> bool {
         matches!(self, Self::Optional)
     }
@@ -1027,12 +1036,8 @@ fn array_to_page_nested(
     options: WriteOptions,
     _encoding: Encoding,
 ) -> PolarsResult<Page> {
-    if type_.field_info.repetition == Repetition::Required
-        && array.validity().is_some_and(|v| v.unset_bits() > 0)
-    {
-        polars_bail!(InvalidOperation: "writing a missing value to required parquet column '{}'", type_.field_info.name);
-    }
-
+    // A required leaf may have unset validity bits here, but only below a null ancestor:
+    // `to_nested` already rejects missing values in required fields.
     use ArrowDataType::*;
     match array.dtype().to_storage() {
         Null => {
@@ -1664,5 +1669,73 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// A nullable list of required `Int64` elements.
+    fn list_of_required(
+        offsets: Vec<i64>,
+        values: Int64Array,
+        validity: Option<Bitmap>,
+    ) -> ListArray<i64> {
+        let dtype = ArrowDataType::LargeList(Box::new(Field::new(
+            "element".into(),
+            ArrowDataType::Int64,
+            false,
+        )));
+        ListArray::new(dtype, offsets.try_into().unwrap(), values.boxed(), validity)
+    }
+
+    fn pages(array: &dyn Array) -> PolarsResult<Vec<Page>> {
+        let field = Field::new("a".into(), array.dtype().clone(), true);
+        let options = WriteOptions {
+            statistics: StatisticsOptions::default(),
+            version: Version::V1,
+            compression: CompressionOptions::Uncompressed,
+            data_page_size: None,
+        };
+        let columns =
+            array_to_columns(array, to_parquet_type(&field)?, options, &[Encoding::Plain])?;
+        columns.into_iter().flatten().collect()
+    }
+
+    #[test]
+    fn test_required_element_below_null_list() {
+        let single_page = |array: &ListArray<i64>| {
+            let mut pages = pages(array).unwrap();
+            assert_eq!(pages.len(), 1);
+            let Page::Data(page) = pages.remove(0) else {
+                panic!("expected a data page");
+            };
+            page
+        };
+        // Row 0 is null but still spans the values `1, 2`.
+        let masked = single_page(&list_of_required(
+            vec![0, 2, 3],
+            Int64Array::from_vec(vec![1, 2, 3]),
+            Some(Bitmap::from([false, true])),
+        ));
+        // The same rows with the null row spanning no values.
+        let compact = single_page(&list_of_required(
+            vec![0, 0, 1],
+            Int64Array::from_vec(vec![3]),
+            Some(Bitmap::from([false, true])),
+        ));
+        // One level for the null row and one for `3`, and `1, 2` are not written.
+        assert_eq!(masked.num_values(), 2);
+        assert_eq!(masked.buffer(), compact.buffer());
+    }
+
+    #[test]
+    fn test_missing_required_element_errors() {
+        let array = list_of_required(
+            vec![0, 2, 3],
+            Int64Array::from([Some(1), None, Some(3)]),
+            None,
+        );
+        let err = pages(&array).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("writing a missing value to required field")
+        );
     }
 }
