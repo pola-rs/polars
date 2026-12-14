@@ -1939,9 +1939,36 @@ fn lower_ir_inner(
                 return Ok(stream);
             }
 
-            if options.maintain_order && options.keep_strategy == UniqueKeepStrategy::Last {
-                // Unfortunately the order-preserving groupby always orders by the first occurrence
-                // of the group so we can't lower this and have to fallback.
+            // With sorted keys the group-by below already orders the groups by their last row. It
+            // takes the keys from their first row though, and equal objects can differ.
+            let has_objects = input_schema.iter_values().any(|dt| dt.contains_objects());
+            if options.maintain_order
+                && options.keep_strategy == UniqueKeepStrategy::Last
+                && (has_objects || !are_keys_sorted)
+            {
+                if !has_objects {
+                    // An empty slice is left to a slice node, which ends the query without
+                    // reading the input.
+                    let (slice, empty_slice) = match options.slice {
+                        Some(slice) if slice.is_empty() => (None, Some(slice)),
+                        slice => (slice, None),
+                    };
+                    let unique_last_node = phys_sm.insert(PhysNode::new(
+                        input_schema.clone(),
+                        PhysNodeKind::UniqueLast {
+                            input: phys_input,
+                            keys: key_names,
+                            slice,
+                        },
+                    ));
+                    let mut stream = PhysStream::first(unique_last_node);
+                    if let Some(slice) = empty_slice {
+                        stream = build_slice_stream(stream, slice, phys_sm);
+                    }
+                    return Ok(stream);
+                }
+
+                // The unique-last node doesn't support objects.
                 let input_schema = phys_input.output_schema(phys_sm).clone();
                 let lmdf = Arc::new(LateMaterializedDataFrame::default());
                 let mut lp_arena = Arena::default();
