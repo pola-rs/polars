@@ -737,8 +737,8 @@ impl<'a> AsArray for &'a dyn Array {
     }
 }
 
-/// Collects lists into a [`ListArray`], appending each numeric or boolean child to the output as
-/// it arrives instead of keeping every child until the end.
+/// Collects lists into a [`ListArray`], appending each child to the output as it arrives instead
+/// of keeping every child until the end, when its dtype allows.
 fn try_collect_list<T: AsArray, E>(
     dtype: &ArrowDataType,
     iter: impl IntoIterator<Item = Result<Option<T>, E>>,
@@ -757,7 +757,7 @@ fn try_collect_list<T: AsArray, E>(
     };
 
     let child = first.as_array().dtype();
-    let inner = if child.is_numeric() || *child == ArrowDataType::Boolean {
+    let inner = if is_incremental_child(child) {
         Some(list_inner_physical_dtype(dtype)).filter(|inner| inner == child)
     } else {
         None
@@ -825,6 +825,21 @@ fn try_collect_list<T: AsArray, E>(
         values,
         validity.into_opt_validity(),
     ))
+}
+
+/// Whether children of this dtype can be appended to a [`make_builder`] builder as they arrive.
+fn is_incremental_child(dtype: &ArrowDataType) -> bool {
+    use ArrowDataType as D;
+    // Views are left out: concatenating decides for all children at once whether to share their
+    // buffers or copy the referenced bytes, which a builder cannot do per child.
+    match dtype {
+        D::Boolean => true,
+        D::LargeList(field) | D::FixedSizeList(field, _) => is_incremental_child(field.dtype()),
+        D::Struct(fields) => {
+            !fields.is_empty() && fields.iter().all(|f| is_incremental_child(f.dtype()))
+        },
+        _ => dtype.is_numeric(),
+    }
 }
 
 /// Collects all children, then concatenates them.

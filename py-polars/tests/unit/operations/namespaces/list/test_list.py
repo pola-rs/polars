@@ -1745,9 +1745,28 @@ def test_concat_list_all_null_list_eval_scalar_31086() -> None:
         (pl.Time, [time(1), time(2, 30), time(23, 59)]),
         (pl.Categorical, ["a", "b", "a"]),
         (pl.Enum(["x", "y", "z"]), ["z", "x", "y"]),
+        (pl.String, ["", "a string longer than twelve bytes", "short"]),
+        (pl.Binary, [b"", b"bytes longer than twelve bytes", b"short"]),
+        (pl.Null, [None, None, None]),
+        (pl.List(pl.Int64), [[1, None], [], None]),
+        (pl.List(pl.String), [["x"], [None, "a string longer than twelve"], []]),
+        (pl.Array(pl.Int64, 2), [[1, 2], [None, 4], [5, 6]]),
+        (pl.Array(pl.Int64, 0), [[], [], []]),
+        (
+            pl.Struct({"a": pl.Int64, "b": pl.String, "c": pl.Categorical}),
+            [
+                {"a": 1, "b": "a string longer than twelve", "c": "p"},
+                {"a": None, "b": None, "c": None},
+                {"a": 3, "b": "s", "c": "q"},
+            ],
+        ),
+        (
+            pl.Struct({"l": pl.List(pl.Boolean)}),
+            [{"l": [True]}, {"l": None}, {"l": []}],
+        ),
     ],
 )
-def test_list_apply_numeric_children(dtype: PolarsDataType, values: list[Any]) -> None:
+def test_list_apply_children(dtype: PolarsDataType, values: list[Any]) -> None:
     a, b, c = values
     # Null and empty rows before, between and after the first two non-empty lists.
     rows: list[list[Any] | None] = [None, [], [a, None, b], [], None, [c], None]
@@ -1771,14 +1790,19 @@ def test_list_apply_numeric_children(dtype: PolarsDataType, values: list[Any]) -
         [],
     ],
 )
-def test_list_apply_numeric_children_edge_cases(rows: list[list[int] | None]) -> None:
+def test_list_apply_children_edge_cases(rows: list[list[int] | None]) -> None:
     s = pl.Series("x", rows, dtype=pl.List(pl.Int64))
     assert_series_equal(s.list.gather_every(1), s)
     assert_series_equal(s.list.shift(0), s)
 
 
 @pytest.mark.parametrize(
-    ("dtype", "values"), [(pl.Int64, [1, 2, 3]), (pl.Boolean, [True, False, True])]
+    ("dtype", "values"),
+    [
+        (pl.Int64, [1, 2, 3]),
+        (pl.Boolean, [True, False, True]),
+        (pl.String, ["a", "a string longer than twelve bytes"]),
+    ],
 )
 def test_list_apply_single_non_empty_child_is_not_copied(
     dtype: PolarsDataType, values: list[Any]
@@ -1804,7 +1828,7 @@ def test_list_sample_error_in_later_row() -> None:
     sys.platform == "win32",
     reason="needs unix-only `resource` module to measure memory usage",
 )
-@pytest.mark.parametrize("dtype", ["Int64", "Boolean"])
+@pytest.mark.parametrize("dtype", ["Int64", "Boolean", "Struct", "List"])
 def test_list_apply_does_not_keep_every_child(dtype: str) -> None:
     n_rows = 500_000
     code = """\
@@ -1817,7 +1841,12 @@ dtype, op, n_rows = sys.argv[1], sys.argv[2], int(sys.argv[3])
 values = pl.int_range(3 * n_rows, eager=True)
 if dtype == "Boolean":
     values = values % 2 == 0
-s = values.reshape((n_rows, 3)).cast(pl.List(getattr(pl, dtype)))
+elif dtype == "Struct":
+    values = values.to_frame("a").to_struct()
+if dtype == "List":
+    s = values.reshape((n_rows, 3, 1)).cast(pl.List(pl.List(pl.Int64)))
+else:
+    s = values.reshape((n_rows, 3)).cast(pl.List(values.dtype))
 if op == "gather_every":
     out = s.list.gather_every(2)
 else:
