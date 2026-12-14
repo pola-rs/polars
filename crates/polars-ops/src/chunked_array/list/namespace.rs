@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
 use polars_compute::gather::sublist::list::{index_is_oob, sublist_get};
+#[cfg(feature = "list_sample")]
+use polars_core::chunked_array::builder::get_list_builder;
 #[cfg(feature = "diff")]
 use polars_core::series::ops::NullBehavior;
 use polars_core::utils::{CustomIterTools, try_get_supertype};
@@ -639,12 +641,20 @@ fn sample_broadcast_list<'a, T: PolarsDataType>(
         ));
     };
 
-    // The samples have the physical dtype, so collect their arrays as the list's dtype.
-    args.iter()
-        .map(|opt_arg| {
-            opt_arg
-                .map(|arg| Ok(sample(&single_list, arg)?.rechunk().array_ref(0).clone()))
-                .transpose()
-        })
-        .try_collect_ca_with_dtype(ca.name().clone(), ca.dtype().clone())
+    let mut builder = get_list_builder(
+        single_list.dtype(),
+        args.len(),
+        args.len(),
+        ca.name().clone(),
+    );
+    for opt_arg in args.iter() {
+        match opt_arg {
+            Some(arg) => builder.append_series(&sample(&single_list, arg)?)?,
+            None => builder.append_null(),
+        }
+    }
+    let mut out = builder.finish();
+    // SAFETY: the samples have the physical dtype of the list's inner dtype.
+    unsafe { out.to_logical(ca.inner_dtype().clone()) };
+    Ok(out)
 }
