@@ -14,7 +14,7 @@ from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     import pyiceberg.table
     from pyiceberg.expressions import BooleanExpression
@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 
 # Iceberg's default of `commit.manifest.target-size-bytes`.
 _MANIFEST_TARGET_SIZE_BYTES = 8 * 1024 * 1024
+# Manifests read, and files deleted, between two renewals of the table's storage
+# credentials: few enough to finish before credentials that are about to expire do.
+_MANIFEST_BATCH = 64
+_DELETE_BATCH = 1000
 
 
 @functools.cache
@@ -178,7 +182,9 @@ def rewrite_manifests(
     try:
         with _sink_transaction(wrapped, commit_uuid, None) as tx:
             producers.append(
-                _producer(tx, name, spec_id, target, {_SINK_UUID_PROPERTY: commit_uuid})
+                _producer(
+                    tx, table, name, spec_id, target, {_SINK_UUID_PROPERTY: commit_uuid}
+                )
             )
             producers[0].commit()
     except _AlreadyCommitted:
@@ -296,6 +302,7 @@ def _check_same_entries(
 
 def _producer(
     tx: Transaction,
+    table: pyiceberg.table.Table,
     name: str,
     spec_id: int,
     target: int,
@@ -306,6 +313,8 @@ def _producer(
     from pyiceberg.table.snapshots import Operation, Summary, update_snapshot_summaries
     from pyiceberg.table.update.snapshot import _SnapshotProducer
     from pyiceberg.typedef import EMPTY_DICT
+
+    from polars.io.iceberg._credentials import refresh_file_io
 
     # private in PyIceberg 0.12, as its own producers
     class _RewriteManifests(_SnapshotProducer):  # type: ignore[misc,type-arg]
@@ -321,6 +330,12 @@ def _producer(
                 self._parent_snapshot_id
             )
 
+        def _refresh_file_io(self) -> None:
+            # Vended credentials may expire while the manifests are read and written.
+            # `table` is the one the catalog can load again; `tx` has a copy of it.
+            refresh_file_io(table)
+            self._io = self._transaction._table.io = table.io
+
         def _validate_concurrency(self) -> None:
             # no data changes: nothing a concurrent commit could conflict with
             pass
@@ -335,6 +350,7 @@ def _producer(
                 metadata, name, "rewrite_manifests", [spec_id]
             ):
                 raise ValidationException(msg)
+            self._refresh_file_io()
             parent = self._parent()
             manifests = parent.manifests(self._io) if parent is not None else []
             rewritten = _matching_manifests(manifests, spec_id)
@@ -342,7 +358,10 @@ def _producer(
                 raise _NothingToRewrite
             paths = {m.manifest_path for m in rewritten}
             kept = [m for m in manifests if m.manifest_path not in paths]
-            entries = [e for m in rewritten for e in self.fetch_manifest_entry(m, True)]
+            entries: list[ManifestEntry] = []
+            for manifest in rewritten:
+                self._refresh_file_io()
+                entries += self.fetch_manifest_entry(manifest, True)
             entries.sort(key=lambda e: _partition_key(e.data_file.partition))
             # no empty manifests, also when no entry is live any more
             n = min(_manifest_count(rewritten, target), len(entries))
@@ -350,6 +369,7 @@ def _producer(
             try:
                 for i in range(n):
                     chunk = entries[i * len(entries) // n : (i + 1) * len(entries) // n]
+                    self._refresh_file_io()
                     with self.new_manifest_writer(self.spec(spec_id)) as writer:
                         for e in chunk:
                             writer.add_entry(
@@ -363,10 +383,11 @@ def _producer(
                             )
                     added.append(writer.to_manifest_file())
                 # the new manifests must hold exactly the live entries they replace
-                _check_same_entries(
-                    [e for m in added for e in self.fetch_manifest_entry(m, True)],
-                    entries,
-                )
+                written: list[ManifestEntry] = []
+                for manifest in added:
+                    self._refresh_file_io()
+                    written += self.fetch_manifest_entry(manifest, True)
+                _check_same_entries(written, entries)
             except BaseException:
                 # this attempt's manifests, before any commit request uses them
                 for path in self._written_manifests:
@@ -375,6 +396,8 @@ def _producer(
                 raise
             self._replaced, self._created = len(rewritten), len(added)
             self._kept, self._entries = len(kept), len(entries)
+            # for the manifest list, written next
+            self._refresh_file_io()
             return added + kept
 
         def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
@@ -917,6 +940,22 @@ def _as_compaction(producer: Any) -> None:
 _MAX_REF_AGE_MS = "history.expire.max-ref-age-ms"
 
 
+def _renewed_batches(
+    table: pyiceberg.table.Table, items: list[Any], size: int
+) -> Iterator[list[Any]]:
+    """
+    `items` in batches of `size`, each after renewing `table`'s storage credentials.
+
+    A cleanup may run long after the table was loaded, and vended credentials expire.
+    The FileIO is `table.io` as it is when a batch starts: read it then, not before.
+    """
+    from polars.io.iceberg._credentials import refresh_file_io
+
+    for start in range(0, len(items), size):
+        refresh_file_io(table)
+        yield items[start : start + size]
+
+
 @dataclass(frozen=True)
 class ExpiredFiles:
     """The files an `expire_snapshots` deleted, as the procedure's result columns."""
@@ -1245,6 +1284,7 @@ def _delete_expired_files(
     from pyiceberg.utils.properties import property_as_bool
 
     from polars._warnings import issue_warning
+    from polars.io.iceberg._credentials import refresh_file_io
 
     def keep_files(reason: str) -> ExpiredFiles:
         issue_warning(
@@ -1255,9 +1295,10 @@ def _delete_expired_files(
 
     # The table as it is now: a commit of another writer may reference the files again.
     try:
-        current = table.catalog.load_table(table.name()).metadata
+        current_table = table.catalog.load_table(table.name())
     except Exception as error:
         return keep_files(f"the table could not be loaded again ({error})")
+    current = current_table.metadata
     if current.table_uuid != before.table_uuid:
         return keep_files("another table has its name now")
     if not property_as_bool(current.properties, "gc.enabled", True):
@@ -1270,7 +1311,9 @@ def _delete_expired_files(
     ]
     if not removed:
         return ExpiredFiles()
-    io = table.io
+    # The cleanup may outlast the credentials vended when the table was loaded, before
+    # the commit: it starts with those of the table as loaded now, and renews them.
+    refresh_file_io(table, current_table, force=True)
     executor = ExecutorFactory.get_or_create()
 
     # Kept: the names of kept manifest lists, manifests and statistics.
@@ -1278,7 +1321,8 @@ def _delete_expired_files(
     kept_manifests: dict[str, Any] = {}
     try:
         for snapshot in current.snapshots:
-            for manifest in snapshot.manifests(io):
+            refresh_file_io(table)
+            for manifest in snapshot.manifests(table.io):
                 kept_manifests.setdefault(manifest.manifest_path, manifest)
             kept |= _path_names(snapshot.manifest_list)
     except Exception as error:
@@ -1299,8 +1343,9 @@ def _delete_expired_files(
     lists: dict[str, str] = {}
     manifests: dict[str, Any] = {}
     for snapshot in removed:
+        refresh_file_io(table)
         try:
-            for manifest in snapshot.manifests(io):
+            for manifest in snapshot.manifests(table.io):
                 if unkept(manifest.manifest_path):
                     manifests.setdefault(manifest.manifest_path, manifest)
         except Exception:
@@ -1312,14 +1357,15 @@ def _delete_expired_files(
     def live(manifest: Any) -> list[tuple[str, DataFileContent]]:
         return [
             (e.data_file.file_path, e.data_file.content)
-            for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+            for e in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
         ]
 
     files: dict[str, tuple[str, DataFileContent]] = {}
-    for entries in executor.map(_or_none(live), list(manifests.values())):
-        for path, content in entries or []:
-            if unkept(path):
-                files.setdefault(path, (path, content))
+    for batch in _renewed_batches(table, list(manifests.values()), _MANIFEST_BATCH):
+        for entries in executor.map(_or_none(live), batch):
+            for path, content in entries or []:
+                if unkept(path):
+                    files.setdefault(path, (path, content))
     stats = {
         s.statistics_path: s.statistics_path
         for s in [*before.statistics, *before.partition_statistics]
@@ -1333,7 +1379,8 @@ def _delete_expired_files(
     }
     pending = list(kept_manifests.values())
     while candidates and pending:
-        batch, pending = pending[:64], pending[64:]
+        batch, pending = pending[:_MANIFEST_BATCH], pending[_MANIFEST_BATCH:]
+        refresh_file_io(table)
         try:
             for entries in executor.map(live, batch):
                 live_names = {n for path, _ in entries for n in _path_names(path)}
@@ -1360,12 +1407,15 @@ def _delete_expired_files(
             if any(c in path for c in "?#*["):
                 return False
             try:
-                io.delete(path)
+                table.io.delete(path)
             except Exception:
                 return False
             return True
 
-        done = sum(executor.map(one, paths))
+        done = sum(
+            sum(executor.map(one, batch))
+            for batch in _renewed_batches(table, paths, _DELETE_BATCH)
+        )
         failed += len(paths) - done
         return done
 
@@ -1511,6 +1561,7 @@ def remove_orphan_files(
     """
     from polars._warnings import issue_warning
     from polars.exceptions import InvalidOperationError
+    from polars.io.iceberg._credentials import refresh_file_io
 
     _refuse_without_gc(table.metadata, name, _ORPHANS_REFUSED)
     _refuse_refs_loading(table, name, _ORPHANS_REFUSED)
@@ -1531,6 +1582,9 @@ def remove_orphan_files(
     # The files referenced before the listing must all be in it.
     referenced = _readable_references(table, name)
     referenced_location = table.metadata_location
+    # The listing cannot renew the storage credentials underway: it starts with new
+    # ones, and fails if it outlasts them.
+    refresh_file_io(table, force=True)
     try:
         listed = _list_files(table.io, root)
     except NotImplementedError:
@@ -1588,10 +1642,11 @@ def remove_orphan_files(
         return sorted(f.uri for f in orphans)
     from pyiceberg.utils.concurrent import ExecutorFactory
 
-    deleted = ExecutorFactory.get_or_create().map(
-        lambda f: _delete_listed(table.io, root, f), orphans
-    )
-    failed = sum(not done for done in deleted)
+    executor = ExecutorFactory.get_or_create()
+    failed = 0
+    for batch in _renewed_batches(table, orphans, _DELETE_BATCH):
+        deleted = executor.map(lambda f: _delete_listed(table.io, root, f), batch)
+        failed += sum(not done for done in deleted)
     if failed:
         issue_warning(
             f"removed orphan files of table '{name}', but {failed} of them could not "
@@ -1809,25 +1864,28 @@ def _referenced_files(table: pyiceberg.table.Table) -> set[str]:
     """
     from pyiceberg.utils.concurrent import ExecutorFactory
 
+    from polars.io.iceberg._credentials import refresh_file_io
+
     metadata = table.metadata
-    io = table.io
     paths: set[str] = set()
     manifests: dict[str, Any] = {}
     for snapshot in metadata.snapshots:
         paths.add(snapshot.manifest_list)
-        for manifest in snapshot.manifests(io):
+        refresh_file_io(table)
+        for manifest in snapshot.manifests(table.io):
             manifests.setdefault(manifest.manifest_path, manifest)
     paths |= set(manifests)
 
     def live(manifest: Any) -> list[str]:
         return [
             e.data_file.file_path
-            for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+            for e in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
         ]
 
     executor = ExecutorFactory.get_or_create()
-    for entries in executor.map(live, list(manifests.values())):
-        paths.update(entries)
+    for batch in _renewed_batches(table, list(manifests.values()), _MANIFEST_BATCH):
+        for entries in executor.map(live, batch):
+            paths.update(entries)
     if table.metadata_location:
         paths.add(table.metadata_location)
     paths |= {entry.metadata_file for entry in metadata.metadata_log}

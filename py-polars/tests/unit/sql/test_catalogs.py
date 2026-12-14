@@ -9190,6 +9190,24 @@ MANIFEST_COUNTS = {
 }
 
 
+def renewing_file_io(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, bool]]:
+    """
+    Give a table a new FileIO whenever its storage credentials are renewed.
+
+    Returns the FileIOs given, each with whether its renewal was forced.
+    """
+    import polars.io.iceberg._credentials as credentials
+
+    renewals: list[tuple[Any, bool]] = []
+
+    def refresh_file_io(tbl: Any, current: Any = None, *, force: bool = False) -> None:
+        tbl.io = type(tbl.io)(tbl.io.properties)
+        renewals.append((tbl.io, force))
+
+    monkeypatch.setattr(credentials, "refresh_file_io", refresh_file_io)
+    return renewals
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "statement",
@@ -9221,6 +9239,35 @@ def test_call_rewrite_manifests(lake: CountingCatalog, statement: str) -> None:
     # older snapshots still read their own manifests
     query = f"SELECT COUNT(*) FROM lineitem VERSION AS OF {before.snapshot_id}"
     assert ctx.execute(query, eager=True).item() == 3
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_manifests_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    renewals = renewing_file_io(monkeypatch)
+    written_with: list[Any] = []
+    new_output = PyArrowFileIO.new_output
+
+    def recording_new_output(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            written_with.append(self)
+        return new_output(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_output", recording_new_output)
+
+    res = ctx.execute("CALL lake.system.rewrite_manifests('lineitem')", eager=True)
+
+    assert_frame_equal(res, pl.DataFrame([[2], [1]], schema=MANIFEST_COUNTS))
+    # Vended credentials may expire while manifests are read and written: the new
+    # manifest is written with renewed ones, and so is the manifest list after it.
+    assert len(written_with) == 2
+    assert {id(io) for io in written_with} <= {id(io) for io, _ in renewals}
+    assert written_with[0] is not written_with[1]
 
 
 @pytest.mark.write_disk
@@ -9343,6 +9390,43 @@ def test_call_expire_snapshots(lake: CountingCatalog, tmp_path: Path) -> None:
     assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
     with pytest.raises(ValueError, match="snapshot ID not found"):
         ctx.execute(f"SELECT * FROM lineitem FOR VERSION AS OF {old[0]}", eager=True)
+
+
+@pytest.mark.write_disk
+def test_call_expire_snapshots_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    import polars.io.iceberg._maintenance as maintenance
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    ctx.execute("DELETE FROM lineitem WHERE k = 1")
+    renewals = renewing_file_io(monkeypatch)
+    monkeypatch.setattr(maintenance, "_DELETE_BATCH", 1)
+    deleted_with: list[Any] = []
+    delete = PyArrowFileIO.delete
+
+    def recording_delete(self: Any, location: Any) -> None:
+        deleted_with.append(self)
+        delete(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "delete", recording_delete)
+
+    res = ctx.execute(
+        f"CALL lake.system.expire_snapshots(table => 'lineitem', older_than => {LATER})",
+        eager=True,
+    )
+
+    # A data file, a manifest and two manifest lists.
+    assert sum(res.row(0)) == 4
+    # Vended credentials may expire during the cleanup, long after the table was
+    # loaded: each batch of deletes has its own renewal.
+    renewed = {id(io) for io, _ in renewals}
+    assert len(deleted_with) == 4
+    assert len({id(io) for io in deleted_with}) == 4
+    assert {id(io) for io in deleted_with} <= renewed
 
 
 @pytest.mark.write_disk
@@ -10095,6 +10179,50 @@ def test_call_remove_orphan_files_delete_fails(
 
     assert local_paths(res) == [stray]
     assert stray.exists()
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    strays = [lineitem_dir(tmp_path, "failed-run", f"{i}.parquet") for i in range(2)]
+    for stray in strays:
+        stray.write_bytes(b"x")
+    aged(*strays)
+    renewals = renewing_file_io(monkeypatch)
+    monkeypatch.setattr(maintenance, "_DELETE_BATCH", 1)
+    listed_with: list[Any] = []
+    deleted_with: list[Any] = []
+    list_files = maintenance._list_files
+    delete_listed = maintenance._delete_listed
+
+    def recording_list(io: Any, root: str) -> Any:
+        listed_with.append(io)
+        return list_files(io, root)
+
+    def recording_delete(io: Any, root: str, file: Any) -> bool:
+        deleted_with.append(io)
+        return delete_listed(io, root, file)
+
+    monkeypatch.setattr(maintenance, "_list_files", recording_list)
+    monkeypatch.setattr(maintenance, "_delete_listed", recording_delete)
+
+    res = lake_ctx(lake).execute(
+        "CALL lake.system.remove_orphan_files('lineitem')", eager=True
+    )
+
+    assert local_paths(res) == strays
+    assert not any(stray.exists() for stray in strays)
+    # The listing cannot renew the credentials underway: it starts with new ones,
+    # also if those of the table are not expiring yet.
+    forced = [id(io) for io, force in renewals if force]
+    assert [id(io) for io in listed_with] == forced
+    assert len(forced) == 1
+    # Each batch of deletes has its own renewal.
+    assert len({id(io) for io in deleted_with}) == 2
+    assert {id(io) for io in deleted_with} <= {id(io) for io, _ in renewals}
 
 
 @pytest.mark.write_disk
