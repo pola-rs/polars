@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "polars-iceberg"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "polars-iceberg-python"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "polars-iceberg",
  "pyo3",
@@ -3541,6 +3541,7 @@ version = "0.55.1"
 dependencies = [
  "async-trait",
  "boxcar",
+ "fs4",
  "libc",
  "mimalloc",
  "polars-async",
@@ -4173,10 +4174,6 @@ dependencies = [
 name = "pyo3-polars-derive"
 version = "0.22.0"
 dependencies = [
- "polars-arrow",
- "polars-core",
- "polars-ffi",
- "polars-plan",
  "polars-python",
  "proc-macro2",
  "pyo3-polars",

@@ -171,6 +171,11 @@ def test_selector_by_dtype(df: pl.DataFrame) -> None:
     # expected errors
     with pytest.raises(TypeError):
         df.select(cs.by_dtype(999))  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError,
+        match=r"^cannot parse input <class 'complex'> into Polars selector$",
+    ):
+        cs.by_dtype(complex)
 
 
 def test_selector_by_index(df: pl.DataFrame) -> None:

@@ -122,8 +122,8 @@ def _new_pyiceberg_scan(
 # PyIceberg on Windows uses `file://C:/` rather than `file:///C:/`.
 def _normalize_windows_iceberg_file_uri(path: str) -> str:
     # `file://C:/x` has the drive letter as its authority. Other authorities (UNC hosts,
-    # `localhost`) are kept.
-    if re.match(r"file://[A-Za-z]:", path):
+    # `localhost`, `h:8020`) are kept.
+    if re.match(r"file://[A-Za-z]:[/\\]", path):
         return f"file:///{path.removeprefix('file://')}"
 
     return path
@@ -286,8 +286,13 @@ def _is_null_pushdown_safe(
 
 
 def try_convert_pyarrow_predicate(
-    pyarrow_predicate: str, schema: pyiceberg.schema.Schema | None = None
+    pyarrow_predicate: str,
+    schema: pyiceberg.schema.Schema | None = None,
+    *,
+    require_table_fields: bool = False,
 ) -> Any | None:
+    from pyiceberg.expressions.visitors import bind
+
     try:
         expr_ast = _to_ast(pyarrow_predicate)
     except Exception:
@@ -301,9 +306,12 @@ def try_convert_pyarrow_predicate(
 
     for conjunct in _split_conjuncts(expr_ast):
         with contextlib.suppress(Exception):
-            converted.append(
-                _ensure_boolean_expression(_convert_predicate(conjunct, schema))
-            )
+            expr = _ensure_boolean_expression(_convert_predicate(conjunct, schema))
+            if require_table_fields:
+                # Lineage columns are not table fields.
+                assert schema is not None
+                bind(schema, expr, case_sensitive=True)
+            converted.append(expr)
 
     if not converted:
         return None

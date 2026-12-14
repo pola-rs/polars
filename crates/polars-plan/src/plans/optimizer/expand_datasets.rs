@@ -641,7 +641,7 @@ async fn resolve_planning_footers(_scan_ir: &mut IR, _statistics: bool) -> Polar
     Ok(())
 }
 
-/// Drops the computed columns not in `output_schema` and returns their names.
+/// Drops the computed columns not in `output_schema` and returns the names the file does not store.
 fn drop_unprojected_computed_columns(
     args: &mut UnifiedScanArgs,
     output_schema: &polars_core::schema::Schema,
@@ -649,9 +649,11 @@ fn drop_unprojected_computed_columns(
     let file_row_position = args
         .file_row_position
         .take_if(|name| !output_schema.contains(name));
-    let file_ids = (args.source_metadata.file_ids)
-        .take_if(|f| !output_schema.contains(&f.name))
-        .map(|f| f.name);
+    let file_ids = (args.source_metadata.file_ids.as_ref())
+        .map(|f| f.name.clone())
+        .filter(|name| !output_schema.contains(name));
+    // Files can store lineage columns: their names stay in the file schema.
+    (args.source_metadata).retain_columns(|name| output_schema.contains(name));
     file_row_position.into_iter().chain(file_ids).collect()
 }
 
@@ -889,8 +891,8 @@ fn rebuild_scan_from_expanded(
         )?;
         // The provider's request kept these names: the scan computes them.
         let derived: Vec<PlSmallStr> = unified_scan_args
-            .derived_columns()
-            .map(|(name, _)| name.clone())
+            .unread_derived_columns()
+            .cloned()
             .collect();
         if let Some(projection) = unified_scan_args.projection.as_mut() {
             *projection = projection

@@ -72,14 +72,17 @@ files behind, the next Polars process to spill cleans them up.
 
 ## Disk budget
 
-`POLARS_OOC_DISK_BUDGET_MB` limits how much data a process can have spilled to disk at one time. The
-default is 256,000 MB (256 GB). When a query needs more than that, it is stopped with an error:
+`POLARS_OOC_DISK_BUDGET_MB` limits how much data a process can have spilled to disk at one time. If
+it is not set, the budget is 80% of the disk space that was available in the spill directory when
+the process first spilled, or 64,000 MB (64 GB) if that can't be determined. Spilling also always
+leaves at least `POLARS_OOC_MIN_FREE_DISK_MB` free on that disk, 1,000 MB (1 GB) by default. When a
+query needs more disk space than either limit allows, it is stopped with an error:
 
 ```text
-ComputeError: query aborted: spilled data exceeded the out-of-core disk budget, increase POLARS_OOC_DISK_BUDGET_MB
+ComputeError: query aborted: out of disk space for spilling, see POLARS_OOC_DISK_BUDGET_MB and POLARS_OOC_MIN_FREE_DISK_MB
 ```
 
-Raise the budget if your disk has room for it:
+To set the budget yourself:
 
 ```bash
 export POLARS_OOC_DISK_BUDGET_MB=500000  # 500 GB
@@ -129,7 +132,8 @@ spilling are stopped.
 | `POLARS_OOC_MEMORY_BUDGET_MB`            | not set   | Memory budget in MB. Also set by `Config.set_memory_budget`.                                          |
 | `POLARS_OOC_MEMORY_BUDGET_FRACTION`      | `0.8`     | Memory budget as a fraction of the total memory. The smaller of the two budgets is used.              |
 | `POLARS_OOC_SPILL_DIR`                   | see above | Directory to write spill files to.                                                                    |
-| `POLARS_OOC_DISK_BUDGET_MB`              | `256000`  | Most data a process can have spilled at once, in MB. A query that needs more fails.                   |
+| `POLARS_OOC_DISK_BUDGET_MB`              | see above | Most data a process can have spilled at once, in MB. A query that needs more fails.                   |
+| `POLARS_OOC_MIN_FREE_DISK_MB`            | `1000`    | Disk space in MB that spilling leaves free in the spill directory. A query that needs more fails.     |
 | `POLARS_OOC_SPILL_COMPRESSION_LEVEL`     | `1`       | zstd level of spill files. `0` turns compression off.                                                 |
 | `POLARS_OOC_LOG_METRICS`                 | `0`       | Print spill statistics per operator.                                                                  |
 | `POLARS_OOC_MEMORY_PREFETCH_FRACTION`    | `0.5`     | Spilled data is read back ahead of time while memory use is below this fraction of the memory budget. |

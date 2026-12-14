@@ -217,6 +217,43 @@ pl.scan_csv("hf://...").collect()
 
 
 @pytest.mark.parametrize(
+    "write",
+    [
+        lambda lf, path: lf.sink_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.filter(False).sink_csv(pl.PartitionBy(path, key="a")),
+        lambda lf, path: lf.collect().write_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.collect().write_csv(f"{path}.csv"),
+    ],
+    ids=["sink", "partitioned_empty", "write_parquet", "write_csv"],
+)
+def test_write_hf_raises(write: Any) -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="writing to Hugging Face is not supported",
+    ):
+        write(lf, "hf://datasets/ns/name/out")
+
+
+def test_partitioned_sink_hf_base_to_writable() -> None:
+    buf = io.BytesIO()
+    pl.LazyFrame({"a": [1]}).sink_csv(
+        pl.PartitionBy(
+            "hf://datasets/ns/name/out", key="a", file_path_provider=lambda _: buf
+        )
+    )
+    assert buf.getvalue() == b"a\n1\n"
+
+
+def test_read_parquet_metadata_hf_raises() -> None:
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="unresolved Hugging Face path",
+    ):
+        pl.read_parquet_metadata("hf://datasets/ns/name/x.parquet")
+
+
+@pytest.mark.parametrize(
     "func",
     [
         pl.read_parquet,

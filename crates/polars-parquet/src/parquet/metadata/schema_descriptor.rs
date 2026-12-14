@@ -101,12 +101,10 @@ impl SchemaDescriptor {
     }
 
     /// Errors where [`Self::into_thrift`] would (e.g. on a logical type the reader didn't
-    /// recognise), without cloning the schema.
+    /// recognise), without cloning the schema or building its elements.
     pub(crate) fn check_writable(&self) -> ParquetResult<()> {
         // the root element that `into_thrift` adds can't fail
-        self.fields
-            .iter()
-            .try_for_each(|field| field.to_thrift().map(drop))
+        self.fields.iter().try_for_each(ParquetType::check_writable)
     }
 
     pub(crate) fn into_thrift(self) -> ParquetResult<Vec<SchemaElement>> {
@@ -136,7 +134,7 @@ impl SchemaDescriptor {
         elements: &[SchemaElement],
         unrecognized: &[usize],
     ) -> ParquetResult<Self> {
-        let schema = ParquetType::try_from_thrift(elements, unrecognized)?;
+        let schema = ParquetType::try_from_thrift_with_unrecognized(elements, unrecognized)?;
         Self::try_from_type(schema)
     }
 

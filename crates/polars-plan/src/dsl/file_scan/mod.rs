@@ -715,6 +715,8 @@ impl Hash for HivePartitions {
 pub struct SourceMetadata {
     /// An id per source, output as a column.
     pub file_ids: Option<FileIds>,
+    /// Iceberg row lineage columns.
+    pub row_lineage: Option<RowLineage>,
 }
 
 /// An output column holding a caller-supplied id per source.
@@ -726,29 +728,100 @@ pub struct FileIds {
     pub ids: Buffer<u32>,
 }
 
+/// Iceberg row lineage columns and the inherited values of each source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct RowLineage {
+    pub row_id: Option<PlSmallStr>,
+    pub last_updated_sequence_number: Option<PlSmallStr>,
+    /// `None`: the file has no first row ID, and both columns are null.
+    pub sources: Buffer<Option<FileLineage>>,
+}
+
+/// Inherited lineage values of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct FileLineage {
+    pub first_row_id: i64,
+    /// Required only to read `_last_updated_sequence_number`.
+    pub data_sequence_number: Option<i64>,
+}
+
+impl FileLineage {
+    pub fn new(first_row_id: Option<i64>, data_sequence_number: Option<i64>) -> Option<Self> {
+        first_row_id.map(|first_row_id| Self {
+            first_row_id,
+            data_sequence_number,
+        })
+    }
+}
+
+impl RowLineage {
+    pub fn column_names(&self) -> impl Iterator<Item = &PlSmallStr> {
+        self.row_id
+            .iter()
+            .chain(self.last_updated_sequence_number.iter())
+    }
+}
+
 impl SourceMetadata {
     pub fn is_empty(&self) -> bool {
-        self.file_ids.is_none()
+        self.file_ids.is_none() && self.row_lineage.is_none()
     }
 
-    /// Output column names, with their types.
-    pub fn columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType)> {
-        self.file_ids.iter().map(|f| (&f.name, DataType::UInt32))
+    /// Output column names, with their types and whether each reads a stored file column.
+    pub fn columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType, bool)> {
+        let file_ids = (self.file_ids.iter()).map(|f| (&f.name, DataType::UInt32, false));
+        let lineage = (self.row_lineage.iter())
+            .flat_map(|l| l.column_names())
+            .map(|name| (name, DataType::Int64, true));
+        file_ids.chain(lineage)
     }
 
-    /// Checks that every value list has one entry per source.
+    /// Checks for one value per source, at least one lineage name, and distinct output names.
     pub fn validate(&self, num_sources: usize) -> PolarsResult<()> {
         if let Some(f) = &self.file_ids {
             polars_ensure!(f.ids.len() == num_sources, ShapeMismatch:
                 "file ids have {} values, but the scan has {num_sources} sources", f.ids.len());
         }
+        if let Some(l) = &self.row_lineage {
+            polars_ensure!(l.sources.len() == num_sources, ShapeMismatch:
+                "row lineage has metadata for {} files, but the scan has {num_sources} sources",
+                l.sources.len());
+            polars_ensure!(l.column_names().next().is_some(), InvalidOperation:
+                "row lineage requires at least one output column");
+        }
+        for (i, (name, _, _)) in self.columns().enumerate() {
+            polars_ensure!(!self.columns().take(i).any(|(n, _, _)| n == name), Duplicate:
+                "scan-derived column names must differ, got '{name}' twice");
+        }
         Ok(())
+    }
+
+    /// Drops the output columns `keep` rejects, with their values.
+    pub fn retain_columns(&mut self, keep: impl Fn(&PlSmallStr) -> bool) {
+        self.file_ids.take_if(|f| !keep(&f.name));
+        if let Some(l) = &mut self.row_lineage {
+            l.row_id.take_if(|name| !keep(name));
+            l.last_updated_sequence_number.take_if(|name| !keep(name));
+        }
+        self.row_lineage
+            .take_if(|l| l.column_names().next().is_none());
     }
 
     /// Keeps the values of the sources at `indices`, in that order.
     pub fn select_sources(&mut self, indices: impl Iterator<Item = usize>) {
+        if self.is_empty() {
+            return;
+        }
+        let indices: Vec<usize> = indices.collect();
         if let Some(f) = &mut self.file_ids {
-            f.ids = indices.map(|i| f.ids[i]).collect();
+            f.ids = indices.iter().map(|&i| f.ids[i]).collect();
+        }
+        if let Some(l) = &mut self.row_lineage {
+            l.sources = indices.iter().map(|&i| l.sources[i]).collect();
         }
     }
 }
@@ -865,14 +938,28 @@ impl UnifiedScanArgs {
         Ok(())
     }
 
-    /// Scan-derived output columns, computed per file, with their types.
-    pub fn derived_columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType)> {
-        (self.file_row_position.iter().map(|name| (name, IDX_DTYPE)))
-            .chain(self.source_metadata.columns())
+    /// Scan-derived output columns, computed per file, with their types and whether each reads
+    /// a stored file column.
+    pub fn derived_columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType, bool)> {
+        let position = (self.file_row_position.iter()).map(|name| (name, IDX_DTYPE, false));
+        position.chain(self.source_metadata.columns())
     }
 
-    /// Checks the columns the scan computes and drops statistics under their names. A direct
-    /// scan adds them to `schema`, while a provider's schema must already hold them.
+    /// Derived column names the scan does not read from the file: no stored value, or a column
+    /// mapping without the field.
+    pub fn unread_derived_columns(&self) -> impl Iterator<Item = &PlSmallStr> {
+        let readable = |name: &PlSmallStr| match &self.column_mapping {
+            None => true,
+            Some(ColumnMapping::Iceberg { schema, .. }) => schema.values().any(|c| c.name == name),
+        };
+        self.derived_columns()
+            .filter(move |(name, _, reads_stored)| !reads_stored || !readable(name))
+            .map(|(name, _, _)| name)
+    }
+
+    /// Checks the source metadata and the derived columns, and drops statistics under their
+    /// names. A direct scan adds the missing ones to `schema`. A provider's schema must hold
+    /// them all.
     pub fn resolve_derived_columns(
         &mut self,
         is_parquet: bool,
@@ -881,9 +968,10 @@ impl UnifiedScanArgs {
         from_provider: bool,
         other_names: &[&str],
     ) -> PolarsResult<()> {
-        let derived: Vec<(PlSmallStr, DataType)> = self
+        self.source_metadata.validate(num_sources)?;
+        let derived: Vec<(PlSmallStr, DataType, bool)> = self
             .derived_columns()
-            .map(|(name, dtype)| (name.clone(), dtype))
+            .map(|(name, dtype, reads_stored)| (name.clone(), dtype, reads_stored))
             .collect();
         if derived.is_empty() {
             return Ok(());
@@ -892,28 +980,51 @@ impl UnifiedScanArgs {
             is_parquet,
             InvalidOperation: "scan-derived columns are only supported for Parquet scans"
         );
-        self.source_metadata.validate(num_sources)?;
-        for (i, (name, dtype)) in derived.iter().enumerate() {
+        for (i, (name, dtype, reads_stored)) in derived.iter().enumerate() {
             // With a user schema, the row index is not in the schema yet.
             let taken = self.row_index.as_ref().is_some_and(|ri| ri.name == name)
                 || self.include_file_paths.as_ref() == Some(name)
                 || other_names.contains(&name.as_str())
-                || derived[..i].iter().any(|(n, _)| n == name)
-                || (!from_provider && schema.contains(name));
+                || derived[..i].iter().any(|(n, _, _)| n == name)
+                || (!from_provider && !reads_stored && schema.contains(name));
             polars_ensure!(
                 !taken,
                 Duplicate: r#"column name "{}" for a value the scan computes conflicts with an existing column"#,
                 name
             );
+            // The column mapping binds a stored field by name.
+            if *reads_stored
+                && let Some(ColumnMapping::Iceberg {
+                    schema: mapping, ..
+                }) = &self.column_mapping
+            {
+                let mut fields = mapping.values().filter(|c| c.name == name);
+                if let Some(field) = fields.next() {
+                    polars_ensure!(
+                        fields.next().is_none(),
+                        Duplicate: "the column mapping binds '{}' to more than one field", name
+                    );
+                    let stored = field.type_.to_polars_dtype()?;
+                    polars_ensure!(
+                        &stored == dtype,
+                        SchemaMismatch: "the mapping field '{}' the scan reads must be {}, got {}", name, dtype, stored
+                    );
+                }
+            }
             if from_provider {
                 polars_ensure!(
                     schema.get(name) == Some(dtype),
                     SchemaMismatch: "the dataset schema must hold column '{}' as {}", name, dtype
                 );
+            } else if let Some(stored) = schema.get(name) {
+                polars_ensure!(
+                    stored == dtype,
+                    SchemaMismatch: "the file column '{}' the scan reads must be {}, got {}", name, dtype, stored
+                );
             } else {
                 schema.insert_at_index(schema.len(), name.clone(), dtype.clone())?;
             }
-            // Statistics under the name belong to a file column the scan does not read.
+            // Statistics under the name do not describe the computed values.
             if let Some(stats) = self.table_statistics.as_mut() {
                 let names = ["_min", "_max", "_nc"].map(|s| format_pl_smallstr!("{name}{s}"));
                 stats.0 = Arc::new(stats.0.drop_many(names));

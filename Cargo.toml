@@ -95,6 +95,7 @@ fast-float2 = { version = "^0.2.2" }
 fastrand = "2.3.0"
 flate2 = { version = "1", default-features = false }
 foldhash = "0.2.0"
+fs4 = { version = "1.1", default-features = false }
 futures = "0.3.25"
 getrandom = "0.4"
 half = { version = "2.7.1", features = ["num-traits"] }

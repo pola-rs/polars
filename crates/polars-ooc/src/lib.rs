@@ -1,4 +1,5 @@
 mod dirty_limit;
+mod disk_space;
 mod global_alloc;
 mod memory_grant;
 mod memory_manager;
