@@ -8,6 +8,7 @@ from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal as PyDecimal
+from fractions import Fraction
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -732,7 +733,21 @@ class Series(metaclass=_Meta):
             other = Series([other])
         return other ^ self
 
+    def _coerce_fractional_scalar(self, other: Any) -> Any:
+        # Let the Series supertype rules handle fractional values before maybe_cast
+        # can truncate them to integers.
+        if isinstance(other, (int, float, Series)) or not self.dtype.is_integer():
+            return other
+        if isinstance(other, (PyDecimal, Fraction)):
+            return Series(self.name, [other])
+        if _check_for_numpy(other) and isinstance(other, np.floating):
+            if isinstance(other, np.longdouble):
+                other = float(other)
+            return Series(self.name, [other])
+        return other
+
     def _comp(self, other: Any, op: ComparisonOperator) -> Series:
+        other = self._coerce_fractional_scalar(other)
         # special edge-case; boolean broadcast series (eq/neq) is its own result
         if self.dtype == Boolean and isinstance(other, bool) and op in ("eq", "neq"):
             if (other is True and op == "eq") or (other is False and op == "neq"):
@@ -1040,6 +1055,7 @@ class Series(metaclass=_Meta):
         return self.__gt__(other)
 
     def _arithmetic(self, other: Any, op_s: str_, op_ffi: str_) -> Self:
+        other = self._coerce_fractional_scalar(other)
         if isinstance(other, pl.Expr):
             # expand pl.lit, pl.datetime, pl.duration Exprs to compatible Series
             other = self.to_frame().select_seq(other).to_series()

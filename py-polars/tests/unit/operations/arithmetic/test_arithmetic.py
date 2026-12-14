@@ -270,6 +270,35 @@ def test_series_rfloordiv(lhs: Any, values: list[Any], dtype: PolarsDataType) ->
     assert (lhs / s).to_list() == pytest.approx([float(lhs) / float(v) for v in values])
 
 
+def test_integer_series_decimal_scalar_30873() -> None:
+    s = pl.Series("qty", [1, 2, 3, None])
+    price = Decimal("2.50")
+    assert_series_equal(
+        s * price,
+        pl.Series("qty", [Decimal("2.50"), Decimal("5.00"), Decimal("7.50"), None]),
+    )
+    assert_series_equal(
+        price - s, pl.select((price - pl.lit(s)).alias("qty")).to_series()
+    )
+    assert (s % Decimal("0.75")).to_list() == [
+        Decimal("0.25"),
+        Decimal("0.50"),
+        Decimal("0.00"),
+        None,
+    ]
+    assert s.is_between(Decimal("1.5"), 3).to_list() == [False, True, True, None]
+
+
+@pytest.mark.parametrize(
+    "value", [Fraction(3, 2), np.float16(1.5), np.float32(1.5), np.longdouble(1.5)]
+)
+def test_integer_series_fractional_scalar_30873(value: Any) -> None:
+    s = pl.Series("qty", [-2, 1, 2, None], dtype=pl.Int8)
+    assert_series_equal(s * value, pl.select(pl.lit(s) * value).to_series())
+    assert (s == value).to_list() == [False, False, False, None]
+    assert (s >= value).to_list() == [False, False, True, None]
+
+
 def test_truncdiv_int() -> None:
     lf = pl.LazyFrame(
         {
