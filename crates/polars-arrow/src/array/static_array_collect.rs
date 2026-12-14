@@ -3,7 +3,7 @@ use std::convert::Infallible;
 
 use polars_utils::no_call_const;
 
-use crate::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
+use crate::array::builder::{ArrayBuilder, ShareStrategy, make_incremental_builder};
 use crate::array::static_array::{ParameterFreeDtypeStaticArray, StaticArray};
 use crate::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray, ListArray,
@@ -778,8 +778,7 @@ fn try_collect_list<T: AsArray, E>(
     validity.extend_constant(1, true);
 
     // The values stay in `held` until a second non-empty child arrives, so that a single
-    // non-empty child is not copied. Only the child itself counts: the nested values of two
-    // non-empty children are copied even if all of them are in one child.
+    // non-empty child is not copied. The builder does the same for the values of nested lists.
     let mut held = Some(first);
     let mut builder: Option<Box<dyn ArrayBuilder>> = None;
     while let Some(item) = iter.next() {
@@ -809,7 +808,7 @@ fn try_collect_list<T: AsArray, E>(
             (Some(builder), _) => builder.extend(values, ShareStrategy::Always),
             (None, Some(h)) if h.as_array().is_empty() => held = Some(arr),
             (None, _) => {
-                let mut new_builder = make_builder(&inner);
+                let mut new_builder = make_incremental_builder(&inner);
                 new_builder.extend(held.take().unwrap().as_array(), ShareStrategy::Always);
                 new_builder.extend(values, ShareStrategy::Always);
                 builder = Some(new_builder);
