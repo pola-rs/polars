@@ -9,8 +9,8 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::unique_id::UniqueId;
 
 use crate::dsl::Expr;
-use crate::plans::aexpr::ExprPushdownGroup;
 use crate::plans::aexpr::filter_constraint::widen_over_predicates;
+use crate::plans::aexpr::{ExprPushdownGroup, MintermIter};
 use crate::plans::deep_copy::deep_copy_ir_delete_cache_id;
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
 use crate::plans::optimizer::recursive_caches::caches_in_recursive_steps;
@@ -624,36 +624,37 @@ fn get_filter_node(parents: TwoParents, lp_arena: &Arena<IR>) -> Option<Node> {
 }
 
 /// Determine whether `predicate` was pushed down when running predicate pushdown on a cache-free
-/// copy of a cached subplan (rooted at `optimized_lp`).
-///
-/// If the predicate could not be pushed, it is re-applied as a `Filter` at the top of the subplan
-/// still carrying our original predicate. In that case removing the caches buys us nothing, so we
-/// return `false`. Only `SimpleProjection` nodes may end up above that filter.
+/// copy of a cached subplan (rooted at `optimized_lp`). Returns `false` if a filter carrying any
+/// of its minterms (a minterm may be merged into a larger filter) remains anywhere in the copy,
+/// not only at the top: pushdown may have moved it below a pass-through node (`Sort`, an
+/// unrelated `with_columns`) before a lower node blocked it.
 fn filter_was_pushed(
     optimized_lp: &IR,
     predicate: &ExprIR,
     lp_arena: &Arena<IR>,
     expr_arena: &Arena<AExpr>,
 ) -> bool {
-    // Skip any projections that pushdown may have inserted above the filter.
-    let mut current = optimized_lp;
-    while let IR::SimpleProjection { input, .. } = current {
-        current = lp_arena.get(*input);
+    let key = |m: Node| AexprNode::new(m).hashable_and_cmp(expr_arena);
+    let ours: Vec<_> = MintermIter::new(predicate.node(), expr_arena)
+        .map(key)
+        .collect();
+    let carries =
+        |pred: &ExprIR| MintermIter::new(pred.node(), expr_arena).any(|m| ours.contains(&key(m)));
+    // A filter directly on a `DataFrameScan` or a nested cache has reached a boundary: that scan
+    // never absorbs predicates, and the nested cache is kept in the copy and decides on its own.
+    let at_boundary = |below: &IR| matches!(below, IR::DataFrameScan { .. } | IR::Cache { .. });
+    let mut stack = vec![optimized_lp];
+    while let Some(ir) = stack.pop() {
+        match ir {
+            IR::Filter {
+                predicate: pred,
+                input,
+            } if !at_boundary(lp_arena.get(*input)) && carries(pred) => {
+                return false;
+            },
+            _ => {},
+        }
+        stack.extend(ir.get_inputs().iter().map(|n| lp_arena.get(*n)));
     }
-
-    // The predicate was not pushed iff the top-most non-projection node is a filter that still
-    // carries our original predicate.
-    match current {
-        IR::Filter {
-            predicate: top_predicate,
-            ..
-        } => !expr_ir_eq(predicate, top_predicate, expr_arena),
-        _ => true,
-    }
-}
-
-fn expr_ir_eq(l: &ExprIR, r: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
-    l.get_alias() == r.get_alias()
-        && AexprNode::new(l.node()).hashable_and_cmp(expr_arena)
-            == AexprNode::new(r.node()).hashable_and_cmp(expr_arena)
+    true
 }

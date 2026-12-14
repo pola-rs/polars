@@ -1711,6 +1711,24 @@ def test_cspe_with_pushable_filters_scan_19479(tmp_path: Path) -> None:
     assert "CACHE[id:" not in result.explain()
 
 
+@pytest.mark.parametrize("pass_through", ["sort", "with_columns"])
+def test_cse_blocked_filter_below_pass_through(pass_through: str) -> None:
+    # The filters refer to a column computed inside the common subplan, so they can
+    # never reach the scan. Predicate pushdown moves them below a pass-through node,
+    # where a lower node blocks them again; the caches must be kept, one per branch.
+    lf = pl.LazyFrame({"x": [1, 2, 3, 4], "t": [1, 0, 3, 2]}).with_columns(
+        (pl.col("x") * pl.col("x")).alias("x2")
+    )
+    common = (
+        lf.sort("t") if pass_through == "sort" else lf.with_columns(y=pl.col("t") + 1)
+    )
+    q = pl.concat([common.filter(pl.col("x2") == k) for k in range(5)])
+
+    plan = q.explain(optimizations=pl.QueryOptFlags(row_estimate=False))
+    assert plan.count("CACHE[id:") == 5, plan
+    assert_frame_equal(q.collect(), q.collect(optimizations=pl.QueryOptFlags.none()))
+
+
 def wide_subplan_referenced(
     tmp_path: Path, n: int, *, cross: bool = False, overlapping: bool = False
 ) -> pl.LazyFrame:
