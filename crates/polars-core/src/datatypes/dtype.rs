@@ -816,28 +816,23 @@ impl DataType {
         self.satisfies_recursive(DataType::is_categorical)
     }
 
-    /// Check if this [`DataType`] is, or contains, a type with a [`TimeUnit`].
-    pub fn contains_time_units(&self) -> bool {
-        self.any_time_unit(|_| true)
-    }
-
     /// Check if any (possibly nested) [`TimeUnit`] in this [`DataType`] satisfies `f`.
-    fn any_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
+    pub fn contains_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
         use DataType::*;
         match self {
             #[cfg(feature = "dtype-datetime")]
             Datetime(tu, _) => f(*tu),
             #[cfg(feature = "dtype-duration")]
             Duration(tu) => f(*tu),
-            List(inner) => inner.any_time_unit(f),
+            List(inner) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.any_time_unit(f),
+            Array(inner, _) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => fields
                 .iter_field_refs()
-                .any(|field| field.dtype.any_time_unit(f)),
+                .any(|field| field.dtype.contains_time_unit(f)),
             #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.any_time_unit(f) || value.any_time_unit(f),
+            Map(key, value) => key.contains_time_unit(f) || value.contains_time_unit(f),
             _ => false,
         }
     }
@@ -849,7 +844,7 @@ impl DataType {
         others: impl IntoIterator<Item = impl Borrow<DataType>>,
     ) {
         let mut others = others.into_iter();
-        while self.any_time_unit(|tu| tu != TimeUnit::Nanoseconds)
+        while self.contains_time_unit(|tu| tu != TimeUnit::Nanoseconds)
             && let Some(other) = others.next()
         {
             self.merge_time_units(other.borrow(), |tu, other_tu| tu.min(other_tu));
@@ -876,7 +871,7 @@ impl DataType {
             #[cfg(feature = "dtype-struct")]
             (Struct(fields), Struct(other_fields)) => {
                 for (name, dtype) in Arc::make_mut(fields).iter_mut() {
-                    if !dtype.contains_time_units() {
+                    if !dtype.contains_time_unit(|_| true) {
                         continue;
                     }
                     if let Some(other) = other_fields.get(name) {
