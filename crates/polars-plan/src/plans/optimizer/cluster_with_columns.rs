@@ -217,7 +217,7 @@ pub fn optimize(root: Node, lp_arena: &mut Arena<IR>, expr_arena: &Arena<AExpr>)
 
             if !matches!(e_src, ExprSource::Original { .. }) {
                 let dtype = current_schema.get(&output_name).unwrap().clone();
-                Arc::make_mut(input_schema).insert(output_name, dtype);
+                Arc::make_mut(input_schema).with_column(output_name, dtype);
             }
         }
 

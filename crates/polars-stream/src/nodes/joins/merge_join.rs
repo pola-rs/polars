@@ -42,7 +42,7 @@ struct ComputeJoinArenas {
 pub struct MergeJoinParams {
     pub left: MergeJoinSideParams,
     pub right: MergeJoinSideParams,
-    pub output_schema: SchemaRef,
+    pub output_schema: Arc<Schema>,
     projection: MergeJoinProjection,
     pub key_descending: bool,
     pub key_nulls_last: bool,
@@ -109,10 +109,10 @@ impl MergeJoinSideParams {
 impl MergeJoinNode {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left_input_schema: SchemaRef,
-        right_input_schema: SchemaRef,
-        output_schema: SchemaRef,
-        pre_drop_schema: Option<SchemaRef>,
+        left_input_schema: Arc<Schema>,
+        right_input_schema: Arc<Schema>,
+        output_schema: Arc<Schema>,
+        pre_drop_schema: Option<Arc<Schema>>,
         left_on: Vec<PlSmallStr>,
         right_on: Vec<PlSmallStr>,
         tmp_left_key_col: Option<PlSmallStr>,

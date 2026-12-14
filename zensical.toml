@@ -71,6 +71,7 @@ nav = [
         "user-guide/lazy/execution.md",
         "user-guide/lazy/sources_sinks.md",
         "user-guide/lazy/multiplexing.md",
+        "user-guide/lazy/spilling.md",
         "user-guide/lazy/gpu.md",
       ] },
       { IO = [

@@ -71,7 +71,7 @@ pub fn scalar_window_params(
         };
         let input = input.clone();
         if !read_schema.contains(&input) {
-            read_schema.insert(input.clone(), input_schema.try_get(&input)?.clone());
+            read_schema.with_column(input.clone(), input_schema.try_get(&input)?.clone());
         }
         windows.push(ScalarWindow {
             name: e.output_name().clone(),

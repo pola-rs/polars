@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::file_provider::FileProviderType;
 use polars_plan::dsl::{FileWriteFormat, SinkTarget, UnifiedSinkArgs};
@@ -19,7 +20,7 @@ pub struct IOSinkNodeConfig {
     pub file_format: FileWriteFormat,
     pub target: IOSinkTarget,
     pub unified_sink_args: UnifiedSinkArgs,
-    pub input_schema: SchemaRef,
+    pub input_schema: Arc<Schema>,
 }
 
 impl IOSinkNodeConfig {
@@ -166,6 +167,6 @@ pub struct PartitionedTarget {
     /// How to hstack the keys back into the dataframe (with_columns)
     pub hstack_keys: Option<HStackColumns>,
     pub include_keys_in_file: bool,
-    pub file_schema: SchemaRef,
+    pub file_schema: Arc<Schema>,
     pub file_size_limit: Option<NonZeroRowCountAndSize>,
 }

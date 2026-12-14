@@ -6,7 +6,7 @@ use std::fmt::Write;
 use polars_arrow::array::StructArray;
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
-use polars_error::{PolarsResult, polars_ensure};
+use polars_error::PolarsResult;
 use polars_utils::aliases::PlHashMap;
 use polars_utils::itertools::Itertools;
 
@@ -20,13 +20,14 @@ use crate::utils::Container;
 
 pub type StructChunked = ChunkedArray<StructType>;
 
+/// `dtype` must be the `Struct` of the `fields`' names and dtypes.
 fn constructor<'a, I: ExactSizeIterator<Item = &'a Series> + Clone>(
     name: PlSmallStr,
     length: usize,
     fields: I,
+    dtype: DataType,
 ) -> StructChunked {
     if fields.len() == 0 {
-        let dtype = DataType::Struct(Vec::new());
         let arrow_dtype = dtype.to_physical().to_arrow(CompatLevel::newest());
         let chunks = vec![StructArray::new(arrow_dtype, length, Vec::new(), None).boxed()];
 
@@ -37,11 +38,10 @@ fn constructor<'a, I: ExactSizeIterator<Item = &'a Series> + Clone>(
     // Different chunk lengths: rechunk and recurse.
     if !fields.clone().map(|s| s.n_chunks()).all_equal() {
         let fields = fields.map(|s| s.rechunk()).collect::<Vec<_>>();
-        return constructor(name, length, fields.iter());
+        return constructor(name, length, fields.iter(), dtype);
     }
 
     let n_chunks = fields.clone().next().unwrap().n_chunks();
-    let dtype = DataType::Struct(fields.clone().map(|s| s.field().into_owned()).collect());
     let arrow_dtype = dtype.to_physical().to_arrow(CompatLevel::newest());
 
     let chunks = (0..n_chunks)
@@ -68,7 +68,7 @@ fn constructor<'a, I: ExactSizeIterator<Item = &'a Series> + Clone>(
         // Different chunks: rechunk and recurse.
         None => {
             let fields = fields.map(|s| s.rechunk()).collect::<Vec<_>>();
-            constructor(name, length, fields.iter())
+            constructor(name, length, fields.iter(), dtype)
         },
     }
 }
@@ -87,7 +87,7 @@ impl StructChunked {
         length: usize,
         fields: I,
     ) -> PolarsResult<Self> {
-        let mut names = PlHashSet::with_capacity(fields.len());
+        let dtype = DataType::try_new_struct(fields.clone().map(|s| s.field().into_owned()))?;
 
         let mut needs_to_broadcast = false;
         for s in fields.clone() {
@@ -101,8 +101,6 @@ impl StructChunked {
 
             needs_to_broadcast |= length != 1 && s_len == 1;
 
-            polars_ensure!(names.insert(s.name()), duplicate_field = s.name());
-
             match s.dtype() {
                 #[cfg(feature = "object")]
                 DataType::Object(_) => {
@@ -113,14 +111,14 @@ impl StructChunked {
         }
 
         if !needs_to_broadcast {
-            return Ok(constructor(name, length, fields));
+            return Ok(constructor(name, length, fields, dtype));
         }
 
         if length == 0 {
             // @NOTE: There are columns that are being broadcasted so we need to clear those.
             let new_fields = fields.map(|s| s.clear()).collect::<Vec<_>>();
 
-            return Ok(constructor(name, length, new_fields.iter()));
+            return Ok(constructor(name, length, new_fields.iter(), dtype));
         }
 
         let new_fields = fields
@@ -132,7 +130,7 @@ impl StructChunked {
                 }
             })
             .collect::<Vec<_>>();
-        Ok(constructor(name, length, new_fields.iter()))
+        Ok(constructor(name, length, new_fields.iter(), dtype))
     }
 
     /// Convert a struct to the underlying physical datatype.
@@ -160,7 +158,12 @@ impl StructChunked {
                 .map(|s| s.to_physical_repr().into_owned()),
         );
 
-        let mut ca = constructor(self.name().clone(), self.length, physicals.iter());
+        let mut ca = constructor(
+            self.name().clone(),
+            self.length,
+            physicals.iter(),
+            self.dtype().to_physical(),
+        );
         if self.null_count() > 0 {
             ca.zip_outer_validity(self);
         }
@@ -175,11 +178,11 @@ impl StructChunked {
     /// This can lead to invalid memory access in downstream code.
     pub unsafe fn from_physical_unchecked(
         &self,
-        to_fields: &[Field],
+        to_fields: &Schema,
     ) -> PolarsResult<StructChunked> {
         if cfg!(debug_assertions) {
-            for f in self.struct_fields() {
-                assert!(!f.dtype().is_logical());
+            for dtype in self.struct_fields().iter_values() {
+                assert!(!dtype.is_logical());
             }
         }
 
@@ -187,8 +190,8 @@ impl StructChunked {
         let fields = self
             .fields_as_series()
             .iter()
-            .zip(to_fields)
-            .map(|(f, to)| unsafe { f.from_physical_unchecked(to.dtype()) })
+            .zip(to_fields.iter_values())
+            .map(|(f, to)| unsafe { f.from_physical_unchecked(to) })
             .collect::<PolarsResult<Vec<_>>>()?;
 
         let mut out = StructChunked::from_series(self.name().clone(), length, fields.iter())?;
@@ -196,7 +199,7 @@ impl StructChunked {
         Ok(out)
     }
 
-    pub fn struct_fields(&self) -> &[Field] {
+    pub fn struct_fields(&self) -> &Schema {
         let DataType::Struct(fields) = self.dtype() else {
             unreachable!()
         };
@@ -212,21 +215,24 @@ impl StructChunked {
     }
 
     fn _fields_iter(&self) -> impl Iterator<Item = Series> {
-        self.struct_fields().iter().enumerate().map(|(i, field)| {
-            let field_chunks = self
-                .downcast_iter()
-                .map(|chunk| chunk.values()[i].clone())
-                .collect::<Vec<_>>();
+        self.struct_fields()
+            .iter_field_refs()
+            .enumerate()
+            .map(|(i, field)| {
+                let field_chunks = self
+                    .downcast_iter()
+                    .map(|chunk| chunk.values()[i].clone())
+                    .collect::<Vec<_>>();
 
-            // SAFETY: correct type.
-            unsafe {
-                Series::from_chunks_and_dtype_unchecked(
-                    field.name.clone(),
-                    field_chunks,
-                    &field.dtype,
-                )
-            }
-        })
+                // SAFETY: correct type.
+                unsafe {
+                    Series::from_chunks_and_dtype_unchecked(
+                        field.name.clone(),
+                        field_chunks,
+                        field.dtype,
+                    )
+                }
+            })
     }
 
     unsafe fn cast_impl(
@@ -241,19 +247,19 @@ impl StructChunked {
                 let map = PlHashMap::from_iter(fields.iter().map(|s| (s.name(), s)));
                 let struct_len = self.len();
                 let new_fields = dtype_fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|new_field| match map.get(new_field.name()) {
                         Some(s) => {
                             if unchecked {
-                                s.cast_unchecked(&new_field.dtype)
+                                s.cast_unchecked(new_field.dtype)
                             } else {
-                                s.cast_with_options(&new_field.dtype, cast_options)
+                                s.cast_with_options(new_field.dtype, cast_options)
                             }
                         },
                         None => Ok(Series::full_null(
                             new_field.name().clone(),
                             struct_len,
-                            &new_field.dtype,
+                            new_field.dtype,
                         )),
                     })
                     .collect::<PolarsResult<Vec<_>>>()?;

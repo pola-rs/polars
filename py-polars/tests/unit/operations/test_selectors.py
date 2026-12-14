@@ -935,6 +935,26 @@ def test_array_selector() -> None:
         df.select(cs.array(inner=cs.by_name("???")))
 
 
+def test_nested_selector_set_operations() -> None:
+    df = pl.DataFrame(
+        [
+            pl.Series("a", [], pl.List(pl.Int32)),
+            pl.Series("b", [], pl.List(pl.UInt32)),
+            pl.Series("c", [], pl.List(pl.String)),
+        ]
+    )
+
+    ints, signed = cs.integer(), cs.signed_integer()
+    assert df.select(cs.list(inner=ints & signed)).columns == ["a"]
+    assert df.select(cs.list(inner=ints | cs.string())).columns == ["a", "b", "c"]
+    assert df.select(cs.list(inner=ints - signed)).columns == ["b"]
+    assert df.select(cs.list(inner=ints ^ signed)).columns == ["b"]
+
+    dtype_expr = pl.Int32.to_dtype_expr()
+    assert pl.select(dtype_expr.matches(ints & signed)).item()
+    assert not pl.select(dtype_expr.matches(ints ^ signed)).item()
+
+
 def test_enum_selector() -> None:
     df = pl.DataFrame(
         [

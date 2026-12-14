@@ -246,7 +246,7 @@ impl<R: MmapBytesReader> IpcReader<R> {
         }
 
         let schema = if let Some(projection) = &self.projection {
-            Arc::new(apply_projection(&metadata.schema, projection))
+            Arc::new(apply_projection(&metadata.schema, projection)?)
         } else {
             metadata.schema.clone()
         };
@@ -337,7 +337,7 @@ impl<R: MmapBytesReader> SerReader<R> for IpcReader<R> {
             }
 
             let schema = if let Some(projection) = &self.projection {
-                Arc::new(apply_projection(schema.as_ref(), projection))
+                Arc::new(apply_projection(schema.as_ref(), projection)?)
             } else {
                 schema
             };

@@ -15,7 +15,7 @@ use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::unique_id::UniqueId;
 use polars_utils::with_drop::WithDrop;
 
@@ -1072,7 +1072,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             for value in values.iter() {
                 out.clear();
                 let value_dtype = input_schema.try_get(value)?;
-                expr_schema.insert(get_pl_element_name(), value_dtype.clone());
+                expr_schema.with_column(get_pl_element_name(), value_dtype.clone());
                 expand_expression(
                     &agg,
                     &Default::default(),
@@ -1535,6 +1535,29 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 })
             }
 
+            // Writes to `hf://` are not supported: raise before the sink runs. A provider function
+            // may return a writable instead of a path under the base path.
+            let sink_path = match &payload {
+                SinkType::File(FileSinkOptions {
+                    target: SinkTarget::Path(path),
+                    ..
+                }) => Some(path),
+                SinkType::Partitioned(options)
+                    if !matches!(
+                        options.file_path_provider,
+                        Some(FileProviderType::Function(_))
+                    ) =>
+                {
+                    Some(&options.base_path)
+                },
+                _ => None,
+            };
+            if let Some(path) = sink_path
+                && matches!(path.scheme(), Some(CloudScheme::Hf))
+            {
+                polars_bail!(InvalidOperation: "writing to Hugging Face is not supported: {}", path);
+            }
+
             let input = to_alp_impl(owned(input), &mut ctxt).context(failed_here!(sink))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena).into_owned();
 
@@ -1830,7 +1853,7 @@ fn resolve_with_columns(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let mut output_schema = (**input_schema).clone();
     let exprs = rewrite_projections(exprs, &PlIndexSet::new(), &input_schema, opt_flags)?;
@@ -1867,7 +1890,7 @@ fn resolve_group_by(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let input_schema = input_schema.as_ref();
     let mut keys = rewrite_projections(keys, &PlIndexSet::default(), input_schema, opt_flags)?;
@@ -1925,16 +1948,6 @@ fn resolve_group_by(
 
     let mut aggs_schema = expr_irs_to_schema(&aggs, input_schema, expr_arena)?;
 
-    // Make sure aggregation columns do not contain duplicates
-    if aggs_schema.len() < aggs.len() {
-        let mut names = PlIndexSet::with_capacity(aggs.len());
-        for agg in aggs.iter() {
-            let name = agg.output_name();
-            polars_ensure!(names.insert(name.clone()), duplicate = name)
-        }
-    }
-
-    assert!(aggs_schema.len() == aggs.len());
     for ((_name, dtype), expr) in aggs_schema.iter_mut().zip(aggs.iter_mut()) {
         if !expr.is_scalar(expr_arena) {
             polars_ensure!(
@@ -1982,8 +1995,8 @@ where
 }
 
 pub(crate) fn maybe_init_projection_excluding_hive(
-    reader_schema: &Either<ArrowSchemaRef, SchemaRef>,
-    hive_parts: Option<&SchemaRef>,
+    reader_schema: &Either<ArrowSchemaRef, Arc<Schema>>,
+    hive_parts: Option<&Arc<Schema>>,
 ) -> Option<Arc<[PlSmallStr]>> {
     // Update `with_columns` with a projection so that hive columns aren't loaded from the
     // file

@@ -1,4 +1,6 @@
-use polars_core::schema::SchemaRef;
+use std::sync::Arc;
+
+use polars_core::schema::Schema;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +10,7 @@ use crate::parquet::encryption::ParquetDecryption;
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct ParquetOptions {
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub parallel: ParallelStrategy,
     pub low_memory: bool,
     pub use_statistics: bool,

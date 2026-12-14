@@ -222,12 +222,16 @@ impl PyLazyFrame {
             offset,
         });
 
-        let overwrite_dtype = overwrite_dtype.map(|overwrite_dtype| {
-            overwrite_dtype
-                .into_iter()
-                .map(|(name, dtype)| Field::new((&*name).into(), dtype.0))
-                .collect::<Schema>()
-        });
+        let overwrite_dtype = overwrite_dtype
+            .map(|overwrite_dtype| {
+                Schema::from_iter_check_duplicates(
+                    overwrite_dtype
+                        .into_iter()
+                        .map(|(name, dtype)| Field::new((&*name).into(), dtype.0)),
+                )
+            })
+            .transpose()
+            .map_err(PyPolarsErr::from)?;
         let overwrite_dtype_slice = overwrite_dtype_slice.map(|overwrite_dtype| {
             overwrite_dtype
                 .into_iter()
@@ -301,11 +305,12 @@ impl PyLazyFrame {
                         ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
                         new_names.len(), schema.len(),
                     );
-                    Ok(schema
-                        .iter_values()
-                        .zip(new_names)
-                        .map(|(dtype, name)| Field::new(name.into(), dtype.clone()))
-                        .collect())
+                    Schema::try_from_iter_check_duplicates(
+                        schema
+                            .iter_values()
+                            .zip(new_names)
+                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                    )
                 })
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
@@ -533,11 +538,14 @@ impl PyLazyFrame {
         explain_name: Option<PyBackedStr>,
         explain_detail: Option<PyBackedStr>,
     ) -> PyResult<Self> {
-        let schema = Arc::new(Schema::from_iter(
-            schema
-                .into_iter()
-                .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
-        ));
+        let schema = Arc::new(
+            Schema::from_iter_check_duplicates(
+                schema
+                    .into_iter()
+                    .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
+            )
+            .map_err(PyPolarsErr::from)?,
+        );
         Ok(LazyFrame::scan_from_python_function(
             Either::Right(schema),
             scan_fn,

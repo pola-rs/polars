@@ -45,7 +45,7 @@ def test_list_arr_get() -> None:
     out = pl.select(pl.lit(a).list.last()).to_series()
     assert_series_equal(out, expected)
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         a.list.get(3, null_on_oob=False)
 
     # Null index.
@@ -61,10 +61,10 @@ def test_list_arr_get() -> None:
 
     a = pl.Series("a", [[1, 2, 3], [4, 5], [6, 7, 8, 9]])
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         a.list.get(-3, null_on_oob=False)
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         pl.DataFrame(
             {"a": [[1], [2], [3], [4, 5, 6], [7, 8, 9], [None, 11]]}
         ).with_columns(
@@ -75,7 +75,7 @@ def test_list_arr_get() -> None:
     # get by indexes where some are out of bounds
     df = pl.DataFrame({"cars": [[1, 2, 3], [2, 3], [4], []], "indexes": [-2, 1, -3, 0]})
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.select([pl.col("cars").list.get("indexes", null_on_oob=False)]).to_dict(
             as_series=False
         )
@@ -88,10 +88,10 @@ def test_list_arr_get() -> None:
         }
     )
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.select(pl.col("lists").list.get(3, null_on_oob=False))
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.select(pl.col("lists").list.get(pl.col("index"), null_on_oob=False))
 
 
@@ -1038,7 +1038,7 @@ def test_list_get_extreme_index(index: int) -> None:
     }
     gets: list[int | pl.Expr] = [index, pl.repeat(index, 4)]
     for get in gets:
-        with pytest.raises(ComputeError, match="out of bounds"):
+        with pytest.raises(OutOfBoundsError, match="out of bounds"):
             df.select(pl.col("a").list.get(get))
 
 

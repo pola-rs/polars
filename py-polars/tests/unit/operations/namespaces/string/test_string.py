@@ -2928,6 +2928,17 @@ def test_find_many_null_patterns_broadcast() -> None:
     )
     assert_frame_equal(out.collect(), expected)
 
+    null_str = pl.lit(None, dtype=pl.String)
+    result = df.select(
+        e=null_str.str.extract_many(pl.col("s").str.split("")),
+        f=null_str.str.find_many(pl.col("s").str.split("")),
+    )
+    expected = pl.DataFrame(
+        {"e": [None, None], "f": [None, None]},
+        schema={"e": pl.List(pl.String), "f": pl.List(pl.UInt32)},
+    )
+    assert_frame_equal(result, expected)
+
 
 def test_str_extract_and_split_per_row_pattern() -> None:
     s = pl.Series(["a1b22", "xx", None, "c333d", "e4"])
