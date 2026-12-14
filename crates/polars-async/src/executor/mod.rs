@@ -636,7 +636,8 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
 
 fn random_permutation<R: Rng>(len: u32, rng: &mut R) -> impl Iterator<Item = u32> {
     let modulus = len.next_power_of_two();
-    let halfwidth = modulus.trailing_zeros() / 2;
+    // The xorshift is only invertible for a shift of at least 1.
+    let shift = (modulus.trailing_zeros() / 2).max(1);
     let mask = modulus - 1;
     let displace_zero = rng.random::<u32>();
     let odd1 = rng.random::<u32>() | 1;
@@ -648,7 +649,7 @@ fn random_permutation<R: Rng>(len: u32, rng: &mut R) -> impl Iterator<Item = u32
             // Invertible permutation on [0, modulus).
             i = i.wrapping_add(displace_zero);
             i = i.wrapping_mul(odd1);
-            i ^= (i & mask) >> halfwidth;
+            i ^= (i & mask) >> shift;
             i = i.wrapping_mul(odd2);
             i & mask
         })
@@ -672,7 +673,7 @@ mod tests {
 
     use parking_lot::Mutex;
 
-    use super::{TaskPriority, task_scope};
+    use super::{TaskPriority, random_permutation, task_scope};
 
     struct SetOnDrop<'a>(&'a AtomicBool);
 
@@ -725,5 +726,18 @@ mod tests {
 
         assert!(sibling_cancelled.load(Ordering::SeqCst));
         assert_eq!(*outcome.lock(), Some(true));
+    }
+
+    #[test]
+    fn random_permutation_visits_each_index_once() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+
+        let mut rng = SmallRng::seed_from_u64(0);
+        for len in 0..=129 {
+            let mut indices: Vec<u32> = random_permutation(len, &mut rng).collect();
+            indices.sort_unstable();
+            assert!(indices.into_iter().eq(0..len), "len = {len}");
+        }
     }
 }
