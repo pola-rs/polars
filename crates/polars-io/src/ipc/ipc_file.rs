@@ -62,22 +62,19 @@ pub struct IpcScanOptions {
     #[cfg_attr(feature = "serde", serde(default))]
     pub checked: UnsafeBool,
     /// Skip record batches that the footer statistics of a file rule out for the predicate of
-    /// the scan. Turn this off to read a file whose footer statistics are wrong.
-    #[cfg_attr(feature = "serde", serde(default = "default_use_footer_statistics"))]
+    /// the scan. Off by default: only writers that are given statistics columns write footer
+    /// statistics.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub use_footer_statistics: bool,
 }
 
-#[cfg(feature = "serde")]
-fn default_use_footer_statistics() -> bool {
-    true
-}
-
+#[expect(clippy::derivable_impls)]
 impl Default for IpcScanOptions {
     fn default() -> Self {
         Self {
             record_batch_statistics: false,
             checked: Default::default(),
-            use_footer_statistics: true,
+            use_footer_statistics: false,
         }
     }
 }

@@ -131,7 +131,11 @@ fn scan_ipc(paths: &[&Path], args: UnifiedScanArgs) -> LazyFrame {
             .map(|path| PlRefPath::new(path.to_str().unwrap()))
             .collect(),
     );
-    LazyFrame::scan_ipc_sources(sources, IpcScanOptions::default(), args).unwrap()
+    let options = IpcScanOptions {
+        use_footer_statistics: true,
+        ..Default::default()
+    };
+    LazyFrame::scan_ipc_sources(sources, options, args).unwrap()
 }
 
 fn collect(lf: LazyFrame) -> PolarsResult<DataFrame> {
@@ -859,8 +863,8 @@ fn ipc_filter_empty_file_other_dtype() {
     let dir = TestDir::new();
     let paths = [dir.path("0.ipc"), dir.path("1.ipc"), dir.path("2.ipc")];
     write_ipc(&frame(), &paths[0], &["a"]);
-    // No rows, and `c` is an Int32 where the first file has an Int64. Reading such a file does
-    // not check its casts, also with a filter.
+    // No rows, and `c` is an Int32 where the first file has an Int64. Reading a file without
+    // rows does not check its casts, also with a filter.
     let mut empty = DataFrame::empty_with_schema(&Schema::from_iter([
         Field::new("a".into(), DataType::Int64),
         Field::new("b".into(), DataType::String),
@@ -870,15 +874,33 @@ fn ipc_filter_empty_file_other_dtype() {
     IpcWriter::new(File::create(&paths[1]).unwrap())
         .finish(&mut empty)
         .unwrap();
-    // One empty record batch, with Polars metadata.
+    // One empty record batch, with row counts, as a writer of footer statistics writes it.
     let metadata = PlIpcMetadata {
         record_batch_cum_len: vec![0],
         column_statistics: Vec::new(),
     };
     write_batches(&[empty], &paths[2], Some(&metadata));
 
-    let lf = scan_ipc(&[&paths[0], &paths[1], &paths[2]], Default::default());
+    let sources = |paths: &[&PathBuf]| {
+        ScanSources::Paths(
+            paths
+                .iter()
+                .map(|path| PlRefPath::new(path.to_str().unwrap()))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    let want = frame().slice((12i64, 6usize));
+    // Without footer statistics, the scan reads the files as without a filter.
+    let lf = LazyFrame::scan_ipc_sources(
+        sources(&[&paths[0], &paths[1], &paths[2]]),
+        IpcScanOptions::default(),
+        Default::default(),
+    )
+    .unwrap();
     assert_eq!(collect(lf.clone()).unwrap(), frame());
-    let got = collect(lf.filter(a_between(12, 17))).unwrap();
-    assert_eq!(got, frame().slice((12i64, 6usize)));
+    assert_eq!(collect(lf.filter(a_between(12, 17))).unwrap(), want);
+    // With footer statistics, the scan skips the file, whose row counts say it has no rows.
+    let lf = scan_ipc(&[&paths[0], &paths[2]], Default::default());
+    assert_eq!(collect(lf.filter(a_between(12, 17))).unwrap(), want);
 }

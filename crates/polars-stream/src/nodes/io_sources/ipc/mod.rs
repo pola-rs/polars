@@ -203,15 +203,20 @@ impl FileReader for IpcFileReader {
         Ok(())
     }
 
-    /// The predicate is only used to skip record batches by the footer statistics. That needs the
-    /// row counts in the footer, and rows to skip.
-    fn uses_predicate(&self) -> bool {
-        self.config.use_footer_statistics
-            && self
-                .init_data
-                .as_ref()
-                .and_then(|data| data.file_pl_metadata.as_deref())
-                .is_some_and(|md| md.num_rows().is_some_and(|n| n > 0))
+    /// Zero for a file without rows in a scan that uses footer statistics, `None` otherwise.
+    ///
+    /// The scan skips a file without rows. Such a scan gets a predicate, so it would otherwise
+    /// check the casts of the file up front, which a read without a predicate does not.
+    async fn fast_n_rows_in_file(&mut self) -> PolarsResult<Option<IdxSize>> {
+        if !self.config.use_footer_statistics {
+            return Ok(None);
+        }
+        let data = self.init_data.as_ref().unwrap();
+        let has_rows = match &data.file_pl_metadata {
+            Some(md) => md.num_rows().is_some_and(|n| n > 0),
+            None => !data.file_metadata.blocks.is_empty(),
+        };
+        Ok((!has_rows).then_some(0))
     }
 
     async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
@@ -407,7 +412,6 @@ impl FileReader for IpcFileReader {
         let skip_mask = match (
             predicate
                 .as_ref()
-                .filter(|_| self.config.use_footer_statistics)
                 .map(|p| &p.scan_io_predicate)
                 .and_then(|p| Some((p.skip_batch_predicate.as_deref()?, &p.live_columns))),
             file_pl_metadata.as_deref(),

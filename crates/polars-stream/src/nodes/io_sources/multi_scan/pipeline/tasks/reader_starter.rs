@@ -617,13 +617,8 @@ async fn start_reader_impl(
             .predicate
             .as_ref()
             .is_some_and(|p| p.fallible);
-    // A reader filter would drop rows before post attaches the position. A reader that has no use
-    // for the predicate does not get it, which also saves resolving its projection up front:
-    // that checks the casts of the file even if it has no rows.
-    let keep_predicate_in_post = predicate_reads_derived
-        || position_in_post
-        || fallible_with_probe
-        || !reader.uses_predicate();
+    // A reader filter would drop rows before post attaches the position.
+    let keep_predicate_in_post = predicate_reads_derived || position_in_post || fallible_with_probe;
 
     let (
         mut projection_to_reader,
