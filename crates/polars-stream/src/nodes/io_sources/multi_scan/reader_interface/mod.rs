@@ -53,6 +53,14 @@ pub trait FileReader: Send + Sync {
         args: BeginReadArgs,
     ) -> PolarsResult<(FileReaderOutputRecv, JoinHandle<PolarsResult<()>>)>;
 
+    /// Whether the reader uses a predicate on this file, e.g. to skip batches by statistics. A
+    /// reader that does not is given no predicate, and the rows are filtered after the read.
+    ///
+    /// This FileReader must be initialized before calling this.
+    fn uses_predicate(&self) -> bool {
+        true
+    }
+
     /// Schema of the file.
     async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         // Currently only gets called if the reader is taking predicates.

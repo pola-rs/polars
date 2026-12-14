@@ -852,3 +852,33 @@ fn ipc_sink_stale_sorted_flag_statistics_from_values() {
     assert_eq!(statistics.min, Some(PlIpcValue::Int(30)));
     assert_eq!(statistics.max, Some(PlIpcValue::Int(39)));
 }
+
+#[test]
+fn ipc_filter_empty_file_other_dtype() {
+    let _lock = lock();
+    let dir = TestDir::new();
+    let paths = [dir.path("0.ipc"), dir.path("1.ipc"), dir.path("2.ipc")];
+    write_ipc(&frame(), &paths[0], &["a"]);
+    // No rows, and `c` is an Int32 where the first file has an Int64. Reading such a file does
+    // not check its casts, also with a filter.
+    let mut empty = DataFrame::empty_with_schema(&Schema::from_iter([
+        Field::new("a".into(), DataType::Int64),
+        Field::new("b".into(), DataType::String),
+        Field::new("c".into(), DataType::Int32),
+    ]));
+    // One empty record batch without Polars metadata, as a plain writer writes it.
+    IpcWriter::new(File::create(&paths[1]).unwrap())
+        .finish(&mut empty)
+        .unwrap();
+    // One empty record batch, with Polars metadata.
+    let metadata = PlIpcMetadata {
+        record_batch_cum_len: vec![0],
+        column_statistics: Vec::new(),
+    };
+    write_batches(&[empty], &paths[2], Some(&metadata));
+
+    let lf = scan_ipc(&[&paths[0], &paths[1], &paths[2]], Default::default());
+    assert_eq!(collect(lf.clone()).unwrap(), frame());
+    let got = collect(lf.filter(a_between(12, 17))).unwrap();
+    assert_eq!(got, frame().slice((12i64, 6usize)));
+}

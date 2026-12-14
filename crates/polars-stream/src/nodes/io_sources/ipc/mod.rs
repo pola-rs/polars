@@ -203,6 +203,17 @@ impl FileReader for IpcFileReader {
         Ok(())
     }
 
+    /// The predicate is only used to skip record batches by the footer statistics. That needs the
+    /// row counts in the footer, and rows to skip.
+    fn uses_predicate(&self) -> bool {
+        self.config.use_footer_statistics
+            && self
+                .init_data
+                .as_ref()
+                .and_then(|data| data.file_pl_metadata.as_deref())
+                .is_some_and(|md| md.num_rows().is_some_and(|n| n > 0))
+    }
+
     async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         let file_schema = &self.init_data.as_ref().unwrap().file_metadata.schema;
         Ok(ReadDtypes::new(file_schema, self.field_selection.as_deref())?.file_schema(file_schema))
