@@ -88,7 +88,7 @@ iceberg = ["pyiceberg >= 0.12.0", "polars-iceberg >= 0.1.1, < 1.0.0"]
 
 # Geospatial
 # GeoPolars, which Polars re-exports as the `polars.geo` module.
-geo = ["geopolars >= 0.2.0a1, < 1.0.0"]
+geo = ["geopolars >= 0.1.0, < 1.0.0"]
 
 # Other
 async = ["gevent"]

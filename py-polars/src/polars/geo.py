@@ -12,7 +12,7 @@ except ImportError as e:
     if e.name != "geopolars":
         raise
     msg = (
-        "polars.geo needs the `geopolars` package;"
+        "polars.geo needs the `geopolars` package; "
         "install it with: pip install 'polars[geo]'"
     )
     raise ModuleNotFoundError(msg) from e
