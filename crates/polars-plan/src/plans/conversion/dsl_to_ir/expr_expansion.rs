@@ -657,8 +657,7 @@ fn expand_expression_rec_inner(
                             let DataType::Struct(fields) = dtype else {
                                 polars_bail!(op = "struct.field", &dtype);
                             };
-                            let schema = Schema::from_iter(fields);
-                            let fields = selector.into_columns(&schema, &Default::default())?;
+                            let fields = selector.into_columns(&fields, &Default::default())?;
                             out.extend(
                                 fields
                                     .into_iter()
@@ -818,7 +817,7 @@ fn expand_expression_rec_inner(
                 }
                 out.push(Expr::AnonymousFunction {
                     input: expanded_input,
-                    function: LazySerde::Deserialized(function.deep_clone()),
+                    function: LazySerde::Deserialized(function),
                     options: *options,
                     fmt_str: fmt_str.clone(),
                 });
@@ -831,7 +830,7 @@ fn expand_expression_rec_inner(
                     opt_flags,
                     |e| Expr::AnonymousFunction {
                         input: e.to_vec(),
-                        function: LazySerde::Deserialized(function.clone().deep_clone()),
+                        function: LazySerde::Deserialized(function.clone()),
                         options: *options,
                         fmt_str: fmt_str.clone(),
                     },
@@ -852,7 +851,7 @@ fn expand_expression_rec_inner(
                 let expr_dtype = expr.to_field(schema)?.dtype;
                 let element_dtype = variant.element_dtype(&expr_dtype)?;
                 let mut evaluation_schema = schema.clone();
-                evaluation_schema.insert(get_pl_element_name(), element_dtype.clone());
+                evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
 
                 let start_length = out.len();
                 expand_expression_rec(
@@ -892,7 +891,7 @@ fn expand_expression_rec_inner(
 
                 let expr_dtype = expr.to_field(schema)?.dtype;
                 let mut evaluation_schema = schema.clone();
-                evaluation_schema.insert(get_pl_structfields_name(), expr_dtype.clone());
+                evaluation_schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
 
                 let mut eval = Vec::with_capacity(evaluation.len());
                 for e in evaluation {

@@ -3228,8 +3228,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         (``scan_iceberg(from_snapshot_id_exclusive=...)``) read appended snapshots
         only, so they do not return the rows of an overwrite. Overwriting Iceberg v3
         tables, and rewriting a data file whose delete files cannot be applied (such
-        as equality deletes or position deletes that cover several data files), is
-        not supported yet.
+        as ORC or Avro delete files), is not supported yet.
         ``schema_mode="overwrite"`` is not supported for
         partitioned tables or tables with a sort order. Custom location providers
         are not supported.
@@ -8856,7 +8855,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         The output of this operation will also be sorted.
         It is the callers responsibility that the frames
         are sorted in ascending order by the key(s), with null
-        keys at the end, otherwise the order of the output
+        keys at the start, otherwise the order of the output
         will not make sense.
 
         The schemas of both LazyFrames must be equal.

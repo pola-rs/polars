@@ -81,6 +81,39 @@ impl BinviewHashGrouper {
         self.null_group_idx().is_some()
     }
 
+    /// Calls `f` for each key in `subset` with its group, or `None` if the key
+    /// is not found or is a null key whose nulls are not valid.
+    ///
+    /// # Safety
+    /// The subset indices must be in-bounds for `hash_keys`.
+    #[inline(always)]
+    unsafe fn probe_subset_impl(
+        &self,
+        hash_keys: &HashKeys,
+        subset: &[IdxSize],
+        mut f: impl FnMut(IdxSize, Option<IdxSize>),
+    ) {
+        let HashKeys::Binview(hash_keys) = hash_keys else {
+            unreachable!()
+        };
+        let null_group = if hash_keys.null_is_valid {
+            self.null_group_idx()
+        } else {
+            None
+        };
+        let buffers = hash_keys.keys.data_buffers();
+        let views = hash_keys.keys.views().as_slice();
+        unsafe {
+            hash_keys.for_each_hash_subset(subset, |idx, opt_h| {
+                let found = match opt_h {
+                    Some(h) => self.group_idx(h, views.get_unchecked(idx as usize), buffers),
+                    None => null_group,
+                };
+                f(idx, found);
+            });
+        }
+    }
+
     /// # Safety
     /// The views must be valid for the given buffers.
     unsafe fn finalize_keys<V: ViewType + ?Sized>(
@@ -377,6 +410,37 @@ impl Grouper for BinviewHashGrouper {
                     marks
                         .get_unchecked_mut(p)
                         .set_unchecked(group_idx as usize, true);
+                }
+            });
+        }
+    }
+
+    unsafe fn probe_subset(
+        &self,
+        hash_keys: &HashKeys,
+        subset: &[IdxSize],
+        invert: bool,
+        probe_matches: &mut Vec<IdxSize>,
+    ) {
+        unsafe {
+            self.probe_subset_impl(hash_keys, subset, |idx, found| {
+                if found.is_some() != invert {
+                    probe_matches.push(idx);
+                }
+            });
+        }
+    }
+
+    unsafe fn mark_groups_subset(
+        &self,
+        hash_keys: &HashKeys,
+        subset: &[IdxSize],
+        marks: &mut MutableBitmap,
+    ) {
+        unsafe {
+            self.probe_subset_impl(hash_keys, subset, |_idx, found| {
+                if let Some(group_idx) = found {
+                    marks.set_unchecked(group_idx as usize, true);
                 }
             });
         }

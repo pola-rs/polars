@@ -86,8 +86,8 @@ pub(super) fn validate_sinks(root: Node, lp_arena: &Arena<IR>) -> PolarsResult<(
                 .find(|(sink_canonical, _)| *sink_canonical == canonical)
             {
                 polars_bail!(
-                    InvalidOperation: "cannot sink to '{}' because the query also reads from this file; \
-                    collect the query first or write to a different path",
+                    InvalidOperation: "cannot write to '{}' because the query also reads from this file; \
+                    write to a different path",
                     sink_path
                 );
             }

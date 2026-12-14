@@ -9,6 +9,7 @@ use polars_arrow::array::Array;
 use polars_core::chunked_array::object::builder::ObjectChunkedBuilder;
 use polars_core::chunked_array::object::registry::AnonymousObjectBuilder;
 use polars_core::chunked_array::object::{registry, set_polars_allow_extension};
+use polars_core::runtime::ASYNC;
 use polars_error::PolarsWarning;
 use polars_error::abort::register_polars_abort_mechanism;
 use polars_ffi::version_0::SeriesExport;
@@ -36,59 +37,63 @@ fn python_function_caller_series(
     output_dtype: Option<DataType>,
     lambda: &Py<PyAny>,
 ) -> PolarsResult<Column> {
-    Python::attach(|py| call_lambda_with_series(py, s, output_dtype, lambda))
+    ASYNC.block_in_place(|| {
+        Python::attach(|py| call_lambda_with_series(py, s, output_dtype, lambda))
+    })
 }
 
 fn python_function_caller_df(df: DataFrame, lambda: &Py<PyAny>) -> PolarsResult<DataFrame> {
-    Python::attach(|py| {
-        let pypolars = polars(py).bind(py);
+    ASYNC.block_in_place(|| {
+        Python::attach(|py| {
+            let pypolars = polars(py).bind(py);
 
-        // create a PySeries struct/object for Python
-        let pydf = PyDataFrame::new(df);
-        // Wrap this PySeries object in the python side Series wrapper
-        let mut python_df_wrapper = pypolars
-            .getattr("wrap_df")
-            .unwrap()
-            .call1((pydf.clone(),))
-            .unwrap();
-
-        if !python_df_wrapper
-            .getattr("_df")
-            .unwrap()
-            .is_instance(polars_rs(py).getattr(py, "PyDataFrame").unwrap().bind(py))
-            .unwrap()
-        {
-            let pldf = pl_df(py).bind(py);
-            let width = pydf.width();
-            // Don't resize the Vec to avoid calling SeriesExport's Drop impl
-            // The import takes ownership and is responsible for dropping
-            let mut columns: Vec<SeriesExport> = Vec::with_capacity(width);
-            unsafe {
-                pydf._export_columns(columns.as_mut_ptr() as usize);
-            }
-            // Wrap this PyDataFrame object in the python side DataFrame wrapper
-            python_df_wrapper = pldf
-                .getattr("_import_columns")
+            // create a PySeries struct/object for Python
+            let pydf = PyDataFrame::new(df);
+            // Wrap this PySeries object in the python side Series wrapper
+            let mut python_df_wrapper = pypolars
+                .getattr("wrap_df")
                 .unwrap()
-                .call1((columns.as_mut_ptr() as usize, width))
+                .call1((pydf.clone(),))
                 .unwrap();
-        }
-        // call the lambda and get a python side df wrapper
-        let result_df_wrapper = lambda.call1(py, (python_df_wrapper,))?;
 
-        // unpack the wrapper in a PyDataFrame
-        let py_pydf = result_df_wrapper.getattr(py, "_df").map_err(|_| {
-            let pytype = result_df_wrapper.bind(py).get_type();
-            PolarsError::ComputeError(
-                format!("Expected 'LazyFrame.map' to return a 'DataFrame', got a '{pytype}'",)
-                    .into(),
-            )
-        })?;
-        // Downcast to Rust
-        match py_pydf.extract::<PyDataFrame>(py) {
-            Ok(pydf) => Ok(pydf.df.into_inner()),
-            Err(_) => python_df_to_rust(py, result_df_wrapper.into_bound(py)),
-        }
+            if !python_df_wrapper
+                .getattr("_df")
+                .unwrap()
+                .is_instance(polars_rs(py).getattr(py, "PyDataFrame").unwrap().bind(py))
+                .unwrap()
+            {
+                let pldf = pl_df(py).bind(py);
+                let width = pydf.width();
+                // Don't resize the Vec to avoid calling SeriesExport's Drop impl
+                // The import takes ownership and is responsible for dropping
+                let mut columns: Vec<SeriesExport> = Vec::with_capacity(width);
+                unsafe {
+                    pydf._export_columns(columns.as_mut_ptr() as usize);
+                }
+                // Wrap this PyDataFrame object in the python side DataFrame wrapper
+                python_df_wrapper = pldf
+                    .getattr("_import_columns")
+                    .unwrap()
+                    .call1((columns.as_mut_ptr() as usize, width))
+                    .unwrap();
+            }
+            // call the lambda and get a python side df wrapper
+            let result_df_wrapper = lambda.call1(py, (python_df_wrapper,))?;
+
+            // unpack the wrapper in a PyDataFrame
+            let py_pydf = result_df_wrapper.getattr(py, "_df").map_err(|_| {
+                let pytype = result_df_wrapper.bind(py).get_type();
+                PolarsError::ComputeError(
+                    format!("Expected 'LazyFrame.map' to return a 'DataFrame', got a '{pytype}'",)
+                        .into(),
+                )
+            })?;
+            // Downcast to Rust
+            match py_pydf.extract::<PyDataFrame>(py) {
+                Ok(pydf) => Ok(pydf.df.into_inner()),
+                Err(_) => python_df_to_rust(py, result_df_wrapper.into_bound(py)),
+            }
+        })
     })
 }
 

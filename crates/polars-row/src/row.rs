@@ -48,6 +48,11 @@ bitflags::bitflags! {
         /// fixed-width values, structs and fixed-size lists take no validity byte. Not passed
         /// on to nested values.
         const SKIP_NULL_ENCODING       = 0x08;
+
+        /// Encode strings, binary values and non-enum categoricals as a `u64` hash of their
+        /// value. Equal values encode equally, but the rows cannot be decoded. Meant for hashing
+        /// rows together with `NO_ORDER`.
+        const HASH_ONLY                = 0x10;
     }
 }
 

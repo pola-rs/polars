@@ -9,13 +9,14 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError
+from polars.exceptions import InvalidOperationError, OutOfBoundsError
 from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal
 from polars.testing.asserts.series import assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from polars._typing import EngineType, JoinStrategy
     from tests.conftest import PlMonkeyPatch
@@ -987,7 +988,7 @@ def test_predicate_pushdown_pushes_past_fallible(
     base_query: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Ensure baseline fails
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         base_query.collect()
 
     q = base_query.filter(pl.col("a").list.len() > 1)
@@ -1000,7 +1001,7 @@ def test_predicate_pushdown_pushes_past_fallible(
 
     plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
 
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         q.collect()
 
 
@@ -2303,3 +2304,133 @@ def test_fallible_string_predicate_stays_above_join(
     )
     q = left.join(right, on="k", how=how).filter(predicate)
     assert q.collect().height == 1
+
+
+def test_predicate_pushdown_through_cast_projection(tmp_path: Path) -> None:
+    pl.DataFrame(
+        {
+            "url": [b"a google b", b"x", b"google", b"\xff"],
+            "t": [3, 1, 2, 0],
+            "other": [b"q", b"w", b"e", b"r"],
+        }
+    ).write_parquet(tmp_path / "a.parquet")
+
+    lf = pl.scan_parquet(tmp_path / "a.parquet").with_columns(
+        pl.col(pl.Binary).cast(pl.String)
+    )
+    q = lf.filter(pl.col("url").str.contains("google")).sort("t").head(10)
+    plan = q.explain()
+    selection = plan[plan.index("SELECTION") :]
+    assert 'col("url").cast(String).str.contains' in selection
+    assert "dynamic_predicate" in selection
+
+    expected = pl.DataFrame(
+        {"url": ["google", "a google b"], "t": [2, 3], "other": ["e", "q"]}
+    )
+    assert_frame_equal(q.collect(), expected)
+
+    # The bad value is in a row the cast predicate keeps.
+    with pytest.raises(InvalidOperationError, match="conversion from `binary`"):
+        lf.filter(pl.col("url").is_null()).collect()
+
+
+def test_predicate_pushdown_through_failing_cast(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    pl.DataFrame({"a": [b"a", b"bb", b"\xff"]}).write_parquet(tmp_path / "a.parquet")
+    scan = pl.scan_parquet(tmp_path / "a.parquet")
+    predicate = pl.col("a").str.contains("b")
+    lf = scan.with_columns(pl.col("a").cast(pl.String))
+
+    q = lf.filter(predicate)
+    assert q.collect()["a"].to_list() == ["bb"]
+    assert 'SELECTION: col("a").cast(String).str.contains' in q.explain()
+
+    # A filter below the cast that removes the bad value.
+    q2 = (
+        scan.filter(pl.int_range(pl.len()) < 2)
+        .with_columns(pl.col("a").cast(pl.String))
+        .filter(predicate)
+    )
+    assert_frame_equal(q2.collect(), q2.collect(optimizations=pl.QueryOptFlags.none()))
+
+    with pytest.raises(InvalidOperationError, match="conversion from"):
+        lf.filter(predicate.is_null()).collect()
+
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    with pytest.raises(InvalidOperationError, match="conversion from"):
+        lf.filter(predicate).collect()
+
+
+@pytest.mark.parametrize("source", ["wrap_numerical", "ipc", "in-memory"])
+def test_predicate_pushdown_cast_projection_not_substituted(
+    tmp_path: Path, source: str
+) -> None:
+    df = pl.DataFrame({"a": [b"a", b"bb"]})
+    cast = pl.col("a").cast(pl.String)
+    if source == "wrap_numerical":
+        df.write_parquet(tmp_path / "a.parquet")
+        lf = pl.scan_parquet(tmp_path / "a.parquet")
+        cast = pl.col("a").cast(pl.String, wrap_numerical=True)
+    elif source == "ipc":
+        df.write_ipc(tmp_path / "a.ipc")
+        lf = pl.scan_ipc(tmp_path / "a.ipc")
+    else:
+        lf = df.lazy()
+
+    plan = lf.with_columns(cast).filter(pl.col("a").str.contains("b")).explain()
+    assert plan.index("FILTER") < plan.index("WITH_COLUMNS")
+
+
+@pytest.mark.parametrize("case", ["or", "two_filters", "aliased"])
+def test_predicate_pushdown_cast_projection_referenced_twice(
+    tmp_path: Path, case: str
+) -> None:
+    pl.DataFrame({"a": [b"a", b"bb"]}).write_parquet(tmp_path / "a.parquet")
+    scan = pl.scan_parquet(tmp_path / "a.parquet")
+    cast = pl.col("a").cast(pl.String)
+    contains = pl.col("a").str.contains("b")
+    ends_with = pl.col("a").str.ends_with("a")
+    if case == "or":
+        q = scan.with_columns(cast).filter(contains | ends_with)
+    elif case == "two_filters":
+        q = scan.with_columns(cast).filter(contains).filter(ends_with)
+    else:
+        q = scan.with_columns(cast, b=cast).filter(
+            contains | pl.col("b").str.ends_with("a")
+        )
+
+    # The cast would be evaluated once per reference.
+    plan = q.explain()
+    assert plan.index("FILTER") < plan.index("WITH_COLUMNS")
+    assert "SELECTION" not in plan
+
+
+@pytest.mark.parametrize(
+    ("values", "cast", "predicate"),
+    [
+        (
+            [256, 0, 1],
+            pl.col("a").cast(pl.UInt8, wrap_numerical=True),
+            pl.col("a") == 0,
+        ),
+        (
+            [[1]],
+            pl.col("a").cast(pl.Array(pl.Int64, 1)),
+            pl.col("a").arr.first() == 1,
+        ),
+        (
+            [1, None],
+            pl.col("a").cast(pl.Struct({"x": pl.Int64}), strict=False),
+            pl.col("a").struct.field("x").is_null(),
+        ),
+    ],
+)
+def test_predicate_pushdown_through_cast_matches_unoptimized(
+    tmp_path: Path, values: list[Any], cast: pl.Expr, predicate: pl.Expr
+) -> None:
+    pl.DataFrame({"a": values}).write_parquet(tmp_path / "a.parquet")
+    q = pl.scan_parquet(tmp_path / "a.parquet").with_columns(cast).filter(predicate)
+    plan = q.explain()
+    assert plan.index("FILTER") < plan.index("WITH_COLUMNS")
+    assert_frame_equal(q.collect(), q.collect(optimizations=pl.QueryOptFlags.none()))

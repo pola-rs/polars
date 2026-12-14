@@ -142,20 +142,20 @@ fn cast_impl(
 fn cast_single_to_struct(
     name: PlSmallStr,
     chunks: &[ArrayRef],
-    fields: &[Field],
+    fields: &Schema,
     options: CastOptions,
 ) -> PolarsResult<Series> {
     polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
     let mut new_fields = Vec::with_capacity(fields.len());
     // cast to first field dtype
-    let mut fields = fields.iter();
+    let mut fields = fields.iter_field_refs();
     let fld = fields.next().unwrap();
-    let s = cast_impl_inner(fld.name.clone(), chunks, &fld.dtype, options)?;
+    let s = cast_impl_inner(fld.name.clone(), chunks, fld.dtype, options)?;
     let length = s.len();
     new_fields.push(s);
 
     for fld in fields {
-        new_fields.push(Series::full_null(fld.name.clone(), length, &fld.dtype));
+        new_fields.push(Series::full_null(fld.name.clone(), length, fld.dtype));
     }
 
     StructChunked::from_series(name, length, new_fields.iter()).map(|ca| ca.into_series())
@@ -379,6 +379,23 @@ impl ChunkCast for BinaryChunked {
     fn cast_with_options(&self, dtype: &DataType, options: CastOptions) -> PolarsResult<Series> {
         match dtype {
             #[cfg(feature = "dtype-struct")]
+            DataType::Struct(fields)
+                if options == CastOptions::NonStrict
+                    && fields.len() == 1
+                    && fields.iter_values().all(DataType::is_string) =>
+            {
+                let s = self.cast_with_options(&DataType::String, options)?;
+                cast_single_to_struct(self.name().clone(), s.chunks(), fields, options)
+            },
+            DataType::String if options == CastOptions::NonStrict => {
+                let chunks = self
+                    .downcast_iter()
+                    .map(|arr| arr.to_utf8view_or_null().boxed())
+                    .collect();
+                let field = Arc::new(Field::new(self.name().clone(), DataType::String));
+                Ok(StringChunked::new_with_compute_len(field, chunks).into_series())
+            },
+            #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields) => {
                 cast_single_to_struct(self.name().clone(), &self.chunks, fields, options)
             },
@@ -397,6 +414,20 @@ impl ChunkCast for BinaryChunked {
 impl ChunkCast for BinaryOffsetChunked {
     fn cast_with_options(&self, dtype: &DataType, options: CastOptions) -> PolarsResult<Series> {
         match dtype {
+            DataType::String => self
+                .cast_with_options(&DataType::Binary, options)?
+                .binary()?
+                .cast_with_options(dtype, options),
+            #[cfg(feature = "dtype-struct")]
+            DataType::Struct(fields)
+                if options == CastOptions::NonStrict
+                    && fields.len() == 1
+                    && fields.iter_values().all(DataType::is_string) =>
+            {
+                self.cast_with_options(&DataType::Binary, options)?
+                    .binary()?
+                    .cast_with_options(dtype, options)
+            },
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields) => {
                 cast_single_to_struct(self.name().clone(), &self.chunks, fields, options)
@@ -471,7 +502,19 @@ impl ChunkCast for ListChunked {
                 let ca = s.list().unwrap();
                 let inner_dtype = ca.inner_dtype();
                 let physical_type = Array(Box::new(inner_dtype.to_physical()), *width);
-                let chunks = cast_chunks(ca.chunks(), &physical_type, options)?;
+                // The kernel nulls rows of the wrong width, so raise the width error here.
+                let chunk_options = match options {
+                    CastOptions::Strict => CastOptions::NonStrict,
+                    o => o,
+                };
+                let chunks = cast_chunks(ca.chunks(), &physical_type, chunk_options)?;
+                if options.is_strict() {
+                    let null_count: usize = chunks.iter().map(|arr| arr.null_count()).sum();
+                    polars_ensure!(
+                        null_count == ca.null_count(),
+                        ComputeError: "not all elements have the specified width {width}"
+                    );
+                }
                 // SAFETY: we just cast so the dtype matches.
                 unsafe {
                     Ok(Series::from_chunks_and_dtype_unchecked(
@@ -728,5 +771,43 @@ mod test {
             .unwrap();
         let out = out.cast(&DataType::from_categories(cats)).unwrap();
         assert!(matches!(out.dtype(), &DataType::Categorical(_, _)))
+    }
+
+    #[test]
+    fn test_cast_binary_offset_invalid_utf8() {
+        let arr = BinaryArray::<i64>::from_slice([b"ok".as_slice(), b"\xff"]);
+        let ca = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr);
+        let s = ca.into_series();
+
+        let out = s
+            .cast_with_options(&DataType::String, CastOptions::NonStrict)
+            .unwrap();
+        assert_eq!(out.str().unwrap().get(0), Some("ok"));
+        assert_eq!(out.null_count(), 1);
+        assert!(s.strict_cast(&DataType::String).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "dtype-struct")]
+    fn test_cast_binary_offset_to_struct_invalid_utf8() {
+        let arr = BinaryArray::<i64>::from_slice([b"ok".as_slice(), b"\xff"]);
+        let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
+        let fields = vec![Field::new(PlSmallStr::from_static("x"), DataType::String)];
+        let out = s
+            .cast_with_options(
+                &DataType::try_new_struct(fields).unwrap(),
+                CastOptions::NonStrict,
+            )
+            .unwrap();
+        assert_eq!(out.struct_().unwrap().fields_as_series()[0].null_count(), 1);
+
+        let arr = BinaryArray::<i64>::from_slice([b"42".as_slice(), b"17"]);
+        let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
+        let fields = vec![Field::new(PlSmallStr::from_static("v"), DataType::Int64)];
+        let out = s
+            .strict_cast(&DataType::try_new_struct(fields).unwrap())
+            .unwrap();
+        let v = out.struct_().unwrap().fields_as_series()[0].clone();
+        assert_eq!(v.i64().unwrap().to_vec(), [Some(42), Some(17)]);
     }
 }

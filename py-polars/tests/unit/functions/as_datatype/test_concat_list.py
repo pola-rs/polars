@@ -417,3 +417,24 @@ def test_list_function_w_scalars() -> None:
 def test_list_function_single_input_keeps_chunks() -> None:
     df = pl.concat([pl.DataFrame({"a": [1, 2]})] * 3, rechunk=False)
     assert df.select(pl.list("a")).n_chunks() == 3
+
+
+def test_concat_list_binary_offset() -> None:
+    df = pl.DataFrame({"a": [1, 2]})
+    enc = pl.col("a")._row_encode()
+    bin = enc.cast(pl.Binary)
+
+    out = df.select(pl.concat_list(enc, enc).cast(pl.List(pl.Binary)))
+    assert_frame_equal(out, df.select(pl.concat_list(bin, bin)))
+
+    out = df.select(pl.concat_list(enc.first(), enc.first()).cast(pl.List(pl.Binary)))
+    assert_frame_equal(out, df.select(pl.concat_list(bin.first(), bin.first())))
+
+
+def test_concat_list_binary_offset_scalar_broadcast() -> None:
+    enc = pl.col("a")._row_encode()
+    df = pl.DataFrame({"a": [1, 2, 3]})
+
+    out = df.with_columns(b=pl.concat_list(enc.first(), enc.first())).drop("a")
+    expected = pl.DataFrame({"a": [1, 1, 1]}).select(b=pl.concat_list(enc, enc))
+    assert_frame_equal(out, expected)

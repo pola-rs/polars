@@ -245,7 +245,7 @@ def test_search_sorted_per_group_schema(engine: EngineType) -> None:
     q = lf.group_by("g", maintain_order=True).agg(pl.col("x").search_sorted(2))
     out = q.collect(engine=engine)
     assert q.collect_schema() == out.schema
-    assert out["x"].to_list() == [[1], [0]]
+    assert out["x"].to_list() == [1, 0]
 
 
 def test_series_method_with_series_argument() -> None:
@@ -277,3 +277,11 @@ def test_search_sorted_field_of_struct(engine: EngineType) -> None:
     s = pl.struct(i=x.search_sorted(2))
     q = lf.select(s.struct.with_fields(val=pl.col("v").get(pl.field("i"))))
     assert q.collect(engine=engine).to_series()[0] == {"i": 1, "val": 20}
+
+
+def test_search_sorted_of_scalar_struct_field_is_scalar() -> None:
+    lf = pl.LazyFrame({"x": [1, 2, 3]})
+    x = pl.col("x")
+    s = pl.struct(k=x.first())
+    q = lf.select(s.struct.with_fields(v=x.get(x.search_sorted(pl.field("k")))))
+    assert q.collect().to_series()[0] == {"k": 1, "v": 1}

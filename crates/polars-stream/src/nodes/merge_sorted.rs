@@ -112,15 +112,19 @@ fn find_mergeable(
         assert!(!right_key_last.is_empty());
 
         if has_nulls {
+            let left_is_all_nulls = left_null_count == left.height();
             if *starting_nulls {
-                // If there are starting nulls do those first, then repeat
-                // without the nulls.
                 left_cutoff = left_null_count;
-                right_cutoff = right_null_count;
+                right_cutoff = if maintain_order && left_is_all_nulls {
+                    // Hold back the right-side nulls for now, because more
+                    // leading left-side nulls may follow in the next morsel.
+                    0
+                } else {
+                    right_null_count
+                };
             } else {
                 // If there are ending nulls then first do things without the
                 // nulls and then repeat with only the nulls.
-                let left_is_all_nulls = left_null_count == left.height();
                 let right_is_all_nulls = right_null_count == right.height();
 
                 match (left_is_all_nulls, right_is_all_nulls) {
@@ -141,6 +145,9 @@ fn find_mergeable(
                     (true, false) => left_cutoff = 0,
                     (false, true) => right_cutoff = 0,
                     (true, true) => {},
+                }
+                if maintain_order && left_is_all_nulls {
+                    right_cutoff -= right_null_count;
                 }
             }
         } else if left_key_last.lt(&right_key_last)?.all() {

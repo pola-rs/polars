@@ -695,7 +695,7 @@ def test_list_series_construction_with_dtype_11849_11878() -> None:
 def test_as_list_logical_type() -> None:
     df = pl.select(timestamp=pl.date(2000, 1, 1), value=0)
     assert df.group_by(True).agg(
-        pl.col("timestamp").gather(pl.col("value").arg_max())
+        pl.col("timestamp").gather(pl.col("value").arg_sort())
     ).to_dict(as_series=False) == {"literal": [True], "timestamp": [[date(2000, 1, 1)]]}
 
 

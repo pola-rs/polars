@@ -132,6 +132,21 @@ def test_cum_prod_dtypes(dtype: PolarsDataType, out_dtype: PolarsDataType) -> No
     check_cum_agg(values, "prod", dtype, out_dtype)
 
 
+@pytest.mark.parametrize("method", ["cum_prod", "product"])
+def test_prod_dyn_literal_31201(method: str) -> None:
+    lf = pl.LazyFrame({"a": [1, 1]})
+    expr_float = getattr(pl.lit(1.5), method)()
+    expr_int = getattr(pl.lit(2**63), method)()
+    q = lf.with_columns(x=expr_float, y=expr_float.over("a"), z=expr_int)
+
+    expected = pl.DataFrame(
+        {"a": [1, 1], "x": [1.5, 1.5], "y": [1.5, 1.5], "z": [2**63, 2**63]},
+        schema_overrides={"z": pl.UInt64},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
 @pytest.mark.parametrize("kind", ["min", "max"])
 @pytest.mark.parametrize(
     ("dtype", "to_value"),

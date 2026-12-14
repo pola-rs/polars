@@ -276,24 +276,6 @@ fn lower_exprs_with_ctx(
     exprs: &[Node],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<(PhysStream, Vec<Node>)> {
-    // We have to catch this case separately, in case all the input independent expressions are elementwise.
-    // TODO: we shouldn't always do this when recursing, e.g. pl.col.a.sum() + 1 will still hit this in the recursion.
-    if exprs
-        .iter()
-        .all(|e| ctx.expr_props.is_input_independent(*e, ctx.expr_arena))
-    {
-        let expr_irs = exprs
-            .iter()
-            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
-            .collect_vec();
-        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
-        let out_exprs = expr_irs
-            .iter()
-            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
-            .collect();
-        return Ok((PhysStream::first(node), out_exprs));
-    }
-
     // Fallback expressions that can directly be applied to the original input.
     let mut fallback_subset = Vec::new();
 
@@ -387,7 +369,9 @@ fn lower_exprs_with_ctx(
                 let first_ir = inner_exprs[0].with_alias(out_name.clone());
                 let out_dtype = first_ir.dtype(input_schema, ctx.expr_arena)?;
                 let mut value_expr_ir = inner_exprs[1].with_alias(out_name.clone());
-                let repeats_expr_ir = inner_exprs[2].clone();
+                let repeats_expr_ir = AExprBuilder::new_from_node(inner_exprs[2].node())
+                    .cast(DataType::UInt64, ctx.expr_arena)
+                    .expr_ir(unique_column_name());
 
                 // Cast the value if necessary.
                 if value_expr_ir.dtype(input_schema, ctx.expr_arena)? != out_dtype {
@@ -476,7 +460,7 @@ fn lower_exprs_with_ctx(
 
                         let mut distinct_out_schema =
                             input_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                        distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
+                        distinct_out_schema.with_column(distinct_name.clone(), DataType::Boolean);
                         let is_first_distinct_node = ctx.phys_sm.insert(PhysNode::new(
                             Arc::new(distinct_out_schema),
                             PhysNodeKind::IsFirstDistinct {
@@ -541,26 +525,27 @@ fn lower_exprs_with_ctx(
 
                 assert_eq!(inner_exprs.len(), 1);
 
-                let input_schema = input.output_schema(ctx.phys_sm);
-
                 let key_name = unique_column_name();
                 let tmp_count_name = unique_column_name();
 
-                let input_expr = &inner_exprs[0];
-                let output_dtype = input_expr.dtype(input_schema, ctx.expr_arena)?.clone();
-                let group_by_output_schema = Arc::new(Schema::from_iter([
-                    (key_name.clone(), output_dtype),
-                    (tmp_count_name.clone(), IDX_DTYPE),
-                ]));
+                let stream = build_select_stream_with_ctx(
+                    input,
+                    &[inner_exprs[0].with_alias(key_name.clone())],
+                    ctx,
+                )?;
 
-                let keys = [input_expr.with_alias(key_name)];
+                let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
+                group_by_output_schema.with_column(tmp_count_name.clone(), IDX_DTYPE);
+                let group_by_output_schema = Arc::new(group_by_output_schema);
+
+                let keys = [AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name)];
                 let aggs = [ExprIR::new(
                     ctx.expr_arena.add(AExpr::Len),
                     OutputName::Alias(tmp_count_name.clone()),
                 )];
 
                 let stream = build_group_by_stream(
-                    input,
+                    stream,
                     &keys,
                     &aggs,
                     group_by_output_schema,
@@ -620,14 +605,21 @@ fn lower_exprs_with_ctx(
                     Field::new(tmp_count_name.clone(), IDX_DTYPE),
                 ]));
 
-                let keys = [input_expr.with_alias(tmp_value_name.clone())];
+                let stream = build_select_stream_with_ctx(
+                    input,
+                    &[input_expr.with_alias(tmp_value_name.clone())],
+                    ctx,
+                )?;
+
+                let keys = [AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena)
+                    .expr_ir(tmp_value_name.clone())];
                 let aggs = [ExprIR::new(
                     ctx.expr_arena.add(AExpr::Len),
                     OutputName::Alias(tmp_count_name.clone()),
                 )];
 
                 let stream = build_group_by_stream(
-                    input,
+                    stream,
                     &keys,
                     &aggs,
                     group_by_output_schema,
@@ -720,7 +712,7 @@ fn lower_exprs_with_ctx(
                 )?;
 
                 let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(tmp_count_name.clone(), IDX_DTYPE);
+                group_by_output_schema.with_column(tmp_count_name.clone(), IDX_DTYPE);
 
                 let keys = [AExprBuilder::col(tmp_value_name.clone(), ctx.expr_arena)
                     .expr_ir(tmp_value_name.clone())];
@@ -816,7 +808,7 @@ fn lower_exprs_with_ctx(
                 )?;
 
                 let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(idx_name.clone(), IDX_DTYPE);
+                group_by_output_schema.with_column(idx_name.clone(), IDX_DTYPE);
 
                 let stream = build_row_idx_stream(stream, idx_name.clone(), None, ctx.phys_sm);
 
@@ -1133,12 +1125,12 @@ fn lower_exprs_with_ctx(
 
                 let output_schema = Schema::from_iter([(
                     value_key.clone(),
-                    DataType::Struct(vec![
+                    DataType::new_struct(vec![
+                        Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
                         Field::new(
                             PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME),
                             value_dtype.clone(),
                         ),
-                        Field::new(PlSmallStr::from_static(RLE_LENGTH_COLUMN_NAME), IDX_DTYPE),
                     ]),
                 )]);
                 let node_key = ctx
@@ -1285,6 +1277,31 @@ fn lower_exprs_with_ctx(
                     ctx,
                 )?;
                 input_streams.insert(row_idx_stream);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
+            #[cfg(feature = "range")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step, dtype }),
+                options: _,
+            } => {
+                assert_eq!(inner_exprs.len(), 2);
+                let start = build_select_stream_with_ctx(input, &inner_exprs[0..1], ctx)?;
+                let end = build_select_stream_with_ctx(input, &inner_exprs[1..2], ctx)?;
+
+                let out_name = unique_column_name();
+                let output_schema = Schema::from_iter([(out_name.clone(), dtype.clone())]);
+                let kind = PhysNodeKind::IntRange {
+                    start,
+                    end,
+                    step,
+                    dtype,
+                };
+                let node_key = ctx
+                    .phys_sm
+                    .insert(PhysNode::new(Arc::new(output_schema), kind));
+                input_streams.insert(PhysStream::first(node_key));
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
@@ -1444,7 +1461,7 @@ fn lower_exprs_with_ctx(
                 let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &[inner], ctx)?;
                 let cast = ctx.expr_arena.add(AExpr::Cast {
                     expr: trans_exprs[0],
-                    dtype: DataType::Struct(Vec::new()),
+                    dtype: DataType::Struct(Default::default()),
                     options: CastOptions::NonStrict,
                 });
                 input_streams.insert(trans_input);
@@ -1859,7 +1876,7 @@ fn lower_exprs_with_ctx(
                     columns: vec![val_name],
                 };
                 let mut output_schema = val_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                output_schema.insert(distinct_name.clone(), DataType::Boolean);
+                output_schema.with_column(distinct_name.clone(), DataType::Boolean);
                 let node = PhysNode::new(Arc::new(output_schema), kind);
                 let is_distinct_node_key = ctx.phys_sm.insert(node);
 
@@ -2474,9 +2491,16 @@ fn lower_exprs_with_ctx(
                 let (func, format_str);
                 match node {
                     AExpr::AnonymousFunction {
-                        function, fmt_str, ..
+                        function,
+                        fmt_str,
+                        output_field,
+                        ..
                     } => {
-                        func = function.clone().materialize()?.into_inner().as_column_udf();
+                        func = function
+                            .clone()
+                            .materialize()?
+                            .into_inner()
+                            .as_column_udf(output_field.dtype());
                         format_str = Some(fmt_str.to_string());
                     },
                     AExpr::Function {
@@ -2509,9 +2533,32 @@ fn lower_exprs_with_ctx(
         }
     }
 
-    if !fallback_subset.is_empty() {
-        let fallback_node = build_fallback_node_with_ctx(input, &fallback_subset, ctx)?;
+    let (independent_fallback, dependent_fallback): (Vec<_>, Vec<_>) =
+        fallback_subset.into_iter().partition(|e| {
+            ctx.expr_props
+                .is_input_independent(e.node(), ctx.expr_arena)
+        });
+    if !independent_fallback.is_empty() {
+        let node = build_input_independent_node_with_ctx(&independent_fallback, ctx)?;
+        input_streams.insert(PhysStream::first(node));
+    }
+    if !dependent_fallback.is_empty() {
+        let fallback_node = build_fallback_node_with_ctx(input, &dependent_fallback, ctx)?;
         input_streams.insert(PhysStream::first(fallback_node));
+    }
+
+    // All expressions are elementwise and input-independent, as only those add no stream.
+    if input_streams.is_empty() {
+        let expr_irs = transformed_exprs
+            .iter()
+            .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
+            .collect_vec();
+        let node = build_input_independent_node_with_ctx(&expr_irs, ctx)?;
+        let out_exprs = expr_irs
+            .iter()
+            .map(|e| ctx.expr_arena.add(AExpr::Column(e.output_name().clone())))
+            .collect();
+        return Ok((PhysStream::first(node), out_exprs));
     }
 
     // Simplify the input nodes (also ensures the original input only occurs
@@ -2606,9 +2653,11 @@ fn build_select_stream_with_ctx(
     exprs: &[ExprIR],
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
+    // Skip the `Select` that would wrap the `InputIndependentSelect` of `lower_exprs_with_ctx`.
     if exprs.iter().all(|e| {
         ctx.expr_props
             .is_input_independent(e.node(), ctx.expr_arena)
+            && ctx.expr_props.is_elementwise(e.node(), ctx.expr_arena)
     }) {
         return Ok(PhysStream::first(build_input_independent_node_with_ctx(
             exprs, ctx,
@@ -2743,7 +2792,7 @@ pub(crate) fn build_hstack_stream_with_ctx(
     {
         let mut output_schema = input_schema.as_ref().clone();
         for expr in exprs {
-            output_schema.insert(
+            output_schema.with_column(
                 expr.output_name().clone(),
                 expr.dtype(input_schema, ctx.expr_arena)?
                     .clone()
@@ -2793,8 +2842,8 @@ pub(crate) fn input_height_expr(input_schema: &Schema, expr_arena: &mut Arena<AE
 
         // repeat(lit({}), len()), where len() counts all rows of the input.
         let value = expr_arena.add(AExpr::Literal(LiteralValue::Scalar(Scalar::new(
-            DataType::Struct(vec![]),
-            AnyValue::StructOwned(Box::new((vec![], vec![]))),
+            DataType::Struct(Default::default()),
+            AnyValue::StructOwned(Box::new((vec![], Default::default()))),
         ))));
         let n = expr_arena.add(AExpr::Len);
         AExpr::Function {

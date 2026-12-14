@@ -13,8 +13,9 @@ use polars_core::prelude::{
 use polars_core::scalar::Scalar;
 use polars_core::series::Series;
 use polars_core::utils::polars_arrow::array::{Array, Utf8ViewArray, View};
-use polars_core::utils::polars_arrow::bitmap::{Bitmap, MutableBitmap};
-use polars_error::PolarsResult;
+use polars_core::utils::polars_arrow::bitmap::Bitmap;
+use polars_core::utils::polars_arrow::bitmap::bitmask::BitMask;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_io::RowIndex;
 use polars_io::predicates::{DynamicPredicateSource, PhysicalIoExpr, ScanIOPredicate};
 use polars_io::prelude::_internal::canonicalize_parquet_maps;
@@ -220,7 +221,7 @@ impl RowGroupDecoder {
                     .iter()
                     .enumerate()
                     .filter(|&(i, _)| !self.is_dropped(Source::Field(i)))
-                    .map(|(_, p)| Column::new_empty(p.output_name().clone(), &p.output_dtype())),
+                    .map(|(_, p)| Column::new_empty(p.output_name().clone(), p.output_dtype())),
             )
             .collect();
         unsafe { DataFrame::new_unchecked(0, columns) }
@@ -471,7 +472,7 @@ fn decode_column(
             Column::full_null(
                 arrow_field.name.clone(),
                 expected_num_rows,
-                &DataType::from_arrow_field(arrow_field),
+                &DataType::from_arrow_field(arrow_field)?,
             ),
             Bitmap::default(),
         ));
@@ -496,7 +497,7 @@ fn decode_column(
         try_decode_dictionary_column(arrow_field, &columns_to_deserialize, filter.clone())?
     {
         if !skip_num_rows_check {
-            assert_eq!(column.len(), expected_num_rows);
+            check_num_rows(&arrow_field.name, column.len(), expected_num_rows)?;
         }
         return Ok((column, pred_true_mask));
     }
@@ -509,20 +510,13 @@ fn decode_column(
 
     if !skip_num_rows_check {
         let num_rows = arrays.iter().map(|array| array.len()).sum::<usize>();
-        assert_eq!(num_rows, expected_num_rows);
+        check_num_rows(&arrow_field.name, num_rows, expected_num_rows)?;
     }
 
     let mut series = Series::try_from((arrow_field, arrays))?;
     canonicalize_parquet_maps(&mut series)?;
 
-    if let Some(col_idxs) = row_group_data
-        .row_group_metadata
-        .columns_idxs_under_root_iter(&arrow_field.name)
-    {
-        if col_idxs.len() == 1 {
-            try_set_sorted_flag(&mut series, col_idxs[0], &row_group_data.sorting_map);
-        }
-    }
+    try_set_sorted_flag(&mut series, &row_group_data.row_group_metadata);
 
     // TODO: Also load in the metadata.
 
@@ -1176,14 +1170,44 @@ fn compose_masks(outer: &Bitmap, inner: &Bitmap) -> Bitmap {
     if inner.unset_bits() == 0 {
         return outer.clone();
     }
-    let mut out = MutableBitmap::from_len_zeroed(outer.len());
-    for (idx, keep) in outer.true_idx_iter().zip(inner.iter()) {
-        if keep {
-            // SAFETY: `idx` indexes `outer`, which has the same length as `out`.
-            unsafe { out.set_unchecked(idx, true) };
-        }
+    let outer_mask = BitMask::from_bitmap(outer);
+    let inner_mask = BitMask::from_bitmap(inner);
+    let fast_pdep = polars_utils::cpuid::has_fast_bmi2();
+    let mut out: Vec<u8> = Vec::with_capacity(outer.len().div_ceil(32) * 4);
+    let mut inner_idx = 0;
+    for idx in (0..outer.len()).step_by(32) {
+        let word = outer_mask.get_u32(idx);
+        let bits = inner_mask.get_u32(inner_idx);
+        inner_idx += word.count_ones() as usize;
+        let composed = if word == u32::MAX {
+            bits
+        } else {
+            deposit_u32(bits, word, fast_pdep)
+        };
+        out.extend_from_slice(&composed.to_le_bytes());
     }
-    out.freeze()
+    Bitmap::from_u8_vec(out, outer.len())
+}
+
+/// Places the low bits of `bits` at the set bits of `mask`, lowest first.
+#[inline(always)]
+fn deposit_u32(mut bits: u32, mut mask: u32, fast_pdep: bool) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if fast_pdep {
+        // SAFETY: `has_fast_bmi2` is only true when BMI2 is available.
+        return unsafe { std::arch::x86_64::_pdep_u32(bits, mask) };
+    }
+    let _ = fast_pdep;
+    let mut out = 0;
+    while mask != 0 {
+        let lowest = mask.isolate_lowest_one();
+        if bits & 1 != 0 {
+            out |= lowest;
+        }
+        bits >>= 1;
+        mask &= mask - 1;
+    }
+    out
 }
 
 fn decode_column_prefiltered(
@@ -1197,7 +1221,7 @@ fn decode_column_prefiltered(
         return Ok(Column::full_null(
             arrow_field.name.clone(),
             expected_num_rows,
-            &DataType::from_arrow_field(arrow_field),
+            &DataType::from_arrow_field(arrow_field)?,
         ));
     };
 
@@ -1214,20 +1238,14 @@ fn decode_column_prefiltered(
         })
         .collect::<PolarsResult<Vec<_>>>()?;
 
-    let prefilter = !arrow_field.dtype.is_nested()
-        || matches!(arrow_field.dtype, ArrowDataType::Dictionary(..));
+    let deserialize_filter = Some(Filter::Mask(mask_bitmap.clone()));
 
-    let deserialize_filter =
-        prefilter.then(|| polars_parquet::read::Filter::Mask(mask_bitmap.clone()));
-
-    if prefilter
-        && let Some((column, _)) = try_decode_dictionary_column(
-            arrow_field,
-            &columns_to_deserialize,
-            deserialize_filter.clone(),
-        )?
-    {
-        assert_eq!(column.len(), expected_num_rows);
+    if let Some((column, _)) = try_decode_dictionary_column(
+        arrow_field,
+        &columns_to_deserialize,
+        deserialize_filter.clone(),
+    )? {
+        check_num_rows(&arrow_field.name, column.len(), expected_num_rows)?;
         return Ok(column);
     }
 
@@ -1239,30 +1257,26 @@ fn decode_column_prefiltered(
 
     let mut series = Series::try_from((arrow_field, array))?;
 
-    if let Some(col_idxs) = row_group_data
-        .row_group_metadata
-        .columns_idxs_under_root_iter(&arrow_field.name)
-    {
-        if col_idxs.len() == 1 {
-            try_set_sorted_flag(&mut series, col_idxs[0], &row_group_data.sorting_map);
-        }
-    }
+    try_set_sorted_flag(&mut series, &row_group_data.row_group_metadata);
 
-    let mut series = if !prefilter {
-        let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, mask_bitmap.clone());
-        series.filter(&mask)?
-    } else {
-        series
-    };
-
-    // Done after the filter so that discarded rows cost nothing.
     canonicalize_parquet_maps(&mut series)?;
 
-    assert_eq!(series.len(), expected_num_rows);
+    check_num_rows(&arrow_field.name, series.len(), expected_num_rows)?;
 
     Ok(series.into_column())
 }
 
+/// A column chunk with other than the expected number of rows is out of specification.
+fn check_num_rows(name: &str, num_rows: usize, expected_num_rows: usize) -> PolarsResult<()> {
+    polars_ensure!(
+        num_rows == expected_num_rows,
+        ComputeError: "parquet column '{}' has {} rows where {} were expected",
+        name, num_rows, expected_num_rows
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn test_calc_cols_per_thread() {
@@ -1297,5 +1311,48 @@ mod tests {
             ],
             [usize::MAX, usize::MAX, 1, 1],
         )
+    }
+
+    use super::{Bitmap, compose_masks, deposit_u32};
+
+    fn compose_masks_reference(outer: &Bitmap, inner: &Bitmap) -> Vec<bool> {
+        let mut inner = inner.iter();
+        outer.iter().map(|o| o && inner.next().unwrap()).collect()
+    }
+
+    #[test]
+    fn test_compose_masks() {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [1, 31, 32, 33, 64, 100, 1000] {
+            for density in [0, 1, 2, 4, 8] {
+                // Set bits around both slices must not leak into the result.
+                let outer: Bitmap = (0..len + 3)
+                    .map(|_| next() % 8 < density)
+                    .chain(std::iter::repeat_n(true, 7))
+                    .collect();
+                let outer = outer.sliced(3, len);
+                let inner: Bitmap = (0..outer.set_bits() + 5)
+                    .map(|_| next() % 2 == 0)
+                    .chain(std::iter::repeat_n(true, 7))
+                    .collect();
+                let inner = inner.sliced(5, outer.set_bits());
+                let out = compose_masks(&outer, &inner);
+                assert_eq!(out.len(), len);
+                assert_eq!(
+                    out.iter().collect::<Vec<_>>(),
+                    compose_masks_reference(&outer, &inner)
+                );
+            }
+        }
+        for fast_pdep in [false, polars_utils::cpuid::has_fast_bmi2()] {
+            assert_eq!(deposit_u32(0b1011, 0b1111_0000, fast_pdep), 0b1011_0000);
+            assert_eq!(deposit_u32(0b110, 0b1010_0001, fast_pdep), 0b1010_0000);
+        }
     }
 }

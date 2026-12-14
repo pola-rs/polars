@@ -452,7 +452,7 @@ impl<T: TotalOrd> TotalOrd for Option<T> {
     fn tot_le(&self, other: &Self) -> bool {
         match (self, other) {
             (Some(_), None) => false,
-            (Some(a), Some(b)) => a.tot_lt(b),
+            (Some(a), Some(b)) => a.tot_le(b),
             _ => true,
         }
     }

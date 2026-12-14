@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_utils::python_function::PythonFunction;
 #[cfg(feature = "ir_serde")]
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,9 @@ pub struct PythonOptions {
     /// The generator should produce Polars DataFrame's.
     pub scan_fn: Option<PythonFunction>,
     /// Schema of the file.
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     /// Schema the reader will produce when the file is read.
-    pub output_schema: Option<SchemaRef>,
+    pub output_schema: Option<Arc<Schema>>,
     // Projected column names.
     pub with_columns: Option<Arc<[PlSmallStr]>>,
     // Which interface is the python function.

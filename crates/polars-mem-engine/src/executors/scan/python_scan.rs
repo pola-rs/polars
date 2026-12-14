@@ -15,7 +15,7 @@ pub(crate) struct PythonScanExec {
 
 impl PythonScanExec {
     /// Get the output schema. E.g. the schema the plugins produce, not consume.
-    fn get_schema(&self) -> &SchemaRef {
+    fn get_schema(&self) -> &Arc<Schema> {
         self.options
             .output_schema
             .as_ref()
@@ -114,7 +114,7 @@ impl Executor for PythonScanExec {
                             |_| polars_err!(ComputeError: "expected tuple got {}", generator_init),
                         )?;
                         let can_parse_predicate = generator_init.get_item(1).map_err(
-                            |_| polars_err!(ComputeError: "expected tuple got {}", generator),
+                            |_| polars_err!(ComputeError: "expected tuple got {}", generator_init),
                         )?;
                         let can_parse_predicate = can_parse_predicate.extract::<bool>().map_err(
                             |_| polars_err!(ComputeError: "expected bool got {}", can_parse_predicate),

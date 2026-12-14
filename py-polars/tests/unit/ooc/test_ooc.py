@@ -69,3 +69,21 @@ def test_ooc_spill_multiple_queries(
         capfd.readouterr()
         assert_frame_equal(q.collect(engine="streaming"), expected)
         _assert_spill_reload_clean(capfd.readouterr().err, f"query {i}")
+
+
+@pytest.mark.write_disk
+def test_ooc_min_free_disk_aborts_query(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_SORT_PARTITION_THRESHOLD_BYTES", "1")
+    plmonkeypatch.setenv("POLARS_SORT_TARGET_BUCKET_BYTES", "1024")
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "0")
+    plmonkeypatch.setenv("POLARS_OOC_SPILL_MIN_BYTES", "1")
+    plmonkeypatch.setenv("POLARS_OOC_DRIFT_THRESHOLD", "0")
+    plmonkeypatch.setenv("POLARS_OOC_SPILL_DIR", str(tmp_path))
+    # More than any disk has free.
+    plmonkeypatch.setenv("POLARS_OOC_MIN_FREE_DISK_MB", str(10**15))
+
+    q = pl.LazyFrame({"a": range(100_000)}).sort("a", descending=True)
+    with pytest.raises(pl.exceptions.ComputeError, match="out of disk space"):
+        q.collect(engine="streaming")

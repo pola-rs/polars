@@ -283,9 +283,11 @@ impl<Args: PlanCallbackArgs, Out: PlanCallbackOut> PlanCallback<Args, Out> {
     pub fn call(&self, args: Args) -> PolarsResult<Out> {
         match self {
             #[cfg(feature = "python")]
-            Self::Python(pyfn) => pyo3::Python::attach(|py| {
-                let out = Out::from_pyany(pyfn.call1(py, (args.into_pyany(py)?,))?, py)?;
-                Ok(out)
+            Self::Python(pyfn) => polars_core::runtime::ASYNC.block_in_place(|| {
+                pyo3::Python::attach(|py| {
+                    let out = Out::from_pyany(pyfn.call1(py, (args.into_pyany(py)?,))?, py)?;
+                    Ok(out)
+                })
             }),
             Self::Rust(f) => f(args),
         }

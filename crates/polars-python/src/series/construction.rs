@@ -99,7 +99,7 @@ impl PySeries {
         let arr = numpy_array_to_arrow(array);
         if nan_is_null {
             py.enter_polars_series(|| {
-                let validity = polars_compute::nan::is_not_nan(arr.values());
+                let validity = polars_compute::nonfinite::is_not_nan(arr.values());
                 Ok(Series::from_array(name.into(), arr.with_validity(validity)))
             })
         } else {
@@ -117,7 +117,7 @@ impl PySeries {
         let arr = numpy_array_to_arrow(array);
         if nan_is_null {
             py.enter_polars_series(|| {
-                let validity = polars_compute::nan::is_not_nan(arr.values());
+                let validity = polars_compute::nonfinite::is_not_nan(arr.values());
                 Ok(Series::from_array(name.into(), arr.with_validity(validity)))
             })
         } else {
@@ -135,7 +135,7 @@ impl PySeries {
         let arr = numpy_array_to_arrow(array);
         if nan_is_null {
             py.enter_polars_series(|| {
-                let validity = polars_compute::nan::is_not_nan(arr.values());
+                let validity = polars_compute::nonfinite::is_not_nan(arr.values());
                 Ok(Series::from_array(name.into(), arr.with_validity(validity)))
             })
         } else {
@@ -402,9 +402,20 @@ impl PySeries {
     }
 
     #[staticmethod]
-    fn new_null(name: &str, values: &Bound<PyAny>, _strict: bool) -> PyResult<Self> {
-        let len = values.len()?;
-        Ok(Series::new_null(name.into(), len).into())
+    fn new_null(name: &str, values: &Bound<PyAny>, strict: bool) -> PyResult<Self> {
+        if strict {
+            for v in values.try_iter()? {
+                let v = v?;
+                if !v.is_none() {
+                    return Err(PyTypeError::new_err(format!(
+                        "unexpected value while building Series of type Null; found value of type {}: {}",
+                        v.get_type().name()?,
+                        v.repr()?
+                    )));
+                }
+            }
+        }
+        Ok(Series::new_null(name.into(), values.len()?).into())
     }
 
     #[staticmethod]

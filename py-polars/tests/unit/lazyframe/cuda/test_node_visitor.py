@@ -169,6 +169,31 @@ def test_node_traverse_parquet_decryption_not_implemented(tmp_path: Path) -> Non
         q._ldf.visit().view_current_node()
 
 
+@pytest.mark.write_disk
+def test_node_traverse_iceberg_equality_deletes_not_implemented(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    from tests.unit.io.test_scan_row_deletion import (
+        _iceberg_parquet,
+        _iceberg_schema,
+        _scan_with_equality_deletes,
+    )
+
+    source = _iceberg_parquet(tmp_path / "d.parquet", id=(1, pa.array([1, 2])))
+    delete = _iceberg_parquet(tmp_path / "e.parquet", id=(1, pa.array([2])))
+    schema = _iceberg_schema(id=(1, pa.int64()))
+    q = _scan_with_equality_deletes(
+        [source], schema, [(schema, None, [(delete, 2)])], {0: (1, [0])}
+    )
+
+    node = q._ldf.visit().view_current_node()
+    # A visitor that only applied the position deletes would return deleted rows.
+    with pytest.raises(NotImplementedError, match="iceberg equality deletes"):
+        _ = node.file_options.deletion_files
+
+
 @pytest.mark.parametrize("partitioned", [False, True])
 def test_node_traverse_parquet_encryption_not_implemented(
     tmp_path: Path, partitioned: bool
@@ -902,7 +927,9 @@ def test_row_encode_unordered_expr_visitor() -> None:
         (b"", True, True, False),
     ],
 )
+@pytest.mark.parametrize("plugin_module", [None, "polars_test_visitor_pkg._internal"])
 def test_ffi_plugin_expr_visitor(
+    plugin_module: str | None,
     kwargs: bytes,
     is_elementwise: bool,
     changes_length: bool,
@@ -914,6 +941,7 @@ def test_ffi_plugin_expr_visitor(
     expr = wrap_expr(
         register_plugin_function(
             plugin_path="plugins/libvisitor.so",
+            plugin_module=plugin_module,
             function_name="score",
             args=[pl.col("x")._pyexpr],
             kwargs=kwargs,
