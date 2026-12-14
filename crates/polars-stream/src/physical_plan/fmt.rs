@@ -1,6 +1,7 @@
 use std::fmt::Write;
+use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_defs::join::JoinArgs;
 use polars_defs::time::group_by::ClosedWindow;
 #[cfg(feature = "dynamic_group_by")]
@@ -178,7 +179,7 @@ fn fmt_join_label(base_label: &str, left_on: &str, right_on: &str, args: &JoinAr
     label
 }
 
-fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&SchemaRef>, node: &PhysNode) {
+fn fmt_join_projection(label: &mut String, pre_drop_schema: Option<&Arc<Schema>>, node: &PhysNode) {
     if let Some(schema) = pre_drop_schema {
         let kept = node.output_schema(0);
         write!(
@@ -650,6 +651,8 @@ fn visualize_plan_rec(
             predicate_file_skip_applied: _,
             hive_parts,
             include_file_paths,
+            file_row_position,
+            source_metadata,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -702,6 +705,14 @@ fn visualize_plan_rec(
 
             if let Some(col_name) = include_file_paths {
                 write!(f, "\nfile path column: {col_name}").unwrap();
+            }
+
+            if let Some(col_name) = file_row_position {
+                write!(f, "\nfile row position column: {col_name}").unwrap();
+            }
+
+            if let Some(file_ids) = &source_metadata.file_ids {
+                write!(f, "\nfile id column: {}", file_ids.name).unwrap();
             }
 
             if let Some(pre_slice) = pre_slice {

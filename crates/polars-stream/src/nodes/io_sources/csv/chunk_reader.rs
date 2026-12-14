@@ -2,7 +2,7 @@ use std::iter::Iterator;
 use std::sync::Arc;
 
 use polars_core::prelude::Field;
-use polars_core::schema::{SchemaExt, SchemaRef};
+use polars_core::schema::{Schema, SchemaExt};
 use polars_error::{PolarsResult, polars_bail, polars_warn};
 use polars_io::prelude::_csv_read_internal::{
     NullValuesCompiled, cast_columns, prepare_csv_schema, read_chunk,
@@ -15,7 +15,7 @@ use crate::nodes::compute_node_prelude::*;
 
 #[derive(Default)]
 pub(super) struct ChunkReader {
-    reader_schema: SchemaRef,
+    reader_schema: Arc<Schema>,
     parse_options: Arc<CsvParseOptions>,
     fields_to_cast: Vec<Field>,
     ignore_errors: bool,
@@ -27,7 +27,7 @@ pub(super) struct ChunkReader {
 impl ChunkReader {
     pub(super) fn try_new(
         options: Arc<CsvReadOptions>,
-        mut reader_schema: SchemaRef,
+        mut reader_schema: Arc<Schema>,
         projection: Vec<usize>,
     ) -> PolarsResult<Self> {
         let mut fields_to_cast: Vec<Field> = options.fields_to_cast.clone();

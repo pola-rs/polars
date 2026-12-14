@@ -388,7 +388,7 @@ pub(super) fn join(s: &[Column], ignore_nulls: bool) -> PolarsResult<Column> {
 #[cfg(feature = "dtype-array")]
 pub(super) fn to_array(s: &Column, width: usize) -> PolarsResult<Column> {
     if let DataType::List(inner) = s.dtype() {
-        s.cast(&DataType::Array(inner.clone(), width))
+        s.cast_with_options(&DataType::Array(inner.clone(), width), CastOptions::Strict)
     } else {
         polars_bail!(ComputeError: "expected List dtype, got {}", s.dtype())
     }

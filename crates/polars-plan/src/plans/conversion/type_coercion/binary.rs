@@ -203,7 +203,10 @@ pub(super) fn coerced_binop_dtype(
             err_date_str_compare()?
         },
         #[cfg(feature = "dtype-time")]
-        (Time | Unknown(UnknownKind::Str), String, op) if op.is_comparison_or_bitwise() => {
+        (Time, String | Unknown(UnknownKind::Str), op)
+        | (String | Unknown(UnknownKind::Str), Time, op)
+            if op.is_comparison_or_bitwise() =>
+        {
             err_date_str_compare()?
         },
         // structs can be arbitrarily nested, leave the complexity to the caller for now.

@@ -1,8 +1,9 @@
-//! Host functions of `iceberg.v1`: storage over `PolarsObjectStore`, executed on the Polars IO
-//! runtime.
+//! Host functions of the Iceberg plugin contracts (`iceberg.v2` uses those of `iceberg.v1`):
+//! storage over `PolarsObjectStore`, executed on the Polars IO runtime, and the call of a plugin.
 use std::ffi::c_void;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use object_store::ObjectStoreExt;
@@ -22,7 +23,7 @@ use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use crate::io::iceberg_plugin::metadata_cache::{ScopedMetadataCache, is_cacheable};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
-pub(super) struct HostCtx {
+struct HostCtx {
     /// `storage_options` and credential provider of the scan.
     pub cloud_options: Option<CloudOptions>,
     pub metadata_cache: Option<ScopedMetadataCache>,
@@ -322,4 +323,77 @@ unsafe extern "C" fn storage_head(
             Ok(meta.size)
         })
     })
+}
+
+/// Call a plugin's `plan` with the host functions. Blocks; must be called without the GIL.
+pub(super) fn call_plugin<O>(
+    plugin_name: &str,
+    verbose: bool,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+    plan: impl FnOnce(&Host) -> FfiResult<O>,
+) -> PolarsResult<O> {
+    let ctx = HostCtx {
+        cloud_options,
+        metadata_cache,
+        io_error_kinds: Default::default(),
+    };
+    let host = ctx.host();
+
+    let output = plan(&host).into_result().map_err(|e| {
+        let io_kind = ctx.io_error_kinds.kind_of(&e.message());
+        ffi_to_polars_err(e, plugin_name, io_kind)
+    })?;
+
+    if verbose && let Some(c) = &ctx.metadata_cache {
+        // Same message as the PyIceberg planner.
+        eprintln!(
+            "IcebergScanResolver: to_dataset_scan(): metadata file cache: hits: {}, misses: {}, \
+            cached bytes: {}",
+            c.stats.hits.load(Ordering::Relaxed),
+            c.stats.misses.load(Ordering::Relaxed),
+            c.cache.total_bytes(),
+        );
+    }
+
+    Ok(output)
+}
+
+fn ffi_to_polars_err(
+    e: FfiError,
+    plugin: &str,
+    io_kind: Option<std::io::ErrorKind>,
+) -> PolarsError {
+    if e.kind() == FfiErrorKind::INVALID_INPUT {
+        // Invalid user input (e.g. an unknown snapshot ID) is reported as a `ValueError` with the
+        // plugin's message, like the parameter errors of the PyIceberg planner.
+        return pyo3::exceptions::PyValueError::new_err(e.message()).into();
+    }
+    if e.kind() == FfiErrorKind::NOT_IMPLEMENTED {
+        // Unsupported table features (e.g. non-Parquet files) are raised as `NotImplementedError`,
+        // on which `IcebergScanResolver` falls back to PyIceberg unless the plugin is required.
+        return pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "{plugin}: {}",
+            e.message()
+        ))
+        .into();
+    }
+    let io_kind = match e.kind() {
+        FfiErrorKind::NOT_FOUND => Some(std::io::ErrorKind::NotFound),
+        // Storage errors keep their Python exception type (e.g. `PermissionError`), as with the
+        // PyIceberg planner.
+        FfiErrorKind::IO => Some(
+            io_kind
+                .filter(|k| *k != std::io::ErrorKind::NotFound)
+                .unwrap_or(std::io::ErrorKind::Other),
+        ),
+        _ => None,
+    };
+    if let Some(kind) = io_kind {
+        return std::io::Error::new(kind, format!("{plugin}: {}", e.message())).into();
+    }
+    polars_err!(
+        ComputeError: "{} failed ({}): {}",
+        plugin, e.kind().name(), e.message()
+    )
 }

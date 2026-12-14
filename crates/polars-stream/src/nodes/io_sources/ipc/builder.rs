@@ -4,7 +4,7 @@ use polars_arrow::io::ipc::read::FileMetadata;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 #[cfg(feature = "ipc")]
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
@@ -29,7 +29,7 @@ pub struct IpcReaderBuilder {
     pub field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection`. The pruned struct columns are
     /// checked against it as if read whole, so that the cast policies raise as they would then.
-    pub scan_schema: Option<SchemaRef>,
+    pub scan_schema: Option<Arc<Schema>>,
     pub pipeline_budget: std::sync::OnceLock<PipelineBudget>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,

@@ -756,6 +756,14 @@ def test_series_from_numpy_temporal_scalars_generic_unit() -> None:
         pl.Series([np.timedelta64(1)])
 
 
+def test_series_null_dtype_strict() -> None:
+    with pytest.raises(TypeError, match="type Null"):
+        pl.Series([None, "ALICE"], dtype=pl.Null)
+
+    s = pl.Series([None, "ALICE"], dtype=pl.Null, strict=False)
+    assert_series_equal(s, pl.Series([None, None], dtype=pl.Null))
+
+
 def test_series_from_numpy_temporal_scalars_14380() -> None:
     arr = np.array(["2020-08-21"], dtype="datetime64")
     s = pl.Series("date", list(arr))

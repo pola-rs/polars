@@ -3073,3 +3073,171 @@ def test_exists_in_derived_table_reads_outer(
     )
     res = ctx.execute(query).collect(engine=engine)
     assert sorted(res.rows(), key=str) == expected
+
+
+_AGGREGATES_31464 = [
+    "COUNT(*)",
+    "COUNT(*) FILTER (WHERE FALSE)",
+    "COUNT(1 + 1)",
+    "COUNT(NULL)",
+    "COUNT(DISTINCT 1)",
+    "COUNT(DISTINCT c.n) FILTER (WHERE c.b)",
+    "COUNT_IF(c.b)",
+    "COUNT_IF(TRUE)",
+    "APPROX_COUNT_DISTINCT(c.n)",
+    "APPROX_COUNT_DISTINCT(1)",
+    "APPROX_COUNT_DISTINCT(c.n) FILTER (WHERE c.b)",
+    "TOTAL(c.x)",
+    "TOTAL(1)",
+    "SUM(c.n)",
+    "SUM(1)",
+    "AVG(c.x)",
+    "MIN(c.x)",
+    "MAX(c.s)",
+    "MAX(1) FILTER (WHERE c.b)",
+    "MEDIAN(c.x)",
+    "STDDEV(c.x)",
+    "VARIANCE(c.x)",
+    "BOOL_AND(c.b)",
+    "BOOL_OR(c.b)",
+    "FIRST(c.x ORDER BY c.x)",
+    "LAST(c.x ORDER BY c.x)",
+    "FIRST_VALUE(c.x ORDER BY c.x DESC)",
+    "ANY_VALUE(1)",
+    "ARRAY_AGG(c.x ORDER BY c.x)",
+    "STRING_AGG(c.s, ',' ORDER BY c.s)",
+    "STRING_AGG('z', ',')",
+    "MAX_BY(c.s, c.x)",
+    "MIN_BY(c.s, c.x) FILTER (WHERE c.b)",
+    "CORR(c.x, c.n)",
+    "COVAR_POP(c.x, c.n)",
+    "COVAR_SAMP(c.x, c.n)",
+    "QUANTILE_CONT(c.x, 0.5)",
+    "QUANTILE_DISC(c.x, 0.5)",
+    "QUANTILE_CONT(c.x, 0.5) FILTER (WHERE c.b)",
+    "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c.x)",
+    "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY c.x)",
+    "APPROX_QUANTILE(c.x, 0.5)",
+    "TYPEOF(MAX(c.x))",
+    "TYPEOF(COUNT(*))",
+]
+
+
+@pytest.mark.parametrize("aggregate", _AGGREGATES_31464)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_correlated_aggregate_over_no_rows_31464(
+    aggregate: str, engine: EngineType
+) -> None:
+    # An outer row gets the subquery run on its own for that row, also when it
+    # has no inner rows.
+    frames = {
+        "p": pl.DataFrame({"id": [1, 2, 3, None]}, schema={"id": pl.Int64}),
+        "c": pl.DataFrame(
+            {
+                "g": [1, 1, 1, 2, None],
+                "x": [1.0, 2.0, 4.0, 5.0, 7.0],
+                "n": [1, 3, 3, 2, 5],
+                "s": ["a", "b", "c", "d", "e"],
+                "b": [True, False, True, False, True],
+            }
+        ),
+    }
+    ctx = pl.SQLContext(frames)
+    for proj in (aggregate, f"CASE WHEN COUNT(*) >= 0 THEN {aggregate} END"):
+        for corr in ("c.g = {}", "c.g < {}", "c.g <> {}"):
+            values = pl.concat(
+                [
+                    ctx.execute(
+                        f"SELECT {proj} AS v FROM c WHERE {corr.format(key)}"
+                    ).collect(engine=engine)
+                    for key in ("1", "2", "3", "NULL")
+                ],
+                how="vertical_relaxed",
+            )
+            expected = pl.concat([frames["p"], values], how="horizontal")
+            subquery = f"(SELECT {proj} FROM c WHERE {corr.format('p.id')})"
+            result = ctx.execute(
+                f"SELECT id, {subquery} AS v FROM p ORDER BY id NULLS LAST"
+            ).collect(engine=engine)
+            assert_frame_equal(result, expected)
+            result = ctx.execute(
+                f"SELECT id FROM p WHERE {subquery} IS NULL ORDER BY id NULLS LAST"
+            ).collect(engine=engine)
+            assert_frame_equal(
+                result, expected.filter(pl.col("v").is_null()).select("id")
+            )
+
+
+@pytest.mark.parametrize(
+    ("proj", "expected"),
+    [
+        ("APPROX_COUNT_DISTINCT(c.x) + COUNT(*)", [4, 2, 0]),
+        ("COALESCE(QUANTILE_CONT(c.x, 0.5), 0) + COUNT(*)", [3.5, 6.0, 0.0]),
+        ("QUANTILE_CONT(c.x, 0.5)", [1.5, 5.0, None]),
+        (
+            "COALESCE(MAX_BY(c.s, c.x), 'none') || ':' || COUNT(*)",
+            ["b:2", "c:1", "none:0"],
+        ),
+        ("COUNT(*) FILTER (WHERE c.x > 1)", [1, 1, 0]),
+        ("COUNT(DISTINCT 1)", [1, 1, 0]),
+        ("MAX_BY(c.s, c.x)", ["b", "c", None]),
+    ],
+)
+def test_correlated_function_aggregate_31464(proj: str, expected: list[Any]) -> None:
+    assert_sql_matches(
+        {
+            "p": pl.DataFrame({"id": [1, 2, 3]}),
+            "c": pl.DataFrame(
+                {"g": [1, 1, 2], "x": [1.0, 2.0, 5.0], "s": ["a", "b", "c"]}
+            ),
+        },
+        query=f"SELECT id, (SELECT {proj} FROM c WHERE c.g = p.id) AS n FROM p ORDER BY id",
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1, 2, 3], "n": expected},
+    )
+
+
+def test_correlated_narrowing_cast_of_count_31464() -> None:
+    # The cast runs after the fill: a matched group of 128 rows overflows to NULL,
+    # an outer row without inner rows gets 0.
+    frames = {"p": pl.DataFrame({"id": [1, 2]}), "c": pl.DataFrame({"g": [1] * 128})}
+    assert_sql_matches(
+        frames,
+        query="""
+          SELECT id, (SELECT TRY_CAST(COUNT(*) AS TINYINT) FROM c WHERE c.g = p.id) AS n
+          FROM p ORDER BY id
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1, 2], "n": [None, 0]},
+    )
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c.x)",
+        "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY c.x)",
+        "QUANTILE_CONT(c.x, 0.5)",
+    ],
+)
+def test_nested_correlated_function_aggregate_31464(aggregate: str) -> None:
+    assert_sql_matches(
+        {
+            "p": pl.DataFrame({"id": [1, 2, 3]}),
+            "c": pl.DataFrame({"g": [1, 1, 2], "x": [1.0, 2.0, 5.0]}),
+            "d": pl.DataFrame({"y": [10, 20]}),
+        },
+        query=f"""
+          SELECT id FROM p
+          WHERE EXISTS (
+            SELECT 1 FROM d
+            WHERE d.y / 10.0 > (SELECT {aggregate} FROM c WHERE c.g = p.id)
+          )
+          ORDER BY id
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1]},
+    )

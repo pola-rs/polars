@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use polars::io::utils::file::{Writable, WritableTrait};
 use polars::prelude::{
     CompatLevel, CsvWriterOptions, DataFrame, DataType, FileWriteFormat, IdxSize,
-    NDJsonWriterOptions, ParquetWriteOptions, PolarsResult, SchemaExt, SchemaRef, SinkTarget,
+    NDJsonWriterOptions, ParquetWriteOptions, PolarsResult, Schema, SchemaExt, SinkTarget,
     SpecialEq, polars_bail, polars_ensure,
 };
 use polars_arrow::io::ipc::write::{StreamWriter as ArrowStream, WriteOptions};
@@ -76,7 +76,7 @@ pub enum Event {
     /// A statement begins.
     Statement { kind: StatementKind },
     /// The columns of the result.
-    Schema(SchemaRef),
+    Schema(Arc<Schema>),
     /// A batch of result rows.
     Rows(DataFrame),
     /// The statement succeeded.
@@ -332,7 +332,7 @@ impl<O: Write, E: Write> Printer<O, E> {
         Ok(())
     }
 
-    fn start_result(&self, schema: &SchemaRef) -> PolarsResult<ResultWriter<O>> {
+    fn start_result(&self, schema: &Arc<Schema>) -> PolarsResult<ResultWriter<O>> {
         let out = self.out.clone();
         Ok(match self.format {
             Format::Preview | Format::Table => ResultWriter::Table {

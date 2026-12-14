@@ -263,7 +263,7 @@ impl ToArrowConverter {
 
                 self.attach_pl_field_metadata(
                     struct_fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|x| x.dtype())
                         .zip(arrow_struct_fields.iter_mut()),
                 );
@@ -271,7 +271,7 @@ impl ToArrowConverter {
                 let values: Vec<ArrayRef> = arr
                     .values()
                     .iter()
-                    .zip(struct_fields.iter())
+                    .zip(struct_fields.iter_field_refs())
                     .zip(arrow_struct_fields.iter())
                     .map(|((values, pl_field), arrow_field)| {
                         self.array_to_arrow(

@@ -138,7 +138,10 @@ with ``ORDER BY``, this keeps the first row per group according to the given ord
 
 .. note::
 
-   ``DISTINCT ON`` only supports column names (not arbitrary expressions).
+   ``DISTINCT ON`` expressions follow the rules of ``ORDER BY`` items: an output name or
+   ordinal refers to that output, any other expression to the input columns. Aggregates
+   are not supported as keys; in an aggregate query, a key must be an output name, an
+   ordinal, or an expression over columns named in ``GROUP BY``.
 
 **Example:**
 

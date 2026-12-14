@@ -9,7 +9,7 @@ use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, PlHashSet, PlIndexMap, PlIndexSet};
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_expr::prelude::{PhysicalExpr, phys_expr_to_io_expr};
 use polars_io::predicates::{
@@ -116,14 +116,14 @@ impl fmt::Debug for ScanPredicate {
 /// Helper to implement [`SkipBatchPredicate`].
 struct SkipBatchPredicateHelper {
     skip_batch_predicate: Arc<dyn PhysicalExpr>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 impl ScanPredicate {
     /// Create a predicate to skip batches using statistics.
     pub(crate) fn to_dyn_skip_batch_predicate(
         &self,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     ) -> Option<Arc<dyn SkipBatchPredicate>> {
         let skip_batch_predicate = self.skip_batch_predicate.as_ref()?.clone();
         Some(Arc::new(SkipBatchPredicateHelper {
@@ -135,7 +135,7 @@ impl ScanPredicate {
     pub fn to_io(
         &self,
         skip_batch_predicate: Option<&Arc<dyn SkipBatchPredicate>>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     ) -> (ScanIOPredicate, Option<Buffer<ExprIR>>) {
         (
             ScanIOPredicate {
@@ -157,7 +157,7 @@ impl ScanPredicate {
 }
 
 impl SkipBatchPredicate for SkipBatchPredicateHelper {
-    fn schema(&self) -> &SchemaRef {
+    fn schema(&self) -> &Arc<Schema> {
         &self.schema
     }
 

@@ -2564,7 +2564,9 @@ def _merge_rewritten_rows(
     position = [_MERGE_FILE, _MERGE_POS]
     modifying = [k for k, (kind, _, _) in enumerate(matched) if kind != "nothing"]
     changed = pairs.filter(col(_MERGE_ACTION).is_in(modifying)).select(position)
-    parts = [files.join(changed, on=position, how="anti").drop(position)]
+    # Build on the changed rows, a subset of the target.
+    kept = files.join(changed, on=position, how="anti", build_side="force_right")
+    parts = [kept.drop(position)]
     parts.extend(_merge_updated_rows(pairs, matched, table, target, name))
     return concat(parts)
 
