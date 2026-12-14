@@ -109,6 +109,7 @@ pub fn get_list_builder(
             name,
             list_capacity,
             value_capacity,
+            inner_type_logical.clone(),
         )),
         DataType::List(_) => Box::new(AnonymousOwnedListBuilder::new(
             name,

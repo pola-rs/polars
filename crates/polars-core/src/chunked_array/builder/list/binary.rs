@@ -156,10 +156,16 @@ pub struct ListBinaryOffsetChunkedBuilder {
 }
 
 impl ListBinaryOffsetChunkedBuilder {
-    pub fn new(name: PlSmallStr, list_capacity: usize, value_capacity: usize) -> Self {
+    pub fn new(
+        name: PlSmallStr,
+        list_capacity: usize,
+        value_capacity: usize,
+        inner_type: DataType,
+    ) -> Self {
+        debug_assert_eq!(inner_type.to_physical(), DataType::BinaryOffset);
         let values = MutableBinaryArray::with_capacities(value_capacity, 5 * value_capacity);
         let builder = LargeListBinaryBuilder::new_with_capacity(values, list_capacity);
-        let field = Field::new(name, DataType::List(Box::new(DataType::BinaryOffset)));
+        let field = Field::new(name, DataType::List(Box::new(inner_type)));
 
         ListBinaryOffsetChunkedBuilder {
             builder,
@@ -194,7 +200,12 @@ impl ListBuilderTrait for ListBinaryOffsetChunkedBuilder {
         if s.is_empty() {
             self.fast_explode = false;
         }
-        let ca = s.binary_offset()?;
+        let physical = s.to_physical_repr();
+        let ca = physical.binary_offset().map_err(|_| {
+            polars_err!(SchemaMismatch: "cannot build list with different dtypes
+
+Expected {}, got {}.", self.field.dtype(), s.dtype())
+        })?;
         self.append(ca);
         Ok(())
     }
