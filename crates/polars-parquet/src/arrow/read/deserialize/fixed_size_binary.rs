@@ -647,10 +647,12 @@ impl Decoder for BinaryDecoder {
     ) -> ParquetResult<()> {
         if value.is_null() {
             decoded.extend_nulls(length);
+            return Ok(());
         }
 
         let value = value.as_binary().unwrap();
         assert_eq!(value.len(), decoded.0.size());
+        decoded.1.extend_constant(length, true);
         match &mut decoded.0 {
             FSBVec::Size1(v) => {
                 v.extend_constant(length, <_>::from_unaligned(value.try_into().unwrap()))

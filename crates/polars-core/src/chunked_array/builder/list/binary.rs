@@ -148,3 +148,77 @@ impl ListBuilderTrait for ListBinaryChunkedBuilder {
         self.fast_explode
     }
 }
+
+pub struct ListBinaryOffsetChunkedBuilder {
+    builder: LargeListBinaryBuilder,
+    field: Field,
+    fast_explode: bool,
+}
+
+impl ListBinaryOffsetChunkedBuilder {
+    pub fn new(
+        name: PlSmallStr,
+        list_capacity: usize,
+        value_capacity: usize,
+        inner_type: DataType,
+    ) -> Self {
+        debug_assert_eq!(inner_type.to_physical(), DataType::BinaryOffset);
+        let values = MutableBinaryArray::with_capacities(value_capacity, 5 * value_capacity);
+        let builder = LargeListBinaryBuilder::new_with_capacity(values, list_capacity);
+        let field = Field::new(name, DataType::List(Box::new(inner_type)));
+
+        ListBinaryOffsetChunkedBuilder {
+            builder,
+            field,
+            fast_explode: true,
+        }
+    }
+
+    pub(crate) fn append(&mut self, ca: &BinaryOffsetChunked) {
+        if ca.is_empty() {
+            self.fast_explode = false;
+        }
+        for arr in ca.downcast_iter() {
+            if arr.null_count() == 0 {
+                self.builder.mut_values().extend_values(arr.values_iter());
+            } else {
+                self.builder.mut_values().extend_trusted_len(arr.iter())
+            }
+        }
+        self.builder.try_push_valid().unwrap();
+    }
+}
+
+impl ListBuilderTrait for ListBinaryOffsetChunkedBuilder {
+    #[inline]
+    fn append_null(&mut self) {
+        self.fast_explode = false;
+        self.builder.push_null();
+    }
+
+    fn append_series(&mut self, s: &Series) -> PolarsResult<()> {
+        if s.is_empty() {
+            self.fast_explode = false;
+        }
+        let physical = s.to_physical_repr();
+        let ca = physical.binary_offset().map_err(|_| {
+            polars_err!(SchemaMismatch: "cannot build list with different dtypes
+
+Expected {}, got {}.", self.field.dtype(), s.dtype())
+        })?;
+        self.append(ca);
+        Ok(())
+    }
+
+    fn field(&self) -> &Field {
+        &self.field
+    }
+
+    fn inner_array(&mut self) -> ArrayRef {
+        self.builder.as_box()
+    }
+
+    fn fast_explode(&self) -> bool {
+        self.fast_explode
+    }
+}

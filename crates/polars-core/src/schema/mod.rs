@@ -100,7 +100,7 @@ impl SchemaExt for Schema {
             self.iter_values().any(|dt| dt == dtype)
         } else {
             self.iter_values()
-                .any(|dt| dt.contains_dtype_recursive(dtype))
+                .any(|dt| dt.satisfies_recursive(|dt| dt == dtype))
         }
     }
 }

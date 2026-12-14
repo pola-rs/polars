@@ -12,7 +12,7 @@ use polars_core::prelude::{AnyValue, DataType};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::schema::iceberg::IcebergSchema;
-use polars_error::{PolarsResult, polars_ensure};
+use polars_error::{PolarsResult, polars_ensure, polars_err};
 use polars_io::RowIndex;
 use polars_mem_engine::scan_predicate::skip_files_mask::SkipFilesMask;
 use polars_plan::dsl::{MissingColumnsPolicy, ScanSource};
@@ -30,6 +30,7 @@ use crate::nodes::io_sources::multi_scan::components::equality_keys::{
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
 use crate::nodes::io_sources::multi_scan::components::physical_position::{
     DerivedColumn, DerivedColumns, DerivedKind, PhysicalPosition, hidden_position_name,
+    validate_row_ids,
 };
 use crate::nodes::io_sources::multi_scan::components::physical_slice::PhysicalSlice;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
@@ -527,7 +528,7 @@ async fn start_reader_impl(
     };
 
     // A file with an equality probe also reads the key columns the scan does not project.
-    let (file_projection_builder, hidden_columns, mut equality_probe) = match equality_probe {
+    let (mut file_projection_builder, hidden_columns, mut equality_probe) = match equality_probe {
         Some(EqualityProbeRead {
             projection_builder,
             hidden_columns,
@@ -538,13 +539,6 @@ async fn start_reader_impl(
 
     let file_iceberg_schema =
         resolve_file_iceberg_schema(reader.as_mut(), &file_projection_builder).await?;
-
-    let file_projection = file_projection_builder.build_projection(
-        None,
-        file_iceberg_schema.as_ref(),
-        cast_columns_policy.clone(),
-        scan_source_idx,
-    )?;
 
     // The probe does not track the positions of deleted rows, which a slice or row index needs.
     polars_ensure!(
@@ -570,6 +564,85 @@ async fn start_reader_impl(
             name: file_ids.name,
         });
     }
+    if let Some(lineage) = &source_metadata.row_lineage {
+        let row_id = (lineage.row_id.as_ref()).filter(|n| final_output_schema.contains(n));
+        let sequence = (lineage.last_updated_sequence_number.as_ref())
+            .filter(|n| final_output_schema.contains(n));
+        let file_lineage = (row_id.is_some() || sequence.is_some())
+            .then(|| lineage.sources[scan_source_idx])
+            .flatten();
+        let projects = |name: &PlSmallStr| file_projection_builder.projects_column(name);
+
+        // An output column reads its stored field if the file has a first row ID and holds it.
+        let mut reads_stored: Vec<&PlSmallStr> = [row_id, sequence]
+            .into_iter()
+            .flatten()
+            .filter(|name| file_lineage.is_some() && projects(name))
+            .collect();
+        if !reads_stored.is_empty() {
+            let file_schema = reader.file_schema().await?;
+            reads_stored.retain(|name| {
+                file_projection_builder.file_holds_column(
+                    name,
+                    &file_schema,
+                    file_iceberg_schema.as_ref(),
+                )
+            });
+        }
+
+        if let Some(name) = row_id {
+            let first_row_id = file_lineage.map(|f| f.first_row_id);
+            if let Some(first_row_id) = first_row_id {
+                validate_row_ids(first_row_id, reader.n_rows_in_file().await?)?;
+            }
+            derived.push(DerivedColumn {
+                name: name.clone(),
+                kind: DerivedKind::RowId {
+                    first_row_id,
+                    reads_stored: reads_stored.contains(&name),
+                },
+            });
+        }
+        if let Some(name) = sequence {
+            let inherited = file_lineage
+                .map(|f| {
+                    f.data_sequence_number.ok_or_else(|| {
+                        let source = scan_source.as_scan_source_ref();
+                        let path = source.to_include_path_name();
+                        polars_err!(InvalidOperation:
+                            "row lineage: '{name}' requires a data sequence number for file '{path}'")
+                    })
+                })
+                .transpose()?;
+            derived.push(DerivedColumn {
+                name: name.clone(),
+                kind: DerivedKind::LastUpdatedSequenceNumber {
+                    inherited,
+                    reads_stored: reads_stored.contains(&name),
+                },
+            });
+        }
+
+        // Drop lineage fields that no output column or equality key reads, before casts and
+        // missing-column checks.
+        let probe_keys = equality_probe.as_ref().map_or(&[][..], |p| p.key_names());
+        let unread: Vec<PlSmallStr> = (lineage.column_names())
+            .filter(|name| {
+                projects(name) && !reads_stored.contains(name) && !probe_keys.contains(*name)
+            })
+            .cloned()
+            .collect();
+        if !unread.is_empty() {
+            file_projection_builder = file_projection_builder.without_columns(&unread);
+        }
+    }
+
+    let file_projection = file_projection_builder.build_projection(
+        None,
+        file_iceberg_schema.as_ref(),
+        cast_columns_policy.clone(),
+        scan_source_idx,
+    )?;
 
     // The position takes the reader's row-index slot if it has one, else post attaches it.
     let mut physical_position = None;
