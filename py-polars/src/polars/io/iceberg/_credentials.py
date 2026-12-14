@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -46,6 +47,9 @@ _RENEW_BEFORE_EXPIRY_SECONDS = 60
 # The catalog is asked again this long after a failed renewal, or one that gave
 # expired credentials.
 _RETRY_SECONDS = 10
+# A renewing FileIO looks at most this often whether its credentials are expiring:
+# a catalog that cannot renew them is not asked at every use.
+_FILE_IO_CHECK_SECONDS = 10
 
 # Vended credentials that the catalog renews, by FileIO property prefix: object
 # store key → the key the credential provider returns it under
@@ -314,21 +318,24 @@ def _now() -> float:
 
 
 def refresh_file_io(
-    tbl: pyiceberg.table.Table, current: pyiceberg.table.Table | None = None
+    tbl: pyiceberg.table.Table,
+    current: pyiceberg.table.Table | None = None,
+    *,
+    force: bool = False,
 ) -> None:
     """
     Give `tbl` a FileIO with newly vended credentials, if its own are expiring.
 
     For the PyIceberg side of a sink (manifests, cleanup), which may run long after
     the table was loaded. Best effort: on failure, the FileIO is left as it is.
-    `current` is the table as loaded just now, if the caller has it.
+    `current` is the table as loaded just now, if the caller has it. With `force`,
+    credentials that expire are renewed also if they are not expiring yet: before a
+    step that cannot renew them underway.
     """
     expires_at = _expires_at(tbl.io.properties, _table_location(tbl))
-    if (
-        not _reloadable(tbl)
-        or expires_at is None
-        or expires_at - _RENEW_BEFORE_EXPIRY_SECONDS > _now()
-    ):
+    if not _reloadable(tbl) or expires_at is None:
+        return
+    if not force and expires_at - _RENEW_BEFORE_EXPIRY_SECONDS > _now():
         return
     if current is None:
         try:
@@ -342,3 +349,48 @@ def refresh_file_io(
     # Not those of a table dropped and created again.
     if current.metadata.table_uuid == tbl.metadata.table_uuid:
         tbl.io = current.io
+
+
+def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
+    """
+    A FileIO for `tbl` that renews its vended credentials before they expire.
+
+    For PyIceberg work that may outlast them: reading and writing many manifests,
+    deleting many files. Every use is one of `tbl.io` as `refresh_file_io` leaves it.
+    May be shared between threads.
+    """
+    from pyiceberg.io import FileIO
+
+    class _RenewingFileIO(FileIO):  # type: ignore[misc]
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._checked_at = float("-inf")
+
+        @property
+        def properties(self) -> Any:  # type: ignore[override]
+            return tbl.io.properties
+
+        def renewed(self, *, force: bool = False) -> FileIO:
+            """
+            The FileIO of `tbl`, renewed if its credentials are expiring.
+
+            For what needs the FileIO itself, or (with `force`) new credentials: a
+            step that cannot renew them underway.
+            """
+            with self._lock:
+                now = _now()
+                if force or now - self._checked_at >= _FILE_IO_CHECK_SECONDS:
+                    refresh_file_io(tbl, force=force)
+                    self._checked_at = now
+                return tbl.io
+
+        def new_input(self, location: str) -> Any:
+            return self.renewed().new_input(location)
+
+        def new_output(self, location: str) -> Any:
+            return self.renewed().new_output(location)
+
+        def delete(self, location: Any) -> None:
+            self.renewed().delete(location)
+
+    return _RenewingFileIO()
