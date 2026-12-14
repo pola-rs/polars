@@ -1839,6 +1839,7 @@ print(peak if sys.platform == "darwin" else peak * 1024)
             for _ in range(3)
         )
 
-    # `list.head` slices the lists in place. Keeping every collected list until the
-    # end costs about 200 bytes a row; allow a quarter of that.
+    # `list.head` produces the same output lengths without retaining each child.
+    # Keeping every collected list until the end costs about 200 bytes a row; allow a
+    # quarter of that.
     assert peak_rss("gather_every") < peak_rss("head") + 50 * n_rows

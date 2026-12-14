@@ -743,7 +743,8 @@ fn try_collect_list<T: AsArray, E>(
     dtype: &ArrowDataType,
     iter: impl IntoIterator<Item = Result<Option<T>, E>>,
 ) -> Result<ListArray<i64>, E> {
-    let mut iter = iter.into_iter();
+    // Fused, so that the fallback stops at the first `None` like `collect` does.
+    let mut iter = iter.into_iter().fuse();
     let capacity = iter.size_hint().0;
 
     let mut leading_nulls = 0;
