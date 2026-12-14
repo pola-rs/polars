@@ -156,9 +156,9 @@ pub struct ListBinaryOffsetChunkedBuilder {
 }
 
 impl ListBinaryOffsetChunkedBuilder {
-    pub fn new(name: PlSmallStr, capacity: usize, values_capacity: usize) -> Self {
-        let values = MutableBinaryArray::with_capacities(capacity, values_capacity);
-        let builder = LargeListBinaryBuilder::new_with_capacity(values, capacity);
+    pub fn new(name: PlSmallStr, list_capacity: usize, value_capacity: usize) -> Self {
+        let values = MutableBinaryArray::with_capacities(value_capacity, 5 * value_capacity);
+        let builder = LargeListBinaryBuilder::new_with_capacity(values, list_capacity);
         let field = Field::new(name, DataType::List(Box::new(DataType::BinaryOffset)));
 
         ListBinaryOffsetChunkedBuilder {

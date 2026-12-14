@@ -108,7 +108,7 @@ pub fn get_list_builder(
         DataType::BinaryOffset => Box::new(ListBinaryOffsetChunkedBuilder::new(
             name,
             list_capacity,
-            5 * value_capacity,
+            value_capacity,
         )),
         DataType::List(_) => Box::new(AnonymousOwnedListBuilder::new(
             name,
