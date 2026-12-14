@@ -926,7 +926,7 @@ impl DataType {
                 #[cfg(feature = "dtype-struct")]
                 D::Struct(fields) => fields
                     .iter_field_refs()
-                    .any(|field| satisfies_recursive(&field.dtype, predicate)),
+                    .any(|field| satisfies_recursive(field.dtype, predicate)),
                 #[cfg(feature = "dtype-map")]
                 D::Map(key, value) => {
                     satisfies_recursive(key, predicate) || satisfies_recursive(value, predicate)
