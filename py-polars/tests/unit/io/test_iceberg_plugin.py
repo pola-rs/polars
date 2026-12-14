@@ -65,6 +65,7 @@ from tests.unit.io.test_iceberg import (
     _add_position_deletes,
     _append_hand_built_data_file,
     _keys,
+    _lineage_table,
     format_file_uri_iceberg,
     new_iceberg_scan_resolver,
     new_iceberg_table,
@@ -3634,3 +3635,37 @@ def test_iceberg_plugin_branch_head_without_schema_id(
         return sorted(resolved[0].collect().rows())
 
     assert rows(planner) == rows("pyiceberg") == sorted(TEST_DF.rows())
+
+
+def test_iceberg_plugin_row_lineage_refused_by_pyiceberg_planner(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    location = _lineage_table(
+        tmp_path,
+        {"a": [1]},
+        {"m": (1, [("ADDED", "a", 1, None)])},
+        [("append", [("m", 0)])],
+    )
+    q = pl.scan_iceberg(location, row_lineage=True)
+    refused = "row lineage is not supported by the PyIceberg planner"
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
+    with pytest.raises(NotImplementedError, match=refused):
+        q.collect()
+    # Automatic selection falls back to PyIceberg without `iceberg.v2` or the plugin.
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
+    with pytest.raises(NotImplementedError, match=refused):
+        q.collect()
+    # Also when the query reads no lineage column.
+    with pytest.raises(NotImplementedError, match=refused):
+        q.select("v").collect()
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+        q.select("v").collect()
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    plmonkeypatch.setitem(sys.modules, "polars_iceberg", None)
+    with (
+        pytest.warns(pl.exceptions.PerformanceWarning),
+        pytest.raises(NotImplementedError, match=refused),
+    ):
+        q.collect()

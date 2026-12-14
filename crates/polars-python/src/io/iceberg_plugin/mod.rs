@@ -12,6 +12,7 @@ mod v2;
 use polars::prelude::{CastColumnsPolicy, CloudScheme};
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
+use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
@@ -122,6 +123,14 @@ pub fn _iceberg_plugin_files_for_testing(
     Ok(files.into())
 }
 
+/// Row lineage columns an Iceberg scan reads.
+#[derive(Clone, Copy, FromPyObject)]
+#[pyo3(from_item_all)]
+pub struct LineageColumns {
+    pub row_id: bool,
+    pub last_updated_sequence_number: bool,
+}
+
 /// Plan an Iceberg scan with the plugin and return it as a parquet scan.
 ///
 /// The keyword arguments up to `testing_fail` are the `iceberg.v1` request (see
@@ -134,7 +143,7 @@ pub fn _iceberg_plugin_files_for_testing(
     to_snapshot_id_inclusive, projection, filter_columns, statistics_columns, row_filter, limit,
     use_metadata_statistics, fast_deletion_count, verbose, testing_fail,
     source_url, storage_options, credential_provider, cast_options,
-    metadata_cache, metadata_cache_scope, name_mapping=None, schema_id=None
+    metadata_cache, metadata_cache_scope, name_mapping=None, schema_id=None, row_lineage=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn _iceberg_plugin_scan(
@@ -161,10 +170,16 @@ pub fn _iceberg_plugin_scan(
     metadata_cache_scope: Option<String>,
     name_mapping: Option<std::collections::HashMap<u32, Vec<String>>>,
     schema_id: Option<i32>,
+    row_lineage: Option<LineageColumns>,
 ) -> PyResult<PyLazyFrame> {
     let dispatch = dispatch(capsule_of(capsule)?).map_err(PyPolarsErr::from)?;
+    if matches!(dispatch, Dispatch::V1(_)) && row_lineage.is_some() {
+        return Err(PyNotImplementedError::new_err(
+            "Iceberg row lineage requires plugin contract iceberg.v2",
+        ));
+    }
     if matches!(dispatch, Dispatch::V1(_)) && schema_id.is_some() {
-        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+        return Err(PyNotImplementedError::new_err(
             "iceberg: unsupported: a snapshot read with another schema than its own",
         ));
     }
@@ -221,6 +236,7 @@ pub fn _iceberg_plugin_scan(
                 v1: request,
                 schema_id,
             },
+            row_lineage,
             cloud_options,
             metadata_cache,
             cast_columns_policy,

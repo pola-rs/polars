@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         FileSource,
         ParallelStrategy,
         ParquetDecryption,
+        RowLineage,
         SchemaDict,
         StorageOptionsDict,
     )
@@ -545,6 +546,7 @@ def scan_parquet(
     _expand_paths: bool = True,
     _column_mapping: ColumnMapping | None = None,
     _default_values: DefaultFieldValues | None = None,
+    _row_lineage: RowLineage | None = None,
     _deletion_files: DeletionFiles | None = None,
     _table_statistics: DataFrame | None = None,
     _table_statistics_tight: bool = False,
@@ -785,6 +787,7 @@ def scan_parquet(
             credential_provider=credential_provider_builder,
             column_mapping=_column_mapping,
             default_values=_default_values,
+            row_lineage=_row_lineage,
             deletion_files=_deletion_files,
             table_statistics=_table_statistics,
             table_statistics_tight=_table_statistics_tight,

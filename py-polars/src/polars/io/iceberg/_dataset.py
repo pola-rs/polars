@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 import polars._reexport as pl
 from polars._dependencies import hashlib
+from polars._dependencies import pyarrow as pa
 from polars._utils.logging import eprint, verbose, verbose_print_sensitive
 from polars._utils.various import qualified_type_name
 from polars.exceptions import ComputeError
@@ -29,6 +30,8 @@ from polars.io.iceberg._planning import (
 )
 from polars.io.iceberg._planning import key_fields as equality_key_fields
 from polars.io.iceberg._plugin import (
+    _MIN_PLUGIN_VERSION,
+    PLUGIN_PACKAGE_NAME,
     _data_location,
     _native_storage_options,
     plugin_planner_required,
@@ -52,7 +55,6 @@ from polars.io.iceberg._utils import (
 from polars.io.scan_options.cast_options import ScanCastOptions
 
 if TYPE_CHECKING:
-    import pyarrow as pa
     import pyiceberg.catalog
     import pyiceberg.schema
     import pyiceberg.table
@@ -60,13 +62,18 @@ if TYPE_CHECKING:
     from pyiceberg.table import FileScanTask
     from pyiceberg.table.snapshots import Snapshot
 
-    from polars._typing import StorageOptionsDict
+    from polars._typing import RowLineageColumns, StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
     from polars.io.cloud.credential_provider._builder import (
         CredentialProviderBuilder,
     )
     from polars.io.iceberg._time_travel import TableVersion
     from polars.lazyframe.frame import LazyFrame
+
+# Iceberg v3 row lineage columns, with their reserved field IDs.
+ROW_ID = "_row_id"
+LAST_UPDATED_SEQUENCE_NUMBER = "_last_updated_sequence_number"
+_ROW_LINEAGE_FIELDS = ((ROW_ID, 2147483540), (LAST_UPDATED_SEQUENCE_NUMBER, 2147483539))
 
 
 class IcebergTableSerializer(ABC):
@@ -357,6 +364,7 @@ class IcebergScanResolver:
     use_metadata_statistics: bool
     fast_deletion_count: bool
     use_pyiceberg_filter: bool
+    row_lineage: bool = False
     # The table schema of the scan's output schema (without `snapshot_id`). Scans are
     # resolved by column name when collected, so they must not see another schema.
     schema_at_creation: pyiceberg.schema.Schema | None = field(
@@ -431,9 +439,26 @@ class IcebergScanResolver:
             if self.schema_at_creation is None:
                 self.schema_at_creation = self.table.get().schema()
 
-            return schema_to_pyarrow(self.schema_at_creation)
-
-        return schema_to_pyarrow(self._snapshot_schema(self.table.get())[1])
+            schema = self.schema_at_creation
+        else:
+            schema = self._snapshot_schema(self.table.get())[1]
+        arrow_schema = schema_to_pyarrow(schema)
+        if self.row_lineage:
+            if self.table.get().metadata.format_version < 3:
+                msg = "row_lineage requires an Iceberg v3 or later table"
+                raise ValueError(msg)
+            if (
+                ROW_ID in arrow_schema.names
+                or LAST_UPDATED_SEQUENCE_NUMBER in arrow_schema.names
+            ):
+                msg = "Iceberg table column conflicts with a row lineage column"
+                raise ValueError(msg)
+            for name, field_id in _ROW_LINEAGE_FIELDS:
+                metadata = {"PARQUET:field_id": str(field_id)}
+                arrow_schema = arrow_schema.append(
+                    pa.field(name, pa.int64(), metadata=metadata)
+                )
+        return arrow_schema
 
     def has_tight_statistics(self) -> bool:
         """Whether aggregates may be answered from the statistics. No I/O."""
@@ -539,6 +564,35 @@ class IcebergScanResolver:
             digest = hashlib.sha256(name_mapping.encode()).hexdigest()[:16]
             snapshot_id_key += f":name-mapping:{digest}"
 
+        requested: RowLineageColumns | None = None
+        if self.row_lineage:
+            # The predicate may read a lineage field absent from the final projection.
+            needed = set(projection or ()) | set(filter_columns or ())
+            requested = {
+                "row_id": projection is None or ROW_ID in needed,
+                "last_updated_sequence_number": (
+                    projection is None or LAST_UPDATED_SEQUENCE_NUMBER in needed
+                ),
+            }
+            if projection is not None:
+                projection = [
+                    c
+                    for c in projection
+                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
+                ]
+            if filter_columns is not None:
+                filter_columns = [
+                    c
+                    for c in filter_columns
+                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
+                ]
+            if statistics_columns is not None:
+                statistics_columns = [
+                    c
+                    for c in statistics_columns
+                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
+                ]
+
         iceberg_table_filter = None
 
         if (
@@ -547,7 +601,7 @@ class IcebergScanResolver:
             and self.use_pyiceberg_filter
         ):
             iceberg_table_filter = try_convert_pyarrow_predicate(
-                pyarrow_predicate, iceberg_schema
+                pyarrow_predicate, iceberg_schema, require_table_fields=self.row_lineage
             )
 
         if verbose:
@@ -608,6 +662,7 @@ class IcebergScanResolver:
             )
             raise ValueError(msg)
 
+        plugin_error: Exception | None = None
         # checked first: `use_plugin_planner` warns when the plugin is missing
         if (
             self.file_tasks is None
@@ -628,6 +683,7 @@ class IcebergScanResolver:
                     tbl,
                     snapshot_id=plugin_snapshot_id,
                     schema_id=plugin_schema_id,
+                    row_lineage=requested,
                     from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
                     to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
                     projection=projection,
@@ -645,6 +701,7 @@ class IcebergScanResolver:
                 # which PyIceberg can plan.
                 if plugin_planner_required():
                     raise
+                plugin_error = e
 
                 if verbose:
                     eprint(
@@ -657,6 +714,7 @@ class IcebergScanResolver:
                 # PyIceberg plans from the loaded metadata.
                 if plugin_planner_required() or _metadata_file_exists(tbl):
                     raise
+                plugin_error = e
 
                 if verbose:
                     eprint(
@@ -665,6 +723,19 @@ class IcebergScanResolver:
                     )
             else:
                 return _PluginIcebergScanData(lf=lf, snapshot_id_key=snapshot_id_key)
+
+        if self.row_lineage:
+            # TODO: Support row lineage on the PyIceberg planner with PyIceberg 0.13.0,
+            # which reads first row IDs (apache/iceberg-python#3972).
+            version = _MIN_PLUGIN_VERSION["polars.io_plugin.iceberg.v2"]
+            msg = (
+                "Iceberg row lineage is not supported by the PyIceberg planner and "
+                f"requires the {PLUGIN_PACKAGE_NAME} plugin (`pip install --upgrade "
+                f"'{PLUGIN_PACKAGE_NAME}>={version}'`)"
+            )
+            if plugin_error is not None:
+                msg = f"{msg}. The plugin refused this scan: {plugin_error}"
+            raise NotImplementedError(msg) from plugin_error
 
         if iceberg_table_filter is not None and schema_id != (
             tbl.metadata.current_schema_id
