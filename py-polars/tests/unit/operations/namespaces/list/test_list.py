@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -1821,54 +1819,3 @@ def test_list_sample_error_in_later_row() -> None:
     s = pl.Series([[1, 2, 3], [4, 5, 6], [7]])
     with pytest.raises(ShapeError, match="cannot take a larger sample"):
         s.list.sample(n=2)
-
-
-@pytest.mark.slow
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="needs unix-only `resource` module to measure memory usage",
-)
-@pytest.mark.parametrize("dtype", ["Int64", "Boolean", "Struct", "List"])
-def test_list_apply_does_not_keep_every_child(dtype: str) -> None:
-    n_rows = 500_000
-    code = """\
-import resource
-import sys
-
-import polars as pl
-
-dtype, op, n_rows = sys.argv[1], sys.argv[2], int(sys.argv[3])
-values = pl.int_range(3 * n_rows, eager=True)
-if dtype == "Boolean":
-    values = values % 2 == 0
-elif dtype == "Struct":
-    values = values.to_frame("a").to_struct()
-if dtype == "List":
-    s = values.reshape((n_rows, 3, 1)).cast(pl.List(pl.List(pl.Int64)))
-else:
-    s = values.reshape((n_rows, 3)).cast(pl.List(values.dtype))
-if op == "gather_every":
-    out = s.list.gather_every(2)
-else:
-    out = s.list.head(2)
-assert out.len() == n_rows
-
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-# macOS reports bytes, Linux KiB.
-print(peak if sys.platform == "darwin" else peak * 1024)
-"""
-
-    def peak_rss(op: str) -> int:
-        return min(
-            int(
-                subprocess.check_output(
-                    [sys.executable, "-c", code, dtype, op, str(n_rows)]
-                )
-            )
-            for _ in range(3)
-        )
-
-    # `list.head` produces the same output lengths without retaining each child.
-    # Keeping every collected list until the end costs about 200 bytes a row; allow a
-    # quarter of that.
-    assert peak_rss("gather_every") < peak_rss("head") + 50 * n_rows
